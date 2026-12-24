@@ -49,10 +49,11 @@ A `Client` owns ONE TCP connection driven request-response FIFO, mirroring the
 reference clients: it is NOT goroutine-safe. Use one `Client` per goroutine.
 Context deadlines map onto the socket's read/write deadlines (cleared after
 each call); the read path is cancellation-safe (scratch-then-extend), so a
-deadline mid-frame never desyncs the framing. A deadline (or cancellation)
-that fires while a reply is pending is TERMINAL for the connection, matching
-the Rust reference client: the FIFO is still owed that reply, so a timed-out
-`Client` must be discarded and a new one dialed.
+deadline mid-frame never desyncs the framing. A deadline that passes while a
+reply is pending is TERMINAL for the connection, matching the Rust reference
+client: the FIFO is still owed that reply, so a timed-out `Client` must be
+discarded and a new one dialed. Cancelling a context does not wake a call that
+is already waiting for the broker, so give every context a deadline.
 
 ## Wire conformance
 

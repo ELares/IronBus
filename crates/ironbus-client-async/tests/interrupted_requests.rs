@@ -8,10 +8,12 @@
 
 use ironbus_client_async::proto::PubBody;
 use ironbus_client_async::{AsyncClient, ClientConfig, ClientError, StreamConsumerConfig, TxnId};
+use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
 use ironbus_proto::message::{
-    decode_stream_fetch, encode_deliver, encode_info, encode_produce_confirm, encode_pub_ack,
-    produce_confirm_status, DeliverBody, InfoBody, ProduceConfirmBody, PubAckBody,
+    decode_stream_fetch, encode_deliver, encode_info, encode_not_leader, encode_produce_confirm,
+    encode_pub_ack, produce_confirm_status, DeliverBody, InfoBody, NotLeaderBody,
+    ProduceConfirmBody, PubAckBody,
 };
 use std::future::Future;
 use std::io::{Read, Write};
@@ -138,6 +140,24 @@ fn pong() -> (FrameType, Vec<u8>) {
 
 fn flow_end() -> (FrameType, Vec<u8>) {
     (FrameType::FlowEnd, 0u32.to_le_bytes().to_vec())
+}
+
+fn deliver(offset: u64, flags: u8, headers: &[u8], payload: &[u8]) -> (FrameType, Vec<u8>) {
+    let mut body = Vec::new();
+    encode_deliver(
+        &DeliverBody {
+            offset,
+            generation: 1,
+            flags,
+            timestamp_ms: 0,
+            key: b"",
+            headers,
+            payload,
+        },
+        &mut body,
+    )
+    .unwrap();
+    (FrameType::Deliver, body)
 }
 
 /// `Send`, so that a client can be used from a spawned task.
@@ -300,6 +320,66 @@ async fn a_fire_and_forget_publish_owes_no_reply() {
 }
 
 #[tokio::test]
+async fn a_fire_and_forget_publish_does_not_hide_an_interrupted_request() {
+    let mut client = connect(answering(|_| Vec::new())).await;
+    let cancelled = timeout(Duration::ZERO, client.produce(&message(b"m"))).await;
+    assert!(cancelled.is_err());
+
+    // It owes no reply itself, but the broker still owes the one before.
+    let mut producer = client.fire_and_forget_producer();
+    producer.produce(&message(b"m")).await.unwrap();
+    let flushed = producer.flush().await;
+    assert!(matches!(flushed, Err(ClientError::Closed)), "{flushed:?}");
+    let sent = client.produce_fire_and_forget(&message(b"m")).await;
+    assert!(matches!(sent, Err(ClientError::Closed)), "{sent:?}");
+}
+
+#[tokio::test]
+async fn an_empty_stream_name_is_answered_like_a_produce() {
+    let addr = broker(|peer| {
+        let mut leader = Vec::new();
+        let leader_hint = "10.0.0.2:7000";
+        encode_not_leader(&NotLeaderBody { leader_hint }, &mut leader).unwrap();
+        // The message is stored already; then this node is no longer the leader.
+        let mut answers = [
+            (FrameType::PubAckDuplicate, pub_ack(3).1),
+            (FrameType::NotLeader, leader),
+            pong(),
+        ]
+        .into_iter();
+        peer.serve(move |_, _| answers.next().into_iter().collect());
+    });
+    let mut client = connect(addr).await;
+    assert_eq!(client.publish_to("", &message(b"m")).await.unwrap(), 3);
+    match client.publish_to("", &message(b"m")).await {
+        Err(ClientError::NotLeader { leader_hint }) => {
+            assert_eq!(leader_hint.as_deref(), Some("10.0.0.2:7000"));
+        }
+        other => panic!("expected a redirect to the leader, got {other:?}"),
+    }
+    client.ping().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_message_that_does_not_decompress_leaves_the_client_usable() {
+    let mut client = connect(answering(|ty| match ty {
+        FrameType::Flow => {
+            let compressed = RecordFlags::COMPRESSED.bits();
+            let garbled = deliver(0, compressed, b"", b"\xffgarbled");
+            vec![garbled, deliver(1, 0, b"", b"m"), flow_end()]
+        }
+        _ => vec![pong()],
+    }))
+    .await;
+    let fetched = client.fetch(8).await;
+    assert!(
+        matches!(fetched, Err(ClientError::Decompress { .. })),
+        "{fetched:?}"
+    );
+    client.ping().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_request_that_cannot_be_encoded_leaves_the_client_usable() {
     let mut client = connect(answering(|_| vec![pong()])).await;
     let too_large = client.produce(&message(&vec![0; 17 << 20])).await;
@@ -344,30 +424,30 @@ async fn a_confirmation_is_never_taken_for_a_reply() {
 }
 
 #[tokio::test]
+async fn a_read_ahead_that_cannot_be_discarded_closes_the_client() {
+    // Serves the first window, but not the read-ahead that follows it.
+    let addr = broker(|mut peer| {
+        peer.recv().unwrap();
+        peer.send(&[deliver(0, 0, b"", b"m"), flow_end()]);
+        while peer.recv().is_some() {}
+    });
+    let mut client = connect(addr).await;
+    let batch = client.streaming_consumer("g").next_batch().await.unwrap();
+    assert_eq!(batch.messages.len(), 1);
+    let next = timeout(Duration::from_millis(50), client.stream_fetch(100, 8, 0)).await;
+    assert!(next.is_err(), "{next:?}");
+    assert!(client.is_closed());
+}
+
+#[tokio::test]
 async fn dropping_a_streaming_consumer_leaves_the_client_in_step() {
     // Serves two records per window from an endless stream, so there is always a read-ahead in flight.
     let addr = broker(|peer| {
         peer.serve(|ty, body| match ty {
             FrameType::StreamFetch => {
                 let start = decode_stream_fetch(body).unwrap().start_offset;
-                let deliver = |offset| {
-                    let mut body = Vec::new();
-                    encode_deliver(
-                        &DeliverBody {
-                            offset,
-                            generation: 0,
-                            flags: 0,
-                            timestamp_ms: 0,
-                            key: b"",
-                            headers: b"",
-                            payload: b"m",
-                        },
-                        &mut body,
-                    )
-                    .unwrap();
-                    (FrameType::Deliver, body)
-                };
-                vec![deliver(start), deliver(start + 1), flow_end()]
+                let record = |offset| deliver(offset, 0, b"", b"m");
+                vec![record(start), record(start + 1), flow_end()]
             }
             FrameType::Ping => vec![pong()],
             other => panic!("unexpected request {other:?}"),

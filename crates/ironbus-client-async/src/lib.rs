@@ -1940,7 +1940,7 @@ impl AsyncClient {
         .await
     }
 
-    /// [`AsyncClient::call`] for a verb whose reply is a `PubAck` carrying an offset.
+    /// [`AsyncClient::call`] for a verb that is answered like a produce, with an offset.
     async fn call_offset(
         &mut self,
         request: FrameType,
@@ -1948,9 +1948,11 @@ impl AsyncClient {
         malformed: &'static str,
     ) -> Result<u64, ClientError> {
         self.call(request, body, |ty, body| match ty {
-            FrameType::PubAck => decode_pub_ack(body)
+            // A duplicate is stored already, at the offset in the reply.
+            FrameType::PubAck | FrameType::PubAckDuplicate => decode_pub_ack(body)
                 .map(|ack| ack.offset)
                 .map_err(|_| ClientError::BadResponse(malformed)),
+            FrameType::NotLeader => Err(not_leader_error(body)),
             other => Err(ClientError::Unexpected(other)),
         })
         .await

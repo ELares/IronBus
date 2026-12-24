@@ -13,18 +13,22 @@
 // Every method takes a context.Context. A context DEADLINE is mapped onto the
 // connection's read/write deadlines for the duration of the call and cleared
 // afterwards; a context without a deadline blocks like the underlying socket.
-// A deadline (or cancellation) that fires while a reply is pending is TERMINAL
-// for the connection, matching the Rust reference client's posture: the
-// request-response FIFO is still owed that reply, so reusing the connection
-// would pair every later request with the previous request's reply. A
-// timed-out client must be discarded and a new one dialed.
+// Cancelling a context does not wake a call that is already waiting for the
+// broker, so give every context a deadline.
+//
+// A deadline that passes while a reply is pending is TERMINAL for the
+// connection, matching the Rust reference client's posture, and so is a
+// cancellation noticed between two frames of a reply: the request-response
+// FIFO is still owed that reply, so reusing the connection would pair every
+// later request with the previous request's reply. A timed-out client must be
+// discarded and a new one dialed.
 //
 // # Terminal errors
 //
 // A malformed frame, an unknown frame tag (per the frozen-wire contract an
 // unrecognized tag is TERMINAL, never skipped), an unexpected reply type, a
-// deadline or cancellation mid-reply, or a closed connection marks the client
-// broken: every later call returns the same error until Close.
+// deadline or a noticed cancellation mid-reply, or a closed connection marks
+// the client broken: every later call returns the same error until Close.
 package ironbus
 
 import (
@@ -232,9 +236,10 @@ func (c *Client) send(ctx context.Context, tag byte, body []byte) error {
 // copy (it never aliases the framing buffer). Read discipline: bytes go into
 // a scratch buffer first and are appended to the persistent buffer only after
 // the read SUCCEEDS, so an error return never pollutes the framing buffer.
-// EVERY error here — including a context deadline or cancellation — is
-// terminal for the connection: readFrame runs only while the FIFO is owed a
-// reply, and abandoning that reply would mispair every later exchange.
+// EVERY error here is terminal for the connection, a passed deadline and a
+// context found cancelled before the read included: readFrame runs only while
+// the FIFO is owed a reply, and abandoning that reply would mispair every
+// later exchange.
 func (c *Client) readFrame(ctx context.Context) (byte, []byte, error) {
 	if c.broken != nil {
 		return 0, nil, c.broken

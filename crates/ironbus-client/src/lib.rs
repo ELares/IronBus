@@ -823,8 +823,8 @@ pub enum ConfirmOutcome {
     DeadLettered,
     /// The CLIENT-side wait elapsed before any terminal `ProduceConfirm` arrived (distinct from the
     /// BROKER-side `TimedOut`: this is the local deadline the caller passed expiring). The record is
-    /// durable; the caller may keep using the connection and a later confirmation, if any, will arrive
-    /// on a subsequent pass. Carries the durable offset so the caller can correlate or re-await.
+    /// durable. The client stays usable, unless the broker had stopped answering altogether: then it is
+    /// closed (see [`Client::is_closed`]).
     LocalTimeout,
     /// The broker sent a confirmation `status` byte this client build does not recognize (a forward-
     /// compatible future status). The record is durable; the specific consumer-side outcome is unknown
@@ -1294,6 +1294,10 @@ impl TxnDecision {
 /// client grow without bound.
 const MAX_NOTICES: usize = 1024;
 
+/// How long answers to transaction checks are held back to go out together. The broker hangs up on a client
+/// it has not heard from for 30 seconds, so a slow callback must not hold back the answers before it.
+const TXN_ANSWER_DELAY: Duration = Duration::from_millis(100);
+
 /// What the broker still owes this connection, which decides whether another request may be sent on it.
 ///
 /// Replies carry no request id: the broker answers in order, so the next reply belongs to the oldest
@@ -1344,7 +1348,8 @@ impl Notices {
             FrameType::TxnCheck => {
                 let check = decode_txn_resolve(body)
                     .map_err(|_| ClientError::BadResponse("malformed txn-check body"))?;
-                // One that does not fit is asked again by a later broker scan.
+                // The broker asks again about one that does not fit, but only a few times before it rolls the
+                // transaction back.
                 if self.txn_checks.len() < MAX_NOTICES
                     && !self.txn_checks.iter().any(|id| id == check.txn_id)
                 {
@@ -2110,14 +2115,27 @@ impl Client {
     /// is answering the connection, right after the reply, so this is a `Ping` that also sets aside what
     /// came with the `Pong`.
     ///
-    /// A read timeout is not an error before `deadline`, the broker may only be busy, so it keeps waiting
-    /// for the SAME `Pong`. Returns `false` if the `Pong` is still missing at `deadline`; the client is
-    /// then closed, since that `Pong` could still arrive.
+    /// Returns `false` if the `Pong` is still missing at `deadline`; the client is then closed, since that
+    /// `Pong` could still arrive.
     fn collect_notices(&mut self, deadline: std::time::Instant) -> Result<bool, ClientError> {
         self.send(FrameType::Ping, &[])?;
-        let (ty, body) = loop {
+        let Some((ty, body)) = self.read_reply_by(deadline)? else {
+            return Ok(false);
+        };
+        self.set_aside_buffered()?;
+        self.finish_call(ty, &body, expect_pong)?;
+        Ok(true)
+    }
+
+    /// [`Client::read_reply`], except that a read timeout is not an error before `deadline`: the broker may
+    /// only be busy, so this keeps waiting for the SAME reply. `None` if it is still missing at `deadline`.
+    fn read_reply_by(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Result<Option<(FrameType, Vec<u8>)>, ClientError> {
+        loop {
             match self.read_reply() {
-                Ok(reply) => break reply,
+                Ok(reply) => return Ok(Some(reply)),
                 Err(ClientError::Io(e))
                     if matches!(
                         e.kind(),
@@ -2125,14 +2143,17 @@ impl Client {
                     ) =>
                 {
                     if std::time::Instant::now() >= deadline {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
                 Err(e) => return Err(e),
             }
-        };
-        // The broker flushed its notices together with the Pong, so they are usually buffered already.
-        // Any that are not are met by the next read.
+        }
+    }
+
+    /// Sets aside the notices that came with the last reply. The broker flushes them together with it, so
+    /// they are usually buffered already. Any that are not are met by the next read.
+    fn set_aside_buffered(&mut self) -> Result<(), ClientError> {
         while let Ok(FrameDecode::Frame {
             type_tag,
             body,
@@ -2146,8 +2167,7 @@ impl Client {
                 _ => break,
             }
         }
-        self.finish_call(ty, &body, expect_pong)?;
-        Ok(true)
+        Ok(())
     }
 
     /// Produces a WINDOW of messages PIPELINED (#450): every `Pub` frame is written before any
@@ -3526,20 +3546,73 @@ impl Client {
         self.call_ok(FrameType::TxnListen, &body)
     }
 
-    /// Answers one inbound `TxnCheck` (#640 part 2): run the producer's `check_transaction` callback to
-    /// decide the resolution of `txn_id`, and send it as a `TxnCheckResult`. The broker then resolves
-    /// the in-doubt half message through the part-1 idempotent path (a `Commit` commits it exactly once,
-    /// a `Rollback` discards it, an `Unknown` reschedules). Used by the listener loop.
-    fn answer_txn_check<L: FnMut(&[u8]) -> TxnDecision>(
+    /// One round of [`Client::run_transaction_listener`]: a `Ping`, which makes the broker look for
+    /// transactions in doubt and send its `TxnCheck`s, and an answer to every one that arrives.
+    ///
+    /// All checks that have arrived are answered together, without waiting for the replies to earlier answers.
+    /// The broker gives up on a transaction after asking a few times, and it asks about more of them whenever
+    /// it hears from this client. Taking the checks one by one would use up the tries of those that still wait
+    /// for their turn.
+    ///
+    /// Returns `false` if a reply is still missing at `deadline`; the client is then closed, since that reply
+    /// could still arrive.
+    fn txn_check_round<L: FnMut(&[u8]) -> TxnDecision>(
         &mut self,
-        txn_id: &[u8],
-        listener: &mut L,
-    ) -> Result<(), ClientError> {
-        let decision = listener(txn_id).to_wire();
-        let mut body = Vec::new();
-        encode_txn_check_result(&TxnCheckResultBody { txn_id, decision }, &mut body)
-            .map_err(ClientError::Body)?;
-        self.call_ok(FrameType::TxnCheckResult, &body)
+        check_transaction: &mut L,
+        deadline: std::time::Instant,
+        answered: &mut usize,
+    ) -> Result<bool, ClientError> {
+        self.send(FrameType::Ping, &[])?;
+        // The replies still to come: the Pong, then one for each answer.
+        let mut to_come = 1usize;
+        let mut got_pong = false;
+        let mut refusal = None;
+        // The first checks are answered even if the time is up, so that a zero timeout gets somewhere too.
+        let mut go_on = true;
+        while to_come > 0 {
+            let Some((ty, body)) = self.read_reply_by(deadline)? else {
+                return Ok(false);
+            };
+            to_come -= 1;
+            match ty {
+                FrameType::Pong if !got_pong => {}
+                FrameType::Ok if got_pong => *answered += 1,
+                FrameType::Err => {
+                    refusal.get_or_insert_with(|| ServerError::from_wire(&body));
+                }
+                other => return Err(ClientError::Unexpected(other)),
+            }
+            got_pong = true;
+            self.set_aside_buffered()?;
+            if go_on && refusal.is_none() {
+                let mut wire = Vec::new();
+                let mut last_write = std::time::Instant::now();
+                for txn_id in std::mem::take(&mut self.notices.txn_checks) {
+                    let decision = check_transaction(&txn_id).to_wire();
+                    let answer = TxnCheckResultBody {
+                        txn_id: &txn_id,
+                        decision,
+                    };
+                    let mut body = Vec::new();
+                    encode_txn_check_result(&answer, &mut body).map_err(ClientError::Body)?;
+                    encode_frame(FrameType::TxnCheckResult, &body, &mut wire)
+                        .map_err(ClientError::Frame)?;
+                    to_come += 1;
+                    if last_write.elapsed() >= TXN_ANSWER_DELAY {
+                        self.stream.write_all(&wire)?;
+                        wire.clear();
+                        last_write = std::time::Instant::now();
+                    }
+                }
+                self.stream.write_all(&wire)?;
+                go_on = std::time::Instant::now() < deadline;
+            }
+        }
+        self.owed = Owed::Nothing;
+        match refusal {
+            Some(e) => Err(ClientError::Server(e)),
+            None => Ok(true),
+        }
     }
 
     /// Runs the producer's transaction-state listener for up to `timeout` (#640 part 2): it DRIVES
@@ -3557,7 +3630,12 @@ impl Client {
     /// # Errors
     /// A frame/connection error, or [`ClientError::Server`] if the broker refuses a `Ping` or an answer
     /// (the transaction was already settled the other way). Checks not yet answered are kept for the
-    /// next call.
+    /// next call. So are those that arrive after `timeout`; the call then returns once the broker has
+    /// replied to the answers it already has.
+    ///
+    /// If one of those replies takes longer than the client's read timeout, the call still returns the
+    /// number of checks answered, but the client is closed ([`Client::is_closed`]): connect again before
+    /// the next call.
     pub fn run_transaction_listener<L: FnMut(&[u8]) -> TxnDecision>(
         &mut self,
         mut check_transaction: L,
@@ -3566,14 +3644,8 @@ impl Client {
         let deadline = std::time::Instant::now() + timeout;
         let mut answered = 0;
         loop {
-            // Drive a broker pass, which runs the back-check scan and sends the TxnChecks routed to this
-            // connection. One may also have been set aside by an earlier request.
-            let time_left = self.collect_notices(deadline)? && std::time::Instant::now() < deadline;
-            while let Some(txn_id) = self.notices.txn_checks.pop_front() {
-                self.answer_txn_check(&txn_id, &mut check_transaction)?;
-                answered += 1;
-            }
-            if !time_left {
+            let in_step = self.txn_check_round(&mut check_transaction, deadline, &mut answered)?;
+            if !in_step || std::time::Instant::now() >= deadline {
                 return Ok(answered);
             }
         }
@@ -3996,10 +4068,14 @@ impl Client {
                 std::thread::sleep(REQUEST_REPLY_POLL_INTERVAL);
                 continue;
             }
+            let mut failed_ack = None;
             for m in &batch.messages {
                 // Ack every delivered inbox record to advance this ephemeral group's cursor; the ack
-                // is per-group, so it never affects another requester's independent inbox group.
-                self.ack_if_possible(m)?;
+                // is per-group, so it never affects another requester's independent inbox group. The
+                // replies in hand count even if an ack fails, or the caller would ask again.
+                if failed_ack.is_none() {
+                    failed_ack = self.ack_if_possible(m).err();
+                }
                 if request_reply::correlation_id_from_headers(&m.headers) == Some(corr) {
                     replies.push(Reply {
                         payload: m.payload.clone(),
@@ -4011,6 +4087,9 @@ impl Client {
                 }
                 // A record for a DIFFERENT correlation id (another request's reply, or junk) is
                 // ignored — the correlation-id match is the demultiplexer.
+            }
+            if let Some(e) = failed_ack {
+                return Err(e);
             }
         }
 
@@ -4183,7 +4262,7 @@ impl Client {
         })
     }
 
-    /// [`Client::call`] for a verb whose reply is a `PubAck` carrying an offset.
+    /// [`Client::call`] for a verb that is answered like a produce, with an offset.
     fn call_offset(
         &mut self,
         request: FrameType,
@@ -4191,9 +4270,11 @@ impl Client {
         malformed: &'static str,
     ) -> Result<u64, ClientError> {
         self.call(request, body, |ty, body| match ty {
-            FrameType::PubAck => decode_pub_ack(body)
+            // A duplicate is stored already, at the offset in the reply.
+            FrameType::PubAck | FrameType::PubAckDuplicate => decode_pub_ack(body)
                 .map(|ack| ack.offset)
                 .map_err(|_| ClientError::BadResponse(malformed)),
+            FrameType::NotLeader => Err(not_leader_error(body)),
             other => Err(ClientError::Unexpected(other)),
         })
     }
@@ -4931,8 +5012,9 @@ mod tests {
     use ironbus_core::lease::LeaseConfig;
     use ironbus_proto::message::{
         decode_connect, decode_pub, encode_dead_letter, encode_deliver, encode_info,
-        encode_pub_ack, pub_ack_level, DeadLetterBody, DeliverBody, InfoBody, PubAckBody, PubDedup,
-        DEAD_LETTER_MAX_DELIVER, PUB_FLAG_FIRE_AND_FORGET,
+        encode_produce_confirm, encode_pub_ack, pub_ack_level, DeadLetterBody, DeliverBody,
+        InfoBody, ProduceConfirmBody, PubAckBody, PubDedup, DEAD_LETTER_MAX_DELIVER,
+        PUB_FLAG_FIRE_AND_FORGET,
     };
     use ironbus_server::actor::{spawn_actor, DEFAULT_CHANNEL_BOUND};
     use ironbus_server::clock::SystemClock;
@@ -5424,6 +5506,40 @@ toYtkjmdU2eQ2pK/3gM=
             buf.is_empty(),
             "the frame drained cleanly, nothing left over"
         );
+    }
+
+    #[test]
+    fn notices_nobody_asks_for_stay_bounded() {
+        let mut notices = Notices::default();
+        for n in 0..=MAX_NOTICES as u64 {
+            let mut confirm = Vec::new();
+            encode_produce_confirm(
+                &ProduceConfirmBody {
+                    offset: n,
+                    status: produce_confirm_status::CONSUMED,
+                },
+                &mut confirm,
+            );
+            let mut check = Vec::new();
+            let id = n.to_le_bytes();
+            encode_txn_resolve(&TxnResolveBody { txn_id: &id }, &mut check).unwrap();
+            // The broker repeats a question until it is answered.
+            for (ty, body) in [
+                (FrameType::ProduceConfirm, &confirm),
+                (FrameType::TxnCheck, &check),
+                (FrameType::TxnCheck, &check),
+            ] {
+                assert!(notices.set_aside(ty, body).unwrap());
+            }
+        }
+        // The oldest confirmation makes room for the newest. A question that does not fit is dropped,
+        // since the broker asks again.
+        let newest = MAX_NOTICES as u64;
+        assert_eq!(notices.take_confirm(0), None);
+        assert_eq!(notices.take_confirm(newest), Some(ConfirmOutcome::Consumed));
+        assert_eq!(notices.confirms.len(), MAX_NOTICES - 1);
+        let kept: Vec<_> = (0..newest).map(|n| n.to_le_bytes().to_vec()).collect();
+        assert_eq!(notices.txn_checks, kept);
     }
 
     #[test]

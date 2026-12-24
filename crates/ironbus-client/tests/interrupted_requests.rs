@@ -9,11 +9,13 @@ use ironbus_client::proto::{AckLevel, PubBody};
 use ironbus_client::{
     Client, ClientConfig, ClientError, ConfirmOutcome, StreamConsumerConfig, TxnDecision, TxnId,
 };
+use ironbus_core::request_reply;
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
 use ironbus_proto::message::{
-    decode_stream_fetch, decode_txn_check_result, encode_deliver, encode_info,
-    encode_produce_confirm, encode_pub_ack, encode_txn_resolve, produce_confirm_status,
-    DeliverBody, InfoBody, ProduceConfirmBody, PubAckBody, TxnCheckDecision, TxnResolveBody,
+    decode_pub, decode_pub_subject, decode_stream_fetch, decode_txn_check_result, encode_deliver,
+    encode_info, encode_not_leader, encode_produce_confirm, encode_pub_ack, encode_txn_resolve,
+    produce_confirm_status, DeliverBody, InfoBody, NotLeaderBody, ProduceConfirmBody, PubAckBody,
+    TxnCheckDecision, TxnResolveBody,
 };
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -95,13 +97,22 @@ fn broker(script: impl FnOnce(Peer) + Send + 'static) -> SocketAddr {
     addr
 }
 
-/// Connects with every capability on, and a read timeout short enough to test.
+/// Connects with every capability on, and timeouts that even a very busy machine does not run into.
 fn connect(addr: SocketAddr) -> Client {
+    connect_with_timeout(addr, Duration::from_secs(30))
+}
+
+/// Connects for a test that waits for a timeout. The handshake has to finish within it, too.
+fn connect_impatient(addr: SocketAddr) -> Client {
+    connect_with_timeout(addr, Duration::from_millis(500))
+}
+
+fn connect_with_timeout(addr: SocketAddr, timeout: Duration) -> Client {
     Client::connect_with(
         addr,
         &ClientConfig {
-            read_timeout: Some(Duration::from_millis(100)),
-            write_timeout: Some(Duration::from_millis(100)),
+            read_timeout: Some(timeout),
+            write_timeout: Some(timeout),
             understands_streams: true,
             understands_streaming: true,
             request_ephemeral_groups: true,
@@ -149,6 +160,24 @@ fn pong() -> (FrameType, Vec<u8>) {
 
 fn flow_end() -> (FrameType, Vec<u8>) {
     (FrameType::FlowEnd, 0u32.to_le_bytes().to_vec())
+}
+
+fn deliver(offset: u64, flags: u8, headers: &[u8], payload: &[u8]) -> (FrameType, Vec<u8>) {
+    let mut body = Vec::new();
+    encode_deliver(
+        &DeliverBody {
+            offset,
+            generation: 1,
+            flags,
+            timestamp_ms: 0,
+            key: b"",
+            headers,
+            payload,
+        },
+        &mut body,
+    )
+    .unwrap();
+    (FrameType::Deliver, body)
 }
 
 type Request = fn(&mut Client) -> Result<(), ClientError>;
@@ -253,6 +282,7 @@ const REQUESTS: &[(&str, Request)] = &[
 /// Runs `check` once for every request in [`REQUESTS`], each on its own connection to a broker that
 /// answers with `answer`.
 fn for_every_request(
+    connect: fn(SocketAddr) -> Client,
     answer: fn(FrameType) -> Vec<(FrameType, Vec<u8>)>,
     check: fn(&str, Result<(), ClientError>, &mut Client),
 ) {
@@ -280,7 +310,7 @@ fn a_late_ack_is_never_taken_for_the_next_message() {
         // The second message is never answered, so it must never look stored.
         while peer.recv().is_some() {}
     });
-    let mut client = connect(addr);
+    let mut client = connect_impatient(addr);
 
     let first = client.produce(&message(b"first"));
     assert!(matches!(first, Err(ClientError::Io(_))), "{first:?}");
@@ -294,6 +324,7 @@ fn a_late_ack_is_never_taken_for_the_next_message() {
 #[test]
 fn every_request_that_gets_no_reply_closes_the_client() {
     for_every_request(
+        connect_impatient,
         |_| Vec::new(),
         |name, result, client| {
             assert!(
@@ -313,6 +344,7 @@ fn every_request_that_gets_no_reply_closes_the_client() {
 #[test]
 fn every_request_that_gets_a_senseless_reply_closes_the_client() {
     for_every_request(
+        connect,
         |_| vec![(FrameType::Connect, Vec::new())],
         |name, result, client| {
             assert!(
@@ -327,6 +359,7 @@ fn every_request_that_gets_a_senseless_reply_closes_the_client() {
 #[test]
 fn a_refused_request_leaves_the_client_usable() {
     for_every_request(
+        connect,
         |ty| match ty {
             FrameType::Ping => vec![pong()],
             _ => vec![(FrameType::Err, b"refused".to_vec())],
@@ -351,7 +384,7 @@ fn a_request_cut_off_while_being_sent_closes_the_client() {
         let _ = test_done.recv();
         drop(peer);
     });
-    let mut client = connect(addr);
+    let mut client = connect_impatient(addr);
     let result = client.produce(&message(&vec![0; 12 << 20]));
     assert!(matches!(result, Err(ClientError::Io(_))), "{result:?}");
     assert!(client.is_closed());
@@ -378,6 +411,123 @@ fn a_fire_and_forget_publish_owes_no_reply() {
     producer.flush().unwrap();
     drop(producer);
     client.ping().unwrap();
+}
+
+#[test]
+fn a_fire_and_forget_publish_does_not_hide_an_interrupted_request() {
+    let addr = broker(|mut peer| while peer.recv().is_some() {});
+    let mut client = connect_impatient(addr);
+    assert!(client.produce(&message(b"m")).is_err());
+
+    // It owes no reply itself, but the broker still owes the one before.
+    let mut producer = client.fire_and_forget_producer();
+    producer.send(&message(b"m")).unwrap();
+    let flushed = producer.flush();
+    assert!(matches!(flushed, Err(ClientError::Closed)), "{flushed:?}");
+    drop(producer);
+    let sent = client.produce_fire_and_forget(&message(b"m"));
+    assert!(matches!(sent, Err(ClientError::Closed)), "{sent:?}");
+}
+
+#[test]
+fn an_empty_stream_name_is_answered_like_a_produce() {
+    let addr = broker(|peer| {
+        let mut leader = Vec::new();
+        let leader_hint = "10.0.0.2:7000";
+        encode_not_leader(&NotLeaderBody { leader_hint }, &mut leader).unwrap();
+        // The message is stored already; then this node is no longer the leader.
+        let mut answers = [
+            (FrameType::PubAckDuplicate, pub_ack(3).1),
+            (FrameType::NotLeader, leader),
+            pong(),
+        ]
+        .into_iter();
+        peer.serve(move |_, _| answers.next().into_iter().collect());
+    });
+    let mut client = connect(addr);
+    assert_eq!(client.publish_to("", &message(b"m")).unwrap(), 3);
+    match client.publish_to("", &message(b"m")) {
+        Err(ClientError::NotLeader { leader_hint }) => {
+            assert_eq!(leader_hint.as_deref(), Some("10.0.0.2:7000"));
+        }
+        other => panic!("expected a redirect to the leader, got {other:?}"),
+    }
+    client.ping().unwrap();
+}
+
+/// A broker that answers a request with `replies` replies at once, and confirms no ack: it leaves the first
+/// one to `on_ack`.
+fn broker_that_takes_no_ack(replies: u64, on_ack: fn(Peer)) -> SocketAddr {
+    broker(move |mut peer| {
+        let mut correlation = Vec::new();
+        while let Some((ty, body)) = peer.recv() {
+            match ty {
+                FrameType::PubSubject => {
+                    let request = decode_pub_subject(&body).unwrap();
+                    let headers = decode_pub(request.pub_body).unwrap().headers;
+                    let id = request_reply::correlation_id_from_headers(headers).unwrap();
+                    correlation = request_reply::encode_reply_headers(&id, b"");
+                    peer.send(&[pub_ack(0)]);
+                }
+                FrameType::Flow => {
+                    let mut frames: Vec<_> = (0..replies)
+                        .map(|offset| deliver(offset, 0, &correlation, b"done"))
+                        .collect();
+                    frames.push(flow_end());
+                    peer.send(&frames);
+                }
+                FrameType::Ack => return on_ack(peer),
+                _ => peer.send(&[(FrameType::Ok, Vec::new())]),
+            }
+        }
+    })
+}
+
+#[test]
+fn a_reply_that_has_arrived_counts_even_if_an_ack_fails() {
+    let wait = Duration::from_secs(30);
+
+    let mut client = connect(broker_that_takes_no_ack(1, drop));
+    let reply = client.request("a.b", b"m", wait);
+    assert_eq!(reply.unwrap().payload, b"done");
+    assert!(client.is_closed());
+
+    let mut client = connect(broker_that_takes_no_ack(3, drop));
+    let replies = client.request_many("a.b", b"m", 3, wait).unwrap();
+    assert_eq!(replies.len(), 3);
+    assert!(client.is_closed());
+
+    // Another reply is wanted, and it can no longer arrive. The error is the one that made it so.
+    let silent = |mut peer: Peer| while peer.recv().is_some() {};
+    let mut client = connect_impatient(broker_that_takes_no_ack(2, silent));
+    let replies = client.request_many("a.b", b"m", 3, wait);
+    assert!(matches!(replies, Err(ClientError::Io(_))), "{replies:?}");
+}
+
+#[test]
+fn a_responder_answers_no_further_request_once_the_connection_is_lost() {
+    let addr = broker(|mut peer| {
+        let headers = request_reply::encode_request_headers(b"reply.to", &[7; 16], b"");
+        while let Some((ty, _)) = peer.recv() {
+            match ty {
+                FrameType::Flow => {
+                    let requests = [0, 1].map(|offset| deliver(offset, 0, &headers, b"work"));
+                    peer.send(&[&requests[..], &[flow_end()]].concat());
+                }
+                FrameType::PubSubject => peer.send(&[pub_ack(0)]),
+                // Hangs up instead of confirming that the first request is done.
+                _ => return,
+            }
+        }
+    });
+    let mut client = connect(addr);
+    let mut handled = 0;
+    let served = client.serve_requests(2, Duration::from_secs(30), |_| {
+        handled += 1;
+        b"done".to_vec()
+    });
+    assert!(served.is_err(), "{served:?}");
+    assert_eq!(handled, 1);
 }
 
 #[test]
@@ -487,15 +637,15 @@ fn a_confirmation_wait_outlasts_a_slow_broker_but_not_its_deadline() {
         peer.send(&[pub_ack(7)]);
         // Longer than the client's read timeout, well within its deadline.
         peer.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(1250));
         peer.send(&[pong(), consumed(7)]);
         peer.recv().unwrap();
         peer.send(&[pub_ack(8)]);
         // From here on, silent.
         while peer.recv().is_some() {}
     });
-    let mut client = connect(addr);
-    let slow = client.produce_confirmed(&message(b"m"), Duration::from_secs(5));
+    let mut client = connect_impatient(addr);
+    let slow = client.produce_confirmed(&message(b"m"), Duration::from_secs(30));
     assert_eq!(slow.unwrap().outcome, ConfirmOutcome::Consumed);
 
     // The message is stored, so the caller must learn that, not get an error it would retry on.
@@ -544,6 +694,165 @@ fn the_transaction_listener_leaves_no_reply_behind() {
 }
 
 #[test]
+fn a_transaction_check_does_not_wait_for_the_reply_to_the_answer_before_it() {
+    // The broker gives a check only a few tries, so it must not wait its turn in the client.
+    let addr = broker(|mut peer| {
+        assert_eq!(peer.recv().unwrap().0, FrameType::Ping);
+        peer.send(&[pong(), txn_check(b"a"), txn_check(b"b"), txn_check(b"c")]);
+        for _ in 0..3 {
+            assert_eq!(peer.recv().unwrap().0, FrameType::TxnCheckResult);
+        }
+        peer.send(&vec![(FrameType::Ok, Vec::new()); 3]);
+        peer.serve(|_, _| vec![pong()]);
+    });
+    let mut client = connect(addr);
+    let answered = client.run_transaction_listener(|_| TxnDecision::Commit, Duration::ZERO);
+    assert_eq!(answered.unwrap(), 3);
+    client.ping().unwrap();
+}
+
+#[test]
+fn a_slow_decision_does_not_hold_back_the_answer_before_it() {
+    // The broker hangs up on a client that it does not hear from for a while.
+    let (arrived, first_answer) = mpsc::channel();
+    let addr = broker(move |mut peer| {
+        assert_eq!(peer.recv().unwrap().0, FrameType::Ping);
+        peer.send(&[pong(), txn_check(b"slow"), txn_check(b"next")]);
+        assert_eq!(peer.recv().unwrap().0, FrameType::TxnCheckResult);
+        arrived.send(()).unwrap();
+        assert_eq!(peer.recv().unwrap().0, FrameType::TxnCheckResult);
+        peer.send(&vec![(FrameType::Ok, Vec::new()); 2]);
+        while peer.recv().is_some() {}
+    });
+    let mut client = connect(addr);
+    let answered = client.run_transaction_listener(
+        |id| {
+            if id == b"slow" {
+                std::thread::sleep(Duration::from_millis(200));
+            } else {
+                let first_answer = first_answer.recv_timeout(Duration::from_secs(20));
+                first_answer.expect("the first answer was held back");
+            }
+            TxnDecision::Commit
+        },
+        Duration::ZERO,
+    );
+    assert_eq!(answered.unwrap(), 2);
+}
+
+#[test]
+fn the_transaction_listener_stops_at_its_deadline() {
+    // Every answer brings another check.
+    let addr = broker(|peer| {
+        let mut asked = 0;
+        peer.serve(move |ty, _| {
+            asked += 1;
+            let reply = match ty {
+                FrameType::Ping => pong(),
+                FrameType::TxnCheckResult => (FrameType::Ok, Vec::new()),
+                other => panic!("unexpected request {other:?}"),
+            };
+            vec![reply, txn_check(format!("t{asked}").as_bytes())]
+        });
+    });
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut client = connect(addr);
+        let answered =
+            client.run_transaction_listener(|_| TxnDecision::Commit, Duration::from_millis(50));
+        done.send((answered.unwrap(), client.ping().is_ok()))
+    });
+    let (answered, in_step) = finished
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the listener went on after its deadline");
+    assert!(answered > 0);
+    assert!(in_step);
+}
+
+#[test]
+fn a_refused_answer_ends_the_transaction_listener_and_leaves_no_reply_behind() {
+    let addr = broker(|peer| {
+        let mut pings = 0;
+        peer.serve(move |ty, body| match ty {
+            FrameType::Ping => {
+                pings += 1;
+                if pings == 1 {
+                    vec![pong(), txn_check(b"late"), txn_check(b"fine")]
+                } else {
+                    vec![pong()]
+                }
+            }
+            FrameType::TxnCheckResult => {
+                let answer = decode_txn_check_result(body).unwrap();
+                if answer.txn_id == b"late" {
+                    let refusal = (FrameType::Err, b"already rolled back".to_vec());
+                    vec![refusal, txn_check(b"next")]
+                } else {
+                    vec![(FrameType::Ok, Vec::new())]
+                }
+            }
+            FrameType::Pub => vec![pub_ack(7)],
+            other => panic!("unexpected request {other:?}"),
+        });
+    });
+    let mut client = connect(addr);
+    let mut asked = Vec::new();
+    let mut commit = |id: &[u8]| {
+        asked.push(id.to_vec());
+        TxnDecision::Commit
+    };
+    let refused = client.run_transaction_listener(&mut commit, Duration::from_secs(30));
+    assert!(
+        matches!(refused, Err(ClientError::Server(_))),
+        "{refused:?}"
+    );
+    assert_eq!(client.produce(&message(b"m")).unwrap(), 7);
+    // The check that came with the refusal was kept.
+    let answered = client.run_transaction_listener(&mut commit, Duration::ZERO);
+    assert_eq!(answered.unwrap(), 1);
+    assert_eq!(asked, [&b"late"[..], b"fine", b"next"]);
+}
+
+#[test]
+fn the_transaction_listener_takes_every_reply_in_its_turn() {
+    let ok = || (FrameType::Ok, Vec::new());
+    // The replies to the ping and to the first answer, one of which cannot be right.
+    for [first, second] in [[ok(), ok()], [pong(), pong()]] {
+        let addr = broker(move |mut peer| {
+            peer.recv().unwrap();
+            peer.send(&[first, txn_check(b"a")]);
+            if peer.recv().is_some() {
+                peer.send(&[second]);
+            }
+        });
+        let mut client = connect(addr);
+        let answered = client.run_transaction_listener(|_| TxnDecision::Commit, Duration::ZERO);
+        assert!(
+            matches!(answered, Err(ClientError::Unexpected(_))),
+            "{answered:?}"
+        );
+        assert!(client.is_closed());
+    }
+}
+
+#[test]
+fn the_transaction_listener_decides_nothing_once_the_client_is_closed() {
+    let addr = broker(|mut peer| {
+        peer.recv().unwrap();
+        peer.send(&[pong(), txn_check(b"kept")]);
+        while peer.recv().is_some() {}
+    });
+    let mut client = connect_impatient(addr);
+    client.ping().unwrap();
+    let answered = client.run_transaction_listener(
+        |_| panic!("the answer could not be sent"),
+        Duration::from_millis(50),
+    );
+    assert_eq!(answered.unwrap(), 0);
+    assert!(client.is_closed(), "the broker still owes a Pong");
+}
+
+#[test]
 fn a_transaction_check_met_by_another_request_is_answered_later() {
     let addr = broker(|peer| {
         let mut pings = 0;
@@ -578,30 +887,34 @@ fn a_transaction_check_met_by_another_request_is_answered_later() {
 }
 
 #[test]
+fn a_read_ahead_that_cannot_be_discarded_closes_the_client() {
+    let addr = broker(|mut peer| {
+        peer.recv().unwrap();
+        peer.send(&[deliver(0, 0, b"", b"m"), flow_end()]);
+        // Answers the read-ahead only once the client has sent another request.
+        peer.recv().unwrap();
+        if peer.recv().is_some() {
+            peer.send(&[deliver(1, 0, b"", b"m"), flow_end()]);
+        }
+        while peer.recv().is_some() {}
+    });
+    let mut client = connect_impatient(addr);
+    let batch = client.streaming_consumer("g").next_batch().unwrap();
+    assert_eq!(batch.messages.len(), 1);
+    let next = client.stream_fetch(100, 8, 0);
+    assert!(matches!(next, Err(ClientError::Io(_))), "{next:?}");
+    assert!(client.is_closed());
+}
+
+#[test]
 fn dropping_a_streaming_consumer_leaves_the_client_in_step() {
     // Serves two records per window from an endless stream, so there is always a read-ahead in flight.
     let addr = broker(|peer| {
         peer.serve(|ty, body| match ty {
             FrameType::StreamFetch => {
                 let start = decode_stream_fetch(body).unwrap().start_offset;
-                let deliver = |offset| {
-                    let mut body = Vec::new();
-                    encode_deliver(
-                        &DeliverBody {
-                            offset,
-                            generation: 0,
-                            flags: 0,
-                            timestamp_ms: 0,
-                            key: b"",
-                            headers: b"",
-                            payload: b"m",
-                        },
-                        &mut body,
-                    )
-                    .unwrap();
-                    (FrameType::Deliver, body)
-                };
-                vec![deliver(start), deliver(start + 1), flow_end()]
+                let record = |offset| deliver(offset, 0, b"", b"m");
+                vec![record(start), record(start + 1), flow_end()]
             }
             FrameType::Ping => vec![pong()],
             other => panic!("unexpected request {other:?}"),
