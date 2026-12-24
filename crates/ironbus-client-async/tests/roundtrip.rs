@@ -8,7 +8,9 @@
 //! This proves the async client speaks the same wire as the broker, end to end.
 
 use ironbus_client_async::proto::{ConsumeTier, PubBody};
-use ironbus_client_async::{AsyncClient, ClientConfig, ProgressOutcome, StreamConsumerConfig};
+use ironbus_client_async::{
+    AsyncClient, ClientConfig, ClientError, ProgressOutcome, StreamConsumerConfig,
+};
 use ironbus_core::clock::Clock;
 use ironbus_core::delivery::DeliveryConfig;
 use ironbus_core::lease::LeaseConfig;
@@ -20,9 +22,11 @@ use ironbus_server::engine::{
 use ironbus_server::server::serve;
 use ironbus_storage::fs::InMemoryFs;
 use ironbus_storage::log::LogConfig;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::thread::JoinHandle;
 
 /// Opens the in-memory test engine shared by the plaintext and (feature-gated) TLS broker helpers: an
@@ -782,4 +786,52 @@ toYtkjmdU2eQ2pK/3gM=
         drop(client);
         let _ = handle.join();
     }
+}
+
+/// A produce whose future is dropped part-way must not have its ack credited to the next message (#819):
+/// the client closes, and a new connection carries on.
+#[tokio::test]
+async fn a_cancelled_produce_is_never_credited_to_the_next_message_against_a_real_server() {
+    let (addr, shutdown, handle) = start_server();
+    let message = |payload: &'static [u8]| PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload,
+    };
+
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    // Polling once sends the message, and its ack is normally still on the way when the call is dropped.
+    // The broker can win that race, so repeat until a call really is cut off.
+    let first = message(b"first");
+    loop {
+        let mut produce = std::pin::pin!(c.produce(&first));
+        let polled_once = std::future::poll_fn(|cx| Poll::Ready(produce.as_mut().poll(cx))).await;
+        if polled_once.is_pending() {
+            break;
+        }
+    }
+    let next = c.produce(&message(b"second")).await;
+    assert!(matches!(next, Err(ClientError::Closed)), "{next:?}");
+    drop(c);
+
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    let offset = c.produce(&message(b"second")).await.unwrap();
+    let stored = loop {
+        let messages = c.fetch(10).await.unwrap().messages;
+        for m in &messages {
+            c.ack(m.offset, m.generation).await.unwrap();
+        }
+        if let Some(m) = messages.into_iter().find(|m| m.offset == offset) {
+            break m.payload;
+        }
+    };
+    assert_eq!(stored, b"second");
+
+    drop(c);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
 }
