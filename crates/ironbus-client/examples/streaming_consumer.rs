@@ -88,8 +88,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stream = consumer.streaming_consumer("example-stream-reader");
 
     let mut total = 0u64;
-    // Pull windows until the stream drains to its durable head (an EMPTY window). Each `next_batch`
-    // advances the cursor and periodically commits it; we never ack individual records.
+    // Pull windows until the stream drains to its durable head (an EMPTY window). Asking for the next one
+    // says that the previous ones are processed, and `next_batch` periodically commits those; we never
+    // ack individual records.
     loop {
         let batch = stream.next_batch()?;
 

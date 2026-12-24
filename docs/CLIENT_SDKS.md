@@ -175,12 +175,16 @@ client.subscribe("replay")?;                 // marks the group streaming
 
 let mut stream = client.streaming_consumer("replay");
 loop {
-    let batch = stream.next_batch()?;        // advances + periodically commits the cursor
+    let batch = stream.next_batch()?;        // periodically commits the batches BEFORE this one
     if batch.is_empty() { break; }
     for m in &batch.messages { /* ... process ... */ }
 }
-let committed = stream.finish()?;            // flush the final commit
+let committed = stream.finish()?;            // commits the last batch too
 ```
+
+Asking for the next batch says that the previous ones are processed, so a crash
+redelivers the batch in hand and never skips it. If processing a batch fails, drop the
+consumer instead of calling `finish`.
 
 The Go SDK's MVP is work-group consume only; Tier-S is a tracked follow-up.
 
