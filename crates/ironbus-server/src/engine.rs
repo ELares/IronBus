@@ -17,6 +17,7 @@
 //! committed cursor (the max-ack-pending bound), so in-flight work never grows unbounded.
 
 use crate::metrics::LatencyHistogram;
+use crate::obs::Throttle;
 use crate::registry::MetricRegistry;
 use ironbus_core::attempt::{
     decode_attempt_snapshot, encode_attempt_snapshot, ATTEMPT_SNAPSHOT_MIN_LEN,
@@ -1699,6 +1700,14 @@ pub(crate) fn observe_checkpoint_damage(
         );
     }
     state.into_option()
+}
+
+/// One throttle for each kind of log line that can repeat with every message.
+#[derive(Debug, Default)]
+struct LogThrottles {
+    refused: Throttle,
+    force_reaped: Throttle,
+    truncated: Throttle,
 }
 
 /// The durable counters-snapshot format version (#98). A future field addition bumps this only if
@@ -4210,6 +4219,7 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// group names, so NO group is EVER excluded from the reap floor — a single-tenant consumer group
     /// named `b/g` on a stream `a/orders` keeps its full #566 consumer-safe protection (no silent loss).
     cross_tenant_sharing_active: bool,
+    log_throttles: LogThrottles,
     /// The opt-in effectively-once dedup registry (#3, #33): the per-producer bounded windows of
     /// `(msg_id -> offset)`. Empty until a producer opts in by sending a `msg_id`, so a broker no
     /// producer dedups against costs nothing here. Consulted on the produce path (the actor thread,
@@ -5090,6 +5100,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // Cross-tenant sharing is OFF until the serve path wires a non-empty SharingRegistry
             // (#1170): a single-tenant broker never excludes a group from the reap floor.
             cross_tenant_sharing_active: false,
+            log_throttles: LogThrottles::default(),
             // The opt-in dedup registry (#33), sized by the configured window. Empty until a
             // producer opts in by sending a `msg_id`, so it costs nothing for a no-dedup workload.
             dedup: ironbus_core::dedup::DedupRegistry::new(config.dedup),
@@ -7436,15 +7447,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 g.cursor = AckCursor::resume(Offset::new(earliest));
                 g.leases = LeaseTable::new(lease_config);
             }
-            let skipped = earliest - committed;
-            self.counters.truncations = self.counters.truncations.saturating_add(1);
-            self.counters.truncated_records =
-                self.counters.truncated_records.saturating_add(skipped);
-            self.counters.last_skip_offset = self.counters.last_skip_offset.max(earliest);
-            return Ok(Poll::Truncated {
-                earliest_retained: Offset::new(earliest),
-                skipped,
-            });
+            return Ok(self.truncated(id.name(), group, committed, earliest));
         }
         // The delivery window: at most `max_in_flight` offsets above the committed cursor, never past
         // the partition's durable end.
@@ -9140,22 +9143,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 .map_or(0, |log| log.earliest_offset().get())
         };
         if committed < earliest {
-            let skipped = earliest - committed;
             let lease_config = self.lease_config;
             if let Some(g) = self.named_group_mut(id, group) {
                 g.cursor = AckCursor::resume(Offset::new(earliest));
                 g.leases = LeaseTable::new(lease_config);
             }
-            // Count the skip the moment it is surfaced (#96): one truncation event spanning `skipped`
-            // records, never silent — the same counters the default below-earliest path bumps.
-            self.counters.truncations = self.counters.truncations.saturating_add(1);
-            self.counters.truncated_records =
-                self.counters.truncated_records.saturating_add(skipped);
-            self.counters.last_skip_offset = self.counters.last_skip_offset.max(earliest);
-            return Ok(Poll::Truncated {
-                earliest_retained: Offset::new(earliest),
-                skipped,
-            });
+            return Ok(self.truncated(id.name(), group, committed, earliest));
         }
         // The group's subject pattern, PARSED once (the clone above is a short pattern string, once per
         // poll). `None` (unfiltered) leaves the scan byte-for-byte the historical named path.
@@ -10515,6 +10508,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                     // sojourn-independent backstop signal. (`produce_rejected` keeps its own historical
                     // meaning; this is additive observability, not a behavior change.)
                     self.record_backstop_shed();
+                    self.log_refused(&e);
                 }
                 return Err(EngineError::Storage(e));
             }
@@ -10860,6 +10854,43 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.backpressure.codel_backstop_shed =
                 self.backpressure.codel_backstop_shed.saturating_add(1);
             self.backpressure.retry_budget.record_shed(now);
+        }
+        self.log_refused(&"the log is at its size limit");
+    }
+
+    /// Logs that new messages are being refused.
+    fn log_refused(&mut self, reason: &dyn std::fmt::Display) {
+        if let Some(held_back) = self.log_throttles.refused.admit(self.log.now_monotonic()) {
+            tracing::warn!(%reason, held_back, "refusing new messages");
+        }
+    }
+
+    /// Accounts for messages that were deleted before `group` read them, and builds the notice that
+    /// tells its consumer (#84). The caller has moved the group up to `earliest`, so this happens once
+    /// per gap.
+    fn truncated(&mut self, stream: &str, group: &str, committed: u64, earliest: u64) -> Poll {
+        let skipped = earliest.saturating_sub(committed);
+        self.counters.truncations = self.counters.truncations.saturating_add(1);
+        self.counters.truncated_records = self.counters.truncated_records.saturating_add(skipped);
+        // The consumer's contribution to the skip watermark (#307). A replay cannot derive it, so only
+        // the counters snapshot restores it after a crash.
+        self.counters.last_skip_offset = self.counters.last_skip_offset.max(earliest);
+        // A group at 0 is most likely new, and starts where the log starts.
+        if committed > 0 {
+            let now = self.log.now_monotonic();
+            if let Some(held_back) = self.log_throttles.truncated.admit(now) {
+                tracing::warn!(
+                    stream,
+                    group,
+                    skipped,
+                    held_back,
+                    "messages were deleted before a consumer group read them"
+                );
+            }
+        }
+        Poll::Truncated {
+            earliest_retained: Offset::new(earliest),
+            skipped,
         }
     }
 
@@ -11296,8 +11327,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// ever be staged ([`Engine::begin_async_commit`] errors), and no ack is ever released past
     /// the failed barrier. Idempotent.
     #[must_use]
-    pub fn fail_async_commit(&mut self) -> EngineError {
-        self.log.freeze_after_external_sync_failure();
+    pub fn fail_async_commit(&mut self, cause: &dyn std::fmt::Display) -> EngineError {
+        self.log.freeze_after_external_sync_failure(cause);
         EngineError::Storage(StorageError::WriterFrozen)
     }
 
@@ -11543,6 +11574,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                         self.counters.segments_force_reaped =
                             self.counters.segments_force_reaped.saturating_add(1);
                         forced_this_pass = true;
+                        let now = self.log.now_monotonic();
+                        if let Some(held_back) = self.log_throttles.force_reaped.admit(now) {
+                            tracing::warn!(
+                                oldest_kept = self.log.earliest_offset().get(),
+                                held_back,
+                                "deleted the oldest messages to make room, whether or not they were read"
+                            );
+                        }
                         // The Level-2 force-reap terminal (#497): the forced drop-oldest just deleted
                         // the oldest sealed segment out from under any slow consumer, so a record
                         // below the NEW earliest-retained offset can never be consumed (acked) by the
@@ -12168,27 +12207,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // records) and surface the truncation ONCE. After the reset `committed == earliest`, so a
         // subsequent poll is no longer below earliest and never re-truncates the same gap.
         if committed < earliest {
-            let skipped = earliest - committed;
             g.cursor = AckCursor::resume(Offset::new(earliest));
             g.leases = LeaseTable::new(lease_config);
-            // Count the skip the moment it is surfaced (#96): a consumer losing this span must never
-            // be silent. One truncation event, spanning `skipped` records.
-            self.counters.truncations = self.counters.truncations.saturating_add(1);
-            self.counters.truncated_records =
-                self.counters.truncated_records.saturating_add(skipped);
-            // Raise the skip-offset watermark to the offset this consumer skipped up to (#307): the
-            // CONSUMER-TRUNCATION contribution to the high-water mark. This runtime increment is not
-            // replay-derivable, so it keeps #306's snapshot-only lower bound; the recovery-head
-            // contribution is what `reconcile_skip_loss_counters` restores across a crash.
-            self.counters.last_skip_offset = self.counters.last_skip_offset.max(earliest);
             // The reset advanced this group's committed cursor UP to `earliest`, so push the new
             // floor to the lag registry (#97), keeping the consumer-lag series correct after a
             // below-earliest truncation (the `g` borrow has ended).
             self.sync_consumer_lag(group, earliest);
-            return Ok(Poll::Truncated {
-                earliest_retained: Offset::new(earliest),
-                skipped,
-            });
+            return Ok(self.truncated("", group, committed, earliest));
         }
         let flushed = self.log.flushed_offset().get();
         // The delivery window: at most `max_in_flight` offsets above the committed cursor,
@@ -13454,27 +13479,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // oldest retained record and surface the truncation once. The router's in-flight key map is
         // also cleared, since the leases it referenced are gone.
         if committed < earliest {
-            let skipped = earliest - committed;
             g.cursor = AckCursor::resume(Offset::new(earliest));
             g.leases = LeaseTable::new(lease_config);
             if let Some(router) = g.router.as_mut() {
                 router.retain_above(Offset::new(earliest));
             }
-            // The same skip count as the plain-competing path (#96): one event, `skipped` records.
-            self.counters.truncations = self.counters.truncations.saturating_add(1);
-            self.counters.truncated_records =
-                self.counters.truncated_records.saturating_add(skipped);
-            // Raise the skip-offset watermark to the offset this consumer skipped up to (#307), the
-            // same CONSUMER-TRUNCATION contribution the plain-competing path maintains (snapshot-only,
-            // not replay-derivable; the recovery-head contribution is restored on reconcile).
-            self.counters.last_skip_offset = self.counters.last_skip_offset.max(earliest);
             // The reset advanced this group's committed cursor UP to `earliest`, so push the new
             // floor to the lag registry (#97), keeping the consumer-lag series correct (#84).
             self.sync_consumer_lag(group, earliest);
-            return Ok(Poll::Truncated {
-                earliest_retained: Offset::new(earliest),
-                skipped,
-            });
+            return Ok(self.truncated("", group, committed, earliest));
         }
         // Prune any in-flight key entry strictly below the committed cursor: only an offset below
         // it is acked, so its key is no longer busy (the entry at off == committed is not yet acked
@@ -16190,6 +16203,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.log.is_writable()
     }
 
+    /// Why the broker refuses writes, once a failed disk operation has frozen its writer.
+    #[must_use]
+    pub fn freeze_reason(&self) -> Option<&str> {
+        self.log.freeze_reason()
+    }
+
     /// The number of segments the durable log currently holds (sealed predecessors plus the one
     /// active segment). A read-only operational gauge for the introspection endpoint (#99): it
     /// falls as retention or a forced reap reclaims old segments.
@@ -16611,7 +16630,7 @@ mod tests {
         .unwrap();
         // The barrier failed on the flusher: the engine freezes the writer and hands back the
         // fatal error for the reply fan-out.
-        let err = e.fail_async_commit();
+        let err = e.fail_async_commit(&"injected");
         assert!(
             err.is_fatal(),
             "a failed external barrier is the fatal class"
@@ -16624,7 +16643,7 @@ mod tests {
         // must use `begin_async_commit`'s Err, never this predicate alone.
         assert!(!e.has_unsynced_records());
         // Idempotent.
-        let again = e.fail_async_commit();
+        let again = e.fail_async_commit(&"injected again");
         assert!(again.is_fatal());
     }
 
@@ -21276,6 +21295,84 @@ mod tests {
         let mut probe = open(config(10, 5));
         produce(&mut probe, &[0xab; 16]);
         probe.durable_record_bytes()
+    }
+
+    /// Runs `f` and returns what it logged, one JSON object per line.
+    fn logged(f: impl FnOnce()) -> Vec<String> {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(line);
+                Ok(line.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        text.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn deleting_unread_messages_is_logged_once_for_the_deletion_and_once_for_the_group() {
+        let one = one_record_bytes();
+        let events = logged(|| {
+            let mut e = open(config_disk_full(4 * one, DiskFullPolicy::DropOldest));
+            produce(&mut e, &[0xab; 16]);
+            let Poll::Message(first) = e.poll_in("slow", 0).unwrap() else {
+                panic!("the first message is there");
+            };
+            assert_eq!(e.ack_in("slow", &first.token), AckResult::Acked);
+            for _ in 0..20 {
+                produce(&mut e, &[0xab; 16]);
+            }
+            assert!(e.counters().segments_force_reaped > 1);
+            // A group that starts now has missed nothing.
+            assert!(matches!(e.poll_in("new", 0), Ok(Poll::Truncated { .. })));
+            assert!(matches!(e.poll_in("slow", 0), Ok(Poll::Truncated { .. })));
+        });
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(
+            events[0].contains("deleted the oldest messages"),
+            "{events:?}"
+        );
+        assert!(
+            events[1].contains("before a consumer group read them"),
+            "{events:?}"
+        );
+        assert!(events[1].contains(r#""group":"slow""#), "{events:?}");
+    }
+
+    #[test]
+    fn refused_messages_are_logged_once_in_a_while() {
+        let one = one_record_bytes();
+        let events = logged(|| {
+            let mut e = open(config_disk_full(2 * one, DiskFullPolicy::DropNew));
+            for _ in 0..10 {
+                let _ = e.produce(&Append {
+                    timestamp_ms: 0,
+                    flags: RecordFlags::EMPTY,
+                    key: b"",
+                    headers: b"",
+                    payload: &[0xab; 16],
+                });
+            }
+            assert!(e.counters().produce_rejected > 1);
+            e.record_fast_reject_sheds(3);
+            // Nothing refused, nothing said.
+            e.record_fast_reject_sheds(0);
+        });
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].contains("refusing new messages"), "{events:?}");
+        assert!(events[0].contains("at capacity"), "{events:?}");
     }
 
     #[test]

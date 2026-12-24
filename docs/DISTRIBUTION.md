@@ -172,8 +172,8 @@ fall-back-after-N logic, not the rate limiter, governs restarts. N is `--max-fai
 The broker treats SIGINT and SIGTERM as a graceful stop: it stops accepting,
 flushes every work-group's committed cursor, and exits 0. SIGHUP is the config-reload trigger
 (#380, refs #88), the conventional daemon reload: a `systemctl reload ironbus` (SIGHUP) re-reads
-`--config` and applies the live-reloadable subset (the consumer-safe retention bounds and the
-disk-full policy) to the running broker without dropping connections; a restart-required key
+`--config` and applies the live-reloadable subset (the consumer-safe retention bounds, the
+disk-full policy and the log level) to the running broker without dropping connections; a restart-required key
 change is reported on stderr but not applied live, and a cold-key change is rejected. SIGHUP
 never stops the broker, so the `Restart=on-failure` interaction no longer applies to it: a
 `kill -HUP` reloads config and leaves the broker UP. To change a restart-required knob, edit

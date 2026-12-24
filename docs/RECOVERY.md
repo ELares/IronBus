@@ -698,11 +698,13 @@ is **terminal for the process** — `begin_async_commit` errors on a frozen writ
 can never become durable behind it, and the writer **cannot self-thaw**. Recovery is a
 **restart onto healthy storage**, not a wait.
 
-**How you learn about it (there is no freeze log line — detection is a metric + `/readyz`):**
+**How you learn about it:**
 
 - The `IronbusWriterFrozen` alert fires: `ironbus_writer_healthy == 0` (the **act-now** alert
   table under [MONITORING.md](MONITORING.md) → Alerts).
-- `/readyz` returns **503 `writer frozen`**, so a load balancer pulls the broker out of
+- The log says `writes have stopped until the broker is restarted`, and gives the failed operation
+  and the operating system's error in `reason`.
+- `/readyz` returns **503 `writer frozen: <reason>`**, so a load balancer pulls the broker out of
   rotation (`/healthz` may still be 200 if the event loop is otherwise ticking — readyz is the
   authoritative freeze signal, see [health.rs](../crates/ironbus-server/src/health.rs)).
 - In-flight and subsequent produces are **fataled/refused** with a `WriterFrozen` error; a
@@ -712,7 +714,7 @@ can never become durable behind it, and the writer **cannot self-thaw**. Recover
 
 1. **Confirm it is a freeze, then find the storage fault.** `ironbus_writer_healthy == 0` +
    `/readyz` 503 `writer frozen` is the freeze. The freeze is the SYMPTOM; the cause is under
-   the mount. Check the kernel log (`dmesg` / journal) for `EIO` / device errors, the mount
+   the mount, and the reason given says where to start. Check the kernel log (`dmesg` / journal) for `EIO` / device errors, the mount
    state (a read-only remount after an fs error is common), device health (SMART), and free
    space at the fs layer (`df` — a fatal ENOSPC differs from IronBus's own bounded disk-cap
    shedding, which does NOT freeze the writer).

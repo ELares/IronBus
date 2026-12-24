@@ -1488,6 +1488,12 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
         true
     }
 
+    /// Why the writer froze, once it has: published along with [`EngineAccess::writer_appears_healthy`]
+    /// and read the same way.
+    fn writer_freeze_reason(&self) -> Option<String> {
+        None
+    }
+
     /// Whether the append actor is still RUNNING (#922): a cheap LOCAL, non-blocking atomic read of the
     /// shared `actor_alive` flag (#949) — `true` while [`run_actor`] runs, flipped `false` by its drop
     /// guard on return OR unwind (a PANIC also clears it). The DEFAULT impl returns `true` (no actor /
@@ -1687,6 +1693,10 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
         // (#862): `/readyz` reads this instead of `engine.with(|e| e.is_healthy())`, so a hung writer
         // can never block the health server. `true` for a fresh broker that has run no batch yet.
         self.actor_watchdog.writer_healthy()
+    }
+
+    fn writer_freeze_reason(&self) -> Option<String> {
+        self.actor_watchdog.freeze_reason().map(str::to_string)
     }
 
     fn actor_alive(&self) -> bool {
@@ -1921,6 +1931,10 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
         self.primary().writer_appears_healthy()
     }
 
+    fn writer_freeze_reason(&self) -> Option<String> {
+        self.primary().writer_freeze_reason()
+    }
+
     fn actor_alive(&self) -> bool {
         self.primary().actor_alive()
     }
@@ -2086,6 +2100,13 @@ impl<F: Filesystem, C: Clock + Clone> EngineAccess<F, C> for SharedEngine<F, C> 
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (e.consumer_credit(), e.consumer_credit_bytes())
+    }
+
+    fn writer_freeze_reason(&self) -> Option<String> {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .freeze_reason()
+            .map(str::to_string)
     }
 
     fn writer_appears_healthy(&self) -> bool {
@@ -2778,10 +2799,10 @@ where
         // covering commit just ran, so `is_healthy()` now reflects a frozen writer (a fsync that RETURNED
         // an error) — and a `/readyz` probe reads this flag instead of round-tripping through the actor,
         // so it can never hang behind the writer. A cheap local read + one relaxed store, per batch.
-        watchdog.publish_writer_healthy(engine.is_healthy());
+        watchdog.publish_writer(engine.is_healthy(), engine.freeze_reason());
         // The batch committed (its fsync returned) and the queue drained: the actor returns to IDLE
         // (it blocks in `rx.recv()` next), so clear the watchdog — an idle actor is never wedged (#862).
-        // ORDER IS LOAD-BEARING: `mark_idle` is a RELEASE store that publishes the `publish_writer_healthy`
+        // ORDER IS LOAD-BEARING: `mark_idle` is a RELEASE store that publishes the `publish_writer`
         // store just above it, so a `/readyz` reader that sees the cleared wedge (Acquire) also sees the
         // frozen flag — never a transient stale-healthy 200 on a weakly-ordered arch. Do not reorder.
         watchdog.mark_idle();
@@ -2990,7 +3011,7 @@ where
         // The same #862 publish → idle RELEASE-store pairing as the legacy loop (do not reorder);
         // wedge visibility while idle-with-flight comes from the sync-inflight stamp (INV-8), not
         // the busy stamp.
-        watchdog.publish_writer_healthy(engine.is_healthy());
+        watchdog.publish_writer(engine.is_healthy(), engine.freeze_reason());
         watchdog.mark_idle();
     }
 }
@@ -3150,7 +3171,7 @@ where
                         self.reconcile_writer_freeze(engine, None);
                     }
                     Err(e) => {
-                        let _ = engine.fail_async_commit();
+                        let _ = engine.fail_async_commit(&e);
                         self.reconcile_writer_freeze(engine, Some(e));
                     }
                 }
@@ -3164,7 +3185,7 @@ where
                 // else `WriterFrozen` — batch N+1 can never become durable behind a frozen writer.
                 // `maybe_issue` can never re-arm (`begin_async_commit` errors on frozen), so a
                 // failed barrier is never retried (fsyncgate).
-                let _ = engine.fail_async_commit();
+                let _ = engine.fail_async_commit(&io_error);
                 self.reconcile_writer_freeze(
                     engine,
                     Some(EngineError::Storage(
@@ -3181,13 +3202,13 @@ where
     fn on_flusher_death(&mut self, engine: &mut Engine<F, C>) {
         self.in_flight = None;
         self.watchdog.clear_sync_inflight();
-        let _ = engine.fail_async_commit();
+        let died =
+            std::io::Error::other("the fsync flusher thread died with a barrier in flight (#1040)");
+        let _ = engine.fail_async_commit(&died);
         self.reconcile_writer_freeze(
             engine,
             Some(EngineError::Storage(
-                ironbus_storage::segment::StorageError::Io(std::io::Error::other(
-                    "the fsync flusher thread died with a barrier in flight (#1040)",
-                )),
+                ironbus_storage::segment::StorageError::Io(died),
             )),
         );
     }
@@ -3229,7 +3250,7 @@ where
         }
         self.release_ready(engine);
         fatal_fan_replies(self.parked.drain(..).map(|p| p.reply), first);
-        self.watchdog.publish_writer_healthy(false);
+        self.watchdog.publish_writer(false, engine.freeze_reason());
     }
 
     /// Stages and dispatches the covering barrier for everything appended-but-unsynced — or does
@@ -4345,6 +4366,8 @@ mod tests {
             !handle.writer_appears_healthy(),
             "the actor published the frozen writer; /readyz reads it without a round-trip (#862)"
         );
+        let reason = handle.writer_freeze_reason().unwrap();
+        assert!(reason.contains("injected"), "{reason}");
 
         // Clear the armed fault so teardown's drain does not re-trip it, then join cleanly.
         control.set_fail_sync(false);
@@ -6181,7 +6204,7 @@ mod tests {
             .send(Command::Run(Box::new(|e| {
                 // The engine-level freeze seam (what a failed in-job inline barrier leaves): the
                 // writer is dead from this instant, while B's barrier is still in the gate.
-                let _ = e.fail_async_commit();
+                let _ = e.fail_async_commit(&"injected");
             })))
             .unwrap();
         release2.send(()).unwrap();

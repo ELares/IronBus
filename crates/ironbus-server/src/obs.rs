@@ -3,11 +3,10 @@
 //!
 //! IronBus instruments with the `tracing` crate. A JSON log layer is compiled in BY DEFAULT
 //! (`init_tracing`), so an operator gets structured, machine-parseable logs with no extra build
-//! flags. The layer records any ERROR/WARN event regardless of the sampling rate, so an emitted
-//! error is never sampled out. HONESTY NOTE: the corruption-skip, writer-freeze, and drop signals
-//! #16 forbids being silent are surfaced today as METRICS + the loss report — dedicated log EVENTS
-//! for them are not emitted yet (tracked #1074); a broker PANIC does emit a structured JSON line
-//! (`install_panic_hook`, #1080).
+//! flags: one object per line on standard error, at [`LogLevel::Info`] and above unless
+//! `--log-level` says otherwise. The sampling rate below concerns spans only and never drops a log
+//! line. The events an operator can count on are listed in `docs/METRICS.md`; a broker PANIC emits a
+//! line too (`install_panic_hook`, #1080).
 //!
 //! OTLP span export is FEATURE-GATED behind the non-default `otlp` Cargo feature and OFF at runtime
 //! by default: the default-shipped binary and the size-optimized `edge-min` build carry ZERO
@@ -23,8 +22,12 @@
 //! exporter, and the compile-out, so "off = zero cost" is a structural property, not a runtime
 //! promise.
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::{reload, Registry};
 
 /// The default head-based trace sampling ratio (#16, #99): `0.0` means no spans are exported on the
 /// edge profile, the leanest default. ERROR and WARN events are recorded regardless (see
@@ -510,6 +513,8 @@ impl SpanSink {
 // move/clone is the right shape; nothing on the hot path copies it.
 #[derive(Clone, Debug)]
 pub struct TracingConfig {
+    /// The least severe events to log. Default [`LogLevel::Info`].
+    pub log_level: LogLevel,
     /// Whether to turn OTLP span export ON. Default `false` (off at runtime). Honored only when the
     /// `otlp` feature is compiled in; with the feature off this is a no-op (the export seam does not
     /// exist), which is what makes "off = zero cost" a compile-time fact on the default/edge-min
@@ -531,6 +536,7 @@ pub struct TracingConfig {
 impl Default for TracingConfig {
     fn default() -> TracingConfig {
         TracingConfig {
+            log_level: LogLevel::default(),
             otlp_export_enabled: false,
             otlp_endpoint: None,
             sample_ratio: DEFAULT_SAMPLE_RATIO,
@@ -554,6 +560,101 @@ pub const fn otlp_compiled_in() -> bool {
     cfg!(feature = "otlp")
 }
 
+/// The least severe events the broker logs (`--log-level`): each level includes the ones before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogLevel {
+    /// Nothing at all. A panic is still reported.
+    Off,
+    /// Something is broken and needs an operator: writes have stopped, data was lost.
+    Error,
+    /// The broker carried on, but something was damaged, dropped or refused.
+    Warn,
+    /// Normal operation.
+    #[default]
+    Info,
+    /// Detail for diagnosing a problem.
+    Debug,
+    /// Everything.
+    Trace,
+}
+
+impl LogLevel {
+    /// Every level, from the quietest to the most verbose.
+    pub const ALL: [LogLevel; 6] = [
+        LogLevel::Off,
+        LogLevel::Error,
+        LogLevel::Warn,
+        LogLevel::Info,
+        LogLevel::Debug,
+        LogLevel::Trace,
+    ];
+
+    /// The level called `name`, as [`LogLevel::as_str`] spells it.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<LogLevel> {
+        LogLevel::ALL.into_iter().find(|l| l.as_str() == name)
+    }
+
+    /// The name used by `--log-level`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Off => "off",
+            LogLevel::Error => "error",
+            LogLevel::Warn => "warn",
+            LogLevel::Info => "info",
+            LogLevel::Debug => "debug",
+            LogLevel::Trace => "trace",
+        }
+    }
+
+    const fn filter(self) -> LevelFilter {
+        match self {
+            LogLevel::Off => LevelFilter::OFF,
+            LogLevel::Error => LevelFilter::ERROR,
+            LogLevel::Warn => LevelFilter::WARN,
+            LogLevel::Info => LevelFilter::INFO,
+            LogLevel::Debug => LevelFilter::DEBUG,
+            LogLevel::Trace => LevelFilter::TRACE,
+        }
+    }
+}
+
+/// The level filter of the installed log layer. Empty until [`init_tracing`] has run, and in a process
+/// where someone else installed the global subscriber.
+static LOG_FILTER: OnceLock<reload::Handle<LevelFilter, Registry>> = OnceLock::new();
+
+/// Changes the level of a running broker's log.
+pub fn set_log_level(level: LogLevel) {
+    if let Some(filter) = LOG_FILTER.get() {
+        // It fails only once the subscriber is gone, and the global one never goes.
+        let _ = filter.reload(level.filter());
+    }
+}
+
+/// Holds back a log line that could otherwise repeat with every message.
+#[derive(Debug, Default)]
+pub struct Throttle {
+    quiet_until_nanos: u64,
+    held_back: u64,
+}
+
+impl Throttle {
+    /// How long to stay quiet after a line.
+    pub const QUIET_NANOS: u64 = 10_000_000_000;
+
+    /// Whether to log the line now, on the monotonic clock. If so, returns how many were held back
+    /// since the last one.
+    pub fn admit(&mut self, now_nanos: u64) -> Option<u64> {
+        if now_nanos < self.quiet_until_nanos {
+            self.held_back = self.held_back.saturating_add(1);
+            return None;
+        }
+        self.quiet_until_nanos = now_nanos.saturating_add(Self::QUIET_NANOS);
+        Some(std::mem::take(&mut self.held_back))
+    }
+}
+
 /// Installs the process-wide tracing subscriber with a JSON log layer (#99). Idempotent: a second
 /// call is a no-op (the global subscriber can be set only once), so a test or a re-entrant caller
 /// does not panic.
@@ -575,7 +676,7 @@ pub const fn otlp_compiled_in() -> bool {
 #[must_use]
 pub fn init_tracing(config: &TracingConfig) -> std::sync::Arc<BoundedSpanQueue> {
     let queue = std::sync::Arc::new(BoundedSpanQueue::with_capacity(config.span_queue_capacity));
-    install_json_log_layer();
+    install_json_log_layer(config.log_level);
     install_panic_hook();
     #[cfg(feature = "otlp")]
     {
@@ -591,8 +692,8 @@ pub fn init_tracing(config: &TracingConfig) -> std::sync::Arc<BoundedSpanQueue> 
 }
 
 /// Installs a process-wide PANIC HOOK that emits the crash reason as ONE structured JSON line on
-/// stdout — the same stream the JSON log layer writes to — BEFORE delegating to the previously
-/// installed hook (which keeps the plain-text stderr report and any test-harness capture intact).
+/// standard error, where the JSON log layer writes too, BEFORE delegating to the previously
+/// installed hook (which keeps the plain-text report and any test-harness capture intact).
 ///
 /// Why this exists: the release profile builds with `panic = "abort"` and `strip = true`, so on a
 /// panic the process dies with NO unwind and an unsymbolized backtrace; the default hook's
@@ -603,8 +704,8 @@ pub fn init_tracing(config: &TracingConfig) -> std::sync::Arc<BoundedSpanQueue> 
 ///
 /// The hook deliberately does NOT call `tracing`: a panic raised inside the logging stack itself
 /// would re-enter the subscriber from its own hook. It hand-serializes with a local JSON string
-/// escaper (`serde_json` is a dev-only dependency by the minimal-dep doctrine) and writes with one
-/// `println!`. Installed exactly once, idempotently, alongside the log layer.
+/// escaper (`serde_json` is a dev-only dependency by the minimal-dep doctrine). Installed exactly
+/// once, idempotently, alongside the log layer.
 fn install_panic_hook() {
     use std::sync::Once;
     static INSTALLED: Once = Once::new();
@@ -630,7 +731,8 @@ fn install_panic_hook() {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             );
-            println!("{line}");
+            // Not `eprintln!`, which panics if standard error is closed.
+            let _ = writeln!(std::io::stderr(), "{line}");
             previous(info);
         }));
     });
@@ -674,21 +776,30 @@ fn json_escape(s: &str) -> String {
 
 /// Installs the default JSON log layer exactly once. Behind a helper so the one-time guard and the
 /// `tracing-subscriber` wiring live in one place; the layer is always part of the default build.
-fn install_json_log_layer() {
+fn install_json_log_layer(level: LogLevel) {
     use std::sync::Once;
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
-        // A JSON-formatted, flat-field log layer at INFO and above. `try_init` returns an Err if a
-        // global subscriber is already set (e.g. a test harness installed one); we ignore that so
-        // `init_tracing` stays idempotent and never panics.
+        // A JSON-formatted, flat-field log layer. It writes to standard error: standard output carries
+        // the startup lines, and whoever reads those may stop reading after them. `try_init` returns
+        // an Err if a global subscriber is already set (e.g. a test harness installed one); we ignore
+        // that so `init_tracing` stays idempotent and never panics.
         use tracing_subscriber::fmt;
         use tracing_subscriber::prelude::*;
+        let (filter, handle) = reload::Layer::new(level.filter());
         let json_layer = fmt::layer()
             .json()
             .flatten_event(true)
             .with_current_span(false)
-            .with_span_list(false);
-        let _ = tracing_subscriber::registry().with(json_layer).try_init();
+            .with_span_list(false)
+            .with_writer(std::io::stderr);
+        let installed = tracing_subscriber::registry()
+            .with(filter)
+            .with(json_layer)
+            .try_init();
+        if installed.is_ok() {
+            let _ = LOG_FILTER.set(handle);
+        }
     });
 }
 
@@ -1348,6 +1459,25 @@ pub mod otlp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_level_is_found_by_its_name() {
+        for level in LogLevel::ALL {
+            assert_eq!(LogLevel::parse(level.as_str()), Some(level));
+        }
+        assert_eq!(LogLevel::parse("warning"), None);
+        assert_eq!(LogLevel::default(), LogLevel::Info);
+    }
+
+    #[test]
+    fn a_throttle_lets_one_line_through_and_counts_the_rest() {
+        let mut throttle = Throttle::default();
+        assert_eq!(throttle.admit(5), Some(0));
+        assert_eq!(throttle.admit(6), None);
+        assert_eq!(throttle.admit(4 + Throttle::QUIET_NANOS), None);
+        assert_eq!(throttle.admit(5 + Throttle::QUIET_NANOS), Some(2));
+        assert_eq!(throttle.admit(6 + Throttle::QUIET_NANOS), None);
+    }
 
     #[test]
     fn panic_json_line_is_valid_json_with_the_expected_flat_fields() {

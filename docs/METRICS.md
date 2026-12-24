@@ -810,18 +810,42 @@ The `ironbus admin --health-addr <host:port>` CLI renders segments, consumers,
 lag, and the last-skip-offset from this body alone, never parsing a metric name,
 so the diagnostics survive a metric rename and a dashboard break.
 
+## Logs
+
+The broker logs to standard error, one JSON object per line, next to a few plain-text
+notices about its configuration. `serve --log-level` sets the least severe events to log:
+`error`, `warn`, `info` (the default), `debug`, `trace`, or `off`. It can be changed while
+the broker runs: set `log_level` under `[observability]` in the `--config` file and send
+SIGHUP.
+
+Keep reading standard error, or send it to a file or a journal. If it is a pipe that nobody
+reads, the broker waits once the pipe is full.
+
+These events go with the metrics above and say where and why. The names are the values of
+`message`.
+
+| Event | Level | Fields | Meaning |
+| --- | --- | --- | --- |
+| `writes have stopped until the broker is restarted` | error | `log`, `reason` | A failed disk operation froze the writer ([RECOVERY.md](RECOVERY.md) section 8.6). |
+| `cannot start the next segment; writes are refused until it succeeds` | error | `log`, `segment`, `error` | Usually a full disk. Every write tries again. |
+| `started the next segment; writes resume` | info | `log`, `segment` | The event above is over. |
+| `recovery dropped damaged records` | error | `log`, `segment`, `reason`, `bytes` | Found while opening the log. One line per damaged place. |
+| `recovery dropped an unfinished write` | info | `log`, `segment`, `reason`, `bytes` | Normal after a crash or a power loss. |
+| `deleted the oldest messages to make room, whether or not they were read` | warn | `oldest_kept`, `held_back` | `--disk-full-policy drop-oldest` at its size limit. |
+| `messages were deleted before a consumer group read them` | warn | `stream`, `group`, `skipped`, `held_back` | The group was told, and continues with the oldest message kept. |
+| `refusing new messages` | warn | `reason`, `held_back` | The size limit or the daily write budget is reached. |
+
+`log` is the directory of the log concerned; `stream` is empty for the default stream. An event
+that could repeat with every message is written at most once in 10 seconds, and `held_back` counts
+the ones left out since the last line. Damage that is found later, while reading, only shows in the
+metrics so far (#1074).
+
+A panic writes one JSON line at every log level, `off` included (#1080).
+
 ## Tracing and the OTLP export feature gate (#99, #352)
 
-The broker instruments with the `tracing` crate and installs a JSON log layer by
-default at `serve` startup. The layer records any ERROR/WARN event regardless of
-the head-based sampling ratio (which defaults to `0.0`, so the leanest edge build
-exports no sampled spans) — sampling can never drop an error that was emitted.
-HONESTY NOTE: the corruption-skip, writer-freeze, and drop signals this contract
-forbids being silent are surfaced today as METRICS (the recovery/loss counters
-above) and the machine-readable loss report — dedicated LOG EVENTS for them do
-not exist yet (`reconcile_writer_freeze` currently logs nothing); emitting them
-is tracked as #1074. A broker panic does emit a structured JSON line (the #1080
-panic hook).
+The broker instruments with the `tracing` crate. Spans are sampled at the head, with a ratio that
+defaults to `0.0`, so the leanest edge build exports none. Sampling never affects the log.
 
 OTLP span export is behind the **non-default** `otlp` Cargo feature on
 `ironbus-server` and is off at runtime by default; the default-shipped binary and

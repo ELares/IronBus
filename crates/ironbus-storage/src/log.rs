@@ -888,6 +888,8 @@ pub struct Log<F: Filesystem, C: Clock> {
     /// `recovered_truncated_bytes`, but as per-segment events carrying the byte span and the
     /// reason. Empty for a fresh log or a clean recovery.
     loss_report: LossReport,
+    /// Why the writer froze, once it has.
+    freeze_reason: Option<String>,
     /// The PERSISTED on-disk footprint of the forensic quarantine store (#134, #315): the total
     /// bytes of the corruption-skip blobs `quarantine/` currently holds, seeded at open from a
     /// one-time read-only scan of the durable blobs (so it SURVIVES a restart and reflects real disk
@@ -1477,6 +1479,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     total_record_count: 0,
                     recovered_truncated_bytes: 0,
                     loss_report: LossReport::new(),
+                    freeze_reason: None,
                     quarantined_bytes: persisted_quarantine_bytes,
                     // The write-amplification counters (#118) measure THIS run's append volume, so
                     // both start at zero; `start_segment` below charges the first segment header.
@@ -1560,7 +1563,33 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // active segment. This single call covers EVERY open/recover path (fresh, resume, roll-forward,
         // compaction-aware), so no reopen path can leave the active writer without its crypto.
         log.finalize_at_rest()?;
+        log.log_recovered_losses();
         Ok(log)
+    }
+
+    /// Logs what recovery had to drop.
+    fn log_recovered_losses(&self) {
+        for loss in &self.loss_report.events {
+            let reason = loss.reason_code.metric_label();
+            if loss.reason_code.is_data_loss() {
+                tracing::error!(
+                    log = self.fs.location(),
+                    segment = loss.segment_id,
+                    reason,
+                    bytes = loss.bytes_skipped,
+                    "recovery dropped damaged records"
+                );
+            } else {
+                // Normal after a crash or a power loss, which cuts off the write in progress.
+                tracing::info!(
+                    log = self.fs.location(),
+                    segment = loss.segment_id,
+                    reason,
+                    bytes = loss.bytes_skipped,
+                    "recovery dropped an unfinished write"
+                );
+            }
+        }
     }
 
     /// Whether this log is at-rest AEAD encrypted (#780 phase 2): a write key and/or a read ring is
@@ -1934,6 +1963,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             total_record_count,
             recovered_truncated_bytes: 0,
             loss_report: LossReport::new(),
+            freeze_reason: None,
             // The persisted footprint (#315). This scan is best-effort and strictly read-only (a
             // missing or unreadable quarantine dir degrades to 0), so it preserves the #134 never-
             // blocks-recovery and copy-not-move properties. A new corruption skip below ADDS its
@@ -2484,6 +2514,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             total_record_count,
             recovered_truncated_bytes: 0,
             loss_report: LossReport::new(),
+            freeze_reason: None,
             quarantined_bytes: persisted_quarantine_bytes,
             logical_bytes_written: 0,
             physical_bytes_written: 0,
@@ -2753,10 +2784,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // active roll must skip past it rather than collide with `active_id + 1`. A plain log (no
         // compacted segment) has `active_id` as the max id, so this reduces to `active_id + 1`.
         let next_id = self.next_fresh_segment_id()?;
-        // Take the active writer out and seal it. From here, any error leaves `active` as
-        // `None` and the writer frozen; surface `WriterFrozen` (the fatal, never-retried
-        // state) rather than the raw IO error, so the in-flight produce ends its session
-        // instead of retrying against a dead writer.
+        // Take the active writer out and seal it. A failed seal freezes the writer and surfaces
+        // `WriterFrozen` (the fatal, never-retried state) rather than the raw IO error, so the
+        // in-flight produce ends its session instead of retrying against a dead writer.
         let old = self.active.take().ok_or(StorageError::WriterFrozen)?;
         // The segment about to be sealed contributes its record bytes to the sealed total, so
         // the live durable-record-bytes total stays O(1) without rescanning every segment.
@@ -2770,7 +2800,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             slot.record_count = old_record_count;
             slot.max_timestamp_ms = old_max_timestamp_ms;
         }
-        old.seal().map_err(|_| StorageError::WriterFrozen)?;
+        if let Err(e) = old.seal() {
+            return Err(self.freeze("finishing a segment failed", &e));
+        }
         // The seal flushed and fsynced every pending byte, so the just-sealed segment's whole record
         // region is now in the file: raise ITS resident seek index `flushed_end` to its full
         // `valid_end` so a read of this now-sealed predecessor seeks over its entire prefix (#537).
@@ -2864,11 +2896,19 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // Create phase — a failure is transient: DEFER (the predecessor is durably sealed, no loss).
         let defer = |this: &mut Self, e: StorageError| -> StorageError {
             let _ = this.fs.remove(&segment_file_name(id));
-            this.pending_roll = Some(PendingRoll {
+            let retrying = this.pending_roll.replace(PendingRoll {
                 id,
                 base_seq,
                 base_offset,
             });
+            if retrying.is_none() {
+                tracing::error!(
+                    log = this.fs.location(),
+                    segment = id,
+                    error = %e,
+                    "cannot start the next segment; writes are refused until it succeeds"
+                );
+            }
             e
         };
         let file = match self.fs.create_new(&segment_file_name(id)) {
@@ -2892,13 +2932,21 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // pending roll so the freeze is TERMINAL even when this is a retry of a previously-deferred
         // roll, matching `WriterFrozen`'s "fatal, never-retried" contract (a later write must not
         // resume it via `ensure_writable`). The orphan new segment is recovered at boot (#868).
-        if writer.sync().is_err() || self.fs.sync_dir().is_err() {
-            self.pending_roll = None;
-            return Err(StorageError::WriterFrozen);
+        let durable = writer
+            .sync()
+            .and_then(|()| self.fs.sync_dir().map_err(StorageError::Io));
+        if let Err(e) = durable {
+            return Err(self.freeze("flushing a new segment to disk failed", &e));
         }
         // Durable: install the new active segment and clear the pending roll.
         self.install_started_segment(writer, id, base_offset);
-        self.pending_roll = None;
+        if self.pending_roll.take().is_some() {
+            tracing::info!(
+                log = self.fs.location(),
+                segment = id,
+                "started the next segment; writes resume"
+            );
+        }
         Ok(())
     }
 
@@ -2915,6 +2963,35 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
     fn active(&self) -> Result<&SegmentWriter<F::File>, StorageError> {
         self.active.as_ref().ok_or(StorageError::WriterFrozen)
+    }
+
+    fn active_mut(&mut self) -> Result<&mut SegmentWriter<F::File>, StorageError> {
+        self.active.as_mut().ok_or(StorageError::WriterFrozen)
+    }
+
+    /// Stops all writing to this log until it is opened again, and says why.
+    ///
+    /// For a failed durability barrier: the operating system may have thrown away what it could not
+    /// write, so a barrier that succeeds afterwards proves nothing.
+    fn freeze(&mut self, failed: &str, error: &dyn std::fmt::Display) -> StorageError {
+        self.active = None;
+        self.pending_roll = None;
+        if self.freeze_reason.is_none() {
+            let reason = format!("{failed}: {error}");
+            tracing::error!(
+                log = self.fs.location(),
+                reason,
+                "writes have stopped until the broker is restarted"
+            );
+            self.freeze_reason = Some(reason);
+        }
+        StorageError::WriterFrozen
+    }
+
+    /// Why the writer is frozen, if it is.
+    #[must_use]
+    pub fn freeze_reason(&self) -> Option<&str> {
+        self.freeze_reason.as_deref()
     }
 
     /// Charges `bytes` of real physical write volume to BOTH the process-lifetime
@@ -3584,13 +3661,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // durable, so once the empty successor exists there is nothing pending to sync.
         self.ensure_writable()?;
         self.active()?;
-        let frozen = match self.active.as_mut() {
-            Some(w) => w.sync().is_err(),
-            None => true,
-        };
-        if frozen {
-            self.active = None;
-            return Err(StorageError::WriterFrozen);
+        if let Err(e) = self.active_mut()?.sync() {
+            return Err(self.freeze("flushing records to disk failed", &e));
         }
         // All appended records are now durable and become visible to readers: advance BOTH the
         // visible head and the DURABLE head, so after a `sync` the unsynced window is empty (the
@@ -3638,13 +3710,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // Flush the writer's pending buffered records to the page cache first (#452): raising
         // the visible head promises readers the bytes are in the file. A flush failure is the
         // fatal frozen-writer class, exactly like a failed sync barrier.
-        let flush_failed = match self.active.as_mut() {
-            Some(w) => w.flush_pending().is_err(),
-            None => true,
-        };
-        if flush_failed {
-            self.active = None;
-            return Err(StorageError::WriterFrozen);
+        if let Err(e) = self.active_mut()?.flush_pending() {
+            return Err(self.freeze("writing records failed", &e));
         }
         // Make the flushed records readable by raising the visible head, WITHOUT the fdatasync
         // that `sync` issues. The records are NOT durable until a later `sync`, a roll's seal,
@@ -3695,13 +3762,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // fully installed active segment rather than a momentarily-deferred one.
         self.ensure_writable()?;
         self.active()?;
-        let frozen = match self.active.as_mut() {
-            Some(w) => w.sync_data_only().is_err(),
-            None => true,
-        };
-        if frozen {
-            self.active = None;
-            return Err(StorageError::WriterFrozen);
+        if let Err(e) = self.active_mut()?.sync_data_only() {
+            return Err(self.freeze("flushing records to disk failed", &e));
         }
         Ok(())
     }
@@ -3781,16 +3843,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         }
         // Stage the writer's pending bytes into the file so the external fdatasync covers every
         // appended byte (the same flush-before-barrier ordering `sync` uses). A flush failure is
-        // the fatal frozen-writer class, exactly as in `flush_no_sync`; clear the pending roll
-        // too so `ensure_writable` can never resurrect a frozen writer.
-        let Some(w) = self.active.as_mut() else {
-            return Err(StorageError::WriterFrozen);
-        };
-        if w.flush_pending().is_err() {
-            self.active = None;
-            self.pending_roll = None;
-            return Err(StorageError::WriterFrozen);
+        // the fatal frozen-writer class, exactly as in `flush_no_sync`.
+        if let Err(e) = self.active_mut()?.flush_pending() {
+            return Err(self.freeze("writing records failed", &e));
         }
+        let w = self.active()?;
         let file = w.shared_file();
         let write_pos = w.write_pos();
         // The staged in-file prefix (#537): the resident active index's `valid_end`, which now —
@@ -3876,9 +3933,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// (matching the roll-boundary freeze discipline in `create_or_defer_segment`). Reads keep
     /// serving the durable prefix, and a health check sees the degraded state, exactly as after
     /// any other fatal barrier. Idempotent.
-    pub fn freeze_after_external_sync_failure(&mut self) {
-        self.active = None;
-        self.pending_roll = None;
+    pub fn freeze_after_external_sync_failure(&mut self, error: &dyn std::fmt::Display) {
+        let _ = self.freeze("flushing records to disk failed", error);
     }
 
     /// Whether this log has appended records not yet covered by a returned `fdatasync` — i.e. it is
@@ -6840,6 +6896,48 @@ mod tests {
     use crate::fs::InMemoryFs;
     use crate::segment::OwnedRecord;
     use ironbus_core::clock::ManualClock;
+
+    /// A minimal thread-local `tracing` subscriber that records the fields of every warning and error,
+    /// so a test can check that an operator is told. Written out here to keep the
+    /// `tracing-subscriber` crate out of this crate's tests.
+    struct WarnCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for WarnCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _id: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _id: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Render(String);
+            impl tracing::field::Visit for Render {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.0, "{}={value:?} ", field.name());
+                }
+            }
+            let mut rendered = Render(String::new());
+            event.record(&mut rendered);
+            self.0.lock().unwrap().push(rendered.0);
+        }
+        fn enter(&self, _id: &tracing::span::Id) {}
+        fn exit(&self, _id: &tracing::span::Id) {}
+    }
+
+    /// Runs `f` and returns the warnings and errors it logged.
+    fn logged(f: impl FnOnce()) -> Vec<String> {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(WarnCapture(std::sync::Arc::clone(&events)), f);
+        let events = events.lock().unwrap();
+        events.clone()
+    }
 
     // A small segment cap so rolling happens after a handful of records. This deliberately
     // sets the field below `MIN_MAX_SEGMENT_BYTES` via the struct literal (the documented
@@ -10636,6 +10734,87 @@ mod tests {
     }
 
     #[test]
+    fn a_frozen_writer_says_why_exactly_once() {
+        use crate::fault::FaultFs;
+        type Step = fn(&mut Log<FaultFs<InMemoryFs>, ManualClock>);
+        let steps: [(&str, Step); 4] = [
+            ("sync", |log| assert!(log.sync().is_err())),
+            ("data sync", |log| {
+                log.flush_no_sync().unwrap();
+                assert!(log.sync_data_only().is_err());
+            }),
+            ("roll", |log| while log.append(&rec(&[7; 40])).is_ok() {}),
+            ("external sync", |log| {
+                log.freeze_after_external_sync_failure(&"injected");
+            }),
+        ];
+        for (name, step) in steps {
+            let events = logged(|| {
+                let (fs, control) = FaultFs::new(InMemoryFs::new());
+                let mut log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+                log.append(&rec(b"unsynced")).unwrap();
+                assert_eq!(log.freeze_reason(), None, "{name}");
+                control.set_fail_sync(true);
+                step(&mut log);
+                assert!(!log.is_writable(), "{name}");
+                let reason = log.freeze_reason().unwrap().to_string();
+                assert!(reason.contains("injected"), "{name}: {reason}");
+                // Later failures only follow from the first.
+                assert!(log.sync().is_err() && log.append(&rec(b"x")).is_err());
+                log.freeze_after_external_sync_failure(&"something else");
+                assert_eq!(log.freeze_reason(), Some(reason.as_str()), "{name}");
+            });
+            assert_eq!(events.len(), 1, "{name}: {events:?}");
+            assert!(
+                events[0].contains("writes have stopped"),
+                "{name}: {events:?}"
+            );
+            assert!(events[0].contains("injected"), "{name}: {events:?}");
+        }
+    }
+
+    #[test]
+    fn recovery_logs_damage_but_not_an_unfinished_write() {
+        let written = || {
+            let fs = InMemoryFs::new();
+            let mut log = Log::open(fs.clone(), ManualClock::new(), LogConfig::default()).unwrap();
+            for payload in [b"first", b"other"] {
+                log.append(&rec(payload)).unwrap();
+            }
+            log.sync().unwrap();
+            fs
+        };
+        let reopen = |fs| {
+            logged(|| {
+                let log = Log::open(fs, ManualClock::new(), LogConfig::default()).unwrap();
+                assert_eq!(log.loss_report().events.len(), 1);
+            })
+        };
+        // Where the last record's bytes end; the file itself is longer.
+        let end_of = |file: &InMemoryFile| {
+            crate::io::last_nonzero_end(file, 0, file.len().unwrap()).unwrap()
+        };
+
+        let damaged = written();
+        let file = damaged.open(&segment_file_name(0)).unwrap();
+        let mut payload_byte = [0];
+        let at = end_of(&file) - 12;
+        file.read_exact_at(&mut payload_byte, at).unwrap();
+        file.write_all_at(&[payload_byte[0] ^ 1], at).unwrap();
+        let events = reopen(damaged);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].contains("recovery dropped damaged records"),
+            "{events:?}"
+        );
+
+        let torn = written();
+        let file = torn.open(&segment_file_name(0)).unwrap();
+        file.set_len(end_of(&file) - 3).unwrap();
+        assert_eq!(reopen(torn), Vec::<String>::new());
+    }
+
+    #[test]
     fn a_fatal_fsync_during_a_roll_freezes_the_writer() {
         use crate::fault::FaultFs;
         let (fs, control) = FaultFs::new(InMemoryFs::new());
@@ -10690,7 +10869,7 @@ mod tests {
             "a frozen writer must be Err, never a clean Ok(None)"
         );
         // The external-failure freeze reaches the same terminal state and stays an error too.
-        log.freeze_after_external_sync_failure();
+        log.freeze_after_external_sync_failure(&"injected");
         assert!(matches!(
             log.prepare_async_sync(),
             Err(StorageError::WriterFrozen)
@@ -10930,7 +11109,7 @@ mod tests {
         // The barrier FAILED on the flusher: the caller freezes the writer, then (in a race) the
         // completion for an earlier Ok could still arrive — it must be a full no-op, because no
         // ack may ever be released past a failed barrier and a frozen writer's heads are final.
-        log.freeze_after_external_sync_failure();
+        log.freeze_after_external_sync_failure(&"injected");
         assert!(!log.is_writable());
         log.complete_async_sync(&ticket);
         assert_eq!(log.synced_offset(), Offset::ZERO);
@@ -13868,41 +14047,6 @@ mod tests {
             assert!(!cold_fs.exists(&cold_object_name(0)).unwrap());
             assert!(!cold_fs.exists(&cold_object_name(1)).unwrap());
             assert_eq!(read_tail(&log, earliest), expected_tail);
-        }
-
-        /// A minimal thread-local `tracing` subscriber recording every WARN-or-worse event's
-        /// rendered fields, so a test can assert the operator-facing refusal warning actually
-        /// fires. Hand-rolled on the `tracing` dev-dependency's `std` feature — no
-        /// `tracing-subscriber` crate enters the tree.
-        struct WarnCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-        impl tracing::Subscriber for WarnCapture {
-            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-                *metadata.level() <= tracing::Level::WARN
-            }
-            fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _id: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _id: &tracing::span::Id, _follows: &tracing::span::Id) {}
-            fn event(&self, event: &tracing::Event<'_>) {
-                struct Render(String);
-                impl tracing::field::Visit for Render {
-                    fn record_debug(
-                        &mut self,
-                        field: &tracing::field::Field,
-                        value: &dyn std::fmt::Debug,
-                    ) {
-                        use std::fmt::Write as _;
-                        let _ = write!(self.0, "{}={value:?} ", field.name());
-                    }
-                }
-                let mut rendered = Render(String::new());
-                event.record(&mut rendered);
-                self.0.lock().unwrap().push(rendered.0);
-            }
-            fn enter(&self, _id: &tracing::span::Id) {}
-            fn exit(&self, _id: &tracing::span::Id) {}
         }
 
         /// Appends `n` records (8-byte payloads), fsyncing each, so the workload rolls across many

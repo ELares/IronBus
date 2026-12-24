@@ -27,8 +27,8 @@ non-loopback `--health-addr` without `--health-allow-public` (see
   (always `200` while up). `/healthz` reads the monotonic clock directly, not through the
   writer, so a frozen writer does NOT make it `503`.
 - **`GET /readyz` -- readiness.** It answers `200 ready` only when the durable-log writer
-  is live and accepting writes, and `503` when the writer is frozen (`writer frozen`,
-  e.g. a fatal fsync or a failed segment roll) or during a shutdown drain
+  is live and accepting writes, and `503` when the writer is frozen (`writer frozen`
+  and the reason, e.g. a fatal fsync or a failed segment roll) or during a shutdown drain
   (`shutting down`).
 
 The distinction is the whole point of a gated rollout: **wait on `/healthz` to know the

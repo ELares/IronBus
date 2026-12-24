@@ -129,6 +129,12 @@ pub trait Filesystem: Send + Sync {
     fn sync_is_real_barrier(&self) -> bool {
         true
     }
+
+    /// Where this directory is, for a person reading a log line. A wrapper should delegate to its
+    /// inner backend.
+    fn location(&self) -> String {
+        String::from("memory")
+    }
 }
 
 /// Validates that `name` is a single, safe path component (no separator, no `.`/`..`, no NUL),
@@ -628,6 +634,10 @@ impl Filesystem for StdFs {
 
     fn sync_dir(&self) -> io::Result<()> {
         sync_dir(&self.root)
+    }
+
+    fn location(&self) -> String {
+        self.root.display().to_string()
     }
 
     fn subdir(&self, name: &str) -> io::Result<StdFs> {
