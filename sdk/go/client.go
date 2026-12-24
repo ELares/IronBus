@@ -194,19 +194,21 @@ func (c *Client) fail(err error) error {
 	return err
 }
 
-// deadlineFromContext applies ctx's deadline (if any) to the whole connection
-// for one operation and returns a restore func that clears it. Mapping the
-// context deadline onto SetReadDeadline/SetWriteDeadline is the documented
+// deadlineFromContext applies ctx's deadline (if any) to one operation and
+// returns a restore func that clears it. set is the connection's SetReadDeadline
+// or SetWriteDeadline, whichever the operation is subject to: a window is written
+// and answered at the same time, and one must not clear the other's deadline.
+// Mapping the context deadline onto the connection's is the documented
 // cancellation model of the MVP.
-func (c *Client) deadlineFromContext(ctx context.Context) (func(), error) {
+func deadlineFromContext(ctx context.Context, set func(time.Time) error) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if deadline, ok := ctx.Deadline(); ok {
-		if err := c.conn.SetDeadline(deadline); err != nil {
+		if err := set(deadline); err != nil {
 			return nil, err
 		}
-		return func() { _ = c.conn.SetDeadline(time.Time{}) }, nil
+		return func() { _ = set(time.Time{}) }, nil
 	}
 	return func() {}, nil
 }
@@ -216,7 +218,7 @@ func (c *Client) send(ctx context.Context, tag byte, body []byte) error {
 	if c.broken != nil {
 		return c.broken
 	}
-	restore, err := c.deadlineFromContext(ctx)
+	restore, err := deadlineFromContext(ctx, c.conn.SetWriteDeadline)
 	if err != nil {
 		return err
 	}
@@ -244,7 +246,7 @@ func (c *Client) readFrame(ctx context.Context) (byte, []byte, error) {
 	if c.broken != nil {
 		return 0, nil, c.broken
 	}
-	restore, err := c.deadlineFromContext(ctx)
+	restore, err := deadlineFromContext(ctx, c.conn.SetReadDeadline)
 	if err != nil {
 		// The request was already sent: giving up on its reply is terminal.
 		return 0, nil, c.fail(err)

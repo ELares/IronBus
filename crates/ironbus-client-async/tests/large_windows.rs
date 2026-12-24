@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! A run of requests, or a single one, may be larger than the socket buffers.
+//!
+//! The async twin of the sync client's test of the same name. The broker answers while it reads, and
+//! once its unread replies fill the socket buffers it stops reading. A client that sends the whole run
+//! before it reads the first reply then waits for the broker, which waits for the client. The scripted
+//! broker here takes that to the extreme, so that it happens on every machine: it sends every reply
+//! before it reads the first request.
+
+mod scripted;
+
+use ironbus_client_async::proto::PubBody;
+use ironbus_client_async::{AsyncClient, ClientConfig, ClientError};
+use ironbus_proto::frame::FrameType;
+use ironbus_proto::message::{decode_ack, decode_pub};
+use scripted::{broker, pong, Peer};
+use std::future::Future;
+use std::time::Duration;
+
+/// More than the socket buffers of one connection hold in one direction.
+const MORE_THAN_THE_BUFFERS: usize = 16 << 20;
+
+/// Whether the client connects over TLS.
+const TRANSPORTS: &[bool] = &[
+    false,
+    #[cfg(feature = "tls")]
+    true,
+];
+
+async fn connect(tls: bool, script: impl FnOnce(Peer) + Send + 'static) -> AsyncClient {
+    #[cfg(feature = "tls")]
+    if tls {
+        let config = ClientConfig {
+            tls: Some(scripted::tls()),
+            ..ClientConfig::default()
+        };
+        let addr = scripted::tls_broker(script);
+        return AsyncClient::connect_with(addr, &config).await.unwrap();
+    }
+    assert!(!tls);
+    let config = ClientConfig::default();
+    AsyncClient::connect_with(broker(script), &config)
+        .await
+        .unwrap()
+}
+
+/// Runs `call` with a time limit that only a deadlock runs into, however busy the machine is. The call
+/// also has to be `Send`, or a caller could not spawn it.
+async fn in_time<T>(call: impl Future<Output = T> + Send) -> T {
+    let finished = tokio::time::timeout(Duration::from_secs(60), call).await;
+    finished.expect("the call hangs")
+}
+
+/// Refuses `count` requests before reading any of them. Then reads them, each of which has to pass
+/// `check`, and answers every later request with a `Pong`.
+fn refuse_unread(count: usize, check: fn(usize, FrameType, &[u8])) -> impl FnOnce(Peer) + Send {
+    move |mut peer| {
+        let padding = "x".repeat(MORE_THAN_THE_BUFFERS / count);
+        let refusals: Vec<_> = (0..count)
+            .map(|nth| (FrameType::Err, format!("{nth} {padding}").into_bytes()))
+            .collect();
+        peer.send(&refusals);
+        for nth in 0..count {
+            let (ty, body) = peer.recv().expect("the client hung up");
+            check(nth, ty, &body);
+        }
+        peer.serve(|_, _| vec![pong()]);
+    }
+}
+
+/// Every request was refused, the client reports the first refusal, and it has read all the others: the
+/// next request gets its own reply.
+async fn assert_refused_and_in_step<T: std::fmt::Debug>(
+    result: Result<T, ClientError>,
+    client: &mut AsyncClient,
+) {
+    match result {
+        Err(ClientError::Server(refusal)) => assert_eq!(refusal.split(' ').next(), Some("0")),
+        other => panic!("expected the first refusal, got {other:?}"),
+    }
+    in_time(client.ping()).await.unwrap();
+}
+
+/// The payload of the nth message of a window that is larger than the buffers.
+fn payload(nth: usize) -> Vec<u8> {
+    nth.to_le_bytes().repeat(512)
+}
+
+/// How many messages with such a payload it takes.
+const MESSAGES: usize = MORE_THAN_THE_BUFFERS / 4096;
+
+fn message(payload: &[u8]) -> PubBody<'_> {
+    PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload,
+    }
+}
+
+#[tokio::test]
+async fn a_produce_window_may_be_larger_than_the_buffers() {
+    let payloads: Vec<_> = (0..MESSAGES).map(payload).collect();
+    let window: Vec<_> = payloads.iter().map(|payload| message(payload)).collect();
+    for tls in TRANSPORTS {
+        let script = refuse_unread(MESSAGES, |nth, ty, body| {
+            assert_eq!(ty, FrameType::Pub);
+            assert!(
+                decode_pub(body).unwrap().payload == payload(nth),
+                "message {nth} was garbled"
+            );
+        });
+        let mut client = connect(*tls, script).await;
+        let result = in_time(client.produce_window(&window)).await;
+        assert_refused_and_in_step(result, &mut client).await;
+    }
+}
+
+#[tokio::test]
+async fn a_batch_of_acks_may_be_larger_than_the_buffers() {
+    let count = MORE_THAN_THE_BUFFERS / 32;
+    let acks: Vec<_> = (0..count as u64).map(|offset| (offset, 7)).collect();
+    for tls in TRANSPORTS {
+        let script = refuse_unread(count, |nth, ty, body| {
+            assert_eq!(ty, FrameType::Ack);
+            let ack = decode_ack(body).unwrap();
+            assert_eq!((ack.offset, ack.generation), (nth as u64, 7));
+        });
+        let mut client = connect(*tls, script).await;
+        let result = in_time(client.ack_many(&acks)).await;
+        assert_refused_and_in_step(result, &mut client).await;
+    }
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn a_request_larger_than_the_buffers_arrives_whole_over_tls() {
+    let large = vec![7; MORE_THAN_THE_BUFFERS / 2];
+    let expected = large.clone();
+    let mut client = connect(true, move |mut peer| {
+        peer.pause = Duration::from_micros(50);
+        let (_, body) = peer.recv().expect("the client hung up");
+        assert!(
+            decode_pub(&body).unwrap().payload == expected,
+            "the message was garbled"
+        );
+        peer.send(&[(FrameType::Err, b"0 no".to_vec())]);
+        peer.serve(|_, _| vec![pong()]);
+    })
+    .await;
+    let result = in_time(client.produce(&message(&large))).await;
+    assert_refused_and_in_step(result, &mut client).await;
+}

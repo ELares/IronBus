@@ -278,6 +278,27 @@ fn is_notice(ty: FrameType) -> bool {
     ty == FrameType::ProduceConfirm
 }
 
+/// Sends all of `wire`. A TLS stream may accept bytes before it has sent them, and only a flush makes sure
+/// that they leave: without it, the broker could be waiting for the end of a request that the client is
+/// waiting for the reply to.
+async fn write_out(stream: &mut (impl AsyncWrite + Unpin), wire: &[u8]) -> io::Result<()> {
+    stream.write_all(wire).await?;
+    stream.flush().await
+}
+
+/// Reads frames from `stream` until one is a reply, skipping any [`is_notice`] frame.
+async fn read_reply_from(
+    stream: &mut (impl AsyncRead + Unpin),
+    buf: &mut Vec<u8>,
+) -> Result<(FrameType, Vec<u8>), ClientError> {
+    loop {
+        let (ty, body) = read_frame_from(stream, buf).await?;
+        if !is_notice(ty) {
+            return Ok((ty, body));
+        }
+    }
+}
+
 /// Reads one whole frame from `stream`, buffering partial bytes in `buf`. The async port of the sync
 /// client's `read_frame_from`: the decode/buffer logic is IDENTICAL — loop `decode_frame(buf)`, and on
 /// `Incomplete` read more bytes from the socket and append. The ONLY change is the read: tokio's
@@ -324,9 +345,8 @@ async fn read_frame_from(
 /// when [`ClientConfig::tls`] is set — a TLS 1.3 session over that stream. `AsyncClient` performs ALL of
 /// its IO through this enum, so the produce/consume/handshake paths are transport-agnostic. The async twin
 /// of the sync client's `Wire` (same Plain/Tls shape); it implements tokio's [`AsyncRead`]/[`AsyncWrite`]
-/// so the existing `read_frame_from` / `write_all` sites work UNCHANGED over either transport. There is no
-/// `try_clone` analog: the async client never splits its stream (its pipelined `produce_window` writes the
-/// whole window on the one owned stream), so a TLS session is never asked to span two owners.
+/// so `read_frame_from` and `write_out` work over either transport. There is no `try_clone` analog: a call
+/// that reads while it writes borrows both halves of the one owned stream, which a TLS session allows too.
 enum Wire {
     /// A plaintext TCP connection (the default; the only variant on a non-`tls` build).
     Plain(TcpStream),
@@ -803,8 +823,8 @@ impl AsyncClient {
         Ok(())
     }
 
-    /// Produces a WINDOW of messages PIPELINED (#450): every `Pub` frame is written before any ack is
-    /// awaited, so the broker's group commit covers the whole window with ONE `fdatasync` instead of one
+    /// Produces a WINDOW of messages PIPELINED (#450): no `Pub` frame waits for the ack of the one before
+    /// it, so the broker's group commit covers the whole window with ONE `fdatasync` instead of one
     /// per message. The async port of [`ironbus_client::Client::produce_window`]. The replies are FIFO in
     /// frame order, the per-connection wire contract, so the Nth returned ack belongs to the Nth message.
     /// Every ack keeps the unchanged at-least-once meaning: the record is fsynced-durable before the ack
@@ -814,9 +834,6 @@ impl AsyncClient {
     /// returns `duplicate = true` for that slot). The `fire_and_forget` field is forced clear on every
     /// message: a QoS-0 produce has no reply and would desynchronize the FIFO window; use
     /// [`AsyncClient::produce_fire_and_forget`] for that path.
-    ///
-    /// Keep the window BOUNDED (within the consumer/produce credit): an unbounded write-all-then-drain
-    /// can deadlock against the socket buffers, exactly as the sync method cautions.
     ///
     /// On a server `Err` reply mid-window, the REMAINING replies are still drained (one reply per message
     /// is the contract, so the connection stays usable for the next call) and the FIRST error returns; a
@@ -848,15 +865,12 @@ impl AsyncClient {
             encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
             encode_frame(FrameType::Pub, &body, &mut wire).map_err(ClientError::Frame)?;
         }
-        self.begin_request().await?;
-        self.stream.write_all(&wire).await?;
         // Phase 2: drain exactly one reply per message, FIFO. A server Err (or NotLeader redirect)
         // consumes its slot and is remembered; the drain continues so the connection is not desynchronized.
         let mut acks = Vec::with_capacity(messages.len());
         let mut first_err: Option<ClientError> = None;
-        for _ in 0..messages.len() {
-            let (ty, body) = self.read_reply().await?;
-            match classify_pub_reply(ty, &body)? {
+        self.exchange(&wire, messages.len(), |ty, body| {
+            match classify_pub_reply(ty, body)? {
                 PubReply::Acked(offset) => acks.push(ProduceAck {
                     offset,
                     duplicate: false,
@@ -866,19 +880,16 @@ impl AsyncClient {
                     duplicate: true,
                 }),
                 PubReply::ServerErr(msg) => {
-                    if first_err.is_none() {
-                        first_err = Some(ClientError::Server(msg));
-                    }
+                    first_err.get_or_insert(ClientError::Server(msg));
                 }
                 PubReply::NotLeader(leader_hint) => {
-                    if first_err.is_none() {
-                        first_err = Some(ClientError::NotLeader { leader_hint });
-                    }
+                    first_err.get_or_insert(ClientError::NotLeader { leader_hint });
                 }
                 PubReply::Pong => return Err(ClientError::Unexpected(FrameType::Pong)),
             }
-        }
-        self.owed = Owed::Nothing;
+            Ok(())
+        })
+        .await?;
         match first_err {
             Some(e) => Err(e),
             None => Ok(acks),
@@ -1108,9 +1119,7 @@ impl AsyncClient {
     /// Acks MANY fetched messages in ONE pipelined round-trip: encode every `(offset, generation)` ack
     /// into one buffer, write it once, then drain exactly one `AckStatus` reply per ack in FIFO order.
     /// Returns one `bool` per ack IN INPUT ORDER (`true` = committed, `false` = fenced). The async port
-    /// of [`ironbus_client::Client::ack_many`]. Keep the batch BOUNDED (within the consumer credit): an
-    /// unbounded write-all-then-drain can deadlock against the socket buffers. An empty slice is a
-    /// no-op `Ok(vec![])`.
+    /// of [`ironbus_client::Client::ack_many`]. An empty slice is a no-op `Ok(vec![])`.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO/encode error, a wrong-shape reply, an unexpected frame, or a
@@ -1135,31 +1144,27 @@ impl AsyncClient {
             );
             encode_frame(FrameType::Ack, &body, &mut wire).map_err(ClientError::Frame)?;
         }
-        self.begin_request().await?;
-        self.stream.write_all(&wire).await?;
         // Phase 2: drain exactly one reply per ack, FIFO. A server Err consumes its slot and is
         // remembered; the drain continues so the connection is not desynchronized.
         let mut statuses = Vec::with_capacity(acks.len());
         let mut first_err: Option<ClientError> = None;
-        for _ in 0..acks.len() {
-            match self.read_reply().await? {
-                (FrameType::AckStatus, body) => match body.as_slice() {
-                    [status] => statuses.push(*status == 1),
-                    _ => {
-                        return Err(ClientError::BadResponse(
-                            "ack reply was not a one-byte status",
-                        ))
-                    }
-                },
+        self.exchange(&wire, acks.len(), |ty, body| {
+            match (ty, body) {
+                (FrameType::AckStatus, &[status]) => statuses.push(status == 1),
+                (FrameType::AckStatus, _) => {
+                    return Err(ClientError::BadResponse(
+                        "ack reply was not a one-byte status",
+                    ))
+                }
                 (FrameType::Err, body) => {
-                    if first_err.is_none() {
-                        first_err = Some(ClientError::Server(ServerError::from_wire(&body)));
-                    }
+                    first_err
+                        .get_or_insert_with(|| ClientError::Server(ServerError::from_wire(body)));
                 }
                 (other, _) => return Err(ClientError::Unexpected(other)),
             }
-        }
-        self.owed = Owed::Nothing;
+            Ok(())
+        })
+        .await?;
         match first_err {
             Some(e) => Err(e),
             None => Ok(statuses),
@@ -1985,19 +1990,41 @@ impl AsyncClient {
         let mut frame = Vec::new();
         encode_frame(frame_type, body, &mut frame).map_err(ClientError::Frame)?;
         self.begin_request().await?;
-        self.stream.write_all(&frame).await?;
+        write_out(&mut self.stream, &frame).await?;
+        Ok(())
+    }
+
+    /// Sends `wire`, a run of whole requests, and hands each of their `replies` to `on_reply`, in order.
+    ///
+    /// The broker answers while it reads, and once its unread replies fill the socket buffers it stops
+    /// reading. A client that sent everything before it read the first reply would then wait for the
+    /// broker, which waits for the client. So this sends and reads at the same time.
+    async fn exchange(
+        &mut self,
+        wire: &[u8],
+        replies: usize,
+        mut on_reply: impl FnMut(FrameType, &[u8]) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        self.begin_request().await?;
+        let (mut reader, mut writer) = tokio::io::split(&mut self.stream);
+        let buf = &mut self.buf;
+        let send = async { Ok(write_out(&mut writer, wire).await?) };
+        let receive = async {
+            for _ in 0..replies {
+                let (ty, body) = read_reply_from(&mut reader, buf).await?;
+                on_reply(ty, &body)?;
+            }
+            Ok::<(), ClientError>(())
+        };
+        tokio::try_join!(send, receive)?;
+        self.owed = Owed::Nothing;
         Ok(())
     }
 
     /// Reads the next reply, skipping any [`is_notice`] frame, and buffers leftover bytes for the next
     /// call. The async port of the sync client's `read_reply`.
     async fn read_reply(&mut self) -> Result<(FrameType, Vec<u8>), ClientError> {
-        loop {
-            let (ty, body) = read_frame_from(&mut self.stream, &mut self.buf).await?;
-            if !is_notice(ty) {
-                return Ok((ty, body));
-            }
-        }
+        read_reply_from(&mut self.stream, &mut self.buf).await
     }
 
     /// Buffers bytes from the socket until at least one complete frame sits at the front of
@@ -2087,7 +2114,7 @@ impl AsyncFireForgetProducer<'_> {
             return Ok(());
         }
         self.client.begin_request().await?;
-        self.client.stream.write_all(&self.wire).await?;
+        write_out(&mut self.client.stream, &self.wire).await?;
         // No reply is owed for a fire-and-forget publish.
         self.client.owed = Owed::Nothing;
         self.wire.clear();
@@ -2436,6 +2463,18 @@ mod tests {
             &mut body,
         );
         frame(FrameType::Info, &body)
+    }
+
+    #[tokio::test]
+    async fn write_out_leaves_nothing_behind_in_the_stream() {
+        // Like a TLS stream on a full socket, this one accepts bytes that it does not send until a flush.
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut stream = tokio::io::BufWriter::new(near);
+        write_out(&mut stream, b"request").await.unwrap();
+        drop(stream);
+        let mut arrived = Vec::new();
+        far.read_to_end(&mut arrived).await.unwrap();
+        assert_eq!(arrived, b"request");
     }
 
     #[tokio::test]
