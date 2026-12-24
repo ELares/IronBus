@@ -4768,7 +4768,7 @@ mod tests {
             prop_assert_eq!(decode_pub(&buf).unwrap(), msg);
         }
 
-        /// A PUB body WITH the opt-in dedup block round-trips for any producer_id / epoch / msg_id:
+        /// A PUB body WITH the opt-in dedup block round-trips for any `producer_id` / epoch / `msg_id`:
         /// the dedup bit is set, the block is emitted after the headers, and decode recovers the
         /// exact `(producer_id, epoch, msg_id)` plus the payload tail (#33).
         #[test]
@@ -4805,7 +4805,7 @@ mod tests {
             prop_assert_eq!(decode_ack(&buf).unwrap(), ack);
         }
 
-        /// Decoding arbitrary bytes as any fallible body codec (PUB, ACK, DELIVER, DEAD_LETTER,
+        /// Decoding arbitrary bytes as any fallible body codec (PUB, ACK, DELIVER, `DEAD_LETTER`,
         /// TRUNCATED, CONNECT, INFO, and the #851 stream/subject/txn ingress bodies) never panics and
         /// never reads out of bounds: each returns a typed `BodyError` or a valid view, and for the
         /// three verbatim carriers the carried `pub_body` re-decodes without panic — the property-level
@@ -4989,7 +4989,7 @@ mod tests {
             prop_assert_eq!(decode_deliver(&buf).unwrap(), msg);
         }
 
-        /// A DEAD_LETTER body round-trips for any offset and reason, and is always exactly the
+        /// A `DEAD_LETTER` body round-trips for any offset and reason, and is always exactly the
         /// fixed 9-byte layout (a u64 offset plus a one-byte reason).
         #[test]
         fn any_dead_letter_round_trips(offset in any::<u64>(), reason in any::<u8>()) {
@@ -5011,7 +5011,7 @@ mod tests {
             prop_assert_eq!(decode_truncated(&buf).unwrap(), advisory);
         }
 
-        /// A CumulativeAck body round-trips for any up_to and group: the 8-byte LE up_to leads,
+        /// A `CumulativeAck` body round-trips for any `up_to` and group: the 8-byte LE `up_to` leads,
         /// then the group is the body tail (any byte string is a valid name, like SUB).
         #[test]
         fn any_cumulative_ack_round_trips(up_to in any::<u64>(), group in prop::collection::vec(any::<u8>(), 0..512)) {
@@ -5087,7 +5087,7 @@ mod tests {
             prop_assert_eq!(decode_info(&buf).unwrap(), info);
         }
 
-        /// A GapMarker body round-trips for any from/to/bytes/reason (#346) and is always exactly the
+        /// A `GapMarker` body round-trips for any from/to/bytes/reason (#346) and is always exactly the
         /// fixed 25-byte layout (three LE u64 fields then a one-byte reason). Any reason byte is a
         /// valid, tolerated marker (the codec does not validate the reason), so an unknown future
         /// reason still round-trips.
@@ -5132,7 +5132,7 @@ mod tests {
         }
 
         /// DECODE SAFETY: a hostile handshake body (an arbitrary version byte and an arbitrary declared
-        /// field length, with too few bytes to back it) is a typed BodyError, never a panic or an
+        /// field length, with too few bytes to back it) is a typed `BodyError`, never a panic or an
         /// over-allocation. The declared `field_len` can claim up to 65535 bytes while the body holds
         /// only a few; the cap-before-alloc `take` rejects it as Truncated.
         #[test]
@@ -6509,7 +6509,7 @@ mod tests {
         // decode caps at MAX_*_LEN, so the strategies stay at/under MAX_*_LEN (the asymmetry above the
         // cap is by design and pinned by the separate MAX+1-rejection tests).
 
-        /// PubTo: a stream-id prefix followed by the verbatim PubBody tail (empty tail included).
+        /// `PubTo`: a stream-id prefix followed by the verbatim `PubBody` tail (empty tail included).
         #[test]
         fn any_pub_to_round_trips(
             stream_id in prop::collection::vec(any::<u8>(), 0..=MAX_STREAM_ID_LEN),
@@ -6552,7 +6552,7 @@ mod tests {
             }
         }
 
-        /// SubTo: a stream-id and a work-group name, each length-framed inside the block.
+        /// `SubTo`: a stream-id and a work-group name, each length-framed inside the block.
         #[test]
         fn any_sub_to_round_trips(
             stream_id in prop::collection::vec(any::<u8>(), 0..=MAX_STREAM_ID_LEN),
@@ -6569,7 +6569,7 @@ mod tests {
             prop_assert_eq!(decode_sub_to(&buf).unwrap(), msg);
         }
 
-        /// TxnPrepare: a txn-id + stream-id prefix followed by the verbatim PubBody tail (empty
+        /// `TxnPrepare`: a txn-id + stream-id prefix followed by the verbatim `PubBody` tail (empty
         /// included), sweeping both ids over 0..=their caps.
         #[test]
         fn any_txn_prepare_round_trips(
@@ -6611,7 +6611,7 @@ mod tests {
             }
         }
 
-        /// TxnListen: just the listener group, length-framed (empty and at-cap included).
+        /// `TxnListen`: just the listener group, length-framed (empty and at-cap included).
         #[test]
         fn any_txn_listen_round_trips(
             group in prop::collection::vec(any::<u8>(), 0..=MAX_TXN_LISTEN_GROUP_LEN),

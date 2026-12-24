@@ -30,6 +30,16 @@ negotiated wire envelope are the stability anchors called out per entry.
 - Partition-addressed ack checkpoints are now interval-gated (#545, V2-M3): `ack_partition` no longer reopens + fsyncs the partition cursor checkpoint on EVERY ack; it writes on the same `checkpoint_interval` cadence as the default stream's and named streams' cursors (plus the unchanged clean-shutdown flush), so per-message ack stays O(1) with no per-ack fsync. At-least-once contract unchanged: a hard crash redelivers at most ~`checkpoint_interval` already-acked messages per partition group (previously 0 for partitions; the default/named cursors already had exactly this contract).
 - Rolling-release calendar version format changed from `YYYY.MMDD.N` to `YYMM.1DD.1{Build}` (e.g. `2607.108.13` for 2026-07-08 build 3). The `1` prefixes on the day and build keep every component leading-zero-free, so the version is now valid SemVer and monotonically increasing, while still reading as a calendar version. Only the rolling (continuous) channel is affected; the formal `v*` semver channel and the internal crate version are unchanged.
 
+### Fixed
+
+- The build and every CI lane compile again on current Rust: a renamed standard-library method is allowed where the 1.78 MSRV lacks the replacement, and new lints are resolved (refs #142).
+- `cargo deny check` passes again: the client crates' path-only dev-dependencies are an allowed exception to the wildcard ban, which had been failing since they were introduced (refs #1201, #1202).
+- The mTLS client-certificate verifier uses the broker's own crypto provider instead of the process-wide default (refs #766).
+
+### Security
+
+- Dependency updates for 13 advisories (`rustls`, `rustls-webpki`, `tokio`, `serde_json`, and the opt-in `zstd` crates) and one yanked crate, all within the 1.78 MSRV and with the bundled zstd C library unchanged at 1.5.7 (#1209, #1210, #1211, #1212, #1213, #1214, #1215, #1216, #1217, #1218, #1220, #1221, #1222).
+
 ## [v0.1.0]
 
 _Release date set at tag time by the maintainer (prepared 2026-07-07)._

@@ -1091,7 +1091,7 @@ mod tests {
         /// #543 criterion: under ANY ack order and any cap R >= 1, the run count never exceeds R,
         /// the watermark stays monotonic and never passes an unacked offset, a Recorded ack reads
         /// acked, and a Shed ack reads unacked with the cursor bit-identical (dup-not-loss). With
-        /// R = usize::MAX the bounded ack is exactly the unbounded `ack`.
+        /// `R = usize::MAX` the bounded ack is exactly the unbounded `ack`.
         #[test]
         fn bounded_ack_caps_the_runs_and_never_skips_a_gap(
             acks in prop::collection::vec(0u64..60, 0..120),

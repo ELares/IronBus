@@ -402,7 +402,9 @@ impl Drop for HalfOpenSlot {
     fn drop(&mut self) {
         if let Some(guard) = &self.guard {
             // Saturating decrement: a slot is created exactly once per admitted accept and dropped
-            // exactly once, so this never underflows in practice; saturate defensively.
+            // exactly once, so this never underflows in practice; saturate defensively. Newer
+            // toolchains rename `fetch_update` to `try_update`, which the 1.78 MSRV does not have.
+            #[allow(deprecated)]
             let _ = guard
                 .half_open
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {

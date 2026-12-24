@@ -157,10 +157,14 @@ pub fn server_config_mtls_from_pem(
     if added == 0 {
         return Err(TlsConfigError::NoTrustAnchor);
     }
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
-        .build()
-        .map_err(|e| TlsConfigError::ClientVerifier(e.to_string()))?;
-    let config = ServerConfig::builder_with_provider(provider())
+    let provider = provider();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        provider.clone(),
+    )
+    .build()
+    .map_err(|e| TlsConfigError::ClientVerifier(e.to_string()))?;
+    let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(TLS13_ONLY)
         .expect("TLS 1.3 is supported by the aws-lc-rs provider")
         .with_client_cert_verifier(verifier)

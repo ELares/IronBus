@@ -125,7 +125,9 @@ impl ConnectionMetrics {
     pub fn record_close(&self) {
         self.closed.fetch_add(1, Ordering::Relaxed);
         // Saturating decrement: load-then-CAS-down, but a simple fetch_update keeps it lock-free and
-        // never wraps below zero even under a (defended-against) double close.
+        // never wraps below zero even under a (defended-against) double close. Newer toolchains rename
+        // it to `try_update`, which the 1.78 MSRV does not have.
+        #[allow(deprecated)]
         let _ = self
             .currently_open
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {

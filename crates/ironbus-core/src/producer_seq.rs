@@ -993,7 +993,7 @@ mod tests {
         }
 
         /// The fuzz round-trip property under `cargo test` (the seeded regression for
-        /// fuzz/fuzz_targets/seq_snapshot.rs): the decoder is TOTAL over arbitrary/torn bytes —
+        /// `fuzz/fuzz_targets/seq_snapshot.rs`): the decoder is TOTAL over arbitrary/torn bytes —
         /// it returns a typed error or a valid set, and proptest turns any panic into a failure.
         #[test]
         fn decode_never_panics_on_arbitrary_bytes(
@@ -1004,7 +1004,7 @@ mod tests {
 
         /// The same total-decoder property biased toward WELL-FORMED headers (correct version and a
         /// small declared count), so the fuzzer spends its bytes inside the per-entry length/slicing
-        /// arithmetic — the exact `pos + 2` / `pos + plen + 24` math the BadLength paths guard —
+        /// arithmetic — the exact `pos + 2` / `pos + plen + 24` math the `BadLength` paths guard —
         /// rather than bouncing off the version/crc gates.
         #[test]
         fn decode_never_panics_on_structured_torn_bytes(

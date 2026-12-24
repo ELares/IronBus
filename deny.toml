@@ -38,6 +38,11 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The client crates dev-depend on the in-repo broker by PATH ONLY (no `version`), because a versioned
+# dev-dependency would have to exist on crates.io before the client could publish (#1201, #1202). This
+# allows exactly that: a path-only dependency that is a dev-dependency or sits in an unpublished crate.
+# A registry wildcard, or a path-only normal dependency of a published crate, is still denied.
+allow-wildcard-paths = true
 # Per #139, the default path is pure Rust: no vendored-C crate is allowed on it. The default
 # compression codec is lz4_flex (pure Rust); zstd (zstd-sys, vendored C) is opt-in only, behind an
 # explicit feature, never on the default path. lz4_flex IS NOW on the record path (#387, the
