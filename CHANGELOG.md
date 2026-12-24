@@ -32,7 +32,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 
 ### Fixed
 
-- The build and every CI lane compile again on current Rust: a renamed standard-library method is allowed where the 1.78 MSRV lacks the replacement, and new lints are resolved (refs #142).
+- The build and every CI lane compile again on current Rust: a renamed standard-library method is allowed where the 1.78 MSRV lacks the replacement, and new lints are resolved.
 - `cargo deny check` passes again: the client crates' path-only dev-dependencies are an allowed exception to the wildcard ban, which had been failing since they were introduced (refs #1201, #1202).
 - The mTLS client-certificate verifier uses the broker's own crypto provider instead of the process-wide default (refs #766).
 

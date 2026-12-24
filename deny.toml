@@ -40,8 +40,9 @@ multiple-versions = "warn"
 wildcards = "deny"
 # The client crates dev-depend on the in-repo broker by PATH ONLY (no `version`), because a versioned
 # dev-dependency would have to exist on crates.io before the client could publish (#1201, #1202). This
-# allows exactly that: a path-only dependency that is a dev-dependency or sits in an unpublished crate.
-# A registry wildcard, or a path-only normal dependency of a published crate, is still denied.
+# exempts a dependency with no version only if it is a path (or git) dependency, and either a
+# dev-dependency or in an unpublished crate. A registry wildcard, or a path-only normal dependency of a
+# published crate, is still denied here, and any git source is denied by `[sources]` below.
 allow-wildcard-paths = true
 # Per #139, the default path is pure Rust: no vendored-C crate is allowed on it. The default
 # compression codec is lz4_flex (pure Rust); zstd (zstd-sys, vendored C) is opt-in only, behind an
@@ -58,15 +59,16 @@ allow-wildcard-paths = true
 # (ADR-0003: the default codec stays pure-Rust lz4_flex). cargo-deny, however, resolves with
 # `all-features` (see `[graph]`), so it DOES see the feature tree, and `zstd-sys` (the vendored-C
 # zstd binding, `links = "zstd"`) is therefore DELIBERATELY NOT name-banned below: it is the
-# explicitly allowed C-FFI under the feature. It is `MIT/Apache-2.0` (on the license allow-list) and
-# is built VENDORED + STATIC (the `pkg-config` feature is NOT enabled, so zstd-sys compiles the
-# bundled `zstd.1.5.7` C source rather than dynamically linking a system libzstd: the #77 musl
-# static requirement). Its transitive `zstd`/`zstd-safe` are pure-Rust wrappers; `blake3` (the
-# content-addressed dict_id hash) is pulled by the same feature and built with its `pure` feature so
-# it compiles NO C/assembly (`CC0-1.0 OR Apache-2.0`, accepted via the Apache-2.0 arm; `cc` is a
-# build-dep of both but runs nothing on the default graph and is off the SHIPPED graph). The
-# `scripts/ci/cffi-ban.sh` STRUCTURAL guard still bans zstd-sys/zstd on the DEFAULT graph it scopes
-# to, so the default build can never acquire the C-FFI silently; the allowance is feature-only.
+# explicitly allowed C-FFI under the feature. It is `BSD-3-Clause AND BSD-2-Clause` (both on the
+# license allow-list) and is built VENDORED + STATIC (the `pkg-config` feature is NOT enabled, so
+# zstd-sys compiles the bundled `zstd.1.5.7` C source rather than dynamically linking a system
+# libzstd: the #77 musl static requirement). Its transitive `zstd`/`zstd-safe` are pure-Rust
+# wrappers; `blake3` (the content-addressed dict_id hash) is pulled by the same feature and built
+# with its `pure` feature so it compiles NO C/assembly (`CC0-1.0 OR Apache-2.0`, accepted via the
+# Apache-2.0 arm; `cc` is a build-dep of both but runs nothing on the default graph and is off the
+# SHIPPED graph). The `scripts/ci/cffi-ban.sh` STRUCTURAL guard still bans zstd-sys/zstd on the
+# DEFAULT graph it scopes to, so the default build can never acquire the C-FFI silently; the
+# allowance is feature-only.
 #
 # THE OPT-IN TLS C-FFI ALLOWANCE (ADR-0004, #766/#107). The owner ratified TLS 1.3 behind the
 # NON-DEFAULT `tls` Cargo feature of ironbus-server, whose crypto provider is `aws-lc-rs` (rustls's
