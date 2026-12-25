@@ -174,6 +174,17 @@ impl AckCursor {
         AckCursor::resume_with_ahead(Offset::new(committed), ahead).map_err(SnapshotError::Ranges)
     }
 
+    /// The cursor in the `payload` of a checkpoint: a snapshot, or just the committed offset in 8 bytes, as the
+    /// first versions wrote it (#182). `None` if this version cannot read it.
+    #[must_use]
+    pub fn from_checkpoint(payload: &[u8]) -> Option<AckCursor> {
+        if payload.len() >= Self::SNAPSHOT_MIN_LEN {
+            return AckCursor::decode_snapshot(payload).ok();
+        }
+        let committed = payload.get(..8)?;
+        Some(AckCursor::resume(Offset::new(read_u64(committed, 0))))
+    }
+
     /// The committed offset: every offset below it is acked, and it is the next offset a
     /// recovery or a fresh consumer should resume from.
     #[must_use]
@@ -847,6 +858,22 @@ mod tests {
         let restored = AckCursor::decode_snapshot(&buf).expect("own snapshot decodes");
         assert_eq!(restored, c);
         assert_eq!(restored.ahead_ranges(), c.ahead_ranges());
+    }
+
+    #[test]
+    fn a_checkpoint_holds_a_snapshot_or_just_the_committed_offset() {
+        let cursor = AckCursor::resume_with_ahead(off(7), vec![(9, 11)]).unwrap();
+        let mut payload = Vec::new();
+        cursor.encode_snapshot(&mut payload);
+        assert_eq!(AckCursor::from_checkpoint(&payload), Some(cursor));
+        let old = AckCursor::from_checkpoint(&300u64.to_le_bytes());
+        assert_eq!(old, Some(AckCursor::resume(off(300))));
+
+        // A newer version, or too short for anything.
+        payload[0] += 1;
+        assert_eq!(AckCursor::from_checkpoint(&payload), None);
+        assert_eq!(AckCursor::from_checkpoint(&[1; 7]), None);
+        assert_eq!(AckCursor::from_checkpoint(&[]), None);
     }
 
     #[test]

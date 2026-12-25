@@ -338,7 +338,7 @@ under `--json` the flag is mandatory (no interactive prompt). A missing group/st
 verbs take the same exclusive data-dir lock as `admin consumer-reset` (exit 5 if a broker is running).
 
 ```json
-{"schema":"ironbus.cli.group-ls.v1","groups":[{"group":"<name>","committed":7,"lag":3,"in_range":true}],"count":1,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.group-ls.v1","groups":[{"group":"<name>","committed":7,"lag":3,"in_range":true}],"count":1,"unreadable":[],"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.group-info.v1","group":"<name>","committed":7,"lag":3,"in_range":true,"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.group-rm.v1","group":"<name>","removed":true,"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.stream-ls.v1","streams":[{"stream":"","earliest_retained":0,"durable_head":4,"records":4,"has_loss":false}],"count":1,"ok":true,"exit_code":0}
@@ -348,6 +348,11 @@ verbs take the same exclusive data-dir lock as `admin consumer-reset` (exit 5 if
 {"schema":"ironbus.cli.stream-rm.v1","stream":"<name>","records_dropped":5,"segments_removed":1,"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.dlq-ls.v1","records":4,"by_group":[{"group":"<name>","records":4}],"damaged_records":0,"ok":true,"exit_code":0}
 ```
+
+`unreadable` lists the groups whose saved position cannot be read, as `{"group":"<name>","damaged":true}`.
+If one is `damaged`, its position is lost, and `group ls` returns exit 3. `false` means that a crash
+has torn the very first write, so there was no position to lose. `group info` of a damaged group
+is exit 3 too, with the message on stderr.
 
 `group reset` reuses `ironbus.cli.admin-consumer-reset.v1`; `dlq peek` reuses the `dump --dlq`
 record stream; `dlq redrive` reuses `ironbus.cli.admin-dlq-redrive.v1`. The `group-purge`/
@@ -485,7 +490,7 @@ of the two conditions below; `consumer lag` does not exist yet.
 Exit `3` is **handled corruption / a structured-but-degraded result**: the command RAN TO
 COMPLETION and produced a structured result, but that result reports a degraded condition
 the operator should alert on. It is the code that lets an alert fire WITHOUT the command
-itself having failed. Two conditions return `3`:
+itself having failed. Three conditions return `3`:
 
 1. A read-only inspection (`scrub`, `verify`, `peek`, `dump`, `dlq ls`), or `repair`, completed and
    reported one or more SKIPPED records: it read past a corrupt span, marked it
@@ -493,6 +498,8 @@ itself having failed. Two conditions return `3`:
    is in the trailing loss object and counted in the result object's `detail`.
 2. A `--max-lag` threshold was exceeded (3.3): the lag query succeeded and returned a real
    number, but the number breaches the operator's threshold.
+3. The saved position of a work-group is damaged (`verify`, `group ls`, `group info`) or lies outside
+   its log (`verify`).
 
 In both cases the command SUCCEEDED at its job (it scrubbed, it dumped, it measured); the
 non-zero code communicates the DEGRADED FINDING, not a command failure. Under `--json` the

@@ -2727,23 +2727,35 @@ fn snapshot_payload(cursor: &AckCursor) -> Vec<u8> {
     out
 }
 
-/// Reconstructs a work-group cursor from a recovered checkpoint payload, clamped to the durable
+/// Reconstructs the cursor of a work-group from what was in its checkpoint in `fs`, clamped to the durable
 /// log head `flushed`: the committed watermark can never legitimately exceed the head, and every
-/// acked-ahead range must reference a durable record. The current format is the full snapshot
-/// (#235); a payload too short to be a snapshot is the legacy committed-only format (#182), its
-/// leading 8 little-endian bytes the committed offset. Clamping down is at-least-once-safe.
-fn resume_cursor_from_snapshot(recovered: Option<&[u8]>, flushed: u64) -> AckCursor {
-    let recovered_cursor = match recovered {
-        Some(p) if p.len() >= AckCursor::SNAPSHOT_MIN_LEN => AckCursor::decode_snapshot(p).ok(),
-        Some(p) => {
-            let committed = p
-                .get(..8)
-                .and_then(|s| <[u8; 8]>::try_from(s).ok())
-                .map_or(0, u64::from_le_bytes);
-            Some(AckCursor::resume(Offset::new(committed)))
-        }
-        None => None,
-    };
+/// acked-ahead range must reference a durable record. Clamping down is at-least-once-safe.
+///
+/// If the position is lost, because the checkpoint is damaged or this version cannot read it, the group
+/// starts over. That is logged and counted, as [`observe_checkpoint_damage`] does for other checkpoints.
+fn resume_cursor<F: Filesystem>(
+    fs: &F,
+    group: &str,
+    state: RecoveredCheckpoint,
+    flushed: u64,
+) -> AckCursor {
+    let is_damaged = state.is_damaged();
+    let payload = state.into_option();
+    let recovered_cursor = payload.as_deref().and_then(AckCursor::from_checkpoint);
+    if is_damaged || (payload.is_some() && recovered_cursor.is_none()) {
+        record_checkpoint_damage(CheckpointArtifact::Cursor);
+        let cause = if is_damaged {
+            "both copies of it are damaged"
+        } else {
+            "this version cannot read it"
+        };
+        tracing::warn!(
+            log = fs.location(),
+            group,
+            cause,
+            "the saved position of a consumer group is lost, and the group gets all messages again"
+        );
+    }
     let recovered_committed = recovered_cursor.as_ref().map_or(0, |c| c.committed().get());
     debug_assert!(
         recovered_committed <= flushed,
@@ -2865,8 +2877,7 @@ fn recover_named_groups<F: Filesystem>(
         let cursor_name = group_checkpoint_name(&gname);
         let gcursor = if fs.exists(&cursor_name)? {
             let (_, state) = Checkpoint::open(fs.open(&cursor_name)?)?;
-            let recovered = observe_checkpoint_damage(state, CheckpointArtifact::Cursor);
-            resume_cursor_from_snapshot(recovered.as_deref(), flushed)
+            resume_cursor(fs, &gname, state, flushed)
         } else {
             AckCursor::new()
         };
@@ -2987,8 +2998,7 @@ fn recover_stream_groups_at<F: Filesystem>(
         let cursor_name = group_checkpoint_name(&group);
         let cursor = if fs.exists(&cursor_name)? {
             let (_, state) = Checkpoint::open(fs.open(&cursor_name)?)?;
-            let recovered = observe_checkpoint_damage(state, CheckpointArtifact::Cursor);
-            resume_cursor_from_snapshot(recovered.as_deref(), flushed)
+            resume_cursor(fs, &group, state, flushed)
         } else {
             AckCursor::new()
         };
@@ -4820,7 +4830,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
         };
         let (checkpoint, cursor_state) = Checkpoint::open(checkpoint_file)?;
-        let recovered = observe_checkpoint_damage(cursor_state, CheckpointArtifact::Cursor);
+        // A damaged position is proof of a consumer just like an intact one.
+        let has_saved_position = !matches!(cursor_state, RecoveredCheckpoint::Empty);
 
         // Open (creating if absent) the default group's attempt-count checkpoint (#358) and recover
         // its snapshot, so the durable per-message attempt counts seed the default lease table below
@@ -4858,7 +4869,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // resumes its attempt number instead of resetting to 1, so `MaxDeliver` routes a poison
         // record to the DLQ after at least `MaxDeliver` attempts TOTAL across the restart (at most that
         // plus the redeliveries not yet checkpointed when the crash hit; never below the durable floor).
-        let cursor = resume_cursor_from_snapshot(recovered.as_deref(), flushed);
+        let cursor = resume_cursor(log.filesystem(), "", cursor_state, flushed);
         let default_committed = cursor.committed().get();
         let mut default_group = resume_work_group(
             cursor,
@@ -4873,7 +4884,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // protect floor for a deployment that only consumes through named groups. The first
         // consumer interaction in this process, or any durable state at the next open, marks it
         // a real consumer with the full slow-consumer protection.
-        default_group.touched = recovered.is_some() || recovered_attempts.is_some();
+        default_group.touched = has_saved_position || recovered_attempts.is_some();
         let mut groups = BTreeMap::new();
         groups.insert(DEFAULT_GROUP.to_string(), default_group);
         // Discover and resume each NAMED work-group from its own `cursor-<hex>.ckpt` (#60),
@@ -6844,8 +6855,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let fs = self.log.filesystem();
             let cursor = if fs.exists(&name)? {
                 let (_, state) = Checkpoint::open(fs.open(&name)?)?;
-                let recovered = observe_checkpoint_damage(state, CheckpointArtifact::Cursor);
-                resume_cursor_from_snapshot(recovered.as_deref(), flushed)
+                resume_cursor(fs, group, state, flushed)
             } else {
                 AckCursor::new()
             };
@@ -18017,6 +18027,56 @@ mod tests {
             vec![2, 3],
             "only the uncommitted tail redelivers"
         );
+    }
+
+    /// A group that starts over without a word looks as if the broker had forgotten it (#1206).
+    #[test]
+    fn a_lost_position_is_logged_and_counted() {
+        use ironbus_storage::checkpoint::checkpoint_damaged_total;
+        use ironbus_storage::io::RandomAccessFile;
+
+        for is_damaged in [false, true] {
+            let mut e = open(config(10, 5));
+            produce(&mut e, b"a");
+            produce(&mut e, b"b");
+            let fs = e.into_filesystem();
+            let mut payload = Vec::new();
+            AckCursor::resume(Offset::new(1)).encode_snapshot(&mut payload);
+            if !is_damaged {
+                payload[0] += 1; // Written by a newer version.
+            }
+            for name in [CURSOR_CHECKPOINT, &group_checkpoint_name("workers")] {
+                let _ = fs.remove(name);
+                let (mut checkpoint, _) = Checkpoint::open(fs.create_new(name).unwrap()).unwrap();
+                checkpoint.write(&payload).unwrap();
+                checkpoint.write(&payload).unwrap();
+                let file = fs.open(name).unwrap();
+                let slot = file.len().unwrap() / 2;
+                for at in [10, slot + 10].into_iter().filter(|_| is_damaged) {
+                    file.write_all_at(&[0xFF], at).unwrap();
+                }
+            }
+
+            let before = checkpoint_damaged_total(CheckpointArtifact::Cursor);
+            let lines = logged(|| {
+                let e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
+                assert_eq!(e.committed_offset(), Offset::ZERO);
+                // Retention must not take the messages that the group is to get again.
+                assert!(e.groups.values().all(|group| group.touched));
+            });
+            assert!(checkpoint_damaged_total(CheckpointArtifact::Cursor) >= before + 2);
+            let cause = if is_damaged {
+                "both copies of it are damaged"
+            } else {
+                "this version cannot read it"
+            };
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            for (line, group) in lines.iter().zip(["", "workers"]) {
+                assert!(line.contains("gets all messages again"), "{line}");
+                assert!(line.contains(cause), "{line}");
+                assert!(line.contains(&format!("\"group\":\"{group}\"")), "{line}");
+            }
+        }
     }
 
     #[test]
