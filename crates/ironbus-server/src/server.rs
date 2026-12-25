@@ -2061,6 +2061,98 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
     }
 
     #[test]
+    fn a_connection_that_breaks_down_leaves_no_withheld_ack_behind() {
+        use crate::cluster::{
+            AckReplicatedBody, ClientAckGate, ClusterAckLevel, DataPlaneController,
+            DataPlaneServer, IsrConfig, ProduceAckSeam,
+        };
+        use ironbus_storage::log::{Log, LogConfig};
+        let (handle, actor) = spawn_inmem();
+        // A leader whose followers have not reported anything yet.
+        let log = Log::open(InMemoryFs::new(), SystemClock::new(), LogConfig::default()).unwrap();
+        let mut controller = DataPlaneController::new(1);
+        controller.start_leader(
+            0,
+            Arc::new(log.read_plane().unwrap()),
+            ironbus_core::epoch_cache::EpochCache::new(),
+            &[1, 2, 3],
+            IsrConfig {
+                min_isr: 2,
+                max_lag_records: 0,
+            },
+        );
+        let server = DataPlaneServer::new(1, ProduceAckSeam::new(controller));
+        let gate = Arc::new(ClientAckGate::new(
+            Arc::new(std::sync::Mutex::new(server)),
+            ClusterAckLevel::C2Fsync,
+        ));
+        let slot = Arc::new(std::sync::OnceLock::new());
+        assert!(slot.set(Arc::clone(&gate)).is_ok());
+        let handle = handle.with_client_ack_slot(slot);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, peer) = listener.accept().unwrap();
+        let same_stream = stream.try_clone().unwrap();
+        let connection = std::thread::spawn({
+            let engine = handle.clone();
+            move || {
+                let connz = Arc::new(ConnectionMetrics::new());
+                handle_connection(
+                    stream,
+                    &TlsTermination::default(),
+                    &engine,
+                    MemberId::new(0),
+                    None,
+                    &connz,
+                    None,
+                    peer.ip(),
+                    None,
+                    None,
+                )
+            }
+        });
+        let mut message = Vec::new();
+        encode_pub(
+            &PubBody {
+                flags: 0,
+                timestamp_ms: 0,
+                key: b"",
+                headers: b"",
+                dedup: None,
+                fire_and_forget: false,
+                payload: b"withheld",
+            },
+            &mut message,
+        )
+        .unwrap();
+        let mut requests = frame(FrameType::Connect, b"");
+        requests.extend(frame(FrameType::Pub, &message));
+        requests.extend(frame(FrameType::Pub, &message));
+        client.write_all(&requests).unwrap();
+        let withheld = || gate.server().lock().unwrap().seam().parked_len();
+        for _ in 0..1_000 {
+            let stored = handle.with(|e| e.durable_offset().get()).unwrap();
+            if stored == 2 && withheld() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(withheld(), 1, "the second one waits behind the first");
+
+        // The first ack may go out, but it cannot be written any more.
+        same_stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let report = AckReplicatedBody {
+            follower_id: 2,
+            fsynced_offset: 1,
+        };
+        gate.on_follower_report(0, &report);
+        assert!(connection.join().unwrap().is_err());
+        assert_eq!(withheld(), 0);
+        drop(recover_engine(handle, actor));
+    }
+
+    #[test]
     fn a_clean_disconnect_checkpoints_the_cursor() {
         // The default interval is 1024, so a single ack does NOT trigger maybe_checkpoint:
         // the committed cursor can only become durable here via the close-path checkpoint the

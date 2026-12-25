@@ -26,7 +26,7 @@
 //!   so a `C2-fsync` produce's `PubAck` is GATED through the quorum (the durability win): the ack is
 //!   released only once `min_isr` replicas — the leader plus a quorum of in-sync followers — have each
 //!   `fdatasync`'d the record ([`DataPlaneController::park_produce_ack`] +
-//!   [`DataPlaneController::release_quorum_acked`]). Below `min_isr` the gate releases NOTHING — the
+//!   [`DataPlaneController::apply_follower_report`]). Below `min_isr` the gate releases NOTHING: the
 //!   produce blocks, never a false ack (#593).
 //! * **[`PartitionRole::Follower`]** — the node holds a replica but does not lead. It runs the
 //!   follower fetch loop ([`DataPlaneController::make_fetch_request`] /
@@ -75,8 +75,7 @@
 //! * [`ProduceAckSeam`] threads a REAL produce's wire `PubAck` FRAME BYTES (exactly what
 //!   `session::reply_pub_ack` would write) through the [`QuorumAckGate`] via the controller's
 //!   [`park_produce_ack`](DataPlaneController::park_produce_ack) /
-//!   [`apply_follower_report`](DataPlaneController::apply_follower_report) /
-//!   [`release_quorum_acked`](DataPlaneController::release_quorum_acked). Its single decision point,
+//!   [`apply_follower_report`](DataPlaneController::apply_follower_report). Its single decision point,
 //!   [`ProduceAckSeam::on_local_fsynced_ack`], is called AFTER the produce's local fsync returned
 //!   `Appended(offset)` (the leader's I2 holds) and PARKS the wire reply — withholding it from the wire
 //!   — ONLY for a clustered `C2-fsync` produce to a partition this node LEADS; in EVERY other case
@@ -911,12 +910,13 @@ impl<F: Filesystem, C: Clock> DataPlaneController<F, C> {
         }
     }
 
-    /// Re-drive the quorum-ack release for `partition` against the CURRENT ISR state without a new
-    /// report (e.g. after a local-fsync advance, or to re-check after a follower rejoins the ISR).
-    /// Releases any now-quorum-committed parked acks. Leader-only; no-op tokens otherwise.
+    /// Drives the quorum-ack release for `partition` against the CURRENT ISR state without a new report.
+    /// The broker never has to: a message is only parked while followers lack it, so the report that
+    /// changes that releases it.
     ///
     /// # Errors
     /// As [`serve_fetch`](Self::serve_fetch).
+    #[cfg(test)]
     pub fn release_quorum_acked(
         &mut self,
         partition: u64,
@@ -1575,15 +1575,10 @@ fn empty_raw_read(from: Offset) -> RawSealedRead {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AckDisposition {
     /// Write the wire reply NOW (the existing immediate local-fsync ack): single-node, no-cluster,
-    /// `C0`/`C1`/`C2-pagecache`, or a partition this node does not LEAD. The bytes are the produce's
-    /// own reply, returned verbatim — the caller's write path is byte-for-byte unchanged.
+    /// `C0`/`C1`/`C2-pagecache`, or a partition this node does not LEAD. Also a clustered `C2-fsync`
+    /// produce that enough replicas have already `fdatasync`'d. The bytes are the produce's own reply,
+    /// returned verbatim.
     WriteNow(Vec<u8>),
-    /// Write these wire replies NOW, in offset order: the clustered `C2-fsync` produce was parked, but
-    /// the quorum had ALREADY fsync'd the offset (a follower reported past it before this produce's
-    /// local fsync completed), so the gate released its real reply (and any co-released earlier ones)
-    /// straight back. The common clustered case is [`AckDisposition::Parked`]; this is the
-    /// already-committed fast release. Never empty (the parked produce's own reply is always present).
-    WriteNowBatch(Vec<Vec<u8>>),
     /// The wire reply is PARKED behind the quorum-fsync gate (clustered `C2-fsync` to a led partition):
     /// nothing goes on the wire until [`ProduceAckSeam::on_follower_report`] releases it on quorum
     /// fsync. Below `min_isr` it stays parked — no false ack on the wire (#593).
@@ -1696,9 +1691,8 @@ impl<F: Filesystem, C: Clock> ProduceAckSeam<F, C> {
     /// Returns [`AckDisposition::Parked`] — withholding `reply_bytes` inside the quorum gate — ONLY for
     /// a clustered `C2-fsync` produce to a partition THIS node leads. In every other case it returns
     /// [`AckDisposition::WriteNow(reply_bytes)`](AckDisposition::WriteNow) verbatim: the caller writes
-    /// the reply immediately, byte-for-byte the existing path. The gate's release re-checks the current
-    /// quorum-commit in case it is already satisfied (a fast follower that reported before this park),
-    /// so a just-parked ack that is ALREADY quorum-committed is handed straight back to write now.
+    /// the reply immediately, byte-for-byte the existing path. So it does when a fast follower reported
+    /// past `offset` before this call, and the quorum has it already.
     ///
     /// # Errors
     /// [`DataPlaneError`] only if the controller rejects the park (it never does for a led partition —
@@ -1741,6 +1735,13 @@ impl<F: Filesystem, C: Clock> ProduceAckSeam<F, C> {
         if !ack_level.ack_implies_quorum_fsync() || !self.controller.is_leader(partition) {
             return Ok(AckDisposition::WriteNow(reply_bytes));
         }
+        // A follower may have reported past this offset before the produce got here: then there is
+        // nothing left to wait for. Asked before parking, because the gate only releases when the next
+        // report comes in, and that may take until the next message.
+        let committed = self.controller.quorum_commit(partition);
+        if committed.is_some_and(|committed| offset < committed) {
+            return Ok(AckDisposition::WriteNow(reply_bytes));
+        }
         // Thread a fresh token through the controller's gate at the appended offset FIRST (it is
         // cap-checked), THEN — only on a successful park — store the REAL wire bytes keyed by that token.
         // The leader has ALREADY locally fsync'd (the I2 ack-after-its-own-fsync); the gate adds the
@@ -1754,22 +1755,7 @@ impl<F: Filesystem, C: Clock> ProduceAckSeam<F, C> {
         }
         self.next_token = self.next_token.wrapping_add(1);
         self.parked.insert(token, (owner, reply_bytes));
-        // Re-check the CURRENT quorum-commit: a follower may already have reported past this offset
-        // (its report arrived before this produce's local fsync completed), in which case the ack is
-        // immediately quorum-committed and we hand the real bytes straight back to write now. Below
-        // min_isr this releases nothing and the ack stays parked (no false ack on the wire).
-        let released = self.take_released_owned(partition)?;
-        if released.is_empty() {
-            Ok(AckDisposition::Parked)
-        } else {
-            // The quorum had already fsync'd this offset (a follower reported past it before this
-            // produce's local fsync completed), so the gate released the real reply (and any
-            // co-released earlier ones, in offset order) straight back to write now. The un-owned
-            // disposition drops the owner tags (the caller of the un-owned path holds one connection).
-            Ok(AckDisposition::WriteNowBatch(
-                released.into_iter().map(|(_owner, bytes)| bytes).collect(),
-            ))
-        }
+        Ok(AckDisposition::Parked)
     }
 
     /// Feed a follower's [`AckReplicatedBody`] for `partition` into the gate and return the REAL wire
@@ -1805,17 +1791,6 @@ impl<F: Filesystem, C: Clock> ProduceAckSeam<F, C> {
         report: &AckReplicatedBody,
     ) -> Result<Vec<(u64, Vec<u8>)>, DataPlaneError> {
         let tokens = self.controller.apply_follower_report(partition, report)?;
-        Ok(self.owned_bytes_for_tokens(&tokens))
-    }
-
-    /// Re-drive the quorum-ack release for `partition` against the CURRENT ISR state (e.g. after the
-    /// leader's own local fsync advanced, or a follower rejoined the ISR) and return any newly-released
-    /// owner-tagged wire `PubAck` byte-frames in offset order. Below `min_isr` releases nothing.
-    fn take_released_owned(
-        &mut self,
-        partition: u64,
-    ) -> Result<Vec<(u64, Vec<u8>)>, DataPlaneError> {
-        let tokens = self.controller.release_quorum_acked(partition)?;
         Ok(self.owned_bytes_for_tokens(&tokens))
     }
 
@@ -3681,21 +3656,24 @@ mod tests {
             }
         }
         // quorum_commit is now served_end (leader + follower2 both fsync'd through served_end-1). A
-        // produce at served_end-1 is already quorum-committed: parking it releases the real reply now.
+        // produce at served_end-1 is already quorum-committed: its real reply comes straight back, also
+        // while an earlier arrival with a higher offset still waits.
+        let waiting = seam
+            .on_local_fsynced_ack(
+                ClusterAckLevel::C2Fsync,
+                P,
+                served_end,
+                wire_pub_ack(served_end),
+            )
+            .unwrap();
+        assert_eq!(waiting, AckDisposition::Parked);
         let offset = served_end - 1;
         let reply = wire_pub_ack(offset);
         let disposition = seam
             .on_local_fsynced_ack(ClusterAckLevel::C2Fsync, P, offset, reply.clone())
             .unwrap();
-        match disposition {
-            AckDisposition::WriteNowBatch(frames) => {
-                assert_eq!(frames.len(), 1);
-                assert_eq!(frames[0], reply, "the real reply releases straight back");
-                assert_eq!(pub_ack_offset(&frames[0]), offset);
-            }
-            other => panic!("expected an already-committed fast release, got {other:?}"),
-        }
-        assert_eq!(seam.parked_len(), 0, "nothing remains withheld");
+        assert_eq!(disposition, AckDisposition::WriteNow(reply));
+        assert_eq!(seam.parked_len(), 1, "only the later one is withheld");
     }
 
     // ---- C6 reads (#620/#621/#622): leader-lease local + CRAQ follower committed reads -------------

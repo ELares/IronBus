@@ -28,9 +28,12 @@
 //! [`ClientAckGate::on_local_fsynced_ack`] tagging the park with the connection's member id; if the
 //! ack is PARKED it withholds the wire `PubAck`. The runtime's follower-report path calls
 //! [`ClientAckGate::on_follower_report`], which drives the gate and DEPOSITS each released reply into
-//! its owner's outbox. The owning connection then DRAINS its outbox on its OWN next pass
-//! ([`ClientAckGate::drain_released`]) — exactly the cross-thread hand-off the #497 `ProduceConfirm`
-//! registry uses (a terminal produced on another thread, drained on the producer's own pass).
+//! its owner's outbox. The owning connection takes it from there ([`ClientAckGate::next_released`]):
+//! it waits for the reply, and the deposit wakes it.
+//!
+//! A connection hands over ONE produce at a time, the oldest it has not answered, so that its replies
+//! keep the order of its requests. The gate itself does not know that order: an offset does not tell
+//! (a repeated message gets the offset of the first one).
 //!
 //! # Single-node byte-identical (BY CONSTRUCTION)
 //!
@@ -40,11 +43,12 @@
 //! cluster-gated branch is skipped, and the immediate ack-after-local-fsync path is byte-for-byte
 //! today's, with ZERO added work, latency, or allocation. The gate is a no-op without a cluster.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread::Thread;
+use std::time::{Duration, Instant};
 
 use ironbus_core::clock::Clock;
 use ironbus_core::keyshared::MemberId;
@@ -119,10 +123,10 @@ pub struct ClientAckGate<F: Filesystem, C: Clock> {
     /// other level acks immediately. Resolved at serve time (today from the replication factor via
     /// [`ClusterAckLevel::default_for_replication_factor`]); a per-publish wire override is later.
     configured_level: ClusterAckLevel,
-    /// Per-producer-connection released wire `PubAck` byte-frames, keyed by the producer's member id,
-    /// in release (offset) order. The runtime deposits here on quorum-fsync; the owning connection
-    /// drains here on its own pass. Empty for any connection with nothing released-pending.
-    outbox: Mutex<HashMap<u64, Vec<Vec<u8>>>>,
+    /// Per-producer-connection released wire `PubAck` byte-frames, keyed by the producer's member id. The
+    /// runtime deposits here on quorum-fsync; the owning connection takes them. Has no entry for a
+    /// connection with nothing released that does not wait either.
+    outbox: Mutex<HashMap<u64, Outbox>>,
     /// The node-id -> CLIENT-facing address advertise map (#735), the source of the `NOT_LEADER` leader
     /// HINT. When this node holds a non-leader replica role for a partition, the produce path looks up the
     /// current leader's node id (via the shared server's follower target) and maps it here to the address
@@ -164,6 +168,15 @@ pub struct ClientAckGate<F: Filesystem, C: Clock> {
     /// follower-read fails closed to the clean tier. [`PeerSecurity::disabled`] (the default) is the
     /// plaintext confirm the in-process tests drive.
     security: PeerSecurity,
+}
+
+/// What the gate holds for one producer connection.
+#[derive(Default)]
+struct Outbox {
+    /// The released replies it has not taken yet, oldest first.
+    released: VecDeque<Vec<u8>>,
+    /// Its thread, while it waits for the next one.
+    waiting: Option<Thread>,
 }
 
 impl<F: Filesystem, C: Clock> ClientAckGate<F, C> {
@@ -302,8 +315,8 @@ impl<F: Filesystem, C: Clock> ClientAckGate<F, C> {
     /// releases it into this connection's outbox on quorum-fsync — ONLY for a `C2-fsync` configured
     /// level AND a partition THIS node leads, below or at quorum. In every other case (not `C2-fsync`,
     /// not the leader) it returns [`AckDisposition::WriteNow`] with the bytes verbatim and the caller
-    /// writes them immediately, byte-for-byte the existing path. A just-parked ack whose quorum was
-    /// ALREADY met (a fast follower reported first) comes back as [`AckDisposition::WriteNowBatch`].
+    /// writes them immediately, byte-for-byte the existing path. So it does if the quorum ALREADY has the
+    /// offset (a fast follower reported first).
     ///
     /// Locks the shared server briefly (never across a socket write).
     ///
@@ -411,7 +424,7 @@ impl<F: Filesystem, C: Clock> ClientAckGate<F, C> {
 
     /// Feed a follower's [`AckReplicatedBody`] for `partition` into the gate (driven by the runtime's
     /// follower-report path) and DEPOSIT each released wire `PubAck` into its OWNER connection's outbox,
-    /// in offset order, for that connection to flush on its own pass. Below `min_isr` releases NOTHING
+    /// in offset order, for that connection to write. Below `min_isr` releases NOTHING
     /// (the no-false-ack property, on the real client wire). Returns the number of replies released.
     ///
     /// Locks the shared server, THEN the outbox, holding BOTH across the release + deposit — both
@@ -442,28 +455,47 @@ impl<F: Filesystem, C: Clock> ClientAckGate<F, C> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (owner, bytes) in released {
-            outbox.entry(owner).or_default().push(bytes);
+            let owner = outbox.entry(owner).or_default();
+            owner.released.push_back(bytes);
+            if let Some(connection) = owner.waiting.take() {
+                connection.unpark();
+            }
         }
         count
     }
 
-    /// Drain (and remove) every RELEASED wire `PubAck` for producer connection `member`, in release
-    /// (offset) order, for the connection to flush on its OWN pass. Empty for a connection with nothing
-    /// released-pending (the common case), so a connection that never parked a clustered `C2-fsync`
-    /// produce pays only a brief lock + miss.
+    /// Take the next RELEASED wire `PubAck` of producer connection `member`, waiting up to `patience` for
+    /// it. Call it from the connection's own thread, which is the one that a release wakes.
     #[must_use]
-    pub fn drain_released(&self, member: MemberId) -> Vec<Vec<u8>> {
-        let mut outbox = self
-            .outbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        outbox.remove(&member.get()).unwrap_or_default()
+    pub fn next_released(&self, member: MemberId, patience: Duration) -> Option<Vec<u8>> {
+        let began = Instant::now();
+        loop {
+            let left = patience.saturating_sub(began.elapsed());
+            {
+                let mut outboxes = self
+                    .outbox
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let outbox = outboxes.entry(member.get()).or_default();
+                let reply = outbox.released.pop_front();
+                if reply.is_some() || left.is_zero() {
+                    outbox.waiting = None;
+                    if outbox.released.is_empty() {
+                        outboxes.remove(&member.get());
+                    }
+                    return reply;
+                }
+                outbox.waiting = Some(std::thread::current());
+            }
+            std::thread::park_timeout(left);
+        }
     }
 
-    /// Drop every still-withheld ack for a producer connection that DISCONNECTED (#719, #869, #871):
-    /// nobody is left to flush them, so leaving them parked leaks reply bytes + gate-cap slots that an
-    /// unsatisfiable quorum (a follower partitioned below `min_isr`) may never drain. Called from the
-    /// connection-cleanup path, like the #497 `drop_l2_confirms`.
+    /// Drop every still-withheld ack for a producer connection that DISCONNECTED (#719, #869, #871), or
+    /// that has given up waiting and told its producer so: nobody is left to flush them, so leaving them
+    /// parked leaks reply bytes + gate-cap slots that an unsatisfiable quorum (a follower partitioned below
+    /// `min_isr`) may never drain. Also called from the connection-cleanup path, like the #497
+    /// `drop_l2_confirms`.
     ///
     /// Purges in TWO places: the seam's still-PARKED acks + their quorum-ack-gate `pending` slots (via
     /// [`ProduceAckSeam::purge_owner`], so a later follower report can never release — or re-deposit —
@@ -736,7 +768,7 @@ mod tests {
         let disposition = gate.on_local_fsynced_ack(member, P, offset, reply.clone());
         assert_eq!(disposition, AckDisposition::Parked);
         // Nothing is in the owner's outbox yet (no quorum).
-        assert!(gate.drain_released(member).is_empty());
+        assert!(gate.next_released(member, Duration::ZERO).is_none());
 
         // A single follower at offset 0 brings min_isr=2 (leader + follower 2) for offset 0.
         let report = AckReplicatedBody {
@@ -750,14 +782,75 @@ mod tests {
         );
 
         // The owner connection drains the REAL reply bytes (byte-identical to what was parked).
-        let drained = gate.drain_released(member);
         assert_eq!(
-            drained,
-            vec![reply],
+            gate.next_released(member, Duration::ZERO),
+            Some(reply),
             "the released bytes ARE the original PubAck"
         );
         // A second drain is empty (the outbox entry was removed).
-        assert!(gate.drain_released(member).is_empty());
+        assert!(gate.next_released(member, Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn a_follower_report_wakes_the_connection_that_waits_for_it() {
+        let gate = leader_gate(1);
+        let member = MemberId::new(42);
+        let disposition = gate.on_local_fsynced_ack(member, P, 0, wire_ack(0));
+        assert_eq!(disposition, AckDisposition::Parked);
+        std::thread::scope(|scope| {
+            let connection = scope.spawn(|| {
+                let began = Instant::now();
+                let reply = gate.next_released(member, Duration::from_secs(20));
+                (reply, began.elapsed())
+            });
+            let is_waiting = || gate.outbox.lock().unwrap().contains_key(&member.get());
+            for _ in 0..5_000 {
+                if is_waiting() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(is_waiting());
+            let report = AckReplicatedBody {
+                follower_id: 2,
+                fsynced_offset: 1,
+            };
+            assert_eq!(gate.on_follower_report(P, &report), 1);
+            let (reply, waited) = connection.join().unwrap();
+            assert_eq!(reply, Some(wire_ack(0)));
+            assert!(waited < Duration::from_secs(10), "{waited:?}");
+        });
+        assert!(gate.outbox.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_connection_that_waits_in_vain_leaves_nothing_in_the_outbox() {
+        let gate = leader_gate(1);
+        let member = MemberId::new(42);
+        let disposition = gate.on_local_fsynced_ack(member, P, 0, wire_ack(0));
+        assert_eq!(disposition, AckDisposition::Parked);
+        let reply = gate.next_released(member, Duration::from_millis(5));
+        assert_eq!(reply, None);
+        assert!(gate.outbox.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_producer_does_not_wait_for_the_later_message_of_another_one() {
+        // The replies come to the gate in any order, here the later message first.
+        let gate = leader_gate(2);
+        let (first, second) = (MemberId::new(1), MemberId::new(2));
+        for (member, offset) in [(second, 1), (first, 0)] {
+            let disposition = gate.on_local_fsynced_ack(member, P, offset, wire_ack(offset));
+            assert_eq!(disposition, AckDisposition::Parked);
+        }
+        // The follower has the first message only.
+        let report = AckReplicatedBody {
+            follower_id: 2,
+            fsynced_offset: 1,
+        };
+        assert_eq!(gate.on_follower_report(P, &report), 1);
+        assert_eq!(gate.next_released(first, Duration::ZERO), Some(wire_ack(0)));
+        assert_eq!(gate.next_released(second, Duration::ZERO), None);
     }
 
     #[test]
@@ -821,7 +914,7 @@ mod tests {
         };
         assert_eq!(gate.on_follower_report(P, &report), 0);
         assert!(
-            gate.drain_released(member).is_empty(),
+            gate.next_released(member, Duration::ZERO).is_none(),
             "below min_isr the client's wire PubAck is NEVER released (no false ack)"
         );
     }
@@ -845,7 +938,7 @@ mod tests {
                 "{level:?} acks immediately (never quorum-gated)"
             );
             // Nothing was ever parked or released.
-            assert!(gate.drain_released(member).is_empty());
+            assert!(gate.next_released(member, Duration::ZERO).is_none());
         }
     }
 
@@ -875,7 +968,7 @@ mod tests {
             AckDisposition::WriteNow(reply),
             "a non-led produce acks immediately with the REAL reply (no quorum withholding, no loss)"
         );
-        assert!(gate.drain_released(member).is_empty());
+        assert!(gate.next_released(member, Duration::ZERO).is_none());
     }
 
     #[test]
@@ -916,7 +1009,7 @@ mod tests {
             "a post-drop quorum report releases nothing for the disconnected owner"
         );
         assert!(
-            gate.drain_released(member).is_empty(),
+            gate.next_released(member, Duration::ZERO).is_none(),
             "the dead owner's outbox entry is never resurrected (no drain)"
         );
         assert!(
@@ -946,7 +1039,7 @@ mod tests {
         // The released ack is waiting in the outbox; the connection disconnects before draining.
         gate.drop_connection(member);
         assert!(
-            gate.drain_released(member).is_empty(),
+            gate.next_released(member, Duration::ZERO).is_none(),
             "a disconnect drops the undrained released acks (no outbox leak)"
         );
     }

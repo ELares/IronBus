@@ -78,7 +78,7 @@
 //! cluster with `min_isr >= 2`. This module adds no state and no code to the single-node append path;
 //! merely linking it changes nothing on disk or on the wire for a standalone broker.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use ironbus_proto::frame::{
     decode_frame_with_cap, encode_frame, FrameDecode, FrameError, FrameType, MAX_FRAME_LEN,
@@ -421,19 +421,6 @@ impl IsrTracker {
     }
 }
 
-/// A produce whose `C2-fsync` `PubAck` is being WITHHELD until its offset is quorum-committed
-/// (`fdatasync`'d on `min_isr` replicas). The opaque `token` is whatever the caller needs to map the
-/// release back to the awaiting producer connection / reply channel (e.g. the parked-reply key the
-/// actor uses for the local-fsync I2 ack today).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PendingAck<T> {
-    /// The log offset of the produced record. Its `C2-fsync` ack releases only once
-    /// `offset < quorum_commit` (i.e. `min_isr` replicas have fsync'd offsets `0..=offset`).
-    pub offset: u64,
-    /// The caller's opaque routing token for the awaiting producer (returned verbatim on release).
-    pub token: T,
-}
-
 /// The gate that holds `C2-fsync` `PubAck`s until they are quorum-committed, and releases them in
 /// offset order as the quorum-commit offset advances.
 ///
@@ -442,14 +429,18 @@ pub struct PendingAck<T> {
 /// quorum of in-sync followers — have each `fdatasync`'d it. So the released ack carries the strongest
 /// possible promise: the record is fsync'd-on-a-quorum.
 ///
-/// `T` is the caller's opaque routing token (see [`PendingAck`]). The gate stores pending acks in
-/// offset order so release is a single front-to-back drain; it never reorders acks past one another.
+/// `T` is the caller's opaque routing token: whatever it needs to map the release back to the awaiting
+/// producer connection.
+///
+/// An ack waits for its own offset and for nothing else. The producers of a partition share the gate, so
+/// one that waits for a later offset must not hold up the others. Keeping the acks of ONE connection in the
+/// order of its requests is that connection's job (it hands over one produce at a time).
 pub struct QuorumAckGate<T> {
-    /// Pending acks in submission order (produces are appended in offset order, so a push is always at
-    /// the back). A `VecDeque` so [`release_up_to`](Self::release_up_to) front-drains the committed
-    /// prefix via `pop_front` — O(released), no tail memmove — instead of `Vec::drain(..split)` which
-    /// shifted the un-released tail down on every partial release (#831). `park` stays a back-push.
-    pending: VecDeque<PendingAck<T>>,
+    /// The pending acks by offset. Several can wait for the same one (a repeated message gets the offset
+    /// of the first one), so a running number tells them apart.
+    pending: BTreeMap<(u64, u64), T>,
+    /// The running number of the next one.
+    next_seq: u64,
     /// The highest offset already released, so a re-drive at a non-advancing quorum-commit offset
     /// releases nothing twice. Starts at 0 (no offset released yet; offset 0's ack releases when
     /// `quorum_commit >= 1`).
@@ -483,7 +474,8 @@ impl<T> QuorumAckGate<T> {
     #[must_use]
     pub fn with_cap(cap: usize) -> Self {
         Self {
-            pending: VecDeque::new(),
+            pending: BTreeMap::new(),
+            next_seq: 0,
             released_through: 0,
             cap,
         }
@@ -495,15 +487,13 @@ impl<T> QuorumAckGate<T> {
     /// withholds the wire `PubAck` until the quorum has also fsync'd. On a `false` return the caller MUST
     /// NOT treat the produce as parked — it fails the produce with an explicit not-enough-replicas error
     /// rather than buffer the reply unboundedly while the ISR is below `min_isr`.
-    ///
-    /// Offsets must be parked in non-decreasing order (the produce path assigns offsets monotonically);
-    /// this is the produce path's natural order.
     #[must_use]
     pub fn park(&mut self, offset: u64, token: T) -> bool {
         if self.cap != 0 && self.pending.len() >= self.cap {
             return false;
         }
-        self.pending.push_back(PendingAck { offset, token });
+        self.pending.insert((offset, self.next_seq), token);
+        self.next_seq += 1;
         true
     }
 
@@ -514,21 +504,23 @@ impl<T> QuorumAckGate<T> {
         self.pending.len()
     }
 
-    /// Drop every pending ack whose token satisfies `is_dead` — e.g. a disconnected producer's tokens
-    /// (#871) — returning the count removed. The survivors keep their order (offsets stay
-    /// non-decreasing), and `released_through` is untouched: a purged token simply never releases, so
-    /// release semantics are unchanged. This frees the dropped acks' backlog-cap slots (#864/#869) so a
+    /// Drop every pending ack whose token satisfies `is_dead` (e.g. a disconnected producer's tokens,
+    /// #871), returning the count removed. `released_through` is untouched: a purged token simply never
+    /// releases, so release semantics are unchanged. This frees the dropped acks' backlog-cap slots (#864/#869) so a
     /// new produce is no longer refused by dead-owner entries an unsatisfiable quorum will never drain.
     pub fn purge_where(&mut self, mut is_dead: impl FnMut(&T) -> bool) -> usize {
         let before = self.pending.len();
-        self.pending.retain(|p| !is_dead(&p.token));
+        self.pending.retain(|_, token| !is_dead(token));
         before - self.pending.len()
     }
 
     /// Whether an ack for `offset` is still being withheld.
     #[must_use]
     pub fn is_pending(&self, offset: u64) -> bool {
-        self.pending.iter().any(|p| p.offset == offset)
+        self.pending
+            .range((offset, 0)..=(offset, u64::MAX))
+            .next()
+            .is_some()
     }
 
     /// Release — in offset order — every pending ack whose record is now quorum-committed, given the
@@ -549,29 +541,12 @@ impl<T> QuorumAckGate<T> {
         };
         // Re-driving with a non-advancing commit must release nothing new.
         let commit = commit.max(self.released_through);
-        // Release the contiguous SUBMISSION-ORDER prefix of acks whose record is now quorum-committed
-        // (`offset < commit`). This is a strict prefix drain on purpose: each producer connection's acks
-        // are delivered in FIFO submission order (the client's `produce_window` correlates replies by
-        // ARRIVAL POSITION, not by offset — broker-assigned offsets are unknown until the ack arrives),
-        // so an ack may NEVER be released ahead of an earlier-submitted one on the same stream.
-        //
-        // A dedup-hit (#917) can park an OLD duplicate offset BELOW a higher already-parked offset, so
-        // `pending` is not always non-decreasing; the prefix drain correctly holds such a duplicate
-        // behind its FIFO-predecessor (releasing it would re-order that connection's ack stream and
-        // corrupt the client's position-indexed results) — it releases once the blocking earlier ack
-        // does, and a never-committing blocker withholds BOTH (the producer waits, unavailable over
-        // unsafe) until `purge_owner` reclaims them on disconnect. An ack at `offset >= commit` is
-        // committed iff `offset < commit`.
-        //
-        // The drain is a `pop_front` walk over the committed prefix: it STOPS at the first ack whose
-        // `offset >= commit` (identical to the old `position(>= commit)` split), so the prefix released
-        // is byte-identical to the former `Vec::drain(..split)`. `VecDeque::pop_front` is O(1) — no
-        // tail memmove on a partial release (#831) — so the whole drain is O(released), not O(tail).
         let mut released = Vec::new();
-        while self.pending.front().is_some_and(|p| p.offset < commit) {
-            if let Some(ack) = self.pending.pop_front() {
-                released.push(ack.token);
+        while let Some(ack) = self.pending.first_entry() {
+            if ack.key().0 >= commit {
+                break;
             }
+            released.push(ack.remove());
         }
         self.released_through = commit;
         released
@@ -809,34 +784,19 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_holds_an_out_of_order_duplicate_behind_its_fifo_predecessor() {
-        // #917: a dedup-hit parks an OLD duplicate offset that can sit BELOW a higher already-parked
-        // offset (a fresh produce pipelined between an original and its retry), so `pending` is no
-        // longer non-decreasing. Each producer connection's acks are delivered in FIFO SUBMISSION
-        // order (the client correlates replies by ARRIVAL POSITION, not by offset), so the duplicate
-        // must be HELD behind the offset-6 ack submitted before it — releasing it early would re-order
-        // that connection's ack stream and corrupt the client's position-indexed results.
+    fn an_ack_does_not_wait_for_a_later_offset_that_was_parked_before_it() {
+        // The fsyncs of a partition's producers finish in any order, and a repeated message (#917) gets the
+        // old offset of the first one. Neither may wait for offset 6, which may never commit.
         let mut gate: QuorumAckGate<u64> = QuorumAckGate::new();
-        // Token 100 = original at offset 5; token 6 = a fresh produce at offset 6; token 200 = the
-        // dedup retry at offset 5, parked AFTER offset 6 (out of order).
-        let _ = gate.park(5, 100);
         let _ = gate.park(6, 6);
+        let _ = gate.park(5, 100);
         let _ = gate.park(5, 200);
         assert_eq!(gate.pending_len(), 3);
+        assert!(gate.is_pending(5) && gate.is_pending(6) && !gate.is_pending(4));
 
-        // Quorum-commit = 6 → only the contiguous FIFO prefix releases: just the original offset-5 ack.
-        // The out-of-order duplicate stays withheld behind the offset-6 ack (it cannot jump the queue).
-        let released = gate.release_up_to(Some(6));
-        assert_eq!(
-            released,
-            vec![100],
-            "only the FIFO prefix releases; the duplicate waits behind its offset-6 predecessor"
-        );
-        assert_eq!(gate.pending_len(), 2);
-
-        // When offset 6 commits (quorum 7), the offset-6 ack AND the duplicate behind it release, in
-        // submission order — preserving the connection's FIFO ack stream. No double-release.
-        assert_eq!(gate.release_up_to(Some(7)), vec![6, 200]);
+        assert_eq!(gate.release_up_to(Some(6)), vec![100, 200]);
+        assert!(!gate.is_pending(5) && gate.is_pending(6));
+        assert_eq!(gate.release_up_to(Some(7)), vec![6]);
         assert_eq!(gate.pending_len(), 0);
     }
 
@@ -844,10 +804,8 @@ mod tests {
     fn repeated_partial_drains_always_leaving_a_tail_release_the_exact_fifo_prefix() {
         // #831: the steady state is a PARTIAL release — the newest parked offsets stay withheld
         // awaiting quorum-fsync while an older contiguous prefix releases, so every call leaves a
-        // non-empty tail (the O(tail)-memmove case the VecDeque front-drain eliminates). This walks a
-        // sliding commit over a large backlog and asserts each pass releases EXACTLY the committed
-        // submission-order prefix, once, in order — the prefix-drain semantics must be byte-identical
-        // to the former `Vec::drain(..split)` regardless of the backing structure.
+        // non-empty tail. This walks a sliding commit over a large backlog and asserts each pass releases
+        // EXACTLY the committed prefix, once, in order.
         const N: u64 = 4096;
         let mut gate: QuorumAckGate<u64> = QuorumAckGate::new();
         for i in 0..N {

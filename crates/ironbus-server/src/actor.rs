@@ -1542,7 +1542,7 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
     /// (a clustered serve past bootstrap); even then it returns `None` unless the gate is present, so the
     /// non-cluster and pre-bootstrap paths stay the immediate ack. A `Some(AckDisposition)` tells the
     /// session whether to WRITE the reply now or WITHHOLD it (the gate parked it; the data plane releases
-    /// it on quorum-fsync, drained later via [`EngineAccess::drain_client_acks`]).
+    /// it on quorum-fsync, to be taken with [`EngineAccess::next_client_ack`]).
     ///
     /// The DEFAULT-partition scoping (#693 is multi-partition routing) is the gate's concern; the session
     /// passes the default partition. `reply_bytes` is returned verbatim inside `WriteNow` so the caller
@@ -1556,21 +1556,19 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
         None
     }
 
-    /// Drain (and remove) every cluster produce-ack the data plane RELEASED for connection `member`
-    /// since its last pass (#719), in release/offset order, for the session to flush on its OWN pass —
-    /// the cross-thread hand-off (the data plane releases on a peer-I/O thread; only the owning
-    /// connection's thread may write its socket), exactly like the #497 `ProduceConfirm` drain. The
-    /// DEFAULT impl returns empty (single-node / no-cluster: nothing is ever parked, so nothing
-    /// releases) WITHOUT any work. [`EngineHandle`] overrides it to drain the gate's outbox when the
+    /// Take the next cluster produce-ack the data plane RELEASED for connection `member` (#719), waiting
+    /// up to `patience` for it: the data plane releases on a peer-I/O thread, and only the connection's
+    /// own thread may write its socket. The DEFAULT impl returns `None` at once (single-node /
+    /// no-cluster: nothing is ever parked). [`EngineHandle`] overrides it to ask the gate when the
     /// cluster slot is filled.
-    fn drain_client_acks(&self, _member: MemberId) -> Vec<Vec<u8>> {
-        Vec::new()
+    fn next_client_ack(&self, _member: MemberId, _patience: Duration) -> Option<Vec<u8>> {
+        None
     }
 
-    /// Drop any released-but-undrained cluster produce-acks for a producer connection that DISCONNECTED
-    /// (#719), so the gate's outbox does not leak. The DEFAULT impl is a no-op (no gate). [`EngineHandle`]
-    /// overrides it to clear the gate's outbox entry when the cluster slot is filled. Called from the
-    /// connection-cleanup path, like #497's `drop_l2_confirms`.
+    /// Drop every withheld or released cluster produce-ack of a producer connection that DISCONNECTED or
+    /// gave up waiting (#719), so the gate does not leak them. The DEFAULT impl is a no-op (no gate).
+    /// [`EngineHandle`] overrides it to clear the gate's entries when the cluster slot is filled. Also
+    /// called from the connection-cleanup path, like #497's `drop_l2_confirms`.
     fn drop_client_acks(&self, _member: MemberId) {}
 
     /// The cluster PRODUCE-ROUTING decision (#735, the `NOT_LEADER` redirect): called by the produce path
@@ -1740,13 +1738,8 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
         ))
     }
 
-    fn drain_client_acks(&self, member: MemberId) -> Vec<Vec<u8>> {
-        // No gate (single-node / pre-bootstrap): nothing was ever parked, so nothing releases — empty,
-        // no work. With a gate, drain this connection's released wire PubAcks (the common case is empty).
-        match self.client_ack_gate() {
-            Some(gate) => gate.drain_released(member),
-            None => Vec::new(),
-        }
+    fn next_client_ack(&self, member: MemberId, patience: Duration) -> Option<Vec<u8>> {
+        self.client_ack_gate()?.next_released(member, patience)
     }
 
     fn drop_client_acks(&self, member: MemberId) {
@@ -1957,8 +1950,8 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
             .client_ack_disposition(member, offset, reply_bytes)
     }
 
-    fn drain_client_acks(&self, member: MemberId) -> Vec<Vec<u8>> {
-        self.primary().drain_client_acks(member)
+    fn next_client_ack(&self, member: MemberId, patience: Duration) -> Option<Vec<u8>> {
+        self.primary().next_client_ack(member, patience)
     }
 
     fn drop_client_acks(&self, member: MemberId) {

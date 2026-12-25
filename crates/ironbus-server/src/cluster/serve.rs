@@ -1250,7 +1250,7 @@ where
     /// `Arc<Mutex<DataPlaneServer>>` this runtime drives (so the one seam is the single source of truth),
     /// and routes the leader-side quorum-ack release THROUGH it: a follower's `AckReplicated` report that
     /// brings quorum-fsync past a parked offset deposits the released wire `PubAck` into its owner
-    /// connection's outbox, for that connection to flush on its own pass. The built gate is returned by
+    /// connection's outbox, for that connection to write. The built gate is returned by
     /// [`Self::client_gate`] so the caller can publish it to its per-connection produce paths. Below
     /// `min_isr` nothing releases (no false ack on the real client wire).
     ///
@@ -1643,8 +1643,8 @@ fn run_dataplane_listener<F, C>(
 /// back on the SAME link. A `FetchRecords` / `OffsetForLeaderEpoch` is answered with a response frame
 /// served from the off-actor read plane; an `AckReplicated` report drives the quorum-ack gate (#719):
 /// with a [`ClientAckGate`](super::client_ack::ClientAckGate) (`release = Gate`) each released wire
-/// `PubAck` is deposited into its OWNER producer connection's outbox, for that connection to flush on
-/// its own pass; without one (`release = ServerOnly`) the seam is driven and the bytes are dropped (the
+/// `PubAck` is deposited into its OWNER producer connection's outbox, for that connection to
+/// write; without one (`release = ServerOnly`) the seam is driven and the bytes are dropped (the
 /// ISR / parked state is still advanced). Below `min_isr` nothing releases (no false ack on the real
 /// client wire).
 ///
@@ -1705,7 +1705,7 @@ fn run_dataplane_reader<F, C>(
         match link.recv() {
             // An `AckReplicated` report drives the quorum-ack gate (#719). Route it through the CLIENT
             // produce-ack gate when present (it deposits each released wire `PubAck` into its owner
-            // connection's outbox, for that connection to flush on its own pass); without a gate, drive
+            // connection's outbox, for that connection to write); without a gate, drive
             // the seam directly and drop the bytes (the ISR / parked state is still advanced). Handled
             // OUTSIDE the server lock — the gate takes its own server lock — so no re-entrant lock.
             Ok(Some((partition, DataPlaneFrame::AckReplicated(report)))) => {

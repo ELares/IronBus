@@ -314,7 +314,7 @@ pub use geo::{
     GeoOrigin, GeoStreamConfig, MirrorApplier, MirrorPullRequest, MirrorPullResponse,
     OriginCursorStore, OriginServer, GEO_POLL, MAX_GEO_PULL_BYTES, MAX_ORIGIN_STREAM_LEN,
 };
-pub use isr::{AckReplicatedBody, IsrConfig, IsrMembership, IsrTracker, PendingAck, QuorumAckGate};
+pub use isr::{AckReplicatedBody, IsrConfig, IsrMembership, IsrTracker, QuorumAckGate};
 pub use leaf::{
     push_loop, HubPushReceiver, LeafBridge, LeafConfig, LeafDirection, LeafError, LeafForwarder,
     LeafFrame, LeafLink, LeafPushCursor, LeafPushRequest, LeafPushResponse, PushOutcome,

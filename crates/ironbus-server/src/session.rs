@@ -65,6 +65,7 @@ use ironbus_storage::streamset::StreamId;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// A session error that ends the connection.
 #[derive(Debug)]
@@ -568,6 +569,10 @@ pub struct Session {
     /// connection that did not. `false` by default, so an L0/L1-only connection is byte-for-byte
     /// unchanged.
     produced_l2: bool,
+    /// A Level-2 confirm that is ready while the cluster still WITHHOLDS the ack of its produce (#719). It
+    /// can only be one, because a produce is registered for its confirm when it is at the front of
+    /// `parked`, and only the front waits for the replicas.
+    early_confirm: Option<ReadyConfirm>,
     /// The transaction-LISTENER group this connection registered (#640 part 2, via `TxnListen`), or
     /// `None` if it never registered one. When `Some`, the connection has opted into back-checking: it
     /// drives the periodic back-check scan and drains any `TxnCheck`s the broker routed to it on its own
@@ -1299,19 +1304,6 @@ impl Session {
         } else {
             release_ready_prefix(engine, member_id, &mut parked, out)
         };
-        // Drain any CLUSTER produce-acks the data plane RELEASED for this connection onto the wire
-        // (#719): a clustered `C2-fsync` produce's wire `PubAck` was WITHHELD when it parked (in
-        // `drain_parked` above), and the data plane flushes it onto this connection's outbox once the
-        // ISR quorum has fsync'd the offset — on a peer-I/O thread, which may not write this socket. So
-        // the OWNING connection drains and writes them HERE on its own pass (the cross-thread hand-off,
-        // exactly like the L2 confirm drain below). BYTE-IDENTICAL single-node guarantee: the default
-        // `drain_client_acks` (no cluster) returns empty with ZERO work — no lock, no actor round-trip —
-        // so a single-node / no-cluster / pre-bootstrap connection's pass is unchanged. Off the actor
-        // (an outbox lock only), so it never head-of-line-blocks a ping (#177). FIFO/offset order is the
-        // gate's release order, written after this window's own replies and before the L2 confirms.
-        for frame in engine.drain_client_acks(member_id) {
-            out.extend_from_slice(&frame);
-        }
         // Drain any READY Level-2 `ProduceConfirm`s for THIS producer connection onto the wire (#497),
         // so a producer awaiting a confirm receives it on its next pass. A confirm becomes ready when a
         // consumer in the designated group acks the record (or it dead-letters / force-reaps / times
@@ -1327,8 +1319,15 @@ impl Session {
         // WITHOUT touching the actor and a stalled produce fsync elsewhere cannot head-of-line-block it
         // (#177, invariant 4). A connection that DID produce L2 opted into the protocol and its
         // `produce_confirmed` tolerates the wait, so the head-of-line property holds for everyone else.
+        //
+        // The confirm for the one produce whose ack the cluster WITHHOLDS (#719) stays here: its producer
+        // could not place it before it has the ack.
         if self.produced_l2 {
-            drain_produce_confirms(engine, member_id, out);
+            let withheld = match parked.front().map(|p| &p.waits_for) {
+                Some(WaitsFor::Replicas(offset)) => Some(*offset),
+                _ => None,
+            };
+            drain_produce_confirms(engine, member_id, withheld, &mut self.early_confirm, out);
         }
         // Drive the back-check scan + drain any routed `TxnCheck`s for THIS producer connection (#640
         // part 2), so a producer that registered a transaction listener (and is interleaving Pings via
@@ -1365,7 +1364,9 @@ impl Session {
 
     /// BLOCK-awaits the FRONT parked produce's ack (its covering group-commit fsync), writes its reply,
     /// pops it (FIFO #917), then releases any further now-ready prefix (non-blocking) — so a whole
-    /// group-committed batch's acks flush in one call. The connection loop calls this when a
+    /// group-committed batch's acks flush in one call. For an ack that waits for the replicas of a cluster
+    /// (#719) it waits only a moment, and may return with nothing: that can take long, and the caller must
+    /// notice when the client hangs up. The connection loop calls this when a
     /// non-blocking read WOULD BLOCK while the window is non-empty: the socket has no new bytes, so a
     /// client that pipelined W produces and is waiting on their acks is unblocked by releasing the front
     /// ack (it can then send more). This is what keeps a bounded-window producer from deadlocking under
@@ -1385,7 +1386,7 @@ impl Session {
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
         let member_id = self.member_id;
-        drain_front_one_blocking(engine, member_id, &mut self.parked, out)?;
+        release_front(engine, member_id, &mut self.parked, Wait::Briefly, out)?;
         // The front's siblings in the same group-commit batch are almost certainly ready now (they
         // share the fsync we just waited on): release them without blocking, so the whole batch's acks
         // go out in one write.
@@ -1394,7 +1395,8 @@ impl Session {
 
     /// BLOCK-drains EVERY remaining parked ack onto `out` in FIFO order (#1045): the connection is
     /// closing on a clean EOF, so the whole window's acks belong on the wire before the socket goes
-    /// away. A no-op on an empty window.
+    /// away. For the replicas of a cluster it waits at most [`QUORUM_ACK_LIMIT_CLOSED`]. A no-op on an
+    /// empty window.
     ///
     /// # Errors
     /// [`SessionError::EngineFatal`]/[`SessionError::ActorGone`] if a remaining produce's outcome is
@@ -1409,7 +1411,9 @@ impl Session {
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
         let member_id = self.member_id;
-        drain_parked(engine, member_id, &mut self.parked, out)
+        let wait = Wait::UpTo(QUORUM_ACK_LIMIT_CLOSED);
+        while release_front(engine, member_id, &mut self.parked, wait, out)? {}
+        Ok(())
     }
 
     /// The number of produces currently parked in the pipelined window (#1045). Test-only: the overlap
@@ -2220,9 +2224,10 @@ impl Session {
         self.flush_level0(engine)?;
         let submission = engine.produce_submit(append)?;
         parked.push_back(ParkedPub {
-            submission,
+            waits_for: WaitsFor::Outcome(submission),
             fire_and_forget,
             wants_confirm,
+            submitted: engine.has_client_ack_gate().then(Instant::now),
         });
         Ok(())
     }
@@ -7028,6 +7033,8 @@ fn write_produce_confirm(confirm: &ReadyConfirm, out: &mut Vec<u8>) {
 /// `member_id`, and drained HERE on this producer's own pass — the only place the blocking
 /// thread-per-connection server may write this socket. A gone actor is a no-op. ADDITIVE: empty for
 /// any connection with no outstanding L2 confirm.
+///
+/// The confirm for the produce at `withheld` is kept in `early` until its ack is out.
 fn drain_produce_confirms<
     F: Filesystem + 'static,
     C: Clock + Clone + 'static,
@@ -7035,13 +7042,19 @@ fn drain_produce_confirms<
 >(
     engine: &E,
     member_id: MemberId,
+    withheld: Option<Offset>,
+    early: &mut Option<ReadyConfirm>,
     out: &mut Vec<u8>,
 ) {
     let Ok(ready) = engine.with(move |e| e.drain_l2_confirms(member_id)) else {
         return; // a gone actor: the connection is ending, nothing to deliver
     };
-    for confirm in ready {
-        write_produce_confirm(&confirm, out);
+    for confirm in early.take().into_iter().chain(ready) {
+        if withheld.is_some_and(|offset| offset.get() == confirm.offset) {
+            *early = Some(confirm);
+        } else {
+            write_produce_confirm(&confirm, out);
+        }
     }
 }
 
@@ -7152,15 +7165,25 @@ const DELIVER_FRAME_SCRATCH_CAP: usize = 256;
 /// the connection loop hands the session one read buffer at a time.
 const MAX_PARKED_PRODUCES: usize = 1024;
 
+/// How long a produce may wait until enough replicas have it (#719). After that its producer gets an
+/// error instead of an ack. A producer whose own timeout is longer than this (30 seconds by default) so
+/// learns what happened, and a connection thread is not held up for good.
+const QUORUM_ACK_LIMIT: Duration = Duration::from_secs(10);
+
+/// The same once the client has closed its side. It may still read, but most likely it is gone.
+const QUORUM_ACK_LIMIT_CLOSED: Duration = Duration::from_secs(1);
+
+/// How long the connection loop waits for the replicas before it looks at its socket again.
+const QUORUM_ACK_POLL: Duration = Duration::from_millis(5);
+
 /// One produce PARKED in a session's pipelined window (#450): the un-awaited submission plus the
 /// QoS-0 marker the reply mapping needs (a fire-and-forget produce gets NO frame for any
 /// disposition, the #11 no-frame contract). `Debug` because the window is now a persistent
 /// [`Session`] field (#1045), so it rides the struct's derived `Debug`.
 #[derive(Debug)]
 struct ParkedPub {
-    /// The submitted-but-not-awaited produce; awaiting it yields the outcome only after the
-    /// covering group-commit fsync (I2).
-    submission: ProduceSubmission,
+    /// What its reply waits for.
+    waits_for: WaitsFor,
     /// Whether the producer marked this publish fire-and-forget (QoS-0, #11): suppresses every
     /// reply frame for this produce, exactly like the awaited path.
     fire_and_forget: bool,
@@ -7168,14 +7191,37 @@ struct ParkedPub {
     /// `PubAck`, register the durable offset in the engine's bounded confirm registry so a later
     /// consumer ack fires a `ProduceConfirm`. `false` for L0/L1, so their paths are unchanged.
     wants_confirm: bool,
+    /// When the produce was submitted, for [`QUORUM_ACK_LIMIT`]. `None` without a cluster.
+    submitted: Option<Instant>,
+}
+
+/// What the reply of a [`ParkedPub`] waits for.
+#[derive(Debug)]
+enum WaitsFor {
+    /// The submitted-but-not-awaited produce; awaiting it yields the outcome only after the covering
+    /// group-commit fsync (I2).
+    Outcome(ProduceSubmission),
+    /// Enough replicas (#719): the message is durable here at this offset, and the cluster's gate WITHHOLDS
+    /// the reply. Only the front of the window ever gets that far, so the gate holds at most one reply of a
+    /// connection, and replies keep the order of the requests.
+    Replicas(Offset),
+}
+
+/// How long [`release_front`] may wait.
+#[derive(Clone, Copy)]
+enum Wait {
+    /// Not at all.
+    No,
+    /// For the disk, but only a moment for the replicas: the caller has a socket to watch.
+    Briefly,
+    /// For both, but for the replicas only until the produce is this old.
+    UpTo(Duration),
 }
 
 /// Writes ONE released produce's wire reply and, for a Level-2 publish (#497), registers its confirm —
-/// the SHARED release tail every drain path funnels through (the blocking full-window [`drain_parked`],
-/// the non-blocking ready-prefix [`release_ready_prefix`], and the blocking front-one
-/// [`drain_front_one_blocking`]), so the #719 cluster produce-ack gate and the #497 confirm
-/// registration are BYTE-IDENTICAL no matter which path releases the ack. `outcome` is the awaited or
-/// polled disposition; `fire_and_forget`/`wants_confirm` are the parked entry's markers.
+/// part of [`release_front`], which every drain path funnels through. `outcome` is the awaited or polled
+/// disposition; `fire_and_forget`/`wants_confirm` are the parked entry's markers. Returns the offset of the
+/// message if the cluster's gate withholds the reply (#719).
 ///
 /// For a Level-2 publish, AFTER its durability `PubAck` is written (the record is durable first, I2),
 /// the durable offset is REGISTERED in the engine's bounded confirm registry against `member_id`, so a
@@ -7193,7 +7239,7 @@ fn release_parked_outcome<
     fire_and_forget: bool,
     wants_confirm: bool,
     out: &mut Vec<u8>,
-) -> Result<(), SessionError> {
+) -> Result<Option<Offset>, SessionError> {
     // A Level-2 publish whose record became durable registers its offset for the consumer-ack
     // confirmation, AFTER the durability ack is written below. Only a fresh `Appended` is a new durable
     // offset to confirm; a dedup hit (`AppendedDuplicate`) returns an ALREADY-confirmed-or-pending
@@ -7203,60 +7249,128 @@ fn release_parked_outcome<
         ProduceOutcome::Appended(offset) if wants_confirm => Some(*offset),
         _ => None,
     };
-    write_pub_reply_gated(engine, member_id, outcome, fire_and_forget, out)?;
+    let withheld = write_pub_reply_gated(engine, member_id, outcome, fire_and_forget, out)?;
     if let Some(offset) = confirm_offset {
         // Register AFTER the `PubAck` was written: the record is durable (the covering fsync ran before
         // the actor reported `Appended`) and its durability ack is already on the wire, so the Level-2
         // confirm wait is strictly layered on top of the Level-1 durability guarantee. A gone actor here
         // is a no-op (the connection is ending anyway); the registry is bounded, so this can never grow
-        // without bound.
+        // without bound. With a WITHHELD ack it is registered now as well, because a consumer may be faster
+        // than the replicas; `drain_produce_confirms` then holds the confirm back until the ack is out.
         let _ = engine.with(move |e| e.register_l2_confirm(offset, member_id));
     }
-    Ok(())
+    Ok(withheld)
 }
 
-/// BLOCK-drains the ENTIRE parked produce window (#450): awaits each submission IN SUBMISSION ORDER
-/// and appends its reply frame(s) to `out`, so the wire sees exactly the FIFO ack order the
-/// per-connection contract promises (#917). On a fatal outcome the error propagates immediately; the
-/// remaining parked entries are dropped un-replied, which is safe because a batch-covering fsync
-/// failure marks EVERY member of the batch fatal (the actor's `flush_pending`) and the session is
-/// closing anyway (the actor tolerates a dropped reply receiver). After this returns, `parked` is
-/// empty.
+/// Writes the reply for the FRONT of the parked window and takes it out, waiting as `wait` allows. Returns
+/// `false` if the reply is not there yet, or if the window is empty.
 ///
-/// Used on the CLOSING paths only (#1045): a non-produce frame's ordering barrier (an ack/flow/sub
-/// reply must come after every prior produce ack), a malformed/fatal pass exit, and the connection's
-/// clean-EOF final flush — the cases where the whole window's acks belong on the wire before the next
-/// (non-produce) reply or the close. The STEADY-STATE per-pass release does NOT block-await here; it
-/// uses [`release_ready_prefix`], which is what lets one connection overlap the next batch with the
-/// current batch's fsync.
+/// The one release step that every drain path is made of. It only ever looks at the front, so the wire
+/// sees the FIFO ack order that the per-connection contract promises (#917). On a fatal outcome the error
+/// propagates immediately; the caller drops the remaining parked entries un-replied, which is safe because
+/// a batch-covering fsync failure marks EVERY member of the batch fatal (the actor's `flush_pending`) and
+/// the session is closing anyway (the actor tolerates a dropped reply receiver).
+fn release_front<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+    engine: &E,
+    member_id: MemberId,
+    parked: &mut VecDeque<ParkedPub>,
+    wait: Wait,
+    out: &mut Vec<u8>,
+) -> Result<bool, SessionError> {
+    let Some(ParkedPub {
+        waits_for,
+        fire_and_forget,
+        wants_confirm,
+        submitted,
+    }) = parked.pop_front()
+    else {
+        return Ok(false);
+    };
+    let still_parked = |waits_for, submitted| ParkedPub {
+        waits_for,
+        fire_and_forget,
+        wants_confirm,
+        submitted,
+    };
+    let offset = match waits_for {
+        WaitsFor::Replicas(offset) => offset,
+        WaitsFor::Outcome(submission) => {
+            let outcome = if matches!(wait, Wait::No) {
+                match submission.try_take()? {
+                    TryTake::Ready(outcome) => outcome,
+                    TryTake::NotReady(submission) => {
+                        let front = still_parked(WaitsFor::Outcome(submission), submitted);
+                        parked.push_front(front);
+                        return Ok(false);
+                    }
+                }
+            } else {
+                submission.wait()?
+            };
+            let withheld = release_parked_outcome(
+                engine,
+                member_id,
+                outcome,
+                fire_and_forget,
+                wants_confirm,
+                out,
+            )?;
+            match withheld {
+                Some(offset) => offset,
+                None => return Ok(true),
+            }
+        }
+    };
+    // Durable here, and withheld until enough replicas have it.
+    let submitted = submitted.unwrap_or_else(Instant::now);
+    let limit = if let Wait::UpTo(limit) = wait {
+        limit
+    } else {
+        QUORUM_ACK_LIMIT
+    };
+    let left = limit.saturating_sub(submitted.elapsed());
+    let patience = match wait {
+        Wait::No => Duration::ZERO,
+        Wait::Briefly => left.min(QUORUM_ACK_POLL),
+        Wait::UpTo(_) => left,
+    };
+    if let Some(reply) = engine.next_client_ack(member_id, patience) {
+        out.extend_from_slice(&reply);
+        return Ok(true);
+    }
+    if patience < left {
+        parked.push_front(still_parked(WaitsFor::Replicas(offset), Some(submitted)));
+        return Ok(false);
+    }
+    // Take the reply back from the gate, or it would later answer another produce.
+    engine.drop_client_acks(member_id);
+    reply_err_coded(
+        out,
+        crate::codes::ErrorCode::ERR_NOT_ENOUGH_ISR.as_str(),
+        "not enough replicas confirmed the message in time; it may still be delivered",
+    );
+    Ok(true)
+}
+
+/// BLOCK-drains the ENTIRE parked produce window (#450) in submission order. On a cluster that includes
+/// the replies that wait for the replicas, for at most [`QUORUM_ACK_LIMIT`] since the produce arrived.
+///
+/// Used where the whole window's acks belong on the wire before something else (#1045): a non-produce
+/// frame's reply, the error for a produce that is refused at once, or the close after a malformed frame.
+/// The STEADY-STATE per-pass release does NOT block-await here; it uses [`release_ready_prefix`], which is
+/// what lets one connection overlap the next batch with the current batch's fsync.
 fn drain_parked<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
     engine: &E,
     member_id: MemberId,
     parked: &mut VecDeque<ParkedPub>,
     out: &mut Vec<u8>,
 ) -> Result<(), SessionError> {
-    while let Some(p) = parked.pop_front() {
-        let ParkedPub {
-            submission,
-            fire_and_forget,
-            wants_confirm,
-        } = p;
-        let outcome = submission.wait()?;
-        release_parked_outcome(
-            engine,
-            member_id,
-            outcome,
-            fire_and_forget,
-            wants_confirm,
-            out,
-        )?;
-    }
+    while release_front(engine, member_id, parked, Wait::UpTo(QUORUM_ACK_LIMIT), out)? {}
     Ok(())
 }
 
-/// Releases only the READY FRONT PREFIX of the parked window (#1045): NON-BLOCKING — while the FRONT
-/// parked produce's outcome is already available ([`ProduceSubmission::try_take`]), write its reply and
-/// pop it; STOP at the first not-ready front and leave it (and everything behind it) parked. By the
+/// Releases only the READY FRONT PREFIX of the parked window (#1045), without waiting: it STOPS at the
+/// first reply that is not there yet and leaves it (and everything behind it) parked. By the
 /// per-connection FIFO submission order (#917) a not-ready front implies the rest are also not ready
 /// (a later batch cannot commit before an earlier one), so releasing the ready prefix preserves the
 /// exact wire ack order while NEVER block-awaiting an un-fsync'd produce. This is the seam that lets a
@@ -7272,69 +7386,7 @@ fn release_ready_prefix<
     parked: &mut VecDeque<ParkedPub>,
     out: &mut Vec<u8>,
 ) -> Result<(), SessionError> {
-    while let Some(p) = parked.pop_front() {
-        let ParkedPub {
-            submission,
-            fire_and_forget,
-            wants_confirm,
-        } = p;
-        match submission.try_take()? {
-            TryTake::Ready(outcome) => {
-                release_parked_outcome(
-                    engine,
-                    member_id,
-                    outcome,
-                    fire_and_forget,
-                    wants_confirm,
-                    out,
-                )?;
-            }
-            TryTake::NotReady(submission) => {
-                // The front's covering commit has not landed yet: re-park it at the FRONT and stop. By
-                // FIFO the rest of the window is also not ready, so we never reorder acks.
-                parked.push_front(ParkedPub {
-                    submission,
-                    fire_and_forget,
-                    wants_confirm,
-                });
-                break;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// BLOCK-awaits the single FRONT parked produce's ack (its covering group-commit fsync), writes its
-/// reply, and pops it (#1045, FIFO #917). The bounded-window primitive: when a non-blocking read would
-/// block AND the window is non-empty, the socket has no new bytes, so the ONLY way to make progress for
-/// a client waiting on acks it already sent is to release the FRONT ack — block on exactly that one
-/// fsync. A no-op on an empty window.
-fn drain_front_one_blocking<
-    F: Filesystem + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C>,
->(
-    engine: &E,
-    member_id: MemberId,
-    parked: &mut VecDeque<ParkedPub>,
-    out: &mut Vec<u8>,
-) -> Result<(), SessionError> {
-    if let Some(p) = parked.pop_front() {
-        let ParkedPub {
-            submission,
-            fire_and_forget,
-            wants_confirm,
-        } = p;
-        let outcome = submission.wait()?;
-        release_parked_outcome(
-            engine,
-            member_id,
-            outcome,
-            fire_and_forget,
-            wants_confirm,
-            out,
-        )?;
-    }
+    while release_front(engine, member_id, parked, Wait::No, out)? {}
     Ok(())
 }
 
@@ -7358,7 +7410,7 @@ fn enforce_parked_cap<
     // Still at the cap: the front is genuinely un-committed, so block on it (backpressure) until the
     // window is bounded again.
     while parked.len() >= MAX_PARKED_PRODUCES {
-        drain_front_one_blocking(engine, member_id, parked, out)?;
+        release_front(engine, member_id, parked, Wait::UpTo(QUORUM_ACK_LIMIT), out)?;
         release_ready_prefix(engine, member_id, parked, out)?;
     }
     Ok(())
@@ -7366,9 +7418,9 @@ fn enforce_parked_cap<
 
 /// Like [`write_pub_reply`], but for a FRESH durable `Appended` it routes the wire `PubAck` through the
 /// CLUSTER produce-ack gate (#719) FIRST: on a clustered `C2-fsync` produce to a led partition the gate
-/// PARKS the ack (returns [`AckDisposition::Parked`]) and this WITHHOLDS the frame — the data plane
-/// flushes it onto this connection's outbox once the ISR quorum has fsync'd the offset, and the session
-/// drains it on a later pass ([`EngineAccess::drain_client_acks`]). For every OTHER outcome — and for
+/// PARKS the ack (returns [`AckDisposition::Parked`]) and this WITHHOLDS the frame and returns the offset.
+/// The data plane releases it once the ISR quorum has fsync'd the offset, and [`release_front`] then
+/// takes it ([`EngineAccess::next_client_ack`]). For every OTHER outcome — and for
 /// `Appended` on a SINGLE-NODE / no-cluster broker (the gate returns `None`), a non-`C2-fsync` level, or
 /// a non-led partition (the gate returns `WriteNow`) — it writes the SAME bytes immediately, BYTE-FOR-
 /// BYTE today's path. A fire-and-forget produce never reaches the gate (its `Appended` is
@@ -7389,7 +7441,7 @@ fn write_pub_reply_gated<
     outcome: ProduceOutcome,
     fire_and_forget: bool,
     out: &mut Vec<u8>,
-) -> Result<(), SessionError> {
+) -> Result<Option<Offset>, SessionError> {
     // Both a fresh `Appended` and a dedup-hit `AppendedDuplicate` must clear the C2-fsync quorum gate
     // before their ack is released: an idempotent RETRY of a C2-fsync produce whose original offset is
     // NOT yet quorum-committed must NOT get an immediate `PubAckDuplicate` for a record that is durable
@@ -7417,7 +7469,7 @@ fn write_pub_reply_gated<
         // path never even builds the bytes the gate would need.
         if !engine.has_client_ack_gate() {
             reply_pub_ack(out, frame_type, offset);
-            return Ok(());
+            return Ok(None);
         }
         // CLUSTERED path: build the EXACT wire reply bytes the immediate-ack path would write, then let
         // the gate decide whether to write them now or withhold them for quorum-fsync.
@@ -7433,17 +7485,9 @@ fn write_pub_reply_gated<
             Some(crate::cluster::dataplane::AckDisposition::WriteNow(bytes)) => {
                 out.extend_from_slice(&bytes);
             }
-            // A just-parked C2-fsync ack whose quorum was ALREADY met (a fast follower reported first):
-            // write the released real replies now, in offset order.
-            Some(crate::cluster::dataplane::AckDisposition::WriteNowBatch(frames)) => {
-                for f in frames {
-                    out.extend_from_slice(&f);
-                }
-            }
-            // Clustered C2-fsync to a led partition, below/at quorum: WITHHOLD the wire reply. The data
-            // plane releases it onto this connection's outbox on quorum-fsync; the session drains it on a
-            // later pass. No false ack below min_isr (the gate releases nothing).
-            Some(crate::cluster::dataplane::AckDisposition::Parked) => {}
+            // Clustered C2-fsync to a led partition that is not on enough replicas yet: WITHHOLD the wire
+            // reply. No false ack below min_isr (the gate releases nothing).
+            Some(crate::cluster::dataplane::AckDisposition::Parked) => return Ok(Some(offset)),
             // The partition's parked-ack backlog is at its cap (#864): an unsatisfiable ISR is already
             // withholding the cap's worth of acks and nothing is draining, so the data plane refused to
             // park another rather than grow memory toward OOM. Reply with an explicit, typed error (the
@@ -7458,9 +7502,9 @@ fn write_pub_reply_gated<
                 );
             }
         }
-        return Ok(());
+        return Ok(None);
     }
-    write_pub_reply(outcome, fire_and_forget, out)
+    write_pub_reply(outcome, fire_and_forget, out).map(|()| None)
 }
 
 /// Maps one produce outcome to its wire reply, byte-identical to the pre-pipelining inline match:
@@ -16645,6 +16689,244 @@ mod tests {
         );
         // Drained: a second pass yields nothing.
         assert!(drain_confirms(&mut producer, &e).is_empty());
+    }
+
+    /// A broker that leads the default partition of a cluster (#719): a real engine behind a gate that the
+    /// test moves.
+    struct GatedEngine {
+        engine: DirectEngine<InMemoryFs, Arc<ManualClock>>,
+        /// Enough replicas have every message before this offset.
+        committed: std::cell::Cell<u64>,
+        /// What `committed` becomes when the session waits for the replicas.
+        committed_after_a_wait: std::cell::Cell<u64>,
+        /// The reply that the gate withholds, and its offset.
+        withheld: std::cell::RefCell<Option<(u64, Vec<u8>)>>,
+        /// The longest wait that the session has asked for.
+        longest_wait: std::cell::Cell<Duration>,
+    }
+
+    impl GatedEngine {
+        fn new() -> GatedEngine {
+            let clock = Arc::new(ManualClock::new());
+            GatedEngine {
+                engine: DirectEngine::new(engine_with(clock, 5)),
+                committed: std::cell::Cell::new(0),
+                committed_after_a_wait: std::cell::Cell::new(0),
+                withheld: std::cell::RefCell::new(None),
+                longest_wait: std::cell::Cell::new(Duration::ZERO),
+            }
+        }
+
+        fn withheld_offset(&self) -> Option<u64> {
+            self.withheld.borrow().as_ref().map(|(offset, _)| *offset)
+        }
+    }
+
+    impl EngineAccess<InMemoryFs, Arc<ManualClock>> for GatedEngine {
+        fn produce(&self, append: OwnedAppend) -> Result<ProduceOutcome, ActorGone> {
+            self.engine.produce(append)
+        }
+        fn with<R, J>(&self, job: J) -> Result<R, ActorGone>
+        where
+            R: Send + 'static,
+            J: FnOnce(&mut Engine<InMemoryFs, Arc<ManualClock>>) -> R + Send + 'static,
+        {
+            self.engine.with(job)
+        }
+        fn now_monotonic_nanos(&self) -> u64 {
+            self.engine.now_monotonic_nanos()
+        }
+        fn consumer_credit_caps(&self) -> (u32, u64) {
+            self.engine.consumer_credit_caps()
+        }
+        fn has_client_ack_gate(&self) -> bool {
+            true
+        }
+        fn client_ack_disposition(
+            &self,
+            _member: MemberId,
+            offset: u64,
+            reply_bytes: Vec<u8>,
+        ) -> Option<crate::cluster::dataplane::AckDisposition> {
+            use crate::cluster::dataplane::AckDisposition;
+            if offset < self.committed.get() {
+                return Some(AckDisposition::WriteNow(reply_bytes));
+            }
+            let before = self.withheld.replace(Some((offset, reply_bytes)));
+            assert_eq!(before, None, "one produce at a time");
+            Some(AckDisposition::Parked)
+        }
+        fn next_client_ack(&self, _member: MemberId, patience: Duration) -> Option<Vec<u8>> {
+            self.longest_wait.set(self.longest_wait.get().max(patience));
+            if !patience.is_zero() {
+                let reported = self.committed_after_a_wait.get();
+                self.committed.set(self.committed.get().max(reported));
+            }
+            if self.withheld_offset()? >= self.committed.get() {
+                return None;
+            }
+            self.withheld.take().map(|(_, reply)| reply)
+        }
+        fn drop_client_acks(&self, _member: MemberId) {
+            self.withheld.take();
+        }
+    }
+
+    /// What a pass writes, in short.
+    fn replies(out: &[u8]) -> Vec<String> {
+        let short = |(ty, body): (FrameType, Vec<u8>)| match ty {
+            FrameType::PubAck => format!("ack {}", decode_pub_ack(&body).unwrap().offset),
+            FrameType::Err => match ironbus_proto::err::decode_err_body(&body).code {
+                Some(code) => format!("{code:?}"),
+                None => "error".to_string(),
+            },
+            FrameType::ProduceConfirm => "confirm".to_string(),
+            other => format!("{other:?}"),
+        };
+        decode_all(out).into_iter().map(short).collect()
+    }
+
+    /// A connected producer on a broker whose replicas have not reported anything.
+    fn gated_producer() -> (Session, GatedEngine) {
+        let engine = GatedEngine::new();
+        let mut producer = Session::with_member_id(MemberId::new(1));
+        let mut out = Vec::new();
+        producer
+            .process(&engine, &frame(FrameType::Connect, b""), &mut out)
+            .unwrap();
+        (producer, engine)
+    }
+
+    fn pass(s: &mut Session, engine: &GatedEngine, frames: &[Vec<u8>]) -> Vec<String> {
+        let mut out = Vec::new();
+        s.process(engine, &frames.concat(), &mut out).unwrap();
+        replies(&out)
+    }
+
+    #[test]
+    fn replies_keep_the_order_of_the_requests_while_an_ack_is_withheld() {
+        let (mut producer, engine) = gated_producer();
+        let nothing: [&str; 0] = [];
+        // A pass with nothing but produces never waits. The gate only gets the first one.
+        let sent = [pub_frame(b"a"), pub_frame(b"b")];
+        assert_eq!(pass(&mut producer, &engine, &sent), nothing);
+        assert_eq!(
+            (producer.parked_len(), engine.withheld_offset()),
+            (2, Some(0))
+        );
+        assert_eq!(engine.longest_wait.get(), Duration::ZERO);
+
+        // Neither the error for a refused produce nor the answer to a ping may overtake their acks.
+        engine.committed_after_a_wait.set(3);
+        let refused = frame(FrameType::Pub, b"");
+        let sent = [refused, pub_frame(b"c"), frame(FrameType::Ping, b"")];
+        assert_eq!(
+            pass(&mut producer, &engine, &sent),
+            ["ack 0", "ack 1", "error", "ack 2", "Pong"]
+        );
+        assert!(engine.longest_wait.get() <= QUORUM_ACK_LIMIT);
+    }
+
+    #[test]
+    fn a_withheld_ack_goes_out_without_another_request() {
+        let (mut producer, engine) = gated_producer();
+        pass(&mut producer, &engine, &[pub_frame(b"a"), pub_frame(b"b")]);
+
+        // What the connection loop does while the client is silent. It must soon get back to its socket, and
+        // the time limit does not start again.
+        let submitted = producer.parked[0].submitted;
+        assert!(submitted.is_some());
+        let mut out = Vec::new();
+        producer
+            .drain_one_parked_blocking(&engine, &mut out)
+            .unwrap();
+        assert_eq!((out.len(), producer.parked_len()), (0, 2));
+        assert_eq!(engine.longest_wait.get(), QUORUM_ACK_POLL);
+        assert_eq!(producer.parked[0].submitted, submitted);
+
+        engine.committed.set(2);
+        producer
+            .drain_one_parked_blocking(&engine, &mut out)
+            .unwrap();
+        assert_eq!(replies(&out), ["ack 0", "ack 1"]);
+        assert!(!producer.has_parked());
+    }
+
+    #[test]
+    fn a_produce_that_too_few_replicas_confirm_gets_an_error_in_time() {
+        let (mut producer, engine) = gated_producer();
+        pass(&mut producer, &engine, &[pub_frame(b"a"), pub_frame(b"b")]);
+        let submitted = Instant::now().checked_sub(QUORUM_ACK_LIMIT).unwrap();
+        producer.parked[0].submitted = Some(submitted);
+
+        let nothing: [Vec<u8>; 0] = [];
+        assert_eq!(pass(&mut producer, &engine, &nothing), ["NotEnoughIsr"]);
+        // The gate forgets its reply, which would otherwise answer the next produce.
+        assert_eq!(
+            (producer.parked_len(), engine.withheld_offset()),
+            (1, Some(1))
+        );
+        engine.committed.set(2);
+        assert_eq!(pass(&mut producer, &engine, &nothing), ["ack 1"]);
+    }
+
+    #[test]
+    fn a_client_that_stops_sending_still_gets_its_replies() {
+        let (mut producer, engine) = gated_producer();
+        pass(&mut producer, &engine, &[pub_frame(b"a"), pub_frame(b"b")]);
+        // The second one is out of time already.
+        let submitted = Instant::now().checked_sub(QUORUM_ACK_LIMIT_CLOSED);
+        producer.parked[1].submitted = submitted;
+        engine.committed_after_a_wait.set(1);
+
+        let mut out = Vec::new();
+        producer
+            .flush_all_parked_blocking(&engine, &mut out)
+            .unwrap();
+        assert_eq!(replies(&out), ["ack 0", "NotEnoughIsr"]);
+        assert!(engine.longest_wait.get() <= QUORUM_ACK_LIMIT_CLOSED);
+        assert_eq!((producer.parked_len(), engine.withheld_offset()), (0, None));
+    }
+
+    #[test]
+    fn a_confirm_does_not_come_before_the_ack_of_its_produce() {
+        let (mut producer, engine) = gated_producer();
+        let level_2 = pub_body_with_flags(2 << PUB_FLAG_ACK_LEVEL_SHIFT, b"a");
+        pass(&mut producer, &engine, &[frame(FrameType::Pub, &level_2)]);
+
+        // A consumer is faster than the replicas.
+        let mut consumer = Session::with_member_id(MemberId::new(2));
+        let mut out = Vec::new();
+        for (ty, body) in [
+            (FrameType::Connect, Vec::new()),
+            (FrameType::Flow, 1u32.to_le_bytes().to_vec()),
+        ] {
+            consumer
+                .process(&engine.engine, &frame(ty, &body), &mut out)
+                .unwrap();
+        }
+        let (offset, generation) = delivered_tokens(&out)[0];
+        ack_reply(
+            &mut consumer,
+            &engine.engine,
+            AckOp::Ack,
+            offset,
+            generation,
+        );
+
+        let nothing: [&str; 0] = [];
+        assert_eq!(pass(&mut producer, &engine, &[pub_frame(b"b")]), nothing);
+        assert_eq!(pass(&mut producer, &engine, &[pub_frame(b"c")]), nothing);
+        // It does not wait for the acks of later produces, or a busy producer would never get it.
+        engine.committed.set(1);
+        assert_eq!(
+            pass(&mut producer, &engine, &[pub_frame(b"d")]),
+            ["ack 0", "confirm"]
+        );
+        assert_eq!(
+            (producer.parked_len(), engine.withheld_offset()),
+            (3, Some(1))
+        );
     }
 
     #[test]

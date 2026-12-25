@@ -9570,22 +9570,6 @@ toYtkjmdU2eQ2pK/3gM=
         fn write_frame(&mut self, ty: FrameType, body: &[u8]) {
             self.stream.write_all(&frame(ty, body)).unwrap();
         }
-
-        /// Send a `Ping` and collect every frame the broker flushes this round, up to (and including) the
-        /// `Pong` boundary. A withheld-then-released `PubAck` is flushed alongside (or before) the Pong on
-        /// the pass the Ping drives, exactly as the L2 `ProduceConfirm` drain works.
-        fn ping_round(&mut self) -> Vec<(FrameType, Vec<u8>)> {
-            self.write_frame(FrameType::Ping, &[]);
-            let mut frames = Vec::new();
-            while let Some((ty, body)) = self.next_frame() {
-                let is_pong = ty == FrameType::Pong;
-                frames.push((ty, body));
-                if is_pong {
-                    break;
-                }
-            }
-            frames
-        }
     }
 
     /// Do the Connect handshake by hand on a raw stream against the real serve: send a default
@@ -9609,19 +9593,29 @@ toYtkjmdU2eQ2pK/3gM=
         conn
     }
 
+    /// The follower tells the leader that it has every message before `end`.
     #[cfg(unix)]
-    #[test]
-    fn a_real_client_c2_fsync_produce_acks_only_after_quorum_fsync_not_leader_only() {
+    fn follower_reports(
+        gate: &ironbus_server::cluster::ClientAckGate<InMemoryFs, SystemClock>,
+        end: u64,
+    ) {
+        let report = ironbus_server::cluster::AckReplicatedBody {
+            follower_id: 2,
+            fsynced_offset: end,
+        };
+        gate.on_follower_report(C2_PARTITION, &report);
+    }
+
+    /// How many replies the gate withholds.
+    #[cfg(unix)]
+    fn withheld(gate: &ironbus_server::cluster::ClientAckGate<InMemoryFs, SystemClock>) -> usize {
+        gate.server().lock().unwrap().seam().parked_len()
+    }
+
+    #[cfg(unix)]
+    fn plain_pub_body() -> Vec<u8> {
         use ironbus_proto::message::{encode_pub, PubBody as ProtoPubBody};
-        let (addr, shutdown, serve_handle, gate) = start_clustered_c2_server();
-
-        // A REAL client connection over loopback.
-        let mut conn = raw_connect(addr);
-
-        // Send a normal (Level-1) PUB. On this clustered C2-fsync serve the produce is durable on the
-        // leader (its local fsync, I2) but its wire PubAck is WITHHELD by the gate until the ISR quorum
-        // fsyncs the offset — the leader-only-fsync ack is NOT sent.
-        let mut pub_body = Vec::new();
+        let mut body = Vec::new();
         encode_pub(
             &ProtoPubBody {
                 flags: 0,
@@ -9632,59 +9626,82 @@ toYtkjmdU2eQ2pK/3gM=
                 fire_and_forget: false,
                 payload: b"quorum-gated",
             },
-            &mut pub_body,
+            &mut body,
         )
         .unwrap();
-        conn.write_frame(FrameType::Pub, &pub_body);
+        body
+    }
 
-        // BEFORE quorum: drive a few broker passes (Pings). The PubAck must NOT appear — the leader has
-        // locally fsync'd (durable) but no follower has reported, so the 2-of-3 quorum is not met. This
-        // is the property under test: NO leader-only-fsync ack on the real client wire.
-        for _ in 0..3 {
-            let frames = conn.ping_round();
-            assert!(
-                frames.iter().all(|(ty, _)| *ty != FrameType::PubAck),
-                "the C2-fsync produce's wire PubAck is WITHHELD before quorum-fsync (got {frames:?})"
-            );
-        }
-
-        // The data plane (here, the test driving the SHARED gate exactly as the runtime's follower
-        // thread does) receives a follower's report bringing the 2-of-3 quorum: follower 2 has fsync'd
-        // offset 0 (frontier 1), and the leader already fsync'd it (the produce path advanced the leader
-        // frontier), so the quorum-commit now covers offset 0 and the parked ack RELEASES into this
-        // connection's outbox.
-        let released = gate.on_follower_report(
-            C2_PARTITION,
-            &ironbus_server::cluster::AckReplicatedBody {
-                follower_id: 2,
-                fsynced_offset: 1,
-            },
-        );
-        assert_eq!(
-            released, 1,
-            "the follower report brought quorum and released the parked ack"
-        );
-
-        // AFTER quorum: the next broker pass (Ping) flushes the released PubAck onto the wire. The CLIENT
-        // now observes its quorum-durable ack — only after quorum-fsync, never on leader-only-fsync.
-        let mut got_ack = None;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while got_ack.is_none() && std::time::Instant::now() < deadline {
-            for (ty, body) in conn.ping_round() {
-                if ty == FrameType::PubAck {
-                    got_ack = Some(body);
-                    break;
-                }
+    #[cfg(unix)]
+    #[test]
+    fn a_real_client_c2_fsync_produce_acks_only_after_quorum_fsync_not_leader_only() {
+        let (addr, shutdown, serve_handle, gate) = start_clustered_c2_server();
+        let mut conn = raw_connect(addr);
+        let ack_offset = |frame: Option<(FrameType, Vec<u8>)>| match frame {
+            Some((FrameType::PubAck, body)) => {
+                let ack = ironbus_proto::message::decode_pub_ack(&body).unwrap();
+                ack.offset
             }
-        }
-        let ack_body = got_ack.expect("the wire PubAck arrives after the quorum-fsync report");
-        let ack = ironbus_proto::message::decode_pub_ack(&ack_body).unwrap();
-        assert_eq!(
-            ack.offset, 0,
-            "the released PubAck is the REAL reply for the produced offset (the durable offset 0)"
-        );
+            other => panic!("expected a PubAck, got {other:?}"),
+        };
+
+        // The message is durable on the leader (I2), but no follower has it: the producer hears nothing.
+        conn.write_frame(FrameType::Pub, &plain_pub_body());
+        assert_eq!(conn.next_frame(), None);
+        assert_eq!(withheld(&gate), 1);
+        // A follower reports. The ack comes by itself: the producer does not have to ask for it.
+        follower_reports(&gate, 1);
+        assert_eq!(ack_offset(conn.next_frame()), 0);
+
+        // The answer to a later request does not come before the ack either.
+        conn.write_frame(FrameType::Pub, &plain_pub_body());
+        conn.write_frame(FrameType::Ping, &[]);
+        assert_eq!(conn.next_frame(), None);
+        follower_reports(&gate, 2);
+        assert_eq!(ack_offset(conn.next_frame()), 1);
+        let (ty, _) = conn.next_frame().unwrap();
+        assert_eq!(ty, FrameType::Pong);
+        assert_eq!(withheld(&gate), 0);
 
         drop(conn);
+        shutdown.store(true, Ordering::Release);
+        serve_handle.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_that_stops_sending_or_hangs_up_does_not_leave_its_ack_behind() {
+        let (addr, shutdown, serve_handle, gate) = start_clustered_c2_server();
+        // One has nothing more to send, and waits. It gets an error, because no follower reports.
+        let mut half_closed = raw_connect(addr);
+        let patience = Some(Duration::from_secs(20));
+        half_closed.stream.set_read_timeout(patience).unwrap();
+        half_closed.write_frame(FrameType::Pub, &plain_pub_body());
+        let nothing_more = std::net::Shutdown::Write;
+        half_closed.stream.shutdown(nothing_more).unwrap();
+        let (ty, body) = half_closed.next_frame().unwrap();
+        assert_eq!(ty, FrameType::Err);
+        assert_eq!(
+            ironbus_proto::err::decode_err_body(&body).code,
+            Some(ServerErrorCode::NotEnoughIsr)
+        );
+        assert_eq!(half_closed.next_frame(), None);
+        assert_eq!(withheld(&gate), 0);
+
+        // The other one is gone before its ack.
+        let mut gone = raw_connect(addr);
+        gone.write_frame(FrameType::Pub, &plain_pub_body());
+        assert_eq!(gone.next_frame(), None);
+        assert_eq!(withheld(&gate), 1);
+        drop(gone);
+        for _ in 0..200 {
+            if withheld(&gate) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(withheld(&gate), 0);
+
         shutdown.store(true, Ordering::Release);
         serve_handle.join().unwrap();
     }
@@ -9962,28 +9979,15 @@ toYtkjmdU2eQ2pK/3gM=
         }
     }
 
-    /// Drive a follower quorum-fsync report on `gate` until it RELEASES a parked C2-fsync ack (or a
-    /// deadline) — standing in for the data-plane runtime's follower thread, on a side thread so a client
-    /// can await its quorum-gated `PubAck`.
+    /// Report one fsync'd message from follower 2 a little later, standing in for the data-plane runtime's
+    /// follower thread, so that a client has to wait for its quorum-gated `PubAck`.
     #[cfg(unix)]
-    fn spawn_quorum_releaser(
+    fn spawn_late_follower(
         gate: Arc<ironbus_server::cluster::ClientAckGate<InMemoryFs, SystemClock>>,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                if gate.on_follower_report(
-                    C2_PARTITION,
-                    &ironbus_server::cluster::AckReplicatedBody {
-                        follower_id: 2,
-                        fsynced_offset: 1,
-                    },
-                ) > 0
-                {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            std::thread::sleep(Duration::from_millis(100));
+            follower_reports(&gate, 1);
         })
     }
 
@@ -10019,13 +10023,13 @@ toYtkjmdU2eQ2pK/3gM=
         }
 
         // produce_to_leader follows the hint: it reconnects to the leader and retries there, where the
-        // C2-fsync ack is quorum-gated (#719) — release it on a side thread.
-        let releaser = spawn_quorum_releaser(Arc::clone(&leader.gate));
+        // C2-fsync ack is quorum-gated (#719) until a follower reports.
+        let follower_thread = spawn_late_follower(Arc::clone(&leader.gate));
         let offset = client
             .produce_to_leader(&msg, &ClientConfig::default(), 3)
             .expect("the produce succeeds on the leader after the redirect");
         assert_eq!(offset, 0, "the leader assigned the durable offset 0");
-        releaser.join().unwrap();
+        follower_thread.join().unwrap();
 
         leader.stop();
         follower.stop();
@@ -10038,7 +10042,7 @@ toYtkjmdU2eQ2pK/3gM=
     fn a_real_client_produce_to_the_leader_is_not_redirected() {
         let leader = start_cluster_broker(true, None, 0);
         let mut client = Client::connect(leader.addr).unwrap();
-        let releaser = spawn_quorum_releaser(Arc::clone(&leader.gate));
+        let follower_thread = spawn_late_follower(Arc::clone(&leader.gate));
         let offset = client
             .produce(&PubBody {
                 flags: 0,
@@ -10051,7 +10055,7 @@ toYtkjmdU2eQ2pK/3gM=
             })
             .expect("a produce to the leader proceeds (never a NotLeader redirect)");
         assert_eq!(offset, 0, "the leader assigned offset 0 (no redirect)");
-        releaser.join().unwrap();
+        follower_thread.join().unwrap();
         leader.stop();
     }
 

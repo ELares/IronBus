@@ -64,7 +64,10 @@ quorum-commit offset — the highest offset at least `min_isr` ISR replicas have
 reported `fdatasync`'d (followers report their FSYNC'd frontier, not their received
 frontier). Below `min_isr` the quorum-commit offset is `None` and the gate releases
 nothing: the ack blocks rather than lies (unavailable over unsafe, the no-false-ack
-property). This is the decisive win over NATS R3 / Kafka `acks=all`, which ack on a
+property). A connection's replies keep the order of its requests, so a withheld ack
+holds back the ones behind it. After ten seconds the producer gets a retryable
+`ERR_NOT_ENOUGH_ISR` instead of the ack; the record stays in the leader's log and may
+still be replicated and delivered. This is the decisive win over NATS R3 / Kafka `acks=all`, which ack on a
 quorum PAGE-CACHE, not a quorum FSYNC.
 
 **Extends.** I2 (ack implies durable, conditioned on `durability_level=sync`) — the
