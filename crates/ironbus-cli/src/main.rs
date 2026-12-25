@@ -1514,16 +1514,20 @@ fn main() -> ExitCode {
     if json {
         return main_json(&rest, &mut out);
     }
-    match run(&args, &mut out) {
+    let code = match run(&args, &mut out) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            // Not `eprintln!`: `serve` may end while nobody reads its standard error.
+            let mut err = ironbus_server::obs::LogWriter::default();
+            let _ = writeln!(err, "error: {e}");
             if let CliError::Usage(_) = e {
-                eprintln!("\n{USAGE}");
+                let _ = writeln!(err, "\n{USAGE}");
             }
             ExitCode::from(e.exit_code())
         }
-    }
+    };
+    ironbus_server::obs::flush_log();
+    code
 }
 
 /// Runs the dispatch with the global `--json` envelope active: the command's normal human output is
@@ -1533,7 +1537,9 @@ fn main() -> ExitCode {
 /// global `--json` already stripped.
 fn main_json(rest: &[String], out: &mut impl Write) -> ExitCode {
     let mut captured: Vec<u8> = Vec::new();
-    match run(rest, &mut captured) {
+    let outcome = run(rest, &mut captured);
+    ironbus_server::obs::flush_log();
+    match outcome {
         Ok(()) => {
             let text = String::from_utf8_lossy(&captured);
             let envelope = json_envelope::success_envelope(&text);
@@ -10010,7 +10016,7 @@ fn run_broker<F: Filesystem + Clone + 'static>(
             // every fsync boundary, so an abandoned in-flight checkpoint is exactly the recoverable
             // state a `kill -9` would leave. Exit 0 (a bounded, deliberate stop), not an error.
             let _ = writeln!(
-                std::io::stderr(),
+                ironbus_server::obs::LogWriter::default(),
                 "WARN: graceful drain exceeded --drain-timeout-ms ({} ms); forcing exit. Every \
                  acked record is durable (fsynced before its ack); a restart may redeliver up to \
                  --checkpoint-interval of already-acked messages (the at-least-once contract).",
@@ -10265,7 +10271,7 @@ fn spawn_signal_thread<F: Filesystem + 'static>(
         // single "listening on" line a supervisor reads then stops reading, so further stdout writes
         // risk SIGPIPE, per `run_broker`). stderr is where the materialized-config line and the config
         // warnings already go.
-        let mut out = std::io::stderr();
+        let mut out = ironbus_server::obs::LogWriter::default();
         for signal in signals.forever() {
             match signal {
                 SIGINT | SIGTERM => {
@@ -10492,6 +10498,9 @@ fn reload_running_config<F: Filesystem + 'static>(
         config_reload::ReloadOutcome::Applied { warnings } => warnings,
     };
 
+    // Before the engine, which does not answer while its disk hangs: that is when more detail helps.
+    reload_log_level(&layer, pins.log_level, current.log_level, out);
+
     // Push the live subset into the running engine. `with` runs the closure on the actor thread
     // between batches, so it serializes with produces/acks under the engine's single owner — no lock,
     // no per-message cost. The new retention bounds take effect on the next reap (the apply runs an
@@ -10536,7 +10545,6 @@ fn reload_running_config<F: Filesystem + 'static>(
     for w in warnings {
         let _ = writeln!(out, "WARN: config reload: {w}");
     }
-    reload_log_level(&layer, pins.log_level, current.log_level, out);
     warn_restart_required_changes(&layer, current, out);
 }
 
@@ -10550,7 +10558,14 @@ fn reload_log_level(
     out: &mut impl Write,
 ) {
     let Some(name) = layer.lookup_env_name("IRONBUS_LOG_LEVEL") else {
-        ironbus_server::obs::set_log_level(started_with);
+        if ironbus_server::obs::set_log_level(started_with) {
+            let level = started_with.as_str();
+            let _ = writeln!(
+                out,
+                "config reload applied: log_level={level}, as at startup, because the file no longer \
+                 sets it"
+            );
+        }
         return;
     };
     let complaint = match LogLevel::parse(&name) {

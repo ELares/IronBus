@@ -818,26 +818,28 @@ notices about its configuration. `serve --log-level` sets the least severe event
 the broker runs: set `log_level` under `[observability]` in the `--config` file and send
 SIGHUP.
 
-Keep reading standard error, or send it to a file or a journal. If it is a pipe that nobody
-reads, the broker waits once the pipe is full.
+The broker never waits for whoever reads standard error. If nobody does, it keeps up to 256 KiB of
+lines and leaves out the rest; the event `log lines were left out because standard error was not
+read` then says how many. The one exception is `--audit-log stderr`: a connection waits until its
+audit event is written, so that none is lost. After a panic a plain-text report follows the JSON line.
 
 These events go with the metrics above and say where and why. The names are the values of
 `message`.
 
 | Event | Level | Fields | Meaning |
 | --- | --- | --- | --- |
-| `writes have stopped until the broker is restarted` | error | `log`, `reason` | A failed disk operation froze the writer ([RECOVERY.md](RECOVERY.md) section 8.6). |
+| `writes to this log have stopped until the broker is restarted` | error | `log`, `reason` | A failed disk operation froze the writer ([RECOVERY.md](RECOVERY.md) section 8.6). `/readyz` and `ironbus_writer_healthy` only cover the default stream; `log` says which one it is. |
 | `cannot start the next segment; writes are refused until it succeeds` | error | `log`, `segment`, `error` | Usually a full disk. Every write tries again. |
 | `started the next segment; writes resume` | info | `log`, `segment` | The event above is over. |
 | `recovery dropped damaged records` | error | `log`, `segment`, `reason`, `bytes` | Found while opening the log. One line per damaged place. |
 | `recovery dropped an unfinished write` | info | `log`, `segment`, `reason`, `bytes` | Normal after a crash or a power loss. |
 | `deleted the oldest messages to make room, whether or not they were read` | warn | `oldest_kept`, `held_back` | `--disk-full-policy drop-oldest` at its size limit. |
-| `messages were deleted before a consumer group read them` | warn | `stream`, `group`, `skipped`, `held_back` | The group was told, and continues with the oldest message kept. |
-| `refusing new messages` | warn | `reason`, `held_back` | The size limit or the daily write budget is reached. |
+| `messages were deleted before a consumer group read them` | warn | `stream`, `group`, `skipped`, `held_back` | The group was told, and continues with the oldest message kept. Not logged for a group that has never acknowledged anything, because it looks like a new one. |
+| `refusing new messages` | warn | `stream`, `reason`, `held_back` | The size limit or the daily write budget is reached, or the disk refuses a write. |
 
 `log` is the directory of the log concerned; `stream` is empty for the default stream. An event
-that could repeat with every message is written at most once in 10 seconds, and `held_back` counts
-the ones left out since the last line. Damage that is found later, while reading, only shows in the
+that could repeat with every message is written at most once in 10 seconds, over all streams, groups
+and reasons. `held_back` counts the events left out since the last line, not messages. Damage that is found later, while reading, only shows in the
 metrics so far (#1074).
 
 A panic writes one JSON line at every log level, `off` included (#1080).

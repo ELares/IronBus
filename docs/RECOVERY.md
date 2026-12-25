@@ -702,8 +702,9 @@ can never become durable behind it, and the writer **cannot self-thaw**. Recover
 
 - The `IronbusWriterFrozen` alert fires: `ironbus_writer_healthy == 0` (the **act-now** alert
   table under [MONITORING.md](MONITORING.md) → Alerts).
-- The log says `writes have stopped until the broker is restarted`, and gives the failed operation
-  and the operating system's error in `reason`.
+- The log says `writes to this log have stopped until the broker is restarted`, and gives the failed operation
+  and the operating system's error in `reason`. For a named stream this is the only sign: the
+  alert and `/readyz` cover the default stream.
 - `/readyz` returns **503 `writer frozen: <reason>`**, so a load balancer pulls the broker out of
   rotation (`/healthz` may still be 200 if the event loop is otherwise ticking — readyz is the
   authoritative freeze signal, see [health.rs](../crates/ironbus-server/src/health.rs)).

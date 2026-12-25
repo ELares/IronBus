@@ -483,6 +483,8 @@ observability or security config. One key is wired:
 | --- | --- | --- | --- | --- | --- | --- |
 | `log_level` | `--log-level` / `IRONBUS_LOG_LEVEL` | enum | `info` | -- | `off \| error \| warn \| info \| debug \| trace` | HOT |
 
+A reload of a file that no longer sets `log_level` goes back to the level the broker started with.
+
 The others are **SPECIFIED-NOT-YET-A-FIELD**: they are owned by [METRICS.md](METRICS.md) /
 #16 (observability) and [AUTHENTICATION.md](AUTHENTICATION.md) /
 [SECRETS.md](SECRETS.md) / [AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md) / #18

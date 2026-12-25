@@ -22,9 +22,11 @@
 //! exporter, and the compile-out, so "off = zero cost" is a structural property, not a runtime
 //! promise.
 
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::{reload, Registry};
@@ -624,12 +626,183 @@ impl LogLevel {
 /// where someone else installed the global subscriber.
 static LOG_FILTER: OnceLock<reload::Handle<LevelFilter, Registry>> = OnceLock::new();
 
-/// Changes the level of a running broker's log.
-pub fn set_log_level(level: LogLevel) {
-    if let Some(filter) = LOG_FILTER.get() {
-        // It fails only once the subscriber is gone, and the global one never goes.
-        let _ = filter.reload(level.filter());
+/// Changes the level of a running broker's log. Returns whether it was another one before.
+pub fn set_log_level(level: LogLevel) -> bool {
+    let Some(filter) = LOG_FILTER.get() else {
+        return false;
+    };
+    let level = level.filter();
+    let changes = filter.with_current(|now| *now != level).unwrap_or(false);
+    // It fails only once the subscriber is gone, and the global one never goes.
+    changes && filter.reload(level).is_ok()
+}
+
+/// Lines on their way to standard error.
+///
+/// A thread of its own writes them, because standard error may be a pipe that nobody reads: writing to
+/// that blocks, and the threads that log also commit messages and stop the broker.
+#[derive(Default)]
+struct LogOutput {
+    pending: Mutex<PendingLines>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct PendingLines {
+    lines: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// How many lines did not fit since the last one that did.
+    left_out: u64,
+    /// How many lines were ever put in the queue, and how many of them are written.
+    queued: u64,
+    written: u64,
+}
+
+impl PendingLines {
+    fn push(&mut self, line: Vec<u8>) {
+        self.bytes += line.len();
+        self.queued += 1;
+        self.lines.push_back(line);
     }
+
+    /// Queues a line that takes the place of those that were left out, if there are any.
+    fn report_left_out(&mut self) {
+        let left_out = std::mem::take(&mut self.left_out);
+        if left_out > 0 {
+            let message = "log lines were left out because standard error was not read";
+            self.push(
+                format!(
+                    "{{\"level\":\"WARN\",\"message\":\"{message}\",\"left_out\":{left_out}}}\n"
+                )
+                .into_bytes(),
+            );
+        }
+    }
+}
+
+/// The process's log output, once [`init_tracing`] has started it.
+static LOG_OUTPUT: OnceLock<LogOutput> = OnceLock::new();
+
+impl LogOutput {
+    /// How much may wait to be written. A single line may be longer.
+    const MAX_PENDING_BYTES: usize = 256 * 1024;
+
+    fn lock(&self) -> MutexGuard<'_, PendingLines> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, line: Vec<u8>) {
+        let mut pending = self.lock();
+        let full = pending.bytes.saturating_add(line.len()) > Self::MAX_PENDING_BYTES;
+        if full && !pending.lines.is_empty() {
+            pending.left_out = pending.left_out.saturating_add(1);
+        } else {
+            pending.report_left_out();
+            pending.push(line);
+        }
+        drop(pending);
+        self.changed.notify_all();
+    }
+
+    /// Writes the next line, waiting for one if there is none.
+    fn write_next(&self, out: &mut impl std::io::Write) {
+        let mut pending = self
+            .changed
+            .wait_while(self.lock(), |p| p.lines.is_empty() && p.left_out == 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        if pending.lines.is_empty() {
+            pending.report_left_out();
+        }
+        let Some(line) = pending.lines.pop_front() else {
+            return;
+        };
+        pending.bytes -= line.len();
+        drop(pending);
+        // There is nowhere to report a closed standard error.
+        let _ = out.write_all(&line).and_then(|()| out.flush());
+        self.lock().written += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits until everything that is in the queue now is written, but not longer than `limit`. Returns
+    /// whether it is.
+    fn flush(&self, limit: Duration) -> bool {
+        let mut pending = self.lock();
+        pending.report_left_out();
+        self.changed.notify_all();
+        let last = pending.queued;
+        self.changed
+            .wait_timeout_while(pending, limit, |p| p.written < last)
+            .is_ok_and(|(_, waited)| !waited.timed_out())
+    }
+}
+
+/// Writes whole lines to the broker's log output, which is standard error, without ever waiting for
+/// whoever reads it. Before [`init_tracing`] it writes to standard error directly.
+#[derive(Debug, Default)]
+pub struct LogWriter {
+    line: Vec<u8>,
+}
+
+impl LogWriter {
+    fn send(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        if line.is_empty() {
+            return;
+        }
+        if let Some(output) = LOG_OUTPUT.get() {
+            output.add(line);
+        } else {
+            let _ = std::io::stderr().write_all(&line);
+        }
+    }
+}
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+        self.line.extend_from_slice(part);
+        if part.ends_with(b"\n") {
+            self.send();
+        }
+        Ok(part.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send();
+        Ok(())
+    }
+}
+
+impl Drop for LogWriter {
+    fn drop(&mut self) {
+        self.send();
+    }
+}
+
+/// How long a process that is about to end waits for its last log lines to be written.
+const LAST_LINES: Duration = Duration::from_secs(1);
+
+/// Waits a moment for the log lines written so far. For the end of the process, which would lose them.
+/// Returns whether standard error took them all.
+pub fn flush_log() -> bool {
+    LOG_OUTPUT
+        .get()
+        .map_or(true, |output| output.flush(LAST_LINES))
+}
+
+/// Starts the thread that writes the log. Without it, log lines are written directly.
+fn start_log_output() {
+    use std::sync::Once;
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let writer = std::thread::Builder::new().name("ironbus-log".to_string());
+        let _ = writer.spawn(|| {
+            let output = LOG_OUTPUT.get_or_init(LogOutput::default);
+            loop {
+                output.write_next(&mut std::io::stderr());
+            }
+        });
+    });
 }
 
 /// Holds back a log line that could otherwise repeat with every message.
@@ -676,6 +849,7 @@ impl Throttle {
 #[must_use]
 pub fn init_tracing(config: &TracingConfig) -> std::sync::Arc<BoundedSpanQueue> {
     let queue = std::sync::Arc::new(BoundedSpanQueue::with_capacity(config.span_queue_capacity));
+    start_log_output();
     install_json_log_layer(config.log_level);
     install_panic_hook();
     #[cfg(feature = "otlp")]
@@ -731,9 +905,12 @@ fn install_panic_hook() {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             );
-            // Not `eprintln!`, which panics if standard error is closed.
-            let _ = writeln!(std::io::stderr(), "{line}");
-            previous(info);
+            let _ = writeln!(LogWriter::default(), "{line}");
+            // The previous hook writes to standard error itself. If nobody reads that, it would keep the
+            // process from ending.
+            if flush_log() {
+                previous(info);
+            }
         }));
     });
 }
@@ -792,7 +969,7 @@ fn install_json_log_layer(level: LogLevel) {
             .flatten_event(true)
             .with_current_span(false)
             .with_span_list(false)
-            .with_writer(std::io::stderr);
+            .with_writer(LogWriter::default);
         let installed = tracing_subscriber::registry()
             .with(filter)
             .with(json_layer)
@@ -1459,6 +1636,58 @@ pub mod otlp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_lines_that_nobody_takes_are_left_out_and_counted_in_their_place() {
+        let output = LogOutput::default();
+        let half = vec![b'x'; LogOutput::MAX_PENDING_BYTES / 2];
+        let write = |lines| {
+            let mut written = Vec::new();
+            (0..lines).for_each(|_| output.write_next(&mut written));
+            String::from_utf8(written.split_off(half.len())).unwrap()
+        };
+        for _ in 0..5 {
+            output.add(half.clone());
+        }
+        // There is room for one more line now.
+        assert_eq!(write(1), "");
+        output.add(b"next\n".to_vec());
+        let tail = write(3);
+        assert!(tail.ends_with("\"left_out\":3}\nnext\n"), "{tail}");
+        assert!(output.flush(Duration::ZERO));
+
+        // The last ones do not fit, and nothing follows them.
+        for _ in 0..4 {
+            output.add(half.clone());
+        }
+        assert_eq!(write(1), "");
+        let tail = write(2);
+        assert!(tail.ends_with("\"left_out\":2}\n"), "{tail}");
+        assert!(output.flush(Duration::ZERO));
+    }
+
+    #[test]
+    fn flushing_the_log_waits_for_the_lines_before_it_and_no_longer() {
+        let output = LogOutput::default();
+        output.add(b"first\n".to_vec());
+        // Nobody writes, so this gives up.
+        assert!(!output.flush(Duration::from_millis(10)));
+        std::thread::scope(|s| {
+            let flushed = s.spawn(|| output.flush(Duration::from_secs(60)));
+            // Lines keep coming. The queue is never empty, and that must not matter.
+            let mut written = Vec::new();
+            for _ in 0..10_000 {
+                output.add(b"another\n".to_vec());
+                output.write_next(&mut written);
+                if flushed.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!output.lock().lines.is_empty());
+            assert!(flushed.join().unwrap());
+        });
+    }
 
     #[test]
     fn a_log_level_is_found_by_its_name() {

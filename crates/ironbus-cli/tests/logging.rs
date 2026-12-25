@@ -4,7 +4,7 @@
 
 use ironbus_client::proto::PubBody;
 use ironbus_client::{Client, ClientConfig, ClientError};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -106,6 +106,15 @@ fn after<'a>(line: &'a str, prefix: &str) -> &'a str {
     rest.split([' ', ',']).next().unwrap_or(rest)
 }
 
+/// Fills `pipe`, so that the next write to it waits for a reader. Its other end must be idle.
+fn stuff(mut pipe: UnixStream) {
+    // The mode belongs to both ends' shared file description, so it has to be put back.
+    pipe.set_nonblocking(true).unwrap();
+    while pipe.write(&[b'\n'; 256]).is_ok() {}
+    while pipe.write(b"\n").is_ok() {}
+    pipe.set_nonblocking(false).unwrap();
+}
+
 /// Output that nobody reads: writing to it fails.
 fn closed() -> Stdio {
     let (output, _) = UnixStream::pair().unwrap();
@@ -200,6 +209,29 @@ fn a_reload_changes_the_log_level_of_a_running_broker() {
     drop(client);
     let log = broker.stop();
     assert_eq!(refusals(&log).len(), 1, "{log:#?}");
+}
+
+#[test]
+fn a_broker_whose_log_nobody_reads_keeps_running_and_stops_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (stderr, _unread) = UnixStream::pair().unwrap();
+    let ours = stderr.try_clone().unwrap();
+    let broker = Broker::start_with_output(
+        Stdio::piped(),
+        Stdio::from(OwnedFd::from(stderr)),
+        dir.path(),
+        &["--log-level", "trace"],
+    );
+    // A broker that answers has written its startup lines.
+    let mut client = broker.connect();
+    client.ping().unwrap();
+    stuff(ours);
+
+    fill(&mut client);
+    client.subscribe("g").unwrap();
+    assert!(!client.fetch(1).unwrap().messages.is_empty());
+    drop(client);
+    broker.stop();
 }
 
 #[test]

@@ -6884,7 +6884,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let offset = self
             .streams
             .append_to_with_subject(&id, message, subject)
-            .map_err(EngineError::Storage)?;
+            .map_err(|e| self.append_failed(stream, e))?;
         // Per-stream PRODUCE throughput (#571): one record produced to THIS named stream, keyed by its
         // name (bounded + overflow-folded so an unbounded stream cardinality cannot OOM the node). The
         // default stream is counted in `append_no_sync` under the empty label; a named produce never
@@ -6962,8 +6962,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                     "a shared produce without a shared WAL",
                 ));
             };
-            wal.append_to(id, message).map_err(EngineError::Storage)?
-        };
+            wal.append_to(id, message)
+        }
+        .map_err(|e| self.append_failed(id.name(), e))?;
         // Per-stream PRODUCE throughput (#571), keyed by the stream name exactly as the per-stream
         // mode counts it (bounded + overflow-folded).
         self.registry.record_stream_produced(id.name().as_bytes());
@@ -7237,15 +7238,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Err(EngineError::EncryptedPartitionedStreamUnsupported);
         }
         // Route + append to the key's partition (short mutable borrow of the storage map).
-        let (idx, offset) = {
+        let appended = {
             let ps = self
                 .partitioned
                 .get_mut(id)
                 .ok_or_else(|| EngineError::UnknownStream {
                     name: id.name().to_string(),
                 })?;
-            ps.append(message).map_err(EngineError::Storage)?
+            ps.append(message)
         };
+        let (idx, offset) = appended.map_err(|e| self.append_failed(id.name(), e))?;
         // Per-stream PRODUCE throughput (#571), keyed by the stream name (bounded/overflow-folded).
         self.registry.record_stream_produced(id.name().as_bytes());
         // ONE cross-partition group-commit tick (#591): K dirtied partitions => K fdatasync barriers,
@@ -7915,7 +7917,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Route + append to the priority's lane (short mutable borrow of the storage map). The lane is
         // `min(priority, P-1)`: priority mode requires `P >= 2`, so `P - 1 >= 1` never underflows, and a
         // priority >= P saturates to the top (highest) lane.
-        let (idx, offset) = {
+        let (idx, appended) = {
             let ps = self
                 .partitioned
                 .get_mut(id)
@@ -7929,9 +7931,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 .ok_or_else(|| EngineError::UnknownStream {
                     name: id.name().to_string(),
                 })?;
-            let offset = log.append(message).map_err(EngineError::Storage)?;
-            (idx, offset)
+            (idx, log.append(message))
         };
+        let offset = appended.map_err(|e| self.append_failed(id.name(), e))?;
         // Per-stream PRODUCE throughput (#571), keyed by the stream name (bounded/overflow-folded).
         self.registry.record_stream_produced(id.name().as_bytes());
         // ONE cross-lane group-commit tick (#591): a lane whose covering fdatasync FAILED is FROZEN
@@ -10508,9 +10510,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                     // sojourn-independent backstop signal. (`produce_rejected` keeps its own historical
                     // meaning; this is additive observability, not a behavior change.)
                     self.record_backstop_shed();
-                    self.log_refused(&e);
                 }
-                return Err(EngineError::Storage(e));
+                return Err(self.append_failed("", e));
             }
         };
         // The record bytes are counted at append time (the bytes are committed to the active
@@ -10855,14 +10856,26 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 self.backpressure.codel_backstop_shed.saturating_add(1);
             self.backpressure.retry_budget.record_shed(now);
         }
-        self.log_refused(&"the log is at its size limit");
+        self.log_refused("", &"the log is at its size limit");
     }
 
-    /// Logs that new messages are being refused.
-    fn log_refused(&mut self, reason: &dyn std::fmt::Display) {
+    /// Logs that new messages for `stream` are being refused.
+    fn log_refused(&mut self, stream: &str, reason: &dyn std::fmt::Display) {
         if let Some(held_back) = self.log_throttles.refused.admit(self.log.now_monotonic()) {
-            tracing::warn!(%reason, held_back, "refusing new messages");
+            tracing::warn!(stream, %reason, held_back, "refusing new messages");
         }
+    }
+
+    /// The error for a message that could not be appended. It is logged if the cause is the broker or its
+    /// disk, and not the message. A frozen writer has said so already.
+    fn append_failed(&mut self, stream: &str, error: StorageError) -> EngineError {
+        if error.is_at_capacity()
+            || error.is_daily_write_budget_exceeded()
+            || matches!(error, StorageError::Io(_))
+        {
+            self.log_refused(stream, &error);
+        }
+        EngineError::Storage(error)
     }
 
     /// Accounts for messages that were deleted before `group` read them, and builds the notice that
@@ -10994,6 +11007,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn record_fire_and_forget_sheds(&mut self, n: u64) {
         self.backpressure.fire_and_forget_shed =
             self.backpressure.fire_and_forget_shed.saturating_add(n);
+        if n > 0 {
+            self.log_refused("", &"the log is at its size limit");
+        }
     }
 
     /// The fire-and-forget (un-credited) admission decision (#69): tries to admit one fire-and-forget
@@ -11328,7 +11344,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// the failed barrier. Idempotent.
     #[must_use]
     pub fn fail_async_commit(&mut self, cause: &dyn std::fmt::Display) -> EngineError {
-        self.log.freeze_after_external_sync_failure(cause);
+        self.fail_commit("flushing records to disk failed", cause)
+    }
+
+    /// [`Engine::fail_async_commit`] for the work that follows a barrier which succeeded.
+    pub(crate) fn fail_commit_tail(&mut self, cause: &dyn std::fmt::Display) -> EngineError {
+        self.fail_commit("cleaning up after a commit failed", cause)
+    }
+
+    fn fail_commit(&mut self, failed: &str, cause: &dyn std::fmt::Display) -> EngineError {
+        self.log.freeze_after_external_failure(failed, cause);
         EngineError::Storage(StorageError::WriterFrozen)
     }
 
@@ -21373,6 +21398,90 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert!(events[0].contains("refusing new messages"), "{events:?}");
         assert!(events[0].contains("at capacity"), "{events:?}");
+    }
+
+    #[test]
+    fn a_message_refused_on_any_path_is_logged_with_its_stream() {
+        type Declare = fn(&mut Engine<InMemoryFs, ManualClock>);
+
+        let payload = [0xab; 16];
+        let message = Append {
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: &payload,
+        };
+        let full = config_disk_full(2 * one_record_bytes(), DiskFullPolicy::DropNew);
+        let shared = EngineConfig {
+            storage_mode: StorageMode::SharedWal,
+            ..full.clone()
+        };
+        let kinds: [(&str, EngineConfig, Declare); 4] = [
+            ("named", full.clone(), |_| {}),
+            ("shared", shared, |_| {}),
+            ("partitioned", full.clone(), |e| {
+                e.declare_partitioned_stream("orders", 2).unwrap();
+            }),
+            ("priority", full.clone(), |e| {
+                e.declare_priority_stream("orders", 2).unwrap();
+            }),
+        ];
+        for (kind, config, declare) in kinds {
+            let events = logged(|| {
+                let mut e = open(config);
+                declare(&mut e);
+                let refused = (0..10)
+                    .filter(|_| e.produce_in_stream("orders", &message).is_err())
+                    .count();
+                assert!(refused > 1, "{kind}");
+            });
+            assert_eq!(events.len(), 1, "{kind}: {events:?}");
+            assert!(
+                events[0].contains(r#""stream":"orders""#),
+                "{kind}: {events:?}"
+            );
+        }
+
+        let fire_and_forget = logged(|| {
+            let mut e = open(full);
+            e.record_fire_and_forget_sheds(0);
+            e.record_fire_and_forget_sheds(2);
+        });
+        assert_eq!(fire_and_forget.len(), 1, "{fire_and_forget:?}");
+    }
+
+    #[test]
+    fn a_freeze_names_the_step_that_failed() {
+        let mut e = open(config(10, 5));
+        let _ = e.fail_commit_tail(&"injected");
+        let reason = e.log.freeze_reason().unwrap();
+        assert_eq!(reason, "cleaning up after a commit failed: injected");
+    }
+
+    #[test]
+    fn a_disk_that_refuses_large_messages_is_logged() {
+        use ironbus_storage::fault::FaultFs;
+        // Large enough to be written at once, which does not freeze the writer when it fails.
+        let payload = vec![0xab; 300 * 1024];
+        let events = logged(|| {
+            let (fs, control) = FaultFs::new(InMemoryFs::new());
+            let mut e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
+            control.set_fail_write(true);
+            for _ in 0..2 {
+                let refused = e.produce(&Append {
+                    timestamp_ms: 0,
+                    flags: RecordFlags::EMPTY,
+                    key: b"",
+                    headers: b"",
+                    payload: &payload,
+                });
+                assert!(refused.is_err());
+            }
+            assert!(e.is_healthy());
+        });
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].contains("refusing new messages"), "{events:?}");
     }
 
     #[test]

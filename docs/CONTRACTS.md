@@ -1419,7 +1419,8 @@ code; the code is canonical.
 
 - **TOML config FILE: IMPLEMENTED (#382).** The `Config` TOML (the frozen tables
   `[durability]`, `[storage]`, `[retention]`, `[backpressure]`, `[delivery]`, `[network]`, the
-  reserved-but-unwired `[observability]`/`[auth]`/`[compression]` sections, the bare `profile`
+  reserved `[observability]`/`[auth]`/`[compression]` sections, of which only
+  `observability.log_level` is wired, the bare `profile`
   key, the duration/size unit grammar, the hot/cold/coupled tags, and `--allow-unknown-config`)
   is now wired: `serve --config <path>` slots the file between env and default (precedence
   `flag > env > FILE > default`). The repository carries the pure-Rust `toml` dependency. The

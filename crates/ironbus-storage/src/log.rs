@@ -2981,7 +2981,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             tracing::error!(
                 log = self.fs.location(),
                 reason,
-                "writes have stopped until the broker is restarted"
+                "writes to this log have stopped until the broker is restarted"
             );
             self.freeze_reason = Some(reason);
         }
@@ -3933,8 +3933,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// (matching the roll-boundary freeze discipline in `create_or_defer_segment`). Reads keep
     /// serving the durable prefix, and a health check sees the degraded state, exactly as after
     /// any other fatal barrier. Idempotent.
-    pub fn freeze_after_external_sync_failure(&mut self, error: &dyn std::fmt::Display) {
-        let _ = self.freeze("flushing records to disk failed", error);
+    ///
+    /// `failed` says what went wrong, for the operator.
+    pub fn freeze_after_external_failure(&mut self, failed: &str, error: &dyn std::fmt::Display) {
+        let _ = self.freeze(failed, error);
     }
 
     /// Whether this log has appended records not yet covered by a returned `fdatasync` — i.e. it is
@@ -5661,7 +5663,35 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
         // Drop the active writer before any file surgery: it is rebuilt from the recovered chain.
         self.active = None;
+        let segments_dropped = match self.cut_files(target_v, keep_idx, keep_data_end) {
+            Ok(dropped) => dropped,
+            Err(e) => {
+                let _ = self.freeze("truncating the log failed", &e);
+                return Err(e);
+            }
+        };
 
+        let new_next_offset = self.next_offset.get();
+        let records_dropped = next.saturating_sub(new_next_offset);
+        let bytes_dropped = bytes_before.saturating_sub(self.durable_record_bytes());
+        Ok(TruncateOutcome {
+            truncated_to: new_next_offset,
+            next_offset_before: next,
+            records_dropped,
+            bytes_dropped,
+            segments_dropped,
+        })
+    }
+
+    /// The file surgery of [`Log::truncate_to`], and the new in-memory state that follows from it.
+    /// Returns how many segments it deleted. The log has no writer if this fails.
+    fn cut_files(
+        &mut self,
+        target_v: u64,
+        keep_idx: usize,
+        keep_data_end: Option<u64>,
+    ) -> Result<u64, StorageError> {
+        let keep_slot = self.segments[keep_idx];
         // Unlink every WHOLE segment strictly ABOVE the kept one (its base_offset >= target, so its
         // entire range is in the divergent suffix). `split_off` keeps `[0, keep_idx]` and yields the
         // tail to unlink. Iterate the tail HIGHEST-id-first (reverse order): the single trailing
@@ -5715,17 +5745,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
         // Re-derive EVERY in-memory field from the surviving durable bytes, exactly as a reopen would
         // (recovery is a pure function of the durable bytes, I4), and commit the new state.
-        let new_next_offset = self.rederive_state_after_truncation(keep_slot.id)?;
-
-        let records_dropped = next.saturating_sub(new_next_offset.get());
-        let bytes_dropped = bytes_before.saturating_sub(self.durable_record_bytes());
-        Ok(TruncateOutcome {
-            truncated_to: new_next_offset.get(),
-            next_offset_before: next,
-            records_dropped,
-            bytes_dropped,
-            segments_dropped,
-        })
+        self.rederive_state_after_truncation(keep_slot.id)?;
+        Ok(segments_dropped)
     }
 
     /// Re-derives every in-memory field of the log from the surviving durable bytes after the
@@ -10737,15 +10758,22 @@ mod tests {
     fn a_frozen_writer_says_why_exactly_once() {
         use crate::fault::FaultFs;
         type Step = fn(&mut Log<FaultFs<InMemoryFs>, ManualClock>);
-        let steps: [(&str, Step); 4] = [
+        let steps: [(&str, Step); 5] = [
             ("sync", |log| assert!(log.sync().is_err())),
             ("data sync", |log| {
                 log.flush_no_sync().unwrap();
                 assert!(log.sync_data_only().is_err());
             }),
-            ("roll", |log| while log.append(&rec(&[7; 40])).is_ok() {}),
+            ("roll", |log| {
+                assert!((0..100).any(|_| log.append(&rec(&[7; 40])).is_err()));
+            }),
             ("external sync", |log| {
-                log.freeze_after_external_sync_failure(&"injected");
+                log.freeze_after_external_failure("syncing failed", &"injected");
+            }),
+            ("truncation", |log| {
+                log.flush_no_sync().unwrap();
+                let refused = log.truncate_to(Offset::new(0));
+                assert!(matches!(refused, Err(StorageError::Io(_))), "{refused:?}");
             }),
         ];
         for (name, step) in steps {
@@ -10761,12 +10789,12 @@ mod tests {
                 assert!(reason.contains("injected"), "{name}: {reason}");
                 // Later failures only follow from the first.
                 assert!(log.sync().is_err() && log.append(&rec(b"x")).is_err());
-                log.freeze_after_external_sync_failure(&"something else");
+                log.freeze_after_external_failure("syncing failed", &"something else");
                 assert_eq!(log.freeze_reason(), Some(reason.as_str()), "{name}");
             });
             assert_eq!(events.len(), 1, "{name}: {events:?}");
             assert!(
-                events[0].contains("writes have stopped"),
+                events[0].contains("writes to this log have stopped"),
                 "{name}: {events:?}"
             );
             assert!(events[0].contains("injected"), "{name}: {events:?}");
@@ -10869,7 +10897,7 @@ mod tests {
             "a frozen writer must be Err, never a clean Ok(None)"
         );
         // The external-failure freeze reaches the same terminal state and stays an error too.
-        log.freeze_after_external_sync_failure(&"injected");
+        log.freeze_after_external_failure("syncing failed", &"injected");
         assert!(matches!(
             log.prepare_async_sync(),
             Err(StorageError::WriterFrozen)
@@ -11109,7 +11137,7 @@ mod tests {
         // The barrier FAILED on the flusher: the caller freezes the writer, then (in a race) the
         // completion for an earlier Ok could still arrive — it must be a full no-op, because no
         // ack may ever be released past a failed barrier and a frozen writer's heads are final.
-        log.freeze_after_external_sync_failure(&"injected");
+        log.freeze_after_external_failure("syncing failed", &"injected");
         assert!(!log.is_writable());
         log.complete_async_sync(&ticket);
         assert_eq!(log.synced_offset(), Offset::ZERO);

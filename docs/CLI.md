@@ -371,7 +371,7 @@ auditable across an upgrade):
 materialized-config profile=<name> profile_schema_version=<n> addr=<addr> data_dir=<dir> max_connections=<n> max_segment_bytes=<n> ... enable_admin=<bool> ram_ceiling_bytes=<n>
 ```
 
-The line ends with an ADDITIVE trailing `storage=` field (#443): `storage=disk` on the default
+The line has an ADDITIVE `storage=` field (#443), followed by later ones such as `log_level=`: `storage=disk` on the default
 backend, `storage=memory` with `data_dir=none` in memory mode. A script detects an ephemeral
 broker by `storage=memory`, never by `data_dir=none` alone (a disk broker started with a literal
 relative directory named `none` emits the same `data_dir` token).

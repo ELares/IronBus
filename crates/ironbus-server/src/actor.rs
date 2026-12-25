@@ -3171,7 +3171,7 @@ where
                         self.reconcile_writer_freeze(engine, None);
                     }
                     Err(e) => {
-                        let _ = engine.fail_async_commit(&e);
+                        let _ = engine.fail_commit_tail(&e);
                         self.reconcile_writer_freeze(engine, Some(e));
                     }
                 }
