@@ -487,9 +487,10 @@ starts.
 
 `serve --damaged-segments` decides what happens:
 
-- **`refuse`** (the default). The broker does not start and changes no segment. The
-  error names the first damage, by offsets, segment and position in the file. The log
-  has a line for each damaged segment.
+- **`refuse`** (the default). The log is not opened, and no segment is changed. The
+  error names the first damage, by offsets, segment and position in the file. The
+  broker's log has a line for each damaged segment. What that means for the broker
+  depends on whose log it is, see below.
 - **`accept`**. The broker gives the damaged records up and keeps all others. It
   reports each run of them as a loss event, copies its bytes to `quarantine/` (at most
   100 runs per start; the bytes also stay in the segment), and writes into the footer
@@ -515,7 +516,7 @@ and the replicas of a cluster. A damaged record in the transaction log can be th
 that says how a transaction ended. The broker then asks the producer again, and the
 message of that transaction may arrive twice.
 
-These keep the broker from starting with both settings:
+These are refused with both settings:
 
 - The header of a segment is damaged, or a segment is missing or does not fit its
   neighbors (rows 13, 14, 16 and 19). Section 3.4 has the exceptions.
@@ -524,15 +525,37 @@ These keep the broker from starting with both settings:
   log of a cluster node. Every later message of the stream would get the wrong
   offset, and the cluster state is what all records of its log make of it.
 
-While the broker runs, the setting also counts for a stream that was closed because it
-was idle and is opened again. If it is refused, only that stream is unavailable.
+**What a refused log means for the broker.** If it belongs to a named stream, the broker
+starts without that stream and serves all others. This includes a partition or priority
+lane of the stream, and its dead letters. Whoever publishes to the stream, consumes it,
+declares it or asks about it gets an error that says why it is not available. The
+damaged files stay as they are, and above all no empty stream takes their place. The broker
+counts as ready, so watch the metric `ironbus_streams_unavailable`, or use
+`ironbus server check`, which exits with `3` then. The text of `/readyz` has the number of
+these streams, and the broker's log has their names. If damage is refused in any other log,
+the broker does not start.
+
+The same goes for a stream that was closed because others were used more
+(`--max-open-streams`) and is opened again while the broker runs.
+
+A stream stays unavailable until the broker is started again. Stop it, run
+`ironbus verify` to see what is damaged, and then restore the segment from a backup or
+give the damaged records up, as described above. If neither is possible, the stream can
+start anew: move its folder out of the data directory (`verify` names the damaged log in
+it). Its messages, its dead letters and the positions of its consumers go with it.
+
+Only damage counts here. If a stream cannot be opened for another reason, for example
+because the disk is full, a key is missing, too many files are open, or a newer version
+has written its files, the broker does not start, because that is seldom about one stream
+alone.
 
 At a start there is no seek index yet. If the headers of two records in a segment are
 damaged, all records between them count as damaged. This is also true for the newest
 segment.
 
 The offline commands (section 8) read a damaged segment with the same code. `verify` and
-`scrub` say which records are damaged, and whether that keeps the broker from starting.
+`scrub` say which records are damaged, and whether that keeps the broker from starting or
+which streams it does without.
 `repair --apply --force` gives them up as a start with `accept` does. `peek` and `dump` show
 all other records, and what is missing.
 
@@ -548,7 +571,8 @@ IronBus v1 ships ONE safe recovery behavior:
   behind it in this segment too.
 - Fail closed on damage in a finished segment, on a cap breach (I3), on an
   out-of-order sequence that nothing certain follows (`RecoveredSequenceMismatch`), and
-  on any segment-level or chain-level fault.
+  on any segment-level or chain-level fault. For a named stream, that concerns only this
+  stream (section 3.6).
 
 There is one choice: with `--damaged-segments accept` an operator gives up the damaged
 records in finished segments, and only those (section 3.6). That weakens none of the
@@ -736,7 +760,7 @@ every byte.
   `--json` emits a single `ironbus.cli.verify.v1` object with the
   segment `events` (log + segment id + byte span + reason + `data_loss`, and the offsets,
   except for a tail that is cut off), the logs that are `unreadable`, `given_up_records`,
-  `damaged_footers`, `start_refused`, the `cursors`
+  `damaged_footers`, `start_refused`, `unavailable_streams`, the `cursors`
   array, the `unreadable_cursors` (with `damaged: false` for one whose very first write a crash
   has torn, so that there was no position to lose), `dlq_records`, `quarantine_bytes`,
   `layout_version`, and the `exit_code`.

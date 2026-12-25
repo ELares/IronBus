@@ -65,6 +65,14 @@ groups:
           summary: "IronBus lost {{ $value | humanize1024 }}B at the last recovery on {{ $labels.instance }}"
           description: "ironbus_recovery_data_loss_bytes > 0: the last crash recovery dropped previously-durable data (torn tails excluded). Check ironbus_recovery_loss_records{reason} for the cause (corruption vs sequence gap vs scrubber-suspect)."
 
+      - alert: IronbusStreamsUnavailable
+        expr: ironbus_streams_unavailable > 0
+        for: 0m
+        labels: {severity: critical}
+        annotations:
+          summary: "IronBus on {{ $labels.instance }} runs without {{ $value }} stream(s) whose files are damaged"
+          description: "ironbus_streams_unavailable > 0: requests for these streams are refused, all others are served. The broker's log names them and the damage. Stop the broker and run `ironbus verify`, which says what can be done."
+
   # -------------------------------------------------------------------------
   - name: ironbus.warning
     rules:

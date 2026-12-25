@@ -1350,8 +1350,9 @@ Notes:
     never mutates the broker and never reads a metric it did not request.
     server probes the broker's existing health server (READ-ONLY): info (version + uptime from
     /metrics), healthz (liveness, GET /healthz), ready (readiness, GET /readyz), and check, a
-    Nagios-style one-line probe with a FROZEN exit code — IRONBUS OK (live AND ready, exit 0),
-    IRONBUS CRITICAL (reachable but not ready/not live, exit 3 = the ran-to-completion degraded
+    Nagios-style one-line probe with a FROZEN exit code: IRONBUS OK (live AND ready, exit 0),
+    IRONBUS CRITICAL (reachable but not ready/not live, or some streams are not available because
+    their files are damaged, exit 3 = the ran-to-completion degraded
     finding), IRONBUS UNREACHABLE (health server down, exit 5), or IRONBUS UNKNOWN (a malformed
     response, exit 70). healthz and ready map to the broker's DISTINCT liveness vs readiness
     endpoints (the server already ships the split). The address resolves flag > context > default.
@@ -12862,19 +12863,11 @@ fn map_offline_err(data_dir: &Path, e: &StorageError) -> CliError {
         StorageError::Io(io) if io.kind() == io::ErrorKind::NotFound => {
             CliError::NotFound(format!("no data directory at {at}"))
         }
-        StorageError::Io(io) => CliError::Internal(format!("reading {at}: {io}")),
-        StorageError::Record(_)
-        | StorageError::Damaged(_)
-        | StorageError::Segment(_)
-        | StorageError::BlankLog
-        | StorageError::FooterSegmentMismatch { .. }
-        | StorageError::UnsealedPredecessor { .. }
-        | StorageError::SegmentIdMismatch { .. }
-        | StorageError::SegmentChainBroken { .. }
-        | StorageError::RecoveredSequenceMismatch { .. }
-        | StorageError::ExcessiveRecoveryLoss(_) => {
+        // A segment that a newer version has written is not damaged, but it cannot be read either.
+        e if e.is_damage() || matches!(e, StorageError::Segment(_)) => {
             CliError::Corrupt(format!("corrupt data directory at {at}: {e}"))
         }
+        StorageError::Io(io) => CliError::Internal(format!("reading {at}: {io}")),
         other => CliError::Internal(format!("reading {at}: {other}")),
     }
 }
@@ -13412,6 +13405,8 @@ struct UnreadableLog {
     message: String,
     /// Whether it is the log's fault.
     is_corrupt: bool,
+    /// Whether that is because its files are damaged. A newer version can also have written them.
+    is_damaged: bool,
 }
 
 /// One loss span in a [`ScrubPlan`], flattened from a [`ironbus_storage::loss::LossEvent`] for
@@ -13519,6 +13514,7 @@ impl ScrubPlan {
                     data_dir.join(log).display(),
                 ),
                 is_corrupt: false,
+                is_damaged: false,
             });
         }
         skip
@@ -13543,6 +13539,7 @@ impl ScrubPlan {
                     log: log.to_string(),
                     message,
                     is_corrupt: true,
+                    is_damaged: error.is_damage(),
                 });
             }
             other => return Err(other),
@@ -13669,21 +13666,50 @@ impl ScrubPlan {
         Ok(())
     }
 
-    /// Whether the broker refuses to start with what was found, unless it is told to accept it.
+    /// Whether there are damaged records that the broker does not accept unless it is told to.
     fn is_refused(&self) -> bool {
         self.events.iter().any(|e| e.is_refused)
     }
 
-    /// What to do if the broker refuses to start.
+    /// Whether the broker does not start because of them. In a log of a named stream they only make that stream
+    /// unavailable.
+    fn is_start_refused(&self) -> bool {
+        self.events
+            .iter()
+            .any(|e| e.is_refused && stream_of_log(&e.log).is_none())
+    }
+
+    /// The named streams that the broker cannot serve with what was found.
+    fn unavailable_streams(&self) -> std::collections::BTreeSet<String> {
+        let refused = self.events.iter().filter(|e| e.is_refused).map(|e| &e.log);
+        let damaged = self.unreadable.iter().filter(|log| log.is_damaged);
+        refused
+            .chain(damaged.map(|log| &log.log))
+            .filter_map(|log| stream_of_log(log))
+            .collect()
+    }
+
+    /// What the broker cannot do with what was found, and what to do about it.
     fn write_refusal(&self, out: &mut impl Write) -> Result<(), CliError> {
         let refused = self.events.iter().filter(|e| e.is_refused);
         let (needed, others): (Vec<_>, Vec<_>) = refused.partition(|e| needs_every_record(&e.log));
+        if others.iter().any(|e| stream_of_log(&e.log).is_none()) {
+            writeln!(
+                out,
+                "  the broker does not start while there are damaged records in a finished segment"
+            )?;
+        }
+        for stream in self.unavailable_streams() {
+            writeln!(
+                out,
+                "  the stream {stream:?} is not available while its files are damaged"
+            )?;
+        }
         if !others.is_empty() {
             writeln!(
                 out,
-                "  the broker does not start while there are damaged records in a finished segment. Restore the \
-                 segment from a backup, or give them up and keep all others: `ironbus repair --apply --force`, or \
-                 start once with `ironbus serve --damaged-segments accept`",
+                "  restore the segment with the damaged records from a backup, or give them up and keep all others: \
+                 `ironbus repair --apply --force`, or start once with `ironbus serve --damaged-segments accept`",
             )?;
         }
         if let Some(e) = needed.first() {
@@ -13727,12 +13753,18 @@ impl ScrubPlan {
                 escape_json(&unreadable.message),
             )?;
         }
+        let unavailable: Vec<_> = self
+            .unavailable_streams()
+            .iter()
+            .map(|stream| format!("\"{}\"", escape_json(stream)))
+            .collect();
         write!(
             out,
-            "],\"given_up_records\":{},\"damaged_footers\":{},\"start_refused\":{}",
+            "],\"given_up_records\":{},\"damaged_footers\":{},\"start_refused\":{},\"unavailable_streams\":[{}]",
             self.given_up,
             self.damaged_footers,
-            self.is_refused(),
+            self.is_start_refused(),
+            unavailable.join(","),
         )?;
         Ok(())
     }

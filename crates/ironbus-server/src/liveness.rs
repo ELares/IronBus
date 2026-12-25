@@ -14,7 +14,7 @@
 //! ([`ironbus_core::clock::Clock::now_monotonic_nanos`]), never the wall clock, so an NTP step never
 //! drives liveness.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 /// A shared monotonic "last made progress" timestamp the broker's main loop ticks and `/healthz`
@@ -120,6 +120,8 @@ pub struct ActorWatchdog {
     writer_healthy: AtomicBool,
     /// Why the writer froze. A frozen writer never thaws, so this is written at most once.
     freeze_reason: OnceLock<String>,
+    /// How many streams are not available because their files are damaged, published in the same way.
+    unavailable_streams: AtomicUsize,
 }
 
 impl ActorWatchdog {
@@ -132,6 +134,7 @@ impl ActorWatchdog {
             bound_nanos: AtomicU64::new(bound_nanos),
             writer_healthy: AtomicBool::new(true),
             freeze_reason: OnceLock::new(),
+            unavailable_streams: AtomicUsize::new(0),
         }
     }
 
@@ -227,6 +230,17 @@ impl ActorWatchdog {
     #[must_use]
     pub fn freeze_reason(&self) -> Option<&str> {
         self.freeze_reason.get().map(String::as_str)
+    }
+
+    /// Publishes how many streams are not available because their files are damaged.
+    pub fn publish_unavailable_streams(&self, count: usize) {
+        self.unavailable_streams.store(count, Ordering::Relaxed);
+    }
+
+    /// How many streams are not available, as published last.
+    #[must_use]
+    pub fn unavailable_streams(&self) -> usize {
+        self.unavailable_streams.load(Ordering::Relaxed)
     }
 
     /// The last-published writer live/frozen state, read non-blockingly by `/readyz` (#862) so it never

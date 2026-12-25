@@ -14,6 +14,8 @@ use ironbus_storage::fs::StdFs;
 use ironbus_storage::log::{Append, Log, LogConfig};
 use ironbus_storage::offline::OfflineReader;
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -419,7 +421,8 @@ fn every_log_is_checked_and_repaired() {
                 &format!("{what} offsets 0 to 0 {finished}"),
                 // A replica is cut off there, because the leader still has it all.
                 &format!("\n  log in replicas/4: segment 2 bytes [148, 397) {what}\n"),
-                "the broker does not start while there are damaged records in a finished segment",
+                "\n  the broker does not start while there are damaged records in a finished segment\n",
+                "\n  the stream \"orders\" is not available while its files are damaged\n",
             ],
         );
         let (code, json, _) = ironbus(&format!("{command} --json"), dir);
@@ -432,7 +435,8 @@ fn every_log_is_checked_and_repaired() {
                  \"data_loss\":true,\"first_offset\":5,\"last_offset\":6},{\"log\":\"replicas/4\",\"segment\":0,",
                 "{\"log\":\"streams/6f7264657273\",\"stream\":\"orders\",\"segment\":0,",
                 "{\"log\":\"txn\",\"segment\":0,",
-                "],\"unreadable\":[],\"given_up_records\":0,\"damaged_footers\":0,\"start_refused\":true,",
+                "],\"unreadable\":[],\"given_up_records\":0,\"damaged_footers\":0,\"start_refused\":true,\
+                 \"unavailable_streams\":[\"orders\"],",
                 "\"ok\":false,\"exit_code\":3}",
             ],
         );
@@ -474,11 +478,105 @@ fn every_log_is_checked_and_repaired() {
             &[
                 "\"events\":[],",
                 "\"given_up_records\":7,",
-                "\"start_refused\":false,",
+                "\"start_refused\":false,\"unavailable_streams\":[],",
             ],
         );
     }
     assert_eq!(files(dir), after);
+}
+
+/// Runs `ironbus server`, and returns its exit code and what it prints.
+fn server(command: &str, health_addr: &str) -> (i32, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_ironbus"))
+        .args(["server", command, "--health-addr", health_addr])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    (output.status.code().unwrap(), text)
+}
+
+/// A client that knows the streams of a broker by their names.
+fn connect(broker: &Broker) -> Client {
+    broker.connect_with(ClientConfig {
+        understands_streams: true,
+        ..ClientConfig::default()
+    })
+}
+
+/// Damage in the files of one stream only concerns that stream, and everybody says so: the offline commands, the
+/// broker, its log, and what a monitoring system gets.
+#[test]
+fn the_broker_starts_without_a_damaged_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    for log in [dir, &dir.join(ORDERS), &dir.join("streams/62")] {
+        write_log(log);
+    }
+    damage(&dir.join(ORDERS), 7);
+    for command in ["verify", "scrub", "repair"] {
+        let (code, human, _) = ironbus(command, dir);
+        assert_eq!(code, 3, "{human}");
+        let what = "  the stream \"orders\" is not available while its files are damaged\n  restore the segment";
+        assert_all_in(&human, &[what]);
+        assert!(!human.contains("does not start"), "{human}");
+        let (code, json, _) = ironbus(&format!("{command} --json"), dir);
+        assert_eq!(code, 3, "{json}");
+        let what = "\"start_refused\":false,\"unavailable_streams\":[\"orders\"],";
+        assert_all_in(&json, &[what]);
+    }
+    let (broker, health) = Broker::start_with_health(dir, &[]);
+    let mut client = connect(&broker);
+    for error in [
+        client.publish_to("orders", &message(b"new")).err(),
+        client.subscribe_to("orders", "workers").err(),
+        client.stream_info("orders").err(),
+        client.declare_stream("orders").err(),
+    ] {
+        let what = "stream \"orders\" is not available, because its files are damaged: \
+                    damaged records at offsets 7 to 7 (segment 0, ";
+        assert_all_in(&error.unwrap().to_string(), &[what]);
+    }
+    for stream in ["b", ""] {
+        let offset = client.publish_to(stream, &message(b"new"));
+        assert_eq!(offset.unwrap(), RECORDS, "{stream}");
+    }
+    let what = "ready, but 1 stream(s) are not available because their files are damaged";
+    let critical = format!("IRONBUS CRITICAL - {what}\n");
+    assert_eq!(server("check", &health), (3, critical));
+    assert_eq!(
+        server("ready", &health),
+        (0, format!("ready: up ({what})\n"))
+    );
+    let mut metrics = TcpStream::connect(&health).unwrap();
+    metrics.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
+    let mut text = String::new();
+    metrics.read_to_string(&mut text).unwrap();
+    assert_all_in(&text, &["\nironbus_streams_unavailable 1\n"]);
+    drop(client);
+    let log = broker.stop();
+    let is_named = |line: &&String| line.contains("a stream is not available");
+    let lines: Vec<&String> = log.iter().filter(is_named).collect();
+    assert_eq!(lines.len(), 1, "{log:?}");
+    assert_all_in(
+        lines[0],
+        &["orders", "offsets 7 to 7", "run `ironbus verify`"],
+    );
+
+    let (code, human, _) = ironbus("repair --apply --force", dir);
+    assert_eq!(code, 3, "{human}");
+    // A stream that is closed, because the broker may only keep one open, can also be damaged meanwhile.
+    let (broker, health) = Broker::start_with_health(dir, &["--max-open-streams", "1"]);
+    let mut client = connect(&broker);
+    for stream in ["b", "orders"] {
+        client.publish_to(stream, &message(b"new")).unwrap();
+    }
+    let is_fine = (0, "IRONBUS OK - live and ready\n".to_string());
+    assert_eq!(server("check", &health), is_fine);
+    damage(&dir.join("streams/62"), 9);
+    let error = client.stream_info("b").unwrap_err();
+    assert_all_in(&error.to_string(), &["not available", "offsets 9 to 9"]);
+    client.stream_info("orders").unwrap();
+    assert_eq!(server("check", &health).0, 3);
 }
 
 /// The broker gives up damaged records in the newest segment by itself, so nobody has to decide anything.
@@ -486,25 +584,31 @@ fn every_log_is_checked_and_repaired() {
 fn damage_in_the_newest_segment_does_not_keep_the_broker_from_starting() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    write_log(dir);
-    damage(dir, 37);
+    let logs = [dir, &dir.join(ORDERS)];
+    for log in logs {
+        write_log(log);
+        damage(log, 37);
+    }
     for command in ["verify", "scrub", "repair"] {
         let (code, human, _) = ironbus(command, dir);
         assert_eq!(code, 3, "{human}");
         assert_all_in(&human, &["data-loss offsets 37 to 37\n"]);
         assert!(!human.contains("does not start"), "{human}");
+        assert!(!human.contains("not available"), "{human}");
         let (code, json, _) = ironbus(&format!("{command} --json"), dir);
         assert_eq!(code, 3, "{json}");
         assert_all_in(
             &json,
             &[
                 "\"first_offset\":37,\"last_offset\":37}",
-                "\"start_refused\":false,",
+                "\"start_refused\":false,\"unavailable_streams\":[],",
             ],
         );
     }
-    assert_eq!(open(dir).next_offset().get(), RECORDS);
-    assert_eq!(readable(dir), all_but(&[37]));
+    for log in logs {
+        assert_eq!(open(log).next_offset().get(), RECORDS);
+        assert_eq!(readable(log), all_but(&[37]));
+    }
     assert_eq!(ironbus("verify", dir).0, 0);
 }
 
@@ -523,7 +627,14 @@ fn a_log_that_cannot_be_read_does_not_hide_the_others() {
     for command in ["verify --json", "scrub --json", "repair --json"] {
         let (code, json, _) = ironbus(command, dir);
         assert_eq!(code, 4, "{json}");
-        assert_all_in(&json, &["\"first_offset\":7,", "\"exit_code\":4"]);
+        assert_all_in(
+            &json,
+            &[
+                "\"first_offset\":7,",
+                "\"start_refused\":false,\"unavailable_streams\":[\"b\",\"orders\"],",
+                "\"exit_code\":4",
+            ],
+        );
     }
     for command in ["verify", "scrub", "repair", "repair --apply --force"] {
         let (code, human, error) = ironbus(command, dir);
@@ -541,6 +652,7 @@ fn a_log_that_cannot_be_read_does_not_hide_the_others() {
         &[
             "\"events\":[],\"unreadable\":[{\"log\":\"streams/62\",\"stream\":\"b\",\"error\":\"corrupt",
             "\"given_up_records\":1,",
+            "\"unavailable_streams\":[\"b\"],",
             "\"ok\":false,\"exit_code\":4}",
         ],
     );
@@ -557,6 +669,19 @@ fn a_log_that_cannot_be_read_does_not_hide_the_others() {
         assert_eq!(code, 4, "{error}");
         assert_all_in(&error, &["corrupt data directory", "streams/62"]);
     }
+
+    // Files of a newer version are not damaged. The broker does not go on without them, but it does not start.
+    let newer = dir.join("streams/63");
+    write_log(&newer);
+    let first = &segments(&newer)[0];
+    let mut bytes = std::fs::read(first).unwrap();
+    bytes[8] = 9;
+    std::fs::write(first, bytes).unwrap();
+    let (code, json, _) = ironbus("verify --json", dir);
+    assert_eq!(code, 4);
+    let version = "unsupported segment format version 9";
+    assert_all_in(&json, &[version, "\"unavailable_streams\":[\"b\"],"]);
+    assert_all_in(&refused(dir, &[]), &["cannot open a log", version]);
 }
 
 /// A broker that is killed while it creates a stream must be able to start again.
@@ -570,11 +695,11 @@ fn a_stream_starts_anew_if_its_creation_was_interrupted() {
         std::fs::write(&first, vec![0; len]).unwrap();
         if len > 64 {
             // This could also be a file that was wiped, so somebody has to decide.
-            let output = refused(dir, &[]);
-            assert_all_in(
-                &output,
-                &["cannot open a log", ORDERS, "--damaged-segments accept"],
-            );
+            let broker = Broker::start(dir, &[]);
+            let error = connect(&broker).publish_to("orders", &message(b"first"));
+            let error = error.unwrap_err().to_string();
+            assert_all_in(&error, &["not available", "nothing but zeros behind it"]);
+            broker.stop();
             for command in ["verify", "repair"] {
                 let (code, human, _) = ironbus(command, dir);
                 assert_eq!(code, 4, "{human}");
@@ -589,11 +714,7 @@ fn a_stream_starts_anew_if_its_creation_was_interrupted() {
         let (code, human, _) = ironbus("verify", dir);
         assert_eq!(code, 0, "{human}");
         let broker = Broker::start(dir, &[]);
-        let mut client = broker.connect_with(ClientConfig {
-            understands_streams: true,
-            ..ClientConfig::default()
-        });
-        let offset = client.publish_to("orders", &message(b"first"));
+        let offset = connect(&broker).publish_to("orders", &message(b"first"));
         assert_eq!(offset.unwrap(), 0);
     }
 }

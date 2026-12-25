@@ -516,7 +516,7 @@ The meaning of `3` is DISTINCT from each neighbor, so nothing is overloaded:
 | `0` | clean; the command completed with nothing to report (a `peek`/`dump` over a CLEAN dir, or a lag UNDER `--max-lag`, exits `0`) | `3` means it completed but found a degraded condition to report |
 | `1` | usage/argument error (the parser rejects before any command runs) | `3` is a RAN-TO-COMPLETION outcome, never an argument problem |
 | `2` | operational not-found (no such data-dir, consumer, or cursor) | `3` means the target WAS found and read; a degraded span or lag was reported |
-| `4` | corruption that BLOCKED completion (could not read the segment chain/header; the command could not finish) | `3` means corruption was HANDLED and the command FINISHED; `4` means it could not. This is the load-bearing distinction: `4` is "I gave up", `3` is "I finished and here is the damage" |
+| `4` | corruption that BLOCKED completion (could not read the segment chain/header, or the disk cannot read a part of a file any more; the command could not finish) | `3` means corruption was HANDLED and the command FINISHED; `4` means it could not. This is the load-bearing distinction: `4` is "I gave up", `3` is "I finished and here is the damage" |
 | `5` | broker unreachable for an online verb | `3` is independent of reachability; an offline `scrub` never touches the broker |
 | `70+` | internal/runtime failure (IO error, wrong-shape frame, unsupported platform) | `3` is an expected, structured outcome, not an internal fault |
 

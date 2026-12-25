@@ -169,7 +169,7 @@ reject a non-numeric value as a usage error before the broker opens.
 | `--drain-timeout-ms <n>` | u64 | `30000` (30 s, `DEFAULT_DRAIN_TIMEOUT_MS`); `0` = wait indefinitely | milliseconds | The graceful-shutdown DRAIN TIMEOUT (#637). On `SIGTERM`/`SIGINT` the broker FIRST flips `/readyz` to 503 (so an orchestrator stops routing new work to it), THEN drains in-flight work (flush the pending produce batch + checkpoint every group, the #195 path), and force-exits if the drain has not finished within this window — so a k8s-style `terminationGracePeriod` never hangs. A force-exit loses NO acked data (every ack was fsynced before its ack, I2); at most the final cursor checkpoint is skipped, so a restart may redeliver up to `--checkpoint-interval` of already-acked messages (the at-least-once contract). `0` waits indefinitely (the historical unbounded drain). |
 | `--audit-log <stderr\|@path>` | string | off (no audit stream) | `stderr` or `@<path>` | The security AUDIT-EVENT stream sink (#635): where structured `authn_outcome` / `authz_denial` / `secret_permission_refusal` / `config_change` events are written. `stderr` writes to the broker's stderr log stream; `@<path>` appends to an owner-only (`0600`) audit file. Each event carries the identity NAME and the mechanism/scope/verb tags only — NEVER a credential (the emitter has no field for one). Off by default (a single relaxed counter bump, no formatting, no IO). A reference, never an inline secret. |
 | `--log-level <level>` | enum | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace` | The least severe events to log. The log goes to stderr, one JSON object per line ([METRICS.md](METRICS.md#logs)). The config-file key is `log_level` under `[observability]`, and SIGHUP applies a change to it. |
-| `--damaged-segments <refuse\|accept>` | enum | `refuse` | `refuse` or `accept` | What to do at the start if messages in a finished segment are damaged (#1133). `refuse`: the broker does not start, says where the damage is, and changes no segment. `accept`: it gives the damaged messages up, reports them, copies their bytes to `quarantine/`, and keeps all others. The segment remembers that, so one start with `accept` is enough until more is damaged. What `accept` does not cover is in [RECOVERY.md section 3.6](RECOVERY.md#36-damage-in-a-finished-segment-when-the-broker-starts-1133). The config-file key is `damaged_segments` under `[storage]`. |
+| `--damaged-segments <refuse\|accept>` | enum | `refuse` | `refuse` or `accept` | What to do at the start if messages in a finished segment are damaged (#1133). `refuse`: the broker does not start, says where the damage is, and changes no segment. If the damage is in a named stream, the broker starts without that stream. `accept`: it gives the damaged messages up, reports them, copies their bytes to `quarantine/`, and keeps all others. The segment remembers that, so one start with `accept` is enough until more is damaged. What `accept` does not cover is in [RECOVERY.md section 3.6](RECOVERY.md#36-damage-in-a-finished-segment-when-the-broker-starts-1133). The config-file key is `damaged_segments` under `[storage]`. |
 | `--check-only` | flag (no value) | off | n/a | VALIDATE the serve config (the same checks `serve` runs at startup: the storage/cluster/geo interplay, the data-dir rule, the tuning ranges, and on Unix the fail-closed bind invariant + secret-file `StrictModes`) and exit WITHOUT binding, locking, or opening anything (#637). Exit 0 on valid (`ok: serve config is valid`), the frozen nonzero usage code on invalid. The in-process twin of `config validate`. |
 
 ### `serve` validation (each a usage error, exit 1)
@@ -602,7 +602,8 @@ Exit codes (the exit-code-3 gate, see [`CLI_CONTRACT.md`](CLI_CONTRACT.md)):
 Damaged records count as data loss here until they are given up. Afterwards they are only
 a note, and the exit code is `0`. In the newest segment of a log, the broker gives them up at
 the next start. In a finished one, they keep it from starting until it is told to give them up
-(`serve --damaged-segments`). A damaged footer of a segment whose records are all
+(`serve --damaged-segments`), or make the named stream unavailable that the log belongs to. A
+damaged footer of a segment whose records are all
 intact is only a note too: the next start writes it again.
 
 ### `scrub` output shapes
@@ -631,14 +632,15 @@ offsets are damaged records. The others are the end of a log, which the next sta
 `--json` form (the single versioned result object, `ironbus.cli.scrub.v1`):
 
 ```json
-{"schema":"ironbus.cli.scrub.v1","data_dir":"<dir>","segments":<n>,"skipped_spans":<k>,"data_loss_spans":<d>,"data_loss_bytes":<db>,"torn_tail_bytes":<tb>,"events":[{"log":"<directory>","stream":"<name>","segment":<id>,"start":<s>,"end":<e>,"reason":"<reason>","data_loss":<bool>,"first_offset":<first>,"last_offset":<last>}],"unreadable":[{"log":"<directory>","stream":"<name>","error":"<why>"}],"given_up_records":<n>,"damaged_footers":<n>,"start_refused":<bool>,"ok":<bool>,"exit_code":<code>}
+{"schema":"ironbus.cli.scrub.v1","data_dir":"<dir>","segments":<n>,"skipped_spans":<k>,"data_loss_spans":<d>,"data_loss_bytes":<db>,"torn_tail_bytes":<tb>,"events":[{"log":"<directory>","stream":"<name>","segment":<id>,"start":<s>,"end":<e>,"reason":"<reason>","data_loss":<bool>,"first_offset":<first>,"last_offset":<last>}],"unreadable":[{"log":"<directory>","stream":"<name>","error":"<why>"}],"given_up_records":<n>,"damaged_footers":<n>,"start_refused":<bool>,"unavailable_streams":["<name>"],"ok":<bool>,"exit_code":<code>}
 ```
 
 `log` is missing for the log of the default stream, and `stream` if the log is not that of a
 named stream. Only damaged records have `first_offset` and `last_offset`, and the end of a log
 that the next start cuts off does not.
 `start_refused` says whether there are damaged records in a finished segment, so that the broker
-does not start with its default settings.
+does not start with its default settings. `unavailable_streams` has the names of the streams that
+it starts without, because their files are damaged.
 
 The result object is emitted on EVERY exit path (a clean `exit_code:0` AND the `exit_code:3`
 data-loss path), carrying `ok` (true only on a clean run) and the `exit_code` it returns. The

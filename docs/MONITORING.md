@@ -26,7 +26,8 @@ so `serve` refuses a non-loopback `--health-addr` without `--health-allow-public
 - **`GET /healthz`** -- liveness (accept-loop watchdog). 200 while the loop ticks,
   503 only after a full `--health-liveness-window-ms` with no progress.
 - **`GET /readyz`** -- readiness. 503 while the writer is frozen or shutting down,
-  200 once it accepts writes.
+  200 once it accepts writes. `ironbus server check` exits with `3` for a 503, and also
+  if the broker is ready but has to do without a stream because its files are damaged.
 - **`GET /admin`** -- opt-in (`serve --enable-admin`) read-only JSON snapshot, the
   same data `ironbus admin` renders. Survives a metric rename (it parses no metric
   names), so it is the fallback when a dashboard breaks.
@@ -87,13 +88,15 @@ Each row answers one operator question:
 | `IronbusConsumerTruncation` | `truncations_total` rises | a live consumer lost a span of records |
 | `IronbusDamagedMessages` | `damage_skips_total` rises | messages are damaged on disk; a consumer was moved past them |
 | `IronbusRecoveryDataLoss` | `recovery_data_loss_bytes > 0` | the last restart lost previously-durable data |
+| `IronbusStreamsUnavailable` | `streams_unavailable > 0` | the files of a stream are damaged; the broker runs without it |
 
 Each **act-now** alert has a response runbook. `IronbusWriterFrozen` → the frozen-writer
 runbook, [RECOVERY.md section 8.6](RECOVERY.md#86-the-runbook-the-writer-froze) (a fatal fsync
 fail-stopped the writer to hold "acked ⇒ durable"; recovery is fix-storage-then-restart, since
 a freeze is terminal and cannot self-thaw). `IronbusForceReapDataLoss` /
 `IronbusConsumerTruncation` / `IronbusDamagedMessages` / `IronbusRecoveryDataLoss` → the data-loss and
-segment runbooks, [RECOVERY.md sections 8.1 and 8.4](RECOVERY.md). The broker's log says where each of
+segment runbooks, [RECOVERY.md sections 8.1 and 8.4](RECOVERY.md). `IronbusStreamsUnavailable` →
+[RECOVERY.md section 3.6](RECOVERY.md). The broker's log says where each of
 them happened, and why ([METRICS.md](METRICS.md#logs)).
 
 Warnings cover degrading-but-not-down posture: `IronbusPowerLossUnsafe` (relaxed

@@ -9,8 +9,8 @@
 //! - `healthz` — liveness (`GET /healthz`): is the accept loop progressing.
 //! - `ready`   — readiness (`GET /readyz`): is the durable-log writer healthy (not frozen).
 //! - `check`   — a Nagios-style one-line probe with a FROZEN exit code:
-//!     - OK         (live AND ready)                         → exit 0, `IRONBUS OK - ...`
-//!     - DEGRADED   (reachable but not ready / not live)     → exit 3, `IRONBUS CRITICAL - ...`
+//!     - OK         (live AND ready, without a "but")          → exit 0, `IRONBUS OK - ...`
+//!     - DEGRADED   (reachable, but one of these is not so)  → exit 3, `IRONBUS CRITICAL - ...`
 //!       (3 = the frozen "ran-to-completion, degraded finding" code: the probe SUCCEEDED, the
 //!       non-zero is the finding, not a tool failure — the same contract `scrub`/`verify` use)
 //!     - UNREACHABLE (health server down / connection failed) → exit 5
@@ -138,8 +138,9 @@ fn run_probe(addr: &str, path: &str, label: &str, out: &mut impl Write) -> Resul
 }
 
 /// The Nagios-style `check`: one line + a FROZEN exit code. It probes BOTH liveness (`/healthz`)
-/// and readiness (`/readyz`) and reports the worst state:
-/// - both up                 → `IRONBUS OK - live and ready`                    exit 0
+/// and readiness (`/readyz`) and reports the worst state. A broker that is ready, but has to do without some
+/// streams because their files are damaged, says so in its answer, and that is a finding too:
+/// - nothing wrong           → `IRONBUS OK - live and ready`                    exit 0
 /// - reachable but degraded  → `IRONBUS CRITICAL - <reason>`                    exit 3
 /// - health server down      → `IRONBUS UNREACHABLE - <reason>`                 exit 5
 /// - malformed response      → `IRONBUS UNKNOWN - <reason>`                     exit 70
@@ -151,13 +152,14 @@ fn run_probe(addr: &str, path: &str, label: &str, out: &mut impl Write) -> Resul
 fn run_check(addr: &str, out: &mut impl Write) -> Result<(), CliError> {
     // Liveness first: if the accept loop is wedged the broker is CRITICAL regardless of readiness.
     let live = match probe_state(addr, "/healthz") {
-        ProbeState::Up => Probe::Up,
+        ProbeState::Up(_) => Probe::Up,
         ProbeState::Down(reason) => Probe::Down(reason),
         ProbeState::Unreachable => return unreachable(out, addr),
         ProbeState::Unknown(why) => return unknown(out, addr, &why),
     };
     let ready = match probe_state(addr, "/readyz") {
-        ProbeState::Up => Probe::Up,
+        ProbeState::Up(but) if but.starts_with("ready, but ") => Probe::Limited(but),
+        ProbeState::Up(_) => Probe::Up,
         ProbeState::Down(reason) => Probe::Down(reason),
         ProbeState::Unreachable => return unreachable(out, addr),
         ProbeState::Unknown(why) => return unknown(out, addr, &why),
@@ -174,10 +176,10 @@ fn run_check(addr: &str, out: &mut impl Write) -> Result<(), CliError> {
     }
 }
 
-/// A single probe outcome usable in the `check` decision: up, down-with-reason, transport-
-/// unreachable, or an unexpected response (UNKNOWN).
+/// A single probe outcome usable in the `check` decision: up with what the broker says, down-with-reason,
+/// transport-unreachable, or an unexpected response (UNKNOWN).
 enum ProbeState {
-    Up,
+    Up(String),
     Down(String),
     Unreachable,
     Unknown(String),
@@ -187,13 +189,15 @@ enum ProbeState {
 /// before this is built).
 enum Probe {
     Up,
+    /// Up, but not everything works.
+    Limited(String),
     Down(String),
 }
 
 /// Probes one liveness/readiness `path`, classifying the 200/503/other/transport outcomes.
 fn probe_state(addr: &str, path: &str) -> ProbeState {
     match metrics_fetch::fetch_status(addr, path) {
-        Ok((200, _)) => ProbeState::Up,
+        Ok((200, body)) => ProbeState::Up(body.trim().to_string()),
         Ok((503, body)) => ProbeState::Down(body.trim().to_string()),
         Ok((status, body)) => ProbeState::Unknown(format!("{path} HTTP {status}: {}", body.trim())),
         Err(HttpError::Unreachable(_)) => ProbeState::Unreachable,
@@ -206,6 +210,7 @@ fn degraded_reason(live: &Probe, ready: &Probe) -> String {
     match (live, ready) {
         (Probe::Down(reason), _) => format!("not live ({reason})"),
         (_, Probe::Down(reason)) => format!("not ready ({reason})"),
+        (_, Probe::Limited(but)) => but.clone(),
         // Both Up is handled by the caller; this arm is unreachable in practice.
         _ => "degraded".to_string(),
     }
@@ -323,6 +328,8 @@ mod tests {
         assert!(degraded_reason(&live_down, &Probe::Up).starts_with("not live"));
         let ready_down = Probe::Down("writer frozen".to_string());
         assert!(degraded_reason(&Probe::Up, &ready_down).starts_with("not ready"));
+        let limited = Probe::Limited("ready, but tired".to_string());
+        assert_eq!(degraded_reason(&Probe::Up, &limited), "ready, but tired");
     }
 
     #[test]

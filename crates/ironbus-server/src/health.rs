@@ -487,7 +487,15 @@ where
                     "append actor wedged",
                 )
             } else if engine.writer_appears_healthy() {
-                respond(&mut stream, 200, "OK", "ready")
+                // The other streams can be used, so this is no reason to take the broker out of service. But
+                // somebody has to know: `ironbus server check` looks for this text.
+                let body = match engine.unavailable_streams() {
+                    0 => "ready".to_string(),
+                    count => format!(
+                        "ready, but {count} stream(s) are not available because their files are damaged"
+                    ),
+                };
+                respond(&mut stream, 200, "OK", &body)
             } else {
                 let body = match engine.writer_freeze_reason() {
                     Some(reason) => format!("writer frozen: {reason}"),
@@ -735,6 +743,7 @@ where
             recovery_loss: loss.bytes_skipped,
             recovery_loss_records: loss.records_lost,
             recovery_data_loss: loss.data_loss_bytes,
+            unavailable_streams: g.unavailable_streams(),
             // -1 is the unambiguous "none yet" sentinel (offsets are never negative).
             last_dead_lettered: g
                 .last_dead_lettered_offset()
@@ -951,6 +960,8 @@ struct MetricsSnapshot {
     /// Bytes of real DATA loss at the last recovery (the loss report total with `TornTail`
     /// excluded, #59): the headline "bytes lost" figure that must not inflate on a brownout.
     recovery_data_loss: u64,
+    /// How many named streams are not available because their files are damaged.
+    unavailable_streams: usize,
     /// The most recent dead-letter offset, or -1 if none (the exposition sentinel).
     last_dead_lettered: i64,
     /// The number of records durably written to the DLQ sink (the dead-letter depth, #63).
@@ -1147,6 +1158,7 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
         recovery_loss,
         recovery_loss_records,
         recovery_data_loss,
+        unavailable_streams,
         last_dead_lettered,
         dlq_records,
         counters,
@@ -1177,6 +1189,7 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
     body.push_str(&skip_loss_reconciliation_lines(&counters));
     body.push_str(&recovery_loss_lines(&recovery_loss));
     body.push_str(&recovery_data_loss_lines(recovery_data_loss));
+    body.push_str(&unavailable_streams_lines(unavailable_streams));
     body.push_str(&recovery_loss_records_lines(&recovery_loss_records));
     body.push_str(&recovery_event_lines(&counters.recovery));
     body.push_str(&checkpoint_damage_lines());
@@ -2075,6 +2088,16 @@ fn recovery_data_loss_lines(data_loss_bytes: u64) -> String {
         "# HELP ironbus_recovery_data_loss_bytes Bytes of real data loss at the last recovery (the loss report total with torn-tail truncation excluded, since a torn tail is bytes never fully written, not lost data).\n\
          # TYPE ironbus_recovery_data_loss_bytes gauge\n\
          ironbus_recovery_data_loss_bytes {data_loss_bytes}\n"
+    )
+}
+
+/// Renders the gauge `ironbus_streams_unavailable`. The broker is ready although it is not 0, because all other
+/// streams can be used, so this and the log are what tells an operator.
+fn unavailable_streams_lines(unavailable: usize) -> String {
+    format!(
+        "# HELP ironbus_streams_unavailable Named streams that are not available because their files are damaged. The log names them.\n\
+         # TYPE ironbus_streams_unavailable gauge\n\
+         ironbus_streams_unavailable {unavailable}\n"
     )
 }
 
@@ -3708,6 +3731,7 @@ mod tests {
             "{m}"
         );
         assert!(m.contains("\nironbus_recovery_data_loss_bytes 0\n"), "{m}");
+        assert!(m.contains("\nironbus_streams_unavailable 0\n"), "{m}");
         // The record-count complement of the per-reason loss-bytes series, plus a clean
         // (no leading whitespace) TYPE line so a strict Prometheus parser accepts it.
         assert!(
@@ -5937,6 +5961,7 @@ mod tests {
         ("ironbus_recovery_loss_bytes", "gauge"),
         ("ironbus_recovery_loss_records", "gauge"),
         ("ironbus_recovery_data_loss_bytes", "gauge"),
+        ("ironbus_streams_unavailable", "gauge"),
         // Recovery-EVENT counters (#575), the marquee NATS-can't corruption-recovery taxonomy. The
         // unlabeled `ironbus_torn_tail_repairs_total` is ALSO in FROZEN_RESILIENCE_COUNTERS; the two
         // LABELED `_total`s (`{outcome}` and `{artifact}`) are pinned ONLY here (their sample lines

@@ -169,6 +169,7 @@ always reported, never silently accepted.
 ```
 ironbus_recovery_truncated_bytes              total bytes dropped at the last recovery (the grand total, includes torn tails)
 ironbus_recovery_data_loss_bytes              bytes of REAL data loss at the last recovery (the total with torn_tail excluded)
+ironbus_streams_unavailable                   named streams that are not available because their files are damaged
 ironbus_recovery_loss_bytes{reason=...}       bytes dropped at the last recovery, by reason
 ironbus_recovery_loss_records{reason=...}     records dropped at the last recovery, by reason
 ironbus_quarantine_bytes                      persisted on-disk bytes of the forensic quarantine store (surviving restart)
@@ -200,6 +201,13 @@ fleet loss metrics on every clean power-loss restart, so they show up as a repor
 Every other reason, including the appended `scrubber_suspect` (#92) and `unresolved_dict_id`
 (#357, an intact but undecodable record whose compression dictionary is absent), DOES count. It is
 a gauge (no `_total`), so it is outside the frozen counter set by construction.
+
+`ironbus_streams_unavailable` (#1133) is the number of named streams that the broker does
+without because their files are damaged: at the start, or when a stream is opened again that was
+closed to stay within `--max-open-streams`. `/readyz` stays at 200, because all other streams are
+served, but its text has the number too. The broker's log names each of these streams once, with the reason, and
+[RECOVERY.md section 3.6](RECOVERY.md) says what to do. It is `0` again once the damage is
+repaired or accepted and the broker is started again.
 
 `ironbus_quarantine_bytes` (#134, #315) is the **persisted on-disk footprint** of
 the forensic **quarantine store**: the total bytes of the corrupt-byte copies
@@ -767,7 +775,8 @@ The health server exposes two probes alongside `/metrics`:
   wedged writer.
 - `GET /readyz` is **readiness** (the writer-frozen / shutdown gate): 503 while the
   durable-log writer is frozen by a fatal fsync or the broker is shutting down, 200
-  once it accepts writes. Replay-in-progress readiness gating is a follow-up
+  once it accepts writes. The text is `ready`, or `ready, but <n> stream(s) are not
+  available because their files are damaged`. Replay-in-progress readiness gating is a follow-up
   (recovery completes before the listener opens today, so a started broker has
   already replayed).
 

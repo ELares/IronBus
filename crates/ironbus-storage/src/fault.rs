@@ -84,6 +84,8 @@ pub struct FaultControl {
     /// A monotonic count of every `open` that ran, so a test can assert that a repeated read of one
     /// sealed segment opens it ONCE (the #808 reader cache), not once per read.
     open_count: Arc<AtomicU64>,
+    /// While non-zero, the `open` that would bring `open_count` to this number fails, and disarms this.
+    fail_open_on: Arc<AtomicU64>,
     /// A condvar gate the READ path waits on while closed — the read analogue of `sync_gate` (#809).
     /// Lets a test park a fetch-serve mid-read (in a positioned `read_at`) and then prove the server lock
     /// is NOT held during the serve (off-lock fetch-serve), without a wall-clock sleep.
@@ -309,6 +311,24 @@ impl FaultControl {
 
     fn record_open(&self) {
         self.open_count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Lets the `ordinal`-th `open` from now on fail once, as if there were no file handle left for it. `0`
+    /// disables it.
+    pub fn fail_open_on(&self, ordinal: u64) {
+        let target = match ordinal {
+            0 => 0,
+            ordinal => self.open_count() + ordinal,
+        };
+        self.fail_open_on.store(target, Ordering::SeqCst);
+    }
+
+    /// Whether the current `open` is the one that is armed to fail.
+    fn open_should_fail(&self) -> bool {
+        let current = self.open_count() + 1;
+        self.fail_open_on
+            .compare_exchange(current, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     /// Arms (or disarms) short reads: while `limit` is non-zero, every `read_at` returns at most
@@ -718,6 +738,9 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
     type File = FaultFile<F::File>;
 
     fn open(&self, name: &str) -> io::Result<Self::File> {
+        if self.control.open_should_fail() {
+            return Err(io::Error::other("injected fault: open failed"));
+        }
         let file = self.inner.open(name)?;
         // Count only a SUCCESSFUL open, so an open-count assertion measures real fd opens (#808).
         self.control.record_open();

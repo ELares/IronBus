@@ -153,7 +153,8 @@ record CRC32C: a frame either passes its checksums whole or is given up. That co
 the damaged records only, wherever they are. The exception is a place in the newest
 segment behind which nothing is certain: then everything from there to the end of that
 segment is one loss event. If the damage is in a finished segment, the broker refuses to
-start, unless `serve --damaged-segments accept` allows it to give the records up. The
+start, or starts without the named stream that the segment belongs to, unless
+`serve --damaged-segments accept` allows it to give the records up. The
 caps are always the same (see [RECOVERY.md sections 3.1 and 3.6](RECOVERY.md)).
 
 A record can also go bad later, while the broker runs. That is noticed when the

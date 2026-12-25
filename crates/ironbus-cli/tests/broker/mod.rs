@@ -6,7 +6,7 @@ use ironbus_client::proto::PubBody;
 use ironbus_client::{Client, ClientConfig};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -54,12 +54,32 @@ impl Broker {
         Broker::start_with_output(Stdio::piped(), Stdio::piped(), data_dir, extra)
     }
 
+    /// Starts a broker that also answers what a monitoring system asks, and returns the address for that too.
+    pub fn start_with_health(data_dir: &Path, extra: &[&str]) -> (Broker, String) {
+        let extra = [&["--health-addr", "127.0.0.1:0"], extra].concat();
+        let (broker, stdout) = Broker::launch(Stdio::piped(), Stdio::piped(), data_dir, &extra);
+        let mut line = String::new();
+        stdout.unwrap().read_line(&mut line).unwrap();
+        let addr = after(&line, "ironbus health endpoints on ").to_string();
+        (broker, addr)
+    }
+
+    /// Reads the first line of the output and then closes it, as a supervisor may.
     pub fn start_with_output(
         stdout: Stdio,
         stderr: Stdio,
         data_dir: &Path,
         extra: &[&str],
     ) -> Broker {
+        Broker::launch(stdout, stderr, data_dir, extra).0
+    }
+
+    fn launch(
+        stdout: Stdio,
+        stderr: Stdio,
+        data_dir: &Path,
+        extra: &[&str],
+    ) -> (Broker, Option<BufReader<ChildStdout>>) {
         let mut process = serve(data_dir, extra)
             .stdout(stdout)
             .stderr(stderr)
@@ -73,16 +93,15 @@ impl Broker {
                 }
             });
         }
-        let addr = match process.stdout.take() {
-            // Reads the startup line and then closes the pipe, as a supervisor may.
-            Some(stdout) => {
-                let mut started = String::new();
-                BufReader::new(stdout).read_line(&mut started).unwrap();
-                after(&started, "ironbus listening on ").to_string()
-            }
-            None => after(&log.recv_timeout(PATIENCE).unwrap(), " addr=").to_string(),
+        let mut stdout = process.stdout.take().map(BufReader::new);
+        let addr = if let Some(stdout) = &mut stdout {
+            let mut started = String::new();
+            stdout.read_line(&mut started).unwrap();
+            after(&started, "ironbus listening on ").to_string()
+        } else {
+            after(&log.recv_timeout(PATIENCE).unwrap(), " addr=").to_string()
         };
-        Broker { process, addr, log }
+        (Broker { process, addr, log }, stdout)
     }
 
     pub fn connect(&self) -> Client {

@@ -5304,10 +5304,21 @@ impl Session {
         // `shard_of(stream)`, so route the probe to that stream's shard (the existence bit is read in the
         // same job). Byte-for-byte `with` at K = 1 (`shard_of` → 0).
         let shard = crate::actor::shard_of(&stream, engine.shard_count());
-        let (exists, head) = engine.with_on_shard(shard, move |e| {
-            (e.stream_exists(&stream), e.stream_head(&stream).get())
+        // The head comes first: if the stream is closed right now, that opens it, and shows whether its
+        // files are damaged. Then nobody can tell what the stream holds, so the answer is an error.
+        let resp = engine.with_on_shard(shard, move |e| {
+            let head = e.stream_head(&stream).get();
+            let exists = e.stream_exists(&stream);
+            let available = e.check_available(&stream);
+            available.map(|()| StreamInfoResponseBody { exists, head })
         })?;
-        let resp = StreamInfoResponseBody { exists, head };
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(e) => {
+                reply_err_coded(out, e.code().as_str(), &e.to_string());
+                return Ok(());
+            }
+        };
         let mut resp_body = Vec::new();
         encode_stream_info_response(&resp, &mut resp_body);
         reply(out, FrameType::StreamInfo, &resp_body);
@@ -5949,12 +5960,23 @@ impl Session {
         // #811 C2: existence keys on the named stream (its own log/subtree), so probe it on
         // `shard_of(stream)`. Byte-for-byte `with` at K = 1 (`shard_of` → 0).
         let shard = crate::actor::shard_of(&stream_owned, engine.shard_count());
-        if !engine.with_on_shard(shard, move |e| e.stream_exists(&stream_owned))? {
-            reply_err(
-                out,
-                &format!("stream {stream:?} does not exist (declare or publish to it first)"),
-            );
-            return Ok(());
+        let exists = engine.with_on_shard(shard, move |e| {
+            let available = e.check_available(&stream_owned);
+            available.map(|()| e.stream_exists(&stream_owned))
+        })?;
+        match exists {
+            Ok(true) => {}
+            Ok(false) => {
+                reply_err(
+                    out,
+                    &format!("stream {stream:?} does not exist (declare or publish to it first)"),
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                reply_err_coded(out, e.code().as_str(), &e.to_string());
+                return Ok(());
+            }
         }
         // #693: an additive partition selector addresses ONE partition of a PARTITIONED stream. Validate
         // it (the stream must be partitioned AND the partition in range) and bind the connection's

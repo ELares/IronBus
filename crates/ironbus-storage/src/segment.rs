@@ -281,6 +281,39 @@ pub enum StorageError {
     EncryptedMaintenanceUnsupported,
 }
 
+impl StorageError {
+    /// Whether the log cannot be opened because its own files are damaged or do not fit together. Then other
+    /// logs are not affected, and trying again does not help.
+    #[must_use]
+    pub fn is_damage(&self) -> bool {
+        match self {
+            // Here a key is missing, or a newer version has written the segment. Nothing is wrong with it.
+            StorageError::Record(DecodeError::Encrypted)
+            | StorageError::Segment(
+                SegmentError::UnsupportedVersion(_) | SegmentError::UnsupportedChecksumAlgo(_),
+            ) => false,
+            StorageError::Record(_)
+            | StorageError::Damaged(_)
+            | StorageError::Segment(_)
+            | StorageError::BlankLog
+            | StorageError::FooterSegmentMismatch { .. }
+            | StorageError::UnsealedPredecessor { .. }
+            | StorageError::SegmentIdMismatch { .. }
+            | StorageError::SegmentChainBroken { .. }
+            | StorageError::RecoveredSequenceMismatch { .. }
+            | StorageError::CorruptCompacted { .. }
+            | StorageError::ExcessiveRecoveryLoss(_)
+            | StorageError::ColdManifestCorrupt => true,
+            // The disk cannot read a sector (EIO on every Unix), or the file ends too early.
+            StorageError::Io(e) => {
+                cfg!(unix) && e.raw_os_error() == Some(5)
+                    || e.kind() == io::ErrorKind::UnexpectedEof
+            }
+            _ => false,
+        }
+    }
+}
+
 impl core::fmt::Display for StorageError {
     // A cohesive one-arm-per-variant dispatch; splitting it would only scatter the messages.
     #[allow(clippy::too_many_lines)]
@@ -3308,6 +3341,88 @@ mod tests {
     use crate::io::InMemoryFile;
     use ironbus_core::format::{RECORD_HEADER_LEN, XXH3_PAYLOAD_THRESHOLD};
     use std::sync::Arc;
+
+    #[test]
+    fn only_what_is_wrong_with_the_files_counts_as_damage() {
+        let io = |kind: io::ErrorKind| StorageError::Io(kind.into());
+        let os = |code| StorageError::Io(io::Error::from_raw_os_error(code));
+        let range = DamagedRange {
+            from: 0,
+            to: 1,
+            segment_id: 0,
+            start_byte: 64,
+            end_byte: 128,
+            reason: ReasonCode::CorruptRecordBody,
+        };
+        for damage in [
+            StorageError::Damaged(range),
+            StorageError::BlankLog,
+            StorageError::Segment(SegmentError::BadCrc),
+            StorageError::Segment(SegmentError::BadMagic),
+            StorageError::Segment(SegmentError::Truncated),
+            StorageError::Record(DecodeError::BadBodyCrc),
+            StorageError::FooterSegmentMismatch {
+                header: 0,
+                footer: 1,
+            },
+            StorageError::UnsealedPredecessor { segment_id: 0 },
+            StorageError::SegmentIdMismatch {
+                file_id: 0,
+                header_id: 1,
+            },
+            StorageError::SegmentChainBroken {
+                segment_id: 1,
+                expected_base_offset: 1,
+                found_base_offset: 2,
+                expected_base_seq: 1,
+                found_base_seq: 2,
+            },
+            StorageError::RecoveredSequenceMismatch {
+                index: 0,
+                expected: 0,
+                found: 1,
+            },
+            StorageError::CorruptCompacted {
+                segment_id: 0,
+                covered_base_offset: 0,
+                covered_end_offset: 1,
+                record_region_start: 0,
+                record_region_end: 1,
+                record_count_estimate: 1,
+            },
+            StorageError::ExcessiveRecoveryLoss(CapViolation::PerEvent {
+                bytes_skipped: 2,
+                cap: 1,
+            }),
+            StorageError::ColdManifestCorrupt,
+            io(io::ErrorKind::UnexpectedEof),
+        ] {
+            assert!(damage.is_damage(), "{damage}");
+        }
+        assert_eq!(
+            os(5).is_damage(),
+            cfg!(unix),
+            "a sector that cannot be read"
+        );
+        // These can pass, or have another cause.
+        for other in [
+            StorageError::Segment(SegmentError::UnsupportedVersion(3)),
+            StorageError::Segment(SegmentError::UnsupportedChecksumAlgo(2)),
+            StorageError::Record(DecodeError::Encrypted),
+            StorageError::EncryptedSegmentNoKey { segment_id: 0 },
+            StorageError::IncompatibleLayoutVersion {
+                found: 2,
+                supported: 1,
+            },
+            StorageError::WriterFrozen,
+            io(io::ErrorKind::PermissionDenied),
+            io(io::ErrorKind::NotFound),
+            os(24), // too many open files
+            os(28), // the disk is full
+        ] {
+            assert!(!other.is_damage(), "{other}");
+        }
+    }
 
     fn header() -> SegmentHeader {
         SegmentHeader {
