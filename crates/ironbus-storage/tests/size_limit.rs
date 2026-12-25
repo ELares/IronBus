@@ -65,22 +65,6 @@ fn retain(log: &mut TestLog, bounds: RetentionBounds, protect_below: Offset) -> 
 /// Only finished segments can be deleted, so the messages must not all be in the one that is being written.
 #[test]
 fn a_segment_takes_up_to_a_quarter_of_the_limit() {
-    let default = LogConfig::DEFAULT_MAX_SEGMENT_BYTES;
-    for (limit, expected) in [
-        (0, default),
-        (8_000, 4_096),
-        (400_000, 100_000),
-        (4 * default, default),
-        (u64::MAX, default),
-    ] {
-        let log = open(
-            InMemoryFs::new(),
-            LogConfig::default().with_max_total_bytes(limit),
-        );
-        let file = log.filesystem().open(&segment_file_name(0)).unwrap();
-        assert_eq!(file.preallocated_to(), expected, "{limit}");
-    }
-
     let config = LogConfig::default().with_max_total_bytes(400_000);
     let mut log = open(InMemoryFs::new(), config);
     fill(&mut log, &vec![7; 30_000]);

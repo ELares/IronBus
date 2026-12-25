@@ -14,7 +14,7 @@ use ironbus_storage::dlq::encode_dlq_headers;
 use ironbus_storage::fs::StdFs;
 use ironbus_storage::log::{Append, Log, LogConfig};
 use ironbus_storage::offline::OfflineReader;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -108,6 +108,15 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     files
+}
+
+/// Checks that nothing has changed below `dir`. It only names the files, because some have thousands of zeros.
+fn assert_unchanged(dir: &Path, before: &BTreeMap<PathBuf, Vec<u8>>) {
+    let after = files(dir);
+    let names: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let is_changed = |name: &&PathBuf| before.get(*name) != after.get(*name);
+    let changed: Vec<_> = names.into_iter().filter(is_changed).collect();
+    assert!(changed.is_empty(), "{changed:?}");
 }
 
 /// Which records can be read from the log in `dir`.
@@ -214,12 +223,11 @@ fn what_a_broker_leaves_behind_is_clean() {
         }
 
         let backup = format!("backup --out {}", dir.path().join("backup").display());
-        let before = files(&data);
+        let mut before = files(&data);
         for command in [
             "verify",
             "scrub",
             "repair",
-            "repair --apply --force",
             "dump",
             "dump --dlq",
             "dlq ls",
@@ -243,7 +251,16 @@ fn what_a_broker_leaves_behind_is_clean() {
             assert_eq!(json.matches("\"in_range\":true").count(), 4, "{json}");
             assert_eq!(json.matches("\"stream\":\"alarms\"").count(), 2, "{json}");
         }
-        assert_eq!(files(&data), before);
+        assert_unchanged(&data, &before);
+
+        // This gives back the space that the default stream has reserved for more messages, and nothing else.
+        let (code, human, error) = ironbus("repair --apply --force", &data);
+        assert_eq!(code, 0, "{human}{error}");
+        let segment = data.join("seg-0000000000000000.log");
+        let len = std::fs::read(&segment).unwrap().len();
+        let given_back = before.get_mut(&segment).unwrap().split_off(len);
+        assert!(!given_back.is_empty() && given_back.iter().all(|&byte| byte == 0));
+        assert_unchanged(&data, &before);
     }
 }
 
@@ -284,9 +301,11 @@ fn a_position_that_was_never_saved_is_not_damaged() {
     let data = dir.path();
     save_positions(data);
     let unused = data.join("cursor.ckpt");
-    assert_eq!(std::fs::read(&unused).unwrap(), []);
-    for (written, listed) in [(0, "[]"), (20, "[{\"group\":\"\",\"damaged\":false}]")] {
-        std::fs::write(&unused, vec![1; written]).unwrap();
+    // The broker has only reserved its space.
+    assert_eq!(std::fs::read(&unused).unwrap(), [0; 156]);
+    let torn = "[{\"group\":\"\",\"damaged\":false}]";
+    for (content, listed) in [(vec![0; 156], "[]"), (vec![], "[]"), (vec![1; 20], torn)] {
+        std::fs::write(&unused, content).unwrap();
         for (command, list) in [
             ("verify --json", "unreadable_cursors"),
             ("group ls --json", "unreadable"),
@@ -374,7 +393,7 @@ fn a_damaged_position_is_reported() {
     assert_all_in(&error, &[&format!("work-group \"workers\" {lost}")]);
     let (code, _, error) = ironbus("group info others", data);
     assert_eq!(code, 2, "{error}");
-    assert_eq!(files(data), before);
+    assert_unchanged(data, &before);
 
     // The broker does what these commands say.
     let broker = Broker::start(data, &[]);
@@ -442,7 +461,7 @@ fn every_log_is_checked_and_repaired() {
             ],
         );
     }
-    assert_eq!(files(dir), before);
+    assert_unchanged(dir, &before);
 
     let (code, human, _) = ironbus("repair --apply --force", dir);
     assert_eq!(code, 3, "{human}");
@@ -483,7 +502,7 @@ fn every_log_is_checked_and_repaired() {
             ],
         );
     }
-    assert_eq!(files(dir), after);
+    assert_unchanged(dir, &after);
 }
 
 /// Runs `ironbus server`, and returns its exit code and what it prints.
@@ -658,7 +677,7 @@ fn a_log_that_cannot_be_read_does_not_hide_the_others() {
         ],
     );
     assert_eq!(readable(&dir.join(ORDERS)), all_but(&[7]));
-    assert_eq!(files(&broken), before);
+    assert_unchanged(&broken, &before);
 
     // There is no backup of it either, and the error names it, also if it is a header that is damaged.
     for damage_header in [false, true] {
@@ -742,7 +761,7 @@ fn a_log_that_needs_every_record_is_not_repaired() {
         let (code, human, _) = ironbus("repair --apply --force", dir);
         assert_eq!(code, 4, "{human}");
         assert_all_in(&human, &["cannot be read", name]);
-        assert_eq!(files(&dir.join(name)), before);
+        assert_unchanged(&dir.join(name), &before);
     }
 }
 
@@ -820,7 +839,7 @@ fn a_new_segment_that_a_crash_has_left_empty_is_no_damage() {
         assert_eq!(code, 0, "{command}: {human}{error}");
         assert!(!human.contains("loss"), "{command}: {human}");
     }
-    assert_eq!(files(&data), before);
+    assert_unchanged(&data, &before);
 
     let (code, human, _) = ironbus("repair --apply --force", &data);
     assert_eq!(code, 0, "{human}");
@@ -848,7 +867,7 @@ fn a_compacted_log_is_left_out() {
     let backup = tempfile::tempdir().unwrap();
     let (code, _, error) = ironbus(&format!("backup --out {}", backup.path().display()), dir);
     assert_eq!(code, 0, "{error}");
-    assert_eq!(files(&orders), before);
+    assert_unchanged(&orders, &before);
 }
 
 #[test]
@@ -946,7 +965,7 @@ fn a_loss_that_nobody_has_accepted_is_not_passed_on() {
             let (code, _, error) = ironbus("admin dlq-redrive", &data);
             assert_eq!(code, 4, "{error}");
         }
-        assert_eq!(files(&data), before);
+        assert_unchanged(&data, &before);
 
         assert_eq!(ironbus("repair --apply --force", &data).0, 3);
         let (code, _, error) = ironbus(&make_backup, &data);

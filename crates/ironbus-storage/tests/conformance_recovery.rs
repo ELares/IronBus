@@ -213,8 +213,8 @@ fn zero_window_tail_recovers_no_records_and_truncates_silently() {
     // UnwrittenZeroTailTruncate verdict). No record decodes (a zero word is never a valid
     // magic), and recovery truncates the unwritten span SILENTLY: it is provably never-written
     // space — no frame was ever written there, nothing was acked — so it is NOT a loss event
-    // and nothing is quarantined. (Production preallocates every active segment to the roll
-    // size, so reporting this span would claim up to a whole roll size of "loss" on every
+    // and nothing is quarantined. (Production reserves the space of an active segment ahead of
+    // its records, so reporting this span would claim megabytes of "loss" on every
     // boot and trip the I3 caps for bytes that never held data.)
     let bytes = corpus_bytes("segment_zero_window_tail");
     let rec = recover(&bytes);

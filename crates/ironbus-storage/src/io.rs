@@ -23,6 +23,16 @@ pub fn is_no_space(error: &io::Error) -> bool {
         .is_some_and(|code| codes.contains(&code))
 }
 
+/// The error of an operation that finds no space on the disk.
+pub(crate) fn no_space() -> io::Error {
+    #[cfg(unix)]
+    let code = libc::ENOSPC;
+    // ERROR_DISK_FULL.
+    #[cfg(not(unix))]
+    let code = 112;
+    io::Error::from_raw_os_error(code)
+}
+
 /// A file supporting positioned (offset-addressed) reads and writes plus explicit
 /// data and metadata syncs.
 ///
@@ -120,15 +130,15 @@ pub trait RandomAccessFile: Send + Sync {
         Ok(self.len()? == 0)
     }
 
-    /// Reserves `len` bytes of backing storage for this file up front, so the appends that
-    /// follow write into already-allocated space instead of growing it a block at a time.
+    /// Reserves the first `len` bytes of this file on the disk, so the appends that follow find their
+    /// space, and write into it instead of growing the file a block at a time. It can be called again
+    /// with a larger `len`. If there is no space for all of it, it takes none.
     ///
     /// This is the cross-platform preallocation primitive (the four-primitive shim in
-    /// `docs/PREALLOCATION.md`). It is a BEST-EFFORT optimization, never a correctness
-    /// requirement: it does not change any byte that was ever written, it never SHRINKS the
-    /// file, it does not advance the append cursor (the writer's position is tracked by the
-    /// layers above, not derived from the file length), and a backend that cannot reserve
-    /// blocks is free to do less. The production [`StdFile`] does two things:
+    /// `docs/PREALLOCATION.md`). A log can do without: this does not change any byte that was ever
+    /// written, it never SHRINKS the file, it does not advance the append cursor (the writer's position
+    /// is tracked by the layers above, not derived from the file length), and a backend that cannot
+    /// reserve blocks is free to do less. The production [`StdFile`] does two things:
     ///
     /// 1. Reserves backing blocks (Linux `fallocate` with `FALLOC_FL_KEEP_SIZE`, macOS
     ///    `fcntl(F_PREALLOCATE)`), so the segment is placed as one contiguous extent (less
@@ -162,12 +172,17 @@ pub trait RandomAccessFile: Send + Sync {
     /// docs); the ephemeral in-RAM backend keeps the no-op (it has no fsync cost to save).
     ///
     /// # Errors
-    /// Propagates an underlying IO error (for example `ENOSPC`, which an implementation may
-    /// surface so a caller can route it to the disk-full overflow path at segment create
-    /// time, rather than mid-append). The default no-op never errors.
+    /// Propagates an underlying IO error. If there is no space, [`is_no_space`] knows it. The default
+    /// no-op never errors.
     fn preallocate(&self, len: u64) -> io::Result<()> {
         let _ = len;
         Ok(())
+    }
+
+    /// How many more bytes this program can store on the disk that the file is on. `None`, the default, if
+    /// that is not known.
+    fn free_space(&self) -> Option<u64> {
+        None
     }
 
     /// A borrowed OS file descriptor to splice a STORED byte range straight from the page cache to a
@@ -229,6 +244,30 @@ pub(crate) fn last_nonzero_end<F: RandomAccessFile>(
         hi = lo;
     }
     Ok(start)
+}
+
+/// Takes away what `file` has behind `end`.
+///
+/// A copy-on-write file system, such as APFS, needs space even for that. If the disk is full, the bytes become
+/// zeros instead, like the space that is reserved for more records. The last ones go first, so if the program
+/// is stopped meanwhile, there is no hole in front of the ones that are left.
+///
+/// # Errors
+/// Propagates the underlying IO error.
+pub(crate) fn cut_off<F: RandomAccessFile>(file: &F, end: u64) -> io::Result<()> {
+    match file.set_len(end) {
+        Err(e) if is_no_space(&e) => {
+            let mut rest = last_nonzero_end(file, end, file.len()?)?;
+            let zeros = vec![0; 1 << 16];
+            while rest > end {
+                let len = usize::try_from(rest - end).map_or(zeros.len(), |n| n.min(zeros.len()));
+                rest -= len as u64;
+                file.write_all_at(&zeros[..len], rest)?;
+            }
+            Ok(())
+        }
+        cut => cut,
+    }
 }
 
 fn invalid_input(msg: &'static str) -> io::Error {
@@ -1232,6 +1271,10 @@ impl RandomAccessFile for StdFile {
         preallocate_file(&self.file, len)
     }
 
+    fn free_space(&self) -> Option<u64> {
+        free_space(&self.file)
+    }
+
     // The buffered production file IS spliceable: `sendfile(2)` reads it straight from the page cache
     // to the socket with no userspace copy of the record bodies (#1034 / #658). The borrow is tied to
     // `self`, so the caller keeps this `StdFile` (or the `SegmentReader` owning it) alive across the
@@ -1240,6 +1283,39 @@ impl RandomAccessFile for StdFile {
         use std::os::fd::AsFd;
         Some(self.file.as_fd())
     }
+}
+
+/// How many more bytes this program can store on the disk that `file` is on.
+#[cfg(unix)]
+#[allow(clippy::useless_conversion)] // The numbers have another size on each system.
+fn free_space(file: &std::fs::File) -> Option<u64> {
+    // The `fstatvfs` of macOS cuts its numbers to 32 bits, so a disk with 16 TB of free space could look full.
+    #[cfg(target_vendor = "apple")]
+    use libc::{fstatfs as ask, statfs as Disk};
+    #[cfg(not(target_vendor = "apple"))]
+    use libc::{fstatvfs as ask, statvfs as Disk};
+    use std::os::unix::io::AsRawFd;
+
+    let mut disk = std::mem::MaybeUninit::<Disk>::uninit();
+    // SAFETY: this is a libc syscall wrapper. `file` owns a valid, open descriptor that outlives the call,
+    // and `disk` is writable memory of the size and alignment that the call fills in.
+    #[allow(unsafe_code)]
+    let rc = unsafe { ask(file.as_raw_fd(), disk.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: the call has succeeded, so it has filled in all of `disk`.
+    #[allow(unsafe_code)]
+    let disk = unsafe { disk.assume_init() };
+    #[cfg(target_vendor = "apple")]
+    let block = disk.f_bsize;
+    #[cfg(not(target_vendor = "apple"))]
+    let block = disk.f_frsize;
+    // Some file systems do not know how large they are.
+    if disk.f_blocks == 0 {
+        return None;
+    }
+    Some(u64::from(disk.f_bavail).saturating_mul(u64::from(block)))
 }
 
 /// Reserves `len` backing blocks for `file` AND advances its LOGICAL length up to `len`, with the
@@ -1273,34 +1349,55 @@ impl RandomAccessFile for StdFile {
 ///
 /// `len == 0` is a no-op (nothing to reserve). The call is never the durability barrier: the
 /// commit `sync_data` (I2) is, independent of this call, and an extension lost to a crash merely
-/// leaves a shorter file that recovery handles like any other. A genuine `ENOSPC` is surfaced so
-/// the caller can route a create-time out-of-space to the overflow path rather than discover it
-/// mid-append.
+/// leaves a shorter file that recovery handles like any other. A genuine `ENOSPC` is surfaced, and
+/// nothing is reserved then.
 #[cfg(unix)]
 fn preallocate_file(file: &std::fs::File, len: u64) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
+    let old_len = file.metadata()?.len();
     // Half 1: reserve backing blocks (best-effort per OS; unsupported filesystems degrade inside).
-    #[cfg(target_os = "linux")]
-    preallocate_linux(file, len)?;
-    #[cfg(target_vendor = "apple")]
-    preallocate_apple(file, len)?;
+    if let Err(e) = reserve_blocks(file, len) {
+        give_back_blocks(file, old_len);
+        return Err(e);
+    }
     // Half 2: advance the logical length up to the reservation boundary (never shrink). Done even
     // when the reservation half degraded (or does not exist, on another Unix): a sparse extension
     // still moves the size-grow metadata commit off the per-commit fdatasync path, which is the
     // measured win; only the contiguity/wear benefit needs real reserved blocks.
-    if file.metadata()?.len() < len {
+    if old_len < len {
         file.set_len(len)?;
     }
     Ok(())
+}
+
+/// Frees what a failed reservation has left behind the end of `file`: ext4 and XFS keep what they had found
+/// before the space ran out. Setting the length that the file has already is enough for that.
+#[cfg(unix)]
+fn give_back_blocks(file: &std::fs::File, len: u64) {
+    let _ = file.set_len(len);
+}
+
+/// Reserves blocks for the first `len` bytes of `file`, if this system and the file system can do that.
+#[cfg(unix)]
+fn reserve_blocks(file: &std::fs::File, len: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return preallocate_linux(file, len);
+    #[cfg(target_vendor = "apple")]
+    return preallocate_apple(file, len);
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        let _ = (file, len);
+        Ok(())
+    }
 }
 
 /// Linux: `fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, len)` reserves real extents while KEEPING the
 /// apparent file size; the caller ([`preallocate_file`]) then advances the logical length with a
 /// single `ftruncate`-up, which together are equivalent to a mode-0 `fallocate` (reserve + size).
 /// A filesystem that cannot allocate (`EOPNOTSUPP`/`ENOSYS`) degrades to the extension alone; any
-/// other error (e.g. `ENOSPC`) is surfaced so a create-time out-of-space is not masked.
+/// other error (e.g. `ENOSPC`) is surfaced.
 #[cfg(target_os = "linux")]
 fn preallocate_linux(file: &std::fs::File, len: u64) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
@@ -1315,16 +1412,20 @@ fn preallocate_linux(file: &std::fs::File, len: u64) -> io::Result<()> {
     // unchanged. This is the one justified FFI call on Linux (`docs/PREALLOCATION.md`, primitive
     // (a)).
     #[allow(unsafe_code)]
-    let rc = unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, 0, len) };
-    if rc == 0 {
-        return Ok(());
+    let reserve = || match unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, 0, len) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    };
+    let mut reserved = reserve();
+    // A signal can interrupt it.
+    while matches!(&reserved, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
+        reserved = reserve();
     }
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
+    match reserved {
         // The filesystem does not support allocation: fall back to grow-on-append (still correct).
-        Some(libc::EOPNOTSUPP | libc::ENOSYS) => Ok(()),
-        // A real failure (e.g. ENOSPC): surface it so a create-time out-of-space is not masked.
-        _ => Err(err),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) => Ok(()),
+        // A real failure (e.g. ENOSPC) is surfaced.
+        reserved => reserved,
     }
 }
 
@@ -1334,14 +1435,19 @@ fn preallocate_linux(file: &std::fs::File, len: u64) -> io::Result<()> {
 /// `F_PREALLOCATE` is unsupported (`ENOTSUP`), fall back to the extension alone.
 #[cfg(target_vendor = "apple")]
 fn preallocate_apple(file: &std::fs::File, len: u64) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
     let fd = file.as_raw_fd();
-    let want =
-        libc::off_t::try_from(len).map_err(|_| invalid_input("preallocate length out of range"))?;
-    // Reserve blocks contiguously if we can, otherwise allow a fragmented reservation. `fst_length`
-    // is the number of bytes to allocate from `fst_offset` (0 = the start of the file).
+    let missing = len.saturating_sub(file.metadata()?.blocks().saturating_mul(512));
+    if missing == 0 {
+        return Ok(());
+    }
+    let want = libc::off_t::try_from(missing)
+        .map_err(|_| invalid_input("preallocate length out of range"))?;
+    // Reserve blocks contiguously if we can, otherwise allow a fragmented reservation, but all of them or
+    // none. `fst_length` is the number of bytes to add behind the blocks that the file has.
     let mut store = libc::fstore_t {
-        fst_flags: libc::F_ALLOCATECONTIG,
+        fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
         fst_posmode: libc::F_PEOFPOSMODE,
         fst_offset: 0,
         fst_length: want,
@@ -1601,6 +1707,39 @@ mod std_file_tests {
             12,
             "the seal truncates the zero tail away"
         );
+    }
+
+    /// Each call says how much the file needs altogether, not how much more.
+    #[test]
+    fn a_reservation_can_be_extended() {
+        use std::os::unix::fs::MetadataExt;
+        const KIB: u64 = 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let file = StdFile::create(&path).unwrap();
+        file.write_all_at(b"HEADER", 0).unwrap();
+        for len in [256 * KIB, 512 * KIB, 1024 * KIB, 300 * KIB] {
+            file.preallocate(len).unwrap();
+            file.sync_all().unwrap();
+            let blocks = std::fs::metadata(&path).unwrap().blocks() * 512;
+            let expected = len.max(file.len().unwrap());
+            assert!(blocks >= expected, "{blocks} for {expected}");
+            assert!(blocks < expected + 128 * KIB, "{blocks} for {expected}");
+        }
+        assert_eq!(file.len().unwrap(), 1024 * KIB);
+        let mut start = [0; 8];
+        file.read_exact_at(&mut start, 0).unwrap();
+        assert_eq!(&start, b"HEADER\0\0");
+    }
+
+    #[test]
+    fn a_real_file_knows_how_much_space_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffered = StdFile::create(&dir.path().join("a")).unwrap();
+        let direct = DirectFile::create_new(&dir.path().join("b")).unwrap();
+        assert!(buffered.free_space().unwrap() > 1 << 20);
+        assert!(direct.free_space().unwrap() > 1 << 20);
+        assert_eq!(InMemoryFile::new().free_space(), None);
     }
 
     #[test]
@@ -1876,6 +2015,39 @@ impl DirectFile {
     fn lock(&self) -> std::sync::MutexGuard<'_, DirectWriteState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Writes zeros from `from`, the start of a block, and makes the file `len` bytes long.
+    fn format(&self, from: u64, len: u64) -> io::Result<()> {
+        let bs = DIO_ALIGN;
+        let hi = align_up(len, bs);
+        // 1) Reserve the blocks. Best-effort: an fs without allocation support degrades to the
+        //    zero-write below allocating on demand.
+        reserve_blocks(&self.write, hi)?;
+        // 2) Sequentially O_DIRECT-write zeros over the rest of the logical length, one reusable aligned
+        //    chunk at a time, so every extent becomes `written`. `hi` and `PREFORMAT_CHUNK_BYTES`
+        //    are both block multiples, so their min is a block-aligned buffer length (>= one block).
+        let cap = (PREFORMAT_CHUNK_BYTES as u64).min(hi);
+        let chunk_len = usize::try_from(cap).unwrap_or(PREFORMAT_CHUNK_BYTES);
+        let zeros = AlignedBuf::zeroed(chunk_len)?;
+        let mut off = from;
+        while off < hi {
+            let n =
+                usize::try_from((hi - off).min(chunk_len as u64)).expect("chunk length fits usize");
+            pwrite_all(&self.write, &zeros.as_slice()[..n], off)?;
+            off += n as u64;
+        }
+        // 3) Trim the block-rounded tail back to the exact logical length so the file length is
+        //    byte-identical to the buffered preallocation (`set_len` up to `len`); the trimmed tail
+        //    was zeros anyway.
+        if self.write.metadata()?.len() > len {
+            self.write.set_len(len)?;
+        }
+        // 4) One barrier makes the extent map + length durable (the metadata domain, closed once).
+        self.write.sync_all()?;
+        // The pre-format zeros are BACKGROUND, not caller data: the RMW high-water stays where it
+        // was (0 for a fresh create), which is what keeps the following appends read-free.
+        Ok(())
+    }
 }
 
 /// Writes `buf` to `file` at `offset` with positioned writes, looping until every byte lands.
@@ -2058,58 +2230,22 @@ impl RandomAccessFile for DirectFile {
         //
         // It starts behind the block that the data ends in, so what is there already stays. The log has
         // written the header by now. The rest of its block is zeros, because blocks are written whole.
+        // What an earlier call has formatted is zeros up to the end of the file.
         let data_end = self.lock().data_end;
-        if len <= data_end {
+        let old_len = self.write.metadata()?.len();
+        if len <= old_len.max(data_end) {
             return Ok(());
         }
-        let bs = DIO_ALIGN;
-        let hi = align_up(len, bs);
-        // 1) Reserve the blocks (Linux). Best-effort: an fs without allocation support degrades to
-        //    the zero-write below allocating on demand.
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::io::AsRawFd;
-            let off = libc::off_t::try_from(hi)
-                .map_err(|_| invalid_input("preallocate length out of range"))?;
-            // SAFETY: `fallocate` is a libc syscall wrapper; `self.write` owns a valid, open,
-            // writable fd that outlives the call; the mode flag and two `off_t` args are passed by
-            // value and it touches only the kernel block map for that fd.
-            #[allow(unsafe_code)]
-            let rc = unsafe {
-                libc::fallocate(self.write.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, off)
-            };
-            if rc != 0 {
-                let err = io::Error::last_os_error();
-                match err.raw_os_error() {
-                    Some(libc::EOPNOTSUPP | libc::ENOSYS) => {}
-                    _ => return Err(err),
-                }
-            }
+        let from = align_up(data_end, DIO_ALIGN).max(align_down(old_len, DIO_ALIGN));
+        let formatted = self.format(from, len);
+        if formatted.is_err() {
+            give_back_blocks(&self.write, old_len);
         }
-        // 2) Sequentially O_DIRECT-write zeros over the rest of the logical length, one reusable aligned
-        //    chunk at a time, so every extent becomes `written`. `hi` and `PREFORMAT_CHUNK_BYTES`
-        //    are both block multiples, so their min is a block-aligned buffer length (>= one block).
-        let cap = (PREFORMAT_CHUNK_BYTES as u64).min(hi);
-        let chunk_len = usize::try_from(cap).unwrap_or(PREFORMAT_CHUNK_BYTES);
-        let zeros = AlignedBuf::zeroed(chunk_len)?;
-        let mut off = align_up(data_end, bs);
-        while off < hi {
-            let n =
-                usize::try_from((hi - off).min(chunk_len as u64)).expect("chunk length fits usize");
-            pwrite_all(&self.write, &zeros.as_slice()[..n], off)?;
-            off += n as u64;
-        }
-        // 3) Trim the block-rounded tail back to the exact logical length so the file length is
-        //    byte-identical to the buffered preallocation (`set_len` up to `len`); the trimmed tail
-        //    was zeros anyway.
-        if self.write.metadata()?.len() > len {
-            self.write.set_len(len)?;
-        }
-        // 4) One barrier makes the extent map + length durable (the metadata domain, closed once).
-        self.write.sync_all()?;
-        // The pre-format zeros are BACKGROUND, not caller data: the RMW high-water stays where it
-        // was (0 for a fresh create), which is what keeps the following appends read-free.
-        Ok(())
+        formatted
+    }
+
+    fn free_space(&self) -> Option<u64> {
+        free_space(&self.write)
     }
 
     // NOT spliceable — return `None` so the splice caller takes the copy path (#1034 / #658). A
@@ -2183,6 +2319,12 @@ impl RandomAccessFile for MaybeDirectFile {
             MaybeDirectFile::Direct(f) => f.preallocate(len),
         }
     }
+    fn free_space(&self) -> Option<u64> {
+        match self {
+            MaybeDirectFile::Buffered(f) => f.free_space(),
+            MaybeDirectFile::Direct(f) => f.free_space(),
+        }
+    }
     // Delegate so the filesystem-selected file reports its true spliceability: the buffered arm hands
     // out its fd (splice-eligible), the O_DIRECT arm returns `None` (copy path). This delegation is
     // load-bearing — `StdFs::File` IS `MaybeDirectFile`, so without it every disk read would report no
@@ -2219,6 +2361,9 @@ impl<F: RandomAccessFile + ?Sized> RandomAccessFile for &F {
     fn preallocate(&self, len: u64) -> io::Result<()> {
         (**self).preallocate(len)
     }
+    fn free_space(&self) -> Option<u64> {
+        (**self).free_space()
+    }
     #[cfg(unix)]
     fn splice_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         (**self).splice_fd()
@@ -2247,6 +2392,9 @@ impl<F: RandomAccessFile + ?Sized> RandomAccessFile for std::sync::Arc<F> {
     }
     fn preallocate(&self, len: u64) -> io::Result<()> {
         (**self).preallocate(len)
+    }
+    fn free_space(&self) -> Option<u64> {
+        (**self).free_space()
     }
     #[cfg(unix)]
     fn splice_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
@@ -2467,8 +2615,12 @@ mod direct_file_tests {
             f.write_all_at(b"record", written as u64).unwrap();
             f.preallocate(1).unwrap();
             f.sync_data().unwrap();
-
             assert_eq!(f.len().unwrap(), len);
+            // The next records need more.
+            let len = len + 3 * BS as u64 + 5;
+            f.preallocate(len).unwrap();
+            assert_eq!(f.len().unwrap(), len);
+
             expected.extend(b"record");
             expected.resize(usize::try_from(len).unwrap(), 0);
             let mut all = vec![1; expected.len()];

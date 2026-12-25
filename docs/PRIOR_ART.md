@@ -327,8 +327,8 @@ directly.
 - **TAKE: the append-and-roll model with a per-cycle index.** IronBus borrows the
   shape of an append-only log that ROLLS into immutable cycle/segment files with a
   derived index per file (its segment roll + derived offset index; see
-  [WAL.md](WAL.md)). The roll boundary is exactly where IronBus seals a segment
-  and where preallocation/ENOSPC are handled ([PREALLOCATION.md](PREALLOCATION.md)).
+  [WAL.md](WAL.md)). The roll boundary is exactly where IronBus seals a segment. The
+  next one reserves its space ahead of its records ([PREALLOCATION.md](PREALLOCATION.md)).
 - **LEAVE: the mmap append path and the single-writer-as-the-only-model framing.**
   IronBus does NOT mmap the active segment for writing: it appends through
   positioned `pwrite` and makes durability a forced `fdatasync`, because an

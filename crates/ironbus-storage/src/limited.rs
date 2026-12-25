@@ -8,20 +8,10 @@
 //! other programs do that use the same disk.
 
 use crate::fs::Filesystem;
-use crate::io::RandomAccessFile;
+use crate::io::{no_space, RandomAccessFile};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-
-/// The error of a write that finds no space.
-fn no_space() -> io::Error {
-    #[cfg(unix)]
-    let code = libc::ENOSPC;
-    // ERROR_DISK_FULL.
-    #[cfg(not(unix))]
-    let code = 112;
-    io::Error::from_raw_os_error(code)
-}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -34,10 +24,13 @@ pub struct Disk {
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // File systems differ in each of them.
 struct Space {
     free: u64,
     can_reserve: bool,
+    can_shorten: bool,
     is_found_by_sync: bool,
+    is_told: bool,
 }
 
 impl Disk {
@@ -59,10 +52,22 @@ impl Disk {
         lock(&self.space).can_reserve = can_reserve;
     }
 
+    /// Sets whether a file can be made shorter while no space is free, which is so at the start. APFS cannot do
+    /// that, for example.
+    pub fn set_can_shorten(&self, can_shorten: bool) {
+        lock(&self.space).can_shorten = can_shorten;
+    }
+
     /// Sets whether a write succeeds although there is no space for it, and the next sync of the file fails, as
     /// it can happen with APFS and NFS. At the start, the write fails.
     pub fn set_found_by_sync(&self, is_found_by_sync: bool) {
         lock(&self.space).is_found_by_sync = is_found_by_sync;
+    }
+
+    /// Sets whether a program can ask how much space is free ([`RandomAccessFile::free_space`]), as it can at the
+    /// start.
+    pub fn set_told(&self, is_told: bool) {
+        lock(&self.space).is_told = is_told;
     }
 }
 
@@ -161,7 +166,9 @@ impl<F: Filesystem> LimitedFs<F> {
             space: Arc::new(Mutex::new(Space {
                 free,
                 can_reserve: true,
+                can_shorten: true,
                 is_found_by_sync: false,
+                is_told: true,
             })),
         };
         let fs = LimitedFs {
@@ -301,6 +308,14 @@ impl<F: RandomAccessFile> RandomAccessFile for LimitedFile<F> {
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
+        let is_shorter = len < self.inner.len()?;
+        let is_possible = {
+            let space = lock(&self.extent.disk.space);
+            space.can_shorten || space.free > 0
+        };
+        if is_shorter && !is_possible {
+            return Err(no_space());
+        }
         self.inner.set_len(len)?;
         // A file that gets longer takes no space until something is written there.
         self.extent.shrink(len);
@@ -315,6 +330,11 @@ impl<F: RandomAccessFile> RandomAccessFile for LimitedFile<F> {
             self.inner.set_len(len)?;
         }
         Ok(())
+    }
+
+    fn free_space(&self) -> Option<u64> {
+        let space = lock(&self.extent.disk.space);
+        space.is_told.then_some(space.free)
     }
 }
 
@@ -378,6 +398,13 @@ mod tests {
 
         // The space of a deleted file can only be used once no program has it open.
         let reader = fs.open("a").unwrap();
+        disk.set_can_shorten(false);
+        file.set_len(7).unwrap();
+        file.set_len(9).unwrap();
+        disk.set_free(0);
+        file.set_len(9).unwrap();
+        assert!(is_no_space(&file.set_len(8).unwrap_err()));
+        disk.set_free(5);
         fs.remove("a").unwrap();
         drop(file);
         assert_eq!(disk.free(), 5);
@@ -408,6 +435,9 @@ mod tests {
         assert!(is_no_space(&file.preallocate(12).unwrap_err()));
         assert_eq!((disk.free(), file.len().unwrap()), (3, 8));
 
+        assert_eq!(file.free_space(), Some(3));
+        disk.set_told(false);
+        assert_eq!(file.free_space(), None);
         disk.set_can_reserve(false);
         file.preallocate(12).unwrap();
         assert_eq!((disk.free(), file.len().unwrap()), (3, 12));

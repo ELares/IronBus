@@ -491,7 +491,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "takes too long")]
     fn a_healthy_directory_with_a_preallocated_extension_reports_zero_loss() {
         // THE `ironbus verify` REGRESSION (perf/r5 review): the production `StdFile::preallocate`
-        // extends the active segment's LOGICAL length to the roll size, so EVERY healthy,
+        // extends the active segment's LOGICAL length ahead of its records, so EVERY healthy,
         // cleanly-stopped broker directory ends in a large all-zero tail. That tail is unwritten
         // space, not loss: the offline reader (which backs `verify`/`info`/`scrub`) must report
         // ZERO loss for it — an unbounded report would claim ~a roll size of "data loss" (a

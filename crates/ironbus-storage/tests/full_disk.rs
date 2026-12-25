@@ -6,10 +6,16 @@ use ironbus_core::clock::{Clock, ManualClock};
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fault::{FaultControl, FaultFs};
+#[cfg(unix)]
+use ironbus_storage::fs::StdFs;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
+#[cfg(unix)]
+use ironbus_storage::io::{is_no_space, RandomAccessFile as _};
 use ironbus_storage::limited::{Disk, LimitedFs};
 use ironbus_storage::log::{Append, Log, LogConfig, RetentionBounds};
 use ironbus_storage::segment::StorageError;
+#[cfg(unix)]
+use ironbus_storage::substrate::ResolvedIoMode;
 use proptest::prelude::*;
 
 /// More space than any log here needs.
@@ -22,6 +28,74 @@ fn config() -> LogConfig {
         max_segment_bytes: 300,
         write_at_once: true,
         ..LogConfig::default()
+    }
+}
+
+/// What the disk can do, and how many messages are committed together.
+#[derive(Clone, Copy, Debug)]
+struct Setup {
+    can_reserve: bool,
+    can_shorten: bool,
+    is_told: bool,
+    together: usize,
+}
+
+const LINUX: Setup = Setup {
+    can_reserve: true,
+    can_shorten: true,
+    is_told: true,
+    together: 4,
+};
+/// If no space can be reserved, a log has to write each message at once.
+const ZFS: Setup = Setup {
+    can_reserve: false,
+    together: 1,
+    ..LINUX
+};
+const APFS: Setup = Setup {
+    can_shorten: false,
+    ..LINUX
+};
+
+/// Setups in which a log never stops because the disk is full.
+const SETUPS: [Setup; 7] = [
+    LINUX,
+    Setup {
+        together: 1,
+        ..LINUX
+    },
+    Setup {
+        is_told: false,
+        ..LINUX
+    },
+    ZFS,
+    Setup {
+        is_told: false,
+        ..ZFS
+    },
+    APFS,
+    Setup {
+        can_reserve: false,
+        together: 1,
+        ..APFS
+    },
+];
+
+impl Setup {
+    fn config(self) -> LogConfig {
+        LogConfig {
+            write_at_once: self.together == 1,
+            ..config()
+        }
+    }
+
+    /// Puts `inner` on a disk like that, with `free` bytes left.
+    fn disk(self, inner: &InMemoryFs, free: u64) -> (LimitedFs<InMemoryFs>, Disk) {
+        let (fs, disk) = LimitedFs::new(inner.clone(), free);
+        disk.set_can_reserve(self.can_reserve);
+        disk.set_can_shorten(self.can_shorten);
+        disk.set_told(self.is_told);
+        (fs, disk)
     }
 }
 
@@ -47,25 +121,39 @@ fn append<F: Filesystem, C: Clock>(
     })
 }
 
-/// Appends a message and commits it. Returns whether the log has taken it, in which case it is added to
-/// `stored`. The only reason for the log to refuse it is that the disk is full.
+/// Appends messages and commits so many of them `together`. Those that the log has taken are added to `stored`.
+/// The only reason for the log to refuse one is that the disk is full.
+fn publish_all<F: Filesystem>(
+    log: &mut Log<F, ManualClock>,
+    stored: &mut Vec<Vec<u8>>,
+    payloads: &[Vec<u8>],
+    together: usize,
+) {
+    for payloads in payloads.chunks(together) {
+        for payload in payloads {
+            match append(log, payload) {
+                Ok(offset) => {
+                    assert_eq!(offset.get(), stored.len() as u64);
+                    stored.push(payload.clone());
+                }
+                Err(StorageError::DiskFull(_)) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        log.sync().unwrap();
+        assert!(log.is_writable());
+    }
+}
+
+/// Appends a message and commits it. Returns whether the log has taken it.
 fn publish<F: Filesystem>(
     log: &mut Log<F, ManualClock>,
     stored: &mut Vec<Vec<u8>>,
     payload: Vec<u8>,
 ) -> bool {
-    let appended = append(log, &payload);
-    log.sync().unwrap();
-    assert!(log.is_writable());
-    match appended {
-        Ok(offset) => {
-            assert_eq!(offset.get(), stored.len() as u64);
-            stored.push(payload);
-            true
-        }
-        Err(StorageError::DiskFull(_)) => false,
-        Err(e) => panic!("{e:?}"),
-    }
+    let before = stored.len();
+    publish_all(log, stored, &[payload], 1);
+    stored.len() > before
 }
 
 /// Checks that the log has all messages in `stored`, apart from the ones that were deleted, and no others.
@@ -94,17 +182,17 @@ enum Then {
 /// Whatever of it is on the disk must not be in the way later, neither for the running log nor for the next one.
 #[test]
 fn a_log_goes_on_wherever_the_space_ends() {
-    let mut refused_at_first = 0;
-    for free in 0..1_200 {
-        for can_reserve in [true, false] {
+    let messages: Vec<Vec<u8>> = (0..13).map(message).collect();
+    for setup in SETUPS {
+        let mut refused = 0;
+        for free in 0..1_200 {
             for then in [Then::GoesOn, Then::IsKilled, Then::LosesPower] {
                 let inner = InMemoryFs::new();
-                let (fs, disk) = LimitedFs::new(inner.clone(), free);
-                disk.set_can_reserve(can_reserve);
-                let mut log = open(fs, config());
+                let (fs, disk) = setup.disk(&inner, free);
+                let mut log = open(fs, setup.config());
                 let mut stored = Vec::new();
-                let taken = (0..13).filter(|&i| publish(&mut log, &mut stored, message(i)));
-                refused_at_first += 13 - taken.count();
+                publish_all(&mut log, &mut stored, &messages, setup.together);
+                refused += messages.len() - stored.len();
                 check(&log, &stored);
 
                 let (mut log, disk) = match then {
@@ -114,9 +202,8 @@ fn a_log_goes_on_wherever_the_space_ends() {
                         if matches!(then, Then::LosesPower) {
                             inner.simulate_power_loss();
                         }
-                        let (fs, disk) = LimitedFs::new(inner.clone(), 0);
-                        disk.set_can_reserve(can_reserve);
-                        (open(fs, config()), disk)
+                        let (fs, disk) = setup.disk(&inner, 0);
+                        (open(fs, setup.config()), disk)
                     }
                 };
                 check(&log, &stored);
@@ -125,17 +212,128 @@ fn a_log_goes_on_wherever_the_space_ends() {
                 check(&log, &stored);
 
                 disk.set_free(PLENTY);
-                for i in 20..26 {
-                    assert!(publish(&mut log, &mut stored, message(i)));
-                }
+                let before = stored.len();
+                publish_all(&mut log, &mut stored, &messages[..6], setup.together);
+                assert_eq!(stored.len(), before + 6);
                 check(&log, &stored);
-                let log = open(log.into_filesystem(), config());
+                let log = open(log.into_filesystem(), setup.config());
                 check(&log, &stored);
-                assert!(is_clean(&log), "{then:?} {free}");
+                assert!(is_clean(&log), "{setup:?} {then:?} {free}");
             }
         }
+        assert!(refused > 5_000, "{setup:?}: {refused}");
     }
-    assert!(refused_at_first > 10_000, "{refused_at_first}");
+}
+
+/// A message is refused only if there is no space for it, however much the log would like to reserve.
+#[test]
+fn a_log_uses_the_space_up_to_the_end() {
+    for setup in SETUPS {
+        let (fs, disk) = setup.disk(&InMemoryFs::new(), 10_000);
+        let config = LogConfig {
+            max_segment_bytes: 1 << 20,
+            ..setup.config()
+        };
+        let mut log = open(fs, config);
+        let mut stored = Vec::new();
+        let is_full = (0..500).any(|_| !publish(&mut log, &mut stored, vec![7; 10]));
+        assert!(is_full && disk.free() < 100, "{setup:?}: {}", disk.free());
+        check(&log, &stored);
+    }
+}
+
+/// What is left of the space is for all logs, so none of them reserves most of it for messages that may never
+/// come.
+#[test]
+fn a_log_leaves_half_of_the_space_to_others() {
+    let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 10_000);
+    let config = LogConfig {
+        max_segment_bytes: 1 << 20,
+        ..LogConfig::default()
+    };
+    let mut log = open(fs, config);
+    let mut stored = Vec::new();
+    let mut steps = vec![disk.free()];
+    let is_full = (0..500).any(|_| {
+        let is_refused = !publish(&mut log, &mut stored, vec![7; 10]);
+        if disk.free() != steps[steps.len() - 1] {
+            steps.push(disk.free());
+        }
+        is_refused
+    });
+    assert!(is_full && disk.free() < 100, "{steps:?}");
+    // The last ones are for one message each.
+    let halves = steps.windows(2).take_while(|step| step[0] > 200);
+    let halves: Vec<_> = halves.map(|step| step[0] - step[1]).collect();
+    assert_eq!(halves.len(), 6, "{steps:?}");
+    assert!(halves
+        .iter()
+        .zip(&steps)
+        .all(|(taken, free)| *taken == free / 2));
+    check(&log, &stored);
+}
+
+/// If the space for a message cannot be reserved, it is still better to refuse it than to stop at the commit.
+#[test]
+fn a_disk_is_known_to_be_full_even_if_no_space_can_be_reserved() {
+    let setup = Setup { together: 4, ..ZFS };
+    let (fs, disk) = setup.disk(&InMemoryFs::new(), 0);
+    disk.set_free(PLENTY);
+    let mut log = open(fs, setup.config());
+    let mut stored = Vec::new();
+    for _ in 0..3 {
+        disk.set_free(0);
+        assert!(!publish(&mut log, &mut stored, vec![7; 1_000]));
+        disk.set_free(PLENTY);
+        assert!(publish(&mut log, &mut stored, vec![7; 1_000]));
+    }
+    check(&log, &stored);
+}
+
+/// A replica has to give up what its leader does not have. That makes room, so it must not need any.
+#[test]
+fn a_log_can_be_truncated_while_the_disk_is_full() {
+    for setup in [LINUX, APFS] {
+        for target in 0..12 {
+            let (fs, disk) = setup.disk(&InMemoryFs::new(), PLENTY);
+            let mut log = open(fs, setup.config());
+            let mut stored = Vec::new();
+            assert!((0..12).all(|i| publish(&mut log, &mut stored, message(i))));
+            assert!(log.segment_count() > 2);
+            disk.set_free(0);
+            log.truncate_to(Offset::new(target as u64)).unwrap();
+            stored.truncate(target);
+            check(&log, &stored);
+
+            disk.set_free(0);
+            let mut log = open(log.into_filesystem(), setup.config());
+            check(&log, &stored);
+            assert!(is_clean(&log), "{setup:?} {target}");
+            disk.set_free(PLENTY);
+            assert!(publish(&mut log, &mut stored, message(1)));
+            check(&log, &stored);
+        }
+    }
+}
+
+/// The log reserves as much as it has already. That must not include what it had before.
+#[test]
+fn a_truncated_log_takes_little_space_again() {
+    let (fs, disk) = LINUX.disk(&InMemoryFs::new(), PLENTY);
+    let config = LogConfig {
+        max_segment_bytes: 1 << 20,
+        ..LogConfig::default()
+    };
+    let mut log = open(fs, config);
+    let mut stored = Vec::new();
+    assert!((0..12).all(|_| publish(&mut log, &mut stored, vec![7; 100_000])));
+    assert_eq!(log.segment_count(), 2);
+    log.truncate_to(Offset::new(1)).unwrap();
+    stored.truncate(1);
+    assert!(publish(&mut log, &mut stored, message(1)));
+    check(&log, &stored);
+    let taken = PLENTY - disk.free();
+    assert!((200_000..300_000).contains(&taken), "{taken}");
 }
 
 /// Some file systems accept a message and find no space for it when it is synced. Nobody knows then what is on the
@@ -144,11 +342,10 @@ fn a_log_goes_on_wherever_the_space_ends() {
 #[test]
 fn a_log_can_be_opened_after_a_sync_has_found_no_space() {
     let mut stopped = 0;
-    for free in 0..1_200 {
+    for (free, is_told) in (0..1_200).flat_map(|free| [(free, false), (free, true)]) {
         let inner = InMemoryFs::new();
         let open_full = |free| {
-            let (fs, disk) = LimitedFs::new(inner.clone(), free);
-            disk.set_can_reserve(false);
+            let (fs, disk) = Setup { is_told, ..ZFS }.disk(&inner, free);
             disk.set_found_by_sync(true);
             (open(fs, config()), disk)
         };
@@ -175,7 +372,7 @@ fn a_log_can_be_opened_after_a_sync_has_found_no_space() {
         check(&log, &stored);
         assert!(is_clean(&log), "{free}");
     }
-    assert!(stopped > 500, "{stopped}");
+    assert!(stopped > 600, "{stopped}");
 }
 
 /// It is no reason to stop if a segment is new, because there is no message in it yet that could be lost.
@@ -327,32 +524,83 @@ fn a_log_stops_if_a_segment_cannot_be_finished_for_another_reason() {
     }
 }
 
+/// A real file can reserve more space again and again, up to a length each time. If there is not enough, that takes
+/// none at all.
+#[cfg(unix)]
+fn check_reservations(small_disk: &std::path::Path, mode: ResolvedIoMode) {
+    use std::os::unix::fs::MetadataExt as _;
+    const MB: u64 = 1 << 20;
+
+    let dir = tempfile::tempdir_in(small_disk).unwrap();
+    let fs = StdFs::with_io_mode(dir.path().into(), mode);
+    let file = fs.create_new("reserved").unwrap();
+    file.write_all_at(&[7; 10_000], 0).unwrap();
+    for len in [MB, 3 * MB, 2 * MB] {
+        file.preallocate(len).unwrap();
+    }
+    let check_len = |mb: u64| {
+        assert_eq!(file.len().unwrap(), mb * MB);
+        file.sync_all().unwrap();
+        let metadata = std::fs::metadata(dir.path().join("reserved")).unwrap();
+        let taken = metadata.blocks() * 512;
+        assert!((mb * MB..(mb + 1) * MB).contains(&taken), "{taken}");
+    };
+    check_len(3);
+    let free = file.free_space().unwrap() / MB;
+    let error = file.preallocate((free + 10) * MB).unwrap_err();
+    assert!(is_no_space(&error), "{error}");
+    check_len(3);
+    file.preallocate(free / 2 * MB).unwrap();
+    check_len(free / 2);
+
+    let mut content = vec![1; 3 << 20];
+    file.read_exact_at(&mut content, 0).unwrap();
+    assert!(content[..10_000].iter().all(|&byte| byte == 7));
+    assert!(content[10_000..].iter().all(|&byte| byte == 0));
+}
+
 /// The other tests only have a model of a full disk. This one needs `IRONBUS_SMALL_DISK`, a directory on a disk
 /// with some 100 MB, which it fills up.
 #[cfg(unix)]
 #[test]
 #[ignore = "needs a small disk, as CI has one"]
 fn a_log_goes_on_after_a_real_disk_was_full() {
-    use ironbus_storage::fs::StdFs;
-    use ironbus_storage::substrate::ResolvedIoMode;
-
     let small_disk = std::env::var_os("IRONBUS_SMALL_DISK").unwrap();
-    let config = LogConfig {
-        max_segment_bytes: 8 << 20,
-        ..config()
-    };
     let large = |i: usize| vec![u8::try_from(i % 251).unwrap(); i * 7_919 % 300_000];
-    let mut modes = vec![ResolvedIoMode::Buffered];
+    let mut modes = vec![
+        (ResolvedIoMode::Buffered, true),
+        (ResolvedIoMode::Buffered, false),
+    ];
     if cfg!(target_os = "linux") {
-        modes.push(ResolvedIoMode::Direct);
+        modes.push((ResolvedIoMode::Direct, true));
+        modes.push((ResolvedIoMode::Direct, false));
     }
-    for mode in modes {
+    // This comes first, because some file systems free the space of deleted files only after a while.
+    for &(mode, _) in &modes {
+        check_reservations(small_disk.as_ref(), mode);
+    }
+    for (mode, write_at_once) in modes {
+        let config = LogConfig {
+            max_segment_bytes: 8 << 20,
+            write_at_once,
+            ..LogConfig::default()
+        };
         let dir = tempfile::tempdir_in(&small_disk).unwrap();
         let mut log = open(StdFs::with_io_mode(dir.path().into(), mode), config);
         let mut stored = Vec::new();
+        let together = if write_at_once { 1 } else { 4 };
         // Even if one does not fit, a smaller one can.
-        let refused = (0..2_000).filter(|&i| !publish(&mut log, &mut stored, large(i)));
-        assert_eq!(refused.take(20).count(), 20, "the disk is too large");
+        let mut refused = 0;
+        for i in 0..500 {
+            let messages: Vec<_> = (4 * i..4 * i + 4).map(large).collect();
+            let before = stored.len();
+            publish_all(&mut log, &mut stored, &messages, together);
+            refused += before + 4 - stored.len();
+            if refused >= 20 {
+                break;
+            }
+        }
+        assert!(refused >= 20, "the disk is too large");
         assert!(stored.len() > 100, "{mode:?}: {}", stored.len());
         check(&log, &stored);
 
@@ -377,8 +625,8 @@ fn a_log_goes_on_after_a_real_disk_was_full() {
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
-    /// A message of this size.
-    Publish(usize),
+    /// Messages of these sizes, up to the first 0.
+    Publish([usize; 4]),
     /// Other programs take space or give it back, so that this is left.
     SetFree(u64),
     /// Deletes the oldest messages until the log has at most so many bytes, or one segment.
@@ -389,8 +637,8 @@ enum Step {
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
-        6 => (0..100_usize).prop_map(Step::Publish),
-        1 => (300..1_000_usize).prop_map(Step::Publish),
+        6 => any::<[u8; 4]>().prop_map(|sizes| Step::Publish(sizes.map(|size| usize::from(size) / 2))),
+        1 => (300..1_000_usize).prop_map(|size| Step::Publish([size, 0, 0, 0])),
         2 => (0..700_u64).prop_map(Step::SetFree),
         1 => (1..1_500_u64).prop_map(Step::Delete),
         1 => prop_oneof![Just(Then::GoesOn), Just(Then::IsKilled), Just(Then::LosesPower)]
@@ -398,21 +646,18 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-fn run(
-    steps: &[Step],
-    can_reserve: bool,
-    disk: &Disk,
-    fs: LimitedFs<InMemoryFs>,
-    inner: &InMemoryFs,
-) {
-    disk.set_can_reserve(can_reserve);
-    let mut log = open(fs, config());
+fn run(steps: &[Step], setup: Setup) {
+    let inner = InMemoryFs::new();
+    let (fs, disk) = setup.disk(&inner, PLENTY);
+    let mut log = open(fs, setup.config());
     let mut stored = Vec::new();
     for (i, &step) in steps.iter().enumerate() {
         match step {
-            Step::Publish(size) => {
-                let payload = vec![u8::try_from(i % 251).unwrap(); size];
-                publish(&mut log, &mut stored, payload);
+            Step::Publish(sizes) => {
+                let sizes = sizes.into_iter().take_while(|&size| size > 0);
+                let payload = |size| vec![u8::try_from(i % 251).unwrap(); size];
+                let payloads: Vec<_> = sizes.map(payload).collect();
+                publish_all(&mut log, &mut stored, &payloads, setup.together);
             }
             Step::SetFree(free) => disk.set_free(free),
             Step::Delete(max_bytes) => {
@@ -427,7 +672,7 @@ fn run(
                 if matches!(then, Then::LosesPower) {
                     inner.simulate_power_loss();
                 }
-                log = open(fs, config());
+                log = open(fs, setup.config());
                 assert!(is_clean(&log));
             }
         }
@@ -442,10 +687,8 @@ proptest! {
     #[test]
     fn a_log_on_a_disk_that_others_fill_loses_nothing(
         steps in prop::collection::vec(step(), 1..80),
-        can_reserve: bool,
+        setup in prop::sample::select(SETUPS.to_vec()),
     ) {
-        let inner = InMemoryFs::new();
-        let (fs, disk) = LimitedFs::new(inner.clone(), PLENTY);
-        run(&steps, can_reserve, &disk, fs, &inner);
+        run(&steps, setup);
     }
 }

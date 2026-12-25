@@ -36,9 +36,12 @@
     clippy::doc_markdown
 )]
 
+mod broker;
+
+use broker::write_behind_records;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -689,15 +692,7 @@ fn torn_tail_is_bounded_reported_and_every_acked_record_survives() {
     // INJECT: a 14-byte partial record at the tail (0xFF can never begin a valid frame).
     const TORN_TAIL: [u8; 14] = [0xFF; 14];
     const TORN: u64 = TORN_TAIL.len() as u64;
-    let segs = segment_files(dir);
-    let seg = segs.last().expect("an active segment");
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .open(seg)
-        .expect("open the active segment for append");
-    f.write_all(&TORN_TAIL).expect("append the torn tail");
-    f.sync_all().expect("persist the torn tail");
-    drop(f);
+    write_behind_records(Path::new(dir), &TORN_TAIL);
 
     // REPORTED offline: the exact byte count and reason, before any recovery ran. It costs no message.
     let loss = dump_loss_json(dir, 0);

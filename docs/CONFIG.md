@@ -276,7 +276,7 @@ Per-backend multiplier (record region → resident bytes):
 | Per-segment header/footer | 64 B/segment + 32 B/sealed segment | small unless `segment_size` is tiny (many segments) |
 | In-memory image (`--storage memory`) | **1x** the record region after #492 — production `--storage memory` runs the single-`Vec` `EphemeralFile`/`EphemeralFs` backend (no `live`+`durable` copy); the historical **2x** in-RAM copy now exists ONLY in the `InMemoryFile` crash-recovery simulation | ~`1x` of the resident framed bytes (the boot RAM guard still charges 2x conservatively — see RAM_BUDGET.md) |
 | Per-segment index cache (memory + disk) | a few entries per segment | small |
-| Disk preallocation (`--storage disk`) | the ACTIVE segment is preallocated to `segment_size` (default 64 MiB), or to a quarter of `max_total_bytes` if that is less | up to that much apparent disk use beyond the resident framed bytes |
+| Disk preallocation (`--storage disk`) | the ACTIVE segment reserves as much again as the log has already, at least 64 KiB, up to a size of `segment_size` (default 64 MiB), or of a quarter of `max_total_bytes` if that is less | up to that much apparent disk use beyond the resident framed bytes |
 
 **Honest live estimate.** The framed resident bytes (record region + every live
 segment's header + every sealed segment's footer, reap-tracked) are exposed
@@ -285,7 +285,7 @@ image multiplier and disk preallocation on purpose (both are backend/config
 specific — add them from the table above). Practical sizing:
 
 - **Disk budget** ≈ `resident_bytes_estimate()` + the active segment's preallocation
-  (`segment_size` or `max_total_bytes / 4`, whichever is less). To hold `max_total_bytes`
+  (up to `segment_size` or `max_total_bytes / 4`, whichever is less). To hold `max_total_bytes`
   of record bytes, provision at least that preallocation +
   `max_total_bytes + (segment_count × 96 B framing)`.
 - **Memory budget** (`--storage memory`) ≈ `resident_bytes_estimate()` × the image

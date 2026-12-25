@@ -48,6 +48,9 @@
     clippy::doc_markdown
 )]
 
+mod broker;
+
+use broker::write_behind_records;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -388,31 +391,6 @@ fn split_status_and_body(resp: &str) -> (&str, &str) {
         .map_or("", |(_, body)| body)
         .trim_end();
     (status, body)
-}
-
-/// Appends `garbage` to the active (lexicographically-last) `seg-*.log` in `data_dir`, modeling a
-/// power cut that left a partial record never completed at the tail. This is the SAME on-disk
-/// unsynced-tail model the `golden_path` power-cut test and the storage `crash_recovery` sweeps
-/// use; the real `dm-flakey` reorder is device-only.
-fn append_torn_tail(data_dir: &str, garbage: &[u8]) {
-    let seg = std::fs::read_dir(data_dir)
-        .expect("read data dir")
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension().and_then(|e| e.to_str()) == Some("log")
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("seg-"))
-        })
-        .max()
-        .expect("an active segment file");
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&seg)
-        .expect("open the active segment for append");
-    f.write_all(garbage).expect("append the torn tail");
-    f.sync_all().expect("persist the torn tail");
 }
 
 /// Runs the installer's `verify_checksum` over a fixture dir, returning its exit code (0 = the
@@ -989,7 +967,7 @@ fn golden_path_acceptance_install_to_recovery_to_upgrade() {
         // valid record (they are not the record magic), modeling a partial record a power cut left
         // unfinished at the tail. This is the SAME model the storage crash_recovery sweeps use.
         drop(broker);
-        append_torn_tail(&data_dir, &[0xFF_u8; TORN]);
+        write_behind_records(Path::new(&data_dir), &[0xFF_u8; TORN]);
         summary.pass(Step {
             n: 6,
             name: "power-cut mid-batch via the simulated unsynced-tail model (real dm-flakey is device-only)",
@@ -1301,7 +1279,7 @@ fn golden_path_acceptance_install_to_recovery_to_upgrade() {
             }
             drop(ibroker);
         }
-        append_torn_tail(&insp_dir, &[0xFF_u8; TORN]);
+        write_behind_records(Path::new(&insp_dir), &[0xFF_u8; TORN]);
         // OFFLINE peek of the torn image (broker stopped): reports the torn-tail loss bytes and
         // reads only up to the durable head (offsets 0..3).
         let (ipeek, code) = run_ok(
