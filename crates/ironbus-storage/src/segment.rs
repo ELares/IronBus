@@ -54,6 +54,9 @@ pub enum StorageError {
     Damaged(DamagedRange),
     /// A segment header or footer failed to decode.
     Segment(SegmentError),
+    /// The only segment of a log has a damaged header and nothing but zeros behind it. It was wiped, or a crash
+    /// interrupted an earlier version while it created the log. Only an operator can tell which.
+    BlankLog,
     /// A sealed footer's `segment_id` did not match its header.
     FooterSegmentMismatch {
         /// The `segment_id` in the header.
@@ -296,6 +299,10 @@ impl core::fmt::Display for StorageError {
                 range.reason.metric_label()
             ),
             StorageError::Segment(e) => write!(f, "segment decode error: {e}"),
+            StorageError::BlankLog => write!(
+                f,
+                "the only segment has a damaged header and nothing but zeros behind it"
+            ),
             StorageError::FooterSegmentMismatch { header, footer } => {
                 write!(
                     f,
@@ -1574,6 +1581,11 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
     /// a little later.
     pub(crate) fn shared_file(&self) -> Arc<F> {
         Arc::clone(&self.file)
+    }
+
+    /// Reserves space for a segment of `len` bytes, see [`RandomAccessFile::preallocate`].
+    pub(crate) fn preallocate(&self, len: u64) -> std::io::Result<()> {
+        self.file.preallocate(len)
     }
 
     /// Seals the segment by writing the footer, truncating any preallocated zero tail down to the

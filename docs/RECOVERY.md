@@ -276,7 +276,7 @@ finished. If not, the span from this frame to the end of what was written is dro
 | 11 | Bad `total_len` sentinel mid-log (length field disagrees with computed total) | Give up | `CorruptRecordBody` | yes | `decode` `BadLength`; covered by the body-validation path in `scan_body_streaming` (`codec::decode` rejects) |
 | 12 | Bad xxh3-64 on an over-threshold record (CRC32C passes, xxh3 flipped) | Give up | `CorruptRecordBody` | yes | `decode` `BadXxh3`; `flipped_xxh3_field_on_over_threshold_record` |
 | 13 | Bad segment header CRC (or bad magic / unsupported version / unsupported `checksum_algo`) | Fail the whole segment closed; no partial recovery | none in `LossReport` (typed `StorageError`); the reserved report reason is `CorruptSegmentHeader` | n/a (open fails) | `SegmentReader::open` -> `SegmentHeader::decode`; `flipped_segment_header_crc`, `unsupported_segment_header_version`, `unsupported_segment_header_checksum_algo`, `all_zeros_whole_segment_fails_closed` |
-| 14 | Segment file shorter than a 64-byte header | Fail closed, typed structural error | none (typed `SegmentError::Truncated`) | n/a (open fails) | `SegmentReader::open` length guard; `short_file_is_typed_truncation_not_io`, `truncated_short_segment_header` |
+| 14 | Segment file shorter than a 64-byte header | If it is the newest one, and the first of the log or behind an intact one: create it again (section 3.4). Otherwise fail closed, typed structural error | `CorruptSegmentHeader` with 0 bytes, or none (typed `SegmentError::Truncated`) | no, or n/a (open fails) | `SegmentReader::open` length guard; `short_file_is_typed_truncation_not_io`, `truncated_short_segment_header` |
 | 15 | Valid frame whose `seq != base_seq + index` mid-log (recycled / mixed-up frame) | Give up if a certain place follows. If not, fail the whole recovery closed; never accepted, never truncated past | `SequenceGap`, or none (hard `StorageError`) | yes, or n/a (open fails) | `scan_newest`, `scan_body_streaming` seq check -> `RecoveredSequenceMismatch`; `a_wrong_record_in_the_newest_segment_costs_only_itself`, `scan_recovery_reports_a_recycled_frame_with_a_bad_seq`, `recycled_frame_with_a_stale_sequence` |
 | 16 | Body-consistent footer that names a DIFFERENT `segment_id` | Fail closed (recycled / mixed file) | none (typed `FooterSegmentMismatch`) | n/a (open fails) | `scan_recovery` footer branch; `footer_from_wrong_segment_is_rejected`, `footer_header_segment_id_mismatch` |
 | 17 | Footer present but disagrees with the body (lying count, overlapping record data, or torn footer CRC) | Distrust the seal; recover the valid prefix as UNSEALED | `TornTail` only if trailing non-record bytes remain, else none | no | `scan_recovery` candidate rejection; `footer_disagreeing_with_body_is_not_trusted`, `footer_overlapping_record_data_is_not_trusted`, `corrupt_footer_crc_still_recovers_records`, `truncated_footer_recovers_records_unsealed` |
@@ -404,6 +404,13 @@ The highest-id segment is the active one unless it is sealed or has damaged reco
 
 ### 3.4 Corrupt active-segment header
 
+A crash can come while a segment is created. Its header is the first thing that goes
+into the new file, and is on the disk before the space for the records is reserved. So a
+file that is shorter than a header has never held a record. If such a file is the newest
+segment of a log, recovery logs that and creates it again. If older segments are there,
+it does so for a file without its header and with nothing but zeros behind it too,
+which earlier versions could leave behind.
+
 If the active (highest) segment's HEADER is itself unreadable (bad magic,
 unsupported version, bad header CRC, or a file too short to hold a header),
 recovery does NOT partially recover it and does NOT silently open a fresh
@@ -417,6 +424,12 @@ not implemented. An operator-driven recovery (move the bad file aside) is the
 intended path, and the fail-closed behavior is pinned by
 `flipped_segment_header_crc`, `unsupported_segment_header_version`, and
 `all_zeros_whole_segment_fails_closed`.
+
+There is one case that an operator can settle with a command: the first segment of a log
+is the only one, and all of it is zeros. Earlier versions left it like that if they were
+stopped at the wrong moment while they created a stream, but it can also be a segment
+that something has wiped. `repair --apply --force`, or a start with
+`--damaged-segments accept`, begins this log anew.
 
 ---
 
@@ -505,7 +518,7 @@ message of that transaction may arrive twice.
 These keep the broker from starting with both settings:
 
 - The header of a segment is damaged, or a segment is missing or does not fit its
-  neighbors (rows 13, 14, 16 and 19).
+  neighbors (rows 13, 14, 16 and 19). Section 3.4 has the exceptions.
 - More would be given up than the caps allow (section 1.4).
 - The damage is in the shared WAL (`--storage-mode shared-wal`) or in the metadata
   log of a cluster node. Every later message of the stream would get the wrong
@@ -669,7 +682,7 @@ overlap resolution, the before-vs-after identical-recovery gate, and the fail-cl
 | Byte-by-byte two-record resync after a corrupt record, then resume | No search. Resume only where an intact header or the length at the end of a record leads to, and otherwise drop everything from the bad frame on | Sections 3.1 and 5, `planted_false_magic_mid_log_is_rejected_at_the_checksum` |
 | 8 MiB scan window + poison-set memoization | Not implemented; no forward scan exists to bound or memoize | Section 5 |
 | Three recovery modes (resync / strict / salvage) via #14 | One safe behavior, which already covers the safe half of `strict`; the only choice is what to do about damage in finished segments | Sections 3.6 and 4 |
-| Corrupt active-segment header: quarantine and open a fresh new-id segment | Fail `Log::open` closed with a typed error; no automatic fresh-segment repair | Section 3.4 |
+| Corrupt active-segment header: quarantine and open a fresh new-id segment | Fail `Log::open` closed with a typed error; no automatic fresh-segment repair, unless nothing was ever in the segment | Section 3.4 |
 | Zero-fill / 0xFF to EOF always a torn tail | Zeros to EOF are unwritten space and no loss at all; zeros or 0xFF where a record should start, with something else behind them, are `CorruptRecordHeader` | Rows 5 and 6, `all_zeros_record_region` |
 | `SequenceGap` reason emitted for an out-of-order frame | Only if a certain place follows. If not, an out-of-order frame in the newest segment is the hard `RecoveredSequenceMismatch` error | Rows 15 and 18, `loss.rs` frozen vocabulary |
 

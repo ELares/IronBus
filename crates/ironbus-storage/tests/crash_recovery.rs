@@ -40,9 +40,11 @@ use ironbus_storage::invariants::{
     check_pure_recovery, read_intact,
 };
 use ironbus_storage::io::RandomAccessFile;
-use ironbus_storage::log::{Append, Log, LogConfig};
+use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
 use ironbus_storage::loss::{LossEvent, ReasonCode};
 use ironbus_storage::naming::segment_file_name;
+use ironbus_storage::segment::StorageError;
+use ironbus_storage::streamset::{StreamId, StreamSet};
 use proptest::prelude::*;
 
 /// A large cap so durability is driven only by `sync` (no rolling).
@@ -1378,6 +1380,129 @@ fn crash_before_the_directory_publish_of_a_fresh_segment_recovers_an_empty_log()
     let log = Log::open(disk, ManualClock::new(), big_config()).unwrap();
     assert_eq!(log.flushed_offset(), Offset::new(0));
     assert_prefix(&log, 0);
+}
+
+/// Kills a broker at every step of creating its data directory and a stream in it. `crash` is what happens to
+/// the disk then. The next start must always get over it.
+fn check_interrupted_creation<F: Filesystem + Clone>(
+    disk: impl Fn() -> F,
+    crash: impl Fn(&F, u64),
+) {
+    let config = LogConfig {
+        max_segment_bytes: 10_000,
+        ..LogConfig::default()
+    };
+    let orders = StreamId::named("orders").unwrap();
+    for step in 0..100 {
+        let fs = disk();
+        let (faulty, control) = FaultFs::new(fs.clone());
+        control.stop_after(step);
+        let created = StreamSet::open(&faulty, ManualClock::new(), config)
+            .and_then(|(mut streams, _)| streams.declare(&orders));
+        crash(&fs, step);
+
+        for restart in 0..2 {
+            let (mut streams, _) = StreamSet::open(&fs, ManualClock::new(), config)
+                .unwrap_or_else(|e| panic!("killed at step {step}: {e}"));
+            streams.declare(&orders).unwrap();
+            for stream in [&StreamId::default_stream(), &orders] {
+                let log = streams.get_mut(stream).unwrap();
+                assert_prefix(log, restart);
+                append_at(log, restart);
+                log.sync().unwrap();
+            }
+        }
+        if created.is_ok() {
+            assert!(step > 10, "{step} steps are too few");
+            return;
+        }
+    }
+    panic!("creating a stream takes too many steps");
+}
+
+#[test]
+fn a_crash_while_a_log_is_created_does_not_keep_the_broker_from_starting() {
+    let first = segment_file_name(0);
+    check_interrupted_creation(InMemoryFs::new, |fs, step| {
+        // If space were reserved before the header is on the disk, a power loss could leave nothing but zeros.
+        if let Ok(file) = fs.open(&first) {
+            let is_safe = file.preallocated_to() == 0 || file.durable_snapshot().len() == 64;
+            assert!(is_safe, "killed at step {step}");
+        }
+    });
+    check_interrupted_creation(InMemoryFs::new, |fs, _| fs.simulate_power_loss());
+    check_interrupted_creation(InMemoryFs::new, |fs, step| {
+        let _ = fs.simulate_power_loss_reorder(&first, step);
+    });
+}
+
+/// The same with real files, which get their full length long before there is something in them.
+#[cfg(unix)]
+#[test]
+#[cfg_attr(miri, ignore = "opens real files")]
+fn a_crash_while_real_files_are_created_does_not_keep_the_broker_from_starting() {
+    use ironbus_storage::fs::StdFs;
+    use ironbus_storage::substrate::ResolvedIoMode;
+    use std::cell::RefCell;
+
+    for io_mode in [ResolvedIoMode::Buffered, ResolvedIoMode::Direct] {
+        let dirs = RefCell::new(Vec::new());
+        let disk = || {
+            let dir = tempfile::tempdir().unwrap();
+            let fs = StdFs::with_io_mode(dir.path().to_path_buf(), io_mode);
+            dirs.borrow_mut().push(dir);
+            fs
+        };
+        check_interrupted_creation(disk, |_, _| ());
+    }
+}
+
+/// Earlier versions reserved the space before they wrote the header. What they left behind after a crash looks
+/// like a segment that was wiped, so somebody has to say that nothing was in it.
+#[test]
+fn a_first_segment_of_zeros_is_replaced_only_on_request() {
+    let first = segment_file_name(0);
+    let accept = LogConfig::default().with_damaged_segments(DamagedSegments::Accept);
+    for (id, len, is_replaced, is_replaced_on_request) in [
+        (0, 0, true, true),
+        (0, 40, true, true),
+        (0, 64, true, true),
+        (0, 65, false, true),
+        (0, 5_000, false, true),
+        // The segments before it are missing.
+        (1, 0, false, false),
+        (1, 5_000, false, false),
+    ] {
+        for (config, is_replaced) in [
+            (LogConfig::default(), is_replaced),
+            (accept, is_replaced_on_request),
+        ] {
+            let fs = InMemoryFs::new();
+            let file = fs.create_new(&segment_file_name(id)).unwrap();
+            file.set_len(len).unwrap();
+            let log = Log::open(fs.clone(), ManualClock::new(), config);
+            assert_eq!(log.is_ok(), is_replaced, "segment {id} with {len} bytes");
+            match log {
+                Ok(log) => {
+                    assert_prefix(&log, 0);
+                    assert_eq!(log.loss_report().data_loss_bytes(), 0);
+                }
+                Err(error) => {
+                    let is_blank = matches!(error, StorageError::BlankLog);
+                    assert_eq!(is_blank, id == 0, "{error}");
+                    assert_eq!(file.len().unwrap(), len);
+                }
+            }
+        }
+    }
+
+    // A single byte that is not zero may be left of a record.
+    let fs = InMemoryFs::new();
+    let file = fs.create_new(&first).unwrap();
+    file.set_len(5_000).unwrap();
+    file.write_all_at(&[1], 4_000).unwrap();
+    let error = Log::open(fs, ManualClock::new(), accept).unwrap_err();
+    assert!(matches!(error, StorageError::Segment(_)), "{error}");
 }
 
 #[test]

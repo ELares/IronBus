@@ -501,7 +501,7 @@ itself having failed. Three conditions return `3`:
 3. The saved position of a work-group is damaged (`verify`, `group ls`, `group info`) or lies outside
    its log (`verify`).
 
-In both cases the command SUCCEEDED at its job (it scrubbed, it dumped, it measured); the
+In all these cases the command SUCCEEDED at its job (it scrubbed, it dumped, it measured); the
 non-zero code communicates the DEGRADED FINDING, not a command failure. Under `--json` the
 terminal `ironbus.cli.result.v1` object carries `exit_code: 3`, `ok: false`, and
 `kind: "corruption-handled"` (1.6), so a health check gets the structured detail alongside

@@ -602,8 +602,10 @@ fn flipped_segment_header_crc() {
 fn truncated_short_segment_header() {
     // A segment file shorter than a 64-byte header cannot even be opened: recovery surfaces a
     // typed Truncated structural error, not a raw IO end-of-file or a panic.
-    let bytes = vec![0u8; 10];
-    let err = Log::open(disk_with_segment0(&bytes), ManualClock::new(), big_config()).unwrap_err();
+    let fs = InMemoryFs::new();
+    let file = fs.create_new(&segment_file_name(1)).unwrap();
+    file.write_all_at(&[0; 10], 0).unwrap();
+    let err = Log::open(fs, ManualClock::new(), big_config()).unwrap_err();
     assert!(
         matches!(
             err,
@@ -611,6 +613,15 @@ fn truncated_short_segment_header() {
         ),
         "got {err:?}"
     );
+
+    // But the first segment of a log is like that if a crash came while it was created.
+    let log = Log::open(
+        disk_with_segment0(&[0; 10]),
+        ManualClock::new(),
+        big_config(),
+    )
+    .unwrap();
+    assert_eq!(log.next_offset(), Offset::ZERO);
 }
 
 // === Footer cases: truncated footer, footer/header segment-id mismatch =======================
@@ -866,16 +877,10 @@ fn all_zeros_record_region() {
 #[test]
 fn all_zeros_whole_segment_fails_closed() {
     // A wholly-zeroed segment file (header included) has no valid magic, so it cannot be opened:
-    // recovery fails closed with a typed BadMagic rather than reading garbage as a header.
+    // recovery fails closed with a typed error rather than reading garbage as a header.
     let bytes = vec![0u8; SEGMENT_HEADER_LEN + 128];
     let err = Log::open(disk_with_segment0(&bytes), ManualClock::new(), big_config()).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            StorageError::Segment(ironbus_core::segment::SegmentError::BadMagic)
-        ),
-        "got {err:?}"
-    );
+    assert!(matches!(err, StorageError::BlankLog), "got {err:?}");
 }
 
 // === The single-bit-flip sweep ===============================================================
