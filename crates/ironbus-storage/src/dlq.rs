@@ -464,6 +464,39 @@ pub fn decode_entry(record: &OwnedRecord) -> Option<DlqEntry> {
     })
 }
 
+/// Tells a message in the sink from another one that had the same offset.
+///
+/// With a relaxed durability level, a power loss takes away the newest messages of a stream, but not their copies in
+/// the sink. Others get their offsets then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fingerprint {
+    timestamp_ms: u64,
+    checksum: u32,
+}
+
+impl Fingerprint {
+    /// The fingerprint of a message with the original `headers`, not those that the sink stores.
+    fn new(timestamp_ms: u64, key: &[u8], headers: &[u8], payload: &[u8]) -> Fingerprint {
+        let checksum = [key, headers, payload].iter().fold(0, |sum, part| {
+            let sum = crc32c::crc32c_append(sum, &(part.len() as u64).to_le_bytes());
+            crc32c::crc32c_append(sum, part)
+        });
+        Fingerprint {
+            timestamp_ms,
+            checksum,
+        }
+    }
+
+    fn of(source: &OwnedRecord) -> Fingerprint {
+        Fingerprint::new(
+            source.timestamp_ms,
+            &source.key,
+            &source.headers,
+            &source.payload,
+        )
+    }
+}
+
 /// The durable dead-letter sink: a second segmented [`Log`] plus the per-group set of source
 /// offsets already dead-lettered, for idempotent appends (#63).
 pub struct DlqSink<F: Filesystem, C: Clock> {
@@ -477,7 +510,7 @@ pub struct DlqSink<F: Filesystem, C: Clock> {
     /// dropping it from the sink entirely (zero durable places). Each per-group set is bounded by the
     /// source group's in-flight/ahead window (`max_in_flight`): [`DlqSink::prune_below`] drops every
     /// offset below the source cursor's committed watermark, which can never redeliver or re-poison.
-    dead_lettered: BTreeMap<String, BTreeSet<u64>>,
+    dead_lettered: BTreeMap<String, BTreeMap<u64, Fingerprint>>,
     /// The number of records durably appended to the sink across its lifetime (the DLQ depth at
     /// open plus every append since), for the operator's `ironbus_dlq_records_total` metric.
     records: u64,
@@ -565,28 +598,37 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
                 }
                 if let Some(meta) = decode_dlq_headers(&record.headers) {
                     self.records = self.records.saturating_add(1);
+                    let fingerprint = Fingerprint::new(
+                        record.timestamp_ms,
+                        &record.key,
+                        &meta.original_headers,
+                        &record.payload,
+                    );
+                    // If there are two messages with this offset, the stream has only the later one.
                     self.dead_lettered
                         .entry(meta.group)
                         .or_default()
-                        .insert(meta.source_offset);
+                        .insert(meta.source_offset, fingerprint);
                 }
             }
         }
         Ok(())
     }
 
-    /// Whether `(group, source_offset)` is ALREADY in the durable DLQ: true when this EXACT source
-    /// offset is in the group's dead-lettered set. The engine calls this to make the move idempotent:
-    /// a redelivered-then-re-poisoned message already in the sink is committed-past WITHOUT a second
-    /// append. The check is EXACT membership, NOT `offset <= max` (#800): the ONLY legitimate
-    /// duplicate is the SAME source offset re-poisoned after a crash that fsynced the DLQ record but
+    /// Whether the message `source` of `group` is ALREADY in the durable DLQ: true when this EXACT source
+    /// offset is in the group's dead-lettered set, with this message. The engine calls this to make the
+    /// move idempotent: a redelivered-then-re-poisoned message already in the sink is committed-past
+    /// WITHOUT a second append. The check is EXACT membership, NOT `offset <= max` (#800): the ONLY
+    /// legitimate duplicate is the SAME message re-poisoned after a crash that fsynced the DLQ record but
     /// not the source cursor, so a lower offset never-yet-dead-lettered must return `false` even when
-    /// a HIGHER one is already recorded — otherwise it would be dropped from the sink entirely.
+    /// a HIGHER one is already recorded, and so must another message with the offset of one that a power
+    /// loss has taken from the stream. Otherwise it would be dropped from the sink entirely.
     #[must_use]
-    pub fn already_dead_lettered(&self, group: &str, source_offset: u64) -> bool {
+    pub fn already_dead_lettered(&self, group: &str, source: &OwnedRecord) -> bool {
         self.dead_lettered
             .get(group)
-            .is_some_and(|set| set.contains(&source_offset))
+            .and_then(|set| set.get(&source.offset.get()))
+            .is_some_and(|fingerprint| *fingerprint == Fingerprint::of(source))
     }
 
     /// Drops every dead-lettered source offset BELOW `committed` for `group` (#800): once the source
@@ -690,7 +732,6 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
         source: &OwnedRecord,
         headers: &[u8],
     ) -> Result<Offset, StorageError> {
-        let source_offset = source.offset.get();
         // Preserve HAS_KEY consistency: the codec derives the key flag from the key length and
         // overwrites it, so clear the original HAS_KEY bit and let the log re-derive it from the
         // (preserved) key. The other flags (e.g. COMPRESSED) are carried through unchanged.
@@ -709,7 +750,7 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
         self.dead_lettered
             .entry(group.to_string())
             .or_default()
-            .insert(source_offset);
+            .insert(source.offset.get(), Fingerprint::of(source));
         self.records = self.records.saturating_add(1);
         Ok(offset)
     }
@@ -728,7 +769,7 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
     pub fn highest_for_group(&self, group: &str) -> Option<u64> {
         self.dead_lettered
             .get(group)
-            .and_then(|set| set.iter().next_back().copied())
+            .and_then(|set| set.keys().next_back().copied())
     }
 
     /// Borrows the underlying DLQ log (for inspection and tests).
@@ -918,9 +959,10 @@ mod tests {
         let reopened = DlqSink::open(&fs, ManualClock::new(), config()).unwrap();
         assert_eq!(reopened.records(), 1);
         assert_eq!(reopened.highest_for_group("orders"), Some(7));
-        assert!(reopened.already_dead_lettered("orders", 7));
-        assert!(!reopened.already_dead_lettered("orders", 8));
-        assert!(!reopened.already_dead_lettered("other", 7));
+        assert!(reopened.already_dead_lettered("orders", &src));
+        let next = source_record(8, b"k", b"hdr", b"the-payload");
+        assert!(!reopened.already_dead_lettered("orders", &next));
+        assert!(!reopened.already_dead_lettered("other", &src));
 
         // The offline read path returns the original record verbatim plus the metadata.
         let entries = read_dlq_entries(&fs).unwrap();
@@ -963,7 +1005,8 @@ mod tests {
             let sink = DlqSink::open(&fs, ManualClock::new(), config).unwrap();
             assert_eq!(sink.records(), 11);
             for offset in 0..12 {
-                assert_eq!(sink.already_dead_lettered("orders", offset), offset != 1);
+                let source = source_record(offset, b"", b"", b"poison");
+                assert_eq!(sink.already_dead_lettered("orders", &source), offset != 1);
             }
         }
     }
@@ -1033,6 +1076,7 @@ mod tests {
         // one is still leased), so a high-water mark would drop the lower offset from the sink.
         let fs = InMemoryFs::new();
         let mut sink = DlqSink::open(&fs, ManualClock::new(), config()).unwrap();
+        let at = |offset| source_record(offset, b"", b"", b"p");
         // Dead-letter the HIGHER offset 5 first (the lower offset 2 is still leased upstream).
         sink.append_poison("a", &source_record(5, b"", b"", b"p"), 6)
             .unwrap();
@@ -1040,18 +1084,18 @@ mod tests {
             .unwrap();
         // The exact offset 5 is in the sink; the never-dead-lettered lower offset 2 is NOT (pre-#800
         // this returned `true` because 2 <= 5, silently suppressing offset 2's later append).
-        assert!(sink.already_dead_lettered("a", 5));
+        assert!(sink.already_dead_lettered("a", &at(5)));
         assert!(
-            !sink.already_dead_lettered("a", 2),
+            !sink.already_dead_lettered("a", &at(2)),
             "a lower never-dead-lettered offset is not suppressed by a higher recorded one"
         );
-        assert!(!sink.already_dead_lettered("a", 6));
-        assert!(!sink.already_dead_lettered("b", 4));
+        assert!(!sink.already_dead_lettered("a", &at(6)));
+        assert!(!sink.already_dead_lettered("b", &at(4)));
 
         // Now the lower offset 2 reaches dead-letter: it IS appended and becomes exact-present.
         sink.append_poison("a", &source_record(2, b"", b"", b"p"), 6)
             .unwrap();
-        assert!(sink.already_dead_lettered("a", 2));
+        assert!(sink.already_dead_lettered("a", &at(2)));
         assert_eq!(sink.records(), 3);
         assert_eq!(sink.highest_for_group("a"), Some(5));
 
@@ -1059,16 +1103,49 @@ mod tests {
         // committed past offsets < 3, only offset 5 remains tracked for "a".
         sink.prune_below("a", 3);
         assert!(
-            !sink.already_dead_lettered("a", 2),
+            !sink.already_dead_lettered("a", &at(2)),
             "2 pruned below the watermark"
         );
         assert!(
-            sink.already_dead_lettered("a", 5),
+            sink.already_dead_lettered("a", &at(5)),
             "5 is still ahead of the watermark"
         );
         // Pruning past everything drops the group entry entirely.
         sink.prune_below("a", 6);
         assert_eq!(sink.highest_for_group("a"), None);
+    }
+
+    /// After a power loss, a new message can get the offset of one that the stream has lost.
+    #[test]
+    fn another_message_at_the_same_offset_is_not_in_the_sink() {
+        let fs = InMemoryFs::new();
+        let mut sink = DlqSink::open(&fs, ManualClock::new(), config()).unwrap();
+        let lost = source_record(5, b"k", b"h", b"p");
+        sink.append_poison("orders", &lost, 6).unwrap();
+        let mut later = lost.clone();
+        later.timestamp_ms += 1;
+        // Each one is compared to the one before it, too. The last ones differ only in where a part ends.
+        let others = [
+            later,
+            source_record(5, b"", b"h", b"p"),
+            source_record(5, b"k", b"", b"p"),
+            source_record(5, b"k", b"h", b""),
+            source_record(5, b"kh", b"", b""),
+            source_record(5, b"k", b"", b"h"),
+        ];
+        let mut known = lost;
+        for (records, other) in (1..).zip(others) {
+            for sink in [
+                &sink,
+                &DlqSink::open(&fs, ManualClock::new(), config()).unwrap(),
+            ] {
+                assert_eq!(sink.records(), records);
+                assert!(sink.already_dead_lettered("orders", &known), "{known:?}");
+                assert!(!sink.already_dead_lettered("orders", &other), "{other:?}");
+            }
+            sink.append_poison("orders", &other, 6).unwrap();
+            known = other;
+        }
     }
 
     #[test]
@@ -1088,7 +1165,7 @@ mod tests {
         // leaving the durable record count and every other group intact.
         sink.forget_group("gone");
         assert_eq!(sink.highest_for_group("gone"), None);
-        assert!(!sink.already_dead_lettered("gone", 5));
+        assert!(!sink.already_dead_lettered("gone", &source_record(5, b"", b"", b"p")));
         assert_eq!(
             sink.highest_for_group("stays"),
             Some(3),

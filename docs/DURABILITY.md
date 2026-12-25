@@ -211,6 +211,16 @@ The precise ack timing and bound, per level:
   to rely on at all beyond a segment roll; the loss window is "since the last
   segment roll or clean shutdown", the largest of the four.
 
+A consumer gets a message as soon as it is visible, so with a relaxed level it can also
+confirm one that a power loss takes away. New messages get the offsets of the lost ones
+then. So the start corrects what is saved about those: a position is set back to the end of
+the log, delivery counts are removed, and a new message is dead-lettered even if a lost one
+with the same offset was. The group gets the new messages, and the log has a warning with
+its old position and the new end. The broker does not know a position that a consumer keeps
+itself. Such a consumer should ask for the end of the stream when it connects, and go on
+from there if its own position is beyond it. Once enough new messages have come, it cannot
+notice any more that it has missed some.
+
 Two honesty notes on the naming. First, the #50 "batch" level is NOT a fifth row:
 it is the `sync` level WITH group commit on, which is what IronBus already does,
 so it collapses into the safe `sync` row. Second, the README spells the
