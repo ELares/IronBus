@@ -1,6 +1,6 @@
 name: Rolling release
 
-# Publish a calendar-versioned GitHub Release on EVERY push to main, so installing IronBus on an
+# Publish a calendar-versioned GitHub Release once CI has passed on main, so installing IronBus on an
 # edge device is "grab the latest release" (or run `scripts/install.sh`, which auto-detects the arch
 # and pulls the latest release). This is the CONTINUOUS channel; the formal `v*` channel
 # (`release.yml`) keeps the .deb + container + changelog gate. See docs/DISTRIBUTION.md.
@@ -16,18 +16,25 @@ name: Rolling release
 # The version is `YYMM.1DD.1{Build}` (e.g. 2026-07-08 build 3 -> `2607.108.13`): UTC 2-digit
 # year+month, then `1`+day, then `1`+per-day build number. The `1` prefixes keep every component
 # leading-zero-free, so the string is VALID SEMVER and monotonically increasing over time while still
-# reading as a calendar version. The first push of a day is `.11`, the next `.12`, the next day resets. The release is a NORMAL release (not a prerelease, not a
+# reading as a calendar version. The first build of a day is `.11`, the next `.12`, the next day resets. The release is a NORMAL release (not a prerelease, not a
 # draft), so GitHub's `releases/latest` points at the newest rolling build and the installer's
 # default-latest works. Skip a build by putting `[skip release]` in the head commit message.
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
-# Serialize close-together pushes so two builds never collide on the per-day build number (a NORMAL
-# release tag is unique; without this, two near-simultaneous pushes could both compute the same N).
+# Serialize close-together runs so two builds never collide on the per-day build number (a NORMAL
+# release tag is unique; without this, two near-simultaneous runs could both compute the same N).
+# Only one run can wait, and a newer one replaces it. So a run that releases nothing, because CI failed
+# or ran for a pull request, stays out of that queue.
 concurrency:
-  group: rolling-release
+  group: >-
+    ${{ (github.event_name == 'workflow_dispatch' ||
+    (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    && 'rolling-release' || github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -45,13 +52,28 @@ env:
 jobs:
   version:
     name: compute calendar version
-    # The workflow_dispatch path always runs; a push runs unless the head commit says skip.
-    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip release]') }}
+    # CI also completes for pull requests, and the branch of a fork may be called main: only a push to
+    # this repository counts. `github.sha` is the tip of main, which is what the jobs below build and what
+    # the provenance names. If that is no longer the commit that CI tested, its own CI run releases it.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_sha == github.sha &&
+      !contains(github.event.workflow_run.head_commit.message, '[skip release]'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # look up the CI run
     outputs:
       version: ${{ steps.compute.outputs.version }}
     steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: require that CI passed (a manual run has not waited for it)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/require-ci-passed.sh
       - id: compute
         name: compute YYMM.1DD.1{Build}
         env:

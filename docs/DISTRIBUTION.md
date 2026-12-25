@@ -13,7 +13,7 @@ only the packaging. There are four channels, each fail-closed verified before it
 
 There are two release CHANNELS the GitHub Releases come from:
 
-- A **rolling, calendar-versioned** release published AUTOMATICALLY on EVERY push to main
+- A **rolling, calendar-versioned** release published AUTOMATICALLY once CI has passed on main
   (`.github/workflows/rolling-release.yml`), versioned `YYMM.1DD.1{Build}` (the UTC date plus a per-day
   build number). Each rolling build ships the three static musl binaries, their per-binary
   `.sha256`, a consolidated `SHA256SUMS`, and a keyless Sigstore build-provenance attestation. It is
@@ -252,8 +252,8 @@ docker run --rm \
 
 ### Published image: `ghcr.io/elares/ironbus` (#334)
 
-The image IS published to GitHub Container Registry. **Every rolling build** (every push to main,
-`.github/workflows/rolling-release.yml`) builds the distroless image FROM the three already-verified
+The image IS published to GitHub Container Registry. **Every rolling build**
+(`.github/workflows/rolling-release.yml`) builds the distroless image FROM the three already-verified
 release binaries (no recompile) and pushes a `linux/amd64` + `linux/arm64` + `linux/arm/v7`
 multi-arch manifest to `ghcr.io/elares/ironbus`, tagged with the calendar version AND `:latest`:
 
@@ -311,8 +311,8 @@ installer, the `.deb`, and the container all consume. The installer auto-detects
 picks the matching asset. Verify integrity with `sha256sum -c SHA256SUMS` and provenance with
 `gh attestation verify <binary> --repo ELares/IronBus`.
 
-These releases come from the two channels above: the **rolling** channel (automatic on every main
-push, `YYMM.1DD.1{Build}`, the three binaries + `SHA256SUMS` + provenance) and the **formal** `v*` channel
+These releases come from the two channels above: the **rolling** channel (automatic once CI has passed
+on main, `YYMM.1DD.1{Build}`, the three binaries + `SHA256SUMS` + provenance) and the **formal** `v*` channel
 (which additionally attaches the cargo-auditable and CycloneDX SBOMs, the `.deb` packages, and rides
 the changelog gate). The `curl | sh` installer and the `releases/latest` default both resolve to the
 newest rolling build. Details in [RELEASING.md](../RELEASING.md#what-the-release-produces).
