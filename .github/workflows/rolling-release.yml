@@ -70,7 +70,10 @@ jobs:
       version: ${{ steps.compute.outputs.version }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      # The other runs start because CI has passed. They must not look it up, since GitHub's list of runs can be
+      # some seconds behind the event that started them.
       - name: require that CI passed (a manual run has not waited for it)
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: sh scripts/ci/require-ci-passed.sh

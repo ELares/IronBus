@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Fails unless CI has passed for the checked-out commit on main. Both release workflows run this first,
-# so that nothing is published from a commit that does not build or whose tests fail.
+# Fails unless CI has passed for the checked-out commit on main. Releases that CI has not started itself run
+# this first, so that nothing is published from a commit that does not build or whose tests fail.
 #
 # Usage, in a workflow with `actions: read` and the environment variable GH_TOKEN:
 #   scripts/ci/require-ci-passed.sh
