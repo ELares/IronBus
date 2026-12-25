@@ -318,6 +318,7 @@ where
         segment_id: fresh_id,
         last_seq,
         record_count: u32::try_from(survivors.keep.len()).map_err(|_| StorageError::SegmentFull)?,
+        damaged_records: 0,
     };
     let meta = CompactionMeta {
         covered_base_offset: survivors.covered_base_offset,
@@ -518,7 +519,8 @@ where
     // Sort by base offset and take the LOWEST run of up to `max_source_segments` that is
     // offset-CONTIGUOUS (each segment's base equals the previous segment's end). Stop the run at the
     // first gap (e.g. a compacted segment occupies that covered range) so the source set is always a
-    // contiguous run of whole segments.
+    // contiguous run of whole segments. A lone segment in front of a gap is passed over, or nothing behind
+    // it would ever be compacted.
     candidates.sort_by_key(|c| c.base_offset);
     let mut run: Vec<u64> = Vec::new();
     let mut expected_base = candidates[0].base_offset;
@@ -527,7 +529,10 @@ where
             break;
         }
         if c.base_offset != expected_base {
-            break; // a gap in the covered chain ends the adjacent run
+            if run.len() >= 2 {
+                break;
+            }
+            run.clear();
         }
         run.push(c.id);
         expected_base = c.end_offset;
@@ -580,7 +585,8 @@ pub fn directory_has_compacted_segment<F: Filesystem>(fs: &F) -> Result<bool, St
 mod tests {
     use super::*;
     use crate::fs::InMemoryFs;
-    use crate::log::{Append, Log, LogConfig};
+    use crate::io::RandomAccessFile;
+    use crate::log::{Append, DamagedSegments, Log, LogConfig};
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::RecordFlags;
 
@@ -848,6 +854,23 @@ mod tests {
             aged.keep.iter().all(|r| r.key.as_ref() != b"k"),
             "aged-out tombstone reclaims the key"
         );
+    }
+
+    /// A damaged segment stays as it is, but it must not keep the ones behind it from being compacted.
+    #[test]
+    fn segments_behind_a_damaged_one_are_compacted() {
+        let (log, sources) = keyed_log();
+        let fs = log.into_filesystem();
+        let file = fs.open(&segment_file_name(1)).unwrap();
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, 64 + 45).unwrap();
+        file.write_all_at(&[byte[0] ^ 1], 64 + 45).unwrap();
+
+        let config = small_config().with_damaged_segments(DamagedSegments::Accept);
+        let mut log = Log::open(fs, ManualClock::new(), config).unwrap();
+        assert_eq!(log.loss_report().total_records_lost_estimate(), 1);
+        let outcome = log.maybe_compact(&CompactionConfig::enabled()).unwrap();
+        assert_eq!(outcome.source_segments, sources.len() as u64 - 2);
     }
 
     #[test]

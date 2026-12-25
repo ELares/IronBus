@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Messages that go bad on the disk while the broker runs. Nobody can receive them any more. A consumer
-//! group is moved past them, and its consumer is told which ones it misses. Every other message still
-//! arrives, whichever way it is consumed.
+//! Messages that go bad on the disk. Nobody can receive them any more. A consumer group is moved past them,
+//! and its consumer is told which ones it misses. Every other message still arrives, whichever way it is
+//! consumed, and also after a restart that gives the damaged ones up.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,7 +19,8 @@ use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fault::FaultFs;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
-use ironbus_storage::log::{Append, LogConfig};
+use ironbus_storage::log::{Append, DamagedSegments, LogConfig};
+use ironbus_storage::segment::StorageError;
 use ironbus_storage::shared_wal::StorageMode;
 use ironbus_storage::sim::SplitMix64;
 
@@ -125,18 +126,28 @@ fn key(number: u64) -> [u8; 1] {
     [b'a' + u8::try_from(number * number % 5).unwrap()]
 }
 
+fn message<'a>(number: u64, key: &'a [u8], payload: &'a [u8]) -> Append<'a> {
+    Append {
+        timestamp_ms: number,
+        flags: RecordFlags::EMPTY,
+        key,
+        headers: b"",
+        payload,
+    }
+}
+
 /// Whether the filter of the filtered routes lets a message through.
 fn wanted(number: u64) -> bool {
     number * number % 7 < 4
 }
 
-/// The files with messages, wherever they are on the disk.
-fn segments(disk: &InMemoryFs) -> Vec<<InMemoryFs as Filesystem>::File> {
+/// The files with messages, wherever they are on the disk, and whether the broker is done with writing them.
+fn segments(disk: &InMemoryFs) -> Vec<(<InMemoryFs as Filesystem>::File, bool)> {
     let mut found = Vec::new();
-    for name in disk.list().unwrap() {
-        if name.starts_with("seg-") {
-            found.push(disk.open(&name).unwrap());
-        }
+    let mut names = disk.list().unwrap();
+    names.retain(|name| name.starts_with("seg-"));
+    for name in &names {
+        found.push((disk.open(name).unwrap(), Some(name) != names.last()));
     }
     for name in disk.list_subdirs().unwrap() {
         found.extend(segments(&disk.subdir(&name).unwrap()));
@@ -144,19 +155,24 @@ fn segments(disk: &InMemoryFs) -> Vec<<InMemoryFs as Filesystem>::File> {
     found
 }
 
-/// Flips a bit of the byte that lies `at` bytes behind the start of `text` on the disk.
-fn flip(disk: &InMemoryFs, text: &[u8], at: i64, bit: u64) {
-    for file in segments(disk) {
-        let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
-        file.read_exact_at(&mut bytes, 0).unwrap();
+/// The file that holds `text`, the place of `text` in it, and whether the broker is done with writing it.
+fn find(disk: &InMemoryFs, text: &[u8]) -> (<InMemoryFs as Filesystem>::File, usize, bool) {
+    for (file, finished) in segments(disk) {
+        let bytes = file.snapshot();
         if let Some(start) = bytes.windows(text.len()).position(|part| part == text) {
-            let at = usize::try_from(i64::try_from(start).unwrap() + at).unwrap();
-            let flipped = [bytes[at] ^ (1 << bit)];
-            file.write_all_at(&flipped, at as u64).unwrap();
-            return;
+            return (file, start, finished);
         }
     }
     panic!("{:?} is not on the disk", String::from_utf8_lossy(text));
+}
+
+/// Flips a bit of the byte that lies `at` bytes behind the start of `text` on the disk.
+fn flip(disk: &InMemoryFs, text: &[u8], at: i64, bit: u64) {
+    let (file, start, _) = find(disk, text);
+    let at = u64::try_from(i64::try_from(start).unwrap() + at).unwrap();
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, at).unwrap();
+    file.write_all_at(&[byte[0] ^ (1 << bit)], at).unwrap();
 }
 
 /// What became of a message.
@@ -190,11 +206,22 @@ impl Broker<InMemoryFs> {
 
 impl<F: Filesystem + Clone> Broker<F> {
     fn on(fs: F, disk: InMemoryFs, route: Route) -> Broker<F> {
+        Broker::open(fs, disk, route, DamagedSegments::Refuse).unwrap()
+    }
+
+    fn open(
+        fs: F,
+        disk: InMemoryFs,
+        route: Route,
+        damaged_segments: DamagedSegments,
+    ) -> Result<Broker<F>, EngineError> {
         let mode = match route {
             Route::Shared | Route::SharedByKey => StorageMode::SharedWal,
             _ => StorageMode::PerStreamLogs,
         };
-        let mut engine = Engine::open(fs, ManualClock::new(), config(mode)).unwrap();
+        let mut config = config(mode);
+        config.log.damaged_segments = damaged_segments;
+        let mut engine = Engine::open(fs, ManualClock::new(), config)?;
         let by_key = KeyOrdering::KeyShared;
         let members = (0..3).map(MemberId::new);
         match route {
@@ -233,26 +260,20 @@ impl<F: Filesystem + Clone> Broker<F> {
                 engine.declare_priority_stream(STREAM, 2).unwrap();
             }
         }
-        Broker {
+        Ok(Broker {
             engine,
             disk,
             route,
             now: 0,
             messages: BTreeMap::new(),
             damaged: BTreeSet::new(),
-        }
+        })
     }
 
     fn produce(&mut self) {
         let number = self.messages.len() as u64;
         let (key, payload) = (key(number), payload(number));
-        let message = Append {
-            timestamp_ms: number,
-            flags: RecordFlags::EMPTY,
-            key: &key,
-            headers: b"",
-            payload: &payload,
-        };
+        let message = message(number, &key, &payload);
         let subject: &[u8] = if wanted(number) {
             b"keep.it"
         } else {
@@ -467,6 +488,170 @@ fn every_message_arrives_or_is_reported_as_lost() {
             let lost = broker.with_fate(Fate::Lost).len() as u64;
             assert_eq!(broker.engine.counters().damage_skipped_records, lost);
         }
+    }
+}
+
+/// The broker does not start with new damage in a finished file unless it is told to give it up. Then it goes on
+/// where it stopped, as if the messages had gone bad while it was running.
+#[test]
+fn a_restart_gives_up_nothing_but_the_damaged_messages() {
+    for route in ROUTES {
+        for seed in 0..20 {
+            let mut random = SplitMix64::new(seed);
+            let mut broker = Broker::new(route);
+            for _ in 0..60 {
+                broker.produce();
+            }
+            for _ in 0..random.below(30) {
+                let polled = broker.poll(u32::try_from(random.below(3)).unwrap());
+                if let Some(token) = broker.note(polled.unwrap()) {
+                    if random.below(5) > 0 {
+                        assert_eq!(broker.ack(&token), AckResult::Acked);
+                        broker.settle(token.offset.get(), Fate::Acked);
+                    }
+                }
+            }
+            broker.engine.checkpoint_all_groups().unwrap();
+            let offsets: Vec<u64> = broker.messages.keys().copied().collect();
+            for _ in 0..=random.below(4) {
+                let offset = offsets[usize::try_from(random.below(60)).unwrap()];
+                let message = payload(broker.messages[&offset].0);
+                // What a restart does about damage in the file that is written to is another matter.
+                if find(&broker.disk, &message).2 {
+                    broker.damage(offset, 2);
+                }
+            }
+
+            let waiting = broker.with_fate(Fate::Waiting);
+            let (mut messages, damaged) = (broker.messages, broker.damaged);
+            // The broker may forget that a message was acked, and deliver it again.
+            for message in messages.values_mut() {
+                message.1 = Fate::Waiting;
+            }
+            let disk = broker.disk;
+            let refused = |setting| {
+                let opened = Broker::open(disk.clone(), disk.clone(), route, setting);
+                matches!(
+                    opened.err(),
+                    Some(EngineError::Storage(StorageError::Damaged(_)))
+                )
+            };
+            assert_eq!(refused(DamagedSegments::Refuse), !damaged.is_empty());
+            if matches!(route, Route::Shared | Route::SharedByKey) {
+                assert_eq!(refused(DamagedSegments::Accept), !damaged.is_empty());
+                continue;
+            }
+            for setting in [DamagedSegments::Accept, DamagedSegments::Refuse] {
+                let mut broker = Broker::open(disk.clone(), disk.clone(), route, setting).unwrap();
+                broker.messages.clone_from(&messages);
+                broker.damaged.clone_from(&damaged);
+                if (route, setting) == (Route::Default, DamagedSegments::Accept) {
+                    let counters = broker.engine.counters();
+                    assert_eq!(counters.records_skipped, damaged.len() as u64);
+                    let end = damaged.last().map_or(0, |last| last + 1);
+                    assert_eq!(counters.last_skip_offset, end);
+                }
+                broker.drain();
+                let left = broker.with_fate(Fate::Waiting);
+                assert!(
+                    waiting.iter().all(|offset| !left.contains(offset)),
+                    "{route:?}, seed {seed}: {left:?} of {waiting:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Dead letters and prepared transactions are in logs of their own, which follow the same setting.
+#[test]
+fn a_damaged_dead_letter_or_transaction_costs_nothing_but_itself() {
+    for log in ["dlq", "txn"] {
+        let disk = InMemoryFs::new();
+        let mut config = config(StorageMode::PerStreamLogs);
+        config.delivery = DeliveryConfig::new(1, false, vec![]).unwrap();
+        let mut engine = Engine::open(disk.clone(), ManualClock::new(), config.clone()).unwrap();
+        for number in 0..20u64 {
+            let payload = payload(number);
+            let message = message(number, b"", &payload);
+            if log == "txn" {
+                let id = number.to_le_bytes();
+                engine.txn_prepare(&id, STREAM, &message, b"").unwrap();
+                continue;
+            }
+            // Nobody acks it, so instead of being delivered again it becomes a dead letter.
+            engine.produce(&message).unwrap();
+            let now = 2 * number * VISIBILITY_NANOS;
+            let polled = engine.poll_in(GROUP, now).unwrap();
+            assert!(matches!(polled, Poll::Message(_)), "{polled:?}");
+            let polled = engine.poll_in(GROUP, now + VISIBILITY_NANOS).unwrap();
+            assert!(matches!(polled, Poll::Parked { .. }), "{polled:?}");
+        }
+        drop(engine);
+        flip(&disk.subdir(log).unwrap(), &payload(4), 3, 0);
+
+        let (refuse, accept) = (DamagedSegments::Refuse, DamagedSegments::Accept);
+        for (setting, starts) in [(refuse, false), (accept, true), (refuse, true)] {
+            config.log.damaged_segments = setting;
+            match Engine::open(disk.clone(), ManualClock::new(), config.clone()) {
+                Ok(engine) => {
+                    assert!(starts, "{log}");
+                    let transactions = engine.txn_prepared_count() as u64;
+                    assert_eq!(engine.dlq_records() + transactions, 19, "{log}");
+                }
+                Err(EngineError::Storage(StorageError::Damaged(_))) => assert!(!starts, "{log}"),
+                Err(e) => panic!("{log}: {e}"),
+            }
+        }
+    }
+}
+
+/// A broker that may only keep one named stream open closes the others, and opens them again when they are used.
+/// If that is refused, the other streams go on.
+#[test]
+fn a_closed_stream_with_damage_is_refused_by_itself() {
+    for setting in [DamagedSegments::Refuse, DamagedSegments::Accept] {
+        let disk = InMemoryFs::new();
+        let mut config = config(StorageMode::PerStreamLogs);
+        config.max_open_streams = 1;
+        config.log.damaged_segments = setting;
+        let mut engine = Engine::open(disk.clone(), ManualClock::new(), config).unwrap();
+        let produce = |engine: &mut Engine<_, _>, stream: &str, number| {
+            engine.produce_in_stream(stream, &message(number, b"", &payload(number)))
+        };
+        for number in 0..40 {
+            produce(&mut engine, STREAM, number).unwrap();
+        }
+        produce(&mut engine, "other", 100).unwrap();
+        flip(&disk, &payload(8), 3, 0);
+
+        let (mut arrived, mut lost) = (Vec::new(), Vec::new());
+        for _ in 0..41 {
+            match engine.poll_in_stream(STREAM, GROUP, 0) {
+                Ok(Poll::Message(delivery)) => {
+                    engine.ack_in_stream(STREAM, GROUP, &delivery.token);
+                    arrived.push(delivery.offset.get());
+                }
+                Ok(Poll::Damaged(gap)) => lost.push((gap.from.get(), gap.to.get())),
+                Ok(Poll::Idle) => {}
+                Err(EngineError::Storage(StorageError::Damaged(range))) => {
+                    assert_eq!((range.from, range.to), (8, 9));
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+        if setting == DamagedSegments::Refuse {
+            assert_eq!((arrived, lost), (vec![], vec![]));
+            assert!(produce(&mut engine, STREAM, 40).is_err());
+        } else {
+            assert!(arrived
+                .into_iter()
+                .eq((0..40).filter(|&offset| offset != 8)));
+            assert_eq!(lost, [(8, 9)]);
+            assert_eq!(produce(&mut engine, STREAM, 40).unwrap().get(), 40);
+        }
+        assert_eq!(produce(&mut engine, "other", 101).unwrap().get(), 1);
+        let polled = engine.poll_in_stream("other", GROUP, 0).unwrap();
+        assert!(matches!(polled, Poll::Message(_)), "{polled:?}");
     }
 }
 
@@ -712,14 +897,9 @@ fn streaming_broker(stream: &str) -> (Engine<InMemoryFs, ManualClock>, InMemoryF
 }
 
 fn produce(engine: &mut Engine<InMemoryFs, ManualClock>, stream: &str, number: u64) {
-    let message = Append {
-        timestamp_ms: number,
-        flags: RecordFlags::EMPTY,
-        key: b"",
-        headers: b"",
-        payload: &payload(number),
-    };
-    engine.produce_in_stream(stream, &message).unwrap();
+    engine
+        .produce_in_stream(stream, &message(number, b"", &payload(number)))
+        .unwrap();
 }
 
 /// Fetches from `start` on, checks what comes back, and returns the notice, how many messages followed it,

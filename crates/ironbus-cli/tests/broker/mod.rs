@@ -21,6 +21,34 @@ pub struct Broker {
     pub log: Receiver<String>,
 }
 
+fn serve(data_dir: &Path, extra: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ironbus"));
+    command
+        .args(["serve", "--addr", "127.0.0.1:0", "--data-dir"])
+        .arg(data_dir)
+        .args(extra)
+        .env_remove("IRONBUS_LOG_LEVEL")
+        .env_remove("IRONBUS_DAMAGED_SEGMENTS");
+    command
+}
+
+/// Starts a broker that must give up at once, and returns what it says on standard error.
+pub fn refused(data_dir: &Path, extra: &[&str]) -> String {
+    let mut process = serve(data_dir, extra)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while process.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = process.kill();
+    let output = process.wait_with_output().unwrap();
+    assert!(output.status.code().is_some_and(|code| code != 0));
+    String::from_utf8(output.stderr).unwrap()
+}
+
 impl Broker {
     pub fn start(data_dir: &Path, extra: &[&str]) -> Broker {
         Broker::start_with_output(Stdio::piped(), Stdio::piped(), data_dir, extra)
@@ -32,11 +60,7 @@ impl Broker {
         data_dir: &Path,
         extra: &[&str],
     ) -> Broker {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_ironbus"))
-            .args(["serve", "--addr", "127.0.0.1:0", "--data-dir"])
-            .arg(data_dir)
-            .args(extra)
-            .env_remove("IRONBUS_LOG_LEVEL")
+        let mut process = serve(data_dir, extra)
             .stdout(stdout)
             .stderr(stderr)
             .spawn()

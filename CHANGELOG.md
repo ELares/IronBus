@@ -12,6 +12,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 ### Added
 
 - `ironbus_damage_skips_total` and `ironbus_damage_skipped_records_total` count damaged messages that consumers were moved past, and the alert `IronbusDamagedMessages` watches them (#1074).
+- `serve --damaged-segments accept` (also `IRONBUS_DAMAGED_SEGMENTS`, and `damaged_segments` under `[storage]` in the config file) starts a broker although messages in a finished segment are damaged. It gives those up, reports them, copies their bytes to `quarantine/`, and keeps all others, where one damaged bit used to keep the broker from starting until a backup was restored. The default, `refuse`, still does not start (refs #1133).
 - `serve --log-level` (also `IRONBUS_LOG_LEVEL`, and `log_level` under `[observability]` in the config file, which SIGHUP applies to a running broker) (refs #1074).
 - The broker logs why it stopped writing, what it dropped during recovery, messages it deleted before they were read, and refused messages. `/readyz` gives the reason for a frozen writer (refs #1074).
 - Opt-in `dump --json --digests` reports SHA-256 of record keys and decoded payloads for offline recovery reconciliation. It preserves default output, refuses decode failures or record loss, and does not print message contents (refs #1207).
@@ -31,6 +32,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 
 ### Changed
 - The broker's log goes to standard error, at `info` and above. It went to standard output, at every level (refs #1074).
+- A broker that does not start because messages are damaged says which ones, where they are, and what to do about them, instead of `predecessor segment 0 is not sealed`. A damaged segment footer no longer keeps it from starting, because it costs no message: the broker writes it again (refs #1133).
 - Partition-addressed ack checkpoints are now interval-gated (#545, V2-M3): `ack_partition` no longer reopens + fsyncs the partition cursor checkpoint on EVERY ack; it writes on the same `checkpoint_interval` cadence as the default stream's and named streams' cursors (plus the unchanged clean-shutdown flush), so per-message ack stays O(1) with no per-ack fsync. At-least-once contract unchanged: a hard crash redelivers at most ~`checkpoint_interval` already-acked messages per partition group (previously 0 for partitions; the default/named cursors already had exactly this contract).
 - Rolling-release calendar version format changed from `YYYY.MMDD.N` to `YYMM.1DD.1{Build}` (e.g. `2607.108.13` for 2026-07-08 build 3). The `1` prefixes on the day and build keep every component leading-zero-free, so the version is now valid SemVer and monotonically increasing, while still reading as a calendar version. Only the rolling (continuous) channel is affected; the formal `v*` semver channel and the internal crate version are unchanged.
 - CI and release builds use one exact Rust release, named by `RUST_STABLE` in every workflow, instead of whatever stable is newest that day. A new Rust release had turned every CI lane red with no change in this repository (refs #142).

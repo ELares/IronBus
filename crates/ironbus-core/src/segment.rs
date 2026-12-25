@@ -40,6 +40,9 @@ pub struct SegmentFooter {
     pub last_seq: Seq,
     /// Number of records in the sealed segment.
     pub record_count: u32,
+    /// How many of them were damaged when the footer was written, and were given up: recovery reported them
+    /// as lost. Zero in any other segment.
+    pub damaged_records: u32,
 }
 
 /// An error decoding a segment header or footer.
@@ -254,6 +257,8 @@ impl SegmentFooter {
         f[foff::LAST_SEQ..foff::LAST_SEQ + 8].copy_from_slice(&self.last_seq.get().to_le_bytes());
         f[foff::RECORD_COUNT..foff::RECORD_COUNT + 4]
             .copy_from_slice(&self.record_count.to_le_bytes());
+        f[foff::DAMAGED_RECORDS..foff::DAMAGED_RECORDS + 4]
+            .copy_from_slice(&self.damaged_records.to_le_bytes());
         let crc = crc32c::crc32c(&f[SEGMENT_FOOTER_CRC_RANGE]);
         f[foff::FOOTER_CRC..foff::FOOTER_CRC + 4].copy_from_slice(&crc.to_le_bytes());
         f
@@ -290,6 +295,7 @@ impl SegmentFooter {
             segment_id: read_u64(bytes, foff::SEGMENT_ID),
             last_seq: Seq::new(read_u64(bytes, foff::LAST_SEQ)),
             record_count: read_u32(bytes, foff::RECORD_COUNT),
+            damaged_records: read_u32(bytes, foff::DAMAGED_RECORDS),
         })
     }
 }
@@ -398,10 +404,28 @@ mod tests {
             segment_id: 9,
             last_seq: Seq::new(141),
             record_count: 42,
+            damaged_records: 5,
         };
         let bytes = f.encode();
         assert_eq!(bytes.len(), SEGMENT_FOOTER_LEN);
         assert_eq!(SegmentFooter::decode(&bytes).unwrap(), f);
+    }
+
+    /// Versions without `damaged_records` wrote zeros there and never looked at them, so both read the
+    /// footers of the other.
+    #[test]
+    fn the_footer_of_an_intact_segment_is_the_one_that_older_versions_write() {
+        let f = SegmentFooter {
+            segment_id: 9,
+            last_seq: Seq::new(141),
+            record_count: 42,
+            damaged_records: 0,
+        };
+        let mut older = vec![0, 0, 1, 1, 9, 0, 0, 0, 0, 0, 0, 0];
+        older.extend([141, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0]);
+        older[..2].copy_from_slice(&SEGMENT_FOOTER_MAGIC.to_le_bytes());
+        older.extend(crc32c::crc32c(&older).to_le_bytes());
+        assert_eq!(f.encode()[..], older[..]);
     }
 
     #[test]
@@ -446,6 +470,7 @@ mod tests {
             segment_id: 1,
             last_seq: Seq::new(1),
             record_count: 1,
+            damaged_records: 0,
         };
         let mut b = f.encode();
         b[foff::RECORD_COUNT] ^= 0x01;
@@ -463,6 +488,7 @@ mod tests {
             segment_id: 0,
             last_seq: Seq::new(0),
             record_count: 0,
+            damaged_records: 0,
         }
         .encode();
         assert_eq!(
@@ -608,6 +634,7 @@ mod tests {
             segment_id: 50,
             last_seq: Seq::new(42),
             record_count: 3,
+            damaged_records: 1,
         };
         let v1 = f.encode();
         let v2 = f.encode_v2();
@@ -660,14 +687,14 @@ mod proptests {
         }
 
         #[test]
-        fn footer_roundtrip(id in any::<u64>(), ls in any::<u64>(), rc in any::<u32>()) {
-            let f = SegmentFooter { segment_id: id, last_seq: Seq::new(ls), record_count: rc };
+        fn footer_roundtrip(id in any::<u64>(), ls in any::<u64>(), rc in any::<u32>(), dr in any::<u32>()) {
+            let f = SegmentFooter { segment_id: id, last_seq: Seq::new(ls), record_count: rc, damaged_records: dr };
             prop_assert_eq!(SegmentFooter::decode(&f.encode()).unwrap(), f);
         }
 
         #[test]
         fn footer_bit_flip_always_rejected(id in any::<u64>(), idx in any::<prop::sample::Index>(), bit in 0u8..8) {
-            let f = SegmentFooter { segment_id: id, last_seq: Seq::new(7), record_count: 3 };
+            let f = SegmentFooter { segment_id: id, last_seq: Seq::new(7), record_count: 3, damaged_records: 0 };
             let mut b = f.encode();
             let i = idx.index(b.len());
             b[i] ^= 1u8 << bit;

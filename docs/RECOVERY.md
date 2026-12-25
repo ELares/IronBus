@@ -37,6 +37,10 @@ later record.
 > never scans forward looking for the next valid magic, never resyncs onto a
 > later frame, and never resurrects bytes past the first bad frame.
 
+This is about the ACTIVE segment, the only one that a crash can cut off. If a
+finished segment is damaged, the broker does not start unless it is told to give
+the damaged records up, and then it keeps all others (section 3.6).
+
 This is the safe choice for an edge log whose records are tiny and whose
 on-device flash fails in contiguous spans. The draft "find the next valid record
 boundary and resume" mechanism is intentionally absent (section 5): under the #5
@@ -49,8 +53,8 @@ tests:
 1. A torn or unsynced tail (the common power-loss case) is TRUNCATED to the last
    intact record and is NOT counted as data loss (it was never acked data).
 2. A mid-log corrupt frame STOPS the prefix at that frame and drops the rest of
-   the segment as one reported corruption loss event that DOES count as data
-   loss.
+   the active segment as one reported corruption loss event that DOES count as
+   data loss.
 3. A checksum-valid frame whose sequence is out of order is a HARD, fail-closed
    error (`RecoveredSequenceMismatch`), never silently accepted and never
    truncated past.
@@ -79,7 +83,8 @@ only what the bytes themselves prove.
   recovered records. A footer that disagrees with the body (a torn sealed tail,
   or 32 trailing bytes that merely look like a footer, coincidentally or forged
   through record payload) is NOT trusted, and the segment is recovered as
-  unsealed. Only a body-consistent footer that names a DIFFERENT `segment_id` is
+  unsealed, or as a damaged one if there is a later segment (section 3.6). Only a
+  body-consistent footer that names a DIFFERENT `segment_id` is
   a hard error (a recycled or mixed-up file). See `SegmentReader::scan` /
   `scan_recovery`, tests `footer_disagreeing_with_body_is_not_trusted`,
   `footer_overlapping_record_data_is_not_trusted`,
@@ -150,9 +155,9 @@ intact record. Two outcomes end the walk:
 
 - **Mid-log corruption (data loss, bounded and reported).** A frame's structure
   is intact enough to read but its checksum or sentinel fails (a flipped header
-  byte, a flipped body byte, a bad length sentinel, a bad xxh3). Recovery STOPS
-  at that frame and drops the entire span `[bad_frame_start, EOF)` of the segment
-  as ONE typed loss event that DOES count as data loss. It does NOT scan forward
+  byte, a flipped body byte, a bad length sentinel, a bad xxh3). In the active
+  segment, recovery STOPS at that frame and drops the entire span
+  `[bad_frame_start, EOF)` as ONE typed loss event that DOES count as data loss. It does NOT scan forward
   for a later valid frame and does NOT resume mid-segment (section 5).
 
 Either way, the dropped span is recorded as a structured `LossEvent` (segment id,
@@ -225,7 +230,8 @@ One row per recovery situation, mapping the observable on-disk condition to the
 single action recovery takes, the resulting `LossReport` reason code (or none),
 whether the span counts as DATA loss, and the owning code symbol or test. The
 predicate (section 1.2) is the same for every row; the rows differ only in WHICH
-clause failed and WHERE.
+clause failed and WHERE. Rows 3 to 12, 15 and 17 are about the active segment. In a
+finished one all of these are damage, which is row 18.
 
 | # | Observable condition | Action | Reason code | Data loss? | Owning code symbol / test |
 |---|---|---|---|---|---|
@@ -246,7 +252,9 @@ clause failed and WHERE.
 | 15 | Valid frame whose `seq != base_seq + index` mid-log (recycled / mixed-up frame) | Fail the whole recovery closed; never accepted, never truncated past | none (hard `StorageError`) | n/a (open fails) | `scan_body_streaming` seq check -> `RecoveredSequenceMismatch`; `scan_recovery_reports_a_recycled_frame_with_a_bad_seq`, `recycled_frame_with_a_stale_sequence` |
 | 16 | Body-consistent footer that names a DIFFERENT `segment_id` | Fail closed (recycled / mixed file) | none (typed `FooterSegmentMismatch`) | n/a (open fails) | `scan_recovery` footer branch; `footer_from_wrong_segment_is_rejected`, `footer_header_segment_id_mismatch` |
 | 17 | Footer present but disagrees with the body (lying count, overlapping record data, or torn footer CRC) | Distrust the seal; recover the valid prefix as UNSEALED | `TornTail` only if trailing non-record bytes remain, else none | no | `scan_recovery` candidate rejection; `footer_disagreeing_with_body_is_not_trusted`, `footer_overlapping_record_data_is_not_trusted`, `corrupt_footer_crc_still_recovers_records`, `truncated_footer_recovers_records_unsealed` |
-| 18 | Non-final segment in the chain is unsealed (two appendable segments) | Fail closed | none (typed `UnsealedPredecessor`) | n/a (open fails) | `scan_recover_chain`; `unsealed_non_final_predecessor` |
+| 18 | Records in a non-final segment are damaged, or missing at its end | Fail closed (typed `Damaged`) and change nothing or, with `--damaged-segments accept`, give up the damaged records only (section 3.6) | the reason of rows 3 to 12, or `SequenceGap` | yes | `scan_ordinary`, `settle_losses`; `damaged_reads.rs` `restart::*` |
+| 18a | The footer of a non-final segment is damaged, its records are not | Write the footer again | none | no | `settle_segment`; `restart::a_lost_footer_costs_nothing`, `non_final_segment_without_its_footer` |
+| 18b | As row 18a, but nothing tells how many records there were | Fail closed | none (typed `UnsealedPredecessor`) | n/a (open fails) | `scan_finished`; `restores_a_lost_footer_only_if_the_next_segment_fits` |
 | 19 | Segment base offset/seq does not continue from its predecessor (gap or overlap) | Fail closed | none (typed `SegmentChainBroken`) | n/a (open fails) | `scan_recover_chain`; `segment_chain_gap` |
 | 20 | Recovery would drop more than the I3 caps allow (one oversize event, or a cascade over 1% of durable bytes) | Fail the open closed; freeze rather than accept unbounded silent loss | n/a (the report is built, then `check_caps` rejects it) | n/a (open fails) | I3 block of `Log::recover` -> `ExcessiveRecoveryLoss`; `recovery_fails_closed_when_loss_exceeds_the_per_event_cap` |
 
@@ -261,13 +269,14 @@ Notes that keep the table honest against the merged code:
   tail), but it is a real divergence from the draft wording and is recorded as
   such, not smoothed over. A genuinely torn (sub-header) zero sliver still
   classifies as `TornTail` (row 5).
-- **Rows 13 to 20 are not `LossReport` rows.** A segment-level or chain-level
-  fault fails `Log::open` with a typed `StorageError` and never produces a
-  `LossReport`; recovery never silently serves a structurally inconsistent log.
-  `CorruptSegmentHeader` (reason code 4) and `SequenceGap` (reason code 5) are
-  DEFINED in the frozen `ReasonCode` vocabulary but are NEVER produced by
-  recovery today (see section 5 and the `loss.rs` frozen-vocabulary test). They
-  are reserved so the metrics taxonomy is frozen up front.
+- **Rows 13 to 20 are not `LossReport` rows**, except row 18. A segment-level or
+  chain-level fault fails `Log::open` with a typed `StorageError` and never produces
+  a `LossReport`; recovery never silently serves a structurally inconsistent log.
+  `CorruptSegmentHeader` (reason code 4) is DEFINED in the frozen `ReasonCode`
+  vocabulary but NEVER produced by recovery today (see the `loss.rs`
+  frozen-vocabulary test). It is reserved so the metrics taxonomy is frozen up
+  front. `SequenceGap` (reason code 5) is only produced for a finished segment (row
+  18), if a record in it has the wrong sequence.
 - Every row maps to a code symbol AND, where one exists, a named test. The only
   rows without a dedicated single-purpose test are row 11 (the `BadLength`
   sentinel mismatch, exercised through the general `codec::decode` rejection path
@@ -397,31 +406,83 @@ are not taken for damage, because they may pass or may be the fault of a wrong k
 The fetch fails, the broker logs `reading messages failed`, nothing is skipped, and
 the next fetch tries again.
 
-The files are not changed. When the broker starts again, sections 1 to 3.4 apply:
-damage in a finished segment keeps it from starting (row 18), and damage in the
-active segment ends that segment there.
+The files are not changed. When the broker starts again, damage in the active
+segment ends that segment there (section 1.3), and damage in a finished one is a
+matter of the next section.
+
+### 3.6 Damage in a finished segment when the broker starts (#1133)
+
+A segment is complete on the disk before the next one is started, so a crash cannot
+damage it. If its records cannot be read up to its footer, the disk has lost or
+changed something. Recovery then looks at every record of the segment, in the way of
+section 3.5, and finds out which ones are damaged. How many there should be is in the
+footer or, if that is damaged, follows from the offset at which the next segment
+starts.
+
+`serve --damaged-segments` decides what happens:
+
+- **`refuse`** (the default). The broker does not start and changes no segment. The
+  error names the first damage, by offsets, segment and position in the file. The log
+  has a line for each damaged segment.
+- **`accept`**. The broker gives the damaged records up and keeps all others. It
+  reports each run of them as a loss event, copies its bytes to `quarantine/` (at most
+  100 runs per start; the bytes also stay in the segment), and writes into the footer
+  of the segment how many records are damaged. A consumer that gets there is told, as
+  in section 3.5.
+
+From then on the segment is taken as it is, with either setting: an operator starts
+once with `accept`, and can leave it out again. The next start is refused again if
+more records are damaged than the footer says. That includes damage which was first
+found while the broker was running. If it is accepted, the report covers all damaged
+records of the segment once more, because the footer only has their number.
+
+A damaged footer alone costs nothing. The broker writes it again and logs that.
+
+The setting counts for every log of the broker: streams, dead letters, transactions,
+and the replicas of a cluster. A damaged record in the transaction log can be the one
+that says how a transaction ended. The broker then asks the producer again, and the
+message of that transaction may arrive twice.
+
+These keep the broker from starting with both settings:
+
+- The header of a segment is damaged, or a segment is missing or does not fit its
+  neighbors (rows 13, 14, 16 and 19).
+- More would be given up than the caps allow (section 1.4).
+- The damage is in the shared WAL (`--storage-mode shared-wal`) or in the metadata
+  log of a cluster node. Every later message of the stream would get the wrong
+  offset, and the cluster state is what all records of its log make of it.
+
+While the broker runs, the setting also counts for a stream that was closed because it
+was idle and is opened again. If it is refused, only that stream is unavailable.
+
+At a start there is no seek index yet. If the headers of two records in a segment are
+damaged, all records between them count as damaged.
+
+`verify`, `scrub` and `repair` cannot tell these cases apart yet. They stop at any
+damaged finished segment and call it `not sealed`, also after it was accepted.
 
 ---
 
-## 4. Recovery modes (#58): v1 ships exactly one
+## 4. Recovery modes (#58): one behavior, one choice
 
-IronBus v1 ships ONE hardcoded, safe recovery behavior. There is no recovery-mode
-config knob. The single behavior is:
+IronBus v1 ships ONE safe recovery behavior:
 
 - Longest valid prefix on a torn tail (truncate, resume, no data loss).
-- Stop at first bad frame on mid-log corruption (drop `[bad, EOF)`, report,
-  quarantine, count as data loss).
-- Fail closed on a cap breach (I3), on an out-of-order sequence
-  (`RecoveredSequenceMismatch`), and on any segment-level or chain-level fault.
+- Stop at first bad frame on corruption in the active segment (drop `[bad, EOF)`,
+  report, quarantine, count as data loss).
+- Fail closed on damage in a finished segment, on a cap breach (I3), on an
+  out-of-order sequence (`RecoveredSequenceMismatch`), and on any segment-level or
+  chain-level fault.
 
-This is consistent with the one-durability-level stance in
-[DURABILITY.md](DURABILITY.md): IronBus exposes exactly one safe default and does
-not let the command line weaken it.
+There is one choice: with `--damaged-segments accept` an operator gives up the damaged
+records in finished segments, and only those (section 3.6). That weakens none of the
+other rules, the caps included.
 
 The #58 draft proposed THREE modes selectable via #14: `resync` (default),
 `strict` (fail-closed, exit nonzero, loud banner), and `salvage` (skip-any, no
 resync gate), with a one-time loud startup banner and the active mode surfaced
 via #15. NONE of those modes exist today and they are NOT claimed here.
+`--damaged-segments accept` is not `salvage`: it never searches for a record.
 
 What IS worth noting honestly:
 
@@ -469,9 +530,9 @@ deliberately:
   deeper in the file. The header variant
   `planted_false_magic_in_a_header_is_rejected_at_the_header_crc` shows a valid
   magic is necessary but not sufficient: the header CRC still rejects it.
-- **A mid-log corruption is NOT skipped and resumed.** Because recovery drops
-  `[bad_frame, EOF)` whole, a corrupt frame in the middle of a segment costs the
-  rest of that segment, not just the one record. This is the safe trade for an
+- **A mid-log corruption in the active segment is NOT skipped and resumed.** Because
+  recovery drops `[bad_frame, EOF)` whole, a corrupt frame in the middle of it costs
+  the rest of that segment, not just the one record. This is the safe trade for an
   edge log (contiguous flash failure, tiny records): it guarantees the recovered
   prefix is genuinely a prefix of the durable order, with no invented frame
   boundary able to resurrect dropped bytes. The cost (losing the segment tail past
@@ -484,7 +545,10 @@ deliberately:
 The net effect: where the draft would skip one record and resume on the next
 valid frame, IronBus ends the valid prefix at the first bad frame. The decision
 table (section 2) is exhaustive over this model; there is no "resync" action in
-it because there is no resync in the code.
+it because there is no resync in the code. The way past a damaged record in a
+finished segment (sections 3.5 and 3.6) is not one either: it only goes to places
+that an intact header, the length at the end of a record, or the end of the file
+point to.
 
 ---
 
@@ -550,10 +614,10 @@ overlap resolution, the before-vs-after identical-recovery gate, and the fail-cl
 |---|---|---|
 | Byte-by-byte two-record resync after a corrupt record, then resume | Stop at first bad frame; drop `[bad, EOF)` whole, no resume | Section 5, `planted_false_magic_mid_log_is_rejected_at_the_checksum` |
 | 8 MiB scan window + poison-set memoization | Not implemented; no forward scan exists to bound or memoize | Section 5 |
-| Three recovery modes (resync / strict / salvage) via #14 | One hardcoded safe behavior; fail-closed already covers the safe half of `strict` | Section 4 |
+| Three recovery modes (resync / strict / salvage) via #14 | One safe behavior, which already covers the safe half of `strict`; the only choice is what to do about damage in finished segments | Sections 3.6 and 4 |
 | Corrupt active-segment header: quarantine and open a fresh new-id segment | Fail `Log::open` closed with a typed error; no automatic fresh-segment repair | Section 3.4 |
 | Zero-fill / 0xFF to EOF always a torn tail | A full-header-spanning zero region is `CorruptRecordHeader`; only a sub-header sliver is `TornTail` | Row 6, `all_zeros_record_region` |
-| `SequenceGap` reason emitted for an out-of-order frame | An out-of-order frame is the hard `RecoveredSequenceMismatch` error; `SequenceGap` is reserved but never produced | Row 15, section 5, `loss.rs` frozen vocabulary |
+| `SequenceGap` reason emitted for an out-of-order frame | An out-of-order frame in the active segment is the hard `RecoveredSequenceMismatch` error; `SequenceGap` is only produced for a finished one | Rows 15 and 18, `loss.rs` frozen vocabulary |
 
 No contradiction with the merged code was found that is left unresolved: every
 divergence above is a case where the shipped code is SAFER or simpler than the
@@ -660,6 +724,10 @@ report the totals, so "how much did I lose and why is it bounded" is answerable 
 the CLI and the metric together.
 
 ### 8.4 The runbook: a segment went bad
+
+This is for the active segment, the newest one of a log. If an older one is damaged,
+these tools only say that it is `not sealed` (exit 4); what to do then is in section
+3.6.
 
 1. **Stop the broker** (the offline tools take the exclusive data-dir lock; a live
    broker blocks `repair --apply` with exit 5).

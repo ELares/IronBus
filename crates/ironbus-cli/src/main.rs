@@ -171,6 +171,7 @@ use ironbus_storage::dlq::{read_dlq_entries, DlqEntry};
 use ironbus_storage::fs::{EphemeralFs, Filesystem, StdFs};
 #[cfg(unix)]
 use ironbus_storage::layout::{check_layout_marker, LayoutMarker};
+use ironbus_storage::log::DamagedSegments;
 #[cfg(unix)]
 use ironbus_storage::log::LogConfig;
 #[cfg(unix)]
@@ -1022,7 +1023,7 @@ USAGE:
                   [--storage-mode <per-stream|shared-wal>] [--append-shards <auto|N>]
                   [--key-shared-group <name>]... [--broadcast-group <name>]...
                   [--visibility-timeout-ms <n>] [--health-addr <host:port>] [--enable-admin]
-                  [--log-level <off|error|warn|info|debug|trace>]
+                  [--log-level <off|error|warn|info|debug|trace>] [--damaged-segments <refuse|accept>]
     ironbus dev   [--seed <n>] [--addr <host:port>] [--health-addr <host:port>]
                   (one-command local quickstart: spins up the broker on an ephemeral temp dir with
                    friendly loopback ports, pre-declares a demo stream + subjects, prints a
@@ -2010,6 +2011,26 @@ fn resolve_string(flag: &str, cli: Option<String>, env: &EnvFn<'_>, default: &st
         .unwrap_or_else(|| default.to_string())
 }
 
+/// Resolves a setting that has a fixed set of values, with the flag > env > default precedence. A value that
+/// `parse` does not know is a usage error, which names the flag or the variable that it came from.
+fn resolve_choice<T>(
+    flag: &str,
+    cli: Option<String>,
+    env: &EnvFn<'_>,
+    default: &str,
+    parse: fn(&str) -> Option<T>,
+    expected: &str,
+) -> Result<T, CliError> {
+    let source = if cli.is_some() {
+        flag.to_string()
+    } else {
+        env_var_name(flag)
+    };
+    let value = resolve_string(flag, cli, env, default);
+    parse(&value)
+        .ok_or_else(|| CliError::Usage(format!("`{source}` must be {expected}, got `{value}`")))
+}
+
 /// Resolves an OPTIONAL string setting (one with no compiled default, e.g. `--data-dir`,
 /// `--health-addr`): the explicit CLI value if given, else the env var if set, else `None`.
 fn resolve_opt_string(flag: &str, cli: Option<String>, env: &EnvFn<'_>) -> Option<String> {
@@ -2652,6 +2673,8 @@ struct ServeFlags {
     audit_log: Option<String>,
     /// The least severe events to log; `None` -> default (`info`).
     log_level: Option<String>,
+    /// What to do about damaged records in finished segments; `None` -> default (`refuse`).
+    damaged_segments: Option<String>,
     key_shared_groups: Vec<String>,
     broadcast_groups: Vec<String>,
     /// This node's id within the metadata cluster (#684, V2-C1), from `--cluster-id <node-id>`.
@@ -3005,6 +3028,9 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             }
             "--log-level" => {
                 f.log_level = Some(take_value("--log-level", args, &mut i)?);
+            }
+            "--damaged-segments" => {
+                f.damaged_segments = Some(take_value("--damaged-segments", args, &mut i)?);
             }
             // A bare boolean flag (no value): advance ONE token, not two, or the loop spins. The
             // explicit data-loss acknowledgement that gates the unbounded-loss durability levels.
@@ -3518,25 +3544,23 @@ fn parse_serve_flags_with_env_and_reader(
             "`{source}` must be `buffered`, `direct`, or `auto`, got `{io_mode_arg}`"
         ))
     })?;
-    // The log level resolves the same way.
-    let log_level_from_flag = f.log_level.is_some();
-    let log_level_arg = resolve_string(
+    // The log level and what to do about damaged segments resolve the same way.
+    let log_level = resolve_choice(
         "--log-level",
         f.log_level.clone(),
         env,
         LogLevel::default().as_str(),
-    );
-    let log_level = LogLevel::parse(&log_level_arg).ok_or_else(|| {
-        let source = if log_level_from_flag {
-            "--log-level".to_string()
-        } else {
-            env_var_name("--log-level")
-        };
-        CliError::Usage(format!(
-            "`{source}` must be `off`, `error`, `warn`, `info`, `debug` or `trace`, got \
-             `{log_level_arg}`"
-        ))
-    })?;
+        LogLevel::parse,
+        "`off`, `error`, `warn`, `info`, `debug` or `trace`",
+    )?;
+    let damaged_segments = resolve_choice(
+        "--damaged-segments",
+        f.damaged_segments,
+        env,
+        DamagedSegments::default().as_str(),
+        DamagedSegments::parse,
+        "`refuse` or `accept`",
+    )?;
     // The compression CODEC (#12, #387) resolves like the disk-full policy: an enum string with
     // flag > env > default (`lz4`) precedence, parsed after resolution so a bad value names its
     // source (the flag if explicit, else the env var). `zstd` is rejected here on the default build
@@ -3945,6 +3969,7 @@ fn parse_serve_flags_with_env_and_reader(
             // never an inline secret: `stderr` or `@<path>`.
             audit_log: resolve_opt_string("--audit-log", f.audit_log.clone(), env),
             log_level,
+            damaged_segments,
             // At-rest encryption (#780 phase 3): the resolved+validated values (or all-`None` for the
             // plaintext default). `open_engine_with` turns a `Some(key_file)` into the live crypto.
             encryption_key_file,
@@ -5865,6 +5890,10 @@ struct ServeConfig {
     audit_log: Option<String>,
     /// The least severe events to log. Live-reloadable.
     log_level: LogLevel,
+    /// What to do at the start if records in finished segments are damaged. Only the serve path reads it,
+    /// which is Unix-only.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    damaged_segments: DamagedSegments,
     /// The resolved at-rest encryption RAW KEY-FILE path (#780 phase 3), or `None` for the plaintext
     /// default (byte-for-byte historical). When `Some`, `open_engine_with` loads the 32-byte key (the
     /// phase-1 fail-closed owner-only loader) and opens the engine's storage encrypted via
@@ -5988,6 +6017,7 @@ impl ServeConfig {
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             audit_log: None,
             log_level: LogLevel::default(),
+            damaged_segments: DamagedSegments::default(),
             encryption_key_file: None,
             encryption_key_id: None,
             encryption_suite: None,
@@ -7807,7 +7837,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
          flush_interval_ms={} \
          flush_max_bytes={} async_loss_ack={} wal_fsync_headroom_bytes={} storage={storage} \
          commit_gather_us={} sync_max_dirty_bytes={} storage_mode={storage_mode} \
-         append_shards={append_shards} log_level={log_level}",
+         append_shards={append_shards} log_level={log_level} damaged_segments={}",
         config.profile.name(),
         config.profile_schema_version,
         config.max_connections,
@@ -7841,6 +7871,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
         config.wal_fsync_headroom_bytes,
         config.commit_gather_us,
         config.sync_max_dirty_bytes,
+        config.damaged_segments.as_str(),
         data_dir = data_dir.map_or_else(|| "none".to_string(), |d| d.display().to_string()),
         storage_mode = config.storage_mode.as_str(),
         append_shards = config.append_shards,
@@ -8696,9 +8727,7 @@ fn spawn_cross_cluster_serve_if_configured(
     // any federation read plane: the hub never writes a served stream's log. `None` for a non-hub broker.
     let hub_receiver = match leaf_hub_serve {
         Some(receive_stream) => {
-            let log_config = LogConfig::new(config.max_segment_bytes)
-                .map_err(|e| CliError::Internal(format!("leaf-hub log config: {e}")))?
-                .with_max_total_bytes(config.max_total_bytes);
+            let log_config = side_log_config(config)?;
             let dir = data_dir.join("leaf-hub").join(hex_dir_name(receive_stream));
             std::fs::create_dir_all(&dir)
                 .map_err(|e| CliError::Internal(format!("mkdir {}: {e}", dir.display())))?;
@@ -8759,9 +8788,7 @@ fn spawn_federation_plane(
     data_dir: &Path,
     config: &ServeConfig,
 ) -> Result<GeoPlaneHandle, CliError> {
-    let log_config = LogConfig::new(config.max_segment_bytes)
-        .map_err(|e| CliError::Internal(format!("federation log config: {e}")))?
-        .with_max_total_bytes(config.max_total_bytes);
+    let log_config = side_log_config(config)?;
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut pullers = Vec::new();
 
@@ -8848,9 +8875,7 @@ fn spawn_geo_plane(
     data_dir: &Path,
     config: &ServeConfig,
 ) -> Result<GeoPlaneHandle, CliError> {
-    let log_config = LogConfig::new(config.max_segment_bytes)
-        .map_err(|e| CliError::Internal(format!("geo log config: {e}")))?
-        .with_max_total_bytes(config.max_total_bytes);
+    let log_config = side_log_config(config)?;
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut pullers = Vec::new();
 
@@ -8956,6 +8981,17 @@ fn run_geo_puller(
     }
 }
 
+/// The configuration of the logs that a broker has besides its own: replicas, the local copies of remote streams,
+/// and what a leaf hub receives.
+#[cfg(unix)]
+fn side_log_config(config: &ServeConfig) -> Result<LogConfig, CliError> {
+    let log_config = LogConfig::new(config.max_segment_bytes)
+        .map_err(|e| CliError::Internal(format!("log config: {e}")))?;
+    Ok(log_config
+        .with_max_total_bytes(config.max_total_bytes)
+        .with_damaged_segments(config.damaged_segments))
+}
+
 /// The hex directory name for a geo local stream, matching the `StreamSet`'s `streams/<hex(name)>/`
 /// layout so any byte in a stream name is filesystem-safe.
 #[cfg(unix)]
@@ -9028,9 +9064,7 @@ fn spawn_leaf_plane(
     data_dir: &Path,
     config: &ServeConfig,
 ) -> Result<LeafPlaneHandle, CliError> {
-    let log_config = LogConfig::new(config.max_segment_bytes)
-        .map_err(|e| CliError::Internal(format!("leaf log config: {e}")))?
-        .with_max_total_bytes(config.max_total_bytes);
+    let log_config = side_log_config(config)?;
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut workers = Vec::new();
 
@@ -9247,9 +9281,7 @@ fn spawn_dataplane_serve(
     // survivor-state + committed-HW providers once the data plane is up, so the metadata-Raft leader can
     // auto-promote an ISR successor when a leader crashes. Until installed, auto-failover is fail-closed.
     let failover_installer = runtime.failover_installer();
-    let log_config = LogConfig::new(config.max_segment_bytes)
-        .map_err(|e| CliError::Internal(format!("replica log config: {e}")))?
-        .with_max_total_bytes(config.max_total_bytes);
+    let log_config = side_log_config(config)?;
     let data_dir = data_dir.to_path_buf();
 
     // The committed placement's replica set is the sorted peer id set; the metadata leader names ITSELF
@@ -10622,6 +10654,11 @@ fn warn_restart_required_changes(
             current.max_total_bytes.to_string(),
         ),
         (
+            "storage.damaged_segments",
+            "IRONBUS_DAMAGED_SEGMENTS",
+            current.damaged_segments.as_str().to_string(),
+        ),
+        (
             "backpressure.max_connections",
             "IRONBUS_MAX_CONNECTIONS",
             current.max_connections.to_string(),
@@ -11050,6 +11087,29 @@ fn dead_letter_exchange_config(
         .map_err(|e| CliError::Internal(format!("dead-letter exchange: {e}")))
 }
 
+/// What to do about damaged records that keep the broker from starting.
+#[cfg(unix)]
+fn damage_advice(
+    error: &ironbus_server::engine::EngineError,
+    setting: DamagedSegments,
+) -> &'static str {
+    use ironbus_server::engine::EngineError;
+
+    if !matches!(error, EngineError::Storage(StorageError::Damaged(_))) {
+        return "";
+    }
+    match setting {
+        DamagedSegments::Refuse => {
+            "; no segment was changed. Restore this one from a backup, or start once with \
+             `--damaged-segments accept` to give these records up and keep all others"
+        }
+        DamagedSegments::Accept => {
+            "; `--damaged-segments accept` does not apply to this log, because it needs every \
+             record. Restore the segment from a backup"
+        }
+    }
+}
+
 /// Builds the broker engine over ANY [`Filesystem`] (#443): the ONE place the resolved
 /// [`ServeConfig`] becomes an `EngineConfig`, shared by [`open_disk_engine`] and
 /// [`open_memory_engine`] so the two storage backends can never drift apart in engine behavior
@@ -11093,7 +11153,8 @@ fn open_engine_with<F: Filesystem + Clone>(
         log: LogConfig::new(config.max_segment_bytes)
             .map_err(|e| CliError::Internal(format!("log config: {e}")))?
             .with_max_total_bytes(config.max_total_bytes)
-            .with_tindex_stride_records(config.tindex_stride_records),
+            .with_tindex_stride_records(config.tindex_stride_records)
+            .with_damaged_segments(config.damaged_segments),
         lease: LeaseConfig::from_millis(visibility_ms, visibility_ms.max(DEFAULT_HARD_CAP_MS)),
         delivery,
         max_in_flight: config.max_in_flight,
@@ -11246,9 +11307,10 @@ fn open_engine_with<F: Filesystem + Clone>(
             Engine::open(fs, SystemClock::new(), engine_config)
         }
     };
-    let engine =
-        opened.map_err(|e| CliError::Internal(format!("opening broker {context}: {e}")))?;
-    let mut engine = engine;
+    let mut engine = opened.map_err(|e| {
+        let advice = damage_advice(&e, config.damaged_segments);
+        CliError::Internal(format!("opening broker {context}: {e}{advice}"))
+    })?;
     // Bound the concurrently-PREPARED transactional half messages (#909): the refuse-to-boot RAM guard
     // charges `max_prepared * a maximal frame` (term 7), so the engine MUST honor the configured cap
     // (else the guard's proof is a lie). Applied here at boot (server-side, not on the wire), exactly
@@ -14852,7 +14914,7 @@ mod tests {
     use ironbus_storage::fs::InMemoryFs;
     #[cfg(unix)]
     use ironbus_storage::log::Append;
-    use ironbus_storage::log::LogConfig;
+    use ironbus_storage::log::{DamagedSegments, LogConfig};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -15009,6 +15071,7 @@ mod tests {
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             audit_log: None,
             log_level: LogLevel::default(),
+            damaged_segments: DamagedSegments::default(),
             encryption_key_file: None,
             encryption_key_id: None,
             encryption_suite: None,
@@ -19116,6 +19179,7 @@ mod tests {
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             audit_log: None,
             log_level: LogLevel::default(),
+            damaged_segments: DamagedSegments::default(),
             encryption_key_file: None,
             encryption_key_id: None,
             encryption_suite: None,
@@ -19573,6 +19637,54 @@ mod tests {
             bad_env.to_string().contains("`IRONBUS_LOG_LEVEL` must be"),
             "{bad_env}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_damaged_segments_comes_from_the_flag_the_environment_or_the_file() {
+        use std::collections::HashMap;
+        let setting = |args: &[&'static str], env: &[(&str, &str)], file: &'static str| {
+            let args = serve_args(&[&["--config", "cfg.toml"], args].concat());
+            let env = env.iter().map(|&(k, v)| (k.to_string(), v.to_string()));
+            let env: HashMap<String, String> = env.collect();
+            let serve = parse_with_env_and_file(&args, &env, file).map_err(|e| e.to_string())?;
+            let line = materialized_config_line(&serve.config, "addr", None);
+            let name = serve.config.damaged_segments.as_str();
+            assert!(
+                line.contains(&format!(" damaged_segments={name}")),
+                "{line}"
+            );
+            Ok::<_, String>(serve.config.damaged_segments)
+        };
+        let file = "[storage]\ndamaged_segments = \"accept\"\n";
+        let accept = [("IRONBUS_DAMAGED_SEGMENTS", "accept")];
+        let refuse = [("IRONBUS_DAMAGED_SEGMENTS", "refuse")];
+        assert_eq!(setting(&[], &[], ""), Ok(DamagedSegments::Refuse));
+        assert_eq!(setting(&[], &[], file), Ok(DamagedSegments::Accept));
+        assert_eq!(setting(&[], &refuse, file), Ok(DamagedSegments::Refuse));
+        let flag = ["--damaged-segments", "refuse"];
+        assert_eq!(setting(&flag, &accept, file), Ok(DamagedSegments::Refuse));
+
+        let error = setting(&["--damaged-segments", "yes"], &[], "").unwrap_err();
+        assert!(error.contains("`--damaged-segments` must be"), "{error}");
+        let env = [("IRONBUS_DAMAGED_SEGMENTS", "")];
+        let error = setting(&[], &env, "").unwrap_err();
+        assert!(error.contains("`IRONBUS_DAMAGED_SEGMENTS` must be"));
+
+        // It counts for every log.
+        let args = serve_args(&["--damaged-segments", "accept"]);
+        let config = parse_serve_flags(&args).unwrap().config;
+        let side_log = side_log_config(&config).unwrap();
+        assert_eq!(side_log.damaged_segments, DamagedSegments::Accept);
+
+        // A running broker does not take it over from a changed file, and says so.
+        let read = |_: &str| Ok(file.to_string());
+        let layer = config_file::load_config_file("cfg.toml", false, &read).unwrap();
+        let running = parse_serve_flags(&serve_args(&[])).unwrap().config;
+        let mut out = Vec::new();
+        warn_restart_required_changes(&layer, &running, &mut out);
+        let warning = String::from_utf8(out).unwrap();
+        assert!(warning.contains("keeps `refuse` until"), "{warning}");
     }
 
     #[cfg(unix)]

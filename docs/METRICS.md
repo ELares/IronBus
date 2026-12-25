@@ -136,7 +136,7 @@ observed across all the paths.
 |---------|--------------------------|--------------------|
 | `ironbus_recovery_runs_total{outcome="clean"}` | A recovery run completed with **no loss event** (the clean-shutdown / no-corruption case). | Baseline: how often the broker opened cleanly. The denominator for a "fraction of opens that needed a repair" alert. |
 | `ironbus_recovery_runs_total{outcome="torn_tail_truncated"}` | A recovery run's only loss was a **torn/unsynced tail** truncated to the longest valid prefix (no data loss). | **Power-loss repair**: the common brownout case. A non-zero rate is expected on an edge fleet, never alarming. |
-| `ironbus_recovery_runs_total{outcome="quarantined"}` | A recovery run dropped at least one **data-loss corruption span**, copied to the `quarantine/` forensic store before truncation. | **Corruption recovered, bounded + reported**: the I3-capped, quarantine-preserving recovery NATS cannot do. The alert signal that real bytes were lost (and forensically preserved). |
+| `ironbus_recovery_runs_total{outcome="quarantined"}` | A recovery run dropped at least one **data-loss corruption span**, copied to the `quarantine/` forensic store first. | **Corruption recovered, bounded + reported**: the I3-capped, quarantine-preserving recovery NATS cannot do. The alert signal that real bytes were lost (and forensically preserved). |
 | `ironbus_recovery_runs_total{outcome="data_loss"}` | A recovery observed real data loss with **no quarantine capture** — today, the shared WAL's demux scan found **undecodable-tag records** (#1130): durable records whose stream tag was absent/invalid, delivered to NO stream, with nothing quarantined (the record stays on disk; see `ironbus_shared_wal_undecodable_records`). Also fires for a future capture failure (e.g. the quarantine store over its cap). | **Uncaptured loss, the worst bucket**: the alert signal that loss happened AND forensics were not preserved. The loss is still bounded + reported (the gauge carries the count). |
 | `ironbus_corruption_repairs_total{artifact="segment"}` | A **corruption span in a log** — the root log, a named per-stream log, the shared WAL, or a partition sub-log (#1130) — was quarantined-and-dropped at recovery (or by the offline `ironbus repair`). | **Segment corruption repaired**: the headline corruption signal. NATS has **no** corruption-repair metric. |
 | `ironbus_corruption_repairs_total{artifact="cursor"}` | A **consumer cursor** corruption was repaired (reserved: a torn cursor reverts via its dual-slot checkpoint, so recovery does not emit one today; driven by the offline `ironbus repair` cursor path). | Reserved + offline-`repair`-driven, frozen up front. |
@@ -250,10 +250,10 @@ than before a crash, and a raise increments
 `ironbus_counter_checkpoint_repair_total`.
 
 `ironbus_last_skip_offset` is the highest log offset any skip/loss event reached
-(a high-water mark). Its **replay** value is the recovered head a torn-tail
-recovery landed on, i.e. an **upper bound** on the highest skipped offset, not the
-exact last skip offset (recovery truncates to the last intact record, and any loss
-reached up to that head). On open it is raised to `max(checkpoint, replay)`, so its
+(a high-water mark). Its **replay** value is the offset at which the log goes on
+behind the last loss: the recovered head if recovery dropped the end of the active
+segment, else the offset behind the last damaged message in a finished segment that
+was given up. On open it is raised to `max(checkpoint, replay)`, so its
 recovery-derived contribution is reconciled across a restart; its runtime
 contributions (raised to `earliest_retained` on a below-earliest truncation, and to
 the end of the damage when a group is moved past damaged messages) are not
@@ -835,11 +835,14 @@ These events go with the metrics above and say where and why. The names are the 
 | `writes to this log have stopped until the broker is restarted` | error | `log`, `reason` | A failed disk operation froze the writer ([RECOVERY.md](RECOVERY.md) section 8.6). `/readyz` and `ironbus_writer_healthy` only cover the default stream; `log` says which one it is. |
 | `cannot start the next segment; writes are refused until it succeeds` | error | `log`, `segment`, `error` | Usually a full disk. Every write tries again. |
 | `started the next segment; writes resume` | info | `log`, `segment` | The event above is over. |
-| `recovery dropped damaged records` | error | `log`, `segment`, `reason`, `bytes` | Found while opening the log. One line per damaged place. |
+| `recovery dropped damaged records` | error | `log`, `segment`, `reason`, `records`, `bytes` | Found while opening the log. One line per segment. If the end of the active segment was dropped, `records` is only the least number that this can be. |
 | `recovery dropped an unfinished write` | info | `log`, `segment`, `reason`, `bytes` | Normal after a crash or a power loss. |
 | `deleted the oldest messages to make room, whether or not they were read` | warn | `oldest_kept`, `held_back` | `--disk-full-policy drop-oldest` at its size limit. |
 | `messages were deleted before a consumer group read them` | warn | `stream`, `group`, `skipped`, `held_back` | The group was told, and continues with the oldest message kept. Not logged for a group that has never acknowledged anything, because it looks like a new one. |
-| `found damaged records` | error | `log`, `segment`, `reason`, `first_offset`, `last_offset`, `records`, `bytes` | Found while reading. The messages are lost. Written once per damaged place each time the broker runs. |
+| `found damaged records` | error | `log`, `segment`, `reason`, `first_offset`, `last_offset`, `records`, `bytes` | Found while reading, or in a finished segment while opening the log. The messages are lost. Written once per damaged place each time the broker runs. |
+| `a segment has damaged records that were given up earlier` | info | `log`, `segment`, `records` | Found while opening the log. Nothing to do ([RECOVERY.md](RECOVERY.md) section 3.6). |
+| `the footer of a segment was damaged and has been restored; no message is lost` | warn | `log`, `segment` | Found while opening the log. |
+| `cannot write the footer of a damaged segment; the next start finds the damage again` | warn | `log`, `segment`, `error` | The damaged messages were given up, but the segment could not remember that. |
 | `a consumer group was moved past damaged messages` | warn | `stream`, `group`, `first_offset`, `skipped`, `held_back` | The group was told, and continues behind the damage. |
 | `reading messages failed` | warn | `stream`, `group`, `reason`, `held_back` | A fetch failed, for example because of a disk error. Nothing was skipped; the next fetch tries again. |
 | `refusing new messages` | warn | `stream`, `reason`, `held_back` | The size limit or the daily write budget is reached, or the disk refuses a write. |
