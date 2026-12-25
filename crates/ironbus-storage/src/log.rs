@@ -5714,18 +5714,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         bounds: RetentionBounds,
         protect_below_offset: u64,
     ) -> Result<(), StorageError> {
-        let mut result = Ok(());
-        // The oldest segment ends where the next one begins, compacted-away holes included, so a consumer at
-        // or past that offset needs none of its records.
-        while result.is_ok()
-            && self.retention_tripped(bounds)
-            && self.segments[1].covered_base_offset() <= protect_below_offset
-        {
-            result = self.retire_oldest().map(|freed| {
-                outcome.segments_reaped += freed.segments_reaped;
-                outcome.bytes_reaped += freed.bytes_reaped;
-            });
-        }
+        let expired = self.expired_segments(bounds, protect_below_offset);
+        let result: Result<(), StorageError> = (0..expired).try_for_each(|_| {
+            let freed = self.retire_oldest()?;
+            outcome.segments_reaped += freed.segments_reaped;
+            outcome.bytes_reaped += freed.bytes_reaped;
+            Ok(())
+        });
         // A reap RETIRED sealed segments (raising `oldest` and deleting their files), so REPUBLISH
         // the off-actor read plane (#539) — the new sealed snapshot no longer references the
         // now-deleted files, so a concurrent reader can never seek into a reaped segment. The flushed
@@ -6287,53 +6282,42 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         )
     }
 
-    /// Whether the consumer-safe retention reaper ([`Log::reap`]) would consider the OLDEST sealed
-    /// segment ELIGIBLE under `bounds` right now — the SAME size / count / age trip test `reap`'s
-    /// loop head applies, WITHOUT unlinking anything. `false` when every bound is off, or when only
-    /// the active segment exists (there is never anything to reap then). This is the read-only
-    /// pre-check the shared-WAL global reap (#597) uses to decide whether paying its demux-floor
-    /// checkpoint fsync could actually unlock a physical reap; keeping it here (beside `reap`) keeps
-    /// the two trip tests one derivation, so they can never drift.
+    /// Where the log would begin after a [`Log::reap`], or `None` if that would delete nothing.
     #[must_use]
-    pub fn retention_tripped(&self, bounds: RetentionBounds) -> bool {
-        if self.segments.len() < 2 {
-            return false;
+    pub fn retention_end(&self, bounds: RetentionBounds, protect_below_offset: u64) -> Option<u64> {
+        match self.expired_segments(bounds, protect_below_offset) {
+            0 => None,
+            n => Some(self.segments[n].covered_base_offset()),
         }
-        let oldest = self.segments[0];
-        let bytes = self.durable_record_bytes();
-        // At its size limit the log needs room, so as much as the bound allows is too much there.
-        let over_bytes = bounds.max_bytes != 0
-            && (bytes > bounds.max_bytes || (bytes == bounds.max_bytes && self.is_at_capacity()));
-        let over_count =
-            bounds.max_messages != 0 && self.durable_record_count() > bounds.max_messages;
-        // Aged out iff the segment's NEWEST record is older than the bound. The sum on the left avoids the
-        // underflow of `now - max_age_ms` when `now < max_age_ms` (then nothing is old enough).
-        let aged_out = bounds.max_age_ms != 0
-            && oldest.max_timestamp_ms.saturating_add(bounds.max_age_ms)
-                < self.clock.now_unix_millis();
-        over_bytes || over_count || aged_out
     }
 
-    /// The HIGHEST sealed-segment boundary (a covered base offset, i.e. an offset a [`Log::reap`]
-    /// could raise [`Log::earliest_offset`] to) that sits at or below `protect_below_offset`, or
-    /// `None` when no sealed prefix ends at or below it (including when only the active segment
-    /// exists). Walks the same "next segment's covered base" boundaries `reap` frees whole segments
-    /// against, so the returned offset is by construction ACHIEVABLE by a physical reap protected at
-    /// it. Read-only; used by the shared-WAL global reap (#597) to pick the exact demux-floor
-    /// checkpoint value, so the logical (indexed) earliest and the physical earliest coincide after
-    /// a completed reap.
-    #[must_use]
-    pub fn sealed_prefix_end_at_or_below(&self, protect_below_offset: u64) -> Option<u64> {
-        let mut end = None;
-        for slot in self.segments.iter().skip(1) {
-            let base = slot.covered_base_offset();
-            if base <= protect_below_offset {
-                end = Some(base);
-            } else {
-                break;
-            }
-        }
-        end
+    /// How many of the oldest segments `bounds` no longer keep and no consumer needs.
+    fn expired_segments(&self, bounds: RetentionBounds, protect_below_offset: u64) -> usize {
+        let mut bytes = self.durable_record_bytes();
+        let mut records = self.durable_record_count();
+        let limit = self.config.max_total_bytes;
+        let now_ms = self.clock.now_unix_millis();
+        // The active segment is the last one, so it is never the first of a pair.
+        let pairs = self.segments.windows(2);
+        let expired = pairs.take_while(|pair| {
+            let (oldest, next) = (&pair[0], &pair[1]);
+            // At its size limit the log needs room, so as much as the bound allows is too much there.
+            let is_full = limit != 0 && bytes >= limit;
+            let over_bytes = bounds.max_bytes != 0
+                && (bytes > bounds.max_bytes || (bytes == bounds.max_bytes && is_full));
+            let over_count = bounds.max_messages != 0 && records > bounds.max_messages;
+            // Aged out iff the segment's NEWEST record is older than the bound. The sum on the left avoids
+            // the underflow of `now - max_age_ms` when `now < max_age_ms` (then nothing is old enough).
+            let aged_out = bounds.max_age_ms != 0
+                && oldest.max_timestamp_ms.saturating_add(bounds.max_age_ms) < now_ms;
+            bytes = bytes.saturating_sub(oldest.record_bytes);
+            records = records.saturating_sub(oldest.record_count);
+            // The oldest segment ends where the next one begins, compacted-away holes included, so a
+            // consumer at or past that offset needs none of its records.
+            (over_bytes || over_count || aged_out)
+                && next.covered_base_offset() <= protect_below_offset
+        });
+        expired.count()
     }
 
     /// Whether damaged records have been found in the segment `id` so far.

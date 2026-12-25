@@ -692,19 +692,15 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             .housekeep(bounds, self.logical_earliest, &CompactionConfig::default())
     }
 
-    /// Advances the demux floor, but only when that can actually unlock a physical reap: a retention bound is
-    /// tripped, and some sealed prefix ends at or below the consumer-safe floor, beyond the current logical
-    /// earliest. This keeps the checkpoint fsync OFF the produce path except when a segment is actually about
-    /// to be retired.
+    /// Advances the demux floor to where the following physical reap will end, so that no message becomes
+    /// unreadable that the bounds still keep. If that reap has nothing to do, this does nothing either, which
+    /// keeps the checkpoint fsync OFF the produce path.
     fn raise_logical_earliest(
         &mut self,
         bounds: RetentionBounds,
         protect_below: Offset,
     ) -> Result<(), StorageError> {
-        if !self.log.retention_tripped(bounds) {
-            return Ok(());
-        }
-        let end = self.log.sealed_prefix_end_at_or_below(protect_below.get());
+        let end = self.log.retention_end(bounds, protect_below.get());
         let Some(end) = end.filter(|&end| end > self.logical_earliest) else {
             return Ok(());
         };
@@ -1365,6 +1361,50 @@ mod tests {
         assert!(wal.logical_earliest() > 0);
     }
 
+    /// A consumer that comes later can still read all messages that the bounds keep.
+    #[test]
+    fn a_reap_gives_up_no_more_than_the_bounds_say() {
+        let a = named("alpha");
+        let config = LogConfig::new(256).unwrap();
+        for bounds in [
+            RetentionBounds {
+                max_messages: 20,
+                ..RetentionBounds::default()
+            },
+            RetentionBounds {
+                max_bytes: 1_300,
+                ..RetentionBounds::default()
+            },
+            RetentionBounds {
+                max_age_ms: 19,
+                ..RetentionBounds::default()
+            },
+        ] {
+            let clock = std::sync::Arc::new(ManualClock::new());
+            clock.advance_millis(40);
+            let (mut wal, _) = SharedWal::open(&InMemoryFs::new(), clock, config).unwrap();
+            wal.declare(&a).unwrap();
+            for i in 0..40u8 {
+                let payload = [i];
+                let message = Append {
+                    timestamp_ms: i.into(),
+                    ..rec(&payload)
+                };
+                wal.append_to(&a, &message).unwrap();
+            }
+            wal.sync().unwrap();
+            let done = wal.housekeep(bounds, wal.synced_offset());
+            assert!(done.failed.is_none(), "{done:?}");
+            let earliest = wal.stream_earliest(&a);
+            assert!((18..=22).contains(&earliest), "{bounds:?}: {earliest}");
+            assert_eq!(wal.shared_log().earliest_offset().get(), earliest);
+            assert_eq!(
+                wal.read_stream(&a, earliest, 40).unwrap().len() as u64,
+                40 - earliest
+            );
+        }
+    }
+
     /// Per-stream POSITIONS are exact across reap + restart (the demux-floor checkpoint): after a
     /// global reap retires each stream's early records, a REOPEN reconstructs every surviving
     /// record at exactly the position it was assigned at append time — no loss, no duplication, no
@@ -1480,6 +1520,42 @@ mod tests {
             assert_eq!(got.payload.as_ref(), payload.as_slice(), "position {pos}");
         }
         assert!(wal.read_at(&a, 0).is_err(), "below-earliest fails closed");
+    }
+
+    /// What was given up stays given up, even if the messages are still there because a deletion has failed,
+    /// and the bounds now keep more. Every position would be wrong otherwise.
+    #[test]
+    fn positions_do_not_shift_when_the_bounds_keep_more_than_before() {
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
+        let config = LogConfig::new(256).unwrap();
+        let clock = Arc::new(ManualClock::new());
+        let a = named("alpha");
+        let (mut wal, _) = SharedWal::open(&fs, Arc::clone(&clock), config).unwrap();
+        wal.declare(&a).unwrap();
+        for i in 0..30u8 {
+            wal.append_to(&a, &rec(&[i])).unwrap();
+        }
+        wal.sync().unwrap();
+        let keep = |max_messages| RetentionBounds {
+            max_messages,
+            ..RetentionBounds::default()
+        };
+        control.fail_remove_on(1);
+        assert!(wal.housekeep(keep(4), wal.synced_offset()).failed.is_some());
+        let earliest = wal.stream_earliest(&a);
+        assert!(earliest > 20, "{earliest}");
+
+        clock.advance_monotonic_nanos(crate::log::HOUSEKEEPING_PAUSE_NANOS);
+        let done = wal.housekeep(keep(20), wal.synced_offset());
+        assert!(done.reaped.segments_reaped > 0, "{done:?}");
+        assert!(wal.shared_log().durable_record_count() > 15);
+        drop(wal);
+        let (wal, _) = SharedWal::open(&fs, clock, config).unwrap();
+        assert_eq!(wal.stream_earliest(&a), earliest);
+        for pos in earliest..30 {
+            let record = wal.read_at(&a, pos).unwrap().unwrap();
+            assert_eq!(u64::from(record.payload[0]), pos);
+        }
     }
 
     /// Messages may only be given up once it is durable where every stream starts from then on.

@@ -89,6 +89,63 @@ fn segments_that_are_not_worth_compacting_are_only_read_again_for_a_reason() {
     assert!(log.durable_record_count() < 5);
 }
 
+/// The segment behind the one to be deleted may begin with messages that compaction has dropped.
+#[test]
+fn a_consumer_that_has_read_all_of_a_segment_does_not_need_it() {
+    let (mut log, _clock) = open(FaultFs::new(disk()).0);
+    let config = CompactionConfig {
+        max_source_segments: 2,
+        ..CompactionConfig::enabled()
+    };
+    let first = log.maybe_compact(&config).unwrap();
+    let second = log.maybe_compact(&config).unwrap();
+    assert!(second.survivors < second.covered_end_offset - second.covered_base_offset);
+    let mut retain = |read: u64| {
+        let done = log.housekeep(at_most(1), read, &CompactionConfig::default());
+        done.reaped.segments_reaped
+    };
+    assert_eq!(first.covered_end_offset, second.covered_base_offset);
+    assert_eq!(retain(first.covered_end_offset - 1), 0);
+    assert_eq!(retain(first.covered_end_offset), 1);
+}
+
+/// The timestamps come from the clients.
+#[test]
+fn a_message_is_only_deleted_once_it_is_older_than_the_bound() {
+    for (timestamp_ms, now_ms, is_kept) in [
+        (100, 150, true),
+        (100, 151, false),
+        (u64::MAX, 151, true),
+        (0, 50, true),
+        (0, 51, false),
+    ] {
+        let clock = Arc::new(ManualClock::new());
+        clock.advance_millis(now_ms);
+        let mut log = Log::open(InMemoryFs::new(), clock, config()).unwrap();
+        for _ in 0..4 {
+            log.append(&Append {
+                timestamp_ms,
+                flags: RecordFlags::EMPTY,
+                key: b"",
+                headers: b"",
+                payload: &[7; 12],
+            })
+            .unwrap();
+        }
+        log.sync().unwrap();
+        let bounds = RetentionBounds {
+            max_age_ms: 50,
+            ..RetentionBounds::default()
+        };
+        let done = log.housekeep(bounds, 4, &CompactionConfig::default());
+        let expected = u64::from(!is_kept);
+        assert_eq!(
+            done.reaped.segments_reaped, expected,
+            "{timestamp_ms} {now_ms}"
+        );
+    }
+}
+
 fn at_most(max_messages: u64) -> RetentionBounds {
     RetentionBounds {
         max_messages,
