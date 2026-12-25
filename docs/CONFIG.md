@@ -255,7 +255,8 @@ A completely full disk is a problem for every program that uses it, and also for
 which then cannot create a file for the position of a new consumer group. So a message is
 refused with `at capacity` if less than `min_free_bytes` would stay free after it
 ([WAL.md](WAL.md#when-the-disk-itself-is-full)). Consumers go on, and the broker takes messages
-again once there is more space. `disk_full_policy` has no influence on this.
+again once there is more space. With `disk_full_policy = "drop-oldest"`, it makes room by
+deleting the oldest messages, and refuses new ones only if that does not help.
 
 Without a setting, a twentieth of the disk stays free, but at most 64 MiB. A larger value, for
 example `"2GiB"`, leaves more to others. With `0`, messages can use the disk up to the end. The
@@ -415,7 +416,8 @@ The three retention bounds COMPOSE: a sealed segment is reaped if ANY enabled
 bound trips, and retention NEVER deletes a segment a consumer still needs (it
 protects below the minimum committed offset across every group). All three
 default to `0` (off), so an unconfigured broker is unbounded by retention and
-bounded only by `max_total_bytes` and `disk_full_policy`.
+bounded only by the free space of the disk. What happens at that limit, or at
+`max_total_bytes`, is up to `disk_full_policy`.
 
 ### Backpressure / flow control (`[backpressure]`)
 
@@ -431,6 +433,12 @@ bounded only by `max_total_bytes` and `disk_full_policy`.
 | `ram_ceiling_bytes` | `--ram-ceiling-bytes` / `IRONBUS_RAM_CEILING_BYTES` | u64 | `0` = unset (`DEFAULT_RAM_CEILING_BYTES`; `edge-tiny` sets `67108864` = 64 MiB) | bytes | `0` (off) or `>=` the worst-case bounded-buffer footprint | COLD |
 | `codel_target_ms` | SPECIFIED-NOT-YET-A-FIELD | u64 | `5` (CoDel TARGET) | ms | `[1 ms, 1 s]` (clamped) | HOT |
 | `codel_interval_ms` | SPECIFIED-NOT-YET-A-FIELD | u64 | `100` (CoDel INTERVAL) | ms | `[20 ms, 10 s]` (clamped) | HOT |
+
+`disk_full_policy` says what happens to a message for which there is no room, because
+its stream is at `max_total_bytes` or the disk is full. `drop-new` refuses it.
+`drop-oldest` deletes the oldest messages of the same stream or partition, a segment at a time,
+whether or not they have been read. With `--storage-mode shared-wal`, those are the oldest of all
+named streams. A consumer that still needed them is told how many it has missed.
 
 The shipped overflow control is `disk_full_policy` plus the two per-consumer
 credits; the CoDel sojourn-shedding TARGET/INTERVAL keys are SPECIFIED in
@@ -644,19 +652,10 @@ config error: retention requested but every limit is 0 (max_retained_bytes,
 
 ### Coupled set 5: the disk-full byte cap vs the policy
 
-`backpressure.disk_full_policy` only takes effect when `storage.max_total_bytes`
-is set (with no cap, no produce is ever over-cap, so neither policy triggers).
-Selecting `drop-oldest` with no cap is therefore a no-op the validator WARNS on,
-so an operator who expected force-reap behavior learns the cap is missing.
-
-```
-config warning: backpressure.disk_full_policy = "drop-oldest" has no effect:
-  storage.max_total_bytes is unset (0 = unlimited), so no produce is ever over-cap
-```
-
-The opposite gets a warning too: a cap under `drop-new`, without retention or compaction.
-Nothing would ever be deleted then. A `retention.max_retained_bytes` above the cap does not
-count, because the log is full before it has that much.
+With a `storage.max_total_bytes`, something has to delete messages. Under `drop-new`, without
+retention or compaction, nothing ever would, so the validator WARNS about that. A
+`retention.max_retained_bytes` above the cap does not count, because the log is full before it
+has that much.
 
 ```
 config warning: storage.max_total_bytes is set, but nothing is ever deleted: once the log
@@ -851,7 +850,9 @@ One-line rationale each:
   segments, wide consumer credits (512 messages / 64 MiB) and a wide 8192
   in-flight window, more connections and groups, a deeper checkpoint interval,
   and `drop-oldest` so a burst prefers spill-to-disk-then-reclaim over rejecting
-  the producer.
+  the producer. Without a `max_total_bytes`, the broker starts to delete the oldest
+  messages, read or not, when the disk is full. Set `drop-new` as well if it must never
+  delete one that has not been read.
 
 The `balanced` row IS the shipped default set (each value is the real `DEFAULT_*`
 constant), so `balanced` is the compiled-in default; selecting `edge-tiny` /

@@ -125,6 +125,8 @@ pub struct ActorWatchdog {
     /// When the last message was refused because the disk is full, published in the same way. `0` if the last one
     /// was accepted.
     refused_for_space_at: AtomicU64,
+    /// Whether old messages make room for new ones, published in the same way.
+    drops_oldest: AtomicBool,
 }
 
 impl ActorWatchdog {
@@ -139,6 +141,7 @@ impl ActorWatchdog {
             freeze_reason: OnceLock::new(),
             unavailable_streams: AtomicUsize::new(0),
             refused_for_space_at: AtomicU64::new(0),
+            drops_oldest: AtomicBool::new(false),
         }
     }
 
@@ -260,6 +263,17 @@ impl ActorWatchdog {
         const COUNTS_FOR_NANOS: u64 = 5 * 60 * 1_000_000_000;
         let at = self.refused_for_space_at.load(Ordering::Relaxed);
         at != 0 && now_monotonic_nanos.saturating_sub(at) < COUNTS_FOR_NANOS
+    }
+
+    /// Publishes whether old messages make room for new ones.
+    pub fn publish_drops_oldest(&self, drops_oldest: bool) {
+        self.drops_oldest.store(drops_oldest, Ordering::Relaxed);
+    }
+
+    /// Whether old messages make room for new ones, as published last.
+    #[must_use]
+    pub fn drops_oldest(&self) -> bool {
+        self.drops_oldest.load(Ordering::Relaxed)
     }
 
     /// The last-published writer live/frozen state, read non-blockingly by `/readyz` (#862) so it never

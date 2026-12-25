@@ -74,13 +74,13 @@ resume" below), so it is NOT fsynced on every ack.
 | `--consumer-credit <n>` | `2048` | The per-connection un-acked message credit CEILING (#552): the most messages one connection may EVER hold un-acked. The window AUTO-TUNES from a 64 floor toward this ceiling as the consumer keeps draining (so a fast consumer is not pinned at 64/RTT) and backs off under backpressure. The effective per-fetch credit is the smaller of the current auto-tuned window, the byte budget, and the per-group `--max-in-flight` window. Must be at least 1. |
 | `--consumer-credit-bytes <n>` | `8388608` (8 MiB) | The per-connection un-acked byte budget (key plus headers plus payload), the RAM-side companion to `--consumer-credit`; `0` means unlimited. A single message larger than the whole budget is still delivered when nothing is in flight, so it never wedges. |
 | `--max-segment-bytes <n>` | `67108864` | The soft per-segment size cap (64 MiB). A quarter of `--max-total-bytes` applies if that is less. Must be at least 4096 (smaller caps proliferate segments). |
-| `--max-total-bytes <bytes>` | `0` (unlimited) | The hard durable-log byte cap. At or over it, a produce is rejected (drop-new shed) with an `at capacity` error. See "Bounding disk use" below. |
-| `--min-free-bytes <bytes>` | a twentieth of the disk, at most 64 MiB | How much of the disk stays free. A produce that needs some of it is refused with an `at capacity` error. See "Bounding disk use" below. |
+| `--max-total-bytes <bytes>` | `0` (unlimited) | The hard durable-log byte cap. At or over it, a produce is rejected (drop-new shed) with an `at capacity` error, unless `--disk-full-policy` is `drop-oldest`. See "Bounding disk use" below. |
+| `--min-free-bytes <bytes>` | a twentieth of the disk, at most 64 MiB | How much of the disk stays free. The disk is full for a produce that needs some of it. See "Bounding disk use" below. |
 | `--max-retained-bytes <bytes>` | `0` (off) | Size-based retention: reclaim whole old SEALED segments, once every group has committed past them, while the durable log exceeds this many record bytes. See "Bounding disk use" below. |
 | `--max-age-ms <ms>` | `0` (off) | Time-based retention: reclaim a fully-consumed sealed segment once its newest record is older than this many milliseconds. See "Bounding disk use" below. |
 | `--max-messages <n>` | `0` (off) | Count-based retention: reclaim oldest fully-consumed sealed segments once the total durable record count exceeds this bound. See "Bounding disk use" below. |
 | `--max-groups <n>` | `1024` | Cap on the number of live work-groups; a new named group past the cap is rejected (the default group is exempt and never counted). `0` means unlimited. |
-| `--disk-full-policy <drop-new\|drop-oldest>` | `drop-new` | What an over-cap produce does once `--max-total-bytes` is hit: `drop-new` sheds it (preserving older data); `drop-oldest` force-reaps the oldest sealed segment to make room, then accepts it. |
+| `--disk-full-policy <drop-new\|drop-oldest>` | `drop-new` | What happens to a produce for which its stream has no room, because it is at `--max-total-bytes` or the disk is full: `drop-new` sheds it (preserving older data); `drop-oldest` force-reaps the oldest sealed segments of the stream to make room, then accepts it. See "Bounding disk use" below. |
 | `--storage <disk\|memory>` | `disk` | The storage backend. `disk` is the durable on-disk store under `--data-dir`. `memory` (opt-in, Unix-only like all of `serve`) runs the same engine entirely in RAM: no files, no fsync, NO power-loss or restart durability (a clean stop or crash loses every acked message; a restart revives an EMPTY broker). It refuses to boot without the dedicated `--ephemeral-loss-ack` consent flag and an explicit `--max-total-bytes` above 0 (the RAM bound; the cap meters stored, post-compression bytes), and `--data-dir` must be absent. The startup banner states the ephemeral contract and the materialized-config line says `storage=memory`. Caveat: the dead-letter sink is deliberately uncapped (poison evidence is never shed) and in memory mode it also lives in RAM, outside `--max-total-bytes`, so RAM stays bounded for ack-progressing workloads; pair memory mode with consumers that ack, monitor `ironbus_dlq_records_total`, and tune `--max-deliver`. |
 | `--key-shared-group <name>` | none | Repeatable: declares a named competing group that runs in `key_shared` ordering, so a record's key routes to one live member and same-key records keep their order while the group drains in parallel across keys. Pass once per group. |
 | `--broadcast-group <name>` | none | Repeatable: marks a NAMED group BROADCAST (a group-of-one that sees every record in order), so it accepts the `cumulative-ack` verb. The group must be named: the default/empty group cannot be broadcast (`--broadcast-group ""` is a startup usage error). Mutually exclusive with `key_shared`. Pass once per group. |
@@ -162,20 +162,27 @@ re-pinning the floor until it drains or is unsubscribed again.
 
 The DEFAULT disk-full policy is drop-new: when the byte cap is hit, IronBus sheds the
 new produce, it does not delete old acknowledged records. The opt-in
-`--disk-full-policy drop-oldest` instead force-reaps the oldest sealed segment to admit
-the new produce; a consumer whose records were force-reaped sees a one-time truncation
-notice and resumes at the oldest record still present. It applies to the default stream
-only. All others shed the new produce ([#1116](https://github.com/ELares/IronBus/issues/1116)).
+`--disk-full-policy drop-oldest` instead force-reaps the oldest sealed segments of the same
+stream to admit the new produce; a consumer whose records were force-reaped sees a one-time
+truncation notice and resumes at the oldest record still present. A partition or a priority lane
+only makes room in itself. With `--storage-mode shared-wal`, all named streams share one log, and
+lose its oldest records together.
 
-These flags do not look at the free space of the disk, but `--min-free-bytes` does. By default,
+The byte cap does not look at the free space of the disk, but `--min-free-bytes` does. By default,
 messages leave a twentieth of the disk free, at most 64 MiB. The broker refuses a message that
 needs some of that space with the same `at capacity` error, and takes messages again once there
 is enough. Consumers can go on meanwhile. It does the same if others fill up the disk
 completely. That needs a file system that can reserve space. On ZFS the default stream can stop
 instead, until the broker is restarted, and on NFS every stream can.
 
-The two relevant metrics on `/metrics` are `ironbus_produce_rejected_total` (produces shed
-by the byte cap) and `ironbus_segments_reaped_total` (segments reclaimed by retention).
+With `--disk-full-policy drop-oldest`, the broker makes room on a full disk as at the byte cap. It
+stops doing so while that does not help, because another program or a snapshot has the space, and
+refuses messages then ([WAL.md](WAL.md#when-the-disk-itself-is-full)). The first step of a
+transaction is always refused on a full disk.
+
+The relevant metrics on `/metrics` are `ironbus_produce_rejected_total` (produces shed),
+`ironbus_segments_reaped_total` (segments reclaimed by retention) and
+`ironbus_segments_force_reaped_total` (segments that drop-oldest has deleted).
 
 ### Memory mode (`--storage memory`)
 

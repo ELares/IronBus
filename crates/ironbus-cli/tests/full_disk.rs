@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// 96 kB that no compression makes smaller, neither in the broker nor in the file system.
 fn random(number: u64) -> Vec<u8> {
@@ -118,11 +119,69 @@ fn a_broker_leaves_space_free_for_others() {
     );
 }
 
-/// It needs `IRONBUS_SMALL_DISK`, a directory on a disk with some 100 MB, which it fills up.
+/// `IRONBUS_SMALL_DISK`, a directory on a disk with some 100 MB. A test fills that up, so there is only one at a time.
+fn small_disk() -> (PathBuf, MutexGuard<'static, ()>) {
+    static IN_USE: Mutex<()> = Mutex::new(());
+    let in_use = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+    let small_disk = std::env::var_os("IRONBUS_SMALL_DISK").unwrap();
+    (small_disk.into(), in_use)
+}
+
+/// With `drop-oldest`, a broker takes every message, and tells a consumer what it has missed.
+#[test]
+#[ignore = "needs a small disk, as CI has one"]
+fn a_broker_makes_room_on_a_full_disk() {
+    let (small_disk, _in_use) = small_disk();
+    let settings = [
+        "--max-segment-bytes",
+        "4000000",
+        "--disk-full-policy",
+        "drop-oldest",
+    ];
+    for stream in ["", "orders"] {
+        let dir = tempfile::tempdir_in(&small_disk).unwrap();
+        let (broker, health) = Broker::start_with_health(dir.path(), &settings);
+        let mut client = connect(&broker, stream, "a");
+        assert!(publish(&mut client, stream, 0));
+        consume(&mut client, 0, 1);
+
+        let space = || DiskSpace::of_directory(dir.path()).unwrap();
+        let end = space().free / 96_000 * 2;
+        for number in 1..end {
+            assert!(publish(&mut client, stream, number), "{number} of {end}");
+        }
+        let (space, min_free) = (space(), space().total / 20);
+        assert!(space.free > min_free * 9 / 10, "{space:?}");
+        assert!(space.free < min_free + 6_000_000, "{space:?}");
+        assert!(!reports_a_full_disk(&health));
+
+        // Returns the first message that the client can still get.
+        let first_after = |client: &mut Client, position| {
+            let fetch = client.fetch(1).unwrap();
+            let [missed] = fetch.truncations[..] else {
+                panic!("{fetch:?}");
+            };
+            assert_eq!(missed.skipped, missed.earliest_retained - position);
+            missed.earliest_retained
+        };
+        let first = first_after(&mut client, 1);
+        assert!((end / 4..end * 3 / 4).contains(&first), "{first} of {end}");
+        consume(&mut client, first, end);
+        broker.stop();
+
+        let broker = Broker::start(dir.path(), &settings);
+        let mut client = connect(&broker, stream, "b");
+        assert_eq!(first_after(&mut client, 0), first);
+        consume(&mut client, first, end);
+        assert!(publish(&mut client, stream, end));
+        broker.stop();
+    }
+}
+
 #[test]
 #[ignore = "needs a small disk, as CI has one"]
 fn a_broker_goes_on_after_its_disk_was_full() {
-    let small_disk = PathBuf::from(std::env::var_os("IRONBUS_SMALL_DISK").unwrap());
+    let (small_disk, _in_use) = small_disk();
     for stream in ["", "orders"] {
         for min_free_bytes in [None, Some("0")] {
             let dir = tempfile::tempdir_in(&small_disk).unwrap();

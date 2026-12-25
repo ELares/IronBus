@@ -32,6 +32,7 @@ use ironbus_storage::cold::{
 use ironbus_storage::fault::FaultFs;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
+use ironbus_storage::limited::LimitedFs;
 use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig, RetentionBounds};
 use ironbus_storage::segment::StorageError;
 
@@ -206,6 +207,36 @@ fn the_last_segment_is_not_offloaded() {
     log.set_cold_store(store, ColdStorageConfig::enabled(0));
     assert_eq!(read_all(&log), stored);
     assert_eq!(append(&mut log).unwrap().get(), stored.len() as u64);
+}
+
+/// Giving up a segment that is in the cold store makes no room on the disk of the log.
+#[test]
+fn offloaded_messages_are_not_dropped_when_the_disk_is_full() {
+    let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 20);
+    let mut log = Log::open(fs, ManualClock::new(), config()).unwrap();
+    let store: Arc<dyn ColdStore> = Arc::new(FsColdStore::new(InMemoryFs::new()));
+    log.set_cold_store(store, ColdStorageConfig::enabled(3));
+    append_n(&mut log, 60);
+    let segments = log.segment_count();
+    let record = Append {
+        timestamp_ms: 0,
+        flags: RecordFlags::EMPTY,
+        key: b"",
+        headers: b"",
+        payload: &[7; 100],
+    };
+    disk.set_free(0);
+    assert!((0..5).any(|_| log.append(&record).is_err()));
+    // While all segments are here, the oldest can go.
+    assert!(log.drop_oldest(&record).unwrap().is_some());
+    disk.set_free(1 << 20);
+    assert!(log.offload_cold_segments().unwrap() > 1);
+    let first = log.earliest_offset();
+    disk.set_free(0);
+    assert!((0..5).any(|_| log.append(&record).is_err()));
+    assert!(log.drop_oldest(&record).unwrap().is_none());
+    assert_eq!(log.earliest_offset(), first);
+    assert_eq!(log.segment_count(), segments - 1);
 }
 
 #[test]

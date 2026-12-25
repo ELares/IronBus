@@ -149,9 +149,9 @@ it would stay free, only this record is refused:
   `StorageError::DiskFull`. Nothing was written, so nothing has to be cut off. All records
   that were accepted before have their space, also the ones that wait for a group commit,
   and so has the footer. The log goes on as soon as there is space, without a restart.
-- The producer is told `ERR_AT_CAPACITY`, as at the size limit. `disk_full_policy =
-  drop-oldest` deletes nothing then, because others can take the space that this frees
-  ([WAL.md](WAL.md), "When the disk itself is full").
+- The producer is told `ERR_AT_CAPACITY`, as at the size limit. With `disk_full_policy =
+  drop-oldest`, the broker first deletes the oldest messages of the log, if that can help
+  ([WAL.md](WAL.md#when-the-disk-itself-is-full)).
 - A new segment needs a directory entry and space for its header. If there is none, the
   next append tries again.
 

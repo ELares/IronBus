@@ -893,6 +893,14 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
         self.inner.location()
     }
 
+    fn disk_space(&self) -> Option<DiskSpace> {
+        self.inner.disk_space()
+    }
+
+    fn await_space(&self, free: u64) {
+        self.inner.await_space(free);
+    }
+
     fn sync_is_real_barrier(&self) -> bool {
         // Delegate: the fault layer adds test hooks, not durability — whether a sync is a real
         // barrier is decided by where the bytes actually land (#1026). A `FaultFs<InMemoryFs>` test

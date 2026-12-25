@@ -1507,6 +1507,12 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
         false
     }
 
+    /// Whether old messages make room for new ones ([`DiskFullPolicy::DropOldest`]), published and read the same
+    /// way.
+    fn drops_oldest(&self) -> bool {
+        false
+    }
+
     /// Whether the append actor is still RUNNING (#922): a cheap LOCAL, non-blocking atomic read of the
     /// shared `actor_alive` flag (#949) — `true` while [`run_actor`] runs, flipped `false` by its drop
     /// guard on return OR unwind (a PANIC also clears it). The DEFAULT impl returns `true` (no actor /
@@ -1716,6 +1722,10 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
 
     fn refuses_for_space(&self, now_monotonic_nanos: u64) -> bool {
         self.actor_watchdog.refuses_for_space(now_monotonic_nanos)
+    }
+
+    fn drops_oldest(&self) -> bool {
+        self.actor_watchdog.drops_oldest()
     }
 
     fn actor_alive(&self) -> bool {
@@ -1961,6 +1971,11 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
         self.shards
             .iter()
             .any(|shard| shard.refuses_for_space(now_monotonic_nanos))
+    }
+
+    fn drops_oldest(&self) -> bool {
+        // All shards have the same configuration.
+        self.primary().drops_oldest()
     }
 
     fn actor_alive(&self) -> bool {
@@ -2373,6 +2388,7 @@ where
     // default. The actor's clock is read for the stamp; the health server reads the SAME clock seam.
     let actor_watchdog = Arc::new(ActorWatchdog::new(0));
     actor_watchdog.publish_unavailable_streams(engine.unavailable_streams());
+    actor_watchdog.publish_drops_oldest(engine.drops_oldest());
     let actor_watchdog_thread = Arc::clone(&actor_watchdog);
     let actor_clock = clock.clone();
     // The shared actor-liveness flag (#949): `true` now, flipped `false` by the drop guard below when
@@ -2837,6 +2853,7 @@ where
         watchdog.publish_writer(engine.is_healthy(), engine.freeze_reason());
         watchdog.publish_unavailable_streams(engine.unavailable_streams());
         watchdog.publish_refused_for_space(engine.refused_for_space_at());
+        watchdog.publish_drops_oldest(engine.drops_oldest());
         // The batch committed (its fsync returned) and the queue drained: the actor returns to IDLE
         // (it blocks in `rx.recv()` next), so clear the watchdog — an idle actor is never wedged (#862).
         // ORDER IS LOAD-BEARING: `mark_idle` is a RELEASE store that publishes the `publish_writer`
@@ -3051,6 +3068,7 @@ where
         watchdog.publish_writer(engine.is_healthy(), engine.freeze_reason());
         watchdog.publish_unavailable_streams(engine.unavailable_streams());
         watchdog.publish_refused_for_space(engine.refused_for_space_at());
+        watchdog.publish_drops_oldest(engine.drops_oldest());
         watchdog.mark_idle();
     }
 }
@@ -4446,6 +4464,39 @@ mod tests {
             assert!(!refuses(), "{durability_level:?}");
             let _ = handle.shutdown();
             actor.join().unwrap();
+        }
+    }
+
+    /// `/readyz` needs to know that, and it can change while the broker is running.
+    #[test]
+    fn the_actor_publishes_whether_old_messages_make_room() {
+        use crate::engine::DurabilityLevel;
+        let policies = [DiskFullPolicy::DropNew, DiskFullPolicy::DropOldest];
+        for durability_level in [DurabilityLevel::Sync, DurabilityLevel::Interval] {
+            for at_start in policies {
+                let config = EngineConfig {
+                    durability_level,
+                    disk_full_policy: at_start,
+                    ..config()
+                };
+                let engine = Engine::open(InMemoryFs::new(), ManualClock::new(), config).unwrap();
+                let (handle, actor) = spawn_actor(engine, DEFAULT_CHANNEL_BOUND);
+                let drops_oldest = |policy| {
+                    let expected = policy == DiskFullPolicy::DropOldest;
+                    assert_eq!(handle.drops_oldest(), expected, "{durability_level:?}");
+                };
+                drops_oldest(at_start);
+                for policy in policies.into_iter().chain(policies) {
+                    let bounds = ironbus_storage::log::RetentionBounds::default();
+                    handle
+                        .with(move |e| e.apply_reloadable_config(bounds, policy))
+                        .unwrap();
+                    handle.with(|_| ()).unwrap(); // the batch before this one is finished now
+                    drops_oldest(policy);
+                }
+                let _ = handle.shutdown();
+                actor.join().unwrap();
+            }
         }
     }
 

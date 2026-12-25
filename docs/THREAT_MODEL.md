@@ -151,8 +151,8 @@ when deciding where to deploy the broker.
   whole old fully-consumed sealed segments under size / age / count bounds, never
   below the slowest consumer's committed offset and never the active segment
   (`crates/ironbus-server/src/engine.rs`, `Log::reap`, #13 / #80). The opt-in
-  drop-oldest policy force-reaps the oldest segment to bound disk under sustained
-  overload (#82). These bound disk growth; they do not authenticate the producer
+  drop-oldest policy force-reaps the oldest segments, at the byte cap or on a full disk, to
+  bound disk under sustained overload (#82). These bound disk growth; they do not authenticate the producer
   driving it.
 - **A malicious or corrupt on-disk file.**
   *Mitigated for integrity (fail-closed), not for confidentiality or

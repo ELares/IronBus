@@ -7,7 +7,7 @@
 //! fully controls, including directory-entry durability across a simulated power loss
 //! (a created-but-not-dir-synced segment vanishes; a not-yet-durable removal is undone).
 
-use crate::io::{EphemeralFile, InMemoryFile, RandomAccessFile};
+use crate::io::{DiskSpace, EphemeralFile, InMemoryFile, RandomAccessFile};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -21,6 +21,8 @@ use crate::io::{sync_dir, StdFile};
 use crate::io::{DirectFile, MaybeDirectFile};
 #[cfg(unix)]
 use crate::substrate::ResolvedIoMode;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 /// A flat directory of named files: the seam through which the storage engine
 /// creates, opens, lists, and removes the segment files of one data directory.
@@ -134,6 +136,19 @@ pub trait Filesystem: Send + Sync {
     /// inner backend.
     fn location(&self) -> String {
         String::from("memory")
+    }
+
+    /// The space of the disk that this directory is on. `None`, the default, if that is not known. A wrapper
+    /// should delegate to its inner backend.
+    fn disk_space(&self) -> Option<DiskSpace> {
+        None
+    }
+
+    /// Waits until `free` bytes of the disk are free after files were deleted, but only for a moment. Not every file
+    /// system gives their space back at once, and some have to be asked. The default does nothing. A wrapper should
+    /// delegate to its inner backend.
+    fn await_space(&self, free: u64) {
+        let _ = free;
     }
 }
 
@@ -640,6 +655,36 @@ impl Filesystem for StdFs {
         self.root.display().to_string()
     }
 
+    fn disk_space(&self) -> Option<DiskSpace> {
+        DiskSpace::of_directory(&self.root)
+    }
+
+    fn await_space(&self, free: u64) {
+        let began = Instant::now();
+        let is_free_within = |millis| loop {
+            if self.disk_space().map_or(true, |space| space.free >= free) {
+                return true;
+            }
+            if began.elapsed() >= Duration::from_millis(millis) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        // XFS only needs a moment.
+        if is_free_within(5) {
+            return;
+        }
+        // Btrfs gives the space back when it writes everything to the disk. That can take a while if other programs
+        // have written much, so nobody waits for this thread. By itself, Btrfs does it every 30 seconds.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let root = self.root.clone();
+            let thread = std::thread::Builder::new().name("ironbus-await-space".to_string());
+            let _ = thread.spawn(move || crate::io::sync_whole_disk(&root));
+        }
+        is_free_within(100);
+    }
+
     fn subdir(&self, name: &str) -> io::Result<StdFs> {
         let path = self.resolve(name)?;
         // Create the subdirectory if it does not exist; an existing one is fine (the DLQ sink
@@ -1079,6 +1124,26 @@ mod std_tests {
         assert_eq!(&buf, b"hello");
         fs.remove("seg-000001.log").unwrap();
         assert!(fs.list().unwrap().is_empty());
+    }
+
+    /// Another program can take the space at the same time, or a snapshot keep it.
+    #[test]
+    fn nobody_waits_long_for_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = StdFs::new(dir.path().to_path_buf());
+        let waited_for = |free| {
+            let began = Instant::now();
+            fs.await_space(free);
+            began.elapsed()
+        };
+        let forever = waited_for(u64::MAX);
+        assert!(forever >= Duration::from_millis(100), "{forever:?}");
+        // The machine can be busy.
+        assert!(forever < Duration::from_secs(30), "{forever:?}");
+        let fastest = (0..20).map(|_| waited_for(0)).min();
+        assert!(fastest < Some(Duration::from_millis(100)), "{fastest:?}");
+        let gone = StdFs::new(dir.path().join("missing"));
+        gone.await_space(u64::MAX);
     }
 
     #[test]

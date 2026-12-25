@@ -32,6 +32,7 @@ use ironbus_core::compress::{
 use ironbus_core::confirm::{ConfirmConfig, ConfirmRegistry, ConfirmStatus, ReadyConfirm};
 use ironbus_core::cursor::{AckCursor, BoundedAck};
 use ironbus_core::delivery::{DeliveryConfig, Disposition};
+use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
 use ironbus_core::keyshared::{KeyOrdering, KeyRouter, MemberId, RouteDecision};
 use ironbus_core::lease::{
     AckOutcome, Claim, ExtendOutcome, LeaseConfig, LeaseTable, LeaseToken, NackOutcome,
@@ -71,12 +72,10 @@ use ironbus_storage::txn::{TxnStore, TxnStoreError};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// What the engine does with a produce that would exceed the durable-log byte cap
-/// ([`LogConfig::max_total_bytes`]): the overflow policy (#82). It does not matter when the disk itself is
-/// full: the produce is refused then ([`StorageError::DiskFull`]). The default, [`DiskFullPolicy::DropNew`],
-/// is the historical drop-new shed; [`DiskFullPolicy::DropOldest`] is the opt-in telemetry-style
-/// reclamation that frees space by deleting the OLDEST sealed segment (even one a slow consumer
-/// has not consumed) and then accepts the produce.
+/// What the engine does with a message for which a stream has no room, because its log is at its size limit
+/// ([`LogConfig::max_total_bytes`]) or the disk is full: the overflow policy (#82). It counts for every kind of
+/// stream, but not for dead letters, messages that are only prepared in a transaction, and the copies on a cluster
+/// node.
 ///
 /// `Block` (stall the producer until space frees) and `Refuse` are out of scope for v1: the README
 /// froze `block` as opt-in-only and we do not add a producer stall here. Only the two drop policies
@@ -84,19 +83,15 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiskFullPolicy {
-    /// Reject the over-cap produce (the drop-new shed): nothing is written, the producer is told
-    /// promptly via the non-fatal [`StorageError::AtCapacity`], and the `produce_rejected` counter
-    /// increments. This is the historical behavior and the DEFAULT, so an unconfigured engine is
-    /// unchanged. Durable topics use it: the newest data is shed once the cap is hit, the older
-    /// already-accepted data is preserved.
+    /// Refuses it, the default. Nothing is written, the producer is told promptly via the non-fatal
+    /// [`StorageError::AtCapacity`] or [`StorageError::DiskFull`], and the `produce_rejected` counter
+    /// increments. This is for streams of which no message may be lost.
     #[default]
     DropNew,
-    /// Reclaim space then accept the over-cap produce by force-reaping the OLDEST sealed segment,
-    /// IGNORING consumer-safety: it may delete records below a slow group's cursor (so that group
-    /// gets a one-time truncation on its next poll, #84). Telemetry topics use it: the freshest
-    /// data matters most, so the oldest is dropped to make room rather than rejecting the producer.
-    /// If only the active segment remains (nothing left to force out), it FALLS BACK to the
-    /// drop-new rejection, so a single oversized in-flight set cannot wedge the log empty.
+    /// Deletes the oldest messages of the same log until there is room, one segment at a time, even those that a
+    /// slow group still needs (it gets a one-time truncation on its next poll, #84). This is for telemetry,
+    /// where the newest messages matter most. It only refuses a message if deleting cannot make room for it
+    /// ([`Log::drop_oldest`]).
     DropOldest,
 }
 
@@ -395,12 +390,9 @@ pub struct EngineConfig {
     /// `max_retained_bytes` and `max_age_ms`: a sealed segment is deleted if ANY enabled bound
     /// says it should be. See [`Log::reap`].
     pub max_messages: u64,
-    /// The disk-full overflow policy (#82): what an over-cap produce does when the durable-log byte
-    /// cap ([`LogConfig::max_total_bytes`]) is hit. [`DiskFullPolicy::DropNew`] (the default) is the
-    /// historical drop-new shed, so an existing config is unchanged; [`DiskFullPolicy::DropOldest`]
-    /// opts in to force-reaping the oldest sealed segment to make room and then accepting the
-    /// produce. It has no effect unless `max_total_bytes` is set (with no cap, no produce is ever
-    /// over-cap, so neither policy ever triggers).
+    /// The disk-full overflow policy (#82): what happens to a message for which a log has no room, because it is
+    /// at its size limit ([`LogConfig::max_total_bytes`]) or the disk is full. [`DiskFullPolicy::DropNew`] (the
+    /// default) refuses it; [`DiskFullPolicy::DropOldest`] deletes the oldest messages of the same log instead.
     pub disk_full_policy: DiskFullPolicy,
     /// The most work-groups one engine may hold at once, INCLUDING the durable default group `""`
     /// (refs #240, #9, #10): bounds total consumer-state memory once the wire can name groups, so
@@ -1521,9 +1513,9 @@ pub struct Counters {
     /// codec; the stored (post-compression, on-flash) truth is `durable_record_bytes` and the
     /// #118 logical/physical write-amp meters.
     pub produced_bytes: u64,
-    /// Produces REJECTED because the durable log was at or over its byte cap (the drop-new
-    /// shed, refs #10, #13): nothing was written and no offset advanced. A rejected produce is
-    /// NOT counted in `produced` or `produced_bytes`; this is the operator's shed-rate signal.
+    /// Produces REJECTED because a log was at or over its byte cap or the disk was full (refs #10,
+    /// #13): nothing was written and no offset advanced. A rejected produce is NOT counted in
+    /// `produced` or `produced_bytes`; this is the operator's shed-rate signal.
     pub produce_rejected: u64,
     /// Message deliveries handed out by `poll` (a redelivery counts again).
     pub delivered: u64,
@@ -1558,11 +1550,11 @@ pub struct Counters {
     /// space-reclamation signal. Saturating.
     pub segments_reaped: u64,
     /// Whole old SEALED segments FORCE-reaped by the disk-full drop-oldest policy (#82): each
-    /// forced reap unlinks the oldest sealed segment to make room for an over-cap produce, IGNORING
-    /// consumer-safety (it may delete records a slow group has not consumed, which then sees a
-    /// one-time truncation, #84). Distinct from `segments_reaped` (consumer-safe retention): this
-    /// is the data-loss-bearing reclamation an operator watches when running `DropOldest`. Zero
-    /// under the default `DropNew` policy. Saturating.
+    /// forced reap unlinks the oldest sealed segment of a log that is at its byte cap, or cannot grow
+    /// because the disk is full, IGNORING consumer-safety (it may delete records a slow group has not
+    /// consumed, which then sees a one-time truncation, #84). Distinct from `segments_reaped`
+    /// (consumer-safe retention): this is the data-loss-bearing reclamation an operator watches when
+    /// running `DropOldest`. Zero under the default `DropNew` policy. Saturating.
     pub segments_force_reaped: u64,
     /// RECOVERY-LOSS records the durable log implies (#307, #98): the record-count of the loss the
     /// last recovery dropped (a torn tail or corrupt-skip span the durable `LossReport` records),
@@ -4252,9 +4244,7 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// the produce path never reaps. See [`EngineConfig::max_retained_bytes`],
     /// [`EngineConfig::max_age_ms`], and [`EngineConfig::max_messages`].
     retention: RetentionBounds,
-    /// The disk-full overflow policy (#82): `DropNew` (the default) sheds an over-cap produce,
-    /// `DropOldest` force-reaps the oldest sealed segment to make room then accepts it. See
-    /// [`EngineConfig::disk_full_policy`].
+    /// The disk-full overflow policy (#82), see [`EngineConfig::disk_full_policy`].
     disk_full_policy: DiskFullPolicy,
     /// The cap on the number of live work-groups, including the default (refs #240, #9, #10):
     /// a new NAMED group past this is rejected with [`EngineError::TooManyGroups`] before it is
@@ -4510,6 +4500,7 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// When the last message was refused because the disk is full, on the monotonic clock. `None` if the last one
     /// was accepted.
     refused_for_space_at: Option<u64>,
+    owed_space: Option<OwedSpace>,
     housekeeping_failures: HousekeepingFailures,
     /// When [`Engine::sweep_idle_groups`] goes on after a failure, on the monotonic clock.
     idle_sweep_resumes_at: u64,
@@ -4748,6 +4739,45 @@ fn storage_mode_mismatch(message: String) -> EngineError {
 /// Whether a log has refused a message because it is at its size limit or the disk is full.
 fn is_refused_as_full<T>(appended: &Result<T, StorageError>) -> bool {
     matches!(appended, Err(e) if e.is_at_capacity())
+}
+
+/// Whether a message was refused because the disk is full.
+fn is_refused_for_space<T>(appended: &Result<T, StorageError>) -> bool {
+    matches!(appended, Err(StorageError::DiskFull(_)))
+}
+
+/// How long to wait for the space of deleted messages at least ([`OwedSpace`]).
+const WAIT_FOR_SPACE_NANOS: u64 = 60_000_000_000;
+
+/// The space of messages that were deleted because the disk is full, as long as less than half of it has become free.
+/// That takes some file systems a moment, and a snapshot can keep it for weeks. No more messages are deleted
+/// meanwhile, or all of them could go for nothing.
+///
+/// There is one of these for all streams, because they are on the same disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwedSpace {
+    /// How much is free as soon as half of it is. What the engine has taken itself since, or given back, is
+    /// already in this.
+    expected_free: u64,
+    /// How long to wait for that. Then it is given up, and other messages can be deleted. If their space does not
+    /// become free either, the next wait is twice as long.
+    ///
+    /// The first time this is 0, because it need not mean anything: another program can have taken the space at the
+    /// same moment, and Btrfs can have said before that more is free than was.
+    wait_nanos: u64,
+    waits_until: u64,
+}
+
+/// The log that a message goes to.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// The default stream's.
+    Default,
+    Named(&'a StreamId),
+    /// The one log of all named streams in [`StorageMode::SharedWal`].
+    Shared,
+    /// That of a partition or a priority lane.
+    Partition(&'a StreamId, PartitionIndex),
 }
 
 /// The settings for a log that the engine commits after every message, which is each log except for the default
@@ -5398,6 +5428,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             cross_tenant_sharing_active: false,
             log_throttles: LogThrottles::default(),
             refused_for_space_at: None,
+            owed_space: None,
             housekeeping_failures: HousekeepingFailures::default(),
             idle_sweep_resumes_at: 0,
             // The opt-in dedup registry (#33), sized by the configured window. Empty until a
@@ -5712,8 +5743,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// broker, precisely because they are read only OFF the per-message hot path — the retention
     /// reaper and the disk-full make-room path — so changing them between commits is sound: the next
     /// reap uses the new bounds (still floored at the consumer protect offset by `reap_for_retention`,
-    /// so a tightened bound never reaps below a live group's cursor), and the next over-cap produce
-    /// uses the new policy. Every other engine knob (durability, flush, the per-consumer credits,
+    /// so a tightened bound never reaps below a live group's cursor), and the next produce that finds no
+    /// room uses the new policy. Every other engine knob (durability, flush, the per-consumer credits,
     /// max-in-flight, the segment size, the data dir) is contract- or layout-bound and requires a
     /// restart; the caller diffs those itself and refuses to apply a change here.
     ///
@@ -6924,21 +6955,18 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Appends a message and makes it durable before returning its offset (so a producer's
     /// ack is post-fsync).
     ///
-    /// When the durable-log byte cap is hit, the overflow policy ([`EngineConfig::disk_full_policy`])
-    /// decides the behavior. Under [`DiskFullPolicy::DropNew`] (the default) the over-cap produce is
-    /// rejected (the drop-new shed, behavior unchanged). Under [`DiskFullPolicy::DropOldest`] the
-    /// engine first tries the consumer-safe reaper, then force-reaps the OLDEST sealed segment
-    /// (ignoring consumer-safety, #82) to make room, and retries the append; a consumer whose
-    /// cursor was force-reaped away sees a one-time truncation on its next poll (#84). If only the
-    /// active segment remains (nothing left to force out), `DropOldest` falls back to the drop-new
-    /// rejection, so a single oversized in-flight set cannot wedge the log empty.
+    /// When the durable log is at its byte cap or the disk is full, the consumer-safe reaper runs. If
+    /// that does not make room, the overflow policy ([`EngineConfig::disk_full_policy`]) decides:
+    /// [`DiskFullPolicy::DropNew`] (the default) rejects the produce, [`DiskFullPolicy::DropOldest`]
+    /// deletes the oldest messages, read or not (#82). A consumer whose cursor was force-reaped away
+    /// sees a one-time truncation on its next poll (#84).
     ///
     /// # Errors
-    /// Propagates a storage error from the append or sync. A produce rejected because the
-    /// durable log is at its byte cap surfaces the non-fatal [`StorageError::AtCapacity`]
-    /// (wrapped in [`EngineError::Storage`]) and increments the `produce_rejected` counter;
-    /// nothing is appended and `produced` / `produced_bytes` do not move. Under `DropOldest` this
-    /// rejection only happens in the wedge-guard fall-back (only the active segment remains).
+    /// Propagates a storage error from the append or sync. A produce rejected because there is no room
+    /// surfaces the non-fatal [`StorageError::AtCapacity`] or [`StorageError::DiskFull`] (wrapped in
+    /// [`EngineError::Storage`]) and increments the `produce_rejected` counter; nothing is appended and
+    /// `produced` / `produced_bytes` do not move. Under `DropOldest` this only happens if deleting
+    /// messages does not make room.
     pub fn produce(&mut self, message: &Append<'_>) -> Result<Offset, EngineError> {
         // A single produce is exactly a one-message group commit: append (no sync), then the one
         // durability barrier that covers it, then the post-sync bookkeeping. The append-actor's
@@ -7165,12 +7193,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // dirties the StreamSet's `""` slot (the default stream lives on `self.log`), the default
         // stream's durability is entirely unaffected. An empty `subject` is byte-for-byte the
         // historical subject-less named append.
-        let mut appended = self.streams.append_to_with_subject(&id, message, subject);
-        if is_refused_as_full(&appended) {
-            self.reap_named_for_retention(&id);
-            appended = self.streams.append_to_with_subject(&id, message, subject);
-        }
-        let offset = appended.map_err(|e| self.append_failed(stream, e))?;
+        let offset = self
+            .append_making_room(Target::Named(&id), message, |engine| {
+                engine.streams.append_to_with_subject(&id, message, subject)
+            })
+            .map_err(|e| self.append_failed(stream, e))?;
         // Per-stream PRODUCE throughput (#571): one record produced to THIS named stream, keyed by its
         // name (bounded + overflow-folded so an unbounded stream cardinality cannot OOM the node). The
         // default stream is counted in `append_no_sync` under the empty label; a named produce never
@@ -7216,9 +7243,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// After the durable commit this runs the GLOBAL retention reap (the shared-mode reduced
     /// contract, [`Engine::shared_reap_for_retention`]) exactly where the per-stream produce runs
-    /// its per-stream reap. Disk-full in shared mode is the ONE log's own byte cap: an over-cap
-    /// append surfaces the shared log's `AtCapacity` (there is no per-stream sub-log to shed from,
-    /// and drop-oldest force-reaping is not wired for the shared log — the reduced #1116 contract).
+    /// its per-stream reap. The size limit counts for the ONE log, too, so [`DiskFullPolicy::DropOldest`]
+    /// makes room at the expense of whichever streams have the oldest messages.
     ///
     /// # Errors
     /// The unsupported-subject reject above, [`EngineError::TooManyStreams`] from the distinct-
@@ -7240,12 +7266,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // (an index slot + its metadata dir — no fd, no per-stream log; the density point).
         self.check_stream_cap(id)?;
         self.ensure_named_stream_open(id)?;
-        let mut appended = self.append_to_shared_wal(id, message);
-        if is_refused_as_full(&appended) {
-            self.shared_reap_for_retention();
-            appended = self.append_to_shared_wal(id, message);
-        }
-        let position = appended.map_err(|e| self.append_failed(id.name(), e))?;
+        let position = self
+            .append_making_room(Target::Shared, message, |engine| {
+                engine.append_to_shared_wal(id, message)
+            })
+            .map_err(|e| self.append_failed(id.name(), e))?;
         // Per-stream PRODUCE throughput (#571), keyed by the stream name exactly as the per-stream
         // mode counts it (bounded + overflow-folded).
         self.accepted(id.name());
@@ -7288,21 +7313,24 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// whole shared log (the honest tradeoff vs. per-stream reaps). Key compaction (#337) is NOT
     /// wired for the shared log (its demux index is position-ordered and compaction would punch
     /// interior holes in it), so `maybe_compact` is deliberately absent here. A no-op when retention
-    /// is off, so an unconfigured shared-mode broker reaps nothing.
-    fn shared_reap_for_retention(&mut self) {
+    /// is off, so an unconfigured shared-mode broker reaps nothing. Returns how many bytes of messages it has
+    /// deleted.
+    fn shared_reap_for_retention(&mut self) -> u64 {
         if self.retention == RetentionBounds::default() {
-            return;
+            return 0;
         }
-        let floor = self.shared_reap_floor();
-        if let Some(wal) = self.shared_wal.as_mut() {
-            let done = wal.housekeep(self.retention, Offset::new(floor));
-            self.record_housekeeping(SHARED_WAL_SUBDIR, done);
-        }
+        let floor = Offset::new(self.shared_reap_floor());
+        let retention = self.retention;
+        self.shared_wal
+            .as_mut()
+            .map(|wal| wal.housekeep(retention, floor))
+            .map_or(0, |done| self.record_housekeeping(SHARED_WAL_SUBDIR, done))
     }
 
-    /// Enters into the counters what the housekeeping of `stream` has done. A failure is counted and logged
-    /// here, and goes no further: it affects no message, and the housekeeping goes on after a pause.
-    fn record_housekeeping(&mut self, stream: &str, done: Housekeeping) {
+    /// Enters into the counters what the housekeeping of `stream` has done, and returns how many bytes of messages
+    /// it has deleted. A failure is counted and logged here, and goes no further: it affects no message, and the
+    /// housekeeping goes on after a pause.
+    fn record_housekeeping(&mut self, stream: &str, done: Housekeeping) -> u64 {
         self.counters.segments_reaped = self
             .counters
             .segments_reaped
@@ -7319,6 +7347,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 self.log_housekeeping_failure(stream, "compaction", &e);
             }
         }
+        done.reaped.bytes_reaped
     }
 
     fn log_housekeeping_failure(
@@ -7609,46 +7638,37 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         idx: PartitionIndex,
         message: &Append<'_>,
     ) -> Result<Offset, EngineError> {
-        let mut appended = self.partition_log_mut(id, idx)?.append(message);
-        if is_refused_as_full(&appended) {
-            self.reap_partition_for_retention(id, idx);
-            appended = self.partition_log_mut(id, idx)?.append(message);
-        }
-        appended.map_err(|e| self.append_failed(id.name(), e))
+        self.append_making_room(Target::Partition(id, idx), message, |engine| {
+            match engine.partition_log_mut(id, idx) {
+                Some(log) => log.append(message),
+                None => Err(StorageError::Io(std::io::Error::other(
+                    "the partition is not open",
+                ))),
+            }
+        })
+        .map_err(|e| self.append_failed(id.name(), e))
     }
 
-    fn partition_log_mut(
-        &mut self,
-        id: &StreamId,
-        idx: PartitionIndex,
-    ) -> Result<&mut Log<F, C>, EngineError> {
-        self.partitioned
-            .get_mut(id)
-            .and_then(|ps| ps.partition_mut(idx))
-            .ok_or_else(|| EngineError::UnknownStream {
-                name: id.name().to_string(),
-            })
+    fn partition_log_mut(&mut self, id: &StreamId, idx: PartitionIndex) -> Option<&mut Log<F, C>> {
+        self.partitioned.get_mut(id)?.partition_mut(idx)
     }
 
     /// Per-partition retention + compaction (#693), the per-partition twin of
     /// [`Engine::reap_named_for_retention`]: reaps fully-consumed old sealed segments of partition
     /// `idx`'s sub-log past the retention bound (floored at that partition's own min-committed offset)
     /// and runs one off-hot-path compaction pass, reusing the same [`Log::housekeep`] machinery per
-    /// partition. A no-op unless retention or compaction is configured.
-    fn reap_partition_for_retention(&mut self, id: &StreamId, idx: PartitionIndex) {
+    /// partition. A no-op unless retention or compaction is configured. Returns how many bytes of messages it has
+    /// deleted.
+    fn reap_partition_for_retention(&mut self, id: &StreamId, idx: PartitionIndex) -> u64 {
         let protect_below = if self.retention == RetentionBounds::default() {
             0
         } else {
             self.min_committed_offset_partition(id, idx)
         };
-        if let Some(log) = self
-            .partitioned
-            .get_mut(id)
-            .and_then(|ps| ps.partition_mut(idx))
-        {
-            let done = log.housekeep(self.retention, protect_below, &self.compaction);
-            self.record_housekeeping(id.name(), done);
-        }
+        let (retention, compaction) = (self.retention, self.compaction);
+        self.partition_log_mut(id, idx)
+            .map(|log| log.housekeep(retention, protect_below, &compaction))
+            .map_or(0, |done| self.record_housekeeping(id.name(), done))
     }
 
     /// The min committed offset across partition `(id, idx)`'s consumer groups (#693), the retention
@@ -10733,7 +10753,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// This is also the single write-path COMPRESSION seam (#430, ADR-0003): with a non-`None`
     /// [`EngineConfig::compression`] codec, the payload is compressed HERE, before
-    /// `append_with_policy`, so the CRC, the byte-cap and segment-roll checks,
+    /// `append_making_room`, so the CRC, the byte-cap and segment-roll checks,
     /// `durable_record_bytes`, and the #118 write-amp meters all account the STORED bytes. The two
     /// ADR-0003 write guards (the 64-byte raw-store threshold and the never-expand guard) keep a
     /// small or incompressible payload stored raw, byte-identical to an uncompressed write; a
@@ -10889,7 +10909,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             None
         };
         let offset = self
-            .append_with_policy(to_append, effective_precomputed, subject)
+            .append_making_room(Target::Default, to_append, |engine| {
+                engine.log_append(to_append, effective_precomputed, subject)
+            })
             .map_err(|e| self.append_failed("", e))?;
         // The record bytes are counted at append time (the bytes are committed to the active
         // segment), but the durable head and the fsync histogram advance only in `commit_batch`.
@@ -11949,42 +11971,142 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.log.unsynced_bytes()
     }
 
-    /// Appends `message` to the default stream's log, returning the storage-level result.
+    /// Appends `message` to the log of `target` with `append`, and makes room for it there if necessary.
     ///
     /// If the log is at its size limit ([`StorageError::AtCapacity`]) or the disk is full
     /// ([`StorageError::DiskFull`]), this first deletes what retention no longer keeps. That otherwise happens
     /// after a commit, and a full log gets none, so it would stay full for good. If it is not enough, the
-    /// overflow policy decides about a log at its size limit (#82):
+    /// overflow policy decides (#82):
     ///
     /// - [`DiskFullPolicy::DropNew`] (the default) refuses the message.
-    /// - [`DiskFullPolicy::DropOldest`] deletes the OLDEST sealed segments until there is room, even those
-    ///   that a slow consumer still needs. It only refuses the message if none is left.
-    ///
-    /// If the disk is full, the message is refused under both. Deleting messages need not make room there, since
-    /// a snapshot may keep the files and other programs may take the space, so it could cost all of them for
-    /// nothing.
+    /// - [`DiskFullPolicy::DropOldest`] deletes the oldest segments of the log until there is room, even those
+    ///   that a slow consumer still needs. It refuses the message if that cannot help ([`Log::drop_oldest`]), or
+    ///   while it still has to turn out whether it does ([`OwedSpace`]).
     ///
     /// The opt-in daily-write-budget shed ([`StorageError::DailyWriteBudgetExceeded`], #118) is final under
     /// EVERY policy: no reap ever lowers today's physical-write meter, so force-reaping to relieve it would
     /// erase the durable log segment by segment without ever admitting the produce.
-    fn append_with_policy(
+    fn append_making_room<T>(
         &mut self,
+        target: Target<'_>,
         message: &Append<'_>,
-        precomputed: Option<BodyChecksums>,
-        subject: &[u8],
-    ) -> Result<Offset, StorageError> {
-        let mut appended = self.log_append(message, precomputed, subject);
-        if is_refused_as_full(&appended) {
-            self.reap_for_retention();
-            appended = self.log_append(message, precomputed, subject);
+        append: impl Fn(&mut Self) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        // If the space has become free, that has to be seen before the message takes some of it.
+        let free_before = self.owed_space.and_then(|_| self.free_space());
+        if !self.is_owed_at(free_before) {
+            self.owed_space = None;
         }
-        while matches!(appended, Err(StorageError::AtCapacity { .. }))
-            && self.disk_full_policy == DiskFullPolicy::DropOldest
-            && self.force_out_oldest_segment()?
-        {
-            appended = self.log_append(message, precomputed, subject);
+        let owed = self.owed_space;
+        let appended = self.append_or_delete(target, message, append);
+        if self.owed_space == owed {
+            let len = message.key.len() + message.headers.len() + message.payload.len();
+            let stored = appended
+                .as_ref()
+                .map_or(0, |_| RECORD_HEADER_LEN + len + RECORD_TRAILER_LEN);
+            self.leave_out_own_changes(free_before, stored as u64);
+        } else if appended.is_ok() {
+            // Messages were deleted for this one, and that has helped.
+            self.owed_space = None;
         }
         appended
+    }
+
+    /// Appends a message for [`Engine::append_making_room`], and deletes others for as long as it is refused and
+    /// that can help.
+    fn append_or_delete<T>(
+        &mut self,
+        target: Target<'_>,
+        message: &Append<'_>,
+        append: impl Fn(&mut Self) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut appended = append(self);
+        if is_refused_as_full(&appended) {
+            let free = self.free_space();
+            let deleted = match target {
+                Target::Default => self.reap_for_retention(),
+                Target::Named(id) => self.reap_named_for_retention(id),
+                Target::Shared => self.shared_reap_for_retention(),
+                Target::Partition(id, idx) => self.reap_partition_for_retention(id, idx),
+            };
+            if is_refused_for_space(&appended) && deleted > 0 {
+                self.expect_space(free, deleted, WAIT_FOR_SPACE_NANOS);
+            }
+            appended = append(self);
+        }
+        while is_refused_as_full(&appended) {
+            let is_for_space = is_refused_for_space(&appended);
+            if is_for_space && self.is_space_awaited() {
+                break;
+            }
+            let free = self.free_space();
+            let Some(deleted) = self.drop_oldest(target, message)? else {
+                break;
+            };
+            if is_for_space {
+                self.expect_space(free, deleted, 0);
+            }
+            appended = append(self);
+        }
+        appended
+    }
+
+    /// How much of the disk is free. `None` if that is not known.
+    fn free_space(&self) -> Option<u64> {
+        let space = self.log.filesystem().disk_space()?;
+        Some(space.free)
+    }
+
+    /// Notes that messages with `deleted` bytes were deleted because the disk is full, and waits a moment for their
+    /// space. `free` is how much was free before. If the last ones had their space back, or there were none,
+    /// `first_wait_nanos` is how long no others are deleted at most ([`OwedSpace::wait_nanos`]).
+    fn expect_space(&mut self, free: Option<u64>, deleted: u64, first_wait_nanos: u64) {
+        let free = free.unwrap_or(0);
+        let wait_nanos = match self.owed_space {
+            Some(owed) if free < owed.expected_free => {
+                let twice = owed.wait_nanos.saturating_mul(2);
+                twice.max(WAIT_FOR_SPACE_NANOS)
+            }
+            _ => first_wait_nanos,
+        };
+        let expected_free = free.saturating_add(deleted / 2);
+        self.owed_space = Some(OwedSpace {
+            expected_free,
+            wait_nanos,
+            waits_until: self.log.now_monotonic().saturating_add(wait_nanos),
+        });
+        self.log.filesystem().await_space(expected_free);
+    }
+
+    /// Adjusts what is to be free by what the engine has changed itself since `free_before` was. Where nobody can
+    /// tell what is free, that is at least the message that it has `stored`.
+    fn leave_out_own_changes(&mut self, free_before: Option<u64>, stored: u64) {
+        let Some(mut owed) = self.owed_space else {
+            return;
+        };
+        let (before, after) = match (free_before, self.free_space()) {
+            (Some(before), Some(after)) => (before, after),
+            _ => (stored, 0),
+        };
+        owed.expected_free = owed
+            .expected_free
+            .saturating_add(after)
+            .saturating_sub(before);
+        self.owed_space = Some(owed);
+    }
+
+    /// Whether less than half of the space of the last deleted messages has become free, as far as can be told, if
+    /// `free` is what is free now.
+    fn is_owed_at(&self, free: Option<u64>) -> bool {
+        self.owed_space
+            .is_some_and(|owed| free.unwrap_or(0) < owed.expected_free)
+    }
+
+    /// Whether it is too early to delete more messages because the disk is full.
+    fn is_space_awaited(&self) -> bool {
+        let now = self.log.now_monotonic();
+        self.owed_space.is_some_and(|owed| now < owed.waits_until)
+            && self.is_owed_at(self.free_space())
     }
 
     /// Dispatches to [`Log::append`] or [`Log::append_precomputed`] (#830), storing the optional
@@ -12007,29 +12129,61 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
-    /// Deletes the OLDEST sealed segment of the default stream, even one that a slow consumer still needs (it
-    /// sees a one-time truncation on its next poll, #84). Returns whether there was one.
-    fn force_out_oldest_segment(&mut self) -> Result<bool, StorageError> {
-        if self.log.reap_oldest_forced()?.is_none() {
-            return Ok(false);
+    /// Deletes the oldest segment in the log of `target` to make room for `message`, even one that a slow consumer
+    /// still needs (it sees a one-time truncation on its next poll, #84). Returns how many bytes of messages that
+    /// were, or `None` if the overflow policy does not allow it, or if it cannot help.
+    fn drop_oldest(
+        &mut self,
+        target: Target<'_>,
+        message: &Append<'_>,
+    ) -> Result<Option<u64>, StorageError> {
+        if !self.drops_oldest() {
+            return Ok(None);
         }
+        let (stream, dropped) = match target {
+            Target::Default => ("", self.log.drop_oldest(message)?),
+            Target::Named(id) => {
+                let log = self.streams.get_mut(id);
+                (
+                    id.name(),
+                    log.map_or(Ok(None), |log| log.drop_oldest(message))?,
+                )
+            }
+            Target::Shared => {
+                let wal = self.shared_wal.as_mut();
+                let dropped = wal.map_or(Ok(None), |wal| wal.drop_oldest(message))?;
+                (SHARED_WAL_SUBDIR, dropped)
+            }
+            Target::Partition(id, idx) => {
+                let log = self.partition_log_mut(id, idx);
+                (
+                    id.name(),
+                    log.map_or(Ok(None), |log| log.drop_oldest(message))?,
+                )
+            }
+        };
+        let Some(dropped) = dropped else {
+            return Ok(None);
+        };
         self.counters.segments_force_reaped = self.counters.segments_force_reaped.saturating_add(1);
-        let earliest = self.log.earliest_offset().get();
         let now = self.log.now_monotonic();
         if let Some(held_back) = self.log_throttles.force_reaped.admit(now) {
             tracing::warn!(
-                oldest_kept = earliest,
+                stream,
                 held_back,
                 "deleted the oldest messages to make room, whether or not they were read"
             );
         }
-        // The Level-2 force-reap terminal (#497): a record below the NEW earliest-retained offset can
-        // never be consumed (acked) by the designated group. Fire a `DeadLettered` `ProduceConfirm` for
-        // every pending L2 confirm now below that floor, so the producer is not left awaiting a confirm
-        // the broker has made impossible. A no-op unless an L2 confirm was pending in the reaped span.
-        // Same threat class as the dead-letter terminal.
-        self.terminate_confirms_below(earliest, ConfirmStatus::DeadLettered);
-        Ok(true)
+        if matches!(target, Target::Default) {
+            // The Level-2 force-reap terminal (#497): a record below the NEW earliest-retained offset can
+            // never be consumed (acked) by the designated group. Fire a `DeadLettered` `ProduceConfirm` for
+            // every pending L2 confirm now below that floor, so the producer is not left awaiting a confirm
+            // the broker has made impossible. A no-op unless an L2 confirm was pending in the reaped span.
+            // Same threat class as the dead-letter terminal.
+            let earliest = self.log.earliest_offset().get();
+            self.terminate_confirms_below(earliest, ConfirmStatus::DeadLettered);
+        }
+        Ok(Some(dropped.bytes_reaped))
     }
 
     /// Reclaims disk by reaping fully-consumed old sealed segments when the durable log trips any
@@ -12044,14 +12198,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// reaped segments (saturating), regardless of which bound triggered.
     ///
     /// This is called after a produce has succeeded and was counted, and before one is refused because the log
-    /// is full. A failure changes nothing about either ([`Engine::record_housekeeping`]).
+    /// is full. A failure changes nothing about either ([`Engine::record_housekeeping`]). Returns how many bytes of
+    /// messages it has deleted.
     ///
     /// The `compact_and_delete` order (#337) is fixed and load-bearing: the cheap WHOLE-SEGMENT
     /// reaper runs FIRST (so CPU and flash are never spent compacting a segment about to be
     /// reaped), THEN, if an operator enabled compaction, one rate-limited pass of it. That only ever reads
     /// SEALED segments and writes a NEW v2 segment, never the active one, so it does not race or block
     /// the append path.
-    fn reap_for_retention(&mut self) {
+    fn reap_for_retention(&mut self) -> u64 {
         let protect_below = if self.retention == RetentionBounds::default() {
             0
         } else {
@@ -12060,7 +12215,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let done = self
             .log
             .housekeep(self.retention, protect_below, &self.compaction);
-        self.record_housekeeping("", done);
+        let deleted = self.record_housekeeping("", done);
         // The OPT-IN tiered-storage offload (#643): after compaction, tier the cold sealed prefix out
         // to the object store. A no-op (cheap early return) unless a backend is attached AND offload
         // is enabled, so a non-tiered broker pays nothing. Runs here on the retention tick, serialized
@@ -12083,6 +12238,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                  the next tick retries (produce path unaffected)"
             );
         }
+        deleted
     }
 
     /// The per-NAMED-stream twin of [`Engine::reap_for_retention`] (#566): reclaims disk on stream
@@ -12106,16 +12262,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// unlinks whole SEALED segments strictly below the min-committed floor, and those files live in
     /// separate paths (`cursor-<hex>.ckpt`, `attempts-<hex>.ckpt`, `dlq/`) — so retention composes
     /// with the #681 durable cursor and the #1110 named DLQ without corrupting either.
-    fn reap_named_for_retention(&mut self, id: &StreamId) {
+    ///
+    /// Returns how many bytes of messages it has deleted.
+    fn reap_named_for_retention(&mut self, id: &StreamId) -> u64 {
         let protect_below = if self.retention == RetentionBounds::default() {
             0
         } else {
             self.min_committed_offset_named(id)
         };
-        if let Some(log) = self.streams.get_mut(id) {
-            let done = log.housekeep(self.retention, protect_below, &self.compaction);
-            self.record_housekeeping(id.name(), done);
-        }
+        let log = self.streams.get_mut(id);
+        log.map(|log| log.housekeep(self.retention, protect_below, &self.compaction))
+            .map_or(0, |done| self.record_housekeeping(id.name(), done))
     }
 
     /// The retention protect floor: the minimum committed offset across every work-group that
@@ -16011,6 +16168,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     #[must_use]
     pub fn disk_full_policy(&self) -> DiskFullPolicy {
         self.disk_full_policy
+    }
+
+    /// Whether old messages make room for new ones ([`DiskFullPolicy::DropOldest`]).
+    pub(crate) fn drops_oldest(&self) -> bool {
+        self.disk_full_policy == DiskFullPolicy::DropOldest
     }
 
     /// The log's total durable RECORD COUNT (the quantity the count-retention bound,
@@ -21705,6 +21867,38 @@ mod tests {
             }
         }
 
+        /// Checks that a group is told that messages from `position` on were deleted before it has read them. Returns
+        /// where it goes on.
+        fn is_told(&self, e: &mut TestEngine<F>, group: &str, position: u32) -> u32 {
+            match (self.poll)(e, group, 0).unwrap() {
+                Poll::Truncated {
+                    earliest_retained,
+                    skipped,
+                } => {
+                    let first = u32::try_from(earliest_retained.get()).unwrap();
+                    assert_eq!(skipped, u64::from(first - position), "{}", self.name);
+                    first
+                }
+                other => panic!("{}: {other:?}", self.name),
+            }
+        }
+
+        /// The log that its messages are in.
+        fn log<'a>(&self, e: &'a TestEngine<F>) -> &'a Log<F, Arc<ManualClock>> {
+            let id = || StreamId::named(self.stream).unwrap();
+            let partition = |idx| {
+                let idx = PartitionIndex::new(idx);
+                e.partitioned[&id()].partition(idx).unwrap()
+            };
+            match self.name {
+                "default" => &e.log,
+                "named" => e.streams.get(&id()).unwrap(),
+                "shared" => e.shared_wal.as_ref().unwrap().shared_log(),
+                "partitioned" => partition(1),
+                _ => partition(0),
+            }
+        }
+
         /// Checks that a group gets these messages now, and no others.
         fn reads(&self, e: &mut TestEngine<F>, group: &str, numbers: std::ops::Range<u32>) {
             for number in numbers {
@@ -22509,28 +22703,355 @@ mod tests {
         }
     }
 
+    /// Whoever has not read the deleted messages is told so once, and gets all the others.
+    #[test]
+    fn the_oldest_messages_make_room_on_a_full_disk() {
+        // The space can also become free only when the engine waits for it.
+        let at_once_or_not = |kind| [(kind, false), (kind, true)];
+        for (kind, counts_when_awaited) in kinds().iter().flat_map(at_once_or_not) {
+            let name = kind.name;
+            let config = EngineConfig {
+                storage_mode: kind.storage_mode,
+                disk_full_policy: DiskFullPolicy::DropOldest,
+                ..config(10, 5)
+            };
+            let (disk, open) = limited_disk(InMemoryFs::new(), config);
+            disk.set_counts_when_awaited(counts_when_awaited);
+            let mut e = open();
+            (kind.declare)(&mut e).unwrap();
+            for number in 0..3 {
+                kind.publish(&mut e, number).unwrap();
+            }
+            assert_eq!(kind.read(&mut e, "slow"), Some(0), "{name}");
+            let [late, never] = [(); 2].map(|()| message((kind.poll)(&mut e, "slow", 0).unwrap()));
+
+            disk.set_free(5_000);
+            for number in 3..500 {
+                let published = kind.publish(&mut e, number);
+                assert!(
+                    published.is_ok(),
+                    "{name}: {number}: {published:?} {disk:?}"
+                );
+            }
+            assert_eq!(e.counters().produce_rejected, 0, "{name}");
+            assert!(e.counters().segments_force_reaped > 10, "{name}");
+            assert_eq!(e.refused_for_space_at(), None, "{name}");
+
+            // It has worked on a message that is gone by now.
+            let acked = (kind.ack)(&mut e, "slow", &late.token);
+            assert_eq!(acked, AckResult::Acked, "{name}");
+            let first = kind.is_told(&mut e, "slow", 2);
+            assert!((400..495).contains(&first), "{name}: {first}");
+            let acked = (kind.ack)(&mut e, "slow", &never.token);
+            assert_eq!(acked, AckResult::Fenced, "{name}");
+            kind.reads(&mut e, "slow", first..500);
+            assert_eq!(e.counters().truncations, 1, "{name}");
+            drop(e);
+
+            let mut e = open();
+            for group in ["slow", "new"] {
+                assert_eq!(kind.is_told(&mut e, group, 0), first, "{name}");
+                kind.reads(&mut e, group, first..500);
+            }
+            kind.publish(&mut e, 500).unwrap();
+            kind.reads(&mut e, "new", 500..501);
+        }
+    }
+
     /// Others can have the space, so that deleting messages makes no room. It must not cost all of them.
     #[test]
-    fn a_full_disk_deletes_nothing_even_if_the_oldest_may_go() {
-        let [default, ..] = kinds();
+    fn a_full_disk_deletes_nothing_for_nothing() {
+        for kind in kinds() {
+            let name = kind.name;
+            let mut config = EngineConfig {
+                storage_mode: kind.storage_mode,
+                disk_full_policy: DiskFullPolicy::DropOldest,
+                ..config(10, 5)
+            };
+            config.log.min_free_bytes = Some(100_000);
+            let (disk, open) = limited_disk(InMemoryFs::new(), config);
+            let mut e = open();
+            (kind.declare)(&mut e).unwrap();
+            for number in 0..30 {
+                kind.publish(&mut e, number).unwrap();
+            }
+            disk.set_free(90_000);
+            let refused = (30..100).find(|&number| kind.publish(&mut e, number).is_err());
+            let refused = refused.unwrap();
+            kind.is_full(&mut e);
+            assert!(e.refused_for_space_at().is_some(), "{name}");
+            assert_eq!(e.counters().segments_force_reaped, 0, "{name}");
+            kind.reads(&mut e, "g", 0..refused);
+        }
+    }
+
+    /// Even if a stream has all its messages in the segment that is being written.
+    #[test]
+    fn what_retention_no_longer_keeps_makes_room_on_a_full_disk() {
+        for kind in kinds() {
+            let name = kind.name;
+            let mut config = EngineConfig {
+                storage_mode: kind.storage_mode,
+                max_messages: 1,
+                ..config(10, 5)
+            };
+            config.log.min_free_bytes = Some(1_000);
+            let (fs, disk) = LimitedFs::new(InMemoryFs::new(), PLENTY);
+            let mut e = Engine::open(fs, Arc::new(ManualClock::new()), config).unwrap();
+            (kind.declare)(&mut e).unwrap();
+            assert_eq!(kind.read(&mut e, "g"), None, "{name}");
+            kind.publish(&mut e, 0).unwrap();
+            // That is enough for the next segment, but not for a message.
+            disk.set_free(1_000);
+            let end = (1..10_000).find(|&number| kind.publish(&mut e, number).is_err());
+            let end = end.unwrap();
+            kind.is_full(&mut e);
+            assert_eq!(
+                e.counters().segments_reaped,
+                0,
+                "{name}: nobody has read it"
+            );
+            kind.reads(&mut e, "g", 0..end);
+            kind.publish(&mut e, end).unwrap();
+            assert_eq!(e.counters().segments_reaped, 1, "{name}");
+            kind.reads(&mut e, "g", end..end + 1);
+        }
+    }
+
+    type LimitedEngine = TestEngine<LimitedFs<InMemoryFs>>;
+
+    /// An engine with 200 messages in each of these streams, on a disk that is full. It may delete the oldest ones
+    /// from now on.
+    fn full_disk(
+        storage_mode: StorageMode,
+        declare: impl FnOnce(&mut LimitedEngine),
+        streams: &[&str],
+    ) -> (LimitedEngine, Disk, Arc<ManualClock>) {
+        let clock = Arc::new(ManualClock::new());
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), PLENTY);
         let config = EngineConfig {
+            storage_mode,
+            log: LogConfig::new(400).unwrap(),
+            ..config(10, 5)
+        };
+        let mut e = Engine::open(fs, Arc::clone(&clock), config).unwrap();
+        declare(&mut e);
+        for stream in streams {
+            for number in 0..200_u32 {
+                try_publish_to(&mut e, stream, b"key", &number.to_le_bytes()).unwrap();
+            }
+        }
+        disk.set_free(0);
+        for stream in streams {
+            // There can be some space in its newest segment.
+            let refused = (0..20).any(|_| try_publish_to(&mut e, stream, b"key", b"last").is_err());
+            assert!(refused, "{stream}");
+        }
+        e.disk_full_policy = DiskFullPolicy::DropOldest;
+        (e, disk, clock)
+    }
+
+    /// While a snapshot has the deleted files, they still take their space. Then the streams must neither lose all
+    /// of their messages nor each of them some.
+    #[test]
+    fn a_snapshot_does_not_cost_all_messages() {
+        let per_stream = || {
+            let streams = ["", "named", "partitioned", "priority"].as_slice();
+            let declare = |e: &mut LimitedEngine| {
+                e.declare_partitioned_stream("partitioned", 2).unwrap();
+                e.declare_priority_stream("priority", 2).unwrap();
+            };
+            let mode = StorageMode::PerStreamLogs;
+            (streams, full_disk(mode, declare, streams))
+        };
+        let shared = || {
+            let streams = ["", "shared"].as_slice();
+            let mode = StorageMode::SharedWal;
+            (streams, full_disk(mode, |_| {}, streams))
+        };
+        for (is_shared, is_told) in [(false, true), (false, false), (true, true), (true, false)] {
+            let (streams, (mut e, disk, clock)) = if is_shared { shared() } else { per_stream() };
+            // Publishes to all of them several times a minute, and returns when messages were deleted for that.
+            let publish = |e: &mut LimitedEngine, minutes: u64| {
+                let mut deleted = Vec::new();
+                for minute in 0..minutes {
+                    let before = e.counters().segments_force_reaped;
+                    for _ in 0..10 {
+                        for stream in streams {
+                            let _ = try_publish_to(e, stream, b"key", b"more");
+                        }
+                    }
+                    let after = e.counters().segments_force_reaped;
+                    deleted.extend((before..after).map(|_| minute));
+                    clock.advance_monotonic_nanos(60_000_000_000);
+                }
+                deleted
+            };
+            let name = format!("{streams:?}, {is_told}");
+            disk.set_told(is_told);
+            disk.set_keeps_deleted(true);
+            let accepted = e.counters().produced;
+            assert_eq!(publish(&mut e, 40), [0, 0, 1, 3, 7, 15, 31], "{name}");
+            assert_eq!(e.counters().produced, accepted, "{name}");
+
+            // Once their space is free, that is enough for a while.
+            disk.set_keeps_deleted(false);
+            for _ in 0..5 {
+                for stream in streams {
+                    try_publish_to(&mut e, stream, b"key", b"more").unwrap();
+                }
+            }
+            assert_eq!(e.counters().segments_force_reaped, 7, "{name}");
+
+            // The next time, the first wait is short again.
+            disk.set_free(0);
+            disk.set_keeps_deleted(true);
+            assert_eq!(publish(&mut e, 5), [0, 0, 1, 3], "{name}");
+        }
+    }
+
+    /// Some file systems give the space of a deleted file back only after a moment. Messages are refused until then,
+    /// but over time no more are deleted than on other ones.
+    #[test]
+    fn the_space_of_deleted_messages_can_come_later() {
+        // This cannot be compressed. A segment has space for one of them.
+        let large: Vec<_> = (0..50_u32)
+            .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+            .collect();
+        for kind in kinds() {
+            for is_told in [true, false] {
+                for payload in [b"small".as_slice(), &large] {
+                    let name = format!("{}, {is_told}, {}", kind.name, payload.len());
+                    let declare = |e: &mut LimitedEngine| {
+                        (kind.declare)(e).unwrap();
+                    };
+                    let (mut e, disk, _clock) =
+                        full_disk(kind.storage_mode, declare, &[kind.stream]);
+                    disk.set_told(is_told);
+                    let bytes = kind.log(&e).durable_record_bytes();
+                    let mut deleted = 0;
+                    let mut publish = |disk_keeps_deleted| {
+                        disk.set_keeps_deleted(disk_keeps_deleted);
+                        let published = try_publish_to(&mut e, kind.stream, b"key", payload);
+                        (published.is_ok(), e.counters().segments_force_reaped)
+                    };
+                    for number in 0..100 {
+                        let (is_stored, now_deleted) = publish(true);
+                        if !is_stored {
+                            deleted += 2;
+                            assert_eq!(publish(true), (false, deleted), "{name}: {number}");
+                            assert_eq!(publish(false), (true, deleted), "{name}: {number}");
+                        }
+                        assert_eq!(now_deleted, deleted, "{name}: {number}");
+                    }
+                    assert!(deleted > 10, "{name}: {deleted}");
+                    let kept = kind.log(&e).durable_record_bytes();
+                    assert!(kept > bytes / 2, "{name}: {bytes} {kept}");
+                }
+            }
+        }
+    }
+
+    /// Then they were not deleted for nothing.
+    #[test]
+    fn other_streams_can_take_the_space_of_deleted_messages() {
+        let (mut e, disk, _clock) = full_disk(StorageMode::PerStreamLogs, |_| {}, &["", "other"]);
+        disk.set_keeps_deleted(true);
+        for _ in 0..2 {
+            assert!(try_publish_to(&mut e, "", b"key", b"first").is_err());
+            assert_eq!(e.counters().segments_force_reaped, 2);
+        }
+        disk.set_keeps_deleted(false);
+        try_publish_to(&mut e, "other", b"key", b"first").unwrap();
+        disk.set_free(0);
+        try_publish_to(&mut e, "", b"key", b"first").unwrap();
+        assert_eq!(e.counters().segments_force_reaped, 3);
+    }
+
+    /// Btrfs says for some time that space is free which it has already given to somebody. So a stream can use what is
+    /// to stay free without knowing it. Then it takes several deletions until enough is free, and the first of them
+    /// does not seem to help at all.
+    #[test]
+    fn an_old_number_does_not_keep_the_oldest_messages_from_making_room() {
+        for kind in kinds() {
+            let (fs, disk) = LimitedFs::new(InMemoryFs::new(), PLENTY);
+            let log = LogConfig {
+                min_free_bytes: Some(2_000),
+                ..LogConfig::new(400).unwrap()
+            };
+            let config = EngineConfig {
+                log,
+                storage_mode: kind.storage_mode,
+                disk_full_policy: DiskFullPolicy::DropOldest,
+                ..config(10, 5)
+            };
+            let mut e = Engine::open(fs, Arc::new(ManualClock::new()), config).unwrap();
+            (kind.declare)(&mut e).unwrap();
+            disk.set_free(20_000);
+            disk.set_counts_when_awaited(true);
+            let mut least_free = u64::MAX;
+            for number in 0..1_000 {
+                let published = try_publish_to(&mut e, kind.stream, b"key", b"value");
+                assert!(published.is_ok(), "{}, {number}: {published:?}", kind.name);
+                least_free = least_free.min(disk.free());
+            }
+            assert!(least_free < 500, "{}: {least_free}", kind.name);
+        }
+    }
+
+    /// It does not matter who has deleted them.
+    #[test]
+    fn the_space_of_what_retention_deletes_can_come_later_as_well() {
+        for kind in kinds() {
+            let name = kind.name;
+            let declare = |e: &mut LimitedEngine| {
+                (kind.declare)(e).unwrap();
+            };
+            let (mut e, disk, clock) = full_disk(kind.storage_mode, declare, &[kind.stream]);
+            while kind.read(&mut e, "g").is_some() {}
+            e.retention.max_messages = 100;
+            disk.set_keeps_deleted(true);
+            for _ in 0..2 {
+                kind.is_full(&mut e);
+                assert!(e.counters().segments_reaped > 10, "{name}");
+                assert_eq!(e.counters().segments_force_reaped, 0, "{name}");
+            }
+            clock.advance_monotonic_nanos(60_000_000_000);
+            kind.is_full(&mut e);
+            assert_eq!(e.counters().segments_force_reaped, 1, "{name}");
+        }
+    }
+
+    /// It deletes messages because of its own size, so it does not matter when the disk has their space back.
+    #[test]
+    fn a_log_at_its_size_limit_does_not_wait_for_space() {
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), PLENTY);
+        let small = LogConfig::new(400).unwrap();
+        let config = EngineConfig {
+            log: small.with_max_total_bytes(4_000),
             disk_full_policy: DiskFullPolicy::DropOldest,
             ..config(10, 5)
         };
-        let (disk, open) = limited_disk(InMemoryFs::new(), config);
-        disk.set_can_reserve(false);
-        let mut e = open();
-        let last = (0..30).find(|&number| {
-            default.publish(&mut e, number).unwrap();
-            e.log.segment_count() == 3 && e.log.active_segment_at_or_over_cap().unwrap()
-        });
-        // The next message needs a new segment.
-        let next = last.unwrap() + 1;
-        disk.set_free(0);
-        default.is_full(&mut e);
-        disk.set_free(PLENTY);
-        default.publish(&mut e, next).unwrap();
-        default.reads(&mut e, "g", 0..next + 1);
+        let mut e = Engine::open(fs, Arc::new(ManualClock::new()), config).unwrap();
+        for _ in 0..200 {
+            publish_to(&mut e, "waits", b"");
+            publish_to(&mut e, "goes-on", b"");
+        }
+        disk.set_free(2_500);
+        disk.set_keeps_deleted(true);
+        let is_refused = |e: &mut LimitedEngine| {
+            let error = try_publish_to(e, "waits", b"", &[7; 3_000]).unwrap_err();
+            assert!(error.is_at_capacity(), "{error}");
+            e.counters().segments_force_reaped
+        };
+        let deleted = is_refused(&mut e);
+        assert_eq!(is_refused(&mut e), deleted);
+        for _ in 0..20 {
+            publish_to(&mut e, "goes-on", b"");
+        }
+        let deleted_by_others = e.counters().segments_force_reaped;
+        assert!(deleted_by_others > deleted + 2, "{deleted_by_others}");
+        assert_eq!(is_refused(&mut e), deleted_by_others);
     }
 
     #[cfg(unix)]
@@ -22696,29 +23217,92 @@ mod tests {
     /// Whether a log has one large segment or many small ones, there is always something to delete.
     #[test]
     fn drop_oldest_makes_room_whatever_the_sizes_are() {
-        let one = one_record_bytes();
-        for (max_segment_bytes, limit) in [
-            (LogConfig::DEFAULT_MAX_SEGMENT_BYTES, 1),
-            (LogConfig::DEFAULT_MAX_SEGMENT_BYTES, one),
-            (LogConfig::DEFAULT_MAX_SEGMENT_BYTES, 20_000),
-            (LogConfig::MIN_MAX_SEGMENT_BYTES, 20 * one),
-        ] {
-            let mut cfg = config(10, 5);
-            cfg.log = LogConfig::new(max_segment_bytes).unwrap();
-            cfg.log = cfg.log.with_max_total_bytes(limit);
-            cfg.disk_full_policy = DiskFullPolicy::DropOldest;
-            let mut e = open(cfg);
-            // Nothing is read, so nothing can be deleted without force.
-            assert!(matches!(e.poll_in("slow", 0).unwrap(), Poll::Idle));
-            for i in 0..1_000 {
-                assert_eq!(produce(&mut e, &[0xab; 16]), Offset::new(i), "{limit}");
-                assert!(e.durable_record_bytes() < limit + one, "{limit}");
+        for kind in kinds() {
+            let name = kind.name;
+            let open = |log| {
+                let config = EngineConfig {
+                    storage_mode: kind.storage_mode,
+                    disk_full_policy: DiskFullPolicy::DropOldest,
+                    log,
+                    ..config(10, 5)
+                };
+                let clock = Arc::new(ManualClock::new());
+                let mut e = Engine::open(InMemoryFs::new(), clock, config).unwrap();
+                (kind.declare)(&mut e).unwrap();
+                e
+            };
+            let mut e = open(LogConfig::default());
+            kind.publish(&mut e, 0).unwrap();
+            let one = kind.log(&e).durable_record_bytes();
+            for (max_segment_bytes, limit) in [
+                (LogConfig::DEFAULT_MAX_SEGMENT_BYTES, 1),
+                (LogConfig::DEFAULT_MAX_SEGMENT_BYTES, one),
+                (LogConfig::DEFAULT_MAX_SEGMENT_BYTES, 20_000),
+                (LogConfig::MIN_MAX_SEGMENT_BYTES, 20 * one),
+            ] {
+                let small = LogConfig::new(max_segment_bytes).unwrap();
+                let mut e = open(small.with_max_total_bytes(limit));
+                // Nothing is read, so nothing can be deleted without force.
+                assert_eq!(kind.read(&mut e, "slow"), None);
+                for number in 0..1_000 {
+                    kind.publish(&mut e, number).unwrap();
+                    let bytes = kind.log(&e).durable_record_bytes();
+                    assert!(bytes < limit + one, "{name}: {limit}");
+                }
+                assert_eq!(e.counters().produce_rejected, 0, "{name}: {limit}");
+                assert!(e.counters().segments_force_reaped > 3, "{name}: {limit}");
+                // It keeps as much as it can, but for the last segment that it has deleted.
+                let kept = kind.log(&e).durable_record_bytes();
+                let enough = (limit / 2).max(one);
+                assert!(kept + one >= enough, "{name}: {limit}: {kept}");
+                let first = kind.is_told(&mut e, "slow", 0);
+                kind.reads(&mut e, "slow", first..1_000);
             }
-            assert_eq!(e.counters().produce_rejected, 0, "{limit}");
-            assert!(e.counters().segments_force_reaped > 3, "{limit}");
-            // It keeps as much as it can, but for the last segment that it has deleted.
-            let kept = e.durable_record_bytes();
-            assert!(kept + one >= (limit / 2).max(one), "{limit}: {kept}");
+        }
+    }
+
+    /// The streams share one log then, so the oldest messages can be those of another stream. Its positions stay
+    /// the same.
+    #[test]
+    fn a_shared_log_makes_room_at_the_expense_of_all_streams() {
+        let mut config = EngineConfig {
+            storage_mode: StorageMode::SharedWal,
+            disk_full_policy: DiskFullPolicy::DropOldest,
+            ..config(10, 5)
+        };
+        config.log = LogConfig::new(400).unwrap().with_max_total_bytes(4_000);
+        let fs = InMemoryFs::new();
+        let open = || Engine::open(fs.clone(), Arc::new(ManualClock::new()), config.clone());
+        let mut e = open().unwrap();
+        let publish = |e: &mut TestEngine<_>, stream, number: u32| {
+            try_publish_to(e, stream, b"", &number.to_le_bytes()).unwrap()
+        };
+        for number in 0..5 {
+            publish(&mut e, "quiet", number);
+        }
+        for number in 0..500 {
+            publish(&mut e, "busy", number);
+        }
+        assert_eq!(e.counters().produce_rejected, 0);
+        drop(e);
+        let mut e = open().unwrap();
+        assert_eq!(publish(&mut e, "quiet", 5), Offset::new(5));
+        assert_eq!(publish(&mut e, "busy", 500), Offset::new(500));
+        for (stream, end) in [("quiet", 6), ("busy", 501)] {
+            let first = match e.poll_in_stream(stream, "g", 0).unwrap() {
+                Poll::Truncated {
+                    earliest_retained, ..
+                } => earliest_retained.get(),
+                other => panic!("{other:?}"),
+            };
+            assert!(first == 5 || first > 400, "{stream}: {first}");
+            for number in first..end {
+                let delivery = message(e.poll_in_stream(stream, "g", 0).unwrap());
+                assert_eq!(delivery.offset.get(), number);
+                let payload = u32::try_from(number).unwrap().to_le_bytes();
+                assert_eq!(delivery.record.payload[..], payload);
+                e.ack_in_stream(stream, "g", &delivery.token);
+            }
         }
     }
 
@@ -22749,8 +23333,8 @@ mod tests {
         let mut cfg = config(10, 5);
         cfg.log = cfg.log.with_max_total_bytes(1);
         cfg.disk_full_policy = DiskFullPolicy::DropOldest;
-        let (mut e, control, clock) = open_faulty(cfg);
-        control.fail_create_new(1);
+        let (mut e, control, _clock) = open_faulty(cfg);
+        control.fail_create_new(100);
         publish_to(&mut e, "", b"");
         for refused in 1..=2 {
             let error = try_publish_to(&mut e, "", b"", b"x").unwrap_err();
@@ -22758,7 +23342,7 @@ mod tests {
             assert_eq!(e.counters().produce_rejected, refused);
         }
         assert_eq!(e.counters().segments_force_reaped, 0);
-        clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS);
+        control.fail_create_new(0);
         publish_to(&mut e, "", b"");
         assert_eq!(e.counters().segments_force_reaped, 1);
     }

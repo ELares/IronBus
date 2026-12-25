@@ -85,7 +85,7 @@ Each row answers one operator question:
 | --- | --- | --- |
 | `IronbusDown` | scrape fails 1m | broker or health endpoint unreachable |
 | `IronbusWriterFrozen` | `ironbus_writer_healthy == 0` | a fatal fsync froze the writer; produces refused |
-| `IronbusForceReapDataLoss` | `segments_force_reaped_total` rises | drop-oldest deleted maybe-unconsumed data (disk at cap) |
+| `IronbusForceReapDataLoss` | `segments_force_reaped_total` rises | drop-oldest deleted maybe-unconsumed data (a stream is at its cap, or the disk is full) |
 | `IronbusConsumerTruncation` | `truncations_total` rises | a live consumer lost a span of records |
 | `IronbusDamagedMessages` | `damage_skips_total` rises | messages are damaged on disk; a consumer was moved past them |
 | `IronbusRecoveryDataLoss` | `recovery_data_loss_bytes > 0` | the last restart lost previously-durable data |

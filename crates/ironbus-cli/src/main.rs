@@ -300,8 +300,8 @@ const DEFAULT_MAX_OPEN_STREAMS: usize = ironbus_server::engine::DEFAULT_MAX_OPEN
 const DEFAULT_GROUP_IDLE_EVICT_MS: u64 = ironbus_server::engine::DEFAULT_GROUP_IDLE_EVICT_MS;
 
 /// The default disk-full overflow policy for `serve` (`drop-new`, matching the engine default):
-/// an over-cap produce is shed, the older accepted data preserved, so existing behavior is
-/// unchanged. `drop-oldest` opts in to force-reaping the oldest sealed segment to make room.
+/// a message for which there is no room is refused, and the older ones are kept. `drop-oldest`
+/// opts in to deleting the oldest messages to make room.
 const DEFAULT_DISK_FULL_POLICY: &str = "drop-new";
 
 /// The default STORAGE MODE for `serve` (`per-stream`, matching the engine default, #597): every
@@ -485,9 +485,9 @@ const DEFAULT_MAX_PREPARED: usize = ironbus_core::txn::DEFAULT_MAX_PREPARED;
 /// is validated on every platform; the Unix on-disk path maps it to the engine's `DiskFullPolicy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DiskFullPolicyArg {
-    /// Shed an over-cap produce (the drop-new default).
+    /// Refuse a message for which there is no room (the default).
     DropNew,
-    /// Force-reap the oldest sealed segment to make room, then accept the over-cap produce.
+    /// Delete the oldest messages to make room for it.
     DropOldest,
 }
 
@@ -1190,15 +1190,16 @@ Notes:
     still ignore the floor; the unsub release is in-memory only, so a restart re-pins the
     renounced group at its durable checkpoint until it drains or unsubscribes again). The sweep is clock-driven (run on produce and poll, no
     background thread). An explicit unsub of a now-idle named group reclaims it immediately.
-    --disk-full-policy (default drop-new) sets what an over-cap produce does once --max-total-bytes
-    is hit: drop-new sheds it (preserving older data); drop-oldest force-reaps the oldest sealed
-    segment to make room then accepts it, so a slow consumer whose records are reaped gets a
-    one-time truncation notice and resumes at the oldest record still present. Under drop-new, only
-    retention makes room again, so set one of its bounds too, for example --max-retained-bytes to
-    the same value.
+    --disk-full-policy (default drop-new) sets what happens to a message for which a stream has no
+    room, because it is at --max-total-bytes or the disk is full: drop-new refuses it (preserving older
+    data); drop-oldest deletes the oldest messages of the same stream, a segment at a time, and takes
+    it. With shared-wal storage, those are the oldest of all named streams. A slow consumer that has not
+    read them gets a one-time truncation notice and resumes at the oldest record still present. Under
+    drop-new, only retention makes room again, so set one of its bounds too, for example
+    --max-retained-bytes to the same value as --max-total-bytes.
     --min-free-bytes (default: a twentieth of the disk, at most 64 MiB) is how much of the disk stays
-    free. A produce that needs some of it is refused, whatever --disk-full-policy says, and consumers go
-    on. 0 uses the disk up to the end.
+    free. The disk is full for a produce that needs some of it, and consumers go on. 0 uses the disk up
+    to the end.
     --storage-mode (default per-stream) selects how NAMED streams are stored (#597): per-stream
     gives every named stream its own log under streams/<hex>/ (per-stream resilience isolation,
     today's behavior byte-for-byte); shared-wal is the high-stream-count density fallback where
@@ -2176,8 +2177,8 @@ struct ParsedServe {
     broadcast_groups: Vec<String>,
     health_addr: Option<String>,
     /// Non-fatal config-FILE warnings (#86, #382): unknown keys downgraded by
-    /// `--allow-unknown-config`, plus the coupled-set warnings (a no-op `drop-oldest`). Surfaced to
-    /// the log stream by `cmd_serve`; empty with no `--config`.
+    /// `--allow-unknown-config`, plus the coupled-set warnings (such as a byte cap with nothing that
+    /// makes room again). Surfaced to the log stream by `cmd_serve`; empty with no `--config`.
     config_warnings: Vec<String>,
     /// True when the config FILE explicitly set any retention key (#86, #382): drives the
     /// coupled-set "retention requested but every limit is 0" check, which fires only on an explicit
@@ -5689,9 +5690,9 @@ struct ServeConfig {
     /// `ironbus_server::rss::worst_case_buffer_bytes`) PROVABLY exceeds it, and the headroom gauge
     /// reports a real `ceiling - RSS` value.
     ram_ceiling_bytes: u64,
-    /// The disk-full overflow policy (#82): `DropNew` (the default) sheds an over-cap produce,
-    /// `DropOldest` force-reaps the oldest sealed segment to make room then accepts it. Honored only
-    /// when `max_total_bytes` is set; with no cap, no produce is ever over-cap.
+    /// The disk-full overflow policy (#82): what happens to a message for which a stream has no room, because
+    /// it is at `max_total_bytes` or the disk is full. `DropNew` (the default) refuses it, `DropOldest` deletes
+    /// the oldest messages of the same stream instead.
     disk_full_policy: DiskFullPolicyArg,
     /// The named-stream STORAGE MODE (#597), wired into [`EngineConfig::storage_mode`]: `PerStream`
     /// (the default, byte-for-byte today) gives every named stream its own log; `SharedWal` opts in
@@ -9852,9 +9853,9 @@ fn run_broker<F: Filesystem + Clone + 'static>(
         materialized_config_line(config, &local.to_string(), data_dir)
     );
     // The non-fatal warnings (#86, #382): a downgraded unknown key (`--allow-unknown-config`) and the
-    // coupled-set warnings (a no-op `drop-oldest` with no byte cap, or a byte cap with nothing that makes
-    // room again). On stderr (the log stream), same as the materialized-config line, so an operator sees a
-    // setting that has no effect or a typo that was tolerated.
+    // coupled-set warnings (such as a byte cap with nothing that makes room again). On stderr (the log
+    // stream), same as the materialized-config line, so an operator sees a setting that is hardly meant that
+    // way or a typo that was tolerated.
     for warning in config_warnings {
         let _ = writeln!(std::io::stderr(), "WARN: config: {warning}");
     }
@@ -10628,7 +10629,7 @@ fn reload_running_config<F: Filesystem + 'static>(
     // Push the live subset into the running engine. `with` runs the closure on the actor thread
     // between batches, so it serializes with produces/acks under the engine's single owner — no lock,
     // no per-message cost. The new retention bounds take effect on the next reap (the apply runs an
-    // immediate reap, still floored at the consumer protect offset); the policy on the next over-cap.
+    // immediate reap, still floored at the consumer protect offset); the policy when a log has no room.
     let retention = ironbus_storage::log::RetentionBounds {
         max_bytes: new_max_retained,
         max_age_ms: new_max_age_ms,
@@ -16138,21 +16139,18 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_oldest_with_no_cap_is_a_config_warning_not_a_failure() {
-        // A no-op `drop-oldest` (no byte cap) is a WARNING, not a fatal error: the broker still
-        // resolves, and the warning is surfaced.
-        let env = std::collections::HashMap::new();
-        let doc = "[backpressure]\ndisk_full_policy = \"drop-oldest\"\n";
-        let parsed =
-            parse_with_env_and_file(&serve_args(&["--config", "/x.toml"]), &env, doc).unwrap();
-        assert!(
-            parsed
-                .config_warnings
-                .iter()
-                .any(|w| w.contains("has no effect")),
-            "the no-op policy is a warning: {:?}",
+    fn a_setting_that_is_hardly_meant_that_way_is_a_warning_and_no_failure() {
+        let warnings = |doc| {
+            let env = std::collections::HashMap::new();
+            let args = serve_args(&["--config", "/x.toml"]);
+            let parsed = parse_with_env_and_file(&args, &env, doc).unwrap();
             parsed.config_warnings
-        );
+        };
+        let full_for_good = warnings("[storage]\nmax_total_bytes = \"1MiB\"\n");
+        assert_eq!(full_for_good.len(), 1, "{full_for_good:?}");
+        assert!(full_for_good[0].contains("nothing is ever deleted"));
+        let without_a_cap = warnings("[backpressure]\ndisk_full_policy = \"drop-oldest\"\n");
+        assert!(without_a_cap.is_empty(), "{without_a_cap:?}");
     }
 
     #[test]

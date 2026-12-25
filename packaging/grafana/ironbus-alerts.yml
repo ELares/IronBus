@@ -39,7 +39,7 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "IronBus is force-reaping segments on {{ $labels.instance }} (drop-oldest data loss)"
-          description: "ironbus_segments_force_reaped_total increased: the disk-full drop-oldest policy deleted sealed segments to make room, ignoring consumer safety. A slow consumer may have lost data (it will see a one-time truncation). The disk is at its byte cap."
+          description: "ironbus_segments_force_reaped_total increased: the disk-full drop-oldest policy deleted sealed segments to make room, ignoring consumer safety. A slow consumer may have lost data (it will see a one-time truncation). A stream is at its byte cap, or no more than ironbus_disk_min_free_bytes is free on the disk. The broker's log says which stream."
 
       - alert: IronbusConsumerTruncation
         expr: increase(ironbus_truncations_total[5m]) > 0
@@ -79,7 +79,7 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "IronBus on {{ $labels.instance }} has no space for more messages on its disk"
-          description: "ironbus_disk_full == 1: the last message was refused because the disk is full, or ironbus_disk_free_bytes is less than 1 MiB above ironbus_disk_min_free_bytes, which the broker leaves free (--min-free-bytes). Producers get `at capacity`. Consumers go on. Make room on the disk, and the broker takes messages again without a restart. If much of it is free, look for a quota or a filesystem without free inodes; the broker's log has the error. To let it delete old messages by itself, set a retention bound, for example --max-retained-bytes."
+          description: "ironbus_disk_full == 1: the last message was refused because the disk is full, or ironbus_disk_free_bytes is less than 1 MiB above ironbus_disk_min_free_bytes, which the broker leaves free (--min-free-bytes). With --disk-full-policy drop-oldest it is only the former, and deleting old messages has not helped: other programs or a snapshot have the space. Producers get `at capacity`. Consumers go on. Make room on the disk, and the broker takes messages again without a restart. If much of it is free, look for a quota or a filesystem without free inodes; the broker's log has the error. To let it delete old messages by itself, set a retention bound, for example --max-retained-bytes."
 
   # -------------------------------------------------------------------------
   - name: ironbus.warning
@@ -179,7 +179,7 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "The disk of IronBus on {{ $labels.instance }} is full within a day at this rate ({{ $value | humanize1024 }}B free)"
-          description: "At the rate of the last 6 hours, ironbus_disk_free_bytes falls to ironbus_disk_min_free_bytes within a day. The broker then refuses new messages. Make room, find out what uses the space, or set a retention bound, for example --max-retained-bytes."
+          description: "At the rate of the last 6 hours, ironbus_disk_free_bytes falls to ironbus_disk_min_free_bytes within a day. The broker then refuses new messages, or deletes the oldest ones with --disk-full-policy drop-oldest. Make room, find out what uses the space, or set a retention bound, for example --max-retained-bytes."
 
       - alert: IronbusWriteAmplificationHigh
         # The LIVE bound is ~20x, NOT the 4x figure. The 4x is the `--compression none`

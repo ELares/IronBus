@@ -370,7 +370,7 @@ does NOT redefine it; it ties the PFLOW wire signal to it:
   fire-and-forget bucket govern only the un-acked fire-and-forget tier. A producer
   that waits for a `PubAck` is flow-controlled by the normal durable path (the
   produce either commits and is acked, or is rejected at the durable-log byte cap
-  with `StorageError::AtCapacity` -> the `"at capacity"` `Err`, drop-new / drop-oldest
+  or on a full disk with the `"at capacity"` `Err`, drop-new / drop-oldest
   per #10). The token bucket "has no authority to evict, reorder, or starve messages
   on the credited path" (BACKPRESSURE.md): capping the uncontrolled tier never costs
   the controlled tier.

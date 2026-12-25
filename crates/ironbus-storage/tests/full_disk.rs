@@ -323,6 +323,195 @@ fn a_log_keeps_some_of_the_disk_free() {
     }
 }
 
+/// Appends a message. For as long as it is refused, the log may delete its oldest segment. Returns how many it
+/// has deleted, and whether it has taken the message in the end.
+fn append_dropping<F: Filesystem, C: Clock>(log: &mut Log<F, C>, payload: &[u8]) -> (u64, bool) {
+    let record = Append {
+        timestamp_ms: 0,
+        flags: RecordFlags::EMPTY,
+        key: b"",
+        headers: b"",
+        payload,
+    };
+    let mut dropped = 0;
+    for _ in 0..1_000 {
+        match log.append(&record) {
+            Ok(_) => return (dropped, true),
+            Err(StorageError::DiskFull(_)) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+        match log.drop_oldest(&record).unwrap() {
+            Some(outcome) => dropped += outcome.segments_reaped,
+            None => return (dropped, false),
+        }
+    }
+    panic!("the log does not get smaller");
+}
+
+/// Appends messages until the first one is refused, and returns how many the log has now.
+fn fill_up<F: Filesystem, C: Clock>(log: &mut Log<F, C>) -> usize {
+    let refused = (0..1_000).find(|&i| append(log, &message(i)).is_err());
+    log.sync().unwrap();
+    refused.unwrap()
+}
+
+/// Checks that the log has the messages from `first` to `end` and no other ones.
+fn check_range<F: Filesystem, C: Clock>(log: &Log<F, C>, first: u64, end: usize) {
+    assert_eq!(log.earliest_offset().get(), first);
+    let records = log.read_from(Offset::new(first), 10_000).unwrap();
+    let payloads: Vec<_> = records.iter().map(|r| r.payload.to_vec()).collect();
+    let first = usize::try_from(first).unwrap();
+    assert_eq!(payloads, (first..end).map(message).collect::<Vec<_>>());
+}
+
+/// More than [`message`] ever is, so that a full log has no space for it.
+const LARGE: [u8; 80] = [1; 80];
+
+#[test]
+fn the_oldest_messages_can_make_room() {
+    for setup in SETUPS {
+        for min_free in [0, 5_000] {
+            let (fs, disk) = setup.disk(&InMemoryFs::new(), min_free + 3_000);
+            let config = setup.config().with_min_free_bytes(Some(min_free));
+            let mut log = open(fs, config);
+            let mut dropped = 0;
+            for i in 0..500 {
+                let (count, is_stored) = append_dropping(&mut log, &message(i));
+                assert!(is_stored, "{setup:?} {i}");
+                dropped += count;
+                if i % setup.together == 0 {
+                    log.sync().unwrap();
+                }
+            }
+            log.sync().unwrap();
+            let first = log.earliest_offset().get();
+            assert!((400..480).contains(&first), "{setup:?} {first}");
+            assert!(dropped > 80, "{setup:?} {dropped}");
+            if setup.is_told {
+                // Finishing a segment takes a few bytes of that.
+                assert!(disk.free() >= min_free.saturating_sub(100), "{setup:?}");
+            }
+            check_range(&log, first, 500);
+            let mut log = open(log.into_filesystem(), config);
+            check_range(&log, first, 500);
+            assert!(append_dropping(&mut log, &LARGE).1);
+        }
+    }
+}
+
+/// The space can end in a record or in a footer, or before the header of the next segment. Deleting a segment makes
+/// room each time, so no message is refused.
+#[test]
+fn the_oldest_messages_can_make_room_wherever_the_space_ends() {
+    for setup in SETUPS {
+        for free in 3_000..3_400 {
+            let (fs, _disk) = setup.disk(&InMemoryFs::new(), free);
+            let mut log = open(fs, setup.config());
+            for i in 0..100 {
+                let is_stored = append_dropping(&mut log, &message(i)).1;
+                assert!(is_stored, "{setup:?} {free} {i}");
+                if i % setup.together == 0 {
+                    log.sync().unwrap();
+                }
+            }
+            log.sync().unwrap();
+            check_range(&log, log.earliest_offset().get(), 100);
+        }
+    }
+}
+
+/// If others have taken more than the log has, it can only make room for them.
+#[test]
+fn messages_are_not_dropped_for_others() {
+    let (fs, disk) = LINUX.disk(&InMemoryFs::new(), 20_000);
+    let config = LINUX.config().with_min_free_bytes(Some(10_000));
+    let mut log = open(fs, config);
+    let end = fill_up(&mut log);
+    let bytes = log.durable_record_bytes();
+    disk.set_free(10_000 - bytes);
+    assert_eq!(append_dropping(&mut log, &LARGE), (0, false));
+    check_range(&log, 0, end);
+    disk.set_free(12_000 - bytes);
+    let (dropped, is_stored) = append_dropping(&mut log, &LARGE);
+    assert!(is_stored && dropped > 10, "{dropped}");
+
+    // The record takes a little more than its payload has, and so does a segment.
+    let config = LogConfig {
+        max_segment_bytes: 1 << 20,
+        ..config
+    };
+    let make_room = |free| {
+        let (fs, disk) = LINUX.disk(&InMemoryFs::new(), 20_000);
+        let mut log = open(fs, config);
+        fill_up(&mut log);
+        disk.set_free(free - log.durable_record_bytes());
+        append_dropping(&mut log, &LARGE)
+    };
+    for free in (10_000..12_000).step_by(20) {
+        let (dropped, is_stored) = make_room(free);
+        assert_eq!(dropped, u64::from(is_stored), "{free}");
+        assert_eq!(is_stored, free > 11_100, "{free}");
+    }
+}
+
+/// A log can take a large part of the disk with a single segment, or many of them do together.
+#[test]
+fn the_only_segment_can_make_room() {
+    let config = LogConfig {
+        max_segment_bytes: 1 << 20,
+        ..LINUX.config()
+    };
+    let bounds = RetentionBounds {
+        max_messages: 1,
+        ..RetentionBounds::default()
+    };
+    let fill = || {
+        let (fs, disk) = LINUX.disk(&InMemoryFs::new(), 10_000);
+        let mut log = open(fs, config);
+        let end = fill_up(&mut log);
+        assert_eq!(log.segment_count(), 1);
+        (log, disk, end)
+    };
+    let (mut log, disk, end) = fill();
+    disk.set_free(0);
+    // Not even another file has space now.
+    assert_eq!(append_dropping(&mut log, &LARGE), (0, false));
+    check_range(&log, 0, end);
+    disk.set_free(100);
+    assert_eq!(append_dropping(&mut log, &LARGE), (1, true));
+    assert_eq!(log.earliest_offset().get(), end as u64);
+    log.sync().unwrap();
+    let log = open(log.into_filesystem(), config);
+    assert_eq!(log.durable_record_count(), 1);
+
+    // The segment is only finished for that.
+    let (mut log, disk, _) = fill();
+    disk.set_free(100);
+    let done = log.housekeep(
+        RetentionBounds::default(),
+        u64::MAX,
+        &CompactionConfig::default(),
+    );
+    assert!(done.failed.is_none(), "{done:?}");
+    assert_eq!(log.segment_count(), 1);
+
+    // Messages that the bounds do not keep, and that everyone has read, can go in any case.
+    for (is_full, end_of_read) in [(true, true), (true, false), (false, true)] {
+        let (mut log, disk, end) = fill();
+        disk.set_free(100);
+        if !is_full {
+            let mut stored = (0..end).map(message).collect();
+            assert!(publish(&mut log, &mut stored, message(0)));
+        }
+        let read = if end_of_read { u64::MAX } else { 5 };
+        let done = log.housekeep(bounds, read, &CompactionConfig::default());
+        assert!(done.failed.is_none(), "{done:?}");
+        let is_gone = is_full && end_of_read;
+        assert_eq!(done.reaped.segments_reaped, u64::from(is_gone));
+        assert_eq!(append(&mut log, &LARGE).is_ok(), is_gone);
+    }
+}
+
 /// If the space for a message cannot be reserved, it is still better to refuse it than to stop at the commit.
 #[test]
 fn a_disk_is_known_to_be_full_even_if_no_space_can_be_reserved() {
@@ -678,6 +867,8 @@ fn a_log_goes_on_after_a_real_disk_was_full() {
 enum Step {
     /// Messages of these sizes, up to the first 0.
     Publish([usize; 4]),
+    /// A message of this size, for which the oldest ones may be deleted.
+    PublishDropping(usize),
     /// Other programs take space or give it back, so that this is left.
     SetFree(u64),
     /// Deletes the oldest messages until the log has at most so many bytes, or one segment.
@@ -690,6 +881,7 @@ fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         6 => any::<[u8; 4]>().prop_map(|sizes| Step::Publish(sizes.map(|size| usize::from(size) / 2))),
         1 => (300..1_000_usize).prop_map(|size| Step::Publish([size, 0, 0, 0])),
+        2 => (1..300_usize).prop_map(Step::PublishDropping),
         2 => (0..700_u64).prop_map(Step::SetFree),
         1 => (1..1_500_u64).prop_map(Step::Delete),
         1 => prop_oneof![Just(Then::GoesOn), Just(Then::IsKilled), Just(Then::LosesPower)]
@@ -709,6 +901,17 @@ fn run(steps: &[Step], setup: Setup) {
                 let payload = |size| vec![u8::try_from(i % 251).unwrap(); size];
                 let payloads: Vec<_> = sizes.map(payload).collect();
                 publish_all(&mut log, &mut stored, &payloads, setup.together);
+            }
+            Step::PublishDropping(size) => {
+                let payload = vec![u8::try_from(i % 251).unwrap(); size];
+                let (dropped, is_stored) = append_dropping(&mut log, &payload);
+                if is_stored {
+                    stored.push(payload);
+                    log.sync().unwrap();
+                } else {
+                    // Without knowing how much is free, the log can only try.
+                    assert!(dropped == 0 || !setup.is_told, "{i}: {dropped}");
+                }
             }
             Step::SetFree(free) => disk.set_free(free),
             Step::Delete(max_bytes) => {
