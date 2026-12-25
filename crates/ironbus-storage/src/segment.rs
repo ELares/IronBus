@@ -8,7 +8,7 @@
 //! the foundation of recovery.
 
 use crate::damage::DamagedRange;
-use crate::io::RandomAccessFile;
+use crate::io::{last_nonzero_end, RandomAccessFile};
 use crate::loss::{CapViolation, ReasonCode};
 use bytes::{Bytes, BytesMut};
 use ironbus_core::codec::{self, BodyChecksums, DecodeError, RecordView};
@@ -1597,18 +1597,29 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             segment_id: self.header.segment_id,
             last_seq: self.last_seq,
             record_count: self.record_count,
+            damaged_records: 0,
         };
-        self.file.write_all_at(&footer.encode(), self.write_pos)?;
-        let end = self
-            .write_pos
-            .checked_add(SEGMENT_FOOTER_LEN as u64)
-            .ok_or(StorageError::SegmentFull)?;
-        if self.file.len()? > end {
-            self.file.set_len(end)?;
-        }
-        self.file.sync_all()?;
+        write_footer(&self.file, &footer, self.write_pos)?;
         Ok(footer)
     }
+}
+
+/// Writes the footer of a segment whose records end at `at`, cuts off what the file has behind it, and waits
+/// until both are on the disk.
+pub(crate) fn write_footer<F: RandomAccessFile>(
+    file: &F,
+    footer: &SegmentFooter,
+    at: u64,
+) -> Result<(), StorageError> {
+    file.write_all_at(&footer.encode(), at)?;
+    let end = at
+        .checked_add(SEGMENT_FOOTER_LEN as u64)
+        .ok_or(StorageError::SegmentFull)?;
+    if file.len()? > end {
+        file.set_len(end)?;
+    }
+    file.sync_all()?;
+    Ok(())
 }
 
 /// The result of scanning a segment.
@@ -1657,9 +1668,27 @@ pub struct RecoveryScan {
     pub tail_reason: Option<ReasonCode>,
     /// The byte offset at which the valid record region ends (the durable prefix length).
     pub valid_end: u64,
-    /// The seek index of an unsealed segment: the positions of some of its records, see [`add_anchor`].
-    /// Empty for a sealed one, whose index is built when it is first read.
+    /// The seek index of an unsealed or damaged segment: the positions of some of its records, see
+    /// [`add_anchor`]. Empty for any other one, whose index is built when it is first read.
     pub(crate) anchors: Vec<Position>,
+    /// The damaged records of a finished segment, see [`SegmentReader::scan_finished`].
+    pub(crate) damaged: Vec<DamagedRange>,
+    /// Whether the file has another footer than `footer`, because that one is damaged itself or because
+    /// more records are damaged than it knows of.
+    pub(crate) stale_footer: bool,
+}
+
+impl RecoveryScan {
+    /// Whether the segment has damaged records or a damaged footer.
+    pub(crate) fn is_flawed(&self) -> bool {
+        self.stale_footer || !self.damaged.is_empty()
+    }
+
+    /// Whether records are damaged that were still intact when the segment was finished, or when its damaged
+    /// ones were last given up.
+    pub(crate) fn has_new_damage(&self) -> bool {
+        self.stale_footer && !self.damaged.is_empty()
+    }
 }
 
 /// The result of scanning a COMPACTED (`version` = 2) segment (#337): the validated v2 header, its
@@ -1902,6 +1931,27 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         self.file_len
             .saturating_sub(SEGMENT_FOOTER_LEN as u64)
             .max(SEGMENT_HEADER_LEN as u64)
+    }
+
+    /// The footer at the end of the file, if there is an intact one.
+    pub(crate) fn stored_footer(&self) -> Result<Option<SegmentFooter>, StorageError> {
+        let start = self.records_end();
+        if self.file_len < start + SEGMENT_FOOTER_LEN as u64 {
+            return Ok(None);
+        }
+        let mut bytes = [0u8; SEGMENT_FOOTER_LEN];
+        self.file.read_exact_at(&mut bytes, start)?;
+        Ok(SegmentFooter::decode(&bytes).ok())
+    }
+
+    /// The length of the segment file.
+    pub(crate) fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    /// Where the file ends if the zeros at its end are left out, but not before `from`.
+    pub(crate) fn written_end(&self, from: u64) -> Result<u64, StorageError> {
+        Ok(last_nonzero_end(&self.file, from, self.file_len)?)
     }
 
     /// Clamps this reader's view of the file to end at `end` (never grown past the real length,
@@ -2969,18 +3019,9 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let header_end = SEGMENT_HEADER_LEN as u64;
         let footer_len = SEGMENT_FOOTER_LEN as u64;
 
-        // Decode the trailing 32 bytes as a footer CANDIDATE only, validated against the
-        // body below before being trusted (identical to `scan`).
-        let candidate = if self.file_len >= header_end + footer_len {
-            let mut fbuf = [0u8; SEGMENT_FOOTER_LEN];
-            self.file
-                .read_exact_at(&mut fbuf, self.file_len - footer_len)?;
-            SegmentFooter::decode(&fbuf).ok()
-        } else {
-            None
-        };
-
-        if let Some(footer) = candidate {
+        // The trailing 32 bytes are a footer CANDIDATE only, validated against the body below before being
+        // trusted (identical to `scan`).
+        if let Some(footer) = self.stored_footer()? {
             let body_end = self.file_len - footer_len;
             let walk = self.scan_body_streaming(header_end, body_end, |_| {})?;
             let ends_at_footer = walk.clean && header_end + walk.cursor == body_end;
@@ -3003,6 +3044,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                     tail_reason: None,
                     valid_end: body_end,
                     anchors: Vec::new(),
+                    damaged: Vec::new(),
+                    stale_footer: false,
                 });
             }
             // The candidate does not describe the body: recover the valid prefix from the
@@ -3023,6 +3066,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             tail_reason: walk.tail_reason,
             valid_end: header_end + walk.cursor,
             anchors,
+            damaged: Vec::new(),
+            stale_footer: false,
         })
     }
 
@@ -4153,6 +4198,7 @@ mod tests {
             segment_id: 999,
             last_seq: Seq::new(0),
             record_count: 1,
+            damaged_records: 0,
         };
         let len = file.len().unwrap();
         file.write_all_at(&wrong.encode(), len - SEGMENT_FOOTER_LEN as u64)
@@ -4183,6 +4229,7 @@ mod tests {
             segment_id: 1,
             last_seq: Seq::new(1),
             record_count: 7, // body has 2 records, not 7
+            damaged_records: 0,
         };
         let len = file.len().unwrap();
         file.write_all_at(&lying.encode(), len - SEGMENT_FOOTER_LEN as u64)
@@ -4217,6 +4264,7 @@ mod tests {
             segment_id: 1,
             last_seq: Seq::new(1),
             record_count: 2,
+            damaged_records: 0,
         };
         let len = file.len().unwrap();
         file.write_all_at(&forged.encode(), len - SEGMENT_FOOTER_LEN as u64)
@@ -4668,6 +4716,7 @@ mod tests {
             segment_id: 7,
             last_seq: Seq::new(*seqs.last().unwrap()),
             record_count: u32::try_from(seqs.len()).unwrap(),
+            damaged_records: 0,
         };
         let meta = CompactionMeta {
             covered_base_offset: base_offset,
@@ -4824,6 +4873,7 @@ mod tests {
             segment_id: 999,
             last_seq: Seq::new(105),
             record_count: 3,
+            damaged_records: 0,
         };
         file.write_all_at(&lying.encode_v2(), footer_start).unwrap();
         let err = SegmentReader::open(Arc::clone(&file))

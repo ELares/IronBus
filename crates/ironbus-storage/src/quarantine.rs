@@ -52,6 +52,10 @@ const BLOB_SUFFIX: &str = ".bin";
 /// matching [`crate::naming::segment_file_name`].
 const SEGMENT_ID_HEX_LEN: usize = 16;
 
+/// The most spans that one recovery copies. A failing disk can damage thousands of records, and each copy is a
+/// file of its own that waits for the disk twice.
+const MAX_COPIES: usize = 100;
+
 /// The file name for the forensic copy of the corrupt span `[start, end)` of `segment_id`, dropped
 /// for `reason`. The name is traceable on its own: the segment id (fixed-width hex, so blobs sort
 /// in segment order), the reason's stable metric label, and the byte offset span, so an operator
@@ -372,10 +376,13 @@ pub fn quarantine_corrupt_span<F: Filesystem, S: RandomAccessFile>(
     store.capture(source, event)
 }
 
-/// Best-effort: copies the corrupt bytes of EACH corruption-skip loss event into the quarantine
+/// Best-effort: copies the corrupt bytes of each corruption-skip loss event into the quarantine
 /// store, reading them read-only from the live segment file via `parent_fs`. A clean torn tail is
 /// never quarantined (see [`is_corruption_skip`]). Returns the total bytes captured across all
 /// events.
+///
+/// Of more than 100 events, only the last 100 are copied. The bytes of the others are not gone: they stay in
+/// their segments, because recovery only ever cuts off the active one, whose event is the last.
 ///
 /// This is the single entry point [`Log::open`](crate::log::Log::open) calls after recovery has
 /// recorded its loss events. It is wrapped so that NOTHING here can fail the open: opening the
@@ -394,7 +401,7 @@ pub fn quarantine_recovery_losses<F: Filesystem>(
         return 0;
     };
     let mut captured = 0u64;
-    for event in events {
+    for event in &events[events.len().saturating_sub(MAX_COPIES)..] {
         if !is_corruption_skip(event.reason_code) {
             continue;
         }
@@ -443,6 +450,22 @@ mod tests {
         assert!(is_corruption_skip(ReasonCode::CorruptRecordBody));
         assert!(is_corruption_skip(ReasonCode::CorruptSegmentHeader));
         assert!(is_corruption_skip(ReasonCode::SequenceGap));
+    }
+
+    #[test]
+    fn a_recovery_with_very_many_losses_copies_the_last_ones() {
+        let fs = disk_with_source(0, &[7; 1000]);
+        let events: Vec<_> = (0..250)
+            .map(|i| event(0, 4 * i, 4 * i + 3, ReasonCode::CorruptRecordBody))
+            .collect();
+        assert_eq!(quarantine_recovery_losses(&fs, &events, 0), 300);
+        let names = fs.subdir(QUARANTINE_SUBDIR).unwrap().list().unwrap();
+        let mut starts: Vec<_> = names
+            .iter()
+            .map(|name| parse_blob_sort_key(name).unwrap().1)
+            .collect();
+        starts.sort_unstable();
+        assert!(starts.into_iter().eq((150..250).map(|i| 4 * i)));
     }
 
     #[test]

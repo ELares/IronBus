@@ -270,6 +270,11 @@ pub const KEY_TABLE: &[KeySpec] = &[
         key: "storage.io_mode",
         kind: KeyKind::Str,
     },
+    // What a start does if records in finished segments are damaged: `refuse` (default) or `accept`.
+    KeySpec {
+        key: "storage.damaged_segments",
+        kind: KeyKind::Str,
+    },
     // [durability]
     KeySpec {
         key: "durability.level",

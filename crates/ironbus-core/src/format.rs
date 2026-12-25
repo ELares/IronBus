@@ -272,6 +272,9 @@ pub mod segment_footer_offsets {
     pub const LAST_SEQ: usize = 12;
     /// Offset of the `record_count: u32` field.
     pub const RECORD_COUNT: usize = 20;
+    /// Offset of the `damaged_records: u32` field. Zero in a segment without damage, so these bytes read the
+    /// same as when they were reserved.
+    pub const DAMAGED_RECORDS: usize = 24;
     /// Offset of the `footer_crc: u32` field. The CRC covers bytes `[0, 28)`.
     pub const FOOTER_CRC: usize = 28;
 }
@@ -409,6 +412,7 @@ mod tests {
         assert_eq!(foff::SEGMENT_ID, 4);
         assert_eq!(foff::LAST_SEQ, 12);
         assert_eq!(foff::RECORD_COUNT, 20);
+        assert_eq!(foff::DAMAGED_RECORDS, 24);
         assert_eq!(foff::FOOTER_CRC, 28);
         assert_eq!(foff::FOOTER_CRC + 4, SEGMENT_FOOTER_LEN);
         assert_eq!(SEGMENT_FOOTER_CRC_RANGE, 0..28);

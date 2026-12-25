@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Messages that go bad on the disk of a running broker, as real clients see it (#1074).
+//! Messages that go bad on the disk of a running broker, as real clients see it (#1074), and what the next start
+//! does about them (#1133).
 #![cfg(unix)]
 
 mod broker;
 
-use broker::{message, Broker};
+use broker::{message, refused, Broker};
 use ironbus_client::proto::ConsumeTier;
 use ironbus_client::{Client, ClientConfig, Fetch, StreamConsumerConfig};
 use std::os::unix::fs::FileExt;
@@ -47,7 +48,7 @@ impl Way {
         ways
     }
 
-    fn connect(self, broker: &Broker) -> Client {
+    fn connect(self, broker: &Broker, restarts: u32) -> Client {
         let mut client = broker.connect_with(ClientConfig {
             understands_streams: true,
             understands_streaming: self.streaming,
@@ -56,8 +57,9 @@ impl Way {
             understands_deliver_batch: self.batches,
             ..ClientConfig::default()
         });
-        // Every way to consume is a group of its own.
-        let group = format!("{self:?}").replace(|c: char| !c.is_ascii_alphanumeric(), "");
+        // Every way to consume is a group of its own, and a new one after each restart.
+        let group = format!("{self:?}{restarts}");
+        let group = group.replace(|c: char| !c.is_ascii_alphanumeric(), "");
         if self.stream.is_empty() {
             client.subscribe(&group).unwrap();
         } else {
@@ -83,8 +85,8 @@ impl Way {
 
     /// Consumes the whole stream. Returns the payloads, and for each run of messages that the broker
     /// reports as lost its first offset and the offset behind it.
-    fn consume(self, broker: &Broker) -> (Vec<Vec<u8>>, Vec<(u64, u64)>) {
-        let mut client = self.connect(broker);
+    fn consume(self, broker: &Broker, restarts: u32) -> (Vec<Vec<u8>>, Vec<(u64, u64)>) {
+        let mut client = self.connect(broker, restarts);
         let mut payloads = Vec::new();
         let mut lost = Vec::new();
         let mut position = 0;
@@ -188,6 +190,16 @@ fn damage(dir: &Path, text: &[u8]) -> usize {
     found
 }
 
+/// Consumes both streams in every way. Each one gets the messages `intact` and is told which one it misses.
+fn check_every_way(broker: &Broker, intact: &[Vec<u8>], restarts: u32) {
+    for way in Way::all() {
+        println!("{way:?} after {restarts} restarts");
+        let (payloads, lost) = way.consume(broker, restarts);
+        assert_eq!(lost, [(DAMAGED, DAMAGED + 1)]);
+        assert_eq!(payloads, intact);
+    }
+}
+
 #[test]
 fn a_client_gets_every_intact_message_and_is_told_which_one_is_lost() {
     let dir = tempfile::tempdir().unwrap();
@@ -209,12 +221,7 @@ fn a_client_gets_every_intact_message_and_is_told_which_one_is_lost() {
         .filter(|number| *number != DAMAGED)
         .map(payload)
         .collect();
-    for way in Way::all() {
-        println!("{way:?}");
-        let (payloads, lost) = way.consume(&broker);
-        assert_eq!(lost, [(DAMAGED, DAMAGED + 1)]);
-        assert_eq!(payloads, intact);
-    }
+    check_every_way(&broker, &intact, 0);
     for (max_records, read_ahead) in [(1, false), (1, true), (50, false), (50, true)] {
         println!("batches of {max_records}, read ahead: {read_ahead}");
         let (payloads, lost) = read_batches(&broker, max_records, read_ahead);
@@ -232,4 +239,29 @@ fn a_client_gets_every_intact_message_and_is_told_which_one_is_lost() {
     assert!(found
         .iter()
         .all(|line| line.contains(r#""first_offset":70"#) && line.contains(r#""level":"ERROR""#)));
+
+    // The next start is refused, and says how to give the damaged messages up. That has to be asked for once.
+    let error = refused(dir.path(), &["--max-segment-bytes", "4096"]);
+    assert!(
+        error.contains("damaged records at offsets 70 to 70 (segment ")
+            && error.contains("start once with `--damaged-segments accept`"),
+        "{error}"
+    );
+    let accept = [
+        "--max-segment-bytes",
+        "4096",
+        "--damaged-segments",
+        "accept",
+    ];
+    let starts = [
+        (&accept[..], "recovery dropped damaged records"),
+        (&accept[..2], "damaged records that were given up earlier"),
+    ];
+    for (restarts, (options, expected)) in (1..).zip(starts) {
+        let broker = Broker::start(dir.path(), options);
+        check_every_way(&broker, &intact, restarts);
+        let log = broker.stop();
+        let found = log.iter().filter(|line| line.contains(expected)).count();
+        assert!(found >= 2, "{log:#?}");
+    }
 }

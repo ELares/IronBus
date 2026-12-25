@@ -460,11 +460,12 @@ fn bit_flip_in_active_segment_is_bounded_reported_quarantined_and_served() {
 // (non-final) segment — corruption of previously-durable MIDDLE-of-log data.
 //
 // NATS started anyway and silently lost acked records from the middle of the log. IronBus
-// measured behavior: FAIL CLOSED — the broker REFUSES to open (a precise error naming the
-// segment), the offline tools refuse to interpret the directory as truth (exit 4, structural),
-// and every on-disk byte is left untouched for repair/forensics. No record is ever served from
-// an unverifiable chain, and nothing is silently dropped. Availability is traded for integrity;
-// the operator restores from a replica or backup with the evidence intact.
+// measured behavior: FAIL CLOSED. The broker REFUSES to open (a precise error naming the
+// damage), the offline tools refuse to interpret the directory as truth (exit 4, structural),
+// and every on-disk byte is left untouched for repair/forensics. Nothing is silently dropped.
+// Availability is traded for integrity; the operator restores from a replica or backup with the
+// evidence intact, or gives the damaged records up with `--damaged-segments accept`
+// (tests/damaged_messages.rs).
 // =================================================================================================
 #[test]
 fn bit_flip_in_a_sealed_segment_fails_closed_and_preserves_evidence() {
@@ -543,8 +544,8 @@ fn bit_flip_in_a_sealed_segment_fails_closed_and_preserves_evidence() {
         .read_to_string(&mut serr)
         .expect("read serve stderr");
     assert!(
-        serr.contains("not sealed") && serr.contains("segment 0"),
-        "the refusal names the failing segment precisely: {serr}"
+        serr.contains("damaged records at offsets 1 to 1 (segment 0,"),
+        "the refusal names the damage precisely: {serr}"
     );
 
     // FAIL CLOSED (offline tools): the directory is not interpreted as truth either.

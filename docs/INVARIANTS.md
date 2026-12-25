@@ -51,7 +51,9 @@ at the last intact record. A frame whose declared length runs past the region, o
 whose header or body fails its checksum, ends the prefix rather than being
 half-read. Across the chain, each segment's `base_offset` and `base_seq` must
 continue from its predecessor, and every non-final segment must be sealed, so the
-recovered run is a single contiguous sequence.
+recovered run is a single contiguous sequence. If records in a non-final segment are
+damaged, recovery fails, or gives them up if the operator allows it. Even then they
+keep their offsets, and a consumer that gets to them is told that they are lost (I3).
 
 **Where.** Per-segment scan: `SegmentReader::scan_recovery` and
 `scan_body_streaming` in `crates/ironbus-storage/src/segment.rs` (the torn-tail
@@ -139,11 +141,13 @@ lower-bound record-loss estimate, and a `ReasonCode`) in a versioned
 `LossReport`. Recovery computes the per-event cap as the smaller of the runtime
 segment size and 64 MiB, and the global cap as 1% of durable bytes floored to the
 per-event cap (so a normal torn tail on a tiny log is always in bounds), then
-calls `LossReport::check_caps`. A violation returns
+calls `LossReport::check_caps`, before it changes a segment file. A violation returns
 `StorageError::ExcessiveRecoveryLoss`, which fails the open rather than accepting
 unbounded silent loss. The loss is never partial within a record because the
 record CRC32C gates resync: a frame either passes its checksums whole or ends the
-valid prefix.
+valid prefix. In a finished segment it does not end the prefix: the broker refuses to
+start or, with `serve --damaged-segments accept`, gives up the damaged records only,
+under the same caps (see [RECOVERY.md section 3.6](RECOVERY.md)).
 
 A record can also go bad later, while the broker runs. That is noticed when the
 record is read. The broker logs where the damage is, counts it
@@ -156,7 +160,7 @@ if the damage around it hides where it starts (see
 `crates/ironbus-storage/src/loss.rs` (`LossEvent`, `LossReport`, `ReasonCode`,
 `CapViolation`, `PER_EVENT_BYTE_CAP`, `GLOBAL_LOSS_CAP_NUMERATOR` over
 `GLOBAL_LOSS_CAP_DENOMINATOR`). The enforcement at recovery (push the event,
-compute the caps, fail closed): the I3 block of `Log::recover` in
+compute the caps, fail closed): `Log::settle_losses` in
 `crates/ironbus-storage/src/log.rs`. The reusable assertion:
 `check_bounded_loss` (the checker labeled I3) in
 `crates/ironbus-storage/src/invariants.rs`. Tests:
@@ -164,8 +168,9 @@ compute the caps, fail closed): the I3 block of `Log::recover` in
 `check_caps_rejects_a_cascade_over_the_global_cap`, and
 `global_loss_cap_is_one_percent_rounding_down` in `loss.rs`. The README records
 the same cap: "at most one segment or 64 MiB per event, at most 1 percent of
-durable bytes per recovery". Damage that is found while reading:
-`crates/ironbus-storage/src/damage.rs`, with the tests `damaged_reads.rs` in
+durable bytes per recovery". Damage that is found while reading, or in a finished
+segment at the start: `crates/ironbus-storage/src/damage.rs`, with the tests
+`damaged_reads.rs` in
 `crates/ironbus-storage/tests` and `damaged_messages.rs` in
 `crates/ironbus-server/tests` and `crates/ironbus-cli/tests`.
 

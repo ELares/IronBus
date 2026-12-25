@@ -152,6 +152,7 @@ fn key_to_env_name(key: &str) -> Option<&'static str> {
         "storage.max_total_bytes" => "IRONBUS_MAX_TOTAL_BYTES",
         "storage.tindex_stride_records" => "IRONBUS_TINDEX_STRIDE_RECORDS",
         "storage.io_mode" => "IRONBUS_IO_MODE",
+        "storage.damaged_segments" => "IRONBUS_DAMAGED_SEGMENTS",
         "durability.level" => "IRONBUS_DURABILITY_LEVEL",
         "durability.flush_interval_ms" => "IRONBUS_FLUSH_INTERVAL_MS",
         "durability.flush_max_bytes" => "IRONBUS_FLUSH_MAX_BYTES",

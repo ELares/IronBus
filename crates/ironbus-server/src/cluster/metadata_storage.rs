@@ -84,7 +84,7 @@ use ironbus_core::clock::Clock;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::checkpoint::MetadataSnapshotCheckpoint;
 use ironbus_storage::fs::Filesystem;
-use ironbus_storage::log::{Append, Log, LogConfig};
+use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
 use ironbus_storage::loss::LossReport;
 use ironbus_storage::segment::{OwnedRecord, StorageError};
 
@@ -338,6 +338,11 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
         let meta_fs = parent_fs
             .subdir(METADATA_SUBDIR)
             .map_err(StorageError::Io)?;
+        // The state is what all records together make of it, so none of them can be given up.
+        let config = LogConfig {
+            damaged_segments: DamagedSegments::Refuse,
+            ..config
+        };
         let log = Log::open(meta_fs, clock, config)?;
         let mut core = Core {
             hard_state: HardState::default(),
@@ -1290,7 +1295,8 @@ mod tests {
     #[test]
     fn a_damaged_record_is_never_left_out() {
         let fs = InMemoryFs::new();
-        let config = LogConfig::new(64 * 1024).unwrap();
+        let config = LogConfig::new(1_500).unwrap();
+        let config = config.with_damaged_segments(DamagedSegments::Accept);
         let mut storage =
             MetadataLogStorage::open(&fs, ManualClock::new(), config, &[1]).expect("open");
         let entries: Vec<Entry> = (1..=20).map(|i| entry(i, 1, b"payload-bytes")).collect();
@@ -1317,6 +1323,19 @@ mod tests {
             ),
             "{error}"
         );
+
+        assert!(storage.log().segment_count() > 1);
+        drop(storage);
+        let reopened = MetadataLogStorage::open(&fs, ManualClock::new(), config, &[1]);
+        let error = reopened.err().unwrap();
+        assert!(
+            matches!(
+                error,
+                MetadataStorageError::Storage(StorageError::Damaged(_))
+            ),
+            "{error}"
+        );
+        assert_eq!(file.snapshot(), raw);
     }
 
     /// Append many entries, snapshot + compact at an index, and confirm the durable log is

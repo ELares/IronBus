@@ -257,8 +257,9 @@ segment); at-rest encryption (#780) uses the first 9 of them for `aead_suite` + 
 
 ### SegmentFooter (on-disk, 32 bytes)
 
-Written when a segment is sealed. Frozen offsets (`segment_footer_offsets`). Bytes
-`[24, 28)` are reserved (zero).
+Written when a segment is sealed, and again when recovery gives up damaged records in it
+([RECOVERY.md section 3.6](RECOVERY.md#36-damage-in-a-finished-segment-when-the-broker-starts-1133)).
+Frozen offsets (`segment_footer_offsets`).
 
 | offset | field          | type | notes |
 |--------|----------------|------|-------|
@@ -268,7 +269,7 @@ Written when a segment is sealed. Frozen offsets (`segment_footer_offsets`). Byt
 | `[4, 12)`  | `segment_id`   | u64  | binds the footer to its header |
 | `[12, 20)` | `last_seq`     | u64  | sequence of the last record in the sealed segment |
 | `[20, 24)` | `record_count` | u32  | number of records in the sealed segment |
-| `[24, 28)` | reserved       | bytes[4] | zero |
+| `[24, 28)` | `damaged_records` | u32 | how many of these records are damaged and have been given up (#1133). Zero in an intact segment, where these bytes read the same as when they were reserved |
 | `[28, 32)` | `footer_crc`   | u32  | CRC32C over bytes `[0, 28)` |
 
 ### Segment sizing constants

@@ -25,7 +25,7 @@
 //! - a footer / header segment-id mismatch;
 //! - a recycled frame with a stale (out-of-order) sequence;
 //! - a segment-chain gap;
-//! - an unsealed non-final predecessor;
+//! - a non-final segment without its footer;
 //! - an all-zeros region;
 //! - a single-bit flip swept across a known-good segment (the proptest).
 //!
@@ -649,6 +649,7 @@ fn footer_header_segment_id_mismatch() {
         segment_id: 999,
         last_seq: Seq::new(n - 1),
         record_count: u32::try_from(n).unwrap(),
+        damaged_records: 0,
     };
     let fstart = bytes.len() - SEGMENT_FOOTER_LEN;
     bytes[fstart..].copy_from_slice(&wrong.encode());
@@ -774,9 +775,10 @@ fn segment_chain_gap() {
 }
 
 #[test]
-fn unsealed_non_final_predecessor() {
-    // A non-final segment that was never sealed means two segments would be appendable at once: a
-    // structurally impossible state. Recovery fails closed with UnsealedPredecessor.
+fn non_final_segment_without_its_footer() {
+    // A segment is only started when the one before it is finished, so segment 0 has lost its footer. The base
+    // of segment 1 tells how many records it had, and as they are all there, nothing is lost: recovery writes
+    // the footer again.
     // Segment 0: 2 records, UNSEALED (no footer). Segment 1: a valid continuation, sealed.
     let seg0 = good_unsealed_segment(2); // unsealed
 
@@ -809,11 +811,11 @@ fn unsealed_non_final_predecessor() {
     add_segment(&fs, &segment_file_name(1), &seg1);
     fs.sync_dir().unwrap();
 
-    let err = Log::open(fs, ManualClock::new(), big_config()).unwrap_err();
-    assert!(
-        matches!(err, StorageError::UnsealedPredecessor { segment_id: 0 }),
-        "got {err:?}"
-    );
+    let log = Log::open(fs.clone(), ManualClock::new(), big_config()).unwrap();
+    assert_eq!(log.next_offset(), Offset::new(3));
+    assert_eq!(log.loss_report(), &LossReport::new());
+    let repaired = fs.open(&segment_file_name(0)).unwrap().snapshot();
+    assert_eq!(repaired, good_sealed_segment(2));
 }
 
 // === All-zeros region ========================================================================

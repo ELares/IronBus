@@ -98,7 +98,7 @@ use crate::checkpoint::SharedWalReapCheckpoint;
 use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
 use crate::layout::SHARED_WAL_SUBDIR;
-use crate::log::{Append, Log, LogConfig, ReapOutcome, RetentionBounds};
+use crate::log::{Append, DamagedSegments, Log, LogConfig, ReapOutcome, RetentionBounds};
 use crate::loss::LossReport;
 use crate::segment::{OwnedRecord, StorageError};
 use crate::streamset::{StreamError, StreamId};
@@ -262,6 +262,12 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     ) -> Result<OpenedSharedWal<F, C>, StorageError> {
         let log_fs = fs.subdir(SHARED_WAL_SUBDIR).map_err(StorageError::Io)?;
         let shared_fs = fs.subdir(SHARED_WAL_SUBDIR).map_err(StorageError::Io)?;
+        // A damaged record cannot be given up here. Nothing tells which stream it was in, and the later ones
+        // of that stream would all get the wrong position.
+        let config = LogConfig {
+            damaged_segments: DamagedSegments::Refuse,
+            ..config
+        };
         let log = Log::open(log_fs, clock, config)?;
         // Recover the demux-floor checkpoint (see the module docs). Its payload is LOAD-BEARING for
         // position exactness, so unlike the tolerant cursor checkpoints a valid-slot-but-undecodable
@@ -908,6 +914,29 @@ mod tests {
 
     fn named(name: &str) -> StreamId {
         StreamId::named(name).unwrap()
+    }
+
+    /// The positions behind a record that is given up would no longer be the right ones.
+    #[test]
+    fn a_damaged_record_is_never_given_up() {
+        let fs = InMemoryFs::new();
+        let (mut wal, _) = open(&fs);
+        wal.declare(&named("alpha")).unwrap();
+        for i in 0..20u8 {
+            wal.append_to(&named("alpha"), &rec(&[i])).unwrap();
+            if i == 9 {
+                wal.log.seal_active_segment().unwrap();
+            }
+        }
+        wal.sync().unwrap();
+        let dir = fs.subdir(SHARED_WAL_SUBDIR).unwrap();
+        let file = dir.open(&segment_file_name(0)).unwrap();
+        file.write_all_at(&[0xFF], 64 + 33).unwrap();
+        let damaged = file.snapshot();
+        let config = cfg().with_damaged_segments(DamagedSegments::Accept);
+        let error = SharedWal::open(&fs, ManualClock::new(), config).unwrap_err();
+        assert!(matches!(error, StorageError::Damaged(_)), "{error}");
+        assert_eq!(file.snapshot(), damaged);
     }
 
     /// Every stream learns which of ITS positions are lost, and nothing about those of the others.

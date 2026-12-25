@@ -344,8 +344,8 @@ recovers from its shorter contiguous tail. The test
 `after_a_reap_a_reopen_recovers_the_remaining_contiguous_chain` reopens a reaped directory and
 asserts recovery, and `earliest_offset_starts_at_zero_and_rises_after_a_reap` confirms the
 earliest retained offset rises past zero. A genuine GAP between two surviving segments is
-still rejected as `SegmentChainBroken` (test `rejects_a_segment_chain_with_a_base_gap`), and a
-non-final unsealed segment is `UnsealedPredecessor`.
+still rejected as `SegmentChainBroken` (test `rejects_a_segment_chain_with_a_base_gap`). Damage
+in a non-final segment is covered in [RECOVERY.md section 3.6](RECOVERY.md).
 
 Recovery is also tolerant of a torn or partially written tail (it truncates to the
 longest valid prefix) within the bounded-loss caps; that lifecycle is documented in

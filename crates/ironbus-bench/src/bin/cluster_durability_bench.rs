@@ -625,8 +625,8 @@ mod imp {
         // CORRUPT: flip a contiguous run of bytes in the record body of the replica's LAST segment
         // (the active tail / last-written segment). Recovery quarantines + truncates a corrupt active
         // tail and recovers the valid prefix (the #134/#697 quarantine-never-delete path); corrupting
-        // a MID-CHAIN sealed segment instead would fail-closed with `UnsealedPredecessor` (a refuse-to-
-        // open hole, a different, also-safe behavior). We target the tail to exercise the self-heal.
+        // a MID-CHAIN sealed segment instead would fail-closed with `StorageError::Damaged` (a refusal to
+        // open, a different, also-safe behavior). We target the tail to exercise the self-heal.
         let segments = list_segments(&replica_path);
         assert!(!segments.is_empty(), "the replica has on-disk segments");
         let target = segments.last().expect("a last segment").clone();

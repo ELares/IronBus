@@ -4932,6 +4932,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // The DLQ inherits the main log's seek-by-time index density (#772); it is a pure
             // accelerator, harmless if never seeked by time.
             tindex_stride_records: config.log.tindex_stride_records,
+            damaged_segments: config.log.damaged_segments,
         };
         // The dead-letter TARGET subdirs (#551): the configured dead-letter EXCHANGE's ordered
         // target list, or the single default fixed `dlq/` (byte-identical to today) when none is
@@ -5123,6 +5124,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             daily_physical_write_budget_bytes: 0,
             // Inherit the main log's seek-by-time index density (#772); a pure, harmless accelerator.
             tindex_stride_records: config.log.tindex_stride_records,
+            damaged_segments: config.log.damaged_segments,
         };
         let txn = if Self::txn_dir_exists(&log) {
             Some(TxnStore::open(
@@ -5914,11 +5916,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // post-snapshot increments still resumes a value never lower than before the crash. A pure
         // `max` over already-recovered values, so it cannot fail recovery. The consumer-truncation
         // `truncated_records` is NOT replay-derivable and is deliberately left at its snapshot value.
-        Self::reconcile_skip_loss_counters(
-            &mut counters,
-            log.loss_report(),
-            log.flushed_offset().get(),
-        );
+        Self::reconcile_skip_loss_counters(&mut counters, log.loss_report(), log.loss_end());
         // The recovery-EVENT counters (#575) are NOT accumulated here: `Engine::open` folds them in
         // ONCE after EVERY recovery path has run (root log, named per-stream recoveries, the shared
         // WAL, partitioned sub-logs — #1130), so the one-run-per-open classification can see the
@@ -5965,7 +5963,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         undecodable_tag_records: u64,
     ) {
         let clean = losses.iter().all(|l| l.is_empty()) && undecodable_tag_records == 0;
-        let quarantined = losses.iter().any(|l| l.data_loss_bytes() > 0);
+        // The records of a segment file that was cut off are lost although no byte in it was skipped.
+        let quarantined = losses.iter().flat_map(|l| &l.events).any(|event| {
+            event.reason_code.is_data_loss()
+                && (event.bytes_skipped > 0 || event.records_lost_estimate > 0)
+        });
         let outcome = if clean {
             RecoveryOutcome::Clean
         } else if undecodable_tag_records > 0 {
@@ -6009,9 +6011,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// - `records_skipped` is raised to at least the loss report's total estimated records lost.
     /// - `bytes_skipped` is raised to at least the loss report's total bytes skipped (the same total
     ///   the `ironbus_recovery_loss_bytes` gauge family is repopulated from in `health.rs`).
-    /// - `last_skip_offset` is raised to `max(checkpoint, replay)`, where the replay value is the
-    ///   durable head recovery landed on when it dropped a torn tail (a recovery loss reached up to
-    ///   the recovered head, an UPPER BOUND on the highest skipped offset). With NO recovery loss the
+    /// - `last_skip_offset` is raised to `max(checkpoint, replay)`, where the replay value is the offset
+    ///   at which the log goes on behind the last loss ([`Log::loss_end`]). With NO recovery loss the
     ///   replay offset is `0`, so a clean log leaves the snapshot untouched. (Its runtime
     ///   CONSUMER-TRUNCATION contribution, `max(self, earliest)`, is not replay-derivable and so keeps
     ///   only the snapshot lower bound.)
@@ -6029,12 +6030,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// once (the `ironbus_counter_checkpoint_repair_total` signal), so an operator can see the
     /// lower-bound recovery firing after a hard crash; a snapshot that already dominates the replay
     /// (the clean-shutdown case) increments nothing.
-    fn reconcile_skip_loss_counters(counters: &mut Counters, loss: &LossReport, flushed: u64) {
+    fn reconcile_skip_loss_counters(
+        counters: &mut Counters,
+        loss: &LossReport,
+        loss_end: Option<Offset>,
+    ) {
         let replay_records = loss.total_records_lost_estimate();
         let replay_bytes = loss.total_bytes_skipped();
-        // A recovery loss reached up to the recovered head, so the head is the highest skipped offset;
-        // with no loss there is no recovery skip offset to replay, so the snapshot value stands.
-        let replay_offset = if loss.is_empty() { 0 } else { flushed };
+        // With no loss there is no recovery skip offset to replay, so the snapshot value stands.
+        let replay_offset = loss_end.map_or(0, Offset::get);
 
         // Only the RECOVERY-LOSS-derived counters are reconciled. `truncated_records`
         // (consumer-truncation) is intentionally left at its snapshot value.
@@ -20005,9 +20009,15 @@ mod tests {
         );
         assert_eq!(r.torn_tail_repairs, 2);
 
-        // The counters are monotonic across the four accumulations (one run each = four runs).
+        // 5) A segment file that was cut off: no byte in it was skipped, but its records are lost.
+        let mut cut = LossReport::new();
+        cut.push(LossEvent::span(1, 64, 64, 3, ReasonCode::CorruptRecordBody));
+        Engine::<InMemoryFs, ManualClock>::accumulate_recovery_events(&mut r, &[&cut], 0);
+        assert_eq!(r.runs_by_outcome[RecoveryOutcome::Quarantined.index()], 2);
+
+        // The counters are monotonic across the five accumulations (one run each = five runs).
         let total_runs: u64 = r.runs_by_outcome.iter().sum();
-        assert_eq!(total_runs, 4, "exactly one run recorded per accumulation");
+        assert_eq!(total_runs, 5, "exactly one run recorded per accumulation");
 
         // The hand-written `index()` stays in lockstep with `ALL` (the array order the renderer and
         // the durable snapshot both depend on).
@@ -20227,9 +20237,10 @@ mod tests {
         // both directions, independent of how a crash happened to land.
         let flushed = 7u64;
         let mut report = LossReport::new();
-        // One torn-tail event: replay records = 2, replay bytes = 64 - 16 = 48. A non-empty report
-        // makes the replay offset the recovered head (`flushed`).
+        // One torn-tail event: replay records = 2, replay bytes = 64 - 16 = 48. Its offset is the
+        // recovered head (`flushed`).
         report.push(LossEvent::span(0, 16, 64, 2, ReasonCode::TornTail));
+        let loss_end = Some(Offset::new(flushed));
         let replay_offset = flushed;
         let replay_records = report.total_records_lost_estimate();
         let replay_bytes = report.total_bytes_skipped();
@@ -20242,7 +20253,9 @@ mod tests {
             last_skip_offset: replay_offset - 1,
             ..Counters::default()
         };
-        Engine::<InMemoryFs, ManualClock>::reconcile_skip_loss_counters(&mut low, &report, flushed);
+        Engine::<InMemoryFs, ManualClock>::reconcile_skip_loss_counters(
+            &mut low, &report, loss_end,
+        );
         assert_eq!(
             low.last_skip_offset, replay_offset,
             "max(checkpoint, replay) picks the larger replay offset"
@@ -20261,7 +20274,7 @@ mod tests {
             ..Counters::default()
         };
         Engine::<InMemoryFs, ManualClock>::reconcile_skip_loss_counters(
-            &mut high, &report, flushed,
+            &mut high, &report, loss_end,
         );
         assert_eq!(
             high.last_skip_offset,
@@ -20287,7 +20300,7 @@ mod tests {
         Engine::<InMemoryFs, ManualClock>::reconcile_skip_loss_counters(
             &mut consumer,
             &report,
-            flushed,
+            loss_end,
         );
         assert_eq!(
             consumer.truncated_records, 3,
@@ -20346,7 +20359,7 @@ mod tests {
         Engine::<InMemoryFs, ManualClock>::reconcile_skip_loss_counters(
             &mut reconciled,
             &empty,
-            99,
+            None,
         );
         assert_eq!(
             reconciled, snapshot,

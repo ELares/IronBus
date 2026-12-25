@@ -38,9 +38,8 @@
 
 use crate::fs::Filesystem;
 use crate::log::{Append, Log, LogConfig};
-use crate::naming::segment_file_name;
 use crate::offline::OfflineReader;
-use crate::segment::{OwnedRecord, SegmentReader, StorageError};
+use crate::segment::{OwnedRecord, StorageError};
 use ironbus_core::clock::Clock;
 use ironbus_core::types::{Offset, RecordFlags};
 use std::collections::{BTreeMap, BTreeSet};
@@ -560,9 +559,7 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
         // walked the segments; read them back through the same segment reader to decode metadata.
         let ids = crate::naming::segment_ids(self.log.filesystem()).map_err(StorageError::Io)?;
         for id in ids {
-            let scan =
-                SegmentReader::open(self.log.filesystem().open(&segment_file_name(id))?)?.scan()?;
-            for record in &scan.records {
+            for record in &self.log.intact_records(id)? {
                 if record.offset.get() >= flushed {
                     break;
                 }
@@ -792,6 +789,7 @@ pub fn read_dead_letter_entries<F: Filesystem>(
 mod tests {
     use super::*;
     use crate::fs::InMemoryFs;
+    use crate::io::RandomAccessFile;
     use bytes::Bytes;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::Seq;
@@ -913,6 +911,38 @@ mod tests {
         assert_eq!(e.key, b"k");
         assert_eq!(e.headers, b"hdr");
         assert_eq!(e.payload, b"the-payload");
+    }
+
+    #[test]
+    fn a_damaged_dead_letter_costs_only_itself() {
+        let fs = InMemoryFs::new();
+        let mut config = config();
+        config.max_segment_bytes = 500;
+        let mut sink = DlqSink::open(&fs, ManualClock::new(), config).unwrap();
+        for offset in 0..12 {
+            let source = source_record(offset, b"", b"", b"poison");
+            sink.append_poison("orders", &source, 6).unwrap();
+        }
+        assert!(sink.log().segment_count() > 1);
+        let file = fs.subdir(DLQ_SUBDIR).unwrap();
+        let file = file.open(&crate::naming::segment_file_name(0)).unwrap();
+        let mut bytes = file.snapshot();
+        let first = ironbus_core::codec::decode(&bytes[64..]).unwrap().1;
+        bytes[64 + first + 5] ^= 1;
+        file.write_all_at(&bytes, 0).unwrap();
+
+        assert!(matches!(
+            DlqSink::open(&fs, ManualClock::new(), config),
+            Err(StorageError::Damaged(_))
+        ));
+        let accept = config.with_damaged_segments(crate::log::DamagedSegments::Accept);
+        for config in [accept, config] {
+            let sink = DlqSink::open(&fs, ManualClock::new(), config).unwrap();
+            assert_eq!(sink.records(), 11);
+            for offset in 0..12 {
+                assert_eq!(sink.already_dead_lettered("orders", offset), offset != 1);
+            }
+        }
     }
 
     #[test]

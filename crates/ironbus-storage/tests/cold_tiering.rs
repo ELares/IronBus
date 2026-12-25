@@ -32,7 +32,7 @@ use ironbus_storage::cold::{
 use ironbus_storage::fault::FaultFs;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
-use ironbus_storage::log::{Append, Log, LogConfig, RetentionBounds};
+use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig, RetentionBounds};
 use ironbus_storage::segment::StorageError;
 
 type TestLog = Log<InMemoryFs, ManualClock>;
@@ -83,7 +83,11 @@ fn local_segment_count(fs: &InMemoryFs) -> usize {
 /// Opens a log over `data_fs` with a cold store over `cold_fs` attached (offload enabled, keeping the
 /// single newest sealed segment local).
 fn open_with_cold(data_fs: &InMemoryFs, cold_fs: &InMemoryFs) -> TestLog {
-    let mut log = Log::open(data_fs.clone(), ManualClock::new(), config()).unwrap();
+    open_with(config(), data_fs, cold_fs)
+}
+
+fn open_with(config: LogConfig, data_fs: &InMemoryFs, cold_fs: &InMemoryFs) -> TestLog {
+    let mut log = Log::open(data_fs.clone(), ManualClock::new(), config).unwrap();
     let store: Arc<dyn ColdStore> = Arc::new(FsColdStore::new(cold_fs.clone()));
     log.set_cold_store(store, ColdStorageConfig::enabled(1));
     log
@@ -236,6 +240,37 @@ fn corrupt_fetched_object_fails_closed_not_delivered() {
     );
     // Fail-closed: the corrupt segment's local file was NOT re-materialized.
     assert!(!data_fs.exists(&format!("seg-{:016x}.log", 0u64)).unwrap());
+}
+
+/// A segment with a damaged record goes to the cold store as it is. Its other records can still be read when it
+/// comes back.
+#[test]
+fn a_damaged_record_costs_only_itself_in_the_cold_store_too() {
+    let (data_fs, cold_fs) = (InMemoryFs::new(), InMemoryFs::new());
+    let mut log = open_with_cold(&data_fs, &cold_fs);
+    append_n(&mut log, 60);
+    let mut expected = read_all(&log);
+    drop(log);
+    let file = data_fs.open(&format!("seg-{:016x}.log", 0)).unwrap();
+    file.write_all_at(&[0xFF], 64 + 5).unwrap();
+    expected.remove(0);
+
+    let config = config().with_damaged_segments(DamagedSegments::Accept);
+    let mut log = open_with(config, &data_fs, &cold_fs);
+    assert!(log.offload_cold_segments().unwrap() > 0);
+    for restarted in [false, true] {
+        if restarted {
+            log = open_with_cold(&data_fs, &cold_fs);
+        }
+        assert!(log.is_segment_remote(0));
+        let Err(StorageError::Damaged(range)) = log.read_from(Offset::ZERO, 100) else {
+            panic!("the damaged record must be reported");
+        };
+        assert_eq!((range.from, range.to), (0, 1));
+        let rest = log.read_from(Offset::new(1), 100_000).unwrap();
+        let rest = rest.iter().map(|r| (r.offset.get(), r.payload.to_vec()));
+        assert_eq!(rest.collect::<Vec<_>>(), expected);
+    }
 }
 
 #[test]

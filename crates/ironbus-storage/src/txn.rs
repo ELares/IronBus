@@ -41,8 +41,7 @@
 
 use crate::fs::Filesystem;
 use crate::log::{Append, Log, LogConfig};
-use crate::naming::segment_file_name;
-use crate::segment::{SegmentReader, StorageError};
+use crate::segment::StorageError;
 use ironbus_core::clock::Clock;
 use ironbus_core::txn::{
     BackCheckBook, BackCheckConfig, TxnConfig, TxnOutcome, TxnState, TxnTable,
@@ -557,9 +556,7 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         let mut restored_attempts: HashMap<Vec<u8>, u32> = HashMap::new();
         let ids = crate::naming::segment_ids(self.log.filesystem()).map_err(StorageError::Io)?;
         for id in ids {
-            let scan =
-                SegmentReader::open(self.log.filesystem().open(&segment_file_name(id))?)?.scan()?;
-            for record in &scan.records {
+            for record in &self.log.intact_records(id)? {
                 if record.offset.get() >= flushed {
                     break;
                 }
@@ -874,6 +871,7 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
 mod tests {
     use super::*;
     use crate::fs::InMemoryFs;
+    use crate::io::RandomAccessFile;
     use ironbus_core::clock::ManualClock;
 
     const MAX_ID: usize = ironbus_core::txn::MAX_TXN_ID_LEN;
@@ -1032,6 +1030,39 @@ mod tests {
         assert_eq!(hm.key, b"k");
         assert_eq!(hm.headers, b"orig-hdr");
         assert_eq!(reopened.table().state(b"tx1"), Some(TxnState::Prepared));
+    }
+
+    #[test]
+    fn a_damaged_half_costs_only_its_own_transaction() {
+        let fs = InMemoryFs::new();
+        let mut config = config();
+        config.max_segment_bytes = 500;
+        let open = |config| {
+            let (txn, back_check) = (TxnConfig::default(), BackCheckConfig::default());
+            TxnStore::open(&fs, ManualClock::new(), config, txn, back_check)
+        };
+        let mut s = open(config).unwrap();
+        for id in 0..12u8 {
+            s.table_mut().prepare(&[id], 1).unwrap();
+            s.append_half(&[id], "orders", &half(b"p")).unwrap();
+        }
+        assert!(s.log().segment_count() > 1);
+        let file = fs.subdir(TXN_SUBDIR).unwrap();
+        let file = file.open(&crate::naming::segment_file_name(0)).unwrap();
+        let mut bytes = file.snapshot();
+        let first = ironbus_core::codec::decode(&bytes[64..]).unwrap().1;
+        bytes[64 + first + 5] ^= 1;
+        file.write_all_at(&bytes, 0).unwrap();
+
+        assert!(matches!(open(config), Err(StorageError::Damaged(_))));
+        let accept = config.with_damaged_segments(crate::log::DamagedSegments::Accept);
+        for config in [accept, config] {
+            let s = open(config).unwrap();
+            assert_eq!(s.prepared_count(), 11);
+            for id in 0..12u8 {
+                assert_eq!(s.prepared_payload(&[id]).is_some(), id != 1);
+            }
+        }
     }
 
     #[test]

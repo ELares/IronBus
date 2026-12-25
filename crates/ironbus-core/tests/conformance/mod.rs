@@ -484,6 +484,7 @@ pub fn corpus() -> Vec<Fixture> {
             segment_id: corpus_segment_header().segment_id,
             last_seq: Seq::new(102),
             record_count: count,
+            damaged_records: 0,
         };
         let mut bytes = region.clone();
         bytes.extend_from_slice(&footer.encode());

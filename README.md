@@ -35,7 +35,7 @@ We rank the tenets, and when two conflict we resolve in this order: **Resilient 
 | Tenet | What it means in practice |
 | --- | --- |
 | **Simple** | One logical queue, one binary, one config file with safe defaults, a tiny length-framed binary wire protocol whose stored records you can decode with the built-in `ironbus peek` and `ironbus dump` commands. Install to first message in under a minute (see the [Quick start](#quick-start-from-install-to-many-producers-and-consumers)). No ZooKeeper, no JVM, no external dependencies. |
-| **Resilient** | Every acknowledged durable write survives power loss. Startup always recovers a consistent prefix. A torn tail or a poison record or segment is skipped, never fatal, with loss bounded and reported as a number. |
+| **Resilient** | Every acknowledged durable write survives power loss, and what a crash left unfinished is cut off at the next start. Damaged messages are skipped and reported, and how much may be lost is bounded. If older messages are damaged, the broker does not start until an operator accepts their loss. |
 | **HyperScale** | High per-core throughput on edge hardware (not horizontal scale-out): a bounded ring-buffer core with structural backpressure, group-commit `fdatasync`, and zero-copy fan-out. Measured head-to-head against Redpanda on real durable hardware in the [Benchmarks](#benchmarks) section — not asserted. |
 | **Edge First** | RAM ceilings, flash-wear budgets, and brownout behavior are first-class configuration, not afterthoughts. The queue spills to disk and sheds load rather than blocking producers or running out of memory. |
 | **Cross Platform** | One static musl binary per architecture (aarch64, armv7, x86_64), kernel-only dependency, reproducible builds, embedded SBOM. |
@@ -49,7 +49,7 @@ We rank the tenets, and when two conflict we resolve in this order: **Resilient 
 - A single durable, totally ordered, append-only log per instance (one queue), consumed by many consumers.
 - At-least-once delivery with SQS-style visibility-timeout leases, redelivery, a max-deliver limit, and a dead-letter queue.
 - Local-first and embeddable, durable on one node by calling `fdatasync` before it acknowledges a write.
-- Self-healing: it detects corruption, skips poison records and quarantines unreadable segments, resynchronizes to the next valid record, and reports exactly what was lost.
+- Self-healing: it detects corruption, skips damaged messages, goes on with the next intact one, and reports exactly what was lost. Damage in older messages that it finds when it starts has to be accepted first (`serve --damaged-segments accept`).
 - A single static binary that is both the broker and the CLI.
 
 **Most of the v2 mission has shipped; the remaining items are the v2 roadmap, all tracked with an
@@ -400,7 +400,7 @@ ironbus restore --from /backups/ib-2026-07-01 --data-dir /var/lib/ironbus
 
 ### Bounded, reported, fail-closed corruption recovery
 
-Longest-valid-prefix startup recovery, stop-at-first-bad-frame, per-event loss caps (≤1 segment or 64 MiB, ≤1% of durable bytes), quarantine-by-copy, and a typed LossReport (log line + report file + Prometheus counter). Exceeding a cap freezes the log read-only rather than guessing. See [Resilience](#resilience-designed-for-failure-first).
+Longest-valid-prefix startup recovery, stop-at-first-bad-frame, per-event loss caps (≤1 segment or 64 MiB, ≤1% of durable bytes), quarantine-by-copy, and a typed LossReport (log line + report file + Prometheus counter). Exceeding a cap freezes the log read-only rather than guessing. Damage in older, finished segments keeps the broker from starting; `serve --damaged-segments accept` gives up the damaged messages and keeps all others ([RECOVERY.md](docs/RECOVERY.md)). See [Resilience](#resilience-designed-for-failure-first).
 
 ```sh
 ironbus scrub --data-dir /var/lib/ironbus   # read-only: report what recovery would do
