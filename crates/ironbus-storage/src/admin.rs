@@ -784,16 +784,15 @@ pub fn create_stream<F: Filesystem + Clone, C: Clock + Clone>(
             format!("invalid stream name {stream:?}"),
         ))
     })?;
-    // Open the default stream and, if it exists, the target, then declare the target: damage in any
-    // other stream does not matter here. `declare` is idempotent and materializes `streams/<hex>/` on
-    // first use, exactly as the broker does. The set is dropped after; only the durable directory persists.
-    let ((mut set, _recoveries), _damaged) = StreamSet::open_with_at_rest_for_shard(
-        fs,
-        clock,
-        config,
-        AtRestCrypto::default(),
-        |name| name == stream,
-    )?;
+    // Open the default stream, which checks the data directory, then the target if it exists, and declare the
+    // target: damage in any other stream does not matter here. `declare` is idempotent and materializes
+    // `streams/<hex>/` on first use, exactly as the broker does. The set is dropped after; only the durable
+    // directory persists.
+    drop(Log::open(fs.clone(), clock.clone(), config)?);
+    let ((mut set, _recoveries), _damaged) =
+        StreamSet::open_named(fs, clock, config, AtRestCrypto::default(), |name| {
+            name == stream
+        })?;
     // If the target itself is damaged, it is not open yet, and this returns the reason.
     set.declare(&id)
 }
