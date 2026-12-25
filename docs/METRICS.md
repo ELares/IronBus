@@ -835,11 +835,11 @@ These events go with the metrics above and say where and why. The names are the 
 | `writes to this log have stopped until the broker is restarted` | error | `log`, `reason` | A failed disk operation froze the writer ([RECOVERY.md](RECOVERY.md) section 8.6). `/readyz` and `ironbus_writer_healthy` only cover the default stream; `log` says which one it is. |
 | `cannot start the next segment; writes are refused until it succeeds` | error | `log`, `segment`, `error` | Usually a full disk. Every write tries again. |
 | `started the next segment; writes resume` | info | `log`, `segment` | The event above is over. |
-| `recovery dropped damaged records` | error | `log`, `segment`, `reason`, `records`, `bytes` | Found while opening the log. One line per segment. If the end of the active segment was dropped, `records` is only the least number that this can be. |
-| `recovery dropped an unfinished write` | info | `log`, `segment`, `reason`, `bytes` | Normal after a crash or a power loss. |
+| `recovery dropped damaged records` | error | `log`, `segment`, `reason`, `records`, `bytes` | Found while opening the log. One line per segment. If the end of the newest segment was dropped, `records` is only the least number that this can be. |
+| `recovery dropped an unfinished write` | info | `log`, `segment`, `reason`, `bytes` | Normal after a crash or a power loss. Nobody was told that the message is safe. |
 | `deleted the oldest messages to make room, whether or not they were read` | warn | `oldest_kept`, `held_back` | `--disk-full-policy drop-oldest` at its size limit. |
 | `messages were deleted before a consumer group read them` | warn | `stream`, `group`, `skipped`, `held_back` | The group was told, and continues with the oldest message kept. Not logged for a group that has never acknowledged anything, because it looks like a new one. |
-| `found damaged records` | error | `log`, `segment`, `reason`, `first_offset`, `last_offset`, `records`, `bytes` | Found while reading, or in a finished segment while opening the log. The messages are lost. Written once per damaged place each time the broker runs. |
+| `found damaged records` | error | `log`, `segment`, `reason`, `first_offset`, `last_offset`, `records`, `bytes` | Found while reading or while opening the log. The messages are lost. Written once per damaged place each time the broker runs, and once per segment at the start. |
 | `a segment has damaged records that were given up earlier` | info | `log`, `segment`, `records` | Found while opening the log. Nothing to do ([RECOVERY.md](RECOVERY.md) section 3.6). |
 | `the footer of a segment was damaged and has been restored; no message is lost` | warn | `log`, `segment` | Found while opening the log. |
 | `cannot write the footer of a damaged segment; the next start finds the damage again` | warn | `log`, `segment`, `error` | The damaged messages were given up, but the segment could not remember that. |

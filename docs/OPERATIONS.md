@@ -132,7 +132,7 @@ bytes, so the fail-closed posture is never weakened. The per-node steps:
      --health-addr 127.0.0.1:9090
    ```
    (systemd: `systemctl start ironbus`.) On startup the new binary runs recovery over the
-   existing log (longest-valid-prefix; see [RECOVERY.md](RECOVERY.md)) and opens the active
+   existing log (see [RECOVERY.md](RECOVERY.md)) and opens the active
    segment.
 
 5. **WAIT for the health gate before proceeding.** Do not route traffic, and on a fleet do

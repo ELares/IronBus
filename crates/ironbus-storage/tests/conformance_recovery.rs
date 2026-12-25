@@ -17,8 +17,9 @@
 use std::path::PathBuf;
 
 use ironbus_core::clock::ManualClock;
-use ironbus_core::types::Offset;
+use ironbus_core::format::SEGMENT_FOOTER_LEN;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
+use ironbus_storage::invariants::read_intact;
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{Log, LogConfig};
 use ironbus_storage::loss::ReasonCode;
@@ -71,6 +72,8 @@ fn disk_with_corpus_segment(bytes: &[u8]) -> InMemoryFs {
 /// tail.
 struct Recovered {
     record_count: usize,
+    /// The offsets of the records, counted from the first one in the segment.
+    offsets: Vec<u64>,
     loss: Option<ironbus_storage::loss::LossEvent>,
     seg_len: u64,
 }
@@ -82,9 +85,7 @@ fn recover(bytes: &[u8]) -> Recovered {
         big_config(),
     )
     .expect("corpus segment recovers without a fail-closed error");
-    let records = log
-        .read_from(Offset::new(CORPUS_BASE_OFFSET), usize::MAX)
-        .expect("read recovered records");
+    let records = read_intact(&log).expect("read recovered records");
     let report = log.loss_report().clone();
     assert!(
         report.events.len() <= 1,
@@ -99,6 +100,10 @@ fn recover(bytes: &[u8]) -> Recovered {
         .expect("segment length");
     Recovered {
         record_count: records.len(),
+        offsets: records
+            .iter()
+            .map(|record| record.offset.get() - CORPUS_BASE_OFFSET)
+            .collect(),
         loss,
         seg_len,
     }
@@ -174,36 +179,30 @@ fn torn_tail_mid_trailer_matches_the_corpus_loss_tuple() {
 
 #[test]
 fn mid_log_bit_flip_skips_and_reports_corrupt_body() {
-    // A body byte of the SECOND record is flipped: the first survives, recovery stops at the
-    // second frame and reports CorruptRecordBody from there (the corpus SkipAndReport verdict).
-    // The reported end is BOUNDED at one past the tail's last NON-ZERO byte (the zero-tail rule
-    // a preallocated logical extension requires): this frozen fixture's discarded tail happens
-    // to end in zero bytes, so the span excludes exactly those informationless zeros — it may
-    // never extend to a (possibly roll-size) file end.
+    // A body byte of the SECOND record is flipped. Recovery skips that frame and reports it as
+    // CorruptRecordBody (the corpus SkipAndReport verdict). The records before and after it survive.
     let bytes = corpus_bytes("segment_mid_log_bit_flip");
     let rec = recover(&bytes);
-    assert_eq!(
-        rec.record_count, 1,
-        "only the first record survives the mid-log flip"
-    );
+    assert_eq!(rec.offsets, [0, 2], "only the second record is lost");
     let loss = rec.loss.expect("a mid-log flip reports one loss event");
     assert_eq!(
         loss.reason_code,
         ReasonCode::CorruptRecordBody,
         "corrupt-body reason"
     );
-    let last_nonzero_end = bytes
-        .iter()
-        .rposition(|&b| b != 0)
-        .map_or(0, |i| i as u64 + 1);
+    // The same segment without the flip says where the second record starts and ends.
+    let intact = corpus_bytes("segment_active_no_footer");
+    let differs = |(at, (a, b)): (usize, (&u8, &u8))| (a != b).then_some(at as u64);
+    let flips: Vec<u64> = (intact.iter().zip(&bytes).enumerate())
+        .filter_map(differs)
+        .collect();
+    assert_eq!(flips.len(), 1);
+    assert!((loss.byte_offset_start..loss.byte_offset_end).contains(&flips[0]));
+    assert_eq!(loss.records_lost_estimate, 1);
     assert_eq!(
-        loss.byte_offset_end, last_nonzero_end,
-        "loss ends at one past the tail's last non-zero byte"
-    );
-    assert!(loss.byte_offset_end <= bytes.len() as u64);
-    assert_eq!(
-        rec.seg_len, loss.byte_offset_start,
-        "truncated to the corrupt head"
+        rec.seg_len,
+        (bytes.len() + SEGMENT_FOOTER_LEN) as u64,
+        "nothing is cut off, and the segment is finished"
     );
 }
 

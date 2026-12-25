@@ -1303,11 +1303,11 @@ Notes:
     and REQUIRES --force (the confirmation gate: a mutating --apply on a bare invocation is refused,
     exit 1, so repair never silently destroys). --apply --force takes the EXCLUSIVE data-dir lock
     first (exit 5 if a broker holds it), QUARANTINES (copies to quarantine/, never deletes) any
-    corrupt span, truncates to the longest valid prefix exactly as recovery does, and preserves the
-    data dir's uid/gid/mode. It is recovery made explicit and offline; it never makes the data less
-    recoverable than recovery already would, it preserves every committed record, and it preserves
-    the forensic bytes (copy-then-drop into the capped quarantine, never a delete). The bounded loss
-    is REPORTED (the LossReport, human or --json ironbus.cli.repair.v1).
+    corrupt span, truncates a torn or corrupt end exactly as recovery does, gives up the damaged
+    records and keeps all others, and preserves the data dir's uid/gid/mode. It is recovery made
+    explicit and offline; it never makes the data less recoverable than recovery already would, and
+    it preserves the forensic bytes (a copy in the capped quarantine, never a delete). The bounded
+    loss is REPORTED (the LossReport, human or --json ironbus.cli.repair.v1).
     backup takes a POINT-CONSISTENT snapshot of a STOPPED broker's --data-dir into --out: the log,
     the consumer cursors, and the DLQ together, at ONE logical point. It takes the EXCLUSIVE data-dir
     lock first (exit 5 if a broker is running, since a running broker's data dir is not a consistent
@@ -8453,10 +8453,17 @@ const DATAPLANE_BOOTSTRAP_DEADLINE: std::time::Duration = std::time::Duration::f
 #[cfg(unix)]
 const DATAPLANE_BOOTSTRAP_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// The directory with the logs that a follower has copied from their leaders.
+#[cfg(unix)]
+const REPLICAS_SUBDIR: &str = "replicas";
+
 /// A [`ReplicaLogFactory`] that opens each FOLLOWER partition's replica log as a real on-disk
 /// [`StdFs`] log under `<data_dir>/replicas/<partition>/` (#717). A follower OWNS its replica log and
 /// is its sole writer (the single-writer invariant: the leader is read-only via the read plane; a
 /// follower writes only its own replica). The replica log inherits the broker's segment cap.
+///
+/// It is cut off at the first damaged record. The follower continues where its log ends, so it gets that record
+/// and all behind it from the leader again.
 #[cfg(unix)]
 struct DiskReplicaLogs {
     data_dir: std::path::PathBuf,
@@ -8469,11 +8476,16 @@ impl ReplicaLogFactory<StdFs, SystemClock> for DiskReplicaLogs {
         &self,
         partition: u64,
     ) -> Result<ironbus_storage::log::Log<StdFs, SystemClock>, String> {
-        let dir = self.data_dir.join("replicas").join(partition.to_string());
+        let dir = self.data_dir.join(REPLICAS_SUBDIR);
+        let dir = dir.join(partition.to_string());
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create replica dir {}: {e}", dir.display()))?;
         let fs = StdFs::new(dir);
-        ironbus_storage::log::Log::open(fs, SystemClock::new(), self.log_config)
+        let config = LogConfig {
+            cut_at_damage: true,
+            ..self.log_config
+        };
+        ironbus_storage::log::Log::open(fs, SystemClock::new(), config)
             .map_err(|e| format!("cannot open replica log for partition {partition}: {e}"))
     }
 }
@@ -12007,8 +12019,9 @@ fn run_scrub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
 
 /// Parses and runs `repair` (#92): defaults to the SAME read-only plan as `scrub` (print what it
 /// WOULD do, change nothing). `--apply` performs the repair under the exclusive data-dir lock:
-/// quarantine-not-delete any corrupt span, truncate to the longest valid prefix exactly as recovery
-/// does, preserving the data dir's uid/gid/mode. Unix-only (the on-disk storage is Unix-only in v1).
+/// quarantine-not-delete any corrupt span, truncate a torn or corrupt end and give up the damaged records
+/// as recovery does, preserving the data dir's uid/gid/mode. Unix-only (the on-disk storage is Unix-only
+/// in v1).
 ///
 /// # Errors
 /// [`CliError::Usage`] for a bad flag or a missing `--data-dir`; [`CliError::NotFound`] (exit 2) if
@@ -12409,7 +12422,7 @@ fn cmd_inspect(
 #[cfg(unix)]
 #[derive(Default)]
 struct Missing {
-    /// The damaged records of finished segments, whether they were given up already or not.
+    /// The damaged records, whether they were given up already or not.
     damaged: Vec<DamagedRange>,
     /// The end of the active segment, if it is torn or corrupt.
     tail: Option<LossEvent>,
@@ -12419,8 +12432,11 @@ struct Missing {
 impl<F: Filesystem> From<&OfflineReader<F>> for Missing {
     fn from(reader: &OfflineReader<F>) -> Missing {
         let damaged: Vec<_> = reader.damaged().map(|(range, _)| *range).collect();
+        let starts = |range: &DamagedRange, event: &LossEvent| {
+            range.segment_id == event.segment_id && range.start_byte == event.byte_offset_start
+        };
         let mut events = reader.loss_report().events.iter().copied();
-        let tail = events.find(|event| damaged.iter().all(|r| r.segment_id != event.segment_id));
+        let tail = events.find(|event| !damaged.iter().any(|range| starts(range, event)));
         Missing { damaged, tail }
     }
 }
@@ -12875,7 +12891,7 @@ const VERIFY_SCHEMA_VERSION: u32 = 1;
 /// reads; constructing it mutates nothing.
 #[cfg(unix)]
 struct VerifyReport {
-    /// The segment integrity plan (CRC-validated longest-valid-prefix loss, exactly as `scrub`).
+    /// The segment integrity plan (the loss that recovery would report, exactly as `scrub`).
     plan: ScrubPlan,
     /// The layout-marker (#670) finding: `Some(version)` for a present, valid marker; `None` for an
     /// absent/torn marker treated as v1 (verify never WRITES the marker, unlike recovery). A
@@ -13185,10 +13201,10 @@ fn cmd_scrub(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), Cl
 ///    `--apply` can never race a live writer and corrupt the MANIFEST.
 /// 2. Run recovery via [`Log::open`] on the log of the data directory and on every other one below it
 ///    that needs it. It QUARANTINES (copies to `quarantine/`, never deletes) any
-///    corrupt span BEFORE truncating it, truncates the active segment to the longest valid prefix,
+///    corrupt span BEFORE it changes a segment, truncates a torn or corrupt end of the newest one,
 ///    and uses the atomic write-temp+fsync+rename + dir-fsync discipline for every file it rewrites.
-///    Damaged records in a sealed segment are given up, as with `serve --damaged-segments accept`: they
-///    stay where they are, and only the segment's footer is written again (#1133).
+///    Damaged records are given up, those in a finished segment as with `serve --damaged-segments accept`:
+///    they stay where they are, and only the segment's footer is written (#1133).
 ///    It NEVER makes the data less recoverable than such a start would (it IS recovery). The data
 ///    dir's uid/gid/mode are preserved because
 ///    recovery only truncates EXISTING files in place; it never recreates the directory.
@@ -13232,7 +13248,7 @@ fn cmd_repair(
     })?;
 
     // Recovery made explicit: `Log::open` quarantines each corrupt span (copy, not move), truncates
-    // to the longest valid prefix with the atomic fsync discipline, and preserves the directory in
+    // a torn or corrupt end with the atomic fsync discipline, and preserves the directory in
     // place. The default config is the documented recovery baseline (64 MiB segment cap, the default
     // quarantine budget); repair never makes the data LESS recoverable than this. A structural fault
     // maps to exit 4 (blocked), an I3 cap breach the same (recovery itself would refuse), an IO
@@ -13243,32 +13259,43 @@ fn cmd_repair(
         if plan.skips(data_dir, &log, &fs) {
             continue;
         }
+        let cut_at_damage = is_cut_at_damage(&log);
         let mut footers = 0;
-        match OfflineReader::open(fs.clone()) {
+        let mut refused = Vec::new();
+        match OfflineReader::open_as(fs.clone(), cut_at_damage) {
             // The other logs are only opened if there is something to repair.
             Ok(reader) if !log.is_empty() && !needs_repair(&reader) => {
                 plan.add_reader(&log, &reader);
                 continue;
             }
-            Ok(reader) => footers = reader.damaged_footers().count(),
+            Ok(reader) => {
+                footers = reader.damaged_footers().count();
+                let damaged = reader.damaged().filter(|(_, refused)| *refused);
+                refused.extend(damaged.map(|(range, _)| *range));
+            }
             Err(e) if !log.is_empty() => {
                 plan.add_unreadable(data_dir, &log, &e)?;
                 continue;
             }
             Err(_) => {}
         }
-        let config = LogConfig::default().with_damaged_segments(if needs_every_record(&log) {
-            DamagedSegments::Refuse
-        } else {
-            DamagedSegments::Accept
-        });
+        let config = LogConfig {
+            cut_at_damage,
+            damaged_segments: if needs_every_record(&log) {
+                DamagedSegments::Refuse
+            } else {
+                DamagedSegments::Accept
+            },
+            ..LogConfig::default()
+        };
         match ironbus_storage::log::Log::open(fs, SystemClock::new(), config) {
             Ok(recovered) => {
+                let damaged = recovered.damaged().into_iter();
                 plan.add(
                     &log,
                     recovered.segment_count(),
                     recovered.loss_report(),
-                    recovered.damaged(),
+                    damaged.map(|range| (range, refused.contains(&range))),
                 );
                 plan.damaged_footers += footers;
             }
@@ -13293,6 +13320,12 @@ fn needs_every_record(log: &str) -> bool {
     use ironbus_storage::layout::SHARED_WAL_SUBDIR;
 
     [METADATA_SUBDIR, SHARED_WAL_SUBDIR].contains(&log)
+}
+
+/// Whether the broker opens the log at the path `log` with [`LogConfig::cut_at_damage`].
+#[cfg(unix)]
+fn is_cut_at_damage(log: &str) -> bool {
+    needs_every_record(log) || log.split('/').next() == Some(REPLICAS_SUBDIR)
 }
 
 /// The structured plan a `scrub`/`repair` run produces: how many segments of all logs of the data directory it
@@ -13343,9 +13376,10 @@ struct ScrubEvent {
     end: u64,
     reason: &'static str,
     is_data_loss: bool,
-    /// The first and the last of the damaged records if they are in a finished segment. Those keep the broker
-    /// from starting until somebody gives them up.
+    /// The first and the last of the damaged records, unless it is a tail that the log is cut off at.
     offsets: Option<(u64, u64)>,
+    /// Whether they keep the broker from starting until somebody gives them up.
+    is_refused: bool,
 }
 
 #[cfg(unix)]
@@ -13361,7 +13395,7 @@ impl ScrubPlan {
             if plan.skips(data_dir, &log, &fs) {
                 continue;
             }
-            let read = OfflineReader::open(fs).and_then(|reader| {
+            let read = OfflineReader::open_as(fs, is_cut_at_damage(&log)).and_then(|reader| {
                 each(&log, &reader)?;
                 plan.add_reader(&log, &reader);
                 Ok(())
@@ -13374,28 +13408,28 @@ impl ScrubPlan {
     }
 
     fn add_reader(&mut self, log: &str, reader: &OfflineReader<StdFs>) {
-        let damaged = reader.damaged().map(|(range, _)| *range);
+        let damaged = reader.damaged();
         self.add(
             log,
             reader.segment_ids().len(),
             reader.loss_report(),
-            damaged,
+            damaged.map(|(range, is_refused)| (*range, is_refused)),
         );
         self.damaged_footers += reader.damaged_footers().count();
     }
 
-    /// Adds what was found in one log. A torn-tail-only report leaves `data_loss_spans == 0` (exit 0) while any
+    /// Adds what was found in one log. `damaged` says of each run of damaged records whether the broker refuses
+    /// to start because of it. A torn-tail-only report leaves `data_loss_spans == 0` (exit 0) while any
     /// corruption span trips the exit-3 total.
     fn add(
         &mut self,
         log: &str,
         segments: usize,
         report: &LossReport,
-        damaged: impl IntoIterator<Item = DamagedRange>,
+        damaged: impl Iterator<Item = (DamagedRange, bool)>,
     ) {
-        let mut damaged: std::collections::BTreeMap<(u64, u64), DamagedRange> = damaged
-            .into_iter()
-            .map(|range| ((range.segment_id, range.start_byte), range))
+        let mut damaged: std::collections::BTreeMap<(u64, u64), (DamagedRange, bool)> = damaged
+            .map(|damaged| ((damaged.0.segment_id, damaged.0.start_byte), damaged))
             .collect();
         for e in &report.events {
             let range = damaged.remove(&(e.segment_id, e.byte_offset_start));
@@ -13408,7 +13442,8 @@ impl ScrubPlan {
                 end: e.byte_offset_end,
                 reason: e.reason_code.metric_label(),
                 is_data_loss,
-                offsets: range.map(|range| (range.from, range.to.saturating_sub(1))),
+                offsets: range.map(|(range, _)| (range.from, range.to.saturating_sub(1))),
+                is_refused: range.is_some_and(|(_, is_refused)| is_refused),
             });
         }
         self.segments += segments;
@@ -13417,7 +13452,8 @@ impl ScrubPlan {
             .total_bytes_skipped()
             .saturating_sub(report.data_loss_bytes());
         // The report only has the ones that nobody has given up yet.
-        self.given_up += damaged.values().map(DamagedRange::records).sum::<u64>();
+        let given_up = damaged.values().map(|(range, _)| range.records());
+        self.given_up += given_up.sum::<u64>();
     }
 
     /// Whether to leave out a log below the data directory because it has compacted segments, which
@@ -13535,10 +13571,13 @@ impl ScrubPlan {
                 e.end,
                 e.reason,
             )?;
-            match e.offsets {
-                Some((first, last)) => writeln!(out, " offsets {first} to {last}")?,
-                None => writeln!(out)?,
+            if let Some((first, last)) = e.offsets {
+                write!(out, " offsets {first} to {last}")?;
             }
+            if e.is_refused {
+                write!(out, " (in a finished segment)")?;
+            }
+            writeln!(out)?;
         }
         for log in self.unreadable.iter().filter(|log| log.is_corrupt) {
             writeln!(out, "  cannot be read: {}", log.message)?;
@@ -13575,17 +13614,17 @@ impl ScrubPlan {
 
     /// Whether the broker refuses to start with what was found, unless it is told to accept it.
     fn is_refused(&self) -> bool {
-        self.events.iter().any(|e| e.offsets.is_some())
+        self.events.iter().any(|e| e.is_refused)
     }
 
     /// What to do if the broker refuses to start.
     fn write_refusal(&self, out: &mut impl Write) -> Result<(), CliError> {
-        let refused = self.events.iter().filter(|e| e.offsets.is_some());
+        let refused = self.events.iter().filter(|e| e.is_refused);
         let (needed, others): (Vec<_>, Vec<_>) = refused.partition(|e| needs_every_record(&e.log));
         if !others.is_empty() {
             writeln!(
                 out,
-                "  the broker does not start while there are damaged records (those with offsets). Restore the \
+                "  the broker does not start while there are damaged records in a finished segment. Restore the \
                  segment from a backup, or give them up and keep all others: `ironbus repair --apply --force`, or \
                  start once with `ironbus serve --damaged-segments accept`",
             )?;
@@ -13781,19 +13820,19 @@ fn write_plan_human(
         Some(true) => {
             writeln!(
                 out,
-                "  applied: quarantined the corrupt span(s) to quarantine/ and truncated to the longest valid prefix",
+                "  applied: quarantined the corrupt span(s) to quarantine/ and truncated a torn or corrupt end",
             )?;
-            if plan.is_refused() {
+            if plan.events.iter().any(|e| e.offsets.is_some()) {
                 writeln!(
                     out,
-                    "  gave up the damaged records (those with offsets): the broker starts without them",
+                    "  gave up the damaged records: the broker starts without them",
                 )?;
             }
         }
         Some(false) => {
             writeln!(
                 out,
-                "  read-only plan: --apply would quarantine the corrupt span(s) to quarantine/ and truncate to the longest valid prefix (nothing changed)",
+                "  read-only plan: --apply would quarantine the corrupt span(s) to quarantine/, truncate a torn or corrupt end and give up the damaged records (nothing changed)",
             )?;
         }
     }
@@ -16197,6 +16236,29 @@ mod tests {
         dir
     }
 
+    /// A follower only asks its leader for what is behind the end of its log. So the log must end at the damage.
+    #[cfg(unix)]
+    #[test]
+    fn the_log_of_a_replica_ends_at_its_first_damaged_record() {
+        let data_dir = make_data_dir("replica-damage", 10);
+        let segment = ironbus_storage::naming::segment_file_name(0);
+        let mut bytes = std::fs::read(data_dir.join(&segment)).unwrap();
+        let at = bytes.windows(5).position(|text| text == b"msg-6").unwrap();
+        bytes[at] ^= 1;
+        let replica = data_dir.join(REPLICAS_SUBDIR).join("4");
+        std::fs::create_dir_all(&replica).unwrap();
+        std::fs::write(replica.join(&segment), bytes).unwrap();
+
+        let logs = DiskReplicaLogs {
+            data_dir: data_dir.clone(),
+            log_config: LogConfig::default(),
+        };
+        let log = logs.open_replica_log(4).unwrap();
+        assert_eq!(log.next_offset().get(), 6);
+        assert_eq!(log.damaged(), []);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     /// #780 phase 3 (the SERVE hookup): a broker started with an `[encryption]` config actually writes
     /// ENCRYPTED-on-disk segments through the CLI → engine → storage seam, and a DEFAULT (no-key) reader
     /// REFUSES them fail-closed. This is the end-to-end proof the phase-2 crypto is no longer inert at
@@ -18181,9 +18243,8 @@ mod tests {
 
     /// Plants a real `CorruptRecordBody` (data-loss) span in `dir`'s active segment by flipping the
     /// LAST byte of the file (inside the last record's frame). The file length is unchanged, so the
-    /// last frame parses structurally but fails its body CRC: recovery stops at it and drops
-    /// `[lastframe, EOF)` as one `corrupt_record_body` event (data loss), exactly as the storage
-    /// recovery test does. The first `n-1` records stay intact.
+    /// last frame parses structurally but is damaged: recovery gives it up as one
+    /// `corrupt_record_body` event (data loss). The first `n-1` records stay intact.
     #[cfg(unix)]
     fn plant_corrupt_body(dir: &Path) {
         let seg = dir.join("seg-0000000000000000.log");
@@ -18361,7 +18422,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn repair_apply_quarantines_truncates_and_preserves_mode() {
+    fn repair_apply_quarantines_gives_up_the_damaged_record_and_preserves_mode() {
         let dir = make_data_dir("repairapply", 6);
         let seg = dir.join("seg-0000000000000000.log");
         // Set a deliberate, non-default mode on the data dir so the preservation check has teeth.
@@ -18370,15 +18431,15 @@ mod tests {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
         }
         let dir_mode_before = mode_of(&dir);
-        let len_before = std::fs::metadata(&seg).unwrap().len();
         plant_corrupt_body(&dir);
+        let damaged = std::fs::read(&seg).unwrap();
         let mut buf = Vec::new();
         let e = cmd_repair(&dir, true, false, &mut buf).unwrap_err();
         // Exit 3: it quarantined real data loss.
         assert_eq!(e.exit_code(), EXIT_HANDLED_CORRUPTION, "{e}");
         let text = String::from_utf8(buf).unwrap();
         assert!(
-            text.contains("applied: quarantined"),
+            text.contains("applied: quarantined") && text.contains("gave up the damaged records"),
             "reports what it did: {text}"
         );
 
@@ -18404,15 +18465,19 @@ mod tests {
             blobs[0].file_name()
         );
 
-        // TRUNCATED to the longest valid prefix: the active segment is now SHORTER than before
-        // (the corrupt last frame is gone).
-        let len_after = std::fs::metadata(&seg).unwrap().len();
-        assert!(
-            len_after < len_before,
-            "the segment was truncated to the valid prefix: {len_after} < {len_before}"
+        // The damaged record is still there. The segment is finished, and says that it has one.
+        let repaired = std::fs::read(&seg).unwrap();
+        assert!(repaired.starts_with(&damaged));
+        assert_eq!(repaired.len(), damaged.len() + 32);
+        let reader = OfflineReader::open(StdFs::new(dir.clone())).unwrap();
+        assert_eq!(reader.segment_ids(), [0, 1]);
+        assert_eq!(reader.read_segment(0).unwrap().len(), 5);
+        assert_eq!(
+            (reader.durable_head().get(), reader.damaged_records()),
+            (6, 1)
         );
 
-        // PRESERVED mode: recovery only truncates files in place, never recreates the dir.
+        // PRESERVED mode: recovery only changes files in place, never recreates the dir.
         assert_eq!(
             mode_of(&dir),
             dir_mode_before,
@@ -18421,7 +18486,7 @@ mod tests {
         assert_eq!(mode_of(&dir), 0o750, "the explicit 0750 survives");
 
         // RECOVERY AGREEMENT: re-running scrub on the repaired dir is now CLEAN (exit 0), proving the
-        // repair left a consistent prefix the broker's next start would accept unchanged.
+        // repair left a consistent log the broker's next start would accept unchanged.
         let mut buf2 = Vec::new();
         cmd_scrub(&dir, false, &mut buf2).unwrap();
         assert!(

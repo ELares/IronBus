@@ -63,7 +63,7 @@ not a hard requirement.
 | **Intermittent power** | `--durability-level` | `sync` | `sync` (default) | Every acknowledged durable write is `fdatasync`'d before the ack under the DEFAULT `sync` level, so a power loss never loses an acknowledged write. The relaxed levels (`interval` / `async` / `none`, #341 / #379) are strictly OPT-IN: `async` / `none` refuse to boot without the explicit `--async-loss-ack` acknowledgement, and any relaxed level logs a loud I2-waived startup WARN, so you cannot accidentally weaken durability from the command line. Keep `sync` on a device that can brown out. |
 | | `--disk-full-policy` | `drop-new` | `drop-new` (default) | On a device that may brown out mid-write, drop-new avoids the extra reaping writes of `drop-oldest`; the older accepted (and already-`fdatasync`'d) data is preserved. |
 | | graceful shutdown (always on, #195) | n/a | n/a | SIGINT / SIGTERM stops accepting, flushes every work-group's committed cursor, and exits 0, so a clean shutdown does not redelivery-replay acked work. Un-acked in-flight messages still correctly redeliver (at-least-once). SIGHUP does not stop; it re-reads `--config` to reload the live subset (#380). |
-| | `--checkpoint-interval` | `1024` | `1024` (default) | After an abrupt (non-graceful) power cut, at most this many messages redeliver. It bounds the post-crash replay; recovery itself always restores the longest valid prefix and bounds + reports any corruption-skip loss (see below). |
+| | `--checkpoint-interval` | `1024` | `1024` (default) | After an abrupt (non-graceful) power cut, at most this many messages redeliver. It bounds the post-crash replay; recovery itself loses no confirmed message to a power cut, and bounds + reports what is lost to damage (see below). |
 
 ### How the RAM knobs compose to keep RSS under the ceiling
 
@@ -116,8 +116,9 @@ not yet ratified). The knobs that hold it down on the edge:
 ### Recovery bounds under power loss
 
 These are not knobs, but they bound the blast radius an operator is sizing
-around. Startup always recovers the longest valid prefix; a torn tail is
-truncated, and a corrupt record or segment is skipped, never fatal. Corruption
+around. Startup truncates a torn tail and skips damaged records in the newest
+segment. Damage in an older segment keeps the broker from starting until it is
+accepted (`--damaged-segments`, [RECOVERY.md](RECOVERY.md)). Corruption
 loss is bounded (at most one segment or 64 MiB per event, at most 1 percent of
 durable bytes per recovery) and reported as a number; exceeding either cap
 freezes the log read-only and alerts. See README and

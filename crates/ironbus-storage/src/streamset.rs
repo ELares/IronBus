@@ -21,10 +21,10 @@
 //! ## Per-stream resilience isolation (the headline property)
 //!
 //! Because each stream is an independent [`Log`] over its OWN segment set, each stream recovers
-//! independently: it gets the existing longest-valid-prefix recovery, per-record CRC, and a bounded,
+//! independently: it gets the recovery of a single log, per-record CRC, and a bounded,
 //! reported [`LossReport`] over ITS OWN durable bytes (recovery is a pure function of a stream's
-//! durable bytes — I1-I4). A torn or corrupt segment in stream X recovers X to X's own valid prefix
-//! and X's own loss report, and CANNOT shorten or corrupt a sibling stream's recovery or the default
+//! durable bytes, I1-I4). What is torn or corrupt in stream X costs X only what X's own loss report
+//! says, and CANNOT shorten or corrupt a sibling stream's recovery or the default
 //! stream's: a single bad segment contains its blast radius to one stream rather than poisoning all
 //! traffic. This is the resilience win the shared-WAL fallback (M2-I13) deliberately trades away for
 //! density, and the property [`StreamSet::open`]'s test suite asserts directly.
@@ -82,7 +82,7 @@
 //! FREEZES stream X (the writer-freeze discipline, [`Log::sync_data_only`]) WITHOUT advancing X's
 //! durable head (its acks stay parked) and WITHOUT bricking a sibling: the tick records X's freeze
 //! and continues the barrier for every other dirtied stream. Recovery stays a pure function of each
-//! stream's durable bytes (longest-valid-prefix per stream); the on-disk format is untouched.
+//! stream's durable bytes; the on-disk format is untouched.
 //!
 //! ### The DLQ stays independent (scope)
 //!
@@ -317,7 +317,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
     /// Opens (recovering, or creating fresh) the whole stream set rooted at `fs`: the DEFAULT stream
     /// `""` (the root log) plus every NAMED stream already present under `streams/`. Each stream is
     /// opened as an INDEPENDENT [`Log`] (the default at the data-dir root, each named one at
-    /// `streams/<hex(name)>/`), so each gets its own longest-valid-prefix recovery, per-record CRC,
+    /// `streams/<hex(name)>/`), so each gets its own recovery, per-record CRC,
     /// bounded/reported [`LossReport`], and the #670 layout-marker check (the default stream's
     /// `Log::open` performs the marker check at the root, exactly as today).
     ///
@@ -454,7 +454,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
 
         // 1) The DEFAULT stream "" = today's ROOT log, opened at the data-dir root. This is the
         //    EXISTING single-log open: it performs the #670 layout-marker check and the
-        //    longest-valid-prefix recovery over the root segments, byte for byte as before (when no key
+        //    recovery over the root segments, byte for byte as before (when no key
         //    is configured). The StreamSet adds NOTHING to this path, so a deployment with no named
         //    stream is unchanged.
         let root = Log::open_with_at_rest(fs.clone(), clock.clone(), config, at_rest.clone())?;
@@ -1694,7 +1694,7 @@ mod tests {
     }
 
     /// RECOVERY PER STREAM AFTER A COORDINATED COMMIT: every stream committed in one tick recovers,
-    /// on reopen, to its own durable prefix (longest-valid-prefix per stream), independently.
+    /// on reopen, to its own durable prefix, independently.
     #[test]
     fn recovery_per_stream_after_a_coordinated_commit_is_correct() {
         let inner = InMemoryFs::new();

@@ -564,11 +564,12 @@ pub fn corpus() -> Vec<Fixture> {
     }
 
     // --- A single-bit-flip MID-LOG corruption (body of the second record). ----------------
-    // The flip is inside the second record's body, so the first survives and recovery stops at
-    // the second's frame start: decode of that frame -> BadBodyCrc, recovery -> CorruptRecordBody.
+    // The flip is inside the second record's body, so decode of that frame -> BadBodyCrc, and
+    // recovery -> CorruptRecordBody. The first and the third survive.
     {
         let first_len = frame_len_of(&region_records[0]);
         let second_start = SEGMENT_HEADER_LEN + first_len;
+        let second_end = second_start + frame_len_of(&region_records[1]);
         let mut bytes = region.clone();
         // A body byte of the second record (just past its header).
         let flip_at = second_start + RECORD_HEADER_LEN;
@@ -576,11 +577,11 @@ pub fn corpus() -> Vec<Fixture> {
         out.push(Fixture {
             name: "segment_mid_log_bit_flip",
             freeze: Freeze::RawBytes,
-            description: "Single-bit-flip mid-log corruption: a body byte of the second record is flipped; the first survives, recovery skips-and-reports CorruptRecordBody from the second frame to the file end.",
+            description: "Single-bit-flip mid-log corruption: a body byte of the second record is flipped; recovery skips-and-reports CorruptRecordBody over the second frame, and the others survive.",
             verdict: Verdict::SkipAndReport(LossTuple {
                 reason: ReasonCode::CorruptRecordBody,
                 start: second_start as u64,
-                end: region.len() as u64,
+                end: second_end as u64,
             }),
             bytes,
         });

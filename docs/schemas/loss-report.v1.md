@@ -90,7 +90,7 @@ estimate of how many records it cost.
 | `byte_offset_start`     | `u64`        | byte offset WITHIN the segment file where the lost span begins |
 | `byte_offset_end`       | `u64`        | byte offset within the segment file where the lost span ends (exclusive) |
 | `bytes_skipped`         | `u64`        | the span length; `byte_offset_end - byte_offset_start`, computed saturating so a reversed range is an empty span, never an underflow |
-| `records_lost_estimate` | `u64`        | best-effort LOWER BOUND on records lost in this span (a torn/corrupt span is not fully parseable, so the exact count is unknown) |
+| `records_lost_estimate` | `u64`        | how many records are lost in this span: exact for damaged records that recovery gives up, and a LOWER BOUND for the end of a segment that it cuts off (that is not fully parseable, so the exact count is unknown) |
 | `reason_code`           | `ReasonCode` | why the span was dropped (see below) |
 
 ## `ReasonCode` (frozen numeric codes)
@@ -105,10 +105,10 @@ JSON name) triple is pinned by `golden_reason_code_vocabulary_is_frozen`.
 | code | JSON name (`reason_code`) | metric label              | meaning |
 |------|---------------------------|---------------------------|---------|
 | `1`  | `"TornTail"`              | `torn_tail`               | a torn or unsynced active-segment tail: bytes after the last durable record were truncated to reach a consistent prefix (the common, expected power-loss case) |
-| `2`  | `"CorruptRecordHeader"`   | `corrupt_record_header`   | a record header failed its checksum (or magic/version), so the frame and everything after it in the segment was abandoned |
-| `3`  | `"CorruptRecordBody"`     | `corrupt_record_body`     | a record header was intact but its body failed its checksum, so the frame and everything after it was abandoned |
+| `2`  | `"CorruptRecordHeader"`   | `corrupt_record_header`   | a record header failed its checksum (or magic/version), so the record was given up, and with it every record behind it whose place is not certain without this header |
+| `3`  | `"CorruptRecordBody"`     | `corrupt_record_body`     | a record header was intact but its body failed its checksum, so the record was given up |
 | `4`  | `"CorruptSegmentHeader"`  | `corrupt_segment_header`  | a segment header was unreadable, so the whole segment was abandoned |
-| `5`  | `"SequenceGap"`           | `sequence_gap`            | a checksum-valid record carried an out-of-order sequence (a recycled or mixed-up frame), so the segment was abandoned at that record |
+| `5`  | `"SequenceGap"`           | `sequence_gap`            | a checksum-valid record carried an out-of-order sequence (a recycled or mixed-up frame), so it was given up |
 | `6`  | `"ScrubberSuspect"`       | `scrubber_suspect`        | the at-rest scrubber (#92) flagged a span as suspect during a background integrity pass (silent bit rot: a checksum that no longer verifies on a previously-durable record). Reserved for the scrubber; recovery itself never emits it today, but the reason is appended now so the scrubber emits into a frozen vocabulary. Appended per #59; APPEND-ONLY, so it does NOT bump `schema_version` |
 | `7`  | `"UnresolvedDictId"`      | `unresolved_dict_id`      | a checksum-VALID record referenced a compression `dict_id` the reader could resolve from neither the on-disk `dicts/` sidecar nor the embedded active set, so the record could not be decompressed and was skipped as bounded, reported loss (#357, #78, `../DICTIONARY_LIFECYCLE.md` §5). DISTINCT from a corrupt body (codes 2/3): the framing and CRCs all PASS; the dictionary is simply ABSENT, so reporting it as bit-rot would mislead an operator. Appended per #357; APPEND-ONLY, so it does NOT bump `schema_version` |
 | `8`  | `"UnknownKeyId"`          | `unknown_key_id`          | an at-rest-ENCRYPTED segment (#780, `../AT_REST_ENCRYPTION.md`) whose header `key_id` matches NO loaded key, so its records cannot be decrypted at all. DISTINCT from a corrupt body (codes 2/3): the framing and CRCs all PASS; the key is simply MISSING, so an operator sees an actionable key-management gap ("load key X for segment S"), not "your disk is corrupt". Appended per #780; APPEND-ONLY, so it does NOT bump `schema_version` |
@@ -156,7 +156,7 @@ reason names map onto the frozen ones as follows; the frozen names are canonical
 | `lost_offset_start` | `byte_offset_start`    | identical meaning: where the lost span begins (within the segment file) |
 | `lost_offset_end`   | `byte_offset_end`      | identical meaning: exclusive end of the lost span |
 | `lost_bytes`        | `bytes_skipped`        | identical meaning: the span length (`end - start`, saturating) |
-| `resync_offset`     | `byte_offset_end`      | the resync point IS `byte_offset_end`: recovery resumes (and the valid prefix ends) exactly where the dropped span ends. A nullable separate field is not needed because recovery always resumes at the span end (it never resyncs PAST a corrupt frame onto a later magic; see the false-magic case), so the resync point is never absent and never distinct from `byte_offset_end` |
+| `resync_offset`     | `byte_offset_end`      | the resync point IS `byte_offset_end`: the next record, if there is one, starts exactly where the lost span ends. A nullable separate field is not needed because a span always ends there (recovery never searches for a later magic, it ends the span at a place that is certain or at the end of the segment; see the false-magic case), so the resync point is never absent and never distinct from `byte_offset_end` |
 | `recovered` (bool)  | (not needed)           | every event in the report WAS recovered-and-reported by definition (an unrecovered loss fails the bounded-loss cap and fails recovery closed; it never lands as a `recovered=false` event). The bounded-loss caps (`check_caps`) carry the "is this acceptable loss" decision, so a per-event recovered flag adds no information |
 | `mode`              | (not needed)            | the draft's `mode` distinguished shutdown kinds; that lives in recovery's operational state, not in a per-skip event. The per-skip schema stays minimal |
 
@@ -209,15 +209,15 @@ concrete. These are pinned by the crash-injection cases in
 
 2. **Mid-log corruption** (silent bit rot or a planted false magic). Five records were durable; a bit
    flipped in the body of the third record (frame start `168`). Its header still scans, but the body
-   checksum fails, so recovery stops at that frame and drops everything from it to EOF. Recovery does
-   NOT resync onto any later (or planted/fabricated) record magic past the corrupt frame:
+   checksum fails, so recovery gives this record up. Its intact header says where the next one starts.
+   Recovery does NOT resync onto any later (or planted/fabricated) record magic:
 
    ```json
-   { "segment_id": 0, "byte_offset_start": 168, "byte_offset_end": 324,
-     "bytes_skipped": 156, "records_lost_estimate": 1, "reason_code": "CorruptRecordBody" }
+   { "segment_id": 0, "byte_offset_start": 168, "byte_offset_end": 220,
+     "bytes_skipped": 52, "records_lost_estimate": 1, "reason_code": "CorruptRecordBody" }
    ```
 
-   Resync point: offset `168` (the valid prefix ends here; everything after is dropped as one span).
+   Resync point: offset `220` (the fourth record, which keeps its offset, as does the fifth).
    This IS data loss: it counts toward `ironbus_recovery_data_loss_bytes`. A header-checksum failure
    on a valid-looking magic reports `CorruptRecordHeader` over the same shape.
 

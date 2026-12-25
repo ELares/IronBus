@@ -10,6 +10,7 @@ use ironbus_core::format::SEGMENT_HEADER_LEN;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::damage::DamagedRange;
+use ironbus_storage::fault::FaultFs;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
@@ -703,35 +704,39 @@ mod restart {
     }
 
     /// Restarts a log in which the records `lost` are damaged, `new` of them since it was last opened.
+    /// `is_refused` says whether some of those are in a finished segment.
     fn check_restart(
         fixture: &mut Fixture<InMemoryFs>,
         rng: &mut SplitMix64,
         lost: &[u64],
         new: &[u64],
+        is_refused: bool,
     ) {
         let fs = fixture.log.filesystem().clone();
         let head = fixture.log.next_offset();
         let before = files(&fs);
         let expected = check_offline(fixture, lost);
-        if new.is_empty() {
-            assert!(expected.is_empty());
-            fixture.log = open(&fs, DamagedSegments::Refuse).unwrap();
-            assert!(fixture.log.loss_report().is_empty());
-            assert_eq!(fixture.log.loss_end(), None);
-        } else {
-            let Err(StorageError::Damaged(range)) = open(&fs, DamagedSegments::Refuse) else {
+        let mut setting = DamagedSegments::Refuse;
+        if is_refused {
+            let Err(StorageError::Damaged(range)) = open(&fs, setting) else {
                 panic!("the damage must be refused");
             };
             assert!((range.from..range.to).all(|record| lost.contains(&record)));
             assert_eq!(files(&fs), before, "a refusal must not change anything");
-
-            fixture.log = open(&fs, DamagedSegments::Accept).unwrap();
-            let report = fixture.log.loss_report();
-            assert_eq!(*report, expected);
+            setting = DamagedSegments::Accept;
+        }
+        fixture.log = open(&fs, setting).unwrap();
+        let report = fixture.log.loss_report();
+        assert_eq!(*report, expected);
+        if let Some(last) = new.last() {
             assert!(report.total_records_lost_estimate() >= new.len() as u64);
             assert!(report.total_records_lost_estimate() <= lost.len() as u64);
-            assert!(fixture.log.loss_end().unwrap().get() > new[new.len() - 1]);
+            assert!(fixture.log.loss_end().unwrap().get() > *last);
+        } else {
+            assert!(report.is_empty());
+            assert_eq!(fixture.log.loss_end(), None);
         }
+        assert_eq!(fixture.log.recovered_truncated_bytes(), 0);
         assert_eq!(fixture.log.next_offset(), head);
         assert_eq!(fixture.log.durable_record_count(), head.get());
         check_every_read(fixture, rng, lost);
@@ -787,20 +792,31 @@ mod restart {
                 let frames = fixture.frames();
                 let active = &frames[frames.len() - 1].file;
                 let mut new = Vec::new();
+                let mut in_active = 0;
                 for _ in 0..rng.next_u64() % 4 {
                     let random = rng.next_u64() % frames.len() as u64;
                     let frame = &frames[usize::try_from(random).unwrap()];
-                    if frame.file != *active && hit.insert(frame.file.clone()) {
+                    if !hit.insert(frame.file.clone()) {
+                        continue;
+                    }
+                    if frame.file == *active {
+                        // Nothing says that it was finished, so what is gone at its end was never there.
+                        let len = frame.bytes.end - frame.bytes.start;
+                        fixture.flip(frame, rng.next_u64() % len, rng.next_u64() % 8);
+                        new.push(frame.seq);
+                        in_active += 1;
+                    } else {
                         new.extend(damage(&fixture, frame, rng));
                     }
                 }
                 new.sort_unstable();
                 lost.extend(&new);
                 lost.sort_unstable();
-                check_restart(&mut fixture, rng, &lost, &new);
+                let is_refused = new.len() > in_active;
+                check_restart(&mut fixture, rng, &lost, &new, is_refused);
                 // What it wrote down about the damage survives a power loss.
                 fixture.log.filesystem().simulate_power_loss();
-                check_restart(&mut fixture, rng, &lost, &[]);
+                check_restart(&mut fixture, rng, &lost, &[], false);
             }
         }
     }
@@ -864,6 +880,152 @@ mod restart {
             fixture.log = open(&fs, DamagedSegments::Refuse).unwrap();
             assert!(fixture.log.loss_report().is_empty());
             check_every_read(&fixture, rng, &lost);
+        }
+    }
+
+    /// The newest segment can also end in the middle of a record, and nothing says where it ended before. The log
+    /// is only cut off where nothing certain comes behind the damage, and goes on from there.
+    #[test]
+    fn heavy_damage_in_the_newest_segment_costs_no_more_than_it_must() {
+        let mut cut_off = 0;
+        for seed in 0..200 {
+            let rng = &mut SplitMix64::new(seed);
+            let mut below = |n: u64| rng.next_u64() % n;
+            let mut fixture = Fixture::new(InMemoryFs::new(), 1 << 20);
+            for _ in 0..60 {
+                let len = below(150);
+                fixture.append(usize::try_from(len).unwrap());
+            }
+            fixture.log.sync().unwrap();
+            let fs = fixture.log.filesystem().clone();
+            let frames = fixture.frames();
+            let last_bytes = &frames[59].bytes;
+            let file = fs.open(&frames[0].file).unwrap();
+            if below(2) == 0 {
+                // Room for more records.
+                file.set_len(last_bytes.end + below(5_000)).unwrap();
+            }
+            let before = file.snapshot();
+            for _ in 0..=below(3) {
+                let header = SEGMENT_HEADER_LEN as u64;
+                let at = header + below(last_bytes.end - header);
+                let len = usize::try_from((last_bytes.end - at).min(below(500))).unwrap();
+                match below(8) {
+                    0 => file.set_len(at.max(last_bytes.start)).unwrap(),
+                    1..=3 => file.write_all_at(&vec![0; len], at).unwrap(),
+                    _ => file
+                        .write_all_at(&[before[usize::try_from(at).unwrap()] ^ 1], at)
+                        .unwrap(),
+                }
+            }
+            let after = file.snapshot();
+            let last_bytes = usize::try_from(last_bytes.start).unwrap()
+                ..usize::try_from(last_bytes.end).unwrap();
+            let is_last_intact = after.get(last_bytes.clone()) == Some(&before[last_bytes]);
+
+            let offline = OfflineReader::open(fs.clone()).unwrap();
+            fixture.log = open(&fs, DamagedSegments::Refuse).unwrap();
+            assert_eq!(fixture.log.loss_report(), offline.loss_report());
+            let head = fixture.log.next_offset().get();
+            assert_eq!(head, offline.durable_head().get());
+            if head < 60 {
+                assert!(!is_last_intact, "seed {seed}: cut off at {head}");
+                cut_off += 1;
+            }
+            let end = frames.get(usize::try_from(head).unwrap());
+            let end = end.map_or(after.len(), |frame| {
+                usize::try_from(frame.bytes.start).unwrap()
+            });
+            let is_anything_left = after[end..].iter().any(|&byte| byte != 0);
+            assert_eq!(
+                fixture.log.recovered_truncated_bytes() > 0,
+                is_anything_left
+            );
+            fixture.written.truncate(usize::try_from(head).unwrap());
+            let lost = fixture.drain(|log, from| records(log, from, 1_000, None));
+            for _ in 0..20 {
+                fixture.append(10);
+            }
+            fixture.log.sync().unwrap();
+            check_every_read(&fixture, rng, &lost);
+            check_restart(&mut fixture, rng, &lost, &[], false);
+        }
+        assert!((20..100).contains(&cut_off), "{cut_off} of 200");
+    }
+
+    /// A log that means nothing without one of its records ends in front of it.
+    #[test]
+    fn a_log_that_is_cut_at_damage_loses_what_is_behind_it() {
+        let mut fixture = Fixture::new(InMemoryFs::new(), 1 << 20);
+        for _ in 0..30 {
+            fixture.append(20);
+        }
+        fixture.log.sync().unwrap();
+        let frames = fixture.frames();
+        for damaged in [12, 20] {
+            fixture.flip(&frames[damaged], 50, 0);
+        }
+        let fs = fixture.log.filesystem().clone();
+        let offline = OfflineReader::open_as(fs.clone(), true).unwrap();
+        let config = LogConfig {
+            cut_at_damage: true,
+            ..LogConfig::default()
+        };
+        fixture.log = Log::open(fs.clone(), ManualClock::new(), config).unwrap();
+        let report = fixture.log.loss_report();
+        assert_eq!(report, offline.loss_report());
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(report.total_records_lost_estimate(), 18);
+        assert_eq!(report.data_loss_bytes(), fixture.log.quarantined_bytes());
+        assert_eq!(fixture.log.next_offset(), Offset::new(12));
+        let file = fs.open(&frames[12].file).unwrap();
+        assert_eq!(file.len().unwrap(), frames[12].bytes.start);
+
+        fixture.written.truncate(12);
+        fixture.append(7);
+        fixture.log.sync().unwrap();
+        check_restart(&mut fixture, &mut SplitMix64::new(1), &[], &[], false);
+    }
+
+    /// The segment with the damage is finished before the next one is there. A crash in between loses nothing.
+    #[test]
+    fn a_start_that_fails_behind_the_damage_can_be_repeated() {
+        // The 13th byte of the footer is not zero. Zeros at the end would not be counted as written.
+        for footer_bytes in [None, Some(0), Some(13)] {
+            let mut fixture = Fixture::new(InMemoryFs::new(), 1 << 20);
+            for _ in 0..30 {
+                fixture.append(20);
+            }
+            fixture.log.sync().unwrap();
+            let damaged = &fixture.frames()[12];
+            fixture.flip(damaged, 50, 0);
+            let damaged_bytes = damaged.bytes.end - damaged.bytes.start;
+            let fs = fixture.log.filesystem().clone();
+            let (faulty, control) = FaultFs::new(fs.clone());
+            // The first new file is the copy of the damaged record, which is not needed for the start.
+            if let Some(bytes) = footer_bytes {
+                control.fail_create_new(1);
+                control.arm_torn_write(bytes);
+            } else {
+                control.fail_create_new(2);
+            }
+            let config = LogConfig::default();
+            Log::open(faulty, ManualClock::new(), config).unwrap_err();
+            // Only a complete footer says that the record was given up already.
+            let expected = match footer_bytes {
+                None => {
+                    fs.simulate_power_loss();
+                    vec![]
+                }
+                Some(0) => vec![damaged_bytes],
+                Some(bytes) => vec![damaged_bytes, bytes],
+            };
+            let log = open(&fs, DamagedSegments::Refuse).unwrap();
+            let losses = log.loss_report().events.iter();
+            let losses: Vec<_> = losses.map(|loss| loss.bytes_skipped).collect();
+            assert_eq!(losses, expected, "{footer_bytes:?}");
+            check_restart(&mut fixture, &mut SplitMix64::new(1), &[12], &[], false);
+            assert_eq!(fixture.log.segment_count(), 2);
         }
     }
 
@@ -1031,7 +1193,7 @@ mod restart {
             let lost: Vec<u64> = [10, 30].into_iter().filter(|&n| n < end).collect();
             let rng = &mut SplitMix64::new(target);
             check_every_read(&fixture, rng, &lost);
-            check_restart(&mut fixture, rng, &lost, &[]);
+            check_restart(&mut fixture, rng, &lost, &[], false);
         }
     }
 }

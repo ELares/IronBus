@@ -11,8 +11,13 @@
 //! guarded by the negative fixtures in this module's tests: each checker has a known-bad
 //! input it must reject.
 
+use crate::damage::DamagedRange;
+use crate::fs::Filesystem;
+use crate::log::Log;
 use crate::loss::{CapViolation, LossReport};
-use crate::segment::OwnedRecord;
+use crate::segment::{OwnedRecord, StorageError};
+use ironbus_core::clock::Clock;
+use ironbus_core::types::Offset;
 use std::collections::BTreeSet;
 
 /// A resilience invariant that a recovered state violated.
@@ -25,8 +30,8 @@ pub enum InvariantViolation {
         /// How many records recovery produced.
         recovered_len: u64,
     },
-    /// I2: the recovered records are not a contiguous prefix from offset 0 (a gap, a reorder,
-    /// or a record read past the torn tail).
+    /// I2: the recovered records are not a contiguous prefix from offset 0 (a gap that is not a
+    /// damaged record, a reorder, or a record read past the torn tail).
     NotAPrefix {
         /// The position in the recovered run.
         index: u64,
@@ -128,28 +133,81 @@ pub fn check_no_acked_loss(
 /// offsets `0, 1, ... n - 1` with matching sequences, so recovery never reordered a record,
 /// left a gap, or read past a torn tail.
 ///
+/// This is for a log without damage. For one with damage see [`check_only_damage_is_missing`].
+///
 /// # Errors
 /// Returns [`InvariantViolation::NotAPrefix`] or [`InvariantViolation::SequenceBroken`] at the
 /// first record that breaks the run.
 pub fn check_longest_valid_prefix(recovered: &[OwnedRecord]) -> Result<(), InvariantViolation> {
-    for (i, r) in recovered.iter().enumerate() {
-        let i = i as u64;
-        if r.offset.get() != i {
+    check_only_damage_is_missing(recovered, &[], recovered.len() as u64)
+}
+
+/// I2 for a log with damage. Each offset below `head`, where the log ends, is one of the `recovered` records,
+/// with the matching sequence, or one of the `damaged` ones. So recovery gave up nothing that it did not report.
+///
+/// # Errors
+/// Returns [`InvariantViolation::NotAPrefix`] or [`InvariantViolation::SequenceBroken`] at the
+/// first record that breaks the run, or at the end of the run if it is too short.
+pub fn check_only_damage_is_missing(
+    recovered: &[OwnedRecord],
+    damaged: &[DamagedRange],
+    head: u64,
+) -> Result<(), InvariantViolation> {
+    let is_damaged = |offset| damaged.iter().any(|r| (r.from..r.to).contains(&offset));
+    let mut expected = (0..head).filter(|&offset| !is_damaged(offset));
+    let found = recovered.iter().map(|r| (r.offset.get(), r.seq.get()));
+    for (index, found) in (0..).zip(found.map(Some).chain([None])) {
+        let expected = expected.next();
+        let (Some((offset, seq)), Some(expected)) = (found, expected) else {
+            if found.is_none() && expected.is_none() {
+                break;
+            }
             return Err(InvariantViolation::NotAPrefix {
-                index: i,
-                expected_offset: i,
-                found_offset: r.offset.get(),
+                index,
+                expected_offset: expected.unwrap_or(head),
+                found_offset: found.map_or(head, |(offset, _)| offset),
+            });
+        };
+        if offset != expected {
+            return Err(InvariantViolation::NotAPrefix {
+                index,
+                expected_offset: expected,
+                found_offset: offset,
             });
         }
-        if r.seq.get() != i {
+        if seq != expected {
             return Err(InvariantViolation::SequenceBroken {
-                index: i,
-                expected_seq: i,
-                found_seq: r.seq.get(),
+                index,
+                expected_seq: expected,
+                found_seq: seq,
             });
         }
     }
     Ok(())
+}
+
+/// Reads every record of `log` that is not damaged, for the checks in this module.
+///
+/// # Errors
+/// Returns any error of [`Log::read_from`], except that a record is damaged.
+pub fn read_intact<F: Filesystem, C: Clock>(
+    log: &Log<F, C>,
+) -> Result<Vec<OwnedRecord>, StorageError> {
+    let mut records = Vec::new();
+    let mut next = log.earliest_offset();
+    while next < log.flushed_offset() {
+        let skip_to = match log.read_from(next, usize::MAX) {
+            Ok(mut found) => {
+                records.append(&mut found);
+                records.last().map_or(0, |last| last.offset.get() + 1)
+            }
+            Err(StorageError::Damaged(range)) => range.to,
+            Err(e) => return Err(e),
+        };
+        // Whatever the log says, this comes to an end.
+        next = Offset::new(skip_to.max(next.get() + 1));
+    }
+    Ok(records)
 }
 
 /// I3: skip loss is bounded and reported. The structured loss report must be within the
@@ -196,7 +254,7 @@ mod tests {
     use super::*;
     use crate::loss::{LossEvent, ReasonCode};
     use bytes::Bytes;
-    use ironbus_core::types::{Offset, RecordFlags, Seq};
+    use ironbus_core::types::{RecordFlags, Seq};
 
     fn rec(offset: u64, seq: u64) -> OwnedRecord {
         OwnedRecord {
@@ -269,6 +327,53 @@ mod tests {
             check_longest_valid_prefix(&recovered),
             Err(InvariantViolation::SequenceBroken {
                 index: 1,
+                expected_seq: 1,
+                found_seq: 9,
+            })
+        );
+    }
+
+    fn damaged(from: u64, to: u64) -> DamagedRange {
+        DamagedRange {
+            segment_id: 0,
+            from,
+            to,
+            start_byte: 0,
+            end_byte: 0,
+            reason: ReasonCode::CorruptRecordBody,
+        }
+    }
+
+    #[test]
+    fn i2_passes_if_only_damaged_records_are_missing() {
+        let recovered = [rec(0, 0), rec(3, 3), rec(4, 4)];
+        check_only_damage_is_missing(&recovered, &[damaged(1, 3)], 5).unwrap();
+        check_only_damage_is_missing(&recovered, &[damaged(1, 3), damaged(5, 6)], 6).unwrap();
+        check_only_damage_is_missing(&[], &[damaged(0, 2)], 2).unwrap();
+        check_only_damage_is_missing(&[], &[], 0).unwrap();
+    }
+
+    #[test]
+    fn i2_negative_fixtures_with_damage() {
+        let not_a_prefix = |index, expected_offset, found_offset| {
+            Err(InvariantViolation::NotAPrefix {
+                index,
+                expected_offset,
+                found_offset,
+            })
+        };
+        let recovered = [rec(0, 0), rec(3, 3)];
+        let check = |damaged: &[_], head| check_only_damage_is_missing(&recovered, damaged, head);
+        // Record 2 is missing, and nobody said so.
+        assert_eq!(check(&[damaged(1, 2)], 4), not_a_prefix(1, 2, 3));
+        // Record 3 is there although it is said to be damaged.
+        assert_eq!(check(&[damaged(1, 4)], 4), not_a_prefix(1, 4, 3));
+        // The last record is missing.
+        assert_eq!(check(&[damaged(1, 3)], 5), not_a_prefix(2, 4, 5));
+        assert_eq!(
+            check_only_damage_is_missing(&[rec(1, 9)], &[damaged(0, 1)], 2),
+            Err(InvariantViolation::SequenceBroken {
+                index: 0,
                 expected_seq: 1,
                 found_seq: 9,
             })

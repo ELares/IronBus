@@ -44,9 +44,9 @@
 //!
 //! ## Recovery (invariant 2)
 //!
-//! [`SharedWal::open`] opens the shared log with the SAME longest-valid-prefix recovery a single
-//! [`Log`] gets (a torn tail is truncated fail-closed, its loss bounded and reported), then rebuilds
-//! the per-stream index from the surviving durable bytes. Each stream's committed record sequence is
+//! [`SharedWal::open`] opens the shared log with a longest-valid-prefix recovery (see
+//! [`LogConfig::cut_at_damage`]: a torn or corrupt tail is truncated, its loss bounded and reported),
+//! then rebuilds the per-stream index from the surviving durable bytes. Each stream's committed record sequence is
 //! therefore reconstructed with no lost/duplicated/reordered records per stream: shared-log offsets
 //! are stable and the demux scan is deterministic, so a per-stream cursor (a stream-relative position,
 //! #681) resumes exactly where it left off across a restart.
@@ -262,10 +262,11 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     ) -> Result<OpenedSharedWal<F, C>, StorageError> {
         let log_fs = fs.subdir(SHARED_WAL_SUBDIR).map_err(StorageError::Io)?;
         let shared_fs = fs.subdir(SHARED_WAL_SUBDIR).map_err(StorageError::Io)?;
-        // A damaged record cannot be given up here. Nothing tells which stream it was in, and the later ones
-        // of that stream would all get the wrong position.
+        // A single damaged record cannot be given up here. Nothing tells which stream it was in, and the later
+        // ones of that stream would all get the wrong position.
         let config = LogConfig {
             damaged_segments: DamagedSegments::Refuse,
+            cut_at_damage: true,
             ..config
         };
         let log = Log::open(log_fs, clock, config)?;
@@ -931,12 +932,24 @@ mod tests {
         wal.sync().unwrap();
         let dir = fs.subdir(SHARED_WAL_SUBDIR).unwrap();
         let file = dir.open(&segment_file_name(0)).unwrap();
+        let intact = file.snapshot();
         file.write_all_at(&[0xFF], 64 + 33).unwrap();
         let damaged = file.snapshot();
         let config = cfg().with_damaged_segments(DamagedSegments::Accept);
         let error = SharedWal::open(&fs, ManualClock::new(), config).unwrap_err();
         assert!(matches!(error, StorageError::Damaged(_)), "{error}");
         assert_eq!(file.snapshot(), damaged);
+        file.write_all_at(&intact, 0).unwrap();
+
+        // In the newest segment, the log is cut off there.
+        let file = dir.open(&segment_file_name(1)).unwrap();
+        let written = file.snapshot().iter().rposition(|&byte| byte != 0).unwrap() as u64;
+        let record_len = (written + 4 - 64) / 10;
+        file.write_all_at(&[0xFF], 64 + 4 * record_len + 33)
+            .unwrap();
+        let (wal, recovery) = open(&fs);
+        assert_eq!(wal.stream_len(&named("alpha")), 14);
+        assert_eq!(recovery.loss_report.total_records_lost_estimate(), 6);
     }
 
     /// Every stream learns which of ITS positions are lost, and nothing about those of the others.

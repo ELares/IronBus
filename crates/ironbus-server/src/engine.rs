@@ -4933,6 +4933,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // accelerator, harmless if never seeked by time.
             tindex_stride_records: config.log.tindex_stride_records,
             damaged_segments: config.log.damaged_segments,
+            cut_at_damage: false,
         };
         // The dead-letter TARGET subdirs (#551): the configured dead-letter EXCHANGE's ordered
         // target list, or the single default fixed `dlq/` (byte-identical to today) when none is
@@ -5125,6 +5126,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // Inherit the main log's seek-by-time index density (#772); a pure, harmless accelerator.
             tindex_stride_records: config.log.tindex_stride_records,
             damaged_segments: config.log.damaged_segments,
+            cut_at_damage: false,
         };
         let txn = if Self::txn_dir_exists(&log) {
             Some(TxnStore::open(
@@ -5427,8 +5429,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Opens the DEFAULT stream's root [`Log`] and the per-NAMED-stream [`StreamSet`] substrate over
     /// the SAME data directory (#676), in the load-bearing ORDER:
     ///   1. the root log FIRST, from the ORIGINAL `fs`: today's single-log open, which performs the
-    ///      #670 layout-marker check and the longest-valid-prefix recovery, TRUNCATING any torn
-    ///      active-segment tail and REPORTING that loss — byte for byte as before. It owns the
+    ///      #670 layout-marker check and the recovery, TRUNCATING any torn
+    ///      active-segment tail and REPORTING what is lost, byte for byte as before. It owns the
     ///      authoritative recovery of the root.
     ///   2. the [`StreamSet`] SECOND, from a CLONE of `fs`: its inert `""` slot is a read-only re-open
     ///      of the now-already-recovered root that the engine NEVER writes (the default stream is

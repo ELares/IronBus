@@ -4,13 +4,18 @@
 //! prefix, the live log is unaffected, the cap is enforced, a clean torn tail is never quarantined,
 //! and a quarantine WRITE FAILURE never fails `Log::open`.
 //!
+//! The corrupt bytes here are ones that recovery cuts off, because the damage hides where the record
+//! ended. Damaged records that stay where they are get copied too (`damaged_reads.rs`).
+//!
 //! These drive the same `Log::open` recovery path the corruption corpus does, but assert the
 //! ADDITIVE forensic copy on top: the corpus already pins that recovery recovers the right prefix
 //! and reports the right loss, so here we focus on the quarantine blob, the cap, and the
 //! never-blocks-recovery contract.
 
 use ironbus_core::clock::ManualClock;
-use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SEGMENT_HEADER_LEN};
+use ironbus_core::format::{
+    header_offsets, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SEGMENT_HEADER_LEN,
+};
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::fault::FaultFs;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
@@ -72,18 +77,19 @@ fn disk_with_segment0(bytes: &[u8]) -> InMemoryFs {
     fs
 }
 
-/// A segment-0 image whose LAST record's body CRC is flipped, so recovery recovers the first `n-1`
-/// records and reports a `CorruptRecordBody` over the last frame (the corpus `flipped_record_body_crc`
-/// case). Returns the bytes and the REPORTED [start, end) span of the discarded frame: the end is
-/// bounded at one past the frame's last NON-ZERO byte (the zero-tail rule, `docs/PREALLOCATION.md`)
-/// — recovery reports, and quarantine captures, exactly that span, never trailing zeros (which on a
+/// A segment-0 image whose LAST record is damaged in its header and in the length at its end, so
+/// recovery recovers the first `n-1` records and reports a `CorruptRecordHeader` over the last frame
+/// (the corpus `damage_that_hides_where_the_last_record_ended_cuts_it_off` case). Returns the bytes
+/// and the REPORTED [start, end) span of the discarded frame: the end is
+/// bounded at one past the frame's last NON-ZERO byte (the zero-tail rule, `docs/PREALLOCATION.md`).
+/// Recovery reports, and quarantine captures, exactly that span, never trailing zeros (which on a
 /// preallocated, logically-extended segment would be a whole roll size of never-written bytes).
-fn corrupt_body_segment(n: u64) -> (Vec<u8>, usize, usize) {
-    let good = good_unsealed_segment(n);
+fn corrupt_tail_segment(n: u64) -> (Vec<u8>, usize, usize) {
+    let mut bytes = good_unsealed_segment(n);
     let last_start = frame_start(n - 1);
-    let mut bytes = good.clone();
-    // Flip a byte in the last record's payload: passes the header CRC, fails the body CRC.
-    bytes[last_start + RECORD_HEADER_LEN] ^= 0x01;
+    bytes[last_start + header_offsets::SEQ] ^= 0x01;
+    let length_at = bytes.len() - 4;
+    bytes[length_at] ^= 0x01;
     let end = bytes
         .iter()
         .rposition(|&b| b != 0)
@@ -95,7 +101,7 @@ fn corrupt_body_segment(n: u64) -> (Vec<u8>, usize, usize) {
 #[test]
 fn a_corrupt_segment_is_copied_to_quarantine_while_recovery_recovers_the_prefix() {
     let n = 5u64;
-    let (bytes, corrupt_start, corrupt_end) = corrupt_body_segment(n);
+    let (bytes, corrupt_start, corrupt_end) = corrupt_tail_segment(n);
     let fs = disk_with_segment0(&bytes);
 
     let log = Log::open(fs, ManualClock::new(), config()).unwrap();
@@ -106,11 +112,11 @@ fn a_corrupt_segment_is_copied_to_quarantine_while_recovery_recovers_the_prefix(
     for (i, r) in records.iter().enumerate() {
         assert_eq!(r.payload, payload(i as u64));
     }
-    // The loss report holds the one CorruptRecordBody event.
+    // The loss report holds the one CorruptRecordHeader event.
     assert_eq!(log.loss_report().events.len(), 1);
     assert_eq!(
         log.loss_report().events[0].reason_code,
-        ReasonCode::CorruptRecordBody
+        ReasonCode::CorruptRecordHeader
     );
 
     // The quarantine accounting: exactly the corrupt span's bytes were captured.
@@ -127,7 +133,7 @@ fn a_corrupt_segment_is_copied_to_quarantine_while_recovery_recovers_the_prefix(
     let qfs = fs.subdir(QUARANTINE_SUBDIR).unwrap();
     let blob_name = blob_file_name(
         0,
-        ReasonCode::CorruptRecordBody,
+        ReasonCode::CorruptRecordHeader,
         corrupt_start as u64,
         corrupt_end as u64,
     );
@@ -195,7 +201,7 @@ fn the_quarantine_cap_bounds_the_store() {
     // A cap smaller than the corrupt span means the span cannot fit: it is skipped (no blob), but
     // recovery still recovers the prefix unchanged.
     let n = 5u64;
-    let (bytes, corrupt_start, corrupt_end) = corrupt_body_segment(n);
+    let (bytes, corrupt_start, corrupt_end) = corrupt_tail_segment(n);
     let span = (corrupt_end - corrupt_start) as u64;
     let fs = disk_with_segment0(&bytes);
 
@@ -226,7 +232,7 @@ fn a_quarantine_write_failure_does_not_fail_recovery() {
     // still succeeds and recovers the valid prefix. The quarantine is best-effort: it captured
     // nothing, but it never blocked recovery.
     let n = 5u64;
-    let (bytes, _start, _end) = corrupt_body_segment(n);
+    let (bytes, _start, _end) = corrupt_tail_segment(n);
     let inner = disk_with_segment0(&bytes);
     let (fs, control) = FaultFs::new(inner);
 
@@ -247,7 +253,7 @@ fn a_quarantine_write_failure_does_not_fail_recovery() {
     }
     assert_eq!(
         log.loss_report().events[0].reason_code,
-        ReasonCode::CorruptRecordBody
+        ReasonCode::CorruptRecordHeader
     );
     // The forensic copy failed best-effort, so nothing was captured, but the live log is correct.
     assert_eq!(
@@ -279,7 +285,7 @@ fn the_gauge_reflects_the_persisted_quarantine_footprint_after_a_clean_reopen() 
     // so a tool reading ironbus_quarantine_bytes sees the real disk pressure the forensic copies
     // create rather than 0.
     let n = 5u64;
-    let (bytes, corrupt_start, corrupt_end) = corrupt_body_segment(n);
+    let (bytes, corrupt_start, corrupt_end) = corrupt_tail_segment(n);
     let span = (corrupt_end - corrupt_start) as u64;
     let fs = disk_with_segment0(&bytes);
 

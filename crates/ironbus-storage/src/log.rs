@@ -127,10 +127,21 @@ pub struct LogConfig {
 
     /// What opening the log does if records in its finished segments are damaged.
     pub damaged_segments: DamagedSegments,
+
+    /// Whether the newest segment is cut off at its first damaged record when the log is opened, together with
+    /// all intact records behind it.
+    ///
+    /// The default is `false`: only the damaged records are given up. Set it for a log in which a record means
+    /// nothing without all those before it, and for one that gets what is missing at its end again from
+    /// somewhere else, as a follower does from its leader.
+    pub cut_at_damage: bool,
 }
 
 /// What opening a log does if it finds damaged records in a finished segment, which only happens if the disk
-/// has lost or changed something: a crash can only cut off the end of the active one.
+/// has lost or changed something: a crash can only cut off the end of the newest one.
+///
+/// Damage in the newest segment is not asked about: its damaged records are always given up, unless this is more
+/// than the loss caps allow.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DamagedSegments {
     /// It fails with [`StorageError::Damaged`] and leaves the files as they are.
@@ -214,6 +225,7 @@ impl LogConfig {
             daily_physical_write_budget_bytes: 0,
             tindex_stride_records: LogConfig::DEFAULT_TINDEX_STRIDE_RECORDS,
             damaged_segments: DamagedSegments::default(),
+            cut_at_damage: false,
         })
     }
 
@@ -311,6 +323,7 @@ impl Default for LogConfig {
             // The safe default seek-by-time index density (#772): one anchor per 1024 records.
             tindex_stride_records: LogConfig::DEFAULT_TINDEX_STRIDE_RECORDS,
             damaged_segments: DamagedSegments::default(),
+            cut_at_damage: false,
         }
     }
 }
@@ -528,7 +541,7 @@ pub(crate) struct RecoveredChain {
     durable_bytes: u64,
     /// Total durable record COUNT across the recovered prefix: the running count-retention total.
     total_record_count: u64,
-    /// The finished segments that have damaged records or a damaged footer.
+    /// The segments before the highest one that have damaged records or a damaged footer.
     pub(crate) flawed: Vec<RecoveryScan>,
     /// The highest segment's recovery scan (always present: `recover` is only called non-empty).
     pub(crate) highest: RecoveryScan,
@@ -1662,10 +1675,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(log)
     }
 
-    /// Logs what recovery had to drop, with one line per segment.
+    /// Logs what recovery had to drop, with one line per segment. The newest one has a second line if it also
+    /// ends in an unfinished write.
     fn log_recovered_losses(&self) {
         let events = &self.loss_report.events;
-        for losses in events.chunk_by(|a, b| a.segment_id == b.segment_id) {
+        let kind = |loss: &LossEvent| (loss.segment_id, loss.is_data_loss());
+        for losses in events.chunk_by(|a, b| kind(a) == kind(b)) {
             let first = losses[0];
             let reason = first.reason_code.metric_label();
             let bytes = losses.iter().map(|loss| loss.bytes_skipped).sum::<u64>();
@@ -1717,33 +1732,35 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// - `(false, true)`: plaintext on disk but a write key IS configured — refuse
     ///   (`PlaintextSegmentWithKey`); re-encrypting a plaintext log is a phase-3 migration.
     /// - `(false, false)`: the plaintext default, unchanged.
+    ///
+    /// The two refusals are [`Log::check_at_rest`], which recovery also calls before it changes a file.
     fn finalize_at_rest(&mut self) -> Result<(), StorageError> {
         let Some(active) = self.active.as_ref() else {
             return Ok(());
         };
-        let segment_id = active.header().segment_id;
-        let encrypted = active.header().is_encrypted();
-        let key_configured = self.at_rest.writes_encrypted();
-        match (encrypted, key_configured) {
-            (true, true) =>
-            {
-                #[cfg(feature = "encryption")]
-                if !active.has_crypto() {
-                    if let Some(crypto) = self.at_rest.crypto.clone() {
-                        let writer = self
-                            .active
-                            .take()
-                            .expect("active is Some (checked above)")
-                            .with_crypto(crypto);
-                        self.active = Some(writer);
-                    }
-                }
+        self.check_at_rest(active.header())?;
+        #[cfg(feature = "encryption")]
+        if active.header().is_encrypted() && !active.has_crypto() {
+            if let Some(crypto) = self.at_rest.crypto.clone() {
+                let writer = self
+                    .active
+                    .take()
+                    .expect("active is Some (checked above)")
+                    .with_crypto(crypto);
+                self.active = Some(writer);
             }
-            (true, false) => return Err(StorageError::EncryptedSegmentNoKey { segment_id }),
-            (false, true) => return Err(StorageError::PlaintextSegmentWithKey { segment_id }),
-            (false, false) => {}
         }
         Ok(())
+    }
+
+    /// Fails if the newest segment, which has this `header`, does not go with the configured encryption.
+    fn check_at_rest(&self, header: &SegmentHeader) -> Result<(), StorageError> {
+        let segment_id = header.segment_id;
+        match (header.is_encrypted(), self.at_rest.writes_encrypted()) {
+            (true, false) => Err(StorageError::EncryptedSegmentNoKey { segment_id }),
+            (false, true) => Err(StorageError::PlaintextSegmentWithKey { segment_id }),
+            (true, true) | (false, false) => Ok(()),
+        }
     }
 
     /// #868: returns the HIGHEST-id segment if it is an EMPTY unsealed tail left by a crash during
@@ -1930,7 +1947,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// recovered result (slots, offsets, sequence run, running totals, and every error decision) is
     /// byte-for-byte identical to a strictly serial scan, since the fold consumes the scans in the
     /// same id order and returns the first failing id's error exactly as the serial loop did.
-    pub(crate) fn scan_recover_chain(fs: &F, ids: &[u64]) -> Result<RecoveredChain, StorageError> {
+    ///
+    /// `cut_at_damage` is [`LogConfig::cut_at_damage`].
+    pub(crate) fn scan_recover_chain(
+        fs: &F,
+        ids: &[u64],
+        cut_at_damage: bool,
+    ) -> Result<RecoveredChain, StorageError> {
         let mut next_base_offset = 0u64;
         let mut next_base_seq = 0u64;
         let mut durable_bytes = 0u64;
@@ -1941,7 +1964,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let total = ids.len();
         let scans = Self::par_scan_segments(fs, ids, |fs, id| {
             let reader = SegmentReader::open(fs.open(&segment_file_name(id))?)?;
-            Self::scan_ordinary(fs, ids, id, &reader)
+            Self::scan_ordinary(fs, ids, id, &reader, cut_at_damage)
         });
         for (i, (&id, scan)) in ids.iter().zip(scans).enumerate() {
             let scan = scan?;
@@ -2009,14 +2032,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     }
 
     /// Scans the ordinary segment `id`, one of `ids`. If its records cannot be read up to its footer, there are
-    /// two reasons: it is the active segment, and ends where writing stopped, or some of it is damaged. It is
+    /// two reasons: it is the newest segment, and ends where writing stopped, or some of it is damaged. It is
     /// damaged if there is a later ordinary segment, because one is only started when the one before it is
-    /// finished.
+    /// finished. The newest one can be both.
     fn scan_ordinary(
         fs: &F,
         ids: &[u64],
         id: u64,
         reader: &SegmentReader<F::File>,
+        cut_at_damage: bool,
     ) -> Result<RecoveryScan, StorageError> {
         let scan = reader.scan_recovery();
         let incomplete = match &scan {
@@ -2037,7 +2061,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 None => scan,
             };
         }
-        scan
+        reader.scan_newest(scan, cut_at_damage)
     }
 
     fn recover(
@@ -2056,7 +2080,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             total_record_count,
             flawed,
             highest: scan,
-        } = Self::scan_recover_chain(&fs, ids)?;
+        } = Self::scan_recover_chain(&fs, ids, config.cut_at_damage)?;
         let next_offset = Offset::new(next_base_offset);
         let next_seq = Seq::new(next_base_seq);
         // The highest segment's durable record bytes (the same term the loop added for it). It
@@ -2130,9 +2154,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_config: ColdStorageConfig::default(),
         };
 
+        log.settle_losses(&flawed, Some(&scan), durable_bytes)?;
         if scan.footer.is_some() {
-            log.settle_losses(&flawed, None, durable_bytes)?;
-            // Crash after sealing the highest segment but before the next was created:
+            // Crash after sealing the highest segment but before the next was created, or a highest
+            // segment that has just been finished because of its damaged records:
             // roll forward and create it, continuing the offset and sequence space. The
             // highest segment is sealed, so its record bytes join the sealed total; the new
             // active segment is empty.
@@ -2140,7 +2165,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             log.sealed_record_bytes = log.sealed_record_bytes.saturating_add(highest_record_bytes);
             log.start_segment(next_id, next_seq, next_offset)?;
         } else {
-            log.settle_losses(&flawed, Some(&scan), durable_bytes)?;
             log.resume_active(last_id, &scan)?;
         }
         Ok(log)
@@ -2164,8 +2188,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(())
     }
 
-    /// Settles what recovery has found to be lost: the damaged records in the finished segments `flawed`, and
-    /// what the `active` segment has behind its last valid record, which a crash cut off or which is damaged.
+    /// Settles what recovery has found to be lost: the damaged records in the segments `flawed` and in the
+    /// `newest` one, and what that one has behind its last record, which a crash cut off or which is damaged.
     ///
     /// Each loss is reported (#120), and damaged bytes are copied to quarantine (#134). If the log is not to be
     /// opened with new damage, or if the loss exceeds the caps (I3), this fails before it has changed a segment
@@ -2173,34 +2197,31 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     fn settle_losses(
         &mut self,
         flawed: &[RecoveryScan],
-        active: Option<&RecoveryScan>,
+        newest: Option<&RecoveryScan>,
         durable_bytes: u64,
     ) -> Result<(), StorageError> {
-        let new_damage = || flawed.iter().filter(|scan| scan.has_new_damage());
-        for scan in new_damage() {
+        if let Some(scan) = newest {
+            self.check_at_rest(&scan.header)?;
+        }
+        let is_new = |scan: &&RecoveryScan| scan.has_new_damage();
+        for scan in flawed.iter().chain(newest).filter(is_new) {
             self.log_damage(&scan.damaged);
         }
-        let mut losses = Vec::new();
-        for range in new_damage().flat_map(|scan| &scan.damaged) {
-            if self.config.damaged_segments == DamagedSegments::Refuse {
+        if self.config.damaged_segments == DamagedSegments::Refuse {
+            if let Some(range) = flawed.iter().filter(is_new).flat_map(|s| &s.damaged).next() {
                 return Err(StorageError::Damaged(*range));
             }
+        }
+        let mut losses = Vec::new();
+        let new_damage = flawed.iter().chain(newest).filter(is_new);
+        for range in new_damage.flat_map(|scan| &scan.damaged) {
             self.loss_end = Some(Offset::new(range.to));
             losses.push(range.loss());
         }
-        let active = match active {
-            Some(scan) => {
-                let name = segment_file_name(scan.header.segment_id);
-                Some((scan, self.fs.open(&name)?))
-            }
-            None => None,
-        };
-        if let Some((scan, file)) = &active {
-            if let Some(loss) = scan.tail_loss(file)? {
-                self.recovered_truncated_bytes = loss.bytes_skipped;
-                self.loss_end = Some(self.next_offset);
-                losses.push(loss);
-            }
+        if let Some(loss) = newest.and_then(RecoveryScan::tail_loss) {
+            self.recovered_truncated_bytes = loss.bytes_skipped;
+            self.loss_end = Some(self.next_offset);
+            losses.push(loss);
         }
         let captured = crate::quarantine::quarantine_recovery_losses(
             &self.fs,
@@ -2215,9 +2236,23 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.enforce_loss_caps(durable_bytes)?;
 
         for scan in flawed {
-            self.settle_segment(scan);
+            if let Err(e) = self.settle_segment(scan) {
+                tracing::warn!(
+                    log = self.fs.location(),
+                    segment = scan.header.segment_id,
+                    error = %e,
+                    "cannot write the footer of a damaged segment; the next start finds the damage again"
+                );
+            }
         }
-        if let Some((scan, file)) = active {
+        let Some(scan) = newest else {
+            return Ok(());
+        };
+        if scan.is_flawed() {
+            // Unlike above, this must not fail: without a footer, the next segment cannot be started.
+            self.settle_segment(scan)?;
+        } else if scan.footer.is_none() {
+            let file = self.fs.open(&segment_file_name(scan.header.segment_id))?;
             if scan.valid_end < file.len()? {
                 file.set_len(scan.valid_end)?;
                 file.sync_all()?;
@@ -2226,30 +2261,25 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(())
     }
 
-    /// Makes the footer of a finished segment match what was found in it, and enters its damaged records into
-    /// the seek index, which spares the first read from looking for them again.
-    fn settle_segment(&mut self, scan: &RecoveryScan) {
+    /// Makes the footer of a segment match what was found in it, and enters its damaged records into the seek
+    /// index, which spares the first read from looking for them again.
+    fn settle_segment(&mut self, scan: &RecoveryScan) -> Result<(), StorageError> {
         let id = scan.header.segment_id;
         let lost = scan.damaged.iter().map(DamagedRange::records).sum::<u64>();
+        if lost > 0 {
+            let mut idx = SegmentIndex::from_scan(scan);
+            idx.damaged.clone_from(&scan.damaged);
+            self.segment_indexes.get_mut().insert(id, idx);
+        }
         if let Some(footer) = scan.footer.filter(|_| scan.stale_footer) {
-            let written = self
-                .fs
-                .open(&segment_file_name(id))
-                .map_err(StorageError::Io)
-                .and_then(|file| write_footer(&file, &footer, scan.valid_end));
-            match written {
-                Ok(()) if lost == 0 => tracing::warn!(
+            let file = self.fs.open(&segment_file_name(id))?;
+            write_footer(&file, &footer, scan.valid_end)?;
+            if lost == 0 {
+                tracing::warn!(
                     log = self.fs.location(),
                     segment = id,
                     "the footer of a segment was damaged and has been restored; no message is lost"
-                ),
-                Ok(()) => {}
-                Err(e) => tracing::warn!(
-                    log = self.fs.location(),
-                    segment = id,
-                    error = %e,
-                    "cannot write the footer of a damaged segment; the next start finds the damage again"
-                ),
+                );
             }
         } else {
             tracing::info!(
@@ -2259,11 +2289,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 "a segment has damaged records that were given up earlier"
             );
         }
-        if lost > 0 {
-            let mut idx = SegmentIndex::from_scan(scan);
-            idx.damaged.clone_from(&scan.damaged);
-            self.segment_indexes.get_mut().insert(id, idx);
-        }
+        Ok(())
     }
 
     /// I3: fail closed if recovery would drop more than the bounded-loss caps allow (#120),
@@ -2396,7 +2422,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     Err(e) => Err(e),
                 }
             } else {
-                let scan = Self::scan_ordinary(fs, ids, id, &reader)?;
+                let scan = Self::scan_ordinary(fs, ids, id, &reader, config.cut_at_damage)?;
                 Ok(Classified::Ordinary(OrdinaryCandidate { id, scan }))
             }
         });
@@ -2719,30 +2745,17 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
         // The orphan and superseded segments unlinked above lose nothing, because their data is present
         // elsewhere.
-        log.settle_losses(&flawed, unsealed, durable_bytes)?;
+        log.settle_losses(&flawed, active.as_ref().map(|a| &a.scan), durable_bytes)?;
         match active {
             // The highest-range entry is an UNSEALED ordinary segment: it is the active WAL. Resume appending
             // at the valid prefix end, exactly as the v1 recovery does.
             Some(a) if a.scan.footer.is_none() => log.resume_active(a.id, &a.scan)?,
             // The highest-range entry is a SEALED ordinary segment (a crash after sealing but before
-            // the next was created): roll forward into a fresh active segment, continuing the offset
-            // and sequence space.
-            Some(a) => {
-                let next_id = a.id.checked_add(1).ok_or(StorageError::SegmentFull)?;
-                log.start_segment(next_id, next_seq, next_offset)?;
-            }
-            // No ordinary segment at all (every surviving segment is compacted): roll forward into a
-            // fresh active segment past the highest covered range, so appends resume into a clean
-            // segment. The fresh id is one past the highest segment id seen.
-            None => {
-                let next_id = log
-                    .segments
-                    .iter()
-                    .map(|s| s.id)
-                    .max()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or(StorageError::SegmentFull)?;
+            // the next was created, or one that has just been finished because of its damaged records),
+            // or there is no ordinary segment at all (every surviving segment is compacted): roll
+            // forward into a fresh active segment, continuing the offset and sequence space.
+            _ => {
+                let next_id = log.next_fresh_segment_id()?;
                 log.start_segment(next_id, next_seq, next_offset)?;
             }
         }
@@ -5752,6 +5765,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // The surviving ids are the kept slot and its predecessors (the divergent suffix's whole
         // segments were already unlinked from `self.segments`).
         let surviving_ids: Vec<u64> = self.segments.iter().map(|s| s.id).collect();
+        // The kept segment has just been cut, at its first damaged record if there was one.
+        let cut_at_damage = true;
         let RecoveredChain {
             slots,
             next_base_offset,
@@ -5760,7 +5775,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             total_record_count,
             flawed: _,
             highest: scan,
-        } = Self::scan_recover_chain(&self.fs, &surviving_ids)?;
+        } = Self::scan_recover_chain(&self.fs, &surviving_ids, cut_at_damage)?;
 
         let new_next_offset = Offset::new(next_base_offset);
         let highest_record_bytes = scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64);
@@ -8047,61 +8062,64 @@ mod tests {
     #[test]
     fn a_torn_tail_inside_a_preallocated_extension_is_reported_bounded_to_its_written_span() {
         // Only a PROVABLY all-zero tail is silent. Any non-zero byte after the valid prefix means
-        // real written bytes are being discarded (a torn/corrupt frame that reached the disk), so
-        // the skip-and-report path runs — BOUNDED at one past the tail's last non-zero byte,
-        // never at the extended file length: the loss event, `recovered_truncated_bytes`, and the
-        // quarantined forensic blob all cover exactly the 3 written garbage bytes, not the
-        // ~64 KiB extension of never-written zeros behind them. (Unbounded, one torn byte would
-        // quarantine a near-all-zero roll-size blob — four such boots would evict every genuine
-        // forensic blob under the default 256 MiB store cap — and would fail the boot outright on
-        // the I3 per-event cap for any `max_segment_bytes` above 64 MiB.)
-        let cfg = LogConfig {
-            max_segment_bytes: 64 * 1024,
-            ..LogConfig::default()
-        };
-        let mut log = open_mem(cfg);
-        log.append(&rec(b"durable")).unwrap();
-        log.sync().unwrap();
-        let file = log.filesystem().open(&segment_file_name(0)).unwrap();
-        let valid_end = file.len().unwrap();
-        // Garbage (not a valid frame magic) directly after the prefix, then the zero extension.
-        file.write_all_at(&[0xAB, 0xCD, 0xEF], valid_end).unwrap();
-        file.set_len(cfg.max_segment_bytes).unwrap();
-        file.sync_all().unwrap();
-        let fs = log.into_filesystem();
+        // real written bytes are being discarded, so the skip-and-report path runs, BOUNDED at one
+        // past the tail's last non-zero byte, never at the extended file length: the loss event,
+        // `recovered_truncated_bytes`, and the quarantined forensic blob all cover exactly the
+        // written garbage bytes, not the ~64 KiB extension of never-written zeros behind them.
+        // (Unbounded, one torn byte would quarantine a near-all-zero roll-size blob, four such
+        // boots would evict every genuine forensic blob under the default 256 MiB store cap, and
+        // the boot would fail outright on the I3 per-event cap for any `max_segment_bytes` above
+        // 64 MiB.) No record is as short as 40 bytes, so that many are an unfinished write, which is
+        // no data loss and not worth a forensic copy.
+        for (garbage, reason, quarantined) in [
+            (3, ReasonCode::TornTail, 0),
+            (40, ReasonCode::TornTail, 0),
+            (50, ReasonCode::CorruptRecordHeader, 50),
+        ] {
+            let cfg = LogConfig {
+                max_segment_bytes: 64 * 1024,
+                ..LogConfig::default()
+            };
+            let mut log = open_mem(cfg);
+            log.append(&rec(b"durable")).unwrap();
+            log.sync().unwrap();
+            let file = log.filesystem().open(&segment_file_name(0)).unwrap();
+            let valid_end = file.len().unwrap();
+            // Garbage (not a valid frame magic) directly after the prefix, then the zero extension.
+            file.write_all_at(&vec![0xAB; garbage], valid_end).unwrap();
+            file.set_len(cfg.max_segment_bytes).unwrap();
+            file.sync_all().unwrap();
+            let fs = log.into_filesystem();
 
-        let log = Log::open(fs, ManualClock::new(), cfg).unwrap();
-        assert_eq!(
-            log.next_offset(),
-            Offset::new(1),
-            "the durable record survives"
-        );
-        let events = &log.loss_report().events;
-        assert_eq!(events.len(), 1, "the discarded non-zero tail is reported");
-        let e = events[0];
-        assert_eq!(e.reason_code, ReasonCode::CorruptRecordHeader);
-        assert_eq!(e.byte_offset_start, valid_end);
-        assert_eq!(
-            e.byte_offset_end,
-            valid_end + 3,
-            "the span is the 3 written bytes, not the extension"
-        );
-        assert_eq!(e.bytes_skipped, 3);
-        assert_eq!(log.recovered_truncated_bytes(), 3);
-        assert_eq!(
-            log.quarantined_bytes(),
-            3,
-            "the forensic blob is the real span: bytes, not the roll size"
-        );
-        assert_eq!(
-            log.filesystem()
-                .open(&segment_file_name(0))
-                .unwrap()
-                .len()
-                .unwrap(),
-            valid_end,
-            "truncated back to the valid prefix"
-        );
+            let log = Log::open(fs, ManualClock::new(), cfg).unwrap();
+            assert_eq!(
+                log.next_offset(),
+                Offset::new(1),
+                "the durable record survives"
+            );
+            let garbage = garbage as u64;
+            let expected = LossEvent::span(0, valid_end, valid_end + garbage, 1, reason);
+            assert_eq!(
+                log.loss_report().events,
+                [expected],
+                "the span is the written bytes, not the extension"
+            );
+            assert_eq!(log.recovered_truncated_bytes(), garbage);
+            assert_eq!(
+                log.quarantined_bytes(),
+                quarantined,
+                "the forensic blob is the real span: bytes, not the roll size"
+            );
+            assert_eq!(
+                log.filesystem()
+                    .open(&segment_file_name(0))
+                    .unwrap()
+                    .len()
+                    .unwrap(),
+                valid_end,
+                "truncated back to the valid prefix"
+            );
+        }
     }
 
     #[test]
@@ -8137,7 +8155,8 @@ mod tests {
         assert_eq!(e.byte_offset_end, valid_end + 1, "one byte, not ~128 MiB");
         assert_eq!(e.bytes_skipped, 1);
         assert_eq!(log.recovered_truncated_bytes(), 1);
-        assert_eq!(log.quarantined_bytes(), 1, "a one-byte forensic blob");
+        assert_eq!(e.reason_code, ReasonCode::TornTail);
+        assert_eq!(log.quarantined_bytes(), 0, "nothing was lost");
         assert_eq!(log.next_offset(), Offset::new(1));
 
         // Boot 2 is CLEAN and consistent with boot 1's report: the file was truncated to the
@@ -11027,10 +11046,10 @@ mod tests {
             log.sync().unwrap();
             fs
         };
-        let reopen = |fs| {
+        let reopen = |fs, losses| {
             logged(|| {
                 let log = Log::open(fs, ManualClock::new(), LogConfig::default()).unwrap();
-                assert_eq!(log.loss_report().events.len(), 1);
+                assert_eq!(log.loss_report().events.len(), losses);
             })
         };
         // Where the last record's bytes end; the file itself is longer.
@@ -11038,23 +11057,34 @@ mod tests {
             crate::io::last_nonzero_end(file, 0, file.len().unwrap()).unwrap()
         };
 
-        let damaged = written();
-        let file = damaged.open(&segment_file_name(0)).unwrap();
-        let mut payload_byte = [0];
-        let at = end_of(&file) - 12;
-        file.read_exact_at(&mut payload_byte, at).unwrap();
-        file.write_all_at(&[payload_byte[0] ^ 1], at).unwrap();
-        let events = reopen(damaged);
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert!(
-            events[0].contains("recovery dropped damaged records"),
-            "{events:?}"
-        );
+        let frame = 44 + 5;
+        for is_torn in [false, true] {
+            let damaged = written();
+            let file = damaged.open(&segment_file_name(0)).unwrap();
+            // The upper three bytes of the length at its end are zero, and the checksum before that takes four.
+            let mut at = end_of(&file) - 6;
+            if is_torn {
+                file.set_len(end_of(&file) - 3).unwrap();
+                at -= frame;
+            }
+            let mut payload_byte = [0];
+            file.read_exact_at(&mut payload_byte, at).unwrap();
+            assert_eq!(payload_byte, if is_torn { *b"t" } else { *b"r" });
+            file.write_all_at(&[payload_byte[0] ^ 1], at).unwrap();
+            let events = reopen(damaged, 1 + usize::from(is_torn));
+            let expected = ["found damaged records", "recovery dropped damaged records"];
+            assert_eq!(events.len(), expected.len(), "{events:?}");
+            for (event, message) in events.iter().zip(expected) {
+                assert!(event.contains(message), "{events:?}");
+            }
+            let bytes = format!("bytes={frame} ");
+            assert!(events[1].contains(&bytes), "{events:?}");
+        }
 
         let torn = written();
         let file = torn.open(&segment_file_name(0)).unwrap();
         file.set_len(end_of(&file) - 3).unwrap();
-        assert_eq!(reopen(torn), Vec::<String>::new());
+        assert_eq!(reopen(torn, 1), Vec::<String>::new());
 
         // A crash right after a new segment was created leaves it empty: nothing was in it.
         let empty = written();
@@ -11062,7 +11092,7 @@ mod tests {
         log.seal_active_segment().unwrap();
         let file = empty.open(&segment_file_name(1)).unwrap();
         file.set_len(0).unwrap();
-        assert_eq!(reopen(empty), Vec::<String>::new());
+        assert_eq!(reopen(empty, 1), Vec::<String>::new());
     }
 
     /// Neither thousands of damaged places nor many starts may bury the rest of the log.
@@ -11749,19 +11779,19 @@ mod tests {
         file.sync_data().unwrap();
 
         let recovered = Log::open(fs, ManualClock::new(), LogConfig::default()).unwrap();
-        // The corrupt last record is dropped; the three intact records survive.
-        assert_eq!(recovered.flushed_offset(), Offset::new(3));
+        // The three intact records survive. The damaged one keeps its offset and its bytes.
+        assert_eq!(recovered.flushed_offset(), Offset::new(4));
+        assert_eq!(recovered.read_from(Offset::ZERO, 9).unwrap().len(), 3);
         let report = recovered.loss_report();
-        assert_eq!(report.events.len(), 1, "one corrupt-tail event");
+        assert_eq!(report.events.len(), 1, "one event for the record");
         assert_eq!(
             report.events[0].reason_code,
             crate::loss::ReasonCode::CorruptRecordBody
         );
         assert_eq!(report.events[0].segment_id, 0);
-        assert_eq!(
-            report.events[0].bytes_skipped,
-            recovered.recovered_truncated_bytes()
-        );
+        assert_eq!(report.events[0].records_lost_estimate, 1);
+        assert_eq!(report.events[0].byte_offset_end, bytes.len() as u64);
+        assert_eq!(recovered.recovered_truncated_bytes(), 0);
     }
 
     #[test]
@@ -13876,6 +13906,47 @@ mod tests {
             );
         }
 
+        /// Whoever starts the broker with the wrong settings must not lose anything by it.
+        #[test]
+        fn a_missing_or_surplus_key_is_noticed_before_damage_is_given_up() {
+            for encrypted in [true, false] {
+                let fs = InMemoryFs::new();
+                let open = |with_key: bool| {
+                    let (crypto, keyring) = (write_crypto(KEY_ID, 0xA1), ring(&[(KEY_ID, 0xA1)]));
+                    Log::open_encrypted(
+                        fs.clone(),
+                        ManualClock::new(),
+                        big_cfg(),
+                        with_key.then_some(crypto),
+                        with_key.then_some(keyring),
+                    )
+                };
+                let mut log = open(encrypted).unwrap();
+                for _ in 0..3 {
+                    log.append(&payload_rec(b"", b"a message")).unwrap();
+                }
+                log.sync().unwrap();
+                drop(log);
+                let file = fs.open(&segment_file_name(0)).unwrap();
+                let mut bytes = file.snapshot();
+                bytes[SEGMENT_HEADER_LEN + RECORD_HEADER_LEN] ^= 1;
+                file.write_all_at(&bytes, 0).unwrap();
+
+                open(!encrypted).unwrap_err();
+                assert_eq!(file.snapshot(), bytes);
+                assert_eq!(crate::naming::segment_ids(&fs).unwrap(), [0]);
+                assert!(!fs
+                    .subdir_exists(crate::quarantine::QUARANTINE_SUBDIR)
+                    .unwrap());
+
+                let log = open(encrypted).unwrap();
+                assert_eq!(log.next_offset(), Offset::new(3));
+                let kept = log.read_from(Offset::new(1), 9).unwrap();
+                assert_eq!(kept.len(), 2);
+                assert!(kept.iter().all(|record| record.payload == b"a message"[..]));
+            }
+        }
+
         #[test]
         fn reopening_a_plaintext_log_with_a_key_fails_closed() {
             let fs = InMemoryFs::new();
@@ -14280,7 +14351,8 @@ mod tests {
                 ids.contains(&0),
                 "the orphan is in the pre-sweep enumeration"
             );
-            let Err(err) = Log::<InMemoryFs, ManualClock>::scan_recover_chain(&data_fs, &ids)
+            let Err(err) =
+                Log::<InMemoryFs, ManualClock>::scan_recover_chain(&data_fs, &ids, false)
             else {
                 panic!("without the sweep the scan must FAIL on the orphan's gap");
             };

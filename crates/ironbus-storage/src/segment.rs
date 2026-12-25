@@ -36,7 +36,7 @@ const _: () = assert!(RECORD_SUBJECT_LEN_PREFIX == RECORD_STREAM_TAG_LEN_PREFIX)
 /// from its header; without it a window-straddling tagged/subject frame is mis-read as a torn tail,
 /// silently dropping it and every record after it (the #594 PR #1107 finding, now also #597).
 #[inline]
-fn has_post_header_prefix_field(flags_byte: u8) -> bool {
+pub(crate) fn has_post_header_prefix_field(flags_byte: u8) -> bool {
     let flags = RecordFlags::from_bits(flags_byte);
     flags.contains(RecordFlags::HAS_SUBJECT) || flags.contains(RecordFlags::HAS_STREAM_TAG)
 }
@@ -1652,14 +1652,14 @@ pub struct RecoveryScan {
     pub header: SegmentHeader,
     /// The sealed footer, if the segment was cleanly sealed (same trust rules as `scan`).
     pub footer: Option<SegmentFooter>,
-    /// How many valid records precede the first torn or corrupt frame.
+    /// How many records precede `valid_end`. They are all valid, except for the `damaged` ones.
     pub record_count: u64,
     /// The maximum producer timestamp (milliseconds since the Unix epoch) across the valid
     /// records, or `0` if there are none. Recovery recomputes the per-segment max so the
     /// age-retention reaper behaves identically after a reopen. The max (not the last) is tracked
     /// because producer timestamps are not necessarily monotonic.
     pub max_timestamp_ms: u64,
-    /// The sequence of the last valid record, or the segment's `base_seq` if there are none.
+    /// The sequence of the last of these records, or the segment's `base_seq` if there are none.
     pub last_seq: Seq,
     /// `true` if every byte up to the footer or end was a valid record (no torn tail).
     pub clean: bool,
@@ -1668,13 +1668,19 @@ pub struct RecoveryScan {
     pub tail_reason: Option<ReasonCode>,
     /// The byte offset at which the valid record region ends (the durable prefix length).
     pub valid_end: u64,
+    /// Where the last byte ends that is not zero, if a crash or damage has left something behind `valid_end`.
+    /// What comes after it is space that was reserved for more records.
+    pub(crate) written_end: u64,
+    /// At least how many records there were between `valid_end` and `written_end`.
+    pub(crate) records_behind: u64,
     /// The seek index of an unsealed or damaged segment: the positions of some of its records, see
     /// [`add_anchor`]. Empty for any other one, whose index is built when it is first read.
     pub(crate) anchors: Vec<Position>,
-    /// The damaged records of a finished segment, see [`SegmentReader::scan_finished`].
+    /// The damaged records among the `record_count` ones, see [`SegmentReader::scan_finished`] and
+    /// [`SegmentReader::scan_newest`].
     pub(crate) damaged: Vec<DamagedRange>,
-    /// Whether the file has another footer than `footer`, because that one is damaged itself or because
-    /// more records are damaged than it knows of.
+    /// Whether the segment is to get `footer`: the file has another one or none, because that one is damaged
+    /// itself or was never written, or because more records are damaged than it knows of.
     pub(crate) stale_footer: bool,
 }
 
@@ -1684,27 +1690,25 @@ impl RecoveryScan {
         self.stale_footer || !self.damaged.is_empty()
     }
 
-    /// Whether records are damaged that were still intact when the segment was finished, or when its damaged
-    /// ones were last given up.
+    /// Whether records are damaged that nobody has given up yet.
     pub(crate) fn has_new_damage(&self) -> bool {
         self.stale_footer && !self.damaged.is_empty()
     }
 
-    /// What is lost at the end of an unsealed segment, which is in `file`: everything behind its last valid
-    /// record. The space that was reserved for more records holds zeros, which never were a record. They are no
-    /// loss, and a segment full of them must not trip the caps.
-    pub(crate) fn tail_loss<F: RandomAccessFile>(
-        &self,
-        file: &F,
-    ) -> Result<Option<LossEvent>, StorageError> {
-        let end = last_nonzero_end(file, self.valid_end, file.len()?)?;
-        if end == self.valid_end {
-            return Ok(None);
-        }
-        // How many records these bytes were cannot be told, but at least one.
-        let reason = self.tail_reason.unwrap_or(ReasonCode::TornTail);
-        let id = self.header.segment_id;
-        Ok(Some(LossEvent::span(id, self.valid_end, end, 1, reason)))
+    /// What is lost at the end of the newest segment: everything behind its last record. The space that was
+    /// reserved for more records holds zeros, which never were a record. They are no loss, and a segment full
+    /// of them must not trip the caps.
+    pub(crate) fn tail_loss(&self) -> Option<LossEvent> {
+        let reason = self.tail_reason?;
+        (self.written_end > self.valid_end).then(|| {
+            LossEvent::span(
+                self.header.segment_id,
+                self.valid_end,
+                self.written_end,
+                self.records_behind,
+                reason,
+            )
+        })
     }
 }
 
@@ -3060,6 +3064,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                     clean: true,
                     tail_reason: None,
                     valid_end: body_end,
+                    written_end: body_end,
+                    records_behind: 0,
                     anchors: Vec::new(),
                     damaged: Vec::new(),
                     stale_footer: false,
@@ -3082,6 +3088,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             clean: walk.clean,
             tail_reason: walk.tail_reason,
             valid_end: header_end + walk.cursor,
+            written_end: header_end + walk.cursor,
+            records_behind: 0,
             anchors,
             damaged: Vec::new(),
             stale_footer: false,

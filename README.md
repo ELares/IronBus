@@ -388,7 +388,7 @@ Scope edge: OpenTelemetry tracing is the one observability piece not built ([#77
 
 ### Recovery as a feature: verify / repair / backup / restore
 
-The recovery tooling NATS lacks: an offline fsck (`verify`), an explicit mutating repair (quarantine-by-copy + longest-valid-prefix truncate, under the exclusive data-dir lock, `--apply --force` required), and point-consistent backup/restore with a CRC'd manifest and fail-closed validation.
+The recovery tooling NATS lacks: an offline fsck (`verify`), an explicit mutating repair (quarantine-by-copy, truncation of a torn end, and giving up damaged messages while keeping all others, under the exclusive data-dir lock, `--apply --force` required), and point-consistent backup/restore with a CRC'd manifest and fail-closed validation.
 
 ```sh
 ironbus verify  --data-dir /var/lib/ironbus
@@ -400,7 +400,7 @@ ironbus restore --from /backups/ib-2026-07-01 --data-dir /var/lib/ironbus
 
 ### Bounded, reported, fail-closed corruption recovery
 
-Longest-valid-prefix startup recovery, stop-at-first-bad-frame, per-event loss caps (≤1 segment or 64 MiB, ≤1% of durable bytes), quarantine-by-copy, and a typed LossReport (log line + report file + Prometheus counter). Exceeding a cap freezes the log read-only rather than guessing. Damage in older, finished segments keeps the broker from starting; `serve --damaged-segments accept` gives up the damaged messages and keeps all others ([RECOVERY.md](docs/RECOVERY.md)). See [Resilience](#resilience-designed-for-failure-first).
+Startup recovery cuts off a write that a crash left unfinished. Of what the disk has damaged, it gives up as little as it can be certain about: usually the damaged message alone, while all others keep their offsets. Per-event loss caps (≤1 segment or 64 MiB, ≤1% of durable bytes), quarantine-by-copy, and a typed LossReport (log line + report file + Prometheus counter). Exceeding a cap freezes the log read-only rather than guessing. Damage in older, finished segments keeps the broker from starting; `serve --damaged-segments accept` gives up the damaged messages and keeps all others ([RECOVERY.md](docs/RECOVERY.md)). See [Resilience](#resilience-designed-for-failure-first).
 
 ```sh
 ironbus scrub --data-dir /var/lib/ironbus   # read-only: report what recovery would do
@@ -674,7 +674,7 @@ Resilience is the top tenet, so failure is planned, not patched. Every subsystem
 - Loss from a corruption skip is bounded (at most one segment or 64 MiB per event, at most 1 percent of durable bytes per recovery) and is always reported, never silent and never partial within a record.
 - The log preserves a single total durable order.
 
-Concretely, IronBus treats a failed `fsync` as fatal and freezes the writer read-only (the PostgreSQL fsyncgate lesson), checksums every record so a flipped bit on an SD card is caught on read, quarantines unreadable segments by copy rather than move into a capped store, and resynchronizes to the next valid record boundary so one bad region does not poison the rest of the log. And recovery is not only automatic — it is a **first-class operator feature**: `verify` (offline fsck), `repair` (explicit, locked, plan-first), `backup` / `restore` (point-consistent, manifest-validated), and `scrub` (read-only scan) make every recovery path inspectable and drivable on demand (see the [feature tour](#recovery-as-a-feature-verify--repair--backup--restore)).
+Concretely, IronBus treats a failed `fsync` as fatal and freezes the writer read-only (the PostgreSQL fsyncgate lesson), checksums every record so a flipped bit on an SD card is caught on read, copies damaged bytes into a capped quarantine store rather than moving them, and goes on behind a damaged record so one bad region does not poison the rest of the log. Recovery is not only automatic. It is a **first-class operator feature**: `verify` (offline fsck), `repair` (explicit, locked, plan-first), `backup` / `restore` (point-consistent, manifest-validated), and `scrub` (read-only scan) make every recovery path inspectable and drivable on demand (see the [feature tour](#recovery-as-a-feature-verify--repair--backup--restore)).
 
 These claims are not taken on faith. Verification ([#21](https://github.com/ELares/IronBus/issues/21)) is built around a bespoke, in-tree deterministic simulation (a single seeded PRNG threaded through every IO, clock, and scheduling decision) so a power cut can be replayed bit for bit. Five crash classes are hard release gates: `kill -9`, simulated power cut with write reordering, a one-shot `fsync` error, and block-layer fault injection for dropped writes and per-block read errors. Every pull request runs a 256-seed sweep, the record and segment parsers are continuously fuzzed, a tiered corpus of deliberately corrupted files is asserted on, and a sim-versus-real conformance gate on a reference edge device keeps the simulation honest.
 

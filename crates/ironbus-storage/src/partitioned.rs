@@ -60,9 +60,9 @@
 //! ## Per-partition resilience isolation (inherited I1–I4)
 //!
 //! Every partition is an independent [`Log`] over its OWN segment set, so each recovers independently:
-//! longest-valid-prefix recovery, per-record CRC, and a bounded/reported [`LossReport`] over ITS OWN
-//! durable bytes (I1–I4). A torn or corrupt segment in partition `i` recovers `i` to `i`'s own valid
-//! prefix and `i`'s own loss report, and CANNOT shorten or corrupt a sibling partition — exactly the
+//! the recovery of a single log, per-record CRC, and a bounded/reported [`LossReport`] over ITS OWN
+//! durable bytes (I1-I4). What is torn or corrupt in partition `i` costs `i` only what `i`'s own loss
+//! report says, and CANNOT shorten or corrupt a sibling partition: exactly the
 //! per-stream isolation [`StreamSet`] gives across streams, now ALSO across the partitions within one
 //! stream. The headline test [`tests::corrupt_one_partition_is_isolated_from_its_siblings`] asserts
 //! this directly.
@@ -234,7 +234,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> PartitionedStream<F, C> {
 
         if count.is_single() {
             // P = 1: the one partition IS the stream's own root log. This is the EXISTING single-log
-            // open at `root` — same #670 marker check, same longest-valid-prefix recovery — so a
+            // open at `root`, with the same #670 marker check and the same recovery, so a
             // single-partition stream is byte-for-byte a non-partitioned stream. No `p-*/` subdir.
             let log = Log::open(root.clone(), clock, config)?;
             recoveries.push(recovery_of(PartitionIndex::ZERO, &log));

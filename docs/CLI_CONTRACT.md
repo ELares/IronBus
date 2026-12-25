@@ -274,7 +274,7 @@ and a torn/corrupt tail) is its own schema, the promotion of [`CLI.md`](CLI.md)'
 `{"loss":{...}}` object to `ironbus.cli.dump.loss.v1`, carrying the same
 `bytes`/`events[]` shape as the `ironbus.loss-report.v1` events (segment id, start, end,
 reason), so the CLI loss object and the recovery loss report agree on every field name. Damaged
-records of a finished segment have `first_offset` and `last_offset` too.
+records have `first_offset` and `last_offset` too, which the tail does not.
 
 #### `admin-consumer-reset` (offline MUTATING; the `admin consumer-reset` result, #299)
 

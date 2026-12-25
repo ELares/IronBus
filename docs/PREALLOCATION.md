@@ -157,9 +157,9 @@ the logical extension the tail can be a whole roll size, so recovery additionall
 what it REPORTS at one past the tail's LAST NON-ZERO byte (a bounded backward chunk
 scan): a provably all-zero tail is truncated silently (no loss event, no quarantine, no
 `recovered_truncated_bytes` — the bytes were never written, and a roll-size loss event
-on every boot would trip the I3 caps), and a tail with any non-zero byte gets the
-skip-and-report + quarantine treatment over ONLY the span up to that bound (one torn
-byte is a one-byte event and a one-byte forensic blob, never a roll-size one — an
+on every boot would trip the I3 caps), and a tail with any non-zero byte is reported
+over ONLY the span up to that bound, and copied to quarantine if it is corrupt rather
+than just unfinished (one torn byte is a one-byte event, never a roll-size one: an
 unbounded span would fail the boot on the I3 per-event 64 MiB cap whenever
 `max_segment_bytes` exceeds it, and would flood the quarantine store with near-all-zero
 blobs). The I3 cap check runs BEFORE recovery's truncate, so a cap-exceeding boot fails
@@ -201,9 +201,11 @@ costs the keep-size form was avoiding are handled head-on instead:
   never-written, never-acked space — and is truncated SILENTLY (no loss event, no
   quarantine; reporting up to a roll size of zeros would trip the I3 bounded-loss caps on
   every boot). Any non-zero byte in the tail means real written bytes are being
-  discarded, and the skip-and-report + quarantine path runs over the span up to that
-  bound only — one torn byte reports (and quarantines) one byte, never the roll-size
-  extension, so a routine crash can never trip the I3 per-event cap or flood the
+  discarded, and they are reported over the span up to that
+  bound only: one torn byte reports one byte, never the roll-size
+  extension. The same bound tells a record that a crash has cut off, which is no data loss,
+  from a corrupt one, which is copied to quarantine ([RECOVERY.md section 3.1](RECOVERY.md)).
+  So a routine crash can never trip the I3 per-event cap or flood the
   quarantine store with near-all-zero blobs. The I3 check runs BEFORE the truncate, so a
   genuinely cap-exceeding boot fails closed with the evidence intact.
 - **The offline tools (`verify`/`info`/`dump`/`scrub`)** apply the SAME zero-tail rule

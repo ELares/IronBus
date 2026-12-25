@@ -1,10 +1,10 @@
-# The recovery model: longest valid prefix and stop at first bad frame
+# The recovery model: cut off the unfinished end, give up only what is damaged
 
 This document is the authority for IronBus's RECOVERY MODEL: how `Log::open`
 turns a crashed-or-corrupted on-disk data directory back into a consistent,
 durable log; the exact predicate that decides whether a frame is intact; the
 exhaustive decision table over every recovery situation; the decidable boundary
-between a torn tail and mid-log corruption; the one safe recovery behavior v1
+between a torn tail and damage; the one safe recovery behavior v1
 ships; and the older draft mechanisms it deliberately supersedes.
 
 It RATIFIES the architecture that is already merged and tested. It is derived
@@ -14,8 +14,8 @@ from and cross-checked against the source. Where the older draft criteria in
 [#57](https://github.com/ELares/IronBus/issues/57), and
 [#58](https://github.com/ELares/IronBus/issues/58) diverge from the shipped
 code, the CODE wins and the divergence is flagged inline. Those drafts describe a
-byte-by-byte two-record resync with a mid-log skip-and-resume; IronBus does NOT
-do that, and section 5 records exactly why.
+byte-by-byte search for the next two valid records; IronBus does NOT search, and
+section 5 records exactly why.
 
 For the shared invariants (I1 to I8) and the canonical glossary see
 [INVARIANTS.md](INVARIANTS.md); for the durability contract see
@@ -27,37 +27,39 @@ compatibility rules see [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## The one honest headline
 
-IronBus recovery is STOP AT FIRST BAD FRAME, equivalently LONGEST VALID PREFIX.
-It is NOT a byte-by-byte resync that skips a corrupt record and resumes on a
-later record.
+IronBus recovery keeps every record that it can find without searching for it, and
+reports every other one.
 
-> Recovery validates frames forward from the durable floor. The FIRST frame that
-> is not intact ENDS the valid prefix. Everything from that frame to the end of
-> the segment is dropped as ONE bounded, typed, reported loss event. Recovery
-> never scans forward looking for the next valid magic, never resyncs onto a
-> later frame, and never resurrects bytes past the first bad frame.
+> Recovery validates frames forward from the durable floor. The log ends where
+> writing stopped, and a record that was not written to its end is cut off there. A
+> damaged record before that is given up BY ITSELF, as one bounded, typed, reported
+> loss event: it keeps its offset, and the records behind it are kept. Recovery only
+> gets past it by way of an intact header, the length at the end of a record, or the
+> end of what was written. It never scans for the next valid magic. If none of these
+> leads to a certain place, the log ends at the damage, and everything behind it is
+> one reported loss event.
 
-This is about the ACTIVE segment, the only one that a crash can cut off. If a
-finished segment is damaged, the broker does not start unless it is told to give
-the damaged records up, and then it keeps all others (section 3.6).
+This is about the NEWEST segment of a log: the one that was written to last, and the
+only one that a crash can cut off. If a finished segment is damaged, the broker does
+not start unless it is told to give the damaged records up, and then it keeps all
+others too (section 3.6).
 
-This is the safe choice for an edge log whose records are tiny and whose
-on-device flash fails in contiguous spans. The draft "find the next valid record
-boundary and resume" mechanism is intentionally absent (section 5): under the #5
-frozen format, a record magic alone is not a resync authority, so resyncing onto
-a later magic is exactly the unsafe move the format was frozen to prevent.
+A record magic alone is not a resync authority under the #5 frozen format, so
+resuming at a later magic is exactly the unsafe move the format was frozen to
+prevent. That is why there is no "find the next valid record boundary" mechanism
+here (section 5).
 
 The whole model rests on three properties that are already proven in the merged
 tests:
 
 1. A torn or unsynced tail (the common power-loss case) is TRUNCATED to the last
    intact record and is NOT counted as data loss (it was never acked data).
-2. A mid-log corrupt frame STOPS the prefix at that frame and drops the rest of
-   the active segment as one reported corruption loss event that DOES count as
-   data loss.
-3. A checksum-valid frame whose sequence is out of order is a HARD, fail-closed
-   error (`RecoveredSequenceMismatch`), never silently accepted and never
-   truncated past.
+2. A damaged record costs itself and nothing else, as long as it is certain what
+   comes behind it. It is reported, and it DOES count as data loss. So does
+   everything behind the damage if that is not certain.
+3. A checksum-valid frame whose sequence is out of order is never accepted. It is
+   given up like a damaged one if it is certain what comes behind it. Otherwise it is
+   a HARD, fail-closed error (`RecoveredSequenceMismatch`), and nothing is truncated.
 
 ---
 
@@ -125,8 +127,8 @@ turns on. It is the same predicate stated in [CONTRACTS.md](CONTRACTS.md) under
 CRC32C is the resync-gating checksum: it is verified BEFORE the xxh3-64, so a
 corruption the CRC catches is always reported as a body-CRC failure, never as an
 xxh3 failure. The derived bits (`HAS_KEY`, `HAS_XXH3`) must agree with the stored
-lengths or the frame is malformed. A frame that fails any clause is NOT intact;
-recovery stops at it (the kind of failure picks the reason code, section 2).
+lengths or the frame is malformed. A frame that fails any clause is NOT intact, and
+is never delivered (the kind of failure picks the reason code, section 2).
 
 `timestamp` NEVER participates in this predicate, and NEVER participates in
 ordering or classification. Producer timestamps are advisory data, not
@@ -136,37 +138,59 @@ never for any decision. This is invariant I6 (ordering never consults the wall
 clock); see `scan_body_streaming` in `crates/ironbus-storage/src/segment.rs` and
 I6 in [INVARIANTS.md](INVARIANTS.md).
 
-### 1.3 Longest valid prefix and stop at first bad frame
+### 1.3 The end of the log, and damage before it
 
 Recovery walks records forward from the segment header end, one frame at a time
 (a streaming scan whose peak memory is the largest single record, not the whole
 region, #156). It maintains `valid_end`, the byte offset just past the last
-intact record. Two outcomes end the walk:
+record. When it comes to a frame that is not intact, there are three cases, which
+section 3.1 tells apart:
 
 - **Torn tail (not data loss).** The bytes after the last intact record cannot
-  form a whole intact record because they were never fully written: fewer bytes
-  than a record header remain, or the header is intact but the declared frame
-  runs past the region end (a partial body or trailer). Recovery TRUNCATES the
-  active segment to `valid_end`, reports a `TornTail` loss over `[valid_end, EOF)`
+  form a whole record because they were never fully written: they are fewer than
+  the shortest record has, or the header is intact but the declared frame
+  runs past what was written (a partial body or trailer). Recovery TRUNCATES the
+  newest segment to `valid_end`, reports a `TornTail` loss over the bytes behind it
   that is EXCLUDED from the data-loss total, and resumes appending at `valid_end`.
-  This is the longest-valid-prefix recovery, labeled NOT data loss because no
+  This is labeled NOT data loss because no
   acked record is ever in the truncated tail (invariant I2, see
   [DURABILITY.md](DURABILITY.md)).
 
-- **Mid-log corruption (data loss, bounded and reported).** A frame's structure
-  is intact enough to read but its checksum or sentinel fails (a flipped header
-  byte, a flipped body byte, a bad length sentinel, a bad xxh3). In the active
-  segment, recovery STOPS at that frame and drops the entire span
-  `[bad_frame_start, EOF)` as ONE typed loss event that DOES count as data loss. It does NOT scan forward
-  for a later valid frame and does NOT resume mid-segment (section 5).
+- **Damage (data loss, bounded and reported).** The record was written to its end,
+  but its checksum or sentinel fails (a flipped header byte, a flipped body byte, a
+  bad length sentinel, a bad xxh3). Recovery gives up this record and goes on behind
+  it. The record keeps its offset, and a consumer that gets there is told that it is
+  lost (section 3.5). When recovery is through, it FINISHES the segment: it cuts off
+  what is behind the last record, writes a footer that says how many records are
+  damaged, and lets the log go on in a new segment. So nothing is ever written behind
+  damage, and the next start knows that this damage is nothing new (section 3.6).
 
-Either way, the dropped span is recorded as a structured `LossEvent` (segment id,
-start and end byte offsets, bytes skipped, a lower-bound record-loss estimate of
-at least 1, and a `ReasonCode`) in a versioned `LossReport`, so no skip or
-truncation is ever silent. The loss is never partial WITHIN a record: a frame
-either passes its checksums whole or ends the prefix. See `Log::recover` in
-`crates/ironbus-storage/src/log.rs` and the schema in
+- **Damage that nothing certain follows (data loss, bounded and reported).** The
+  header of a record is damaged, and what was written does not end with a whole
+  record either, for example because a power cut tore that one off. Nothing tells how
+  many records there were in between. Recovery STOPS at the damage and drops
+  everything from there on as ONE typed loss event that DOES count as data loss. Then
+  it truncates and resumes as it does with a torn tail.
+
+Whatever is dropped is recorded as a structured `LossEvent` (segment id, start and
+end byte offsets, bytes skipped, how many records were lost, and a `ReasonCode`) in a
+versioned `LossReport`, so no skip or truncation is ever silent. The number of records
+is exact for damaged ones, and a lower bound of at least 1 for a dropped tail. The loss
+is never partial WITHIN a record: a frame either passes its checksums whole or is not
+delivered. See `SegmentReader::scan_newest` in `crates/ironbus-storage/src/damage.rs`,
+`Log::recover` in `crates/ironbus-storage/src/log.rs` and the schema in
 `crates/ironbus-storage/src/loss.rs`.
+
+Some logs end at the first damaged record all the same, and count every record behind
+it as lost (`LogConfig::cut_at_damage`):
+
+- the shared WAL (`--storage-mode shared-wal`), because nothing tells which stream the
+  damaged record belongs to, and the later records of that stream would get the wrong
+  offsets;
+- the metadata log of a cluster node, because the cluster state is what all of its
+  records together make of it;
+- the replica logs of a cluster, because a follower fetches the damaged record and all
+  behind it from the leader again.
 
 ### 1.4 The I3 bounded-loss caps (fail closed)
 
@@ -230,26 +254,30 @@ One row per recovery situation, mapping the observable on-disk condition to the
 single action recovery takes, the resulting `LossReport` reason code (or none),
 whether the span counts as DATA loss, and the owning code symbol or test. The
 predicate (section 1.2) is the same for every row; the rows differ only in WHICH
-clause failed and WHERE. Rows 3 to 12, 15 and 17 are about the active segment. In a
+clause failed and WHERE. Rows 3 to 12, 15 and 17 are about the newest segment. In a
 finished one all of these are damage, which is row 18.
+
+"Give up" in rows 6 to 12 and 15 means: if a certain place follows (section 3.1), only
+the records up to there are lost, everything behind them is kept, and the segment is
+finished. If not, the span from this frame to the end of what was written is dropped.
 
 | # | Observable condition | Action | Reason code | Data loss? | Owning code symbol / test |
 |---|---|---|---|---|---|
 | 1 | Clean sealed segment: body decodes intact up to the footer, footer body-consistent and same `segment_id` | Trust the seal; all records recovered, segment sealed | none | no | `SegmentReader::scan_recovery` footer branch; `seal_then_scan_reads_footer_and_records` |
 | 2 | Clean active segment: body decodes intact to EOF, no footer | All records recovered; resume appending at `valid_end` | none | no | `scan_body_streaming` clean path; `write_then_scan_roundtrip`, `scan_recovery_agrees_with_scan_across_shapes` |
-| 3 | Short/truncated final record: fewer than a record header remains after the last intact record | Truncate to `valid_end`; longest valid prefix | `TornTail` | no | `scan_body_streaming` `remaining < RECORD_HEADER_LEN`; `torn_tail_partial_record_header` |
-| 4 | Over-running `total_len` at EOF: header intact but declared frame runs past the region (partial body or trailer) | Truncate to `valid_end` | `TornTail` | no | `scan_body_streaming` `total > remaining`; `torn_tail_partial_record_body`, `torn_tail_partial_record_trailer` |
-| 5 | Zero-filled tail with fewer than a header left, or a sub-header sliver | Truncate to `valid_end` | `TornTail` | no | `scan_body_streaming` short-remaining branch; see also row 6 caveat |
-| 6 | Zero-filled tail that still spans a full header (zero word is not a valid magic) | Stop at the zero region; drop `[zero_start, EOF)` | `CorruptRecordHeader` | yes | `decoded_len` `BadMagic`; `all_zeros_record_region` (NOTE: differs from the draft, see below) |
-| 7 | Bad record `magic` mid-log | Stop at that frame; drop `[frame, EOF)` | `CorruptRecordHeader` | yes | `decoded_len` `BadMagic`; `bad_record_magic` |
-| 8 | Unsupported record `version` mid-log | Stop at that frame; drop `[frame, EOF)` | `CorruptRecordHeader` | yes | `decoded_len` `UnsupportedVersion`; `unsupported_record_version` |
-| 9 | Bad `header_crc` mid-log (valid magic, flipped header byte) | Stop at that frame; drop `[frame, EOF)` | `CorruptRecordHeader` | yes | `decoded_len` `BadHeaderCrc`; `flipped_record_header_crc`, `planted_false_magic_in_a_header_is_rejected_at_the_header_crc` |
-| 10 | Bad `body_crc` mid-log (header intact, flipped body byte) | Stop at that frame; drop `[frame, EOF)` | `CorruptRecordBody` | yes | `decode` `BadBodyCrc`; `flipped_record_body_crc`, `planted_false_magic_mid_log_is_rejected_at_the_checksum` |
-| 11 | Bad `total_len` sentinel mid-log (length field disagrees with computed total) | Stop at that frame; drop `[frame, EOF)` | `CorruptRecordBody` | yes | `decode` `BadLength`; covered by the body-validation path in `scan_body_streaming` (`codec::decode` rejects) |
-| 12 | Bad xxh3-64 on an over-threshold record (CRC32C passes, xxh3 flipped) | Stop at that frame; drop `[frame, EOF)` | `CorruptRecordBody` | yes | `decode` `BadXxh3`; `flipped_xxh3_field_on_over_threshold_record` |
+| 3 | Short/truncated final record: less than the shortest record was written after the last intact one | Truncate to `valid_end` | `TornTail` | no | `scan_newest`; `torn_tail_partial_record_header`, `a_record_that_is_cut_off_is_no_damage` |
+| 4 | Over-running `total_len` at the end: header intact but the declared frame runs past what was written (partial body or trailer) | Truncate to `valid_end` | `TornTail` | no | `scan_newest`; `torn_tail_partial_record_body`, `torn_tail_partial_record_trailer`, `a_record_that_is_cut_off_is_no_damage` |
+| 5 | Nothing but zeros up to EOF | Truncate to `valid_end`, silently: this is space that was reserved for more records and never written | none | no | `RecoveryScan::tail_loss`; `all_zeros_record_region` |
+| 6 | Zeros where a record should start, with something else behind them | Give up | `CorruptRecordHeader` | yes | `decoded_len` `BadMagic`; `power_cut_with_a_holed_unsynced_tail_loses_no_acked_record` (NOTE: differs from the draft, see below) |
+| 7 | Bad record `magic` mid-log | Give up | `CorruptRecordHeader` | yes | `decoded_len` `BadMagic`; `bad_record_magic` |
+| 8 | Unsupported record `version` mid-log | Give up | `CorruptRecordHeader` | yes | `decoded_len` `UnsupportedVersion`; `unsupported_record_version` |
+| 9 | Bad `header_crc` mid-log (valid magic, flipped header byte) | Give up | `CorruptRecordHeader` | yes | `decoded_len` `BadHeaderCrc`; `flipped_record_header_crc`, `planted_false_magic_in_a_header_is_rejected_at_the_header_crc` |
+| 10 | Bad `body_crc` mid-log (header intact, flipped body byte) | Give up | `CorruptRecordBody` | yes | `decode` `BadBodyCrc`; `flipped_record_body_crc`, `planted_false_magic_mid_log_is_rejected_at_the_checksum` |
+| 11 | Bad `total_len` sentinel mid-log (length field disagrees with computed total) | Give up | `CorruptRecordBody` | yes | `decode` `BadLength`; covered by the body-validation path in `scan_body_streaming` (`codec::decode` rejects) |
+| 12 | Bad xxh3-64 on an over-threshold record (CRC32C passes, xxh3 flipped) | Give up | `CorruptRecordBody` | yes | `decode` `BadXxh3`; `flipped_xxh3_field_on_over_threshold_record` |
 | 13 | Bad segment header CRC (or bad magic / unsupported version / unsupported `checksum_algo`) | Fail the whole segment closed; no partial recovery | none in `LossReport` (typed `StorageError`); the reserved report reason is `CorruptSegmentHeader` | n/a (open fails) | `SegmentReader::open` -> `SegmentHeader::decode`; `flipped_segment_header_crc`, `unsupported_segment_header_version`, `unsupported_segment_header_checksum_algo`, `all_zeros_whole_segment_fails_closed` |
 | 14 | Segment file shorter than a 64-byte header | Fail closed, typed structural error | none (typed `SegmentError::Truncated`) | n/a (open fails) | `SegmentReader::open` length guard; `short_file_is_typed_truncation_not_io`, `truncated_short_segment_header` |
-| 15 | Valid frame whose `seq != base_seq + index` mid-log (recycled / mixed-up frame) | Fail the whole recovery closed; never accepted, never truncated past | none (hard `StorageError`) | n/a (open fails) | `scan_body_streaming` seq check -> `RecoveredSequenceMismatch`; `scan_recovery_reports_a_recycled_frame_with_a_bad_seq`, `recycled_frame_with_a_stale_sequence` |
+| 15 | Valid frame whose `seq != base_seq + index` mid-log (recycled / mixed-up frame) | Give up if a certain place follows. If not, fail the whole recovery closed; never accepted, never truncated past | `SequenceGap`, or none (hard `StorageError`) | yes, or n/a (open fails) | `scan_newest`, `scan_body_streaming` seq check -> `RecoveredSequenceMismatch`; `a_wrong_record_in_the_newest_segment_costs_only_itself`, `scan_recovery_reports_a_recycled_frame_with_a_bad_seq`, `recycled_frame_with_a_stale_sequence` |
 | 16 | Body-consistent footer that names a DIFFERENT `segment_id` | Fail closed (recycled / mixed file) | none (typed `FooterSegmentMismatch`) | n/a (open fails) | `scan_recovery` footer branch; `footer_from_wrong_segment_is_rejected`, `footer_header_segment_id_mismatch` |
 | 17 | Footer present but disagrees with the body (lying count, overlapping record data, or torn footer CRC) | Distrust the seal; recover the valid prefix as UNSEALED | `TornTail` only if trailing non-record bytes remain, else none | no | `scan_recovery` candidate rejection; `footer_disagreeing_with_body_is_not_trusted`, `footer_overlapping_record_data_is_not_trusted`, `corrupt_footer_crc_still_recovers_records`, `truncated_footer_recovers_records_unsealed` |
 | 18 | Records in a non-final segment are damaged, or missing at its end | Fail closed (typed `Damaged`) and change nothing or, with `--damaged-segments accept`, give up the damaged records only (section 3.6) | the reason of rows 3 to 12, or `SequenceGap` | yes | `scan_ordinary`, `settle_losses`; `damaged_reads.rs` `restart::*` |
@@ -260,23 +288,23 @@ finished one all of these are damage, which is row 18.
 
 Notes that keep the table honest against the merged code:
 
-- **Row 6 differs from the draft.** The #43 / #53 drafts assert that a zero-fill
-  or all-0xFF run to EOF is ALWAYS a torn tail. In the shipped code a zero region
-  that still spans a full record header is read as a frame and rejected at the
-  magic check, so it is reported as `CorruptRecordHeader` (code 2), NOT
-  `TornTail` (code 1). See `all_zeros_record_region`. This is conservative and
-  correct (a zeroed previously-durable region is corruption, not an unwritten
-  tail), but it is a real divergence from the draft wording and is recorded as
-  such, not smoothed over. A genuinely torn (sub-header) zero sliver still
-  classifies as `TornTail` (row 5).
+- **Rows 5 and 6 differ from the draft.** The #43 / #53 drafts assert that a zero-fill
+  or all-0xFF run to EOF is ALWAYS a torn tail. In the shipped code, zeros up to EOF
+  are not reported at all, because every segment that is being written to ends in
+  them ([PREALLOCATION.md](PREALLOCATION.md)). Zeros with something else behind them
+  are read as a frame and rejected at the magic check, so they are reported as
+  `CorruptRecordHeader` (code 2), NOT `TornTail` (code 1). This is conservative (after a
+  power cut they can also be a write that never got to the disk while a later one did,
+  and then nobody had been told that these records are safe), but it is a real
+  divergence from the draft wording and is recorded as such, not smoothed over.
 - **Rows 13 to 20 are not `LossReport` rows**, except row 18. A segment-level or
   chain-level fault fails `Log::open` with a typed `StorageError` and never produces
   a `LossReport`; recovery never silently serves a structurally inconsistent log.
   `CorruptSegmentHeader` (reason code 4) is DEFINED in the frozen `ReasonCode`
   vocabulary but NEVER produced by recovery today (see the `loss.rs`
   frozen-vocabulary test). It is reserved so the metrics taxonomy is frozen up
-  front. `SequenceGap` (reason code 5) is only produced for a finished segment (row
-  18), if a record in it has the wrong sequence.
+  front. `SequenceGap` (reason code 5) is only produced if a record with the wrong
+  sequence is given up (rows 15 and 18).
 - Every row maps to a code symbol AND, where one exists, a named test. The only
   rows without a dedicated single-purpose test are row 11 (the `BadLength`
   sentinel mismatch, exercised through the general `codec::decode` rejection path
@@ -285,38 +313,59 @@ Notes that keep the table honest against the merged code:
 
 ---
 
-## 3. Torn tail versus mid-log, and active-segment handling (#53 / #58)
+## 3. Torn tail versus damage, and newest-segment handling (#53 / #58)
 
 ### 3.1 The decidable classification
 
-The boundary is a DETERMINISTIC function of the durable bytes at the stop offset,
-not a heuristic and not a forward scan. When forward validation stops at offset
-`O` in a segment, the classification is decided ENTIRELY by why the frame at `O`
-failed the intact predicate:
+The boundary is a DETERMINISTIC function of the durable bytes, not a heuristic and
+not a search. When the frame at offset `O` of the newest segment fails the intact
+predicate, recovery asks two questions.
+
+**Is it certain what comes behind this record?** It is in one of these cases:
+
+- The header of the record is intact, and another intact header is where the record
+  ends, with the next sequence.
+- The header of the record is intact, and the record ends where the written part of
+  the file ends.
+- The header may be damaged, but the written part of the file ends with the length of a
+  last record, which leads back to where that one starts. It is this record, or the one
+  right behind it, or a later one whose intact header says which one it is.
+
+Then the record at `O` was written to its end, and is DAMAGED. Recovery finds out which
+records before the certain place are still intact, in the way of section 3.5, gives up
+the others, and goes on. (Rows 6 to 12 and 15.)
+
+**If not, why did the frame at `O` fail?**
 
 - It is a TORN TAIL when the bytes at `O` cannot form a whole record because they
-  were never fully written: fewer than `RECORD_HEADER_LEN` bytes remain, or the
-  header is intact but the declared `total_len` runs past the region end. Action:
-  truncate to `O`, report `TornTail`, exclude from data loss, resume. (Rows 3 to
-  5.)
-- It is MID-LOG CORRUPTION when the bytes at `O` ARE a whole frame's worth but a
-  checksum or sentinel fails: a bad magic over a full-header span, a bad
+  were never fully written: less was written there than the 44 bytes of the shortest
+  record, or the header is intact but the declared `total_len` runs past the end of
+  the written part. Action:
+  truncate to `O`, report `TornTail`, exclude from data loss, resume. (Rows 3 and 4.)
+- It is DAMAGE when the bytes at `O` ARE a whole frame's worth but a
+  checksum or sentinel fails: a bad magic, a bad
   `header_crc`, a bad `body_crc`, a bad length sentinel, or a bad xxh3. Action:
-  stop at `O`, drop `[O, EOF)` as one reported `CorruptRecordHeader` or
-  `CorruptRecordBody` event, count it as data loss. (Rows 6 to 12.)
+  drop `[O, end of the written part)` as one reported `CorruptRecordHeader` or
+  `CorruptRecordBody` event, count it as data loss, truncate, resume. (Rows 6 to 12.)
 
-The classification is decidable from the local frame at `O` alone because the #5
-format makes a frame self-describing (magic, version, CRC-protected header, length
-sentinel, body CRC). Recovery does not need to look at what follows `O` to
-classify: stop-at-first-bad-frame means a later valid frame can never RECLASSIFY
-an earlier failure, which is exactly the property that lets the boundary be a pure
-function of the durable bytes rather than a scan result.
+The written part ends with the last byte that is not zero. Behind it there can be space
+that was reserved for more records ([PREALLOCATION.md](PREALLOCATION.md)). A record ends
+with its length, which is never zero, although its upper bytes usually are. So the last
+record can end up to 3 bytes behind the written part. It can also end up to 32 bytes before
+that, if a few bytes of a footer or of a torn record follow it. Recovery tries each of
+these places.
+
+A message can contain anything, also bytes that look like a whole record. So a place does
+not count if it can lie inside the record at `O`, or if there is too little space in
+front of it for the records that should be there. What remains is a message that contains
+a record with a fitting sequence, whose own header is damaged, and whose writing
+stopped right behind the record inside it.
 
 ### 3.2 The handoff to the quarantine path
 
-A mid-log corruption (data-loss) span is handed to the forensic QUARANTINE store
-(#134) BEFORE it is truncated away, as a COPY (never a move): the corrupt bytes
-are captured under the `quarantine/` subdirectory for offline analysis. A torn
+Every span that counts as data loss is handed to the forensic QUARANTINE store
+(#134) BEFORE anything in the segment is changed, as a COPY (never a move): the corrupt
+bytes are captured under the `quarantine/` subdirectory for offline analysis. A torn
 tail is NOT quarantined (it is not corrupt data). The split is the single
 predicate `quarantine::is_corruption_skip(reason)`, which is `reason != TornTail`,
 the SAME boundary `ReasonCode::is_data_loss` uses, so the data-loss total and the
@@ -327,14 +376,12 @@ evicted first). See `crates/ironbus-storage/src/quarantine.rs`
 `Log::recover`.
 
 This is the merged realization of the #53 / #58 "handoff to corruption-skip /
-quarantine". Note the DIVERGENCE from the draft: the handoff is a copy-then-drop
-for forensics, NOT a skip-and-resume that advances past the gap to a later resync
-offset. Recovery drops `[O, EOF)` whole; it does not pass a resume offset back to
-keep reading the segment (section 5).
+quarantine". The copy is for whoever wants to find out what happened. Recovery never
+reads it again.
 
-### 3.3 Active-segment handling
+### 3.3 Newest-segment handling
 
-The highest-id segment is the active one unless it is sealed:
+The highest-id segment is the active one unless it is sealed or has damaged records:
 
 - **Sealed highest segment (crash after sealing, before the next was created):**
   recovery ROLLS FORWARD. The sealed segment's record bytes join the sealed
@@ -348,6 +395,12 @@ The highest-id segment is the active one unless it is sealed:
   `sync_all`'d, and the writer RESUMES at `valid_end` via `SegmentWriter::resume`
   with the recovered record count, last sequence, and max timestamp. See the
   `else` branch of `Log::recover`.
+- **Unsealed highest segment with damaged records:** recovery FINISHES it and then
+  ROLLS FORWARD as in the first case. It cuts off what is behind the last record and
+  writes the footer (`settle_segment`). If the broker is stopped before the next
+  segment is there, the next start goes on from the first case. The footer and the next
+  segment need some space on the disk. Without it the start fails, and can be repeated
+  once there is some.
 
 ### 3.4 Corrupt active-segment header
 
@@ -406,9 +459,9 @@ are not taken for damage, because they may pass or may be the fault of a wrong k
 The fetch fails, the broker logs `reading messages failed`, nothing is skipped, and
 the next fetch tries again.
 
-The files are not changed. When the broker starts again, damage in the active
-segment ends that segment there (section 1.3), and damage in a finished one is a
-matter of the next section.
+The files are not changed. When the broker starts again, it gives up the damaged
+records in the newest segment and lets the log go on in a new one (section 1.3). Damage
+in a finished segment is a matter of the next section.
 
 ### 3.6 Damage in a finished segment when the broker starts (#1133)
 
@@ -438,6 +491,12 @@ records of the segment once more, because the footer only has their number.
 
 A damaged footer alone costs nothing. The broker writes it again and logs that.
 
+The setting does not count for the newest segment. There, recovery always gives the
+damaged records up and logs it, because a power cut can leave the same picture: the disk
+may have written the last messages in any order, so that some of them are missing in
+between although nobody had been told that they are safe. A broker must be able to start
+after that by itself.
+
 The setting counts for every log of the broker: streams, dead letters, transactions,
 and the replicas of a cluster. A damaged record in the transaction log can be the one
 that says how a transaction ended. The broker then asks the producer again, and the
@@ -456,10 +515,11 @@ While the broker runs, the setting also counts for a stream that was closed beca
 was idle and is opened again. If it is refused, only that stream is unavailable.
 
 At a start there is no seek index yet. If the headers of two records in a segment are
-damaged, all records between them count as damaged.
+damaged, all records between them count as damaged. This is also true for the newest
+segment.
 
 The offline commands (section 8) read a damaged segment with the same code. `verify` and
-`scrub` say which records are damaged and that the broker does not start with them.
+`scrub` say which records are damaged, and whether that keeps the broker from starting.
 `repair --apply --force` gives them up as a start with `accept` does. `peek` and `dump` show
 all other records, and what is missing.
 
@@ -469,12 +529,13 @@ all other records, and what is missing.
 
 IronBus v1 ships ONE safe recovery behavior:
 
-- Longest valid prefix on a torn tail (truncate, resume, no data loss).
-- Stop at first bad frame on corruption in the active segment (drop `[bad, EOF)`,
-  report, quarantine, count as data loss).
+- Cut off a torn tail (truncate, resume, no data loss).
+- Give up damaged records in the newest segment (report, quarantine, count as data
+  loss) and keep all others. If nothing certain follows the damage, drop everything
+  behind it in this segment too.
 - Fail closed on damage in a finished segment, on a cap breach (I3), on an
-  out-of-order sequence (`RecoveredSequenceMismatch`), and on any segment-level or
-  chain-level fault.
+  out-of-order sequence that nothing certain follows (`RecoveredSequenceMismatch`), and
+  on any segment-level or chain-level fault.
 
 There is one choice: with `--damaged-segments accept` an operator gives up the damaged
 records in finished segments, and only those (section 3.6). That weakens none of the
@@ -489,7 +550,7 @@ via #15. NONE of those modes exist today and they are NOT claimed here.
 What IS worth noting honestly:
 
 - The shipped single behavior already absorbs the SAFE half of the draft `strict`
-  mode: a cap breach, an out-of-order sequence, or a segment-level fault already
+  mode: a cap breach, damage in a finished segment, or a segment-level fault already
   fails the open closed with a typed error, which is the loud, fail-closed
   outcome `strict` aimed at (it simply is not separately selectable, because it is
   the default).
@@ -516,41 +577,32 @@ valid record boundary after a corrupt record and RESUME reading the segment:
 - an in-memory POISON SET keyed by offset so repeated hot reads short-circuit,
 - returning `(resync_offset, lost_start, lost_end, lost_bytes)` to keep reading.
 
-ALL of these are SUPERSEDED by stop-at-first-bad-frame and are NOT implemented,
-deliberately:
+ALL of these are SUPERSEDED and are NOT implemented, deliberately. Recovery does go on
+behind a damaged record, but it never searches for the place. It follows what the records
+say about their own length, and stops if that leads nowhere (section 3.1):
 
 - **The format authority rationale (#5).** The frozen v1 format and #5 froze the
   rule do-not-use-magic-alone-for-resync: a 2-byte record magic
   (`RECORD_MAGIC = 0x4942`) appears all over ordinary payload bytes, so a scanner
   that locks onto the next magic can resync onto garbage. The two-record gate was
-  the draft's mitigation, but stop-at-first-bad-frame removes the need for it
-  entirely by never resyncing in the first place. This is proven by
+  the draft's mitigation, but without a scan there is no need for it. This is proven by
   `planted_false_magic_mid_log_is_rejected_at_the_checksum`: a real
   `RECORD_MAGIC` plus a plausible version byte is PLANTED inside a middle record's
-  body, and recovery still stops at the FIRST bad frame (the now-corrupt middle
-  record) and drops to EOF as one event, NEVER resyncing onto the planted magic
-  deeper in the file. The header variant
+  body. Recovery gives up exactly this record and goes on where its intact header says
+  that it ends, without ever looking at the planted magic. The header variant
   `planted_false_magic_in_a_header_is_rejected_at_the_header_crc` shows a valid
-  magic is necessary but not sufficient: the header CRC still rejects it.
-- **A mid-log corruption in the active segment is NOT skipped and resumed.** Because
-  recovery drops `[bad_frame, EOF)` whole, a corrupt frame in the middle of it costs
-  the rest of that segment, not just the one record. This is the safe trade for an
-  edge log (contiguous flash failure, tiny records): it guarantees the recovered
-  prefix is genuinely a prefix of the durable order, with no invented frame
-  boundary able to resurrect dropped bytes. The cost (losing the segment tail past
-  the first bad frame) is bounded and reported (I3) and quarantined for forensics.
+  magic is necessary but not sufficient: the header CRC still rejects it, and recovery
+  comes to the end of this record from behind.
 - **No scan window, no poison set.** With no forward scan there is no O(window)
   cost to cap and no per-read re-scan to memoize, so the 8 MiB window and the
   poison-set memoization have no implementation to attach to. They are recorded
   here as superseded, not deferred.
 
-The net effect: where the draft would skip one record and resume on the next
-valid frame, IronBus ends the valid prefix at the first bad frame. The decision
-table (section 2) is exhaustive over this model; there is no "resync" action in
-it because there is no resync in the code. The way past a damaged record in a
-finished segment (sections 3.5 and 3.6) is not one either: it only goes to places
-that an intact header, the length at the end of a record, or the end of the file
-point to.
+Earlier versions did not go on at all: recovery dropped `[bad_frame, EOF)` of the active
+segment whole. That kept the recovered records a prefix of the durable order, but one
+flipped bit cost every message behind it in that segment, up to 64 MiB of them, although
+they were intact and their producers had been told that they are safe. New messages then
+got the same offsets again.
 
 ---
 
@@ -602,9 +654,9 @@ overlap resolution, the before-vs-after identical-recovery gate, and the fail-cl
   (section 1.4) are the I1 / I3 invariants in [INVARIANTS.md](INVARIANTS.md) and
   the loss schema in
   [the `ironbus.loss-report.v1` schema](schemas/loss-report.v1.md).
-- The longest-valid-prefix-on-power-loss guarantee (section 1.3) is the recovery
-  half of the I2 ack-implies-durable contract in [DURABILITY.md](DURABILITY.md).
-- The active-segment roll-forward and truncate-and-resume (section 3.3) are the
+- The guarantee that a power loss only costs the unfinished end (section 1.3) is the
+  recovery half of the I2 ack-implies-durable contract in [DURABILITY.md](DURABILITY.md).
+- The newest-segment roll-forward and truncate-and-resume (section 3.3) are the
   recovery entries of the WAL file lifecycle in [WAL.md](WAL.md).
 - The frozen, never-recycled `segment_id` rule that makes a recycled-frame
   sequence mismatch a hard error (row 15) is the compatibility rule in
@@ -614,12 +666,12 @@ overlap resolution, the before-vs-after identical-recovery gate, and the fail-cl
 
 | Draft expectation | Shipped reality | Where |
 |---|---|---|
-| Byte-by-byte two-record resync after a corrupt record, then resume | Stop at first bad frame; drop `[bad, EOF)` whole, no resume | Section 5, `planted_false_magic_mid_log_is_rejected_at_the_checksum` |
+| Byte-by-byte two-record resync after a corrupt record, then resume | No search. Resume only where an intact header or the length at the end of a record leads to, and otherwise drop everything from the bad frame on | Sections 3.1 and 5, `planted_false_magic_mid_log_is_rejected_at_the_checksum` |
 | 8 MiB scan window + poison-set memoization | Not implemented; no forward scan exists to bound or memoize | Section 5 |
 | Three recovery modes (resync / strict / salvage) via #14 | One safe behavior, which already covers the safe half of `strict`; the only choice is what to do about damage in finished segments | Sections 3.6 and 4 |
 | Corrupt active-segment header: quarantine and open a fresh new-id segment | Fail `Log::open` closed with a typed error; no automatic fresh-segment repair | Section 3.4 |
-| Zero-fill / 0xFF to EOF always a torn tail | A full-header-spanning zero region is `CorruptRecordHeader`; only a sub-header sliver is `TornTail` | Row 6, `all_zeros_record_region` |
-| `SequenceGap` reason emitted for an out-of-order frame | An out-of-order frame in the active segment is the hard `RecoveredSequenceMismatch` error; `SequenceGap` is only produced for a finished one | Rows 15 and 18, `loss.rs` frozen vocabulary |
+| Zero-fill / 0xFF to EOF always a torn tail | Zeros to EOF are unwritten space and no loss at all; zeros or 0xFF where a record should start, with something else behind them, are `CorruptRecordHeader` | Rows 5 and 6, `all_zeros_record_region` |
+| `SequenceGap` reason emitted for an out-of-order frame | Only if a certain place follows. If not, an out-of-order frame in the newest segment is the hard `RecoveredSequenceMismatch` error | Rows 15 and 18, `loss.rs` frozen vocabulary |
 
 No contradiction with the merged code was found that is left unresolved: every
 divergence above is a case where the shipped code is SAFER or simpler than the
@@ -665,8 +717,8 @@ every byte.
   section 1.1). The report covers all other logs then too. Damaged records that were given
   up earlier are only a note, and so is a damaged footer that costs nothing.
   `--json` emits a single `ironbus.cli.verify.v1` object with the
-  segment `events` (log + segment id + byte span + reason + `data_loss`, and the offsets if
-  the segment is finished), the logs that are `unreadable`, `given_up_records`,
+  segment `events` (log + segment id + byte span + reason + `data_loss`, and the offsets,
+  except for a tail that is cut off), the logs that are `unreadable`, `given_up_records`,
   `damaged_footers`, `start_refused`, the `cursors`
   array, `dlq_records`, `quarantine_bytes`, `layout_version`, and the `exit_code`.
 
@@ -681,10 +733,11 @@ every byte.
   1. **QUARANTINES (copy-then-drop, NEVER delete)** each corrupt span to the capped
      `quarantine/` store BEFORE truncating it (section 3.2). The forensic bytes
      survive; nothing is ever deleted.
-  2. **Truncates to the longest valid prefix** exactly as recovery does (section
-     1.3), preserving every committed record and the data dir's uid/gid/mode.
-  3. **Gives up the damaged records of finished segments** and keeps all others, as a
-     start with `--damaged-segments accept` does (section 3.6). The broker starts
+  2. **Cuts off the unfinished end** exactly as recovery does (section
+     1.3), preserving every intact record in front of it and the data dir's uid/gid/mode.
+  3. **Gives up the damaged records** and keeps all others: those in the newest segment
+     as every start does, and those in finished segments as a start with
+     `--damaged-segments accept` does (section 3.6). The broker starts
      without that setting afterwards. If there is an intact copy of the segment, restore
      that instead.
   It NEVER makes the data less recoverable than the broker's own next-start recovery
@@ -738,7 +791,7 @@ the CLI and the metric together.
 
 ### 8.4 The runbook: a segment went bad
 
-The runbook is the same whether the segment is the active one, the newest of its log,
+The runbook is the same whether the segment is the newest one of its log,
 which the broker repairs by itself at the next start, or an older one, which keeps it from
 starting (section 3.6).
 
@@ -752,9 +805,9 @@ starting (section 3.6).
 3. **`ironbus repair --data-dir <dir>`** (no flags) — review the read-only PLAN: what
    `--apply` WOULD quarantine and truncate, changing nothing.
 4. **`ironbus repair --data-dir <dir> --apply --force`** — perform the bounded,
-   reported repair: quarantine the corrupt span (copy-then-drop, forensics
-   preserved), truncate the active segment to the longest valid prefix (committed data
-   preserved), and give up the damaged records of older ones.
+   reported repair: quarantine the corrupt span (as a copy, forensics
+   preserved), cut off the unfinished end of the newest segment, and give up the damaged
+   records (all others are preserved).
 5. **`ironbus verify --data-dir <dir>`** — confirm the dir is now clean.
 6. **Restart the broker.** Its `Engine::open` recovery is a no-op on the
    already-repaired dir (an empty loss report), and `ironbus_recovery_runs_total{outcome="clean"}`
@@ -905,7 +958,7 @@ steps, designed so the real append is exactly-once across a crash:
 - **B** — append + fsync the COMMITTED op-marker (the COMMIT POINT, carrying the
   real offset).
 
-The crash windows map onto the longest-valid-prefix model of sections 1–3:
+The crash windows map onto the recovery model of sections 1 to 3:
 
 | Crash window | On reopen | Outcome |
 |---|---|---|

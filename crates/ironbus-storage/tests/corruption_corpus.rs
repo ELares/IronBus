@@ -6,10 +6,11 @@
 //! fixtures, one per taxonomy entry, plus a single-bit-flip sweep proptest. Each case builds a
 //! known-good segment, applies one precise mutation, then drives the real recovery path
 //! ([`Log::open`], or [`SegmentReader::scan_recovery`] where the case is sub-log) and asserts a
-//! CONCRETE outcome: the recovered prefix length, the emitted [`ReasonCode`] / [`LossEvent`], the
+//! CONCRETE outcome: which records are recovered, the emitted [`ReasonCode`] / [`LossEvent`], the
 //! truncation offset, that the loss stays within the bounded-loss caps, and that recovery NEVER
 //! panics and NEVER reads past the durable head (the I2 "recovery equals a valid prefix"
-//! invariant, asserted through the shared `invariants` checkers).
+//! invariant, asserted through the shared `invariants` checkers). A torn tail ends the prefix. A
+//! damaged record does not: it costs only itself.
 //!
 //! Taxonomy covered (one named test each unless noted):
 //! - a torn record tail: partial header, partial body, partial trailer;
@@ -46,11 +47,14 @@ use ironbus_core::format::{
 };
 use ironbus_core::segment::{SegmentFooter, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
+use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
-use ironbus_storage::invariants::{check_bounded_loss, check_longest_valid_prefix};
+use ironbus_storage::invariants::{
+    check_bounded_loss, check_longest_valid_prefix, check_only_damage_is_missing, read_intact,
+};
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{Append, Log, LogConfig};
-use ironbus_storage::loss::{LossReport, ReasonCode};
+use ironbus_storage::loss::{LossEvent, LossReport, ReasonCode};
 use ironbus_storage::naming::segment_file_name;
 use ironbus_storage::segment::{SegmentWriter, StorageError};
 
@@ -152,9 +156,11 @@ fn add_segment(fs: &InMemoryFs, name: &str, bytes: &[u8]) {
 }
 
 /// The recovery outcome the corpus asserts against: the recovered records (read back from offset
-/// 0), the durable head, the structured loss report, and the recovered byte length of segment 0.
+/// 0), the damaged ones, the durable head, the structured loss report, and the recovered byte length
+/// of segment 0.
 struct Recovered {
     records: Vec<ironbus_storage::segment::OwnedRecord>,
+    damaged: Vec<DamagedRange>,
     flushed: u64,
     loss: LossReport,
     /// The live (recovered) byte length of segment 0 after recovery truncated any torn tail.
@@ -167,7 +173,8 @@ struct Recovered {
 fn recover_ok(fs: InMemoryFs) -> Recovered {
     let log = Log::open(fs, ManualClock::new(), big_config()).unwrap();
     let flushed = log.flushed_offset().get();
-    let records = log.read_from(Offset::ZERO, usize::MAX).unwrap();
+    let records = read_intact(&log).unwrap();
+    let damaged = log.damaged();
     let loss = log.loss_report().clone();
     let seg0_len = log
         .filesystem()
@@ -177,6 +184,7 @@ fn recover_ok(fs: InMemoryFs) -> Recovered {
         .unwrap();
     Recovered {
         records,
+        damaged,
         flushed,
         loss,
         seg0_len,
@@ -202,15 +210,44 @@ fn assert_valid_prefix(rec: &Recovered, expected_len: u64) {
         assert_eq!(record.seq, Seq::new(i));
         assert_eq!(record.payload, payload(i), "survived payload is intact");
     }
-    // I3: the loss recovery reported is within the per-event and global caps. Use the same caps
-    // recovery itself enforces (one segment or 64 MiB, floored so a single torn-tail event on a
-    // tiny log is always in bounds), so a case that slipped past the caps would fail here too.
+    assert_loss_within_caps(rec);
+}
+
+/// I3: the loss recovery reported is within the per-event and global caps. These are the same caps
+/// recovery itself enforces (one segment or 64 MiB, floored so a single torn-tail event on a
+/// tiny log is always in bounds), so a case that slipped past the caps would fail here too.
+fn assert_loss_within_caps(rec: &Recovered) {
     let durable_bytes: u64 = rec.records.len() as u64 * FRAME_LEN as u64;
     let per_event_cap = big_config()
         .max_segment_bytes
         .min(LossReport::PER_EVENT_BYTE_CAP);
     let global_cap = LossReport::global_loss_cap_bytes(durable_bytes).max(per_event_cap);
     check_bounded_loss(&rec.loss, per_event_cap, global_cap).expect("I3: loss within caps");
+}
+
+/// Asserts that recovery gave up the record `lost` and nothing else of the `n` records in segment 0:
+/// all others are there, also the ones behind it, and no offset is used a second time. The loss report has the
+/// bytes of that record, with the given reason. The segment is finished behind its last record, so that
+/// nothing more is written to it.
+fn assert_only_lost(rec: &Recovered, lost: u64, n: u64, reason: ReasonCode) {
+    assert_eq!(rec.flushed, n, "the durable head stays where it was");
+    check_only_damage_is_missing(&rec.records, &rec.damaged, n).expect("I2");
+    assert_eq!(rec.damaged.len(), 1);
+    assert_eq!((rec.damaged[0].from, rec.damaged[0].to), (lost, lost + 1));
+    for record in &rec.records {
+        assert_eq!(record.payload, payload(record.offset.get()));
+    }
+    assert_loss_within_caps(rec);
+    assert_eq!(rec.loss.events.len(), 1, "exactly one loss event");
+    let event = rec.loss.events[0];
+    let bytes = (event.byte_offset_start, event.byte_offset_end);
+    let expected = (frame_start(lost) as u64, frame_start(lost + 1) as u64);
+    assert_eq!(bytes, expected, "the bytes of the damaged record");
+    assert_eq!(event.bytes_skipped, FRAME_LEN as u64);
+    assert_eq!(event.records_lost_estimate, 1);
+    assert_eq!(event.segment_id, 0);
+    assert_eq!(event.reason_code, reason, "the emitted reason code");
+    assert_eq!(rec.seg0_len, (frame_start(n) + SEGMENT_FOOTER_LEN) as u64);
 }
 
 /// Asserts the loss report holds exactly one event, with the given reason, span, and that
@@ -322,39 +359,50 @@ fn torn_tail_partial_record_trailer() {
 
 #[test]
 fn flipped_record_header_crc() {
-    // A bit flipped inside the last record's CRC-protected header range fails the header CRC, so
-    // the frame and everything after it is abandoned: a CorruptRecordHeader at that frame.
+    // A bit flipped inside a record's CRC-protected header range fails the header CRC: a
+    // CorruptRecordHeader at that frame. Where the records after it are is told by the length at
+    // the end of each of them, and by its own if it is the last one.
+    let n = 5u64;
+    let good = good_unsealed_segment(n);
+    for lost in 0..n {
+        let mut bytes = good.clone();
+        // The seq field at frame offset SEQ is inside the header CRC range [0, 32).
+        bytes[frame_start(lost) + header_offsets::SEQ] ^= 0x01;
+        let rec = recover_ok(disk_with_segment0(&bytes));
+        assert_only_lost(&rec, lost, n, ReasonCode::CorruptRecordHeader);
+    }
+}
+
+#[test]
+fn flipped_record_body_crc() {
+    // A bit flipped in a record's body (the first byte of its payload) passes the header CRC but
+    // fails the body CRC: a CorruptRecordBody at that frame, distinct from a header corruption. The
+    // header tells where the next record is.
+    let n = 5u64;
+    let good = good_unsealed_segment(n);
+    for lost in 0..n {
+        let mut bytes = good.clone();
+        bytes[frame_start(lost) + RECORD_HEADER_LEN] ^= 0x01;
+        let rec = recover_ok(disk_with_segment0(&bytes));
+        assert_only_lost(&rec, lost, n, ReasonCode::CorruptRecordBody);
+    }
+}
+
+#[test]
+fn damage_that_hides_where_the_last_record_ended_cuts_it_off() {
+    // The header of the last record and the length at its end are both damaged. Nothing tells where it
+    // ended, or whether it was the only one, so its bytes are cut off, and reported.
     let n = 5u64;
     let good = good_unsealed_segment(n);
     let last_start = frame_start(n - 1);
     let mut bytes = good.clone();
-    // The seq field at frame offset SEQ is inside the header CRC range [0, 32).
     bytes[last_start + header_offsets::SEQ] ^= 0x01;
+    bytes[good.len() - 4] ^= 0x01;
     let rec = recover_ok(disk_with_segment0(&bytes));
     assert_valid_prefix(&rec, n - 1);
     assert_single_loss(
         &rec,
         ReasonCode::CorruptRecordHeader,
-        last_start as u64,
-        good.len() as u64,
-        &bytes,
-    );
-}
-
-#[test]
-fn flipped_record_body_crc() {
-    // A bit flipped in the last record's body (its single payload byte) passes the header CRC but
-    // fails the body CRC: a CorruptRecordBody at that frame, distinct from a header corruption.
-    let n = 5u64;
-    let good = good_unsealed_segment(n);
-    let last_start = frame_start(n - 1);
-    let mut bytes = good.clone();
-    bytes[last_start + RECORD_HEADER_LEN] ^= 0x01;
-    let rec = recover_ok(disk_with_segment0(&bytes));
-    assert_valid_prefix(&rec, n - 1);
-    assert_single_loss(
-        &rec,
-        ReasonCode::CorruptRecordBody,
         last_start as u64,
         good.len() as u64,
         &bytes,
@@ -367,7 +415,7 @@ fn flipped_record_body_crc() {
 fn flipped_xxh3_field_on_over_threshold_record() {
     // An over-threshold record (stored body >= XXH3_PAYLOAD_THRESHOLD) carries the second xxh3-64
     // field before the trailer. A flip there passes CRC32C but fails the xxh3 check, so decode
-    // rejects the frame: recovery stops at it and reports a CorruptRecordBody (the body / its
+    // rejects the frame: recovery gives it up and reports a CorruptRecordBody (the body / its
     // checksum is corrupt). The first, small record survives.
     let big = vec![0xa5u8; XXH3_PAYLOAD_THRESHOLD as usize + 16];
     let fs = InMemoryFs::new();
@@ -408,18 +456,19 @@ fn flipped_xxh3_field_on_over_threshold_record() {
     bytes[xxh3_at] ^= 0xff;
 
     let rec = recover_ok(disk_with_segment0(&bytes));
-    // Only the first (small) record survives; the big record is dropped at its frame start.
+    // Only the first (small) record survives. The big one keeps its offset.
     assert_eq!(rec.records.len(), 1, "only the small first record survives");
-    assert_eq!(rec.flushed, 1);
-    check_longest_valid_prefix(&rec.records).unwrap();
+    assert_eq!(rec.flushed, 2);
+    check_only_damage_is_missing(&rec.records, &rec.damaged, 2).unwrap();
     assert_eq!(rec.records[0].payload, payload(0));
-    assert_single_loss(
-        &rec,
-        ReasonCode::CorruptRecordBody,
+    let expected = LossEvent::span(
+        0,
         big_frame_start,
         good.len() as u64,
-        &bytes,
+        1,
+        ReasonCode::CorruptRecordBody,
     );
+    assert_eq!(rec.loss.events, [expected]);
 }
 
 // === Bad record magic / unsupported record version ===========================================
@@ -427,21 +476,12 @@ fn flipped_xxh3_field_on_over_threshold_record() {
 #[test]
 fn bad_record_magic() {
     // The last record's magic is clobbered. decoded_len rejects it before the CRC, so recovery
-    // treats it as a corrupt header and stops at that frame.
+    // treats it as a corrupt header.
     let n = 5u64;
-    let good = good_unsealed_segment(n);
-    let last_start = frame_start(n - 1);
-    let mut bytes = good.clone();
-    bytes[last_start + header_offsets::MAGIC] ^= 0xff;
+    let mut bytes = good_unsealed_segment(n);
+    bytes[frame_start(n - 1) + header_offsets::MAGIC] ^= 0xff;
     let rec = recover_ok(disk_with_segment0(&bytes));
-    assert_valid_prefix(&rec, n - 1);
-    assert_single_loss(
-        &rec,
-        ReasonCode::CorruptRecordHeader,
-        last_start as u64,
-        good.len() as u64,
-        &bytes,
-    );
+    assert_only_lost(&rec, n - 1, n, ReasonCode::CorruptRecordHeader);
 }
 
 #[test]
@@ -449,19 +489,10 @@ fn unsupported_record_version() {
     // The last record's version byte is bumped to an unsupported value. A v1 reader refuses it
     // (UnsupportedVersion), which recovery classifies as a corrupt header at that frame.
     let n = 5u64;
-    let good = good_unsealed_segment(n);
-    let last_start = frame_start(n - 1);
-    let mut bytes = good.clone();
-    bytes[last_start + header_offsets::VERSION] = 0xff;
+    let mut bytes = good_unsealed_segment(n);
+    bytes[frame_start(n - 1) + header_offsets::VERSION] = 0xff;
     let rec = recover_ok(disk_with_segment0(&bytes));
-    assert_valid_prefix(&rec, n - 1);
-    assert_single_loss(
-        &rec,
-        ReasonCode::CorruptRecordHeader,
-        last_start as u64,
-        good.len() as u64,
-        &bytes,
-    );
+    assert_only_lost(&rec, n - 1, n, ReasonCode::CorruptRecordHeader);
 }
 
 // === Planted false magic mid-log =============================================================
@@ -470,10 +501,9 @@ fn unsupported_record_version() {
 fn planted_false_magic_mid_log_is_rejected_at_the_checksum() {
     // #59 false-magic case: fabricate a record magic (the real RECORD_MAGIC, 0x4942) mid-stream,
     // inside a MIDDLE record's body, so a naive resync could be tempted to treat the planted bytes
-    // as a fresh frame start. Recovery must NOT resync onto the planted magic: it validates the
-    // longest valid prefix and stops at the FIRST frame that fails its checksum (the now-corrupt
-    // middle record), dropping the exact span from that frame to EOF. The planted magic deeper in
-    // the file is never reached, so a fabricated frame boundary can never resurrect dropped bytes.
+    // as a fresh frame start. Recovery must NOT resync onto the planted magic: the frame fails its
+    // checksum, and recovery goes on where its intact header says that it ends. It never looks at
+    // the bytes in between, so a fabricated frame boundary can never resurrect dropped bytes.
     let n = 5u64;
     let good = good_unsealed_segment(n);
     // Target the middle record (index 2): two clean records precede it, two follow.
@@ -488,16 +518,7 @@ fn planted_false_magic_mid_log_is_rejected_at_the_checksum() {
         .copy_from_slice(&ironbus_core::format::RECORD_MAGIC.to_le_bytes());
     bytes[plant_at + 2] = 1; // a plausible (supported) record version byte
     let rec = recover_ok(disk_with_segment0(&bytes));
-    // Only the two clean records before the planted frame survive; everything from the planted
-    // (now corrupt-bodied) frame to EOF is dropped as ONE event, never partially resynced.
-    assert_valid_prefix(&rec, mid);
-    assert_single_loss(
-        &rec,
-        ReasonCode::CorruptRecordBody,
-        mid_start as u64,
-        good.len() as u64,
-        &bytes,
-    );
+    assert_only_lost(&rec, mid, n, ReasonCode::CorruptRecordBody);
 }
 
 #[test]
@@ -505,8 +526,8 @@ fn planted_false_magic_in_a_header_is_rejected_at_the_header_crc() {
     // The header variant of the false-magic case: the middle record keeps its real (valid) magic
     // and a supported version, so it LOOKS like a legitimate frame start, but a byte inside its
     // CRC-protected header range is altered without recomputing the header CRC. decoded_len rejects
-    // it at the header checksum (a valid magic is necessary but not sufficient), so recovery skips
-    // the exact span from that frame to EOF rather than trusting the plausible-looking magic.
+    // it at the header checksum (a valid magic is necessary but not sufficient), so recovery does not
+    // trust the length in it either, but comes to the end of this record from behind.
     let n = 5u64;
     let good = good_unsealed_segment(n);
     let mid = 2u64;
@@ -516,14 +537,7 @@ fn planted_false_magic_in_a_header_is_rejected_at_the_header_crc() {
     // [0, 32) header range) so the magic still scans but the header CRC fails.
     bytes[mid_start + header_offsets::SEQ] ^= 0x80;
     let rec = recover_ok(disk_with_segment0(&bytes));
-    assert_valid_prefix(&rec, mid);
-    assert_single_loss(
-        &rec,
-        ReasonCode::CorruptRecordHeader,
-        mid_start as u64,
-        good.len() as u64,
-        &bytes,
-    );
+    assert_only_lost(&rec, mid, n, ReasonCode::CorruptRecordHeader);
 }
 
 // === Segment-header corruption: version, checksum_algo, truncation ===========================
@@ -868,39 +882,40 @@ fn all_zeros_whole_segment_fails_closed() {
 
 use proptest::prelude::*;
 
-/// The shared per-flip oracle (the I2 "recovery equals a valid prefix" invariant): given the
-/// bytes of a corrupted segment 0 whose KNOWN-GOOD original held `n` records, assert recovery is
-/// a typed result, never a panic or an OOB read, and that a SUCCESSFUL recovery is always a valid
-/// prefix of the original (never longer than `n`, intact payloads, loss within the caps). Returns
-/// `Err(String)` describing the first violation so both the exhaustive sweep and the proptest can
-/// report it. Reaching this function at all (no unwind through `Log::open`) already proves the
-/// no-panic invariant.
-fn recovery_is_valid_prefix_or_clean_error(bytes: &[u8], n: u64) -> Result<(), String> {
-    let Ok(log) = Log::open(disk_with_segment0(bytes), ManualClock::new(), big_config()) else {
-        // A typed fail-closed error is an acceptable outcome (a damaged segment header or a
-        // structural chain / sequence error). The point is that it did not panic.
-        return Ok(());
+/// The shared per-flip oracle: given the bytes of a corrupted segment 0 whose KNOWN-GOOD original held
+/// `n` records, and which differs from it at the byte `flipped`, assert recovery is a typed result,
+/// never a panic or an OOB read, and that it costs exactly the record with that byte (I2, with loss
+/// within the caps, I3). Returns `Err(String)` describing the first violation so both the exhaustive
+/// sweep and the proptest can report it. Reaching this function at all (no unwind through `Log::open`)
+/// already proves the no-panic invariant.
+fn recovery_loses_only_the_flipped_record(
+    bytes: &[u8],
+    flipped: usize,
+    n: u64,
+) -> Result<(), String> {
+    let log = match Log::open(disk_with_segment0(bytes), ManualClock::new(), big_config()) {
+        Ok(log) => log,
+        // Without its header, a segment cannot be read. The point is that it did not panic.
+        Err(_) if flipped < SEGMENT_HEADER_LEN => return Ok(()),
+        Err(e) => return Err(e.to_string()),
     };
-    let records = log
-        .read_from(Offset::ZERO, usize::MAX)
-        .map_err(|e| format!("read_from failed: {e}"))?;
-    if records.len() as u64 > n {
-        return Err(format!(
-            "recovered {} records, more than the original {n}",
-            records.len()
-        ));
+    let head = log.flushed_offset().get();
+    if head != n {
+        return Err(format!("the log ends at {head}, not at {n}"));
     }
-    // I2: a contiguous valid prefix from offset 0.
-    check_longest_valid_prefix(&records).map_err(|v| v.to_string())?;
-    for (i, record) in records.iter().enumerate() {
-        let i = u64::try_from(i).map_err(|e| e.to_string())?;
-        if record.offset != Offset::new(i) || record.seq != Seq::new(i) {
-            return Err(format!("record {i} broke the prefix"));
-        }
+    let lost = ((flipped - SEGMENT_HEADER_LEN) / FRAME_LEN) as u64;
+    let damaged = log.damaged();
+    if damaged.len() != 1 || (damaged[0].from, damaged[0].to) != (lost, lost + 1) {
+        return Err(format!("{damaged:?} are damaged, not {lost}"));
+    }
+    let records = read_intact(&log).map_err(|e| e.to_string())?;
+    check_only_damage_is_missing(&records, &damaged, head).map_err(|v| v.to_string())?;
+    for record in &records {
         // A survived record's payload is the original: a checksum that wrongly accepted a corrupt
         // record (or a recovery that read past the torn tail) would surface here as a mismatch.
-        if record.payload != payload(i) {
-            return Err(format!("record {i} payload was corrupted but accepted"));
+        let offset = record.offset.get();
+        if record.payload != payload(offset) {
+            return Err(format!("record {offset} was corrupted but accepted"));
         }
     }
     // I3: whatever recovery dropped is within the bounded-loss caps.
@@ -917,8 +932,8 @@ fn recovery_is_valid_prefix_or_clean_error(bytes: &[u8], n: u64) -> Result<(), S
 fn single_bit_flip_sweep_over_every_offset_never_panics() {
     // The worst-case EXHAUSTIVE sweep: flip EVERY single bit of a known-good segment, one at a
     // time, across every byte and every bit, and assert recovery is ALWAYS a typed result, never
-    // a panic or an out-of-bounds read, and that a successful recovery is ALWAYS a valid prefix of
-    // the original (the I2 "recovery equals a valid prefix" invariant). This is the deterministic
+    // a panic or an out-of-bounds read, and that it ALWAYS costs the record with the flipped bit
+    // and no other (I2). This is the deterministic
     // "every offset" guarantee the proptest below samples: any crash a fuzz target would find that
     // this catches becomes a permanent regression. A 5-record segment is a few hundred bytes, so
     // the full (byte * 8 bit) sweep stays fast at PR time.
@@ -928,7 +943,7 @@ fn single_bit_flip_sweep_over_every_offset_never_panics() {
         for bit in 0u8..8 {
             let mut bytes = good.clone();
             bytes[pos] ^= 1u8 << bit;
-            if let Err(why) = recovery_is_valid_prefix_or_clean_error(&bytes, n) {
+            if let Err(why) = recovery_loses_only_the_flipped_record(&bytes, pos, n) {
                 panic!("bit {bit} of byte {pos} broke recovery: {why}");
             }
         }
@@ -940,7 +955,7 @@ proptest! {
     // future regression that only a deeper sweep (the nightly PROPTEST_CASES bump) exposes still
     // shrinks to a minimal (byte, bit) reproducer. It asserts the same I2 / I3 oracle.
     #[test]
-    fn single_bit_flip_sweep_is_a_valid_prefix_or_clean_error(
+    fn single_bit_flip_sweep_loses_only_the_flipped_record(
         byte_idx in any::<prop::sample::Index>(),
         bit in 0u8..8,
     ) {
@@ -949,7 +964,7 @@ proptest! {
         let pos = byte_idx.index(good.len());
         let mut bytes = good.clone();
         bytes[pos] ^= 1u8 << bit;
-        recovery_is_valid_prefix_or_clean_error(&bytes, n)
+        recovery_loses_only_the_flipped_record(&bytes, pos, n)
             .map_err(TestCaseError::fail)?;
     }
 }

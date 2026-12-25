@@ -4,7 +4,8 @@
 //! These make the resilience claims falsifiable: at every durability boundary, after a
 //! power loss or after tail/arbitrary corruption, recovery must yield a consistent,
 //! monotonic prefix with no acknowledged record lost and bounded, valid loss, and it
-//! must never panic or hang. They run per-PR under `cargo test`.
+//! must never panic or hang. A record whose bytes were damaged after it was acknowledged is
+//! lost, but only that one. They run per-PR under `cargo test`.
 //!
 //! Crash classes covered here, over the in-memory disk model:
 //! - power loss before fsync (every unsynced write may vanish), at every op boundary;
@@ -12,7 +13,7 @@
 //! - tail corruption (the last record's bytes damaged);
 //! - mid-log rot and arbitrary single-byte corruption anywhere in the segment;
 //! - a reordered / partial unsynced tail (a hole punched into the unsynced region), where
-//!   recovery must truncate at the first gap and never lose a durable record below it;
+//!   recovery must report the records in the gap and never lose a durable record below it;
 //! - a power cut with page-cache reorder/drop of the unsynced tail (#164): only fsync'd bytes
 //!   are guaranteed durable, so a seeded strict prefix of the unsynced surplus survives and the
 //!   rest is dropped, and recovery must still yield a consistent monotonic prefix;
@@ -30,16 +31,17 @@
 //! `simulate_power_loss_reorder` disk model.
 
 use ironbus_core::clock::ManualClock;
-use ironbus_core::format::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN};
+use ironbus_core::format::{RECORD_HEADER_LEN, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::invariants::{
-    check_longest_valid_prefix, check_no_acked_loss, check_pure_recovery,
+    check_longest_valid_prefix, check_no_acked_loss, check_only_damage_is_missing,
+    check_pure_recovery, read_intact,
 };
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{Append, Log, LogConfig};
-use ironbus_storage::loss::ReasonCode;
+use ironbus_storage::loss::{LossEvent, ReasonCode};
 use ironbus_storage::naming::segment_file_name;
 use proptest::prelude::*;
 
@@ -129,6 +131,19 @@ fn assert_prefix<F: Filesystem>(log: &Log<F, ManualClock>, expected: u64) {
         assert_eq!(record.offset, Offset::new(i));
         assert_eq!(record.seq, Seq::new(i));
         assert_eq!(record.payload, payload(i));
+    }
+}
+
+/// Asserts that `log` has `n` records, of which `lost` is damaged and all others are intact.
+fn assert_only_lost<F: Filesystem>(log: &Log<F, ManualClock>, lost: u64, n: u64) {
+    assert_eq!(log.flushed_offset(), Offset::new(n));
+    let damaged = log.damaged();
+    assert_eq!(damaged.len(), 1);
+    assert_eq!((damaged[0].from, damaged[0].to), (lost, lost + 1));
+    let records = read_intact(log).unwrap();
+    check_only_damage_is_missing(&records, &damaged, n).unwrap();
+    for record in &records {
+        assert_eq!(record.payload, payload(record.offset.get()));
     }
 }
 
@@ -253,7 +268,8 @@ fn power_loss_at_every_boundary_with_rolling() {
 #[test]
 fn last_record_corruption_drops_only_that_record() {
     // Append and sync N records (all durable), then damage the last record's bytes.
-    // Recovery must drop exactly that record and keep the intact prefix.
+    // Recovery must give up exactly that record and keep the intact prefix. Its offset is not
+    // used again.
     let n = 6u64;
     let ops: Vec<Op> = (0..n).map(|_| Op::Append).chain([Op::Sync]).collect();
     let log = apply(InMemoryFs::new(), big_config(), &ops);
@@ -268,8 +284,7 @@ fn last_record_corruption_drops_only_that_record() {
     file.sync_data().unwrap();
 
     let log = Log::open(fs, ManualClock::new(), big_config()).unwrap();
-    assert_eq!(log.flushed_offset(), Offset::new(n - 1));
-    assert_prefix(&log, n - 1);
+    assert_only_lost(&log, n - 1, n);
 }
 
 #[test]
@@ -290,9 +305,9 @@ fn tail_truncation_drops_the_partial_record() {
     assert_prefix(&log, n - 1);
 }
 
-/// Flips the byte at `in_frame` bytes into record `k` of an n-record sealed segment,
-/// then asserts recovery stops exactly before record k (its prefix kept).
-fn assert_corruption_in_record_stops_before_it(n: u64, k: u64, in_frame: usize) {
+/// Flips the byte at `in_frame` bytes into record `k` of the `n` records of an unsealed segment,
+/// then asserts recovery loses record k and no other.
+fn assert_corruption_costs_only_that_record(n: u64, k: u64, in_frame: usize) {
     let ops: Vec<Op> = (0..n).map(|_| Op::Append).chain([Op::Sync]).collect();
     let log = apply(InMemoryFs::new(), big_config(), &ops);
     let fs = log.into_filesystem();
@@ -308,21 +323,20 @@ fn assert_corruption_in_record_stops_before_it(n: u64, k: u64, in_frame: usize) 
     file.sync_data().unwrap();
 
     let log = Log::open(fs, ManualClock::new(), big_config()).unwrap();
-    assert_eq!(log.flushed_offset(), Offset::new(k));
-    assert_prefix(&log, k);
+    assert_only_lost(&log, k, n);
 }
 
 #[test]
-fn mid_log_header_corruption_stops_at_the_first_bad_record() {
+fn mid_log_header_corruption_costs_only_that_record() {
     // A byte in record 3's frame header, exercising the record HEADER checksum.
-    assert_corruption_in_record_stops_before_it(8, 3, RECORD_HEADER_LEN / 2);
+    assert_corruption_costs_only_that_record(8, 3, RECORD_HEADER_LEN / 2);
 }
 
 #[test]
-fn mid_log_body_corruption_stops_at_the_first_bad_record() {
+fn mid_log_body_corruption_costs_only_that_record() {
     // A byte in record 3's payload, exercising the record BODY checksum (the header
     // checksum cannot see this byte, so it proves body-CRC verification runs).
-    assert_corruption_in_record_stops_before_it(8, 3, RECORD_HEADER_LEN + 1);
+    assert_corruption_costs_only_that_record(8, 3, RECORD_HEADER_LEN + 1);
 }
 
 #[test]
@@ -774,10 +788,10 @@ proptest! {
     }
 
     /// A single corrupted byte anywhere in the segment never panics or hangs: recovery
-    /// either fails cleanly (a damaged header) or returns a valid, monotonic prefix that
-    /// never reads past the corruption.
+    /// either fails cleanly (a damaged segment header) or loses the record with that byte and
+    /// no other.
     #[test]
-    fn arbitrary_byte_corruption_yields_a_valid_prefix_or_clean_error(
+    fn arbitrary_byte_corruption_loses_one_record_or_is_a_clean_error(
         n in 1u64..12,
         idx in any::<prop::sample::Index>(),
         xor in 1u8..=255,
@@ -794,20 +808,12 @@ proptest! {
         file.write_all_at(&bytes, 0).unwrap();
         file.sync_data().unwrap();
 
-        // A damaged header is a clean, reported error; otherwise a valid prefix of <= n.
-        if let Ok(log) = Log::open(fs, ManualClock::new(), big_config()) {
-            let records = log.read_from(Offset::ZERO, usize::MAX).unwrap();
-            prop_assert!(records.len() as u64 <= n);
-            for (i, record) in records.iter().enumerate() {
-                let i = u64::try_from(i).unwrap();
-                prop_assert_eq!(record.offset, Offset::new(i));
-                prop_assert_eq!(record.seq, Seq::new(i));
-                // Every SURVIVED record has intact bytes (the corruption fell in a record
-                // that was dropped, or in the segment header), so a checksum that wrongly
-                // accepted a corrupt record would surface here as a mismatched payload.
-                let expected = payload(i);
-                prop_assert_eq!(record.payload.as_ref(), expected.as_slice());
-            }
+        let opened = Log::open(fs, ManualClock::new(), big_config());
+        if let Some(in_records) = pos.checked_sub(SEGMENT_HEADER_LEN) {
+            let frame = (bytes.len() - SEGMENT_HEADER_LEN) / usize::try_from(n).unwrap();
+            assert_only_lost(&opened.unwrap(), (in_records / frame) as u64, n);
+        } else {
+            prop_assert!(opened.is_err());
         }
     }
 
@@ -815,11 +821,10 @@ proptest! {
     /// loss may persist only SOME of the unsynced tail bytes, leaving a hole (a later append
     /// landed while an earlier one did not). Model it by zeroing an arbitrary span strictly
     /// inside the unsynced region, with the durable prefix left intact. Recovery must lose no
-    /// acked record (I1: it recovers at least the durable prefix), must be a contiguous valid
-    /// run from offset 0 (I2: it stops at the hole and never reads past it), and every
-    /// survived record's payload is intact. The stronger guarantee over the all-or-nothing
-    /// power-loss gate above: a partial tail is not just dropped wholesale, it is truncated at
-    /// the first gap without ever losing a durable record below it.
+    /// acked record (I1: it recovers at least the durable prefix), every record that is missing
+    /// must be reported as damaged (I2), and every survived record's payload is intact. The
+    /// stronger guarantee over the all-or-nothing power-loss gate above: a partial tail is not
+    /// just dropped wholesale, the hole costs only the records in it.
     #[test]
     fn power_cut_with_a_holed_unsynced_tail_loses_no_acked_record(
         durable in 1u64..10,
@@ -869,24 +874,26 @@ proptest! {
         file.write_all_at(&bytes, 0).unwrap();
         file.sync_data().unwrap();
 
-        // Recover: the durable prefix survives, the holed tail truncates at the first gap.
+        // Recover: the durable prefix survives, and so does what is behind the hole. If the hole
+        // took the end of the last record, nothing tells whether that one was ever written to its
+        // end, and it is cut off.
         let log = Log::open(fs, ManualClock::new(), big_config()).unwrap();
         let recovered = log.flushed_offset().get();
-        prop_assert!(
-            recovered >= durable,
-            "a holed unsynced tail lost an acked record: recovered {recovered} < durable {durable}"
-        );
-        prop_assert!(recovered <= durable + unsynced);
-        let records = log.read_from(Offset::ZERO, usize::MAX).unwrap();
-        prop_assert_eq!(records.len() as u64, recovered);
-        check_longest_valid_prefix(&records).map_err(|v| TestCaseError::fail(v.to_string()))?;
+        let appended = durable + unsynced;
+        prop_assert!(recovered == appended || (recovered == appended - 1 && end + 8 >= current_len));
+        let damaged = log.damaged();
+        let frame = (current_len - SEGMENT_HEADER_LEN as u64) / appended;
+        let record_at = |byte: u64| (byte - SEGMENT_HEADER_LEN as u64) / frame;
+        for range in &damaged {
+            prop_assert!(record_at(start) <= range.from && range.to <= record_at(end - 1) + 1);
+        }
+        let records = read_intact(&log).unwrap();
+        check_only_damage_is_missing(&records, &damaged, recovered)
+            .map_err(|v| TestCaseError::fail(v.to_string()))?;
         let acked: Vec<u64> = (0..durable).collect();
         check_no_acked_loss(&records, &acked).map_err(|v| TestCaseError::fail(v.to_string()))?;
-        for (i, record) in records.iter().enumerate() {
-            let i = u64::try_from(i).unwrap();
-            prop_assert_eq!(record.offset, Offset::new(i));
-            prop_assert_eq!(record.seq, Seq::new(i));
-            let expected = payload(i);
+        for record in &records {
+            let expected = payload(record.offset.get());
             prop_assert_eq!(record.payload.as_ref(), expected.as_slice());
         }
     }
@@ -1190,10 +1197,10 @@ fn loss_bound_equals_the_discarded_suffix_after_a_torn_tail() {
 }
 
 #[test]
-fn loss_bound_equals_the_discarded_suffix_after_body_corruption() {
-    // The same loss-bound equality after a CORRUPT (not torn) tail: the last record's body byte is
-    // flipped, so recovery drops that record and everything after it, and the claimed loss bound
-    // must equal the actual discarded suffix (here the whole last record's frame).
+fn loss_bound_equals_the_damaged_record_after_body_corruption() {
+    // The loss bound of a CORRUPT (not torn) record: the last record's body byte is flipped, so
+    // recovery gives that record up, and the claimed loss must equal its frame. Nothing is cut off:
+    // its bytes stay where they are, and the segment is finished behind them.
     let n = 6u64;
     let ops: Vec<Op> = (0..n).map(|_| Op::Append).chain([Op::Sync]).collect();
     let log = apply(InMemoryFs::new(), big_config(), &ops);
@@ -1212,17 +1219,16 @@ fn loss_bound_equals_the_discarded_suffix_after_body_corruption() {
     file.sync_all().unwrap();
 
     let log = Log::open(fs.clone(), ManualClock::new(), big_config()).unwrap();
-    assert_eq!(log.flushed_offset(), Offset::new(n - 1));
-    assert_prefix(&log, n - 1);
-    assert_loss_bound_equals_discarded_suffix(&fs, 0, &bytes, &log);
+    assert_only_lost(&log, n - 1, n);
+    assert_eq!(log.recovered_truncated_bytes(), 0);
+    let end = bytes.len() as u64;
     // The corruption fell in the record body, so the body-CRC reason is reported (not torn-tail).
-    assert!(
-        log.loss_report()
-            .events
-            .iter()
-            .any(|e| e.reason_code == ReasonCode::CorruptRecordBody),
-        "a body-corruption loss is reported with the body-CRC reason"
-    );
+    let reason = ReasonCode::CorruptRecordBody;
+    let loss = LossEvent::span(0, end - frame as u64, end, 1, reason);
+    assert_eq!(log.loss_report().events, [loss]);
+    let kept = file.snapshot();
+    assert_eq!(kept.len(), bytes.len() + SEGMENT_FOOTER_LEN);
+    assert_eq!(kept[..bytes.len()], bytes);
 }
 
 // --- Gap 2: page-cache reorder/drop of the unsynced tail (only fsync'd bytes are durable) -------
@@ -1487,8 +1493,8 @@ fn a_power_loss_checksum_flip_corrupts_a_record_and_recovery_reports_it() {
     // The arming CHECKSUM-FLIP injector (#118) drives a power-loss test that the prior STATIC
     // bit-flip corpus could only model offline: we arm a one-shot flip at a byte inside the LAST
     // record's body, write+sync that record (so the corrupt-but-COMPLETE frame is durable on disk),
-    // then crash and reopen. Recovery must DETECT the body-checksum mismatch, stop the valid prefix
-    // BEFORE the corrupt record, and REPORT it as a `CorruptRecordBody` loss event. This proves the
+    // then crash and reopen. Recovery must DETECT the body-checksum mismatch, give up the
+    // corrupt record, and REPORT it as a `CorruptRecordBody` loss event. This proves the
     // injector genuinely corrupts and that recovery surfaces the loss rather than silently serving a
     // bad record.
     let durable = 5u64;
@@ -1521,25 +1527,21 @@ fn a_power_loss_checksum_flip_corrupts_a_record_and_recovery_reports_it() {
         "the flip fired on the corrupting record's write (no false pass)"
     );
 
-    // Crash and reopen: recovery walks the segment, decodes records, and stops at the corrupt frame.
+    // Crash and reopen: recovery walks the segment, decodes records, and finds the corrupt frame.
     let faultfs = log.into_filesystem();
     faultfs.inner().simulate_power_loss();
     let recovered = Log::open(faultfs, ManualClock::new(), big_config()).unwrap();
 
-    // The valid prefix is exactly the clean records; the corrupt record (and nothing after) is gone.
-    assert_eq!(
-        recovered.flushed_offset().get(),
-        clean_prefix,
-        "recovery stops the valid prefix before the corrupt record"
-    );
-    assert_prefix(&recovered, clean_prefix);
+    // The clean records are there; the corrupt record is not, and keeps its offset.
+    assert_only_lost(&recovered, clean_prefix, clean_prefix + 1);
 
     // Recovery REPORTS the corruption as a CorruptRecordBody loss event (a real data-loss reason, not
     // a torn tail), so the loss is never silent.
     let report = recovered.loss_report();
-    assert!(
-        report.records_lost_for(ReasonCode::CorruptRecordBody) >= 1,
-        "recovery must report at least one CorruptRecordBody record, got report {report:?}"
+    assert_eq!(
+        report.records_lost_for(ReasonCode::CorruptRecordBody),
+        1,
+        "recovery must report the CorruptRecordBody record, got report {report:?}"
     );
     assert!(
         report.bytes_skipped_for(ReasonCode::CorruptRecordBody) > 0,

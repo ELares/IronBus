@@ -257,7 +257,7 @@ segment); at-rest encryption (#780) uses the first 9 of them for `aead_suite` + 
 
 ### SegmentFooter (on-disk, 32 bytes)
 
-Written when a segment is sealed, and again when recovery gives up damaged records in it
+Written when a segment is sealed, and when recovery gives up damaged records in it
 ([RECOVERY.md section 3.6](RECOVERY.md#36-damage-in-a-finished-segment-when-the-broker-starts-1133)).
 Frozen offsets (`segment_footer_offsets`).
 

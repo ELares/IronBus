@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// Enough for two finished segments and an active one.
+/// Enough for two finished segments and the newest one, which has the last four.
 const RECORDS: u64 = 40;
 /// How long the broker of a test waits before it takes a message for lost.
 const VISIBILITY: Duration = Duration::from_millis(200);
@@ -74,6 +74,20 @@ fn damage(dir: &Path, record: u64) {
         }
     }
     panic!("no record {record} in {}", dir.display());
+}
+
+/// Damages the header of the last record of the log in `dir` and takes away its end, so that nothing tells how
+/// many records there were.
+fn cut_off(dir: &Path) {
+    let file = segments(dir).pop().unwrap();
+    let mut bytes = std::fs::read(&file).unwrap();
+    let text = text(RECORDS - 1);
+    let mut found = bytes.windows(text.len());
+    let payload = found.rposition(|bytes| bytes == text.as_bytes()).unwrap();
+    bytes.truncate(payload);
+    let record = bytes.windows(2).rposition(|bytes| bytes == [0x42, 0x49]);
+    bytes[record.unwrap() + 3] ^= 1;
+    std::fs::write(file, bytes).unwrap();
 }
 
 /// Every file below `dir` and what is in it.
@@ -234,16 +248,16 @@ fn what_a_broker_leaves_behind_is_clean() {
 fn every_log_is_checked_and_repaired() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    let lost = [
+    let damaged = [
         ("", vec![5, 6]),
         (ORDERS, vec![7]),
         ("streams/6f7264657273/dlq", vec![]),
-        ("txn", vec![3, 9]),
-        ("replicas/4", vec![0]),
+        ("txn", vec![3, 9, 37]),
+        ("replicas/4", vec![0, 37]),
     ];
-    for (log, lost) in &lost {
+    for (log, damaged) in &damaged {
         write_log(&dir.join(log));
-        for record in lost {
+        for record in damaged {
             damage(&dir.join(log), *record);
         }
     }
@@ -252,20 +266,24 @@ fn every_log_is_checked_and_repaired() {
     for command in ["verify", "scrub", "repair"] {
         let (code, human, _) = ironbus(command, dir);
         assert_eq!(code, 3, "{human}");
-        let what = "reason=corrupt_record_body data-loss offsets";
+        let what = "reason=corrupt_record_body data-loss";
+        let finished = "(in a finished segment)\n";
         assert_all_in(
             &human,
             &[
                 "15 segment(s)",
-                &format!("\n  segment 0 bytes [484, 652) {what} 5 to 6\n"),
+                &format!("\n  segment 0 bytes [484, 652) {what} offsets 5 to 6 {finished}"),
                 "\n  stream \"orders\" in streams/6f7264657273: segment 0 bytes [",
-                &format!("{what} 7 to 7\n"),
+                &format!("{what} offsets 7 to 7 {finished}"),
                 "\n  log in txn: segment 0 bytes [",
-                &format!("{what} 3 to 3\n"),
-                &format!("{what} 9 to 9\n"),
+                &format!("{what} offsets 3 to 3 {finished}"),
+                &format!("{what} offsets 9 to 9 {finished}"),
+                &format!("\n  log in txn: segment 2 bytes [148, 232) {what} offsets 37 to 37\n"),
                 "\n  log in replicas/4: segment 0 bytes [",
-                &format!("{what} 0 to 0\n"),
-                "the broker does not start while there are damaged records",
+                &format!("{what} offsets 0 to 0 {finished}"),
+                // A replica is cut off there, because the leader still has it all.
+                &format!("\n  log in replicas/4: segment 2 bytes [148, 397) {what}\n"),
+                "the broker does not start while there are damaged records in a finished segment",
             ],
         );
         let (code, json, _) = ironbus(&format!("{command} --json"), dir);
@@ -273,7 +291,7 @@ fn every_log_is_checked_and_repaired() {
         assert_all_in(
             &json,
             &[
-                "\"segments\":15,\"skipped_spans\":5,\"data_loss_spans\":5,",
+                "\"segments\":15,\"skipped_spans\":7,\"data_loss_spans\":7,",
                 "\"events\":[{\"segment\":0,\"start\":484,\"end\":652,\"reason\":\"corrupt_record_body\",\
                  \"data_loss\":true,\"first_offset\":5,\"last_offset\":6},{\"log\":\"replicas/4\",\"segment\":0,",
                 "{\"log\":\"streams/6f7264657273\",\"stream\":\"orders\",\"segment\":0,",
@@ -287,14 +305,20 @@ fn every_log_is_checked_and_repaired() {
 
     let (code, human, _) = ironbus("repair --apply --force", dir);
     assert_eq!(code, 3, "{human}");
-    assert_all_in(&human, &["offsets 5 to 6\n", "gave up the damaged records"]);
+    assert_all_in(&human, &["offsets 5 to 6 ", "gave up the damaged records"]);
     assert!(!human.contains("does not start"), "{human}");
 
     // Now the broker starts, and everything is as a start leaves it.
-    for (log, lost) in &lost {
+    for (log, damaged) in &damaged {
+        let replica = log.starts_with("replicas");
         let log = dir.join(log);
-        assert_eq!(open(&log).next_offset().get(), RECORDS);
-        assert_eq!(readable(&log), all_but(lost));
+        let mut lost = damaged.clone();
+        if replica {
+            lost.extend([38, 39]);
+        }
+        let end = if replica { 37 } else { RECORDS };
+        assert_eq!(open(&log).next_offset().get(), end);
+        assert_eq!(readable(&log), all_but(&lost));
     }
     let after = files(dir);
     for command in ["verify", "scrub", "repair", "repair --apply --force"] {
@@ -304,7 +328,7 @@ fn every_log_is_checked_and_repaired() {
             &human,
             &[
                 "is clean",
-                "note: 6 damaged record(s) were given up earlier",
+                "note: 7 damaged record(s) were given up earlier",
             ],
         );
         let (code, json, _) = ironbus(&format!("{command} --json"), dir);
@@ -313,12 +337,39 @@ fn every_log_is_checked_and_repaired() {
             &json,
             &[
                 "\"events\":[],",
-                "\"given_up_records\":6,",
+                "\"given_up_records\":7,",
                 "\"start_refused\":false,",
             ],
         );
     }
     assert_eq!(files(dir), after);
+}
+
+/// The broker gives up damaged records in the newest segment by itself, so nobody has to decide anything.
+#[test]
+fn damage_in_the_newest_segment_does_not_keep_the_broker_from_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    write_log(dir);
+    damage(dir, 37);
+    for command in ["verify", "scrub", "repair"] {
+        let (code, human, _) = ironbus(command, dir);
+        assert_eq!(code, 3, "{human}");
+        assert_all_in(&human, &["data-loss offsets 37 to 37\n"]);
+        assert!(!human.contains("does not start"), "{human}");
+        let (code, json, _) = ironbus(&format!("{command} --json"), dir);
+        assert_eq!(code, 3, "{json}");
+        assert_all_in(
+            &json,
+            &[
+                "\"first_offset\":37,\"last_offset\":37}",
+                "\"start_refused\":false,",
+            ],
+        );
+    }
+    assert_eq!(open(dir).next_offset().get(), RECORDS);
+    assert_eq!(readable(dir), all_but(&[37]));
+    assert_eq!(ironbus("verify", dir).0, 0);
 }
 
 #[test]
@@ -477,9 +528,10 @@ fn what_is_missing_is_said() {
     let dead_letters = dir.join("dlq");
     for log in [dir, &dead_letters] {
         write_log(log);
-        for record in [5, 6, 39] {
+        for record in [5, 6, 37] {
             damage(log, record);
         }
+        cut_off(log);
     }
 
     // It is missing before it is given up and after. The repair cuts the last one off.
@@ -488,24 +540,28 @@ fn what_is_missing_is_said() {
             let (code, human, _) = ironbus(command, dir);
             assert_eq!(code, 3, "{human}");
             let shown = human.lines().filter(|line| line.starts_with(name));
-            assert_eq!(shown.count(), 37, "{human}");
+            assert_eq!(shown.count(), 36, "{human}");
             assert_all_in(
                 &human,
-                &["note: 2 record(s) are damaged and were not shown\n  offsets 5 to 6 segment 0 bytes [484, 652) "],
+                &[
+                    "note: 3 record(s) are damaged and were not shown\n  offsets 5 to 6 segment 0 bytes [484, 652) ",
+                    "\n  offsets 37 to 37 segment 2 bytes [148, 232) ",
+                ],
             );
             let (code, json, _) = ironbus(&format!("{command} --json"), dir);
             assert_eq!(code, 3, "{json}");
-            assert_eq!(json.lines().count(), 38, "{json}");
+            assert_eq!(json.lines().count(), 37, "{json}");
             let (bytes, tail) = if repaired {
-                (168, "]}}")
+                (252, "]}}")
             } else {
-                (249, ",{\"segment\":2,\"start\":316,\"end\":397,")
+                (318, ",{\"segment\":2,\"start\":316,\"end\":382,")
             };
             assert_all_in(
                 json.lines().last().unwrap(),
                 &[
                     &format!("{{\"loss\":{{\"bytes\":{bytes},\"events\":[{{\"segment\":0,\"start\":484,\"end\":652,"),
-                    &format!("\"first_offset\":5,\"last_offset\":6}}{tail}"),
+                    "\"first_offset\":5,\"last_offset\":6},",
+                    &format!("\"first_offset\":37,\"last_offset\":37}}{tail}"),
                 ],
             );
         }
@@ -514,8 +570,8 @@ fn what_is_missing_is_said() {
         assert_all_in(
             &human,
             &[
-                "dlq: 37 dead-letter record(s)\n",
-                "note: 2 dead-letter record(s) are damaged and not counted",
+                "dlq: 36 dead-letter record(s)\n",
+                "note: 3 dead-letter record(s) are damaged and not counted",
             ],
         );
         let (code, json, _) = ironbus("dlq ls --json", dir);
@@ -523,13 +579,13 @@ fn what_is_missing_is_said() {
         assert_all_in(
             &json,
             &[
-                "\"records\":37,",
-                "\"damaged_records\":2,\"ok\":false,\"exit_code\":3}",
+                "\"records\":36,",
+                "\"damaged_records\":3,\"ok\":false,\"exit_code\":3}",
             ],
         );
         let (code, json, _) = ironbus("stream ls --json", dir);
         assert_eq!(code, 0, "{json}");
-        assert_all_in(&json, &["\"records\":37,\"has_loss\":true"]);
+        assert_all_in(&json, &["\"records\":36,\"has_loss\":true"]);
         if !repaired {
             assert_eq!(ironbus("repair --apply --force", dir).0, 3);
         }
@@ -574,7 +630,7 @@ fn a_loss_that_nobody_has_accepted_is_not_passed_on() {
         &human,
         &[
             "re-injected 38 of 38 DLQ record(s) onto the main log (0 already redriven)",
-            "note: 1 more DLQ record(s) are damaged and cannot be redriven",
+            "note: 2 more DLQ record(s) are damaged and cannot be redriven",
         ],
     );
     let (code, human, _) = ironbus("admin dlq-redrive", &data);
