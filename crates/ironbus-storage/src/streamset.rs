@@ -272,11 +272,15 @@ pub struct CommitOutcome {
 /// `F` is the backing filesystem and `C` the clock seam, exactly as for a single [`Log`]; the
 /// default stream and every named stream share the SAME `F` instance's directory tree and the same
 /// `C`, so they observe one consistent power-loss image.
+///
+/// The default stream is only part of the sets that [`StreamSet::open`] and its variants return. The engine
+/// has its own log for it and uses [`StreamSet::open_named`].
 pub struct StreamSet<F: Filesystem, C: Clock> {
-    /// Every open stream's log, keyed by id. The default stream `""` is ALWAYS present (it is the
-    /// root log, opened at construction); named streams are added by [`StreamSet::declare`] and
-    /// rediscovered at [`StreamSet::open`]. A `BTreeMap` keeps iteration deterministic (default
-    /// first) and the per-stream lookup O(log streams) — never O(records).
+    /// The data directory, which has the named streams under `streams/`.
+    root: F,
+    /// Every open stream's log, keyed by id. Named streams are added by [`StreamSet::declare`] and
+    /// rediscovered when the set is opened. A `BTreeMap` keeps iteration deterministic (default
+    /// first) and the per-stream lookup O(log streams), never O(records).
     streams: BTreeMap<StreamId, Log<F, C>>,
     /// The clock seam, cloned into each newly-declared stream's [`Log`] so a stream opened later in
     /// the process's life shares the same time source as the rest. Held so [`StreamSet::declare`] can
@@ -298,8 +302,8 @@ pub struct StreamSet<F: Filesystem, C: Clock> {
     /// and is never evicted). Kept in lockstep with the named entries of `streams`: [`StreamSet::open`]
     /// seeds it from the recovered named streams, [`StreamSet::declare`] pushes a newly-opened stream
     /// to the MRU end, [`StreamSet::touch`] promotes an accessed stream to the MRU end, and
-    /// [`StreamSet::close`] removes an evicted stream. So `lru.len() == self.len() - 1` (the open named
-    /// count) always. The engine reads [`StreamSet::lru_victim`] to pick the stream to evict when
+    /// [`StreamSet::close`] removes an evicted stream. So `lru.len()` is always the open named
+    /// count. The engine reads [`StreamSet::lru_victim`] to pick the stream to evict when
     /// opening one more would exceed the cap; the CAP itself is engine policy (an `EngineConfig` knob),
     /// so a bare `StreamSet` (cap unset) simply never evicts and this list is pure bookkeeping.
     lru: Vec<StreamId>,
@@ -352,20 +356,28 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         clock: C,
         config: LogConfig,
     ) -> Result<OpenedStreamSet<F, C>, StorageError> {
-        // The unfiltered open = every named stream on disk (`|_| true`), which is exactly the
-        // single-shard broker's set. Byte-for-byte the historical single-log/StreamSet open.
         Self::open_all(fs, clock, config, AtRestCrypto::default())
     }
 
-    /// Opens every named stream, or fails with the error of the first one that cannot be opened.
+    /// Opens the default stream and every named one, or fails with the error of the first one that cannot be
+    /// opened.
     fn open_all(
         fs: &F,
         clock: C,
         config: LogConfig,
         at_rest: AtRestCrypto,
     ) -> Result<OpenedStreamSet<F, C>, StorageError> {
-        let (opened, damaged) = Self::open_inner(fs, clock, config, at_rest, |_| true)?;
-        damaged.into_values().next().map_or(Ok(opened), Err)
+        // The DEFAULT stream "" is the ROOT log at the data-dir root. It comes first, because its open checks
+        // the layout marker (#670).
+        let log = Log::open_with_at_rest(fs.clone(), clock.clone(), config, at_rest.clone())?;
+        let ((mut set, mut recoveries), damaged) =
+            Self::open_named(fs, clock, config, at_rest, |_| true)?;
+        if let Some(error) = damaged.into_values().next() {
+            return Err(error);
+        }
+        recoveries.insert(StreamId::default_stream(), recovery_of(&log));
+        set.streams.insert(StreamId::default_stream(), log);
+        Ok((set, recoveries))
     }
 
     /// Opens (recovering, or creating fresh) the whole stream set with LIVE at-rest AEAD encryption
@@ -406,11 +418,11 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         Self::open_all(fs, clock, config, at_rest)
     }
 
-    /// Opens ONE APPEND SHARD's slice of the stream set (#811, C7 — the recovery partition): the
-    /// DEFAULT stream `""` root log PLUS only those NAMED streams under `streams/<hex(name)>/` for
-    /// which `should_open(name)` is `true`. A shard passes `|name| shard_of(name, K) == shard_index`,
+    /// Opens ONE APPEND SHARD's NAMED streams (#811, C7, the recovery partition): those under
+    /// `streams/<hex(name)>/` for which `should_open(name)` is `true`. A shard passes
+    /// `|name| shard_of(name, K) == shard_index`,
     /// so each shard recovers ONLY the named streams it owns, in parallel, with per-stream isolation
-    /// fully preserved — a torn segment in one shard's stream cannot touch a stream a sibling shard
+    /// fully preserved: a torn segment in one shard's stream cannot touch a stream a sibling shard
     /// owns. The union of every shard's `should_open` subset is the whole on-disk named set, so no
     /// stream is dropped and none is double-opened (`shard_of` is a total function into `0..K`).
     ///
@@ -422,40 +434,25 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
     ///
     /// ## Inert at K = 1
     /// With one append shard (the default and, until the owner-gated C8 flip, the only runtime mode)
-    /// the predicate is `|_| true` (shard 0 owns every stream), so this opens the FULL set exactly as
-    /// [`StreamSet::open_with_at_rest`] — byte-for-byte. The filter is applied to the cheap, already
+    /// the predicate is `|_| true` (shard 0 owns every stream), so this opens the same named streams as
+    /// [`StreamSet::open_with_at_rest`]. The filter is applied to the cheap, already
     /// sorted serial enumeration BEFORE the parallel per-stream open, so at K = 1 the parallel open
     /// receives the identical stream list and produces the identical recovered map, summaries, and LRU.
     ///
-    /// ## Coordinator-owned root + globals (scope)
-    /// The DEFAULT `""` root log is opened here unconditionally because at K = 1 the sole shard IS the
-    /// coordinator (shard 0). The K > 1 topology where a LEAN shard (index > 0) skips the root log and
-    /// the global checkpoints (producer-seq / counters / bindings / txn) — leaving those to the
-    /// coordinator so they open ONCE — is the owner-gated C6/C8 flip and is NOT done here.
+    /// ## The default stream
+    /// It is not part of the set. The caller opens its log first, because that also checks the layout of the data
+    /// directory (#670), and keeps it. A second one here would read all of its messages once more, and it would
+    /// keep the file of its newest segment open, so that the disk would not get the space back once the broker
+    /// has deleted that segment.
     ///
     /// ## Damaged streams
     /// Unlike the other functions, this one goes on without the streams whose own files are damaged, and
     /// returns them with the reason. The others are not affected, so they can be served.
     ///
     /// # Errors
-    /// A [`StorageError`] from opening/recovering the root (including the fail-closed layout-version check),
-    /// from enumerating `streams/`, or from a stream in this shard's subset if it is not
+    /// A [`StorageError`] from enumerating `streams/`, or from a stream in this shard's subset if it is not
     /// [damage](StorageError::is_damage).
-    pub fn open_with_at_rest_for_shard<P: Fn(&str) -> bool>(
-        fs: &F,
-        clock: C,
-        config: LogConfig,
-        at_rest: AtRestCrypto,
-        should_open: P,
-    ) -> Result<(OpenedStreamSet<F, C>, DamagedStreams), StorageError> {
-        Self::open_inner(fs, clock, config, at_rest, should_open)
-    }
-
-    /// The shared body behind [`StreamSet::open`], [`StreamSet::open_encrypted`], and
-    /// [`StreamSet::open_with_at_rest_for_shard`]: opens the root default stream plus every NAMED
-    /// stream for which `should_open(name)` holds, all with the SAME at-rest context. The unsharded
-    /// opens pass `|_| true` (open every named stream), byte-for-byte the historical behavior.
-    fn open_inner<P: Fn(&str) -> bool>(
+    pub fn open_named<P: Fn(&str) -> bool>(
         fs: &F,
         clock: C,
         config: LogConfig,
@@ -466,19 +463,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         let mut recoveries = BTreeMap::new();
         let mut damaged = BTreeMap::new();
 
-        // 1) The DEFAULT stream "" = today's ROOT log, opened at the data-dir root. This is the
-        //    EXISTING single-log open: it performs the #670 layout-marker check and the
-        //    recovery over the root segments, byte for byte as before (when no key
-        //    is configured). The StreamSet adds NOTHING to this path, so a deployment with no named
-        //    stream is unchanged.
-        let root = Log::open_with_at_rest(fs.clone(), clock.clone(), config, at_rest.clone())?;
-        recoveries.insert(StreamId::default_stream(), recovery_of(&root));
-        streams.insert(StreamId::default_stream(), root);
-
-        // 2) Each NAMED stream already on disk under `streams/`. Probe WITHOUT creating the subtree
-        //    (so a single-log dir never grows a `streams/`): only if `streams/` exists do we
-        //    enumerate it. Each child directory whose name is a canonical hex-encoded stream name is
-        //    opened as an INDEPENDENT Log at `streams/<dir>/`; a foreign directory is skipped.
+        // Probe WITHOUT creating the subtree (so a single-log dir never grows a `streams/`): only if
+        // `streams/` exists do we enumerate it. Each child directory whose name is a canonical hex-encoded
+        // stream name is opened as an INDEPENDENT Log at `streams/<dir>/`; a foreign directory is skipped.
         if fs.subdir_exists(STREAMS_SUBDIR).map_err(StorageError::Io)? {
             let streams_fs = fs.subdir(STREAMS_SUBDIR).map_err(StorageError::Io)?;
             // Enumerate the named-stream subtrees SERIALLY (cheap dir listing + name parse), skipping
@@ -533,17 +520,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         }
 
         // Seed the hot-set LRU (#565) from the recovered NAMED streams in deterministic (BTreeMap key)
-        // order — the default stream `""` is excluded (it is never evicted). A freshly recovered stream
-        // has no runtime access history, so key order is the arbitrary-but-reproducible initial LRU
+        // order. A freshly recovered stream has no runtime access history, so key order is the
+        // arbitrary-but-reproducible initial LRU
         // order; the engine's boot-time evict-to-cap (if the recovered named count exceeds the cap)
         // therefore evicts the lowest-keyed streams first, deterministically.
-        let lru: Vec<StreamId> = streams
-            .keys()
-            .filter(|id| !id.is_default())
-            .cloned()
-            .collect();
+        let lru: Vec<StreamId> = streams.keys().cloned().collect();
 
         let set = StreamSet {
+            root: fs.clone(),
             streams,
             clock,
             config,
@@ -555,40 +539,28 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
 }
 
 impl<F: Filesystem, C: Clock> StreamSet<F, C> {
-    /// Opens ONLY the DEFAULT stream's slot — the inert `""` re-open of the (already-recovered) root
-    /// log — WITHOUT scanning or opening anything under `streams/` (#597, shared-WAL wiring). This is
+    /// A set without any stream, whatever is on the disk (#597, shared-WAL wiring). This is
     /// the substrate the ENGINE uses in [`crate::shared_wal::StorageMode::SharedWal`] mode, where the
     /// named streams live in the ONE shared commit log and the `streams/<hex(name)>/` subdirectories
     /// hold ONLY per-stream consumer METADATA (cursor / attempts checkpoints and the per-stream
     /// `dlq/` sink) with NO segments: opening a per-stream [`Log`] there would materialize an empty
     /// segment file per stream (defeating the density point) AND create a second, empty-looking read
-    /// surface shadowing the shared WAL's real records. With only the `""` slot, every named-stream
+    /// surface shadowing the shared WAL's real records. Every
     /// query on this set answers "not open" (`get` -> `None`, `is_open` -> `false`,
     /// `open_named_count` -> `0`), which is exactly the fail-safe answer for the engine's untouched
-    /// per-stream-mode code paths — the shared-mode branches never consult this set for a named
-    /// stream. The default stream's contract is unchanged: the engine still serves `""` from its own
-    /// root [`Log`]; this slot is the same inert re-open [`StreamSet::open`] performs.
-    ///
-    /// # Errors
-    /// Propagates a [`StorageError`] from re-opening the root log.
-    pub fn open_default_only(fs: &F, clock: C, config: LogConfig) -> Result<Self, StorageError>
-    where
-        F: Clone,
-        C: Clone,
-    {
-        let mut streams = BTreeMap::new();
-        // The inert `""` re-open uses today's plaintext path: the shared-WAL substrate this backs is
-        // fail-closed under at-rest encryption (a mixed shared-WAL + encryption mode is phase 3), so a
-        // default-only stream set carries no at-rest key.
-        let root = Log::open(fs.clone(), clock.clone(), config)?;
-        streams.insert(StreamId::default_stream(), root);
-        Ok(StreamSet {
-            streams,
+    /// per-stream-mode code paths. The shared-mode branches never consult this set for a named
+    /// stream.
+    #[must_use]
+    pub fn empty(root: F, clock: C, config: LogConfig) -> Self {
+        StreamSet {
+            root,
+            streams: BTreeMap::new(),
             clock,
             config,
+            // The shared WAL refuses a key.
             at_rest: AtRestCrypto::default(),
             lru: Vec::new(),
-        })
+        }
     }
 }
 
@@ -601,8 +573,7 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
 impl<F: Filesystem, C: Clock + Clone> StreamSet<F, C> {
     /// Declares (creating its `streams/<hex(name)>/` directory + a fresh [`Log`] on first use, or
     /// returning the already-open one) the NAMED stream `id`, so it can be appended to and read. The
-    /// default stream is always already open (it is the root log), so declaring it is a no-op that
-    /// simply confirms it is present.
+    /// default stream needs no declaration.
     ///
     /// On first declaration of a named stream this materializes `streams/` (and `streams/<hex>/`) on
     /// disk via [`Filesystem::subdir`] and opens a fresh independent [`Log`] there. Re-declaring an
@@ -621,11 +592,9 @@ impl<F: Filesystem, C: Clock + Clone> StreamSet<F, C> {
         if self.streams.contains_key(id) {
             return Ok(false);
         }
-        // The default stream is inserted at open and can never be missing here, so any id not present
-        // is a named stream: create streams/<hex(name)>/ and open a fresh independent log there.
-        debug_assert!(!id.is_default(), "the default stream is always open");
-        let root = self.root_fs();
-        let subtree = root.subdir(STREAMS_SUBDIR)?;
+        // Create streams/<hex(name)>/ and open a fresh independent log there.
+        debug_assert!(!id.is_default(), "the default stream has no such folder");
+        let subtree = self.root.subdir(STREAMS_SUBDIR)?;
         let this_stream_dir = subtree.subdir(&stream_subdir_name(id.name()))?;
         // A named stream's log is opened (and, on the LRU reopen path, recovered) with the SAME at-rest
         // crypto as the default stream (#780), so a lazily-declared/reopened named stream is encrypted
@@ -643,32 +612,21 @@ impl<F: Filesystem, C: Clock + Clone> StreamSet<F, C> {
         self.lru.push(id.clone());
         Ok(true)
     }
-
-    /// Borrows the root filesystem (the default stream's), the parent of the `streams/` subtree, so a
-    /// newly-declared named stream is rooted under the same data directory as every other stream. The
-    /// default stream is always present, so this never panics.
-    fn root_fs(&self) -> &F {
-        self.streams
-            .get(&StreamId::default_stream())
-            .expect("the default stream is always open")
-            .filesystem()
-    }
 }
 
 impl<F: Filesystem, C: Clock> StreamSet<F, C> {
     /// Borrows a stream's log by id for reads/inspection, or `None` if the stream is not open (a
-    /// named stream that was never [`declare`](StreamSet::declare)d). The default stream is always
-    /// open. This is the route-by-id read path: a consume targeting a specific stream resolves its
-    /// log here.
+    /// named stream that was never [`declare`](StreamSet::declare)d). This is the route-by-id read path: a
+    /// consume targeting a specific stream resolves its log here.
     #[must_use]
     pub fn get(&self, id: &StreamId) -> Option<&Log<F, C>> {
         self.streams.get(id)
     }
 
-    /// Mutably borrows a stream's log by id for appends, or `None` if the stream is not open. The
-    /// default stream is always open. This is the route-by-id WRITE path: a publish targeting a
+    /// Mutably borrows a stream's log by id for appends, or `None` if the stream is not open. This is the
+    /// route-by-id WRITE path: a publish targeting a
     /// specific stream resolves its log here and appends to it. The append is exactly a single-`Log`
-    /// append — appending to stream X never touches stream Y, so per-record cost stays flat as
+    /// append. Appending to stream X never touches stream Y, so per-record cost stays flat as
     /// streams grow.
     pub fn get_mut(&mut self, id: &StreamId) -> Option<&mut Log<F, C>> {
         self.streams.get_mut(id)
@@ -906,17 +864,15 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
         outcome
     }
 
-    /// The ids of every open stream, in deterministic (default-first) order. The default stream `""`
-    /// is always included.
+    /// The ids of every open stream, in deterministic (default-first) order.
     #[must_use]
     pub fn stream_ids(&self) -> Vec<StreamId> {
         self.streams.keys().cloned().collect()
     }
 
     /// Visit each NAMED stream's durable head (`flushed_offset`), calling `f(name, head)` in
-    /// deterministic (name) order and SKIPPING the inert default `""` slot (whose authoritative head
-    /// lives on the engine's root [`Log`], not this set's default entry). Allocation-free — no
-    /// intermediate `Vec` — so the append actor's per-stream commit-notify frontier scan (push
+    /// deterministic (name) order and SKIPPING the default stream `""`. Allocation-free (no
+    /// intermediate `Vec`), so the append actor's per-stream commit-notify frontier scan (push
     /// delivery, #1100 L2) costs one atomic head read per open named stream and nothing when none
     /// exist.
     pub fn for_each_named_frontier<G: FnMut(&str, u64)>(&self, mut f: G) {
@@ -928,14 +884,13 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
         }
     }
 
-    /// The number of open streams, including the always-present default stream (so this is `>= 1`).
+    /// The number of open streams, including the default stream if it is part of this set.
     #[must_use]
     pub fn len(&self) -> usize {
         self.streams.len()
     }
 
-    /// Whether the set has no streams. Always `false` (the default stream is always open); provided
-    /// so a `len`-bearing type carries the conventional companion and clippy is satisfied.
+    /// Whether no stream is open.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.streams.is_empty()
@@ -986,12 +941,11 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
         self.lru.first().cloned()
     }
 
-    /// The number of OPEN NAMED streams, EXCLUDING the always-present default stream (#565): the
-    /// quantity the `max_open_streams` cap bounds. Equal to `self.len() - 1` (the default is always
-    /// open) and to `self.lru.len()` (the LRU tracks exactly the open named streams).
+    /// The number of OPEN NAMED streams, EXCLUDING the default stream (#565): the
+    /// quantity the `max_open_streams` cap bounds.
     #[must_use]
     pub fn open_named_count(&self) -> usize {
-        self.streams.len().saturating_sub(1)
+        self.lru.len()
     }
 
     /// CLOSES (evicts from the open set) NAMED stream `id`: drops its [`Log`] — releasing the file
@@ -1240,15 +1194,13 @@ mod tests {
         let open_all = || StreamSet::open(&fs, ManualClock::new(), cfg()).err();
         let open_shard = || {
             let at_rest = AtRestCrypto::default();
-            StreamSet::open_with_at_rest_for_shard(&fs, ManualClock::new(), cfg(), at_rest, |_| {
-                true
-            })
+            StreamSet::open_named(&fs, ManualClock::new(), cfg(), at_rest, |_| true)
         };
 
         // The record behind the header is damaged as well, or the header would be restored.
         set_header("b", &[1; 80]);
         let ((set, recoveries), damaged) = open_shard().unwrap();
-        let others = [StreamId::default_stream(), ids[0].clone(), ids[2].clone()];
+        let others = [ids[0].clone(), ids[2].clone()];
         assert_eq!(set.stream_ids(), others);
         assert!(recoveries.keys().eq(&others));
         assert!(damaged.keys().eq([&ids[1]]));
@@ -1881,10 +1833,10 @@ mod tests {
 
     // ============= #811 C7: the append-shard RECOVERY PARTITION (inert at K = 1) =============
     //
-    // `open_with_at_rest_for_shard` opens ONLY the named streams a shard owns. These tests prove the
+    // `open_named` opens ONLY the named streams a shard owns. These tests prove the
     // partition is exact (each shard opens precisely its predicate subset, per-stream isolation
     // preserved), LOSSLESS (the union of every shard's subset is the whole on-disk set and the total
-    // recovered record count equals the pre-crash total), and byte-for-byte the unsharded open at
+    // recovered record count equals the pre-crash total), and all named streams at
     // K = 1. `shard_of` lives in the server crate; the storage primitive takes a bare name predicate,
     // so the test mirrors the server's hash locally (same `DefaultHasher`, same `""`/K<=1 pins) to
     // drive a realistic, TOTAL partition into `0..K`.
@@ -1906,7 +1858,7 @@ mod tests {
     /// with a distinct record count) is recovered SHARD BY SHARD for K in {1, 2, 4}: each shard opens
     /// exactly its `shard_of` subset, holds each of its streams' OWN records (isolation), and the
     /// shards together recover every stream exactly once and every record exactly once (the union is
-    /// the whole pre-crash set). At K = 1 the single shard's set is byte-for-byte the unsharded open.
+    /// the whole pre-crash set).
     #[test]
     #[allow(clippy::too_many_lines)] // one cohesive K in {1,2,4} partition sweep; splitting hurts clarity
     fn each_shard_recovers_exactly_its_shard_of_subset_union_is_lossless() {
@@ -1938,16 +1890,12 @@ mod tests {
             set.sync_all().unwrap();
         }
 
-        // The unsharded (K = 1) baseline set: the whole named set, default-first, deterministic.
-        let (baseline, _) = open(&fs);
-        let baseline_ids = baseline.stream_ids();
-
         for k in [1usize, 2, 4] {
             let mut union_named: BTreeMap<StreamId, usize> = BTreeMap::new();
             let mut recovered_named_records = 0usize;
 
             for idx in 0..k {
-                let ((shard, recoveries), _) = StreamSet::open_with_at_rest_for_shard(
+                let ((shard, recoveries), _) = StreamSet::open_named(
                     &fs,
                     ManualClock::new(),
                     cfg(),
@@ -1956,17 +1904,8 @@ mod tests {
                 )
                 .unwrap();
 
-                // Every shard opens the default `""` root (coordinator-owned; unconditional).
-                assert!(
-                    shard.is_open(&def),
-                    "K={k} shard {idx} opens the default root"
-                );
-                assert!(recoveries[&def].loss_report.is_empty());
-
+                assert!(!shard.is_open(&def), "the engine has the default stream");
                 for id in shard.stream_ids() {
-                    if id.is_default() {
-                        continue;
-                    }
                     // (a) EXACT partition: a named stream this shard opened MUST hash to this shard.
                     assert_eq!(
                         shard_of_name(id.name(), k),
@@ -2010,17 +1949,35 @@ mod tests {
                 "K={k}: total recovered records equals the pre-crash total"
             );
         }
+    }
 
-        // (e) BYTE-FOR-BYTE at K = 1: the single shard's set equals the unsharded open exactly.
-        let ((single_shard, _), _) = StreamSet::open_with_at_rest_for_shard(
-            &fs,
-            ManualClock::new(),
-            cfg(),
-            AtRestCrypto::default(),
-            |_| true,
-        )
-        .unwrap();
-        assert_eq!(single_shard.stream_ids(), baseline_ids);
+    /// The engine has a log of its own for the default stream, and no log may be open twice.
+    #[test]
+    fn a_set_of_named_streams_leaves_the_default_stream_alone() {
+        let fs = InMemoryFs::new();
+        let orders = StreamId::named("orders").unwrap();
+        let open_named = || {
+            let at_rest = AtRestCrypto::default();
+            let opened = StreamSet::open_named(&fs, ManualClock::new(), cfg(), at_rest, |_| true);
+            opened.unwrap().0 .0
+        };
+        let mut set = open_named();
+        assert!(set.is_empty());
+        assert!(set.declare(&orders).unwrap());
+        set.append_to(&orders, &rec(b"a")).unwrap();
+        set.sync_all().unwrap();
+        drop(set);
+        assert!(fs.list().unwrap().is_empty(), "{:?}", fs.list());
+
+        let set = open_named();
+        assert_eq!(set.stream_ids(), std::slice::from_ref(&orders));
+        assert_eq!(set.open_named_count(), 1);
+        assert_eq!(set.lru_victim(), Some(orders));
+
+        // With a shared log, the named streams have no logs of their own either.
+        let set = StreamSet::empty(fs, ManualClock::new(), cfg());
+        assert!(set.is_empty());
+        assert_eq!(set.open_named_count(), 0);
     }
 
     // ======================= M2-I4 (#565): the max_open_streams hot-set LRU =======================

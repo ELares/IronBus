@@ -2987,9 +2987,6 @@ fn recover_named_stream_groups<F: Filesystem, C: Clock>(
 ) -> Result<BTreeMap<StreamId, NamedStream>, EngineError> {
     let mut out = BTreeMap::new();
     for id in streams.stream_ids() {
-        if id.is_default() {
-            continue;
-        }
         let Some(log) = streams.get(&id) else {
             continue;
         };
@@ -4159,25 +4156,19 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// `dlq/` subdir pattern, generalized — #563). It is opened EAGERLY at [`Engine::open`] so any
     /// named streams already on disk recover, and a named stream is `declare`d on its first produce.
     ///
-    /// The DEFAULT stream `""` is served entirely by [`Engine::log`] above (byte-for-byte today): the
-    /// engine NEVER appends to, syncs, or reads the `StreamSet`'s own `""` slot, so the default
-    /// stream's produce / consume / durability / recovery / metrics are untouched and a deployment
-    /// that never names a stream never materializes `streams/` (the `StreamSet`'s `""` slot is an
-    /// inert re-open of the root that is never written — see the scope note in the PR; folding the
-    /// default fully INTO the `StreamSet` is a flagged #681 follow-up).
+    /// The DEFAULT stream `""` is served entirely by [`Engine::log`] above and is not part of this set
+    /// ([`StreamSet::open_named`]). A deployment that never names a stream never materializes `streams/`.
     ///
     /// The cross-stream group-commit [`StreamSet::commit_tick`] (#678/#564) coordinates the durability
     /// barrier across the DIRTIED named streams: a produce pass touching K named streams commits with
-    /// ONE coordinated tick (K `fdatasync` barriers, amortized over the batch), and because the engine
-    /// never dirties the `""` slot, the default stream's single-log group-commit on [`Engine::log`] is
-    /// byte-identical.
+    /// ONE coordinated tick (K `fdatasync` barriers, amortized over the batch).
     streams: StreamSet<F, C>,
     /// The SHARED-WAL storage substrate (#597, wiring phase): `Some` iff the engine was opened with
     /// [`StorageMode::SharedWal`], in which case EVERY named stream's records live interleaved and
     /// stream-tagged in this ONE commit log (under `shared-wal/`) instead of per-stream logs, and
-    /// `streams` above holds ONLY its inert `""` slot ([`StreamSet::open_default_only`] — so every
+    /// `streams` above is empty ([`StreamSet::empty`]), so every
     /// untouched per-stream code path answers "not open" for a named stream and the shared branches
-    /// below are the only live named routing). The consumer-visible per-stream OFFSET space in
+    /// below are the only live named routing. The consumer-visible per-stream OFFSET space in
     /// shared mode is the stream-relative POSITION (dense per stream, stable across restart and the
     /// global reap via the demux-floor checkpoint), so the whole [`WorkGroup`] cursor/lease/ack/DLQ
     /// machinery composes unchanged. Per-stream consumer METADATA (cursor + attempts checkpoints
@@ -4697,9 +4688,9 @@ type LogAndStreams<F, C> = (
     BTreeMap<StreamId, StreamRecovery>,
 );
 
-/// The result of [`Engine::open_log_and_shared_wal`] (#597 wiring): the root [`Log`], the
-/// DEFAULT-ONLY [`StreamSet`] (its inert `""` slot; no named per-stream log exists in shared mode),
-/// the ONE recovered [`SharedWal`], and its recovery summary (#575/#1130 — previously discarded,
+/// The result of [`Engine::open_log_and_shared_wal`] (#597 wiring): the root [`Log`], an
+/// empty [`StreamSet`] (no named per-stream log exists in shared mode),
+/// the ONE recovered [`SharedWal`], and its recovery summary (#575/#1130, previously discarded,
 /// which left a torn SHARED tail's cross-stream loss and the undecodable-tag record count invisible
 /// to the metrics surface). Named so the tuple does not trip `type_complexity` and reads as one
 /// value at the call site.
@@ -4884,9 +4875,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Open the DEFAULT stream's root log AND the named-stream substrate for the selected mode
         // (#676/#597). The root log is opened FIRST in BOTH modes so it owns the authoritative
         // recovery (truncating + reporting any torn tail, byte for byte as before). In the default
-        // mode the StreamSet then re-opens the already-clean root for its inert `""` slot and
-        // recovers the named streams; in SHARED-WAL mode the ONE shared commit log recovers
-        // (rebuilding its per-stream demux index) and the StreamSet holds ONLY the inert `""` slot.
+        // mode the StreamSet then recovers the named streams; in SHARED-WAL mode the ONE shared commit
+        // log recovers (rebuilding its per-stream demux index) and the StreamSet stays empty.
         // The per-path recovery summaries (#575/#1130) ride alongside: the named per-stream
         // summaries in the default mode (empty in shared mode, where no named per-stream log
         // exists), the shared WAL's single summary in shared mode. Both feed the recovery-event
@@ -5085,7 +5075,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             Some(known) => known.iter().cloned().collect(),
             None => streams.stream_ids(),
         };
-        for id in named_ids.into_iter().filter(|id| !id.is_default()) {
+        for id in named_ids {
             let dir = log.filesystem().subdir(STREAMS_SUBDIR)?;
             let dir = dir.subdir(&stream_subdir_name(id.name()))?;
             let sinks = Self::open_named_dlq(&dir, &log, &dead_letter_targets, dlq_config);
@@ -5155,11 +5145,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // (classified by the WORST loss observed across all paths), plus each path's per-event
         // torn-tail / corruption repair counts. Like the root-only accumulation this replaces, it
         // never double-counts across restarts: each loss report reflects only THIS recovery (a
-        // repaired tail re-opens clean next time). The inert `""` StreamSet slot re-opens the
-        // already-recovered root and so always carries an empty report; it is skipped explicitly so
-        // the root log is counted exactly once. The undecodable-tag record count is deliberately
-        // NOT added to the (durable, cross-restart) repair counters — an undecodable record stays
-        // on disk and would be re-counted every open — it classifies the run's outcome
+        // repaired tail re-opens clean next time). The undecodable-tag record count is deliberately
+        // NOT added to the (durable, cross-restart) repair counters (an undecodable record stays
+        // on disk and would be re-counted every open). It classifies the run's outcome
         // (`data_loss`: real, quarantine-uncaptured loss) and is exposed as the last-open gauge
         // `ironbus_shared_wal_undecodable_records` instead.
         let shared_wal_undecodable_records = shared_recovery
@@ -5169,12 +5157,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let mut recovery_losses: Vec<&LossReport> =
                 Vec::with_capacity(2 + stream_recoveries.len() + partition_recoveries.len());
             recovery_losses.push(log.loss_report());
-            recovery_losses.extend(
-                stream_recoveries
-                    .iter()
-                    .filter(|(id, _)| !id.is_default())
-                    .map(|(_, r)| &r.loss_report),
-            );
+            recovery_losses.extend(stream_recoveries.values().map(|r| &r.loss_report));
             if let Some(recovery) = shared_recovery.as_ref() {
                 recovery_losses.push(&recovery.loss_report);
             }
@@ -5240,11 +5223,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 .into_iter()
                 .filter(|id| !unavailable.contains_key(id.name()))
                 .collect(),
-            None => streams
-                .stream_ids()
-                .into_iter()
-                .filter(|id| !id.is_default())
-                .collect(),
+            None => streams.stream_ids().into_iter().collect(),
         };
         // Recover the durable subject->stream BINDING TABLE (#1106) — deliberately AFTER every
         // stream substrate above (per-stream logs, shared WAL, partitioned streams) has recovered,
@@ -5505,30 +5484,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(engine)
     }
 
-    /// Enables (or reconfigures) OPT-IN key compaction (#337), OFF by default. When enabled, the
-    /// engine runs ONE rate-limited, OFF-HOT-PATH compaction pass after each produce-path reaper run
-    /// (the `compact_and_delete` order: reaper first, then compactor). Compaction only ever touches
-    /// SEALED segments and writes a NEW v2 segment, never the active one, so it cannot race or block
-    /// an append. Pass a [`CompactionConfig`](ironbus_storage::compaction::CompactionConfig) with
-    /// `enabled: true` to turn it on; the default is disabled.
     /// Opens the DEFAULT stream's root [`Log`] and the per-NAMED-stream [`StreamSet`] substrate over
-    /// the SAME data directory (#676), in the load-bearing ORDER:
-    ///   1. the root log FIRST, from the ORIGINAL `fs`: today's single-log open, which performs the
-    ///      #670 layout-marker check and the recovery, TRUNCATING any torn
-    ///      active-segment tail and REPORTING what is lost, byte for byte as before. It owns the
-    ///      authoritative recovery of the root.
-    ///   2. the [`StreamSet`] SECOND, from a CLONE of `fs`: its inert `""` slot is a read-only re-open
-    ///      of the now-already-recovered root that the engine NEVER writes (the default stream is
-    ///      served by the root `Log`), and it recovers each NAMED stream under `streams/`
-    ///      independently. A data dir with no `streams/` subtree opens with only the inert `""` slot
-    ///      and never materializes `streams/`, so the disk image is unchanged.
-    ///
-    /// The order matters: a [`StreamSet`] open BEFORE the root open would recover (repair) the torn
-    /// tail first, so the root's own open would then find it already clean and report ZERO loss,
-    /// masking the recovery-loss the existing tests (and the loss report) assert. (Folding the default
-    /// fully INTO the [`StreamSet`] to drop the inert duplicate `""` slot is a flagged follow-up: it
-    /// turns out NOT to be inert — the second `Log::open` also trims the root active segment's
-    /// preallocated tail — so the removal needs its own PR that preserves that on-disk shape, #681.)
+    /// the SAME data directory (#676). The root comes first, because its open checks the layout marker (#670).
+    /// Each named stream under `streams/` is recovered independently. A data dir with no `streams/` subtree
+    /// never materializes it.
     ///
     /// A named stream whose own files are damaged goes to `unavailable`.
     ///
@@ -5548,7 +5507,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // At-rest encryption (#780 phase 3): the root/default stream and the whole stream set are opened
         // with the SAME opaque at-rest context, so a configured key encrypts EVERY stream through the
         // phase-2-verified seam (resume-reattach + the fail-closed guards engage), and
-        // `AtRestCrypto::default()` is byte-for-byte the historical plaintext `Log::open`/`StreamSet::open`.
+        // `AtRestCrypto::default()` is plaintext.
         let log = Log::open_with_at_rest(fs, clock.clone(), config, at_rest.clone())?;
         // The per-stream recovery summaries are RETURNED (not discarded, #575/#1130) so `open` can
         // fold every named stream's torn-tail / corruption loss events into the recovery-event
@@ -5556,14 +5515,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         //
         // #811 C7 recovery partition: this engine opens the named-stream substrate through the
         // SHARD-FILTERED open, recovering only the named streams THIS append shard owns
-        // (`shard_of(name, K) == shard_index`, in parallel, per-stream isolation preserved). At K = 1
-        // — the default and, until the owner-gated C8 flip, the only runtime mode — the sole shard is
+        // (`shard_of(name, K) == shard_index`, in parallel, per-stream isolation preserved). At K = 1,
+        // the default and, until the owner-gated C8 flip, the only runtime mode, the sole shard is
         // the COORDINATOR (shard 0), so its predicate is `|_| true`: it opens the root default log
-        // (above) plus EVERY named stream, byte-for-byte the historical `StreamSet::open_with_at_rest`.
+        // (above) plus EVERY named stream.
         // The K > 1 flip that gives each shard a real `shard_of`-derived predicate (and has the LEAN
         // shards skip the root log + the global producer-seq/counters/bindings/txn checkpoints so the
         // coordinator opens them ONCE) is C6/C8 and is NOT done here.
-        let ((streams, stream_recoveries), damaged) = StreamSet::open_with_at_rest_for_shard(
+        let ((streams, stream_recoveries), damaged) = StreamSet::open_named(
             &fs_for_streams,
             clock,
             one_commit_per_message(config),
@@ -5581,11 +5540,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// [`Log`] FIRST (the authoritative recovery + #670 marker check, byte-for-byte the default
     /// mode's order), then the ONE shared commit log under `shared-wal/` ([`SharedWal::open`], which
     /// recovers it and rebuilds the per-stream demux index from the tagged records + the demux-floor
-    /// checkpoint), then a DEFAULT-ONLY [`StreamSet`] (its inert `""` slot re-open) — NO per-stream
+    /// checkpoint). The [`StreamSet`] stays empty: NO per-stream
     /// named log is ever opened or materialized in shared mode, which is the density point.
     ///
     /// # Errors
-    /// Propagates a storage error from any of the three opens (including the shared WAL's
+    /// Propagates a storage error from either open (including the shared WAL's
     /// fail-closed refusals: an undecodable demux-floor checkpoint, or a physical log ahead of it).
     fn open_log_and_shared_wal(
         fs: F,
@@ -5604,8 +5563,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // least as visible as the root log's.
         let wal_config = one_commit_per_message(config);
         let (wal, recovery) = SharedWal::open(&fs_for_wal, clock.clone(), wal_config)?;
-        let streams = StreamSet::open_default_only(&fs_for_streams, clock, config)
-            .map_err(EngineError::Storage)?;
+        let streams = StreamSet::empty(fs_for_streams, clock, config);
         Ok((log, streams, wal, recovery))
     }
 
@@ -5682,6 +5640,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(())
     }
 
+    /// Enables (or reconfigures) OPT-IN key compaction (#337), OFF by default. When enabled, the
+    /// engine runs ONE rate-limited, OFF-HOT-PATH compaction pass after each produce-path reaper run
+    /// (the `compact_and_delete` order: reaper first, then compactor). Compaction only ever touches
+    /// SEALED segments and writes a NEW v2 segment, never the active one, so it cannot race or block
+    /// an append. Pass a [`CompactionConfig`](ironbus_storage::compaction::CompactionConfig) with
+    /// `enabled: true` to turn it on; the default is disabled.
     pub fn set_compaction_config(&mut self, config: ironbus_storage::compaction::CompactionConfig) {
         self.compaction = config;
     }
@@ -5774,15 +5738,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // #566: a reload that TIGHTENS retention reclaims from RESIDENT named streams at once too, not
         // just the default stream — the shared policy applies per stream. Each evicted stream reaps on
         // its next reopen (`ensure_named_stream_open`), so a non-resident stream is not force-opened
-        // here (which would fight the #565 hot-set budget). `stream_ids` returns only OPEN streams,
-        // default-first; the default `""` slot is inert (served by `self.log`) so it is skipped.
-        let resident: Vec<StreamId> = self
-            .streams
-            .stream_ids()
-            .into_iter()
-            .filter(|id| !id.is_default())
-            .collect();
-        for id in resident {
+        // here (which would fight the #565 hot-set budget). `stream_ids` returns only OPEN streams.
+        for id in self.streams.stream_ids() {
             self.reap_named_for_retention(&id);
         }
     }
@@ -9189,9 +9146,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     where
         F: Clone,
     {
-        // The default stream is always open and lives on the root log, NOT in the StreamSet's named
-        // subtree: declaring it is a no-op success, so a `StreamDeclare("")` (which the proto rejects
-        // anyway) never materializes the inert `""` slot.
+        // The default stream is always open and lives on the root log, NOT in the StreamSet: declaring it
+        // is a no-op success (the proto rejects a `StreamDeclare("")` anyway).
         if stream.is_empty() {
             return Ok(false);
         }
@@ -10205,10 +10161,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// Visit the durable poll frontier (`flushed_offset`) of the DEFAULT stream AND every open NAMED
-    /// stream (#1100 L2): calls `f("", head)` first — the ROOT log's authoritative head, exactly what
-    /// [`Engine::flushed_offset`] reports and what a default-stream consumer polls, since the
-    /// [`StreamSet`]'s own `""` slot is an inert never-written re-open — then `f(name, head)` for each
-    /// named stream in deterministic order. A pure read used by the append actor's PER-STREAM
+    /// stream (#1100 L2): calls `f("", head)` first (the ROOT log's authoritative head, exactly what
+    /// [`Engine::flushed_offset`] reports and what a default-stream consumer polls), then `f(name, head)`
+    /// for each named stream in deterministic order. A pure read used by the append actor's PER-STREAM
     /// commit-notify to bump only the cells whose frontier advanced. O(open streams); a default-only
     /// deployment visits exactly one entry, so the common path stays a single atomic head read.
     pub fn for_each_poll_frontier<G: FnMut(&str, u64)>(&self, mut f: G) {
@@ -10226,8 +10181,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// The number of OPEN named streams (#676), EXCLUDING the always-present default stream: `0` for
-    /// a deployment that never named a stream. (The [`StreamSet`] always carries its `""` slot, so we
-    /// subtract it to report the named count an operator cares about.)
+    /// a deployment that never named a stream.
     #[must_use]
     pub fn named_stream_count(&self) -> usize {
         // SHARED-WAL mode (#597): the declared-stream count in the one shared log (there is no
@@ -10235,8 +10189,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if let Some(wal) = self.shared_wal.as_ref() {
             return wal.stream_count();
         }
-        // The StreamSet's `len()` includes its inert default `""` slot; the named count is the rest.
-        self.streams.len().saturating_sub(1)
+        self.streams.open_named_count()
     }
 
     /// Refuses materializing a NEW named stream once the resident-stream count has reached `max_streams`
@@ -17222,7 +17175,7 @@ mod tests {
     }
 
     /// #811 C7 (recovery partition): the REAL routing hash [`crate::actor::shard_of`], used as the
-    /// `StreamSet::open_with_at_rest_for_shard` predicate over a real on-disk named set, yields a
+    /// `StreamSet::open_named` predicate over a real on-disk named set, yields a
     /// TOTAL, LOSSLESS partition of RECOVERY. For K in {1, 2, 4}: each shard recovers EXACTLY its
     /// `shard_of` subset (and each stream's OWN records — per-stream isolation), every named stream is
     /// recovered by exactly ONE shard, and the total recovered record count equals the pre-crash
@@ -17284,7 +17237,7 @@ mod tests {
             let mut seen: std::collections::BTreeSet<StreamId> = std::collections::BTreeSet::new();
             let mut recovered = 0usize;
             for idx in 0..k {
-                let ((shard, recoveries), _) = StreamSet::open_with_at_rest_for_shard(
+                let ((shard, recoveries), _) = StreamSet::open_named(
                     &fs,
                     ManualClock::new(),
                     cfg,
@@ -17292,15 +17245,7 @@ mod tests {
                     |name| shard_of(name, k) == idx,
                 )
                 .unwrap();
-                // The coordinator-owned default root is opened by every shard (unconditional at K = 1).
-                assert!(
-                    shard.is_open(&def),
-                    "K={k} shard {idx} opens the default root"
-                );
                 for id in shard.stream_ids() {
-                    if id.is_default() {
-                        continue;
-                    }
                     assert_eq!(
                         shard_of(id.name(), k),
                         idx,
@@ -22408,6 +22353,38 @@ mod tests {
 
     /// The free space of a disk that is not full.
     const PLENTY: u64 = 1 << 20;
+
+    /// As long as somebody keeps a deleted file open, the disk does not get its space back.
+    #[test]
+    fn deleted_messages_take_up_no_space() {
+        // The default stream has a log of its own in both storage modes.
+        let [default, ..] = kinds();
+        let beside_a_shared_log = Kind {
+            name: "default beside a shared log",
+            storage_mode: StorageMode::SharedWal,
+            ..default
+        };
+        for kind in kinds().into_iter().chain([beside_a_shared_log]) {
+            let config = EngineConfig {
+                storage_mode: kind.storage_mode,
+                max_retained_bytes: 1_000,
+                ..config(10, 5)
+            };
+            let (disk, open) = limited_disk(InMemoryFs::new(), config);
+            // In the second round, the log exists already when the broker starts.
+            for round in 0..2 {
+                let mut e = open();
+                (kind.declare)(&mut e).unwrap();
+                for number in 0..100 {
+                    kind.publish(&mut e, number).unwrap();
+                }
+                assert!(e.counters().segments_reaped > 10, "{} {round}", kind.name);
+                let free = disk.free();
+                drop(e);
+                assert_eq!(disk.free(), free, "{} {round}", kind.name);
+            }
+        }
+    }
 
     #[test]
     fn a_full_disk_refuses_messages_and_consumers_go_on() {
