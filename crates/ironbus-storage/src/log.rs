@@ -15,7 +15,7 @@ use crate::cold::{
 };
 use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
-use crate::io::{cut_off, RandomAccessFile};
+use crate::io::{cut_off, is_no_space, RandomAccessFile};
 use crate::loss::{LossEvent, LossReport, ReasonCode};
 use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
 use crate::open_segments::Permit;
@@ -481,6 +481,15 @@ struct Leftovers {
     ids: Vec<u64>,
     /// Whether a crash could still undo the last deletions, because the folder has not been synced since.
     sync_owed: bool,
+}
+
+impl Leftovers {
+    /// What there is to do after a start, if the files `ids` are not part of the log.
+    fn from_last_run(ids: Vec<u64>) -> Leftovers {
+        // The broker can have been killed right after a deletion.
+        let sync_owed = true;
+        Leftovers { ids, sync_owed }
+    }
 }
 
 /// What a [`Log::truncate_to`] dropped: the typed, REPORTED result of a leader-epoch divergence
@@ -2415,9 +2424,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             active_id: last_id,
             next_offset,
             next_seq,
-            // Everything recovered is durable, so both the visible and the durable head are the
-            // recovered head (#341): a relaxed level's unsynced tail never survives a power loss, so
-            // recovery only ever yields a fully-durable prefix.
+            // Everything recovered is durable once `settle_losses` is done, so both the visible and the
+            // durable head are the recovered head (#341).
             flushed_offset: next_offset,
             synced_offset: next_offset,
             segments: slots,
@@ -2437,8 +2445,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             // roll-forward below charges the new segment's header).
             logical_bytes_written: 0,
             physical_bytes_written: 0,
-            // Everything recovered is durable (a relaxed level's unsynced tail never survives), so
-            // there is no unsynced exposure right after recovery (#341).
+            // Everything recovered is durable, so there is no unsynced exposure right after recovery (#341).
             unsynced_record_bytes: 0,
             physical_bytes_written_today: 0,
             physical_write_today_day: 0,
@@ -2464,7 +2471,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_manifest: None,
             cold_store: None,
             cold_config: ColdStorageConfig::default(),
-            leftovers: Leftovers::default(),
+            leftovers: Leftovers::from_last_run(Vec::new()),
             is_disk_full: false,
             housekeeping_resumes_at: 0,
             fruitless_search: None,
@@ -2581,14 +2588,38 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             // Unlike above, this must not fail: without a footer, the next segment cannot be started.
             self.settle_segment(scan)?;
         }
-        if scan.footer.is_none() {
-            let file = self.fs.open(&segment_file_name(scan.header.segment_id))?;
-            if scan.valid_end < file.len()? {
-                cut_off(&file, scan.valid_end)?;
-                file.sync_all()?;
+        self.finish_newest(scan)
+    }
+
+    /// Cuts off what the newest segment has after its last record, and makes durable what it has up to there.
+    ///
+    /// From now on, everything that recovery has read counts as durable. After a power loss, it is. But if only the
+    /// broker was killed, the system may still have to write it, and a power loss after this start would take away
+    /// messages that consumers have got in the meantime, or whose repetition was confirmed to a numbered producer.
+    fn finish_newest(&self, scan: &RecoveryScan) -> Result<(), StorageError> {
+        let id = scan.header.segment_id;
+        let file = self.fs.open(&segment_file_name(id))?;
+        let synced = if scan.footer.is_none() && scan.valid_end < file.len()? {
+            cut_off(&file, scan.valid_end)?;
+            file.sync_all()
+        } else if scan.record_count > 0 {
+            file.sync_data()
+        } else {
+            // It can have been created right before that. The first commit syncs only the file.
+            self.fs.sync_dir()
+        };
+        match synced {
+            Err(e) if is_no_space(&e) => {
+                tracing::warn!(
+                    log = self.fs.location(),
+                    segment = id,
+                    error = %e,
+                    "the disk is full, so the newest messages may not be durable before the next one is"
+                );
+                Ok(())
             }
+            synced => Ok(synced?),
         }
-        Ok(())
     }
 
     /// Makes the header and the footer of a segment match what was found in it, and enters its damaged records
@@ -2871,10 +2902,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 ordinaries: keep_ordinary,
                 compacteds: keep_compacted,
                 corrupt_losses,
-                leftovers: Leftovers {
-                    sync_owed: !leftovers.is_empty(),
-                    ids: leftovers,
-                },
+                leftovers: Leftovers::from_last_run(leftovers),
             },
         )
     }
@@ -7537,6 +7565,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compaction::CompactionConfig;
     use crate::fs::InMemoryFs;
     use crate::limited::LimitedFs;
     use crate::segment::OwnedRecord;
@@ -9516,6 +9545,150 @@ mod tests {
         assert_eq!(log.next_offset(), Offset::new(2));
         assert_eq!(log.next_seq(), Seq::new(2));
         assert_eq!(log.append(&rec(b"c")).unwrap(), Offset::new(2));
+    }
+
+    /// If only the broker was killed, the system still has to write the newest messages. Consumers get them after the
+    /// start, so that a power loss must not take them away any more.
+    #[test]
+    fn what_a_start_has_read_is_durable() {
+        let mut compactions = 0;
+        for records in 0..10u8 {
+            for is_compacted in [false, true] {
+                let fs = InMemoryFs::new();
+                let open = || Log::open(fs.clone(), ManualClock::new(), small_config()).unwrap();
+                let mut log = open();
+                for number in 0..records {
+                    log.append(&Append {
+                        key: b"key",
+                        ..rec(&[number])
+                    })
+                    .unwrap();
+                }
+                log.flush_no_sync().unwrap();
+                if is_compacted {
+                    let compacted = log.maybe_compact(&CompactionConfig::enabled()).unwrap();
+                    compactions += u32::from(compacted.compacted_segment_id.is_some());
+                }
+                drop(log);
+
+                let log = open();
+                let start = log.earliest_offset();
+                let messages = log.read_range(start, 100, None).unwrap();
+                drop(log);
+                fs.simulate_power_loss();
+                let log = open();
+                assert!(log.loss_report().is_empty());
+                assert_eq!(log.next_offset().get(), u64::from(records));
+                assert_eq!(log.read_range(start, 100, None).unwrap(), messages);
+            }
+        }
+        assert!(compactions > 2, "{compactions}");
+    }
+
+    /// The broker can be killed when it has just created a segment. Until the directory is synced, a power loss takes
+    /// the file away, whatever is written into it.
+    #[test]
+    fn a_segment_created_right_before_a_kill_does_not_vanish() {
+        for syncs in 1..20 {
+            let fs = InMemoryFs::new();
+            let (faulty, control) = crate::fault::FaultFs::new(fs.clone());
+            control.fail_sync_dir_after(syncs);
+            let killed =
+                Log::open(faulty, ManualClock::new(), small_config()).and_then(|mut log| {
+                    for _ in 0..10 {
+                        log.append(&rec(b"old"))?;
+                        log.sync()?;
+                    }
+                    Ok(())
+                });
+            let mut log = Log::open(fs.clone(), ManualClock::new(), small_config()).unwrap();
+            let newest = log.append(&rec(b"new")).unwrap();
+            log.sync().unwrap();
+            drop(log);
+            fs.simulate_power_loss();
+            let log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+            assert_eq!(log.next_offset().get(), newest.get() + 1, "{syncs}");
+            if killed.is_ok() {
+                assert!(syncs > 3, "only {syncs}");
+                return;
+            }
+        }
+        panic!("too many segments");
+    }
+
+    /// The last deletion before the start may not be durable yet. If the next one overtook it, a power loss could leave
+    /// a hole in the log.
+    #[test]
+    fn the_first_deletion_after_a_start_waits_for_the_last_one_before_it() {
+        for is_compacted in [false, true] {
+            let mut log = open_mem(small_config());
+            for number in 0..10u8 {
+                log.append(&Append {
+                    key: b"key",
+                    ..rec(&[number])
+                })
+                .unwrap();
+            }
+            log.sync().unwrap();
+            if is_compacted {
+                let compacted = log.maybe_compact(&CompactionConfig::enabled()).unwrap();
+                assert!(compacted.compacted_segment_id.is_some());
+            }
+            let (fs, control) = crate::fault::FaultFs::new(log.into_filesystem());
+            control.set_fail_sync_dir(true);
+            let mut log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+            let segments = segment_ids(log.filesystem()).unwrap();
+            assert!(segments.len() > 1);
+            assert!(log.reap_oldest_forced().is_err());
+            assert_eq!(segment_ids(log.filesystem()).unwrap(), segments);
+            control.set_fail_sync_dir(false);
+            assert!(log.reap_oldest_forced().unwrap().is_some());
+            let left = segment_ids(log.filesystem()).unwrap();
+            assert_eq!(left.len(), segments.len() - 1);
+        }
+    }
+
+    /// Nobody may get messages that cannot be made durable.
+    #[test]
+    fn a_start_fails_if_the_newest_messages_cannot_be_made_durable() {
+        let (fs, control) = crate::fault::FaultFs::new(InMemoryFs::new());
+        let open = || Log::open(fs.clone(), ManualClock::new(), small_config());
+        let mut log = open().unwrap();
+        log.append(&rec(b"a")).unwrap();
+        log.flush_no_sync().unwrap();
+        drop(log);
+        control.set_fail_sync(true);
+        assert!(open().is_err());
+        control.set_fail_sync(false);
+        assert_eq!(open().unwrap().next_offset().get(), 1);
+    }
+
+    /// Some systems notice only at a sync that there is no space for what they have accepted, APFS and NFS for example.
+    /// Consumers can still read the messages, and then there can be space again.
+    #[test]
+    fn a_start_does_not_need_space_for_the_newest_messages() {
+        let memory = InMemoryFs::new();
+        let (fs, disk) = LimitedFs::new(memory.clone(), 1 << 20);
+        disk.set_reservation(crate::io::Reservation::Nothing);
+        disk.set_found_by_sync(true);
+        let open = || Log::open(fs.clone(), ManualClock::new(), LogConfig::default()).unwrap();
+        let mut log = open();
+        disk.set_claimed(Some(u64::MAX));
+        disk.set_free(0);
+        log.append(&rec(b"a")).unwrap();
+        log.flush_no_sync().unwrap();
+        drop(log);
+
+        let events = logged(|| assert_eq!(open().next_offset().get(), 1));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].contains("the disk is full"), "{events:?}");
+        disk.set_free(1 << 20);
+        let mut log = open();
+        log.append(&rec(b"b")).unwrap();
+        log.sync().unwrap();
+        drop(log);
+        memory.simulate_power_loss();
+        assert_eq!(open().next_offset().get(), 2);
     }
 
     #[test]
@@ -15353,6 +15526,9 @@ mod tests {
             // `record_cold_manifest_damage` takes the AlreadyExists arm. THE FIX: this boot must
             // re-fsync the directory, making the sentinel entry durable.
             control.set_fail_sync_dir(false);
+            drop(Log::open(fault_fs.clone(), ManualClock::new(), cold_cfg()).unwrap());
+            data_fs.simulate_power_loss();
+            assert!(data_fs.exists(COLD_MANIFEST_DAMAGED_FILE).unwrap());
             let mut log = Log::open(fault_fs, ManualClock::new(), cold_cfg()).unwrap();
             log.set_cold_store(
                 Arc::new(FsColdStore::new(cold_fs.clone())),
@@ -15360,8 +15536,9 @@ mod tests {
             );
             // B's offload HEALS the checkpoint: the manifest insert's own file fsync commits a
             // valid slot over the damaged file. The re-armed dir-fsync fault then fails the
-            // offload's trailing `sync_dir` — the exact heal→dir-fsync crash window.
-            control.set_fail_sync_dir(true);
+            // offload's trailing `sync_dir`: the exact window between the heal and the dir fsync. The
+            // one before that is for a deletion that the last run may have made.
+            control.fail_sync_dir_after(control.sync_dir_count() + 2);
             assert!(
                 log.offload_cold_segments().is_err(),
                 "the offload must reach (and fail at) the post-heal dir fsync"

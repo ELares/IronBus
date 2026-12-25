@@ -308,11 +308,18 @@ fn deleting_a_compacted_segment_after_a_restart_keeps_the_totals_right() {
     assert_settled(log, &expected, "");
 }
 
+/// The first pass after a start makes the deletions of the last run durable.
+fn finish_last_run(log: &mut TestLog) {
+    let done = log.housekeep(RetentionBounds::default(), 0, &CompactionConfig::default());
+    assert!(done.failed.is_none(), "{done:?}");
+}
+
 /// A crash that undoes the first of two deletions but not the second leaves a hole in the log.
 #[test]
 fn every_deletion_is_durable_before_the_next_one() {
     let (fs, control) = FaultFs::new(disk());
     let (mut log, _clock) = open(fs);
+    finish_last_run(&mut log);
     let syncs = control.sync_dir_count();
     let reaped = log.reap(at_most(10), 15).unwrap();
     assert_eq!(reaped.segments_reaped, 2);
@@ -323,6 +330,7 @@ fn every_deletion_is_durable_before_the_next_one() {
 fn a_deletion_that_a_crash_could_undo_is_made_certain_later() {
     let (fs, control) = FaultFs::new(disk());
     let (mut log, clock) = open(fs);
+    finish_last_run(&mut log);
     let mut reap_one = || log.housekeep(at_most(12), 15, &CompactionConfig::default());
     control.set_fail_sync_dir(true);
     let done = reap_one();

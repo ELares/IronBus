@@ -100,6 +100,16 @@ only what the bytes themselves prove.
   durable. See `crates/ironbus-storage/src/checkpoint.rs` and the checkpoint
   model in [CONTRACTS.md](CONTRACTS.md).
 
+- **What recovery has accepted is durable before anybody gets it.** The records that a
+  killed broker has written, but not synced, are still in the files when it starts again,
+  and only a power loss takes them away. So a start syncs the newest segment, or the
+  directory if there is nothing in that segment yet. All other segments were synced before
+  the next one was created. If this fails, the log is not opened. The exception is a full
+  disk: some systems, such as APFS, may notice only at a sync that there is no space for what
+  they have accepted. Then the log is opened with a warning, so that consumers can read it.
+  The records are as safe as before the start, and the next commit that succeeds makes them
+  durable. See `Log::finish_newest`.
+
 Recovery is a PURE FUNCTION of the durable bytes (invariant I4): recovering twice
 from the same image yields identical records, consulting no wall clock and no
 ambient state.
