@@ -16371,6 +16371,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::obs::tests::logged;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::delivery::DeliveryConfig;
     use ironbus_core::types::RecordFlags;
@@ -21743,44 +21744,6 @@ mod tests {
             }
             assert_eq!(self.read(e, group), None, "{}", self.name);
         }
-    }
-
-    /// Runs `f` and returns what it logged, one JSON object per line.
-    fn logged(f: impl FnOnce()) -> Vec<String> {
-        #[derive(Clone, Default)]
-        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Lines {
-            fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(line);
-                Ok(line.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        // While a process has only one subscriber, a log call that a thread without it reaches first is
-        // switched off for every thread. This one stays, so there are always two.
-        static ANOTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-        ANOTHER.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-        text.lines().map(str::to_string).collect()
-    }
-
-    #[test]
-    fn a_log_call_that_another_thread_reaches_first_is_captured() {
-        let log = || tracing::warn!("from both threads");
-        let events = logged(|| {
-            std::thread::spawn(log).join().unwrap();
-            log();
-        });
-        assert_eq!(events.len(), 1, "{events:?}");
     }
 
     #[test]

@@ -115,6 +115,7 @@ use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Log;
 use ironbus_storage::read_plane::ReadPlane;
 
+use crate::obs::Throttle;
 use crate::registry::FollowerDivergenceMetrics;
 
 use super::dataplane::{
@@ -1814,6 +1815,31 @@ fn run_dataplane_reader<F, C>(
     }
 }
 
+/// How long a follower waits if it cannot store what its leader has sent, before it fetches again.
+const STORE_RETRY: Duration = Duration::from_secs(1);
+
+/// What the thread of a follower keeps when it connects to its leader again.
+struct FollowerPace {
+    /// The CoDel-style re-replication throttle (#619) of the partition. A follower that drops the link and
+    /// redials mid-catch-up keeps its adapted budget.
+    throttle: ReReplicationThrottle,
+    /// The origin of all times that the two others get. They only depend on what they are told, so the unit
+    /// tests can use a clock of their own.
+    origin: Instant,
+    /// Holds back the log line about messages that cannot be stored.
+    not_stored: Throttle,
+}
+
+impl FollowerPace {
+    fn new() -> FollowerPace {
+        FollowerPace {
+            throttle: ReReplicationThrottle::default_throttle(),
+            origin: Instant::now(),
+            not_stored: Throttle::default(),
+        }
+    }
+}
+
 /// A FOLLOWER fetch loop for one partition: dial the leader's data-plane address (reconnecting on a
 /// drop) and, on a cadence, send a `FetchRecords` from the follower's current frontier, apply the
 /// CRC-revalidated response to its OWN replica log, and report its fsync'd frontier back. The follower
@@ -1837,41 +1863,25 @@ fn run_follower_fetch<F, C>(
     F: Filesystem + Send + Sync + 'static,
     C: Clock + Send + 'static,
 {
-    // The CoDel re-replication throttle (#619) for THIS partition. It is OWNED here, not per-link, so
-    // it survives a reconnect mid-catch-up (a divergent / recovered follower that drops and redials
-    // keeps its adapted budget). A monotonic origin gives the throttle deterministic nanosecond
-    // timestamps from a `std::time::Instant` delta (no wall clock), so the production path drives the
-    // SAME pure controller the unit tests inject a clock into.
-    let mut throttle = ReReplicationThrottle::default_throttle();
-    let origin = Instant::now();
+    let mut pace = FollowerPace::new();
     while !shutdown.load(Ordering::Acquire) {
-        match TcpStream::connect_timeout(&leader_addr, DATAPLANE_POLL) {
-            Ok(stream) => {
-                let _ = stream.set_read_timeout(Some(DATAPLANE_POLL));
-                let _ = stream.set_write_timeout(Some(DATAPLANE_POLL));
-                // Disable Nagle on the follower's fetch link (#1028): each catch-up round is a small
-                // fetch request that must reach the leader before the (possibly large) response can
-                // start, so a Nagle-delayed request stalls the whole round. Best-effort (latency-only).
-                crate::server::set_nodelay_best_effort(&stream);
-                // #1067 Inc 3: SIGN the fetch/report frames this follower sends and VERIFY the leader's
-                // responses, under the cluster peer-auth policy (cheap `Arc` key clone per reconnect).
-                let mut link = DataPlaneLink::with_security(stream, security.clone());
-                follower_fetch_loop(
-                    partition,
-                    &mut link,
-                    &server,
-                    shutdown,
-                    &mut throttle,
-                    origin,
-                    status,
-                    divergence,
-                );
-            }
-            Err(_) => {
-                // Leader not reachable yet (it may still be binding / electing); back off and retry.
-                sleep_interruptible(DATAPLANE_POLL, shutdown);
-            }
+        if let Ok(stream) = TcpStream::connect_timeout(&leader_addr, DATAPLANE_POLL) {
+            let _ = stream.set_read_timeout(Some(DATAPLANE_POLL));
+            let _ = stream.set_write_timeout(Some(DATAPLANE_POLL));
+            // Disable Nagle on the follower's fetch link (#1028): each catch-up round is a small
+            // fetch request that must reach the leader before the (possibly large) response can
+            // start, so a Nagle-delayed request stalls the whole round. Best-effort (latency-only).
+            crate::server::set_nodelay_best_effort(&stream);
+            // #1067 Inc 3: SIGN the fetch/report frames this follower sends and VERIFY the leader's
+            // responses, under the cluster peer-auth policy (cheap `Arc` key clone per reconnect).
+            let mut link = DataPlaneLink::with_security(stream, security.clone());
+            follower_fetch_loop(
+                partition, &mut link, &server, shutdown, &mut pace, status, divergence,
+            );
         }
+        // The leader may still be binding / electing, or whatever has ended this link would end the next one
+        // just as fast. So back off, then retry.
+        sleep_interruptible(DATAPLANE_POLL, shutdown);
     }
 }
 
@@ -2361,14 +2371,12 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn follower_fetch_loop<F, C>(
     partition: u64,
     link: &mut DataPlaneLink<TcpStream>,
     server: &Arc<Mutex<DataPlaneServer<F, C>>>,
     shutdown: &AtomicBool,
-    throttle: &mut ReReplicationThrottle,
-    origin: Instant,
+    pace: &mut FollowerPace,
     status: Option<&Arc<Mutex<ClusterStatus>>>,
     divergence: &FollowerDivergenceMetrics,
 ) where
@@ -2454,30 +2462,34 @@ fn follower_fetch_loop<F, C>(
                 // Apply + build the report OFF the global server lock (#809) — under this partition's
                 // follower lock only, so the apply's `log.sync()` fsync does not block another partition's
                 // serve/apply. Then send the report off-lock (as before).
-                let report = {
-                    if resp.record_count > 0 {
-                        // Apply the CRC-revalidated bytes to the follower's own replica log. A
-                        // divergence / corrupt frame fails closed (nothing from the bad frame is
-                        // appended); drop this response and re-fetch from the current frontier.
-                        if crate::cluster::dataplane::apply_on_follower(&handle, &resp).is_err() {
-                            // Fail-closed: reconnect + refetch from the recovered frontier.
-                            return;
-                        }
-                    }
-                    Some(crate::cluster::dataplane::report_from_follower(
-                        &handle, node_id,
-                    ))
-                };
-                // What the follower has on its disk after the apply, which it reports now. The backlog is
-                // the leader's high-watermark minus this.
-                let durable_offset = report.as_ref().map_or(from_offset, |r| r.fsynced_offset);
-                if let Some(report) = report {
-                    if link
-                        .send(partition, &DataPlaneFrame::AckReplicated(report))
-                        .is_err()
-                    {
+                //
+                // The CRC-revalidated bytes go to the follower's own replica log. A divergence / corrupt
+                // frame fails closed (nothing from the bad frame is appended).
+                let is_stored = match apply_fetched(partition, &handle, &resp, pace) {
+                    Ok(()) => true,
+                    // For example, the disk is full. What it has is still good.
+                    Err(DataPlaneError::Replication(ReplicationError::Storage(_))) => false,
+                    Err(_) => {
+                        // Fail-closed: drop this response, reconnect + refetch from the recovered frontier.
+                        sleep_interruptible(STORE_RETRY, shutdown);
                         return;
                     }
+                };
+                // What the follower has on its disk after the apply, which it reports now, also if it could
+                // only store a part. The backlog is the leader's high-watermark minus this.
+                let report = crate::cluster::dataplane::report_from_follower(&handle, node_id);
+                let durable_offset = report.fsynced_offset;
+                if link
+                    .send(partition, &DataPlaneFrame::AckReplicated(report))
+                    .is_err()
+                {
+                    return;
+                }
+                if !is_stored {
+                    // Until there is space again, one message at a time is enough to find that out.
+                    budget.max_records = 1;
+                    sleep_interruptible(STORE_RETRY, shutdown);
+                    continue;
                 }
                 // #873 Phase 1 DETECTION (observation only). Latch the first suspected uncommitted-tail
                 // signal of this fetch-link session; the helper reads the committed floor + predicate and
@@ -2497,10 +2509,10 @@ fn follower_fetch_loop<F, C>(
                 // Drive the throttle from this fetch's NETWORK round-trip + the follower's backlog. The
                 // throttle internally treats a near-the-head backlog as steady-state (full-rate, no
                 // throttle); only a far-behind follower's catch-up is rate-limited.
-                let now_nanos = elapsed_nanos(origin, fetch_sent);
+                let now_nanos = elapsed_nanos(pace.origin, fetch_sent);
                 let backlog = leader_hw.saturating_sub(durable_offset);
-                throttle.observe_fetch(net_nanos, now_nanos);
-                let decision = throttle.decide(backlog, now_nanos);
+                pace.throttle.observe_fetch(net_nanos, now_nanos);
+                let decision = pace.throttle.decide(backlog, now_nanos);
                 budget = decision.budget;
                 // If the leader served a non-empty run there may be more to pull; otherwise pace the
                 // next poll so a caught-up follower does not hot-loop (the #726 discipline). While
@@ -2529,6 +2541,31 @@ fn follower_fetch_loop<F, C>(
             Ok(None) | Err(_) => return,
         }
     }
+}
+
+/// Appends what the leader has sent to the replica log. If that fails, it is logged, but not every time.
+fn apply_fetched<F: Filesystem, C: Clock>(
+    partition: u64,
+    handle: &super::dataplane::FollowerHandle<F, C>,
+    resp: &FetchResponseBody,
+    pace: &mut FollowerPace,
+) -> Result<(), DataPlaneError> {
+    if resp.record_count == 0 {
+        return Ok(());
+    }
+    let applied = crate::cluster::dataplane::apply_on_follower(handle, resp);
+    if let Err(error) = &applied {
+        let now_nanos = elapsed_nanos(pace.origin, Instant::now());
+        if let Some(held_back) = pace.not_stored.admit(now_nanos) {
+            tracing::warn!(
+                partition,
+                %error,
+                held_back,
+                "a replica cannot store what its leader has sent; trying again"
+            );
+        }
+    }
+    applied.map(|_| ())
 }
 
 /// The monotonic nanoseconds elapsed from a partition's throttle `origin` to the instant `at`, for the
@@ -2813,6 +2850,173 @@ mod tests {
             apply.join().unwrap().is_ok(),
             "the off-lock apply completed once the fsync was released"
         );
+    }
+
+    /// What a leader has got from a follower.
+    #[derive(Debug, Default)]
+    struct Received {
+        links: u32,
+        fetches: u32,
+        /// How many messages the last fetch asked for.
+        asked_for: u32,
+        /// The end of what the follower has on its disk, as far as it has said.
+        reported: u64,
+    }
+
+    /// Serves the follower that connects to `listener` until `is_done`, but not longer than a minute. `answer`
+    /// is given what the follower asks for, and the link ends if there is no answer.
+    fn serve_follower(
+        listener: &TcpListener,
+        answer: impl Fn(&FetchRecordsBody) -> Option<FetchResponseBody>,
+        is_done: impl Fn(&Received) -> bool,
+    ) -> Received {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let mut received = Received::default();
+        let mut link = None;
+        while !is_done(&received) && start.elapsed() < Duration::from_secs(60) {
+            let Some(open) = &mut link else {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(DATAPLANE_POLL)).unwrap();
+                        received.links += 1;
+                        link = Some(DataPlaneLink::new(stream));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+                continue;
+            };
+            match open.recv() {
+                Ok(Some((partition, DataPlaneFrame::FetchRequest(fetch)))) => {
+                    received.fetches += 1;
+                    received.asked_for = fetch.max_records;
+                    let sent = answer(&fetch).map(|response| {
+                        open.send(partition, &DataPlaneFrame::FetchResponse(response))
+                    });
+                    if !matches!(sent, Some(Ok(()))) {
+                        link = None;
+                    }
+                }
+                Ok(Some((_, DataPlaneFrame::AckReplicated(report)))) => {
+                    received.reported = report.fsynced_offset;
+                }
+                Err(DataPlaneWireError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                _ => link = None,
+            }
+        }
+        received
+    }
+
+    /// The server of a follower of the partition 0 with an empty log in `fs`.
+    fn follower_server<F: Filesystem + Clone + Send + Sync + 'static>(
+        fs: F,
+    ) -> Arc<Mutex<DataPlaneServer<F, ManualClock>>> {
+        let mut controller = DataPlaneController::new(2);
+        let log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+        controller.start_follower(0, log);
+        let seam = ProduceAckSeam::new(controller);
+        Arc::new(Mutex::new(DataPlaneServer::new(2, seam)))
+    }
+
+    /// A follower stores and reports what still fits on its disk. Then it waits, and does not fetch the same
+    /// messages from its leader over and over.
+    #[test]
+    fn a_follower_with_a_full_disk_waits_until_there_is_space() {
+        use crate::obs::tests::logged;
+        use ironbus_storage::limited::LimitedFs;
+        const PLENTY: u64 = 1 << 20;
+        let plane = leader_plane(leaked_leader_log(60));
+        let end = plane_served_end(&plane);
+        let mut leader: DataPlaneController<_, ManualClock> = DataPlaneController::new(1);
+        leader.start_leader(0, plane, EpochCache::new(), &[2], quorum3());
+        let answer = move |fetch: &FetchRecordsBody| leader.serve_fetch(0, fetch).ok();
+
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), PLENTY);
+        let server = follower_server(fs);
+        disk.set_free(1_000);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let leader = std::thread::spawn(move || {
+            let start = Instant::now();
+            let while_full = serve_follower(&listener, &answer, |received| received.fetches == 8);
+            let waited = start.elapsed();
+            disk.set_free(PLENTY);
+            let is_done = |received: &Received| received.reported == end;
+            let afterwards = serve_follower(&listener, &answer, is_done);
+            stop.store(true, Ordering::Release);
+            (while_full, waited, afterwards)
+        });
+        let divergence = FollowerDivergenceMetrics::default();
+        let security = PeerSecurity::disabled();
+        let events = logged(|| {
+            run_follower_fetch(0, addr, server, &shutdown, None, &divergence, security);
+        });
+        let (while_full, waited, afterwards) = leader.join().unwrap();
+
+        // The leader sends four messages at a time. The disk has no space for the last ones of such a batch.
+        let reported = while_full.reported;
+        assert!(reported > 4 && reported % 4 != 0, "{while_full:?}");
+        assert!(waited > Duration::from_secs(2), "{waited:?}");
+        assert_eq!((while_full.links, while_full.asked_for), (1, 1));
+        assert_eq!(afterwards.reported, end, "{afterwards:?}");
+        let events: Vec<_> = events
+            .iter()
+            .filter(|event| event.contains("cannot store what its leader has sent"))
+            .collect();
+        assert!((1..3).contains(&events.len()), "{events:?}");
+        assert!(events[0].contains(r#""partition":0"#), "{events:?}");
+        assert!(events[0].contains("the disk is full"), "{events:?}");
+    }
+
+    /// How long a follower with an empty log takes to connect `links` times to a leader that gives it `answer`.
+    /// It must not store anything.
+    fn time_for_links(
+        links: u32,
+        answer: impl Fn(&FetchRecordsBody) -> Option<FetchResponseBody>,
+    ) -> Duration {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let follower = std::thread::spawn(move || {
+            let server = follower_server(InMemoryFs::new());
+            let divergence = FollowerDivergenceMetrics::default();
+            let security = PeerSecurity::disabled();
+            run_follower_fetch(0, addr, server, &stop, None, &divergence, security);
+        });
+        let start = Instant::now();
+        let received = serve_follower(&listener, answer, |received| received.links == links);
+        let time = start.elapsed();
+        shutdown.store(true, Ordering::Release);
+        follower.join().unwrap();
+        assert_eq!((received.links, received.reported), (links, 0));
+        time
+    }
+
+    /// If a follower gets nowhere with its leader, it does not try again and again without a pause.
+    #[test]
+    fn a_follower_waits_before_it_connects_again() {
+        let plane = leader_plane(leaked_leader_log(20));
+        let mut leader: DataPlaneController<_, ManualClock> = DataPlaneController::new(1);
+        leader.start_leader(0, plane, EpochCache::new(), &[2], quorum3());
+        let time = time_for_links(3, |fetch| {
+            let mut response = leader.serve_fetch(0, fetch).unwrap();
+            let mut damaged = response.frame_bytes.to_vec();
+            damaged[50] ^= 1;
+            response.frame_bytes = damaged.into();
+            Some(response)
+        });
+        assert!(time >= Duration::from_secs(2), "{time:?}");
+
+        let time = time_for_links(6, |_| None);
+        assert!(time >= Duration::from_millis(500), "{time:?}");
     }
 
     /// The first offset the leader's read plane does NOT serve off-actor (its sealed-served end): chain

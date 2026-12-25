@@ -877,7 +877,8 @@ impl<F: Filesystem, C: Clock> Follower<F, C> {
     /// - [`ReplicationError::SeqMismatch`] if a validated frame's embedded seq does not match the
     ///   follower's positional seq (a diverged lineage) — fail-closed before appending it.
     /// - [`ReplicationError::RecordCountMismatch`] if the byte run does not hold the claimed count.
-    /// - [`ReplicationError::Storage`] if a local append / sync fails.
+    /// - [`ReplicationError::Storage`] if a local append / sync fails. The records before the one that could not
+    ///   be appended are kept and synced.
     pub fn apply_fetch_response(
         &mut self,
         resp: &FetchResponseBody,
@@ -943,8 +944,12 @@ impl<F: Filesystem, C: Clock> Follower<F, C> {
             // seq/offset, so the bytes are byte-for-byte what the old re-encode path emitted. Copying
             // them straight in skips the redundant re-frame + re-checksum (the same crc32c/xxh3 the
             // decode just computed) — only the re-ENCODE is removed, the validation stays on decode.
-            self.log
-                .append_frame_verbatim(&bytes[cursor..cursor + frame_len], &view)?;
+            let frame = &bytes[cursor..cursor + frame_len];
+            if let Err(e) = self.log.append_frame_verbatim(frame, &view) {
+                // Usually the disk is full. The records before this one are kept, and a quorum can need them.
+                self.log.sync()?;
+                return Err(e.into());
+            }
             appended += 1;
             cursor += frame_len;
         }
@@ -1418,6 +1423,59 @@ mod tests {
             out.push((name, buf));
         }
         out
+    }
+
+    /// A follower keeps what it could store before its disk was full, and goes on from there.
+    #[test]
+    fn a_follower_keeps_what_still_fits_on_its_disk() {
+        use ironbus_storage::limited::LimitedFs;
+        const PLENTY: u64 = 1 << 20;
+        let mut log = open_log(InMemoryFs::new(), small_config());
+        for i in 0..5_u8 {
+            log.append(&rec(&[i; 6])).unwrap();
+        }
+        log.sync().unwrap();
+        let plane = log.read_plane().unwrap();
+        let run = plane.read_range_raw(Offset::new(0), 100, None).unwrap().run;
+        let batch = FetchResponseBody {
+            high_watermark: 5,
+            first_offset: 0,
+            record_count: u32::try_from(run.record_count).unwrap(),
+            frame_bytes: run.bytes,
+        };
+        assert_eq!(batch.record_count, 4);
+
+        let mut partly = 0;
+        for free in 0..400 {
+            let (fs, disk) = LimitedFs::new(InMemoryFs::new(), PLENTY);
+            let log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+            let mut follower = Follower::new(log);
+            disk.set_free(free);
+            let stored = match follower.apply_fetch_response(&batch) {
+                Ok(_) => 4,
+                Err(ReplicationError::Storage(StorageError::DiskFull(_))) => {
+                    follower.next_fetch_offset().get()
+                }
+                Err(e) => panic!("{free}: {e}"),
+            };
+            assert_eq!(follower.durable_offset().get(), stored, "{free}");
+            partly += usize::from((1..4).contains(&stored));
+
+            disk.set_free(PLENTY);
+            let from = follower.next_fetch_offset();
+            let run = plane.read_range_raw(from, 100, None).unwrap().run;
+            let rest = FetchResponseBody {
+                first_offset: stored,
+                record_count: u32::try_from(run.record_count).unwrap(),
+                frame_bytes: run.bytes,
+                ..batch
+            };
+            follower.apply_fetch_response(&rest).unwrap();
+            let records = follower.log().read_from(Offset::new(0), 100).unwrap();
+            let payloads = records.iter().map(|record| record.payload[0]);
+            assert!(payloads.eq(0..4), "{free}");
+        }
+        assert!(partly > 100, "{partly}");
     }
 
     /// Drive a full leader→follower catch-up over the in-process [`ReplicationLink`] until the
