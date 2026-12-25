@@ -55,7 +55,7 @@ not a hard requirement.
 | | `--max-total-bytes` | `0` = unlimited | a disk-sized cap, e.g. `268435456` (256 MiB) | A hard durable-log byte cap. It bounds disk, not RSS directly, but a bounded log keeps the in-memory derived offset index (rebuilt from the log on startup) small, so it composes with the RAM bound. |
 | **Flash wear / slow storage** | `--storage memory` (#443) | `disk` | `memory` ONLY when reboot loss is acceptable | Removes flash writes and fsync latency entirely by holding the log in RAM: no files, no fsync, and NO restart durability (a stop or crash loses every acked message). Gated behind `--ephemeral-loss-ack` and a non-zero `--max-total-bytes`. See "When memory mode is the right call" below, including the tmpfs alternative. |
 | | `--checkpoint-interval` | `1024` (messages) | `1024` (default) or higher | The cursor is checkpointed after it advances this many offsets, so the checkpoint write rate stays far below one write per ack (edge flash endurance). A larger value writes the checkpoint less often (at the cost of redelivering more after an abrupt crash); do NOT lower it toward 1 on flash. |
-| | `--max-total-bytes` | `0` = unlimited | a disk-sized cap (as above) | Bounds total durable bytes so the log does not grow until the device fills; the drop-new shed backstop. |
+| | `--max-total-bytes` | `0` = unlimited | a disk-sized cap (as above) | Bounds total durable bytes so the log does not grow until the device fills; the drop-new shed backstop. Set one of the retention bounds (next row) too: without any, nothing ever makes room, and a full log refuses every message from then on. |
 | | `--max-retained-bytes` / `--max-age-ms` / `--max-messages` | `0` = off (each) | enable at least one, sized to the device | Retention reaps whole old, fully-consumed sealed segments (consumer-safe, never below the slowest consumer, never the active segment). Bounding the on-disk footprint bounds the rewrite/erase volume the flash sees over time (write amplification, #19). |
 | | `--disk-full-policy` | `drop-new` | `drop-new` (default) | When `--max-total-bytes` is hit, drop-new sheds the over-cap produce and preserves older accepted data, avoiding the extra force-reap writes (and the consumer truncation) that `drop-oldest` incurs. |
 | **Limited CPU** | (single-writer, always on) | n/a | n/a | Produces serialize through one writer and one `fdatasync` at a time; there is no thread-count knob to tune. Keep `--max-connections` (default `256`) modest so accept/decode work stays bounded. |
@@ -147,6 +147,8 @@ the loss window is genuinely acceptable), consumers tolerate replay-from-live af
 (`/healthz`, `/readyz`, `/metrics`, `/admin`, `top --addr`; there is no data dir for the
 offline verbs, ever). Size `--max-total-bytes` deliberately: in RAM it is the OOM guard, and
 stored records are resident memory ON TOP of the bounded buffers `--ram-ceiling-bytes` meters.
+Set `--max-retained-bytes` to the same value, so that messages that have been read make room for
+new ones.
 
 ### The honest tmpfs baseline
 

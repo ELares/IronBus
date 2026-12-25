@@ -56,6 +56,39 @@ fn disk() -> InMemoryFs {
     log.into_filesystem().into_inner()
 }
 
+/// A pass reads up to 8 segments, which is far too much to do for every message.
+#[test]
+fn segments_that_are_not_worth_compacting_are_only_read_again_for_a_reason() {
+    let (fs, control) = FaultFs::new(InMemoryFs::new());
+    let (mut log, clock) = open(fs);
+    let mut config = CompactionConfig::enabled();
+    let is_read_with = |log: &mut TestLog, config: &CompactionConfig| {
+        let before = control.open_count();
+        log.maybe_compact(config).unwrap();
+        control.open_count() > before
+    };
+    let is_read = |log: &mut TestLog| is_read_with(log, &CompactionConfig::enabled());
+    // Every one of these messages deletes another key. They stay for a day, for consumers that are away.
+    for key in 0..10 {
+        append(&mut log, &[key], b"");
+    }
+    config.min_dirty_ratio_permille = 900;
+    assert!(is_read_with(&mut log, &config));
+    assert!(!is_read_with(&mut log, &config));
+    assert!(is_read(&mut log), "the setting has changed");
+    assert!(!is_read(&mut log));
+    for key in 10..15 {
+        append(&mut log, &[key], b"");
+    }
+    assert!(is_read(&mut log), "there are more segments now");
+    assert!(!is_read(&mut log));
+    assert_eq!(log.durable_record_count(), 15);
+
+    clock.advance_millis(CompactionConfig::enabled().tombstone_ttl_ms + 1);
+    assert!(is_read(&mut log), "the messages have expired");
+    assert!(log.durable_record_count() < 5);
+}
+
 fn at_most(max_messages: u64) -> RetentionBounds {
     RetentionBounds {
         max_messages,

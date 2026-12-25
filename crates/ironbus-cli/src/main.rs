@@ -1193,7 +1193,9 @@ Notes:
     --disk-full-policy (default drop-new) sets what an over-cap produce does once --max-total-bytes
     is hit: drop-new sheds it (preserving older data); drop-oldest force-reaps the oldest sealed
     segment to make room then accepts it, so a slow consumer whose records are reaped gets a
-    one-time truncation notice and resumes at the oldest record still present.
+    one-time truncation notice and resumes at the oldest record still present. Under drop-new, only
+    retention makes room again, so set one of its bounds too, for example --max-retained-bytes to
+    the same value.
     --storage-mode (default per-stream) selects how NAMED streams are stored (#597): per-stream
     gives every named stream its own log under streams/<hex>/ (per-stream resilience isolation,
     today's behavior byte-for-byte); shared-wal is the high-stream-count density fallback where
@@ -4183,6 +4185,7 @@ fn resolved_view(
             config.disk_full_policy,
             DiskFullPolicyArg::DropOldest
         ),
+        compact: config.compact,
         // The durability none/async gate and the interval-trigger check are the shipped
         // `validate_durability`'s job (it runs first in `validate_serve_config` with the canonical
         // operator messages), so the coupled-set validator does NOT re-run them here.
@@ -9783,10 +9786,10 @@ fn run_broker<F: Filesystem + Clone + 'static>(
         "{}",
         materialized_config_line(config, &local.to_string(), data_dir)
     );
-    // The config-FILE non-fatal warnings (#86, #382): a downgraded unknown key
-    // (`--allow-unknown-config`) and the coupled-set warnings (a no-op `drop-oldest` with no byte
-    // cap). On stderr (the log stream), same as the materialized-config line, so an operator sees a
-    // setting that has no effect or a typo that was tolerated. Empty with no `--config`.
+    // The non-fatal warnings (#86, #382): a downgraded unknown key (`--allow-unknown-config`) and the
+    // coupled-set warnings (a no-op `drop-oldest` with no byte cap, or a byte cap with nothing that makes
+    // room again). On stderr (the log stream), same as the materialized-config line, so an operator sees a
+    // setting that has no effect or a typo that was tolerated.
     for warning in config_warnings {
         let _ = writeln!(std::io::stderr(), "WARN: config: {warning}");
     }
@@ -15928,6 +15931,20 @@ mod tests {
             "expected the coupled-set warning, got {:?}",
             parsed.config_warnings
         );
+    }
+
+    #[test]
+    fn a_size_limit_without_anything_that_makes_room_draws_a_warning() {
+        let is_warned = |more: &[&str]| {
+            let flags = [&["--max-total-bytes", "1000000"], more].concat();
+            let parsed = parse_serve_flags(&serve_args(&flags)).unwrap();
+            let mut warnings = parsed.config_warnings.iter();
+            warnings.any(|w| w.contains("nothing is ever deleted"))
+        };
+        assert!(is_warned(&[]));
+        assert!(!is_warned(&["--max-retained-bytes", "1000000"]));
+        assert!(!is_warned(&["--compact"]));
+        assert!(!is_warned(&["--disk-full-policy", "drop-oldest"]));
     }
 
     #[test]

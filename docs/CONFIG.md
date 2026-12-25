@@ -237,6 +237,17 @@ in addition to the size cap, but the locked `[storage]` table and the shipped
 here (COLD, COUPLED with `segment_size`) so the time roll is representable; the
 field and flag are the #4/#87 implementation residual.
 
+#### A log at `max_total_bytes` needs something that makes room
+
+Under the default `drop-new`, only retention does: set one of its [bounds](#retention-retention)
+too, for example `max_retained_bytes` to the same value. It never deletes messages that a
+consumer still needs. Without any, a full log refuses every message from then on, even if all
+others have been read, and the broker warns about that at the start
+([coupled set 5](#coupled-set-5-the-disk-full-byte-cap-vs-the-policy)).
+
+Only finished segments can be deleted. With a cap, a segment therefore takes at most a quarter
+of it (but at least 4096 bytes), even if `segment_size` is larger.
+
 #### `max_total_bytes` is a RECORD-region cap, not a disk/RAM budget (#493)
 
 `max_total_bytes` caps ONLY the framed **record region** — the sum, across every
@@ -265,7 +276,7 @@ Per-backend multiplier (record region → resident bytes):
 | Per-segment header/footer | 64 B/segment + 32 B/sealed segment | small unless `segment_size` is tiny (many segments) |
 | In-memory image (`--storage memory`) | **1x** the record region after #492 — production `--storage memory` runs the single-`Vec` `EphemeralFile`/`EphemeralFs` backend (no `live`+`durable` copy); the historical **2x** in-RAM copy now exists ONLY in the `InMemoryFile` crash-recovery simulation | ~`1x` of the resident framed bytes (the boot RAM guard still charges 2x conservatively — see RAM_BUDGET.md) |
 | Per-segment index cache (memory + disk) | a few entries per segment | small |
-| Disk preallocation (`--storage disk`) | the ACTIVE segment is preallocated to `segment_size` (default 64 MiB) | up to one `segment_size` of apparent disk use beyond the resident framed bytes |
+| Disk preallocation (`--storage disk`) | the ACTIVE segment is preallocated to `segment_size` (default 64 MiB), or to a quarter of `max_total_bytes` if that is less | up to that much apparent disk use beyond the resident framed bytes |
 
 **Honest live estimate.** The framed resident bytes (record region + every live
 segment's header + every sealed segment's footer, reap-tracked) are exposed
@@ -273,9 +284,10 @@ programmatically by `Log::resident_bytes_estimate()`. It excludes the in-memory
 image multiplier and disk preallocation on purpose (both are backend/config
 specific — add them from the table above). Practical sizing:
 
-- **Disk budget** ≈ `resident_bytes_estimate()` + `segment_size` (the active
-  segment's preallocation). To hold `max_total_bytes` of record bytes, provision at
-  least `max_total_bytes + (segment_count × 96 B framing) + segment_size`.
+- **Disk budget** ≈ `resident_bytes_estimate()` + the active segment's preallocation
+  (`segment_size` or `max_total_bytes / 4`, whichever is less). To hold `max_total_bytes`
+  of record bytes, provision at least that preallocation +
+  `max_total_bytes + (segment_count × 96 B framing)`.
 - **Memory budget** (`--storage memory`) ≈ `resident_bytes_estimate()` × the image
   multiplier, which is **1x** after #492 (production runs the single-`Vec`
   `EphemeralFile`/`EphemeralFs` backend, with no `live`+`durable` copy). The boot
@@ -623,6 +635,15 @@ so an operator who expected force-reap behavior learns the cap is missing.
 ```
 config warning: backpressure.disk_full_policy = "drop-oldest" has no effect:
   storage.max_total_bytes is unset (0 = unlimited), so no produce is ever over-cap
+```
+
+The opposite gets a warning too: a cap under `drop-new`, without retention or compaction.
+Nothing would ever be deleted then. A `retention.max_retained_bytes` above the cap does not
+count, because the log is full before it has that much.
+
+```
+config warning: storage.max_total_bytes is set, but nothing is ever deleted: once the log
+  is full, every message is refused, even if all others have been read. [...]
 ```
 
 ### Coupled set 6: compression codec vs dictionary id

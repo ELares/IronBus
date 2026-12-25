@@ -73,7 +73,7 @@ resume" below), so it is NOT fsynced on every ack.
 | `--max-in-flight <n>` | `1024` | The per-group max-ack-pending window: at most this many messages may be leased above the committed cursor at once. Must be at least 1. |
 | `--consumer-credit <n>` | `2048` | The per-connection un-acked message credit CEILING (#552): the most messages one connection may EVER hold un-acked. The window AUTO-TUNES from a 64 floor toward this ceiling as the consumer keeps draining (so a fast consumer is not pinned at 64/RTT) and backs off under backpressure. The effective per-fetch credit is the smaller of the current auto-tuned window, the byte budget, and the per-group `--max-in-flight` window. Must be at least 1. |
 | `--consumer-credit-bytes <n>` | `8388608` (8 MiB) | The per-connection un-acked byte budget (key plus headers plus payload), the RAM-side companion to `--consumer-credit`; `0` means unlimited. A single message larger than the whole budget is still delivered when nothing is in flight, so it never wedges. |
-| `--max-segment-bytes <n>` | `67108864` | The soft per-segment size cap (64 MiB). Must be at least 4096 (smaller caps proliferate segments). |
+| `--max-segment-bytes <n>` | `67108864` | The soft per-segment size cap (64 MiB). A quarter of `--max-total-bytes` applies if that is less. Must be at least 4096 (smaller caps proliferate segments). |
 | `--max-total-bytes <bytes>` | `0` (unlimited) | The hard durable-log byte cap. At or over it, a produce is rejected (drop-new shed) with an `at capacity` error. See "Bounding disk use" below. |
 | `--max-retained-bytes <bytes>` | `0` (off) | Size-based retention: reclaim whole old SEALED segments, once every group has committed past them, while the durable log exceeds this many record bytes. See "Bounding disk use" below. |
 | `--max-age-ms <ms>` | `0` (off) | Time-based retention: reclaim a fully-consumed sealed segment once its newest record is older than this many milliseconds. See "Bounding disk use" below. |
@@ -123,7 +123,10 @@ in. The model is spill, then shed, with retention draining behind it:
   log is at or over it, a produce is rejected before any write: nothing is appended, no
   offset advances, and the producer is told promptly with an `at capacity` error rather
   than a silent drop or a hang. The writer stays live, so a later produce succeeds once
-  retention frees space. `0` (the default) means unlimited.
+  retention frees space. `0` (the default) means unlimited. **Set one of the retention
+  bounds below too**, for example `--max-retained-bytes` to the same value. Without any,
+  nothing is ever deleted, and a full log refuses every message from then on, even if all
+  others have been read. The broker warns about that at the start.
 - Retention reclaims space as consumers drain. The three retention bounds are
   `--max-retained-bytes <bytes>` (reclaim while the log exceeds this many durable record
   bytes), `--max-age-ms <ms>` (reclaim a segment whose newest record is older than this
@@ -133,7 +136,9 @@ in. The model is spill, then shed, with retention draining behind it:
 
 Retention is consumer-safe: it never deletes a record a consumer still needs. The
 reclaim unit is a whole sealed segment, never a partial one and never the active
-segment. A segment is reclaimed oldest first, and only once every TOUCHED consumer group
+segment. So that there are some in a full log, a segment takes at most a quarter of
+`--max-total-bytes`, even if `--max-segment-bytes` is larger.
+A segment is reclaimed oldest first, and only once every TOUCHED consumer group
 has committed past it, so the slowest consumer's records are never reaped. A group is
 touched once it has ever seen any consumer interaction (a poll, ack, nack, term,
 progress, or subscribe; for a named broadcast group, a cumulative ack) or has a durable
@@ -158,7 +163,8 @@ The DEFAULT disk-full policy is drop-new: when the byte cap is hit, IronBus shed
 new produce, it does not delete old acknowledged records. The opt-in
 `--disk-full-policy drop-oldest` instead force-reaps the oldest sealed segment to admit
 the new produce; a consumer whose records were force-reaped sees a one-time truncation
-notice and resumes at the oldest record still present.
+notice and resumes at the oldest record still present. It applies to the default stream
+only. All others shed the new produce ([#1116](https://github.com/ELares/IronBus/issues/1116)).
 
 The two relevant metrics on `/metrics` are `ironbus_produce_rejected_total` (produces shed
 by the byte cap) and `ironbus_segments_reaped_total` (segments reclaimed by retention).
@@ -168,8 +174,11 @@ by the byte cap) and `ironbus_segments_reaped_total` (segments reclaimed by rete
 The opt-in ephemeral backend (#443) runs the SAME engine entirely in RAM:
 
 ```sh
-ironbus serve --storage memory --ephemeral-loss-ack --max-total-bytes 67108864
+ironbus serve --storage memory --ephemeral-loss-ack --max-total-bytes 67108864 \
+  --max-retained-bytes 67108864
 ```
+
+The last option lets it delete messages that have been read when the 64 MiB are full.
 
 **When to use it.** Hot-path fan-out, spill-to-RAM buffering, and test rigs where flash wear
 or fsync latency is the binding constraint and the data is reconstructible from a live

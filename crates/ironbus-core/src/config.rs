@@ -576,7 +576,8 @@ pub struct ConfigVerdict {
     /// The fatal coupled-set / range violations. A non-empty list refuses the boot (or keeps
     /// the old config on a reload).
     pub errors: Vec<ValidationError>,
-    /// The non-fatal warnings (a setting with no effect, e.g. `drop-oldest` with no byte cap).
+    /// The non-fatal warnings (a setting with no effect, e.g. `drop-oldest` with no byte cap, or one that
+    /// is hardly meant that way).
     pub warnings: Vec<String>,
 }
 
@@ -593,9 +594,9 @@ impl ConfigVerdict {
 /// `Copy` view (the validator reads it, never mutates), built by the CLI from its
 /// `ServeConfig`. Keeping the validator over this neutral struct (not over the CLI's
 /// `ServeConfig`) is what lets it live in the IO-free core and be unit-tested without the CLI.
-// The four bools mirror four independent coupled-set inputs (the loss-ack, the explicit-retention
-// request, the drop-oldest policy, and the durability-gate switch); each is a distinct cross-key
-// signal, not a packed state, so a flat view of them is the right shape rather than an enum.
+// The bools mirror independent coupled-set inputs (the loss-ack, the explicit-retention request, the
+// drop-oldest policy, compaction, and the durability-gate switch); each is a distinct cross-key signal,
+// not a packed state, so a flat view of them is the right shape rather than an enum.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedConfig {
@@ -628,6 +629,8 @@ pub struct ResolvedConfig {
     pub max_total_bytes: u64,
     /// True when `backpressure.disk_full_policy` is `drop-oldest`.
     pub disk_full_policy_drop_oldest: bool,
+    /// True when compaction is on (`--compact`).
+    pub compact: bool,
     /// Run the DURABILITY coupled-set rules (the none/async loss-ack gate and the interval-trigger
     /// check). The CLI sets this `false` because its shipped `validate_durability` already enforces
     /// the gate downstream with the canonical operator messages (and the existing tests expect parse
@@ -745,6 +748,25 @@ pub fn validate_coupled_sets(config: &ResolvedConfig) -> ConfigVerdict {
         verdict.warnings.push(
             "backpressure.disk_full_policy = \"drop-oldest\" has no effect: \
              storage.max_total_bytes is unset (0 = unlimited), so no produce is ever over-cap"
+                .to_string(),
+        );
+    }
+    // The opposite: with a cap and nothing that deletes messages, the log fills up once and for all. A
+    // retained size above the cap is never reached.
+    let is_size_bound =
+        config.max_retained_bytes != 0 && config.max_retained_bytes <= config.max_total_bytes;
+    if config.max_total_bytes != 0
+        && !config.disk_full_policy_drop_oldest
+        && !config.compact
+        && !is_size_bound
+        && config.max_age_ms == 0
+        && config.max_messages == 0
+    {
+        verdict.warnings.push(
+            "storage.max_total_bytes is set, but nothing is ever deleted: once the log is full, every \
+             message is refused, even if all others have been read. Set retention.max_retained_bytes \
+             to at most storage.max_total_bytes, or one of the other retention bounds, or \
+             backpressure.disk_full_policy = \"drop-oldest\""
                 .to_string(),
         );
     }
@@ -1050,6 +1072,7 @@ mod tests {
             retention_requested: false,
             max_total_bytes: 0,
             disk_full_policy_drop_oldest: false,
+            compact: false,
             // The pure-core unit tests exercise the durability teeth, so the gate is ON here.
             enforce_durability_gate: true,
         }
@@ -1123,5 +1146,45 @@ mod tests {
         assert!(v.is_ok(), "a no-op policy is a warning, not a fatal error");
         assert_eq!(v.warnings.len(), 1);
         assert!(v.warnings[0].contains("has no effect"));
+    }
+
+    #[test]
+    fn a_cap_warns_if_nothing_makes_room() {
+        let base = ResolvedConfig {
+            max_total_bytes: 1000,
+            ..base_resolved()
+        };
+        let warned = |c: ResolvedConfig| {
+            let v = validate_coupled_sets(&c);
+            assert!(v.is_ok());
+            v.warnings
+                .iter()
+                .any(|w| w.contains("nothing is ever deleted"))
+        };
+        assert!(warned(base));
+        // The log is full before it has that much.
+        let retained = |max_retained_bytes| ResolvedConfig {
+            max_retained_bytes,
+            ..base
+        };
+        assert!(warned(retained(1001)));
+        assert!(!warned(retained(1000)));
+        assert!(!warned(ResolvedConfig {
+            max_age_ms: 1,
+            ..base
+        }));
+        assert!(!warned(ResolvedConfig {
+            max_messages: 1,
+            ..base
+        }));
+        assert!(!warned(ResolvedConfig {
+            compact: true,
+            ..base
+        }));
+        assert!(!warned(ResolvedConfig {
+            disk_full_policy_drop_oldest: true,
+            ..base
+        }));
+        assert!(!warned(base_resolved()), "there is no cap");
     }
 }

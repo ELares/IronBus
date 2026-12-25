@@ -397,6 +397,16 @@ impl<F: Filesystem, C: Clock> PartitionedStream<F, C> {
         self.keyless_selector.next(self.count)
     }
 
+    /// The partition that [`append`](PartitionedStream::append) would use for a record with this `key`. For
+    /// an empty one, this moves on to the next partition.
+    pub fn next_partition(&mut self, key: &[u8]) -> PartitionIndex {
+        if key.is_empty() {
+            self.next_keyless_partition()
+        } else {
+            partition_for_key(key, self.count)
+        }
+    }
+
     /// Routes ONE publish to its partition applying the keyed-vs-keyless split in one place (the
     /// single per-record entry point): a non-empty `record.key` routes by the stable hash, an empty
     /// key spreads by round-robin. Returns the partition and the [`Offset`] within it.
@@ -407,11 +417,9 @@ impl<F: Filesystem, C: Clock> PartitionedStream<F, C> {
         &mut self,
         record: &Append<'_>,
     ) -> Result<(PartitionIndex, Offset), StorageError> {
-        if record.key.is_empty() {
-            self.append_keyless(record)
-        } else {
-            self.append_keyed(record)
-        }
+        let idx = self.next_partition(record.key);
+        let offset = self.partitions[idx.as_usize()].append(record)?;
+        Ok((idx, offset))
     }
 
     /// Reads up to `max_records` records (and at most `max_bytes` encoded frame bytes, if set) from
@@ -785,7 +793,10 @@ mod tests {
         let (mut stream, _) = open(&fs, 4);
         // Eight keyless appends cycle 0,1,2,3,0,1,2,3.
         let landed: Vec<u32> = (0..8)
-            .map(|n| stream.append_keyless(&keyless(&[n])).unwrap().0.get())
+            .map(|n| match n {
+                0..=2 => stream.append_keyless(&keyless(&[n])).unwrap().0.get(),
+                _ => stream.append(&keyless(&[n])).unwrap().0.get(),
+            })
             .collect();
         assert_eq!(landed, vec![0, 1, 2, 3, 0, 1, 2, 3]);
         stream.sync_all().unwrap();

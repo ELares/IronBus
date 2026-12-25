@@ -404,7 +404,7 @@ fn run_is_dirty_enough(sources: &[SourceSegment], now_ms: u64, config: &Compacti
     ratio_permille >= u64::from(config.min_dirty_ratio_permille)
 }
 
-/// A candidate source segment for [`select_dirty_run`]: a sealed, ordinary, non-active segment and
+/// A candidate source segment for [`next_run`]: a sealed, ordinary, non-active segment and
 /// its dense offset range, so the trigger can choose an offset-contiguous run of whole segments.
 struct Candidate {
     id: u64,
@@ -413,7 +413,7 @@ struct Candidate {
 }
 
 /// The resident metadata one sealed segment contributes to compaction-trigger DISCOVERY (#824): the
-/// three facts [`select_dirty_run`] needs to build a [`Candidate`] without touching disk. The Log
+/// three facts [`next_run`] needs to build a [`Candidate`] without touching disk. The Log
 /// feeds these straight from its in-memory `SegmentSlot`s (`id`, `base_offset`, `record_count`, and
 /// whether the slot is a compacted survivor), so the per-produce-commit trigger no longer re-reads +
 /// CRC-validates every sealed segment just to learn counts it already holds in RAM. Selection does
@@ -437,36 +437,25 @@ pub struct SealedSegmentMeta {
 }
 
 /// Picks the FIRST adjacent run of up to `max_source_segments` sealed segments (the OLDEST sealed
-/// segments, never the active one) whose combined dirty ratio meets the trigger, and returns their
-/// ids (#337). Returns `None` when compaction is off, there are fewer than two segments (so nothing
-/// but the active one), or no eligible run meets `min_dirty_ratio`.
+/// segments, never the active one), and returns their ids (#337). [`is_worth_it`] tells whether to
+/// compact them. Returns none when compaction is off or there are fewer than two eligible segments.
 ///
-/// This is the event-driven trigger the engine consults off the hot path: discovery reads NOTHING
-/// from disk — it builds the candidate set from the caller's resident `sealed` slot metadata (#824)
-/// — and then reads ONLY the chosen bounded run (capped to `max_source_segments`) to score its dirty
-/// ratio, so the pass it feeds [`compact_run`] is rate-capped to `max_source_segments`.
+/// This reads NOTHING from disk: it builds the candidate set from the caller's resident `sealed` slot
+/// metadata (#824).
 ///
 /// `sealed` is the Log's in-memory view of every SEALED segment (the active one is excluded by the
 /// caller and, defensively, by the `id >= active_segment_id` guard here). Before #824 discovery
 /// re-opened, fully re-read and CRC-validated EVERY sealed segment on each produce commit purely to
 /// recover `base_offset` (a header fact) and the record count (the sealed footer's `record_count`,
 /// also resident in each slot), an O(total sealed records) cost per commit that grew with the log.
-///
-/// # Errors
-/// Propagates an IO error or a segment decode error from reading the chosen run to score it.
-pub fn select_dirty_run<F, C>(
-    fs: &F,
-    clock: &C,
+#[must_use]
+pub fn next_run(
     config: &CompactionConfig,
     active_segment_id: u64,
     sealed: &[SealedSegmentMeta],
-) -> Result<Option<Vec<u64>>, StorageError>
-where
-    F: Filesystem,
-    C: Clock,
-{
+) -> Vec<u64> {
     if !config.enabled || config.max_source_segments == 0 {
-        return Ok(None);
+        return Vec::new();
     }
     // Candidate sources are SEALED, ORDINARY (never already-compacted), non-active segments. A
     // compacted segment is never re-compacted as a source: it is already the survivor set for its
@@ -492,7 +481,7 @@ where
         });
     }
     if candidates.is_empty() {
-        return Ok(None);
+        return Vec::new();
     }
     // Sort by base offset and take the LOWEST run of up to `max_source_segments` that is
     // offset-CONTIGUOUS (each segment's base equals the previous segment's end). Stop the run at the
@@ -519,18 +508,35 @@ where
         // A single segment is not worth a compaction pass (nothing adjacent to merge across); the
         // trigger wants an adjacent RUN. This also keeps a lone dirty segment from being rewritten
         // repeatedly with no net reclamation.
-        return Ok(None);
+        run.clear();
     }
-    let now_ms = clock.now_unix_millis();
+    run
+}
+
+/// Whether the combined dirty ratio of the segments `run` meets the trigger, so that compacting them is
+/// worth it (#337). It reads all of them, which is why [`next_run`] caps their number.
+///
+/// # Errors
+/// Propagates an IO error or a segment decode error.
+pub fn is_worth_it<F, C>(
+    fs: &F,
+    clock: &C,
+    config: &CompactionConfig,
+    run: &[u64],
+) -> Result<bool, StorageError>
+where
+    F: Filesystem,
+    C: Clock,
+{
     let mut sources = Vec::with_capacity(run.len());
-    for &id in &run {
+    for &id in run {
         sources.push(read_source_segment(fs, id)?);
     }
-    if run_is_dirty_enough(&sources, now_ms, config) {
-        Ok(Some(run))
-    } else {
-        Ok(None)
-    }
+    Ok(run_is_dirty_enough(
+        &sources,
+        clock.now_unix_millis(),
+        config,
+    ))
 }
 
 /// Whether `name` is the kind of file `parse_segment_file_name` rejects (a foreign/transient file),
@@ -635,14 +641,21 @@ mod tests {
         assert!(!cfg.enabled);
         let out = compact_run(&fs, &clock, &cfg, &[0], 99).unwrap();
         assert_eq!(out, CompactionOutcome::default());
-        assert!(select_dirty_run(&fs, &clock, &cfg, 1, &[])
-            .unwrap()
-            .is_none());
+        let sealed = [0, 1].map(|id| SealedSegmentMeta {
+            id,
+            base_offset: id,
+            record_count: 1,
+            is_compacted: false,
+        });
+        assert!(next_run(&cfg, 2, &sealed).is_empty());
+        let cfg = CompactionConfig::enabled();
+        assert_eq!(next_run(&cfg, 2, &sealed), [0, 1]);
+        assert!(next_run(&cfg, 1, &sealed).is_empty(), "one is not enough");
     }
 
     /// Reads the resident sealed-segment metadata a Log would hold, straight from each sealed
     /// segment's header + footer, mirroring `SegmentSlot { id, base_offset, record_count, .. }`. Test
-    /// setup only: it stands in for the in-memory slots the engine feeds `select_dirty_run` (#824).
+    /// setup only: it stands in for the in-memory slots the engine feeds `next_run` (#824).
     fn sealed_meta(fs: &InMemoryFs, active_id: u64) -> Vec<SealedSegmentMeta> {
         let mut out = Vec::new();
         for id in segment_ids(fs).unwrap() {
@@ -663,18 +676,18 @@ mod tests {
     }
 
     /// #824: candidate discovery builds its set from the resident slot metadata (`SealedSegmentMeta`)
-    /// and opens ONLY the chosen run — it no longer opens + CRC-scans every sealed segment on the
-    /// per-produce path. This pins that metadata-only property: after capturing the metadata we DELETE
-    /// the highest sealed segment's file (an unselected candidate), and `select_dirty_run` still
-    /// selects the dirty LOW run (capped to `max_source_segments`, which excludes the high segment) —
-    /// had discovery opened every sealed segment, the missing high file would surface as an error.
+    /// and only the chosen run is opened, not every sealed segment on the per-produce path. This pins
+    /// that metadata-only property: after capturing the metadata we DELETE the highest sealed segment's
+    /// file (an unselected candidate), and the dirty LOW run (capped to `max_source_segments`, which
+    /// excludes the high segment) is still selected. Had every sealed segment been opened, the missing
+    /// high file would surface as an error.
     ///
     /// This is a perf change: on a valid log the SELECTION is identical to the old scan-driven path,
     /// so a *behavioral* regression is guarded by the existing compaction / determinism suite — this
     /// test pins the new metadata-only entry point (it does not, and cannot, discriminate against the
     /// behavior-preserving old code).
     #[test]
-    fn select_dirty_run_discovers_from_metadata_and_skips_unselected_segments() {
+    fn the_next_run_is_found_from_metadata_and_skips_unselected_segments() {
         let fs = InMemoryFs::new();
         let mut log = Log::open(fs.clone(), ManualClock::new(), small_config()).unwrap();
         // Many superseding versions per key force several sealed rolls, each with dropped versions.
@@ -703,10 +716,9 @@ mod tests {
             ..CompactionConfig::enabled()
         };
         let clock = ManualClock::new();
-        let run = select_dirty_run(&fs, &clock, &cfg, active, &meta)
-            .expect("discovery must not open the unselected high segment")
-            .expect("the dirty low run should be selected");
+        let run = next_run(&cfg, active, &meta);
         assert_eq!(run.len(), 2, "the run is capped to max_source_segments");
+        assert!(is_worth_it(&fs, &clock, &cfg, &run).unwrap());
         assert!(
             !run.contains(&highest),
             "the unselected high segment is never part of the low run"
