@@ -398,17 +398,19 @@ jobs:
       # prove the binary can actually START on its target ISA. A musl/qemu startup fault (a relocation
       # the loader cannot apply, a bad TLS or stack-guard setup, host-sysroot leakage) links clean but
       # crashes on first instruction, and only EXECUTING the artifact catches it (#100, parent #17).
-      # The aarch64 and armv7 emulators come from apt's qemu-user-static (invoked explicitly, no
-      # binfmt registration needed), so this job adds no new pinned `uses:` action.
-      - name: install qemu-user-static for the cross-arch smoke
+      # The aarch64 and armv7 emulators come from apt's qemu-user (invoked explicitly, no binfmt
+      # registration needed), so this job adds no new pinned `uses:` action. NOT qemu-user-static:
+      # Ubuntu 26.04 dropped that package and its `-static` binary names, while qemu-user ships
+      # `qemu-aarch64` and `qemu-arm` on both 24.04 and 26.04.
+      - name: install qemu-user for the cross-arch smoke
         if: matrix.target != 'x86_64-unknown-linux-musl'
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user-static
+          sudo apt-get install -y --no-install-recommends qemu-user
       # The per-target SMOKE: run the freshly-built static binary and assert it EXECUTES, not merely
       # that it links static. x86_64-musl runs natively on the x86_64 runner; aarch64 and armv7 run
-      # under qemu-user (explicit qemu-<arch>-static, no Docker, no binfmt). Each check is
+      # under qemu-user (explicit qemu-<arch>, no Docker, no binfmt). Each check is
       # deterministic and offline (no server, no socket, no thread), so it is fast and non-flaky under
       # qemu-user: `--version` and `--help` are pure stdout-and-exit, and `dump` on an EMPTY data dir
       # exercises the storage open + offline-reader scan path then exits 0 with no record to decode. A
@@ -425,8 +427,8 @@ jobs:
           # avoids the empty-array-under-`set -u` pitfall of `"${arr[@]}"`.
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-musl)      qemu=""                  ;;
-            aarch64-unknown-linux-musl)     qemu="qemu-aarch64-static" ;;
-            armv7-unknown-linux-musleabihf) qemu="qemu-arm-static"   ;;
+            aarch64-unknown-linux-musl)     qemu="qemu-aarch64"     ;;
+            armv7-unknown-linux-musleabihf) qemu="qemu-arm"         ;;
             *) echo "::error::no smoke runner for ${{ matrix.target }}"; exit 1 ;;
           esac
           # `ironbus --version` is a single deterministic line `ironbus <semver>`, exit 0.

@@ -39,6 +39,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+# A pedantic style lint new in Rust 1.99: it wants `assert_eq!(v, [])` over `assert!(v.is_empty())`.
+# The latter reads better and is used across the tests, so the lint is not adopted.
+assert_is_empty = "allow"
 
 # Size-optimized, reproducible release profile (#101): minimize the static musl binary for
 # scarce edge flash. `opt-level = "s"` (not "z", which is gated on a #19 throughput check),

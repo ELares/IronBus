@@ -157,10 +157,14 @@ pub fn server_config_mtls_from_pem(
     if added == 0 {
         return Err(TlsConfigError::NoTrustAnchor);
     }
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
-        .build()
-        .map_err(|e| TlsConfigError::ClientVerifier(e.to_string()))?;
-    let config = ServerConfig::builder_with_provider(provider())
+    let provider = provider();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        provider.clone(),
+    )
+    .build()
+    .map_err(|e| TlsConfigError::ClientVerifier(e.to_string()))?;
+    let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(TLS13_ONLY)
         .expect("TLS 1.3 is supported by the aws-lc-rs provider")
         .with_client_cert_verifier(verifier)
@@ -356,12 +360,12 @@ kQXnPnAxy3Jc6Zs9blJsL8IrT0lre7UCig1h/UYE0g==
         ));
     }
 
-    /// Drive a full in-memory handshake between a rustls server and client, returning the negotiated
-    /// protocol version (server side). Panics if either side errors.
+    /// Drive a full in-memory handshake between a rustls server and client, returning the server side.
+    /// Panics if either side errors.
     fn handshake(
         server_config: Arc<ServerConfig>,
         client_config: Arc<ClientConfig>,
-    ) -> rustls::ProtocolVersion {
+    ) -> rustls::ServerConnection {
         let mut server = rustls::ServerConnection::new(server_config).unwrap();
         let mut client = rustls::ClientConnection::new(
             client_config,
@@ -384,8 +388,6 @@ kQXnPnAxy3Jc6Zs9blJsL8IrT0lre7UCig1h/UYE0g==
             "server never completed the handshake"
         );
         server
-            .protocol_version()
-            .expect("a negotiated protocol version")
     }
 
     /// Move all pending TLS bytes from `src` to `dst`, then let `dst` process them.
@@ -411,12 +413,18 @@ kQXnPnAxy3Jc6Zs9blJsL8IrT0lre7UCig1h/UYE0g==
         let sc = Arc::new(server_config());
         let cc =
             Arc::new(client_config_from_pem(SERVER_CERT).expect("client trusts the server cert"));
-        let version = handshake(sc, cc);
+        let server = handshake(sc, cc);
         assert_eq!(
-            version,
-            rustls::ProtocolVersion::TLSv1_3,
+            server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3),
             "the negotiated version must be exactly TLS 1.3"
         );
+        // docs/TRANSPORT.md section 1.2 says X25519 is preferred, but the preference is rustls's default,
+        // which an update can change (0.23.48 and 0.23.49 did). Clients that are already deployed would
+        // then pay an extra round trip on every connect, so change it, and the document, on purpose.
+        let group = server.negotiated_key_exchange_group();
+        assert_eq!(group.unwrap().name(), rustls::NamedGroup::X25519);
+        assert_eq!(server.handshake_kind(), Some(rustls::HandshakeKind::Full));
     }
 
     #[test]

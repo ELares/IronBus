@@ -128,10 +128,10 @@ proptest! {
     /// published `high_water` equals the model's `(epoch, last_seq, last_offset)` triple. This pins,
     /// simultaneously, all five invariants #842 calls out:
     ///   * every recorded Fresh gets a strictly increasing offset;
-    ///   * a retry of a recorded seq is Duplicate{offset == model.last_offset} and never advances;
-    ///   * high_water's last_seq is monotonic non-decreasing within an epoch and resets to None on a
+    ///   * a retry of a recorded seq is `Duplicate{offset == model.last_offset}` and never advances;
+    ///   * `high_water`'s `last_seq` is monotonic non-decreasing within an epoch and resets to None on a
     ///     strictly higher epoch;
-    ///   * any epoch strictly below the model epoch is Fenced{current_epoch};
+    ///   * any epoch strictly below the model epoch is `Fenced{current_epoch}`;
     ///   * seq > last + 1 is OutOfOrder{expected: last + 1}.
     #[test]
     fn check_and_record_match_the_model_over_random_streams(

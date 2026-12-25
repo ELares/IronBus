@@ -329,7 +329,7 @@ mod tests {
             prop_assert_eq!(c.disposition(deliveries), expected);
         }
 
-        /// nack_backoff matches the contract stated directly (not the implementation's
+        /// `nack_backoff` matches the contract stated directly (not the implementation's
         /// index arithmetic): attempts 1..=len map to schedule[0..len], everything beyond
         /// len clamps to the last entry, attempt 0 is treated as the first, and an empty
         /// schedule is always 0.

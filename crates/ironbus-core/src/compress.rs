@@ -1592,7 +1592,7 @@ mod zstd_tests {
     /// THE documented strictness exception of the #438 produce gate, pinned deterministically:
     /// the 9-byte descriptor (codec `zstd`, `dict_id` 0, claim 0) with an EMPTY stream is the
     /// ONE input the read side ACCEPTS but `validate_descriptor_shape` rejects. Empirically,
-    /// the locked `zstd` 0.13.3 `Decompressor::decompress_to_buffer(&[], &mut [])` returns
+    /// the locked `zstd` crate's `Decompressor::decompress_to_buffer(&[], &mut [])` returns
     /// `Ok` with 0 bytes written, so `decompress_payload` yields an empty payload; the gate
     /// still rejects because the wire contract (`docs/CONTRACTS.md`) normatively requires a
     /// non-empty stream under a compressing codec, and a genuine zstd encoder never emits an

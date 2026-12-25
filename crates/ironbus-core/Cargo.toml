@@ -48,9 +48,9 @@ lz4_flex = { version = "0.10", default-features = false, features = ["safe-encod
 # training API the dictionary lifecycle (#357) needs. CRUCIALLY the `pkg-config` feature is NOT enabled,
 # so zstd-sys VENDORS and STATICALLY compiles the bundled `zstd.1.5.7` C source (via its `cc` build dep)
 # rather than dynamically linking a system libzstd: this is the #77 musl-static requirement, verified in
-# the feature CI job. zstd-sys is `MIT/Apache-2.0` (on the deny allow-list) and is the SOLE C-FFI in the
-# whole project, permitted ONLY here under the deny.toml C-FFI allowlist (#102); the FFI lives inside the
-# zstd crate, so IronBus code adds no `unsafe`.
+# the feature CI job. zstd-sys is `BSD-3-Clause AND BSD-2-Clause` (both on the deny allow-list) and is
+# the SOLE C-FFI in the whole project, permitted ONLY here under the deny.toml C-FFI allowlist (#102);
+# the FFI lives inside the zstd crate, so IronBus code adds no `unsafe`.
 zstd = { version = "0.13", optional = true, default-features = false, features = ["zdict_builder"] }
 # OPT-IN, `zstd`-feature only: the content-addressed dict_id is `truncate_u32(BLAKE3-256(dict_bytes))`
 # per docs/DICTIONARY_LIFECYCLE.md §2. Pinned `>=1.5.5, <1.8.1` because blake3 1.8.1+ moved to

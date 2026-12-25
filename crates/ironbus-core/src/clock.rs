@@ -95,6 +95,8 @@ impl ManualClock {
 /// always returns `Some`, so `fetch_update` never fails; it only retries under
 /// contention.
 fn saturating_add(a: &AtomicU64, delta: u64) {
+    // Newer toolchains rename `fetch_update` to `try_update`, which the 1.78 MSRV does not have.
+    #[allow(deprecated)]
     let _ = a.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
         Some(v.saturating_add(delta))
     });
