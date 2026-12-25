@@ -614,15 +614,19 @@ impl<F: Filesystem, C: Clock> HubPushReceiver<F, C> {
         }
 
         // The hub's applied head IN LEAF-OFFSET TERMS. Each pushed record maps 1:1 to one hub append, so
-        // the hub log's next offset IS the leaf offset the hub has durably accepted through — the same
+        // the hub log's next offset IS the leaf offset up to which the hub has the records: the same
         // anchor the leaf's push cursor tracks. This is the de-dup key; we do NOT invent a parallel one.
         let hub_head = self.log.next_offset().get();
         let claimed_end = from.saturating_add(u64::from(req.record_count));
 
         // IDEMPOTENT RE-PUSH (#807): the whole claimed span [from, claimed_end) is already at/below the hub
         // head — a retry after a lost ack, or a duplicate push. ACK it as a no-op WITHOUT re-appending, so
-        // the leaf advances its cursor past the already-applied span instead of duplicating it.
+        // the leaf advances its cursor past the already-applied span instead of duplicating it. If flushing
+        // the span failed the first time, it is still not on the disk, and must not be acked.
         if claimed_end <= hub_head {
+            if self.log.synced_offset().get() < claimed_end {
+                self.log.sync()?;
+            }
             return Ok(PushOutcome {
                 appended: 0,
                 accepted_through_leaf_offset: claimed_end,
@@ -1095,6 +1099,7 @@ mod tests {
     use super::*;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::RecordFlags;
+    use ironbus_storage::fault::FaultFs;
     use ironbus_storage::fs::InMemoryFs;
     use ironbus_storage::log::{Append, LogConfig};
 
@@ -1500,6 +1505,27 @@ mod tests {
             2,
             "the span appears exactly once"
         );
+    }
+
+    #[test]
+    fn a_repush_is_not_acked_if_the_span_never_reached_the_disk() {
+        let (fs, faults) = FaultFs::new(InMemoryFs::new());
+        let hub_log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+        let mut hub = HubPushReceiver::new(hub_log);
+        let push = LeafPushRequest {
+            stream: "orders".to_string(),
+            from_leaf_offset: 0,
+            record_count: 2,
+            frame_bytes: frame_run(&[b"x", b"y"]),
+        };
+        faults.set_fail_sync(true);
+        assert!(hub.apply_push(&push).is_err());
+        faults.set_fail_sync(false);
+
+        // The leaf got no answer and pushes the span again. The hub has it, but only in memory.
+        assert_eq!(hub.log().next_offset().get(), 2);
+        let again = hub.apply_push(&push);
+        assert!(matches!(again, Err(LeafError::Storage(_))), "{again:?}");
     }
 
     #[test]

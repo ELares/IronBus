@@ -2468,9 +2468,9 @@ fn follower_fetch_loop<F, C>(
                         &handle, node_id,
                     ))
                 };
-                // The follower's next offset AFTER the apply (its fsync'd frontier) — what it just
-                // reported. The backlog is the leader's high-watermark minus this.
-                let next_offset = report.as_ref().map_or(from_offset, |r| r.fsynced_offset);
+                // What the follower has on its disk after the apply, which it reports now. The backlog is
+                // the leader's high-watermark minus this.
+                let durable_offset = report.as_ref().map_or(from_offset, |r| r.fsynced_offset);
                 if let Some(report) = report {
                     if link
                         .send(partition, &DataPlaneFrame::AckReplicated(report))
@@ -2481,11 +2481,12 @@ fn follower_fetch_loop<F, C>(
                 }
                 // #873 Phase 1 DETECTION (observation only). Latch the first suspected uncommitted-tail
                 // signal of this fetch-link session; the helper reads the committed floor + predicate and
-                // emits the operator WARN + bumps the bounded metric. Nothing durable is mutated.
+                // emits the operator WARN + bumps the bounded metric. Nothing durable is mutated. It only
+                // looks at an empty run, which has left the follower where it was.
                 if !divergence_suspected
                     && note_suspected_uncommitted_tail(
                         partition,
-                        next_offset,
+                        from_offset,
                         &resp,
                         status,
                         divergence,
@@ -2497,7 +2498,7 @@ fn follower_fetch_loop<F, C>(
                 // throttle internally treats a near-the-head backlog as steady-state (full-rate, no
                 // throttle); only a far-behind follower's catch-up is rate-limited.
                 let now_nanos = elapsed_nanos(origin, fetch_sent);
-                let backlog = leader_hw.saturating_sub(next_offset);
+                let backlog = leader_hw.saturating_sub(durable_offset);
                 throttle.observe_fetch(net_nanos, now_nanos);
                 let decision = throttle.decide(backlog, now_nanos);
                 budget = decision.budget;

@@ -494,14 +494,13 @@ pub fn apply_on_follower<F: Filesystem, C: Clock>(
     handle: &FollowerHandle<F, C>,
     resp: &FetchResponseBody,
 ) -> Result<u64, DataPlaneError> {
-    let outcome = lock_follower(handle)
-        .follower_mut()
-        .apply_fetch_response(resp)?;
-    Ok(outcome.next_offset)
+    let mut guard = lock_follower(handle);
+    guard.follower_mut().apply_fetch_response(resp)?;
+    Ok(guard.follower().durable_offset().get())
 }
 
-/// Build a follower HANDLE's [`AckReplicatedBody`] report ("I have fsync'd every record below my
-/// `next_offset`") under its per-partition lock (#809) — the off-global-lock twin of
+/// Build a follower HANDLE's [`AckReplicatedBody`] report ("I have fsync'd every record below
+/// `fsynced_offset`") under its per-partition lock (#809): the off-global-lock twin of
 /// [`DataPlaneController::follower_report`], called by the follower fetch thread after `apply_on_follower`.
 #[must_use]
 pub fn report_from_follower<F: Filesystem, C: Clock>(
@@ -510,7 +509,7 @@ pub fn report_from_follower<F: Filesystem, C: Clock>(
 ) -> AckReplicatedBody {
     AckReplicatedBody {
         follower_id: node_id,
-        fsynced_offset: lock_follower(handle).follower().next_fetch_offset().get(),
+        fsynced_offset: lock_follower(handle).follower().durable_offset().get(),
     }
 }
 
@@ -981,8 +980,8 @@ impl<F: Filesystem, C: Clock> DataPlaneController<F, C> {
 
     /// Apply a leader's `FetchResponse` to the follower's replica log for `partition`: re-validate
     /// every frame's CRC, append only validated frames, fsync, advance the follower's high-watermark.
-    /// Follower-only. Returns the follower's new fsync'd frontier (its `next_offset` after the synced
-    /// apply) — exactly what [`follower_report`](Self::follower_report) reports to the leader.
+    /// Follower-only. Returns the follower's new fsync'd frontier, which is exactly what
+    /// [`follower_report`](Self::follower_report) reports to the leader.
     ///
     /// # Errors
     /// [`DataPlaneError::WrongRole`] on a leader partition; [`DataPlaneError::Replication`] (fail
@@ -994,12 +993,7 @@ impl<F: Filesystem, C: Clock> DataPlaneController<F, C> {
         resp: &FetchResponseBody,
     ) -> Result<u64, DataPlaneError> {
         match self.roles.get(&partition) {
-            Some(PartitionRole::Follower { follower }) => {
-                let outcome = lock_follower(follower)
-                    .follower_mut()
-                    .apply_fetch_response(resp)?;
-                Ok(outcome.next_offset)
-            }
+            Some(PartitionRole::Follower { follower }) => apply_on_follower(follower, resp),
             Some(PartitionRole::Leader { .. }) => Err(DataPlaneError::WrongRole {
                 partition,
                 needed: "follower",
@@ -1009,7 +1003,7 @@ impl<F: Filesystem, C: Clock> DataPlaneController<F, C> {
     }
 
     /// Build the follower's [`AckReplicatedBody`] report for `partition`: "I have fsync'd every record
-    /// below my `next_offset`." The leader records this to advance its quorum-commit (#593). Reporting
+    /// below `fsynced_offset`." The leader records this to advance its quorum-commit (#593). Reporting
     /// the FSYNC'd (not merely received) frontier is what makes the leader's quorum-commit a
     /// quorum-FSYNC. Follower-only.
     ///
@@ -1017,10 +1011,9 @@ impl<F: Filesystem, C: Clock> DataPlaneController<F, C> {
     /// As [`make_fetch_request`](Self::make_fetch_request).
     pub fn follower_report(&self, partition: u64) -> Result<AckReplicatedBody, DataPlaneError> {
         match self.roles.get(&partition) {
-            Some(PartitionRole::Follower { follower }) => Ok(AckReplicatedBody {
-                follower_id: self.node_id,
-                fsynced_offset: lock_follower(follower).follower().next_fetch_offset().get(),
-            }),
+            Some(PartitionRole::Follower { follower }) => {
+                Ok(report_from_follower(follower, self.node_id))
+            }
             Some(PartitionRole::Leader { .. }) => Err(DataPlaneError::WrongRole {
                 partition,
                 needed: "follower",
@@ -1386,11 +1379,12 @@ impl<F: Filesystem + Clone, C: Clock> DataPlaneController<F, C> {
             let guard = lock_follower(&follower);
             let log = guard.follower().log();
             // APPLY-TIME COMMITTED-COMPLETENESS SELF-VERIFY (defense in depth, #618b): the node's OWN
-            // durable frontier (`next_offset`) must cover the committed-HW bar, else ABORT fail-closed so
-            // no leader missing committed data is ever created. `Err(frontier)` carries the offending value.
+            // durable frontier must cover the committed-HW bar, else ABORT fail-closed so
+            // no leader missing committed data is ever created. `Err(durable)` carries the offending value.
+            let durable = guard.follower().durable_offset().get();
             let frontier = log.next_offset();
-            if frontier.get() < committed_hw_bar {
-                Err(frontier.get())
+            if durable < committed_hw_bar {
+                Err(durable)
             } else {
                 let plane = Arc::new(
                     log.read_plane()
@@ -1863,6 +1857,7 @@ mod tests {
     use super::*;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::RecordFlags;
+    use ironbus_storage::fault::FaultFs;
     use ironbus_storage::fs::InMemoryFs;
     use ironbus_storage::io::RandomAccessFile;
     use ironbus_storage::log::{Append, LogConfig};
@@ -2878,6 +2873,60 @@ mod tests {
     }
 
     // ---- #618b apply-time committed-completeness self-verify (defense in depth) -------------------
+
+    #[test]
+    fn a_follower_whose_disk_failed_confirms_only_what_is_on_it() {
+        const P: u64 = 0;
+        // The fifth record finishes the first segment, so a follower can fetch four.
+        let mut leader_log = open_log(InMemoryFs::new(), small_config());
+        for _ in 0..5 {
+            leader_log.append(&rec(b"record")).unwrap();
+        }
+        leader_log.sync().unwrap();
+        let plane = leader_plane(&leader_log);
+        assert_eq!(plane_served_end(&plane), 4);
+        let mut leader = DataPlaneController::<InMemoryFs, ManualClock>::new(1);
+        leader.start_leader(P, plane, EpochCache::new(), &[1, 2], quorum3());
+
+        let (fs, faults) = FaultFs::new(InMemoryFs::new());
+        let log = Log::open(fs, ManualClock::new(), LogConfig::default()).unwrap();
+        let mut follower = DataPlaneController::new(2);
+        follower.start_follower(P, log);
+        let fetch = |follower: &mut DataPlaneController<_, _>, max_records| {
+            let req = follower.make_fetch_request(P, max_records, 0).unwrap();
+            let resp = leader.serve_fetch(P, &req).unwrap();
+            (
+                resp.record_count,
+                follower.apply_fetch_response(P, &resp).ok(),
+            )
+        };
+        assert_eq!(fetch(&mut follower, 2), (2, Some(2)));
+
+        faults.set_fail_sync(true);
+        assert_eq!(fetch(&mut follower, 2), (2, None));
+        faults.set_fail_sync(false);
+        let in_memory = follower.with_follower_log(P, |log| log.next_offset().get());
+        assert_eq!(in_memory, Some(4));
+
+        // The leader has nothing more, so the follower only says how far it is.
+        assert_eq!(fetch(&mut follower, 2), (0, Some(2)));
+        assert_eq!(follower.follower_report(P).unwrap().fsynced_offset, 2);
+        assert_eq!(follower.follower_high_watermark(P), Some(2));
+
+        // Nor may it lead when the others have confirmed more than it has.
+        let promoted =
+            follower.promote_follower_to_leader(P, LeaderEpoch::new(6), &[2], quorum3(), 3);
+        assert!(
+            matches!(
+                promoted,
+                Err(DataPlaneError::FailoverIncomplete {
+                    durable_frontier: 2,
+                    ..
+                })
+            ),
+            "{promoted:?}"
+        );
+    }
 
     #[test]
     fn promote_aborts_fail_closed_when_the_node_is_behind_the_committed_hw_bar() {
