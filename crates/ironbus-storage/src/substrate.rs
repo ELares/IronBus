@@ -263,12 +263,27 @@ pub fn resolve(requested: IoMode, class: SubstrateClass, host_direct: bool) -> I
 
 /// Resolves the io-mode for a real data directory: probes the backing substrate (Linux; a
 /// best-effort, fail-closed `/sys` walk) and runs the pure [`resolve`]. Non-Linux hosts skip the
-/// probe (there is no ``O_DIRECT`` to enable).
+/// probe (there is no ``O_DIRECT`` to enable). On Btrfs, ZFS and bcachefs, it is always buffered: they write
+/// changed data to another place, so formatting a segment in advance gains nothing there.
 #[must_use]
 pub fn resolve_for_dir(requested: IoMode, data_dir: &Path) -> IoModeResolution {
     // Buffered needs no probe (and the probe's only consumer is the direct/auto path).
     if requested == IoMode::Buffered {
         return resolve(requested, SubstrateClass::Unknown, host_supports_direct());
+    }
+    #[cfg(target_os = "linux")]
+    if std::fs::File::open(data_dir).is_ok_and(|dir| crate::io::is_copied_on_write(&dir)) {
+        return IoModeResolution {
+            mode: ResolvedIoMode::Buffered,
+            notes: vec![IoModeNote {
+                warn: requested == IoMode::Direct,
+                message: format!(
+                    "io-mode={}: the filesystem of the data directory does not overwrite in place, which direct \
+                     needs; using buffered (fully durable)",
+                    requested.as_str()
+                ),
+            }],
+        };
     }
     let class = classify(&probe_backing_substrate(data_dir));
     resolve(requested, class, host_supports_direct())

@@ -1137,9 +1137,10 @@ Notes:
     same I2 as buffered) — it targets the durable-single-op latency on network-durable block storage
     (EBS-class) by making the barrier metadata-free and page-cache-free, never by dropping it. auto
     enables direct only where a substrate probe confirms network-durable storage, and fails closed to
-    buffered otherwise. direct is Linux-only (no O_DIRECT elsewhere -> buffered). It is a COLD knob
-    (a change needs a restart) and never weakens durability in any mode; the resolved strategy is
-    logged at startup and echoed as io_mode= in the materialized-config line.
+    buffered otherwise. direct is Linux-only (no O_DIRECT elsewhere -> buffered), and not for Btrfs,
+    ZFS and bcachefs, which never overwrite in place (-> buffered). It is a COLD knob (a change needs
+    a restart) and never weakens durability in any mode; the resolved strategy is logged at startup
+    and echoed as io_mode= in the materialized-config line.
     --max-in-flight bounds the per-GROUP in-flight (max-ack-pending) window; --consumer-credit
     (default 2048) is the per-CONNECTION un-acked CEILING the auto-tuning credit window grows
     toward (#552): the window starts at a 64-message floor and grows toward this ceiling as the

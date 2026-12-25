@@ -8,7 +8,7 @@
 //! the foundation of recovery.
 
 use crate::damage::DamagedRange;
-use crate::io::{cut_off, is_no_space, last_nonzero_end, no_space, RandomAccessFile};
+use crate::io::{cut_off, is_no_space, last_nonzero_end, no_space, RandomAccessFile, Reservation};
 use crate::loss::{CapViolation, LossEvent, ReasonCode};
 use bytes::{Bytes, BytesMut};
 use ironbus_core::codec::{self, BodyChecksums, DecodeError, RecordView};
@@ -896,11 +896,17 @@ pub struct SegmentWriter<F: RandomAccessFile> {
     pending: Vec<u8>,
     /// The file position where `pending` begins: everything below it is already in the file.
     pending_base: u64,
-    /// The size at which `pending` is written without waiting for a flush point: [`PENDING_SPILL_BYTES`], or
-    /// 0 to write each record at once.
-    spill_at: usize,
+    /// Whether the next record can wait there, if [`SegmentWriter::reservation`] does not guarantee its space.
+    waiting: Waiting,
+    /// How many records there were at the last flush point.
+    flushed_count: u32,
+    /// Whether the disk had no space for a record. Then none waits any more in this segment, whatever the file
+    /// system says is free. A quota, for example, can make the difference.
+    was_full: bool,
     /// How far the file has its space on the disk, as far as the file system can reserve it.
     reserved_to: u64,
+    /// What the file has got when it last reserved space.
+    reservation: Reservation,
     /// How space is reserved in advance, or `None` if it is only taken when records are written.
     reserving: Option<Reserving>,
     /// The active at-rest encryption context (#780), or `None` for a plaintext writer (the default).
@@ -920,6 +926,28 @@ const PENDING_SPILL_BYTES: usize = 256 * 1024;
 
 /// How much space a segment reserves at least, unless that is more than a full one.
 const MIN_RESERVED_BYTES: u64 = 64 * 1024;
+
+/// How far a segment goes on without asking for the free space, if none can be reserved.
+const UNRESERVED_BYTES: u64 = 1024 * 1024;
+
+/// How many bytes have to be free so that records can wait in memory without a guarantee for their space. Hardly
+/// any program takes that much until the next flush point. ZFS can have given away as much without saying so.
+const PLENTY_OF_BYTES: u64 = 4 << 30;
+
+/// Whether the next record can wait in memory for others, so that one system call writes all of them. Once a
+/// record is accepted, its write must not find the disk full. If the file system does not guarantee that, only a
+/// lot of free space can.
+#[derive(Clone, Copy, Debug)]
+enum Waiting {
+    /// No, but perhaps the ones after it can.
+    NotThis,
+    /// If there is a lot of free space. Nobody has looked yet.
+    Unknown,
+    /// Yes, until the next flush point, or until so many wait that they are written.
+    Yes,
+    /// No, until the next flush point.
+    No,
+}
 
 /// What a segment has to know to reserve its space in steps.
 #[derive(Clone, Copy, Debug)]
@@ -1076,14 +1104,6 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         Ok(SegmentWriter::empty(file, header).with_crypto(crypto))
     }
 
-    /// Sets whether each record is written to the file as soon as it is appended. If the disk is full, that
-    /// refuses the record, and leaves none behind that has to be written later.
-    #[must_use]
-    pub(crate) fn writing_at_once(mut self, at_once: bool) -> SegmentWriter<F> {
-        self.spill_at = if at_once { 0 } else { PENDING_SPILL_BYTES };
-        self
-    }
-
     /// Makes the segment reserve the space for each record before it accepts it.
     #[must_use]
     pub(crate) fn reserving(mut self, reserving: Reserving) -> SegmentWriter<F> {
@@ -1134,8 +1154,11 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             max_timestamp_ms,
             pending: Vec::new(),
             pending_base: write_pos,
-            spill_at: PENDING_SPILL_BYTES,
+            waiting: Waiting::NotThis,
+            flushed_count: record_count,
+            was_full: false,
             reserved_to: write_pos,
+            reservation: Reservation::Kept,
             reserving: None,
             #[cfg(feature = "encryption")]
             crypto: None,
@@ -1484,6 +1507,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         if accepted.is_err() {
             self.pending.truncate(before);
             self.write_pos = pos_before;
+            self.was_full = true;
         }
         accepted
     }
@@ -1494,10 +1518,32 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         let end = len.and_then(|len| self.write_pos.checked_add(len));
         self.write_pos = end.ok_or(StorageError::SegmentFull)?;
         self.reserve()?;
-        if self.pending.len() >= self.spill_at {
-            self.flush_pending()?;
+        if !self.can_wait() {
+            self.write_pending()?;
         }
         Ok(())
+    }
+
+    /// Whether the pending records can wait for the next flush point.
+    fn can_wait(&mut self) -> bool {
+        let are_enough = self.pending.len() >= PENDING_SPILL_BYTES;
+        if self.reservation == Reservation::Kept {
+            return !are_enough;
+        }
+        if self.was_full {
+            return false;
+        }
+        if matches!(self.waiting, Waiting::Unknown) {
+            let disk = self.file.disk_space();
+            let is_plenty = disk.is_some_and(|disk| disk.free >= PLENTY_OF_BYTES);
+            self.waiting = if is_plenty { Waiting::Yes } else { Waiting::No };
+        }
+        match self.waiting {
+            Waiting::Yes if !are_enough => return true,
+            Waiting::NotThis | Waiting::Yes => self.waiting = Waiting::Unknown,
+            Waiting::Unknown | Waiting::No => {}
+        }
+        false
     }
 
     /// Makes sure that the file has the space for all records so far, and for the footer. A full disk is then
@@ -1507,10 +1553,13 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
     /// does not take the space of a whole segment from the others, and a large one, which a step could hold up,
     /// takes only one for each segment.
     ///
+    /// If a write can find the disk full all the same, only a record that is written at once can still be refused
+    /// ([`Waiting`]). If nothing could be reserved, the steps are small as well, because the logs know nothing of
+    /// each other's.
+    ///
     /// # Errors
-    /// [`StorageError::DiskFull`] if there is no space, or if less than the minimum would stay free. Every other
-    /// error is ignored, since a file system need not be able to reserve any. It is then taken when the records
-    /// are written.
+    /// [`StorageError::DiskFull`] if there is no space, or if less than the minimum would stay free. After every
+    /// other error, it goes on as if nothing could be reserved.
     fn reserve(&mut self) -> Result<(), StorageError> {
         let needed = self.write_pos.saturating_add(SEGMENT_FOOTER_LEN as u64);
         let reserving = match self.reserving {
@@ -1537,18 +1586,23 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
                 .min(self.reserved_to.saturating_add(usable / 2))
                 .max(needed);
         }
+        // This can take the last space, so no record waits any longer.
+        self.waiting = Waiting::NotThis;
         let mut reserved = self.file.preallocate(end);
         if end > needed && matches!(&reserved, Err(e) if is_no_space(e)) {
             end = needed;
             reserved = self.file.preallocate(end);
         }
-        match reserved {
-            Err(e) if is_no_space(&e) => Err(StorageError::DiskFull(e)),
-            _ => {
-                self.reserved_to = end;
-                Ok(())
-            }
+        self.reservation = match reserved {
+            Err(e) if is_no_space(&e) => return Err(StorageError::DiskFull(e)),
+            Ok(reservation) => reservation,
+            Err(_) => Reservation::Nothing,
+        };
+        if self.reservation == Reservation::Nothing {
+            end = end.min(needed.saturating_add(UNRESERVED_BYTES));
         }
+        self.reserved_to = end;
+        Ok(())
     }
 
     /// Appends a PRE-ENCODED, ALREADY-VALIDATED frame VERBATIM — the follower replication ingest
@@ -1641,11 +1695,23 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
 
     /// Writes the pending appended records to the file with ONE `write_all_at` (#452), making
     /// them readable (page cache) but NOT durable (no fsync). Called from every flush point:
-    /// `sync` (before its fdatasync), the log's visible-head raise, the seal, and the spill cap.
+    /// `sync` (before its fdatasync), the log's visible-head raise, and the seal.
     ///
     /// # Errors
     /// Propagates the underlying IO error; the caller treats it as the fatal frozen-writer class.
     pub fn flush_pending(&mut self) -> Result<(), StorageError> {
+        match self.record_count - self.flushed_count {
+            0 => {}
+            // The next one will be alone, too. This needs a system call for it in any case, so that can come first.
+            1 => self.waiting = Waiting::NotThis,
+            _ => self.waiting = Waiting::Unknown,
+        }
+        self.flushed_count = self.record_count;
+        self.write_pending()
+    }
+
+    /// What [`SegmentWriter::flush_pending`] does, also when the records cannot wait for a flush point.
+    fn write_pending(&mut self) -> Result<(), StorageError> {
         if self.pending.is_empty() {
             return Ok(());
         }

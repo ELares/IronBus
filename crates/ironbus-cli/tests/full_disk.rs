@@ -73,7 +73,9 @@ fn consume(client: &mut Client, first: u64, end: u64) {
 /// Appends to `file` until there is no space left at all.
 fn fill_up(file: &Path) {
     let mut file = File::options().append(true).open(file).unwrap();
-    let is_full = (0..2_000).any(|i| file.write_all(&random(i)).is_err());
+    // NFS only finds out when it syncs.
+    let mut write = |i| file.write_all(&random(i)).and_then(|()| file.sync_data());
+    let is_full = (0..2_000).any(|i| write(i).is_err());
     assert!(is_full, "the disk is too large");
 }
 

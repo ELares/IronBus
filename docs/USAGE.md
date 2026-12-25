@@ -172,8 +172,9 @@ The byte cap does not look at the free space of the disk, but `--min-free-bytes`
 messages leave a twentieth of the disk free, at most 64 MiB. The broker refuses a message that
 needs some of that space with the same `at capacity` error, and takes messages again once there
 is enough. Consumers can go on meanwhile. It does the same if others fill up the disk
-completely. That needs a file system that can reserve space. On ZFS the default stream can stop
-instead, until the broker is restarted, and on NFS every stream can.
+completely. Only on NFS before 4.2, a stream can stop instead, until the broker is restarted. So can
+the default stream on Btrfs, ZFS and FUSE, if a quota runs out that the file system does not subtract
+from the free space.
 
 With `--disk-full-policy drop-oldest`, the broker makes room on a full disk as at the byte cap. It
 stops doing so while that does not help, because another program or a snapshot has the space, and

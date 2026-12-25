@@ -8,7 +8,7 @@
 //! other programs do that use the same disk.
 
 use crate::fs::Filesystem;
-use crate::io::{no_space, DiskSpace, RandomAccessFile};
+use crate::io::{no_space, DiskSpace, RandomAccessFile, Reservation};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -28,7 +28,7 @@ pub struct Disk {
 struct Space {
     free: u64,
     total: u64,
-    can_reserve: bool,
+    reservation: Reservation,
     can_shorten: bool,
     is_found_by_sync: bool,
     is_told: bool,
@@ -36,12 +36,14 @@ struct Space {
     kept: Option<u64>,
     /// How many bytes were free when somebody last waited for space, if a program is only told that.
     counted: Option<u64>,
+    /// How many bytes a program is told are free, if that is not true.
+    claimed: Option<u64>,
 }
 
 impl Space {
     fn told(&self) -> Option<DiskSpace> {
         self.is_told.then_some(DiskSpace {
-            free: self.counted.unwrap_or(self.free),
+            free: self.claimed.or(self.counted).unwrap_or(self.free),
             total: self.total,
         })
     }
@@ -67,11 +69,12 @@ impl Disk {
         lock(&self.space).total = bytes;
     }
 
-    /// Sets whether space can be reserved ([`RandomAccessFile::preallocate`]), which is so at the start. If not,
-    /// doing so succeeds all the same, but the space is only taken when something is written there. ZFS does
-    /// that, for example.
-    pub fn set_can_reserve(&self, can_reserve: bool) {
-        lock(&self.space).can_reserve = can_reserve;
+    /// Sets what a file gets when it reserves space ([`RandomAccessFile::preallocate`]). At the start, it is
+    /// [`Reservation::Kept`]. With [`Reservation::Unsure`], every write fails while no space is free, even one
+    /// into what the file has already. With [`Reservation::Nothing`], a file only takes its space when something
+    /// is written there.
+    pub fn set_reservation(&self, reservation: Reservation) {
+        lock(&self.space).reservation = reservation;
     }
 
     /// Sets whether a file can be made shorter while no space is free, which is so at the start. APFS cannot do
@@ -90,6 +93,12 @@ impl Disk {
     /// start.
     pub fn set_told(&self, is_told: bool) {
         lock(&self.space).is_told = is_told;
+    }
+
+    /// Sets how many bytes a program is told are free, whatever the truth is. A quota can have that effect. `None`
+    /// is the truth, as at the start.
+    pub fn set_claimed(&self, free: Option<u64>) {
+        lock(&self.space).claimed = free;
     }
 
     /// Sets whether the files that are deleted from now on still take their space, because a snapshot has them,
@@ -136,20 +145,26 @@ impl Extent {
         *bytes
     }
 
-    /// Gives the file all that it needs to reach up to `end`, or fails.
-    fn reserve(&self, end: u64) -> io::Result<()> {
+    /// Gives the file all that it needs to reach up to `end`, or fails, if the disk can do that.
+    fn reserve(&self, end: u64) -> io::Result<Reservation> {
         let mut space = lock(&self.disk.space);
         let mut bytes = lock(&self.bytes);
         let needed = end.saturating_sub(*bytes);
-        if !space.can_reserve {
-            return Ok(());
+        if space.reservation == Reservation::Nothing {
+            return Ok(Reservation::Nothing);
         }
         if needed > space.free {
             return Err(no_space());
         }
         space.free -= needed;
         *bytes += needed;
-        Ok(())
+        Ok(space.reservation)
+    }
+
+    /// Whether the file can be written to, however much space it has already.
+    fn is_writable(&self) -> bool {
+        let space = lock(&self.disk.space);
+        space.reservation != Reservation::Unsure || space.free > 0
     }
 
     /// Accepts a write up to `end` for which there is no space, if the disk does that.
@@ -214,12 +229,13 @@ impl<F: Filesystem> LimitedFs<F> {
             space: Arc::new(Mutex::new(Space {
                 free,
                 total: 0,
-                can_reserve: true,
+                reservation: Reservation::Kept,
                 can_shorten: true,
                 is_found_by_sync: false,
                 is_told: true,
                 kept: None,
                 counted: None,
+                claimed: None,
             })),
         };
         let fs = LimitedFs {
@@ -343,6 +359,9 @@ impl<F: RandomAccessFile> RandomAccessFile for LimitedFile<F> {
     }
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        if !self.extent.is_writable() {
+            return Err(no_space());
+        }
         let end = offset.saturating_add(buf.len() as u64);
         let missing = end.saturating_sub(self.extent.grow(end));
         if missing == 0 || self.extent.owe(end) {
@@ -386,13 +405,13 @@ impl<F: RandomAccessFile> RandomAccessFile for LimitedFile<F> {
     }
 
     /// Makes the file longer, too, as [`StdFile`](crate::io::StdFile) does.
-    fn preallocate(&self, len: u64) -> io::Result<()> {
-        self.extent.reserve(len)?;
+    fn preallocate(&self, len: u64) -> io::Result<Reservation> {
+        let reservation = self.extent.reserve(len)?;
         self.inner.preallocate(len)?;
         if self.inner.len()? < len {
             self.inner.set_len(len)?;
         }
-        Ok(())
+        Ok(reservation)
     }
 
     fn disk_space(&self) -> Option<DiskSpace> {
@@ -526,7 +545,7 @@ mod tests {
         let (fs, disk) = fs(10);
         let file = fs.create_new("a").unwrap();
         file.write_all_at(b"123", 0).unwrap();
-        file.preallocate(8).unwrap();
+        assert_eq!(file.preallocate(8).unwrap(), Reservation::Kept);
         assert_eq!(disk.free(), 2);
         assert_eq!(content(&file), b"123\0\0\0\0\0");
         disk.set_free(0);
@@ -542,15 +561,29 @@ mod tests {
             let space = space.unwrap();
             assert_eq!((space.free, space.total), (3, 100));
         }
+        disk.set_claimed(Some(1_000));
+        assert_eq!(fs.disk_space().unwrap().free, 1_000);
+        disk.set_claimed(None);
+        assert_eq!(fs.disk_space().unwrap().free, disk.free());
         disk.set_told(false);
         assert_eq!(file.disk_space(), None);
         assert_eq!(fs.disk_space(), None);
-        disk.set_can_reserve(false);
-        file.preallocate(12).unwrap();
+        disk.set_reservation(Reservation::Nothing);
+        assert_eq!(file.preallocate(12).unwrap(), Reservation::Nothing);
         assert_eq!((disk.free(), file.len().unwrap()), (3, 12));
         let error = file.write_all_at(b"9012", 8).unwrap_err();
         assert!(is_no_space(&error), "{error}");
         assert_eq!(content(&file), b"12345678901\0");
+
+        disk.set_reservation(Reservation::Unsure);
+        disk.set_free(2);
+        assert_eq!(file.preallocate(12).unwrap(), Reservation::Unsure);
+        assert_eq!(disk.free(), 1);
+        file.write_all_at(b"2", 11).unwrap();
+        disk.set_free(0);
+        let error = file.write_all_at(b"xyz", 0).unwrap_err();
+        assert!(is_no_space(&error), "{error}");
+        assert_eq!(content(&file), b"123456789012");
     }
 
     #[test]

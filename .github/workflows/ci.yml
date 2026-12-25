@@ -79,12 +79,9 @@ jobs:
         if: runner.os == 'Linux'
         env:
           IRONBUS_SMALL_DISK: ${{ runner.temp }}/small-disk
+          IRONBUS_SMALL_DISK_RESERVATION: Kept
         run: |
-          truncate --size 96M "$IRONBUS_SMALL_DISK.img"
-          mkfs.ext4 -q "$IRONBUS_SMALL_DISK.img"
-          mkdir "$IRONBUS_SMALL_DISK"
-          sudo mount "$IRONBUS_SMALL_DISK.img" "$IRONBUS_SMALL_DISK"
-          sudo chown "$(id -u)" "$IRONBUS_SMALL_DISK"
+          sh scripts/ci/small-disk.sh ext4 "$IRONBUS_SMALL_DISK"
           cargo test --workspace --all-features --locked --test full_disk -- --ignored
 
   iceberg-sink:

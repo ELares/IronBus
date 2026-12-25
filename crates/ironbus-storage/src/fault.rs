@@ -20,7 +20,7 @@
 //! [`InMemoryFs::simulate_power_loss_reorder`](crate::fs::InMemoryFs::simulate_power_loss_reorder).
 
 use crate::fs::Filesystem;
-use crate::io::{DiskSpace, RandomAccessFile};
+use crate::io::{DiskSpace, RandomAccessFile, Reservation};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1013,7 +1013,7 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
         self.inner.set_len(len)
     }
 
-    fn preallocate(&self, len: u64) -> io::Result<()> {
+    fn preallocate(&self, len: u64) -> io::Result<Reservation> {
         self.control.change()?;
         // Preallocation is a best-effort optimization with no fault arm of its own: it delegates to
         // the inner file (the in-memory backend tracks the reservation without changing bytes). A

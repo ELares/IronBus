@@ -7616,12 +7616,16 @@ mod tests {
     #[test]
     fn a_group_commit_on_a_full_disk_refuses_only_what_does_not_fit() {
         use crate::engine::DurabilityLevel;
+        use ironbus_storage::io::Reservation::{Kept, Nothing, Unsure};
         use ironbus_storage::limited::LimitedFs;
         const PLENTY: u64 = 1 << 20;
-        for durability_level in [DurabilityLevel::Sync, DurabilityLevel::None] {
+        let on_each = |level| [Kept, Unsure, Nothing].map(|reservation| (level, reservation));
+        let levels = [DurabilityLevel::Sync, DurabilityLevel::None];
+        for (durability_level, reservation) in levels.into_iter().flat_map(on_each) {
             let mut some_fit = 0;
             for free in (0..4_000).step_by(100) {
                 let (fs, disk) = LimitedFs::new(InMemoryFs::new(), PLENTY);
+                disk.set_reservation(reservation);
                 let config = EngineConfig {
                     log: LogConfig {
                         max_segment_bytes: 700,
@@ -7646,7 +7650,7 @@ mod tests {
                             accepted += 1;
                         }
                         Ok(ProduceOutcome::AtCapacity) => {}
-                        other => panic!("{durability_level:?} {free}: {other:?}"),
+                        other => panic!("{durability_level:?} {reservation:?} {free}: {other:?}"),
                     }
                 }
                 some_fit += usize::from((1..20).contains(&accepted));
@@ -7654,12 +7658,15 @@ mod tests {
                 disk.set_free(PLENTY);
                 match handle.produce(append(b"next")).unwrap() {
                     ProduceOutcome::Appended(offset) => assert_eq!(offset.get(), accepted),
-                    other => panic!("{durability_level:?} {free}: {other:?}"),
+                    other => panic!("{durability_level:?} {reservation:?} {free}: {other:?}"),
                 }
                 let engine = recover(handle, actor);
                 assert_eq!(engine.flushed_offset().get(), accepted + 1);
             }
-            assert!(some_fit > 20, "{durability_level:?}: {some_fit}");
+            assert!(
+                some_fit > 20,
+                "{durability_level:?} {reservation:?}: {some_fit}"
+            );
         }
     }
 

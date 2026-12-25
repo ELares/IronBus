@@ -127,9 +127,9 @@ the defending mechanism and a test cited to the source.
   default). The DLQ sink, the cursor checkpoints, and the data log are not jointly
   budgeted against device free space by a single high-water enforcer (this was R7
   in the design hunt; the joint budget is not built). The DLQ never reaps by
-  design, so a poison storm grows it without bound. A file system that cannot reserve
-  space (NFS, UBIFS) or does not hold it (ZFS) only says that it is full when a record is
-  written or synced, and that can still freeze a writer until a restart.
+  design, so a poison storm grows it without bound. NFS before 4.2 cannot reserve space, and
+  can say only when a record is synced that the disk is full. That still freezes a writer until a
+  restart. So can a quota that Btrfs, ZFS or FUSE does not subtract from the free space.
 
 ### RR-04 Poison-message redelivery loops
 

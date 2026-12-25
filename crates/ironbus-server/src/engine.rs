@@ -3260,7 +3260,7 @@ where
     let Some(count) = partition_count_in(dir)? else {
         return Ok(None);
     };
-    let config = one_commit_per_message(root_log.config());
+    let config = root_log.config();
     let (stream, recoveries) = PartitionedStream::open(dir, root_log.clock_clone(), config, count)?;
     let mut consumers = Vec::new();
     for i in 0..count.get() {
@@ -4763,7 +4763,7 @@ struct OwedSpace {
     /// become free either, the next wait is twice as long.
     ///
     /// The first time this is 0, because it need not mean anything: another program can have taken the space at the
-    /// same moment, and Btrfs can have said before that more is free than was.
+    /// same moment, and ZFS can have said before that more is free than was.
     wait_nanos: u64,
     waits_until: u64,
 }
@@ -4778,15 +4778,6 @@ enum Target<'a> {
     Shared,
     /// That of a partition or a priority lane.
     Partition(&'a StreamId, PartitionIndex),
-}
-
-/// The settings for a log that the engine commits after every message, which is each log except for the default
-/// stream's. A message for which the disk has no space is then refused before the commit.
-fn one_commit_per_message(config: LogConfig) -> LogConfig {
-    LogConfig {
-        write_at_once: true,
-        ..config
-    }
 }
 
 /// A typed shared-WAL-mode UNSUPPORTED-feature refusal (#597 wiring): the fail-closed reject for a
@@ -5053,7 +5044,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             tindex_stride_records: config.log.tindex_stride_records,
             damaged_segments: config.log.damaged_segments,
             cut_at_damage: false,
-            write_at_once: true,
             // A consumer can only go on once its poison message is stored here.
             min_free_bytes: Some(0),
         };
@@ -5216,7 +5206,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             tindex_stride_records: config.log.tindex_stride_records,
             damaged_segments: config.log.damaged_segments,
             cut_at_damage: false,
-            write_at_once: true,
             min_free_bytes: config.log.min_free_bytes,
         };
         let txn = if Self::txn_dir_exists(&log) {
@@ -5553,14 +5542,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // The K > 1 flip that gives each shard a real `shard_of`-derived predicate (and has the LEAN
         // shards skip the root log + the global producer-seq/counters/bindings/txn checkpoints so the
         // coordinator opens them ONCE) is C6/C8 and is NOT done here.
-        let ((streams, stream_recoveries), damaged) = StreamSet::open_named(
-            &fs_for_streams,
-            clock,
-            one_commit_per_message(config),
-            at_rest,
-            |_name| true,
-        )
-        .map_err(EngineError::Storage)?;
+        let ((streams, stream_recoveries), damaged) =
+            StreamSet::open_named(&fs_for_streams, clock, config, at_rest, |_name| true)
+                .map_err(EngineError::Storage)?;
         for (id, e) in damaged {
             without_damaged(&id, Err::<(), _>(e.into()), unavailable)?;
         }
@@ -5592,8 +5576,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // fold the shared commit log's loss report into the recovery-event counters and surface the
         // undecodable-tag record count: a torn SHARED tail is CROSS-STREAM loss and must be at
         // least as visible as the root log's.
-        let wal_config = one_commit_per_message(config);
-        let (wal, recovery) = SharedWal::open(&fs_for_wal, clock.clone(), wal_config)?;
+        let (wal, recovery) = SharedWal::open(&fs_for_wal, clock.clone(), config)?;
         let streams = StreamSet::empty(fs_for_streams, clock, config);
         Ok((log, streams, wal, recovery))
     }
@@ -7512,7 +7495,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Distinct-stream cap (#863): count partitions alongside named streams (inode/fd bound).
         self.check_partition_cap(pc)?;
         let root = self.partitioned_stream_root(&id)?;
-        let config = one_commit_per_message(self.log.config());
+        let config = self.log.config();
         let (ps, _recoveries) = PartitionedStream::open(&root, self.log.clock_clone(), config, pc)
             .map_err(EngineError::Storage)?;
         self.partitioned.insert(id, ps);
@@ -8219,7 +8202,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Distinct-stream cap (#863): count lanes alongside named streams (inode/fd bound).
         self.check_partition_cap(pc)?;
         let root = self.priority_stream_root(&id)?;
-        let config = one_commit_per_message(self.log.config());
+        let config = self.log.config();
         let (ps, _recoveries) = PartitionedStream::open(&root, self.log.clock_clone(), config, pc)
             .map_err(EngineError::Storage)?;
         self.partitioned.insert(id.clone(), ps);
@@ -16515,6 +16498,7 @@ mod tests {
     use ironbus_core::types::RecordFlags;
     use ironbus_storage::fault::{FaultControl, FaultFs};
     use ironbus_storage::fs::InMemoryFs;
+    use ironbus_storage::io::Reservation::{Kept, Nothing, Unsure};
     use ironbus_storage::limited::{Disk, LimitedFs};
 
     #[test]
@@ -22582,19 +22566,14 @@ mod tests {
 
     #[test]
     fn a_full_disk_refuses_messages_and_consumers_go_on() {
-        for (i, kind) in kinds().into_iter().enumerate() {
-            for can_reserve in [true, false] {
-                // The default stream commits several messages at once. If that finds no space, it stops, so it
-                // needs a file system that can reserve some.
-                if i == 0 && !can_reserve {
-                    continue;
-                }
+        for kind in kinds() {
+            for reservation in [Kept, Unsure, Nothing] {
                 let config = EngineConfig {
                     storage_mode: kind.storage_mode,
                     ..config(1_000, 5)
                 };
                 let (disk, open) = limited_disk(InMemoryFs::new(), config);
-                disk.set_can_reserve(can_reserve);
+                disk.set_reservation(reservation);
                 let mut e = open();
                 (kind.declare)(&mut e).unwrap();
                 kind.publish(&mut e, 0).unwrap();
@@ -22968,7 +22947,7 @@ mod tests {
         assert_eq!(e.counters().segments_force_reaped, 3);
     }
 
-    /// Btrfs says for some time that space is free which it has already given to somebody. So a stream can use what is
+    /// ZFS says for some time that space is free which it has already given to somebody. So a stream can use what is
     /// to stay free without knowing it. Then it takes several deletions until enough is free, and the first of them
     /// does not seem to help at all.
     #[test]
@@ -23068,7 +23047,7 @@ mod tests {
                 let fs = ironbus_storage::fs::StdFs::new(dir.path().to_path_buf());
                 let (disk, open) = limited_disk(fs, config);
                 // A shared log would still have space in its segment.
-                disk.set_can_reserve(false);
+                disk.set_reservation(Nothing);
                 let mut e = open();
                 disk.set_free(free);
                 for _ in 0..2 {
@@ -23109,7 +23088,7 @@ mod tests {
                 ..config(10, 1)
             };
             let (disk, open) = limited_disk(InMemoryFs::new(), config);
-            disk.set_can_reserve(false);
+            disk.set_reservation(Nothing);
             let mut e = open();
             // In the first round, there is no log for dead letters yet.
             for round in 0..2 {
@@ -23155,7 +23134,7 @@ mod tests {
             assert!(error.is_at_capacity(), "{error}");
         }
         let (disk, open) = limited_disk(InMemoryFs::new(), config(10, 5));
-        disk.set_can_reserve(false);
+        disk.set_reservation(Nothing);
         let half = Append {
             timestamp_ms: 0,
             flags: RecordFlags::EMPTY,

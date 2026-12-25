@@ -328,26 +328,27 @@ letter, a message that is only prepared in a transaction, or the copies on a clu
 A log does not wait until the disk is completely full. `LogConfig::min_free_bytes` stay free, by
 default a twentieth of the disk, but at most 64 MiB. So other programs can go on, and so can
 the rest of the broker, which may use that space: positions of consumers, dead letters, the
-metadata of a cluster, and compaction. Btrfs and ZFS count what is written only every 30 and 5
-seconds, so less can stay free there while much is written. If others use that space up as well,
-or if the minimum is `0`, the following applies:
+metadata of a cluster, and compaction. ZFS counts what is written only every 5 seconds, so less can
+stay free there while much is written. If others use that space up as well, or if the minimum is
+`0`, the following applies:
 
 - If the next segment cannot be started for want of space, every write tries that again.
 - A consumer group whose position has been saved once can save it on a full disk, too, unless
   the file system is Btrfs or ZFS: they need new space even to overwrite something. The first
   time needs a new file everywhere. If a broker cannot save a position when it is stopped, it
   exits with `70`, and after the restart the group gets again what it has confirmed.
-- Some file systems cannot reserve space, such as UBIFS and NFS, or do not hold it, such as
-  ZFS. There, only the write finds out that the disk is full. A log with
-  `LogConfig::write_at_once` writes each message before it accepts it. So it can still refuse
-  the message, and cuts off what the failed write has left in the file. Otherwise the next
-  start could take that for a message that was accepted. The engine sets this for every log
-  that it commits after each message: named streams, partitions, priority lanes, the shared
-  log, dead letters and transactions. The default stream writes all messages of a group commit
-  together. They have offsets by then, so its log stops until the broker is restarted
-  ([RECOVERY.md](RECOVERY.md) section 8.6).
-- NFS can accept data and fail to sync it, because the disk is full. Then any log stops, as
-  after every failed sync, because nobody knows what is on the disk.
+- On some file systems, only the write finds out that the disk is full. UBIFS and NFS before 4.2
+  cannot reserve space, ZFS does not hold it, and Btrfs needs more to write a block again
+  ([PREALLOCATION.md](PREALLOCATION.md)). There, a log writes each message before it accepts it when
+  less than 4 GiB of the disk is free, even if it commits several together. So it can still refuse
+  the message, and cuts off what the failed write has left in the file. Otherwise the next start could
+  take that for a message that was accepted. If a quota runs out there that the file system does not
+  subtract from the free space, the log of the default stream can still stop.
+- Where no space can be reserved, the logs know nothing of each other's messages. They ask for the
+  free space again after each MiB, so together they can use a little of what should stay free.
+- NFS before 4.2 can accept data and fail to sync it, because the disk is full. Then the log stops
+  until the broker is restarted, as after every failed sync, because nobody knows what is on the
+  disk ([RECOVERY.md](RECOVERY.md) section 8.6).
 
 ### Back-pressure in v1
 
