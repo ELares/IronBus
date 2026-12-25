@@ -97,7 +97,8 @@ only what the bytes themselves prove.
   valid-CRC slot wins) regresses to the prior durable value on a torn write
   rather than reading a torn or invented one. It bounds delivery state from
   below; it can never advance recovery past a record the log bytes do not prove
-  durable. See `crates/ironbus-storage/src/checkpoint.rs` and the checkpoint
+  durable. If it is beyond the end of the log, it is limited to that and written again
+  (I5b in [INVARIANTS.md](INVARIANTS.md)). See `crates/ironbus-storage/src/checkpoint.rs` and the checkpoint
   model in [CONTRACTS.md](CONTRACTS.md).
 
 Recovery is a PURE FUNCTION of the durable bytes (invariant I4): recovering twice
@@ -782,7 +783,9 @@ every byte.
   the broker gives it all messages again, unless `ironbus admin consumer-reset` sets a
   position first, which it can for the default stream. One damaged slot alone is no finding,
   because the other one counts. A log in a subdirectory that has compacted segments cannot be
-  read yet; the report says so. It **MUTATES NOTHING**: a torn tail or corruption is
+  read yet; the report says so. After a power loss with a relaxed durability level, a cursor
+  can be beyond the end of its log; the next start of the broker corrects that. It **MUTATES
+  NOTHING**: a torn tail or corruption is
   DETECTED and REPORTED — never truncated, never quarantined, never a cursor
   rewritten. It is built entirely from the read-only `OfflineReader`,
   `check_layout_marker` (which, unlike recovery's `open_or_upgrade`, never writes the

@@ -2775,22 +2775,32 @@ fn snapshot_payload(cursor: &AckCursor) -> Vec<u8> {
     out
 }
 
-/// Reconstructs the cursor of a work-group from what was in its checkpoint in `fs`, clamped to the durable
-/// log head `flushed`: the committed watermark can never legitimately exceed the head, and every
-/// acked-ahead range must reference a durable record. Clamping down is at-least-once-safe.
+/// Reads the position of a work-group from its checkpoint in `fs`, limited to the end of the log, `flushed`. A group
+/// without one starts with the first message. The second result says whether the checkpoint is right.
+///
+/// The position can be beyond the end. With a relaxed durability level, a consumer can confirm messages before they
+/// are durable, and a power loss takes them away. Others will get their offsets. So the limited position is saved at
+/// once: if the group came back to the old one after the next crash, it would miss those.
 ///
 /// If the position is lost, because the checkpoint is damaged or this version cannot read it, the group
 /// starts over. That is logged and counted, as [`observe_checkpoint_damage`] does for other checkpoints.
+///
+/// # Errors
+/// Propagates a genuine IO error from opening or reading the checkpoint file.
 fn resume_cursor<F: Filesystem>(
     fs: &F,
     group: &str,
-    state: RecoveredCheckpoint,
     flushed: u64,
-) -> AckCursor {
+) -> Result<(AckCursor, bool), EngineError> {
+    let name = group_checkpoint_name(group);
+    if !fs.exists(&name)? {
+        return Ok((AckCursor::new(), true));
+    }
+    let (mut checkpoint, state): (Checkpoint<_>, _) = SlotCheckpoint::open(fs.open(&name)?)?;
     let is_damaged = state.is_damaged();
     let payload = state.into_option();
-    let recovered_cursor = payload.as_deref().and_then(AckCursor::from_checkpoint);
-    if is_damaged || (payload.is_some() && recovered_cursor.is_none()) {
+    let saved = payload.as_deref().and_then(AckCursor::from_checkpoint);
+    if is_damaged || (payload.is_some() && saved.is_none()) {
         record_checkpoint_damage(CheckpointArtifact::Cursor);
         let cause = if is_damaged {
             "both copies of it are damaged"
@@ -2804,24 +2814,49 @@ fn resume_cursor<F: Filesystem>(
             "the saved position of a consumer group is lost, and the group gets all messages again"
         );
     }
-    let recovered_committed = recovered_cursor.as_ref().map_or(0, |c| c.committed().get());
-    debug_assert!(
-        recovered_committed <= flushed,
-        "checkpoint committed {recovered_committed} exceeds the durable head {flushed}"
+    let Some(saved) = saved else {
+        return Ok((AckCursor::new(), true));
+    };
+    let cursor = limited_to(&saved, flushed);
+    if cursor == saved {
+        return Ok((cursor, true));
+    }
+    tracing::warn!(
+        log = fs.location(),
+        group,
+        confirmed = saved.committed().get(),
+        end = flushed,
+        "the log has lost messages that a consumer group had confirmed; the group goes on with the next message"
     );
-    recovered_cursor.map_or_else(AckCursor::new, |cursor| limited_to(&cursor, flushed))
+    let written = checkpoint.write(&snapshot_payload(&cursor));
+    Ok((cursor, is_corrected(fs, group, &written)))
 }
 
-/// The position without what is behind the end of the log, `flushed`. At worst, messages are delivered again.
+/// Whether what is saved about a group could be corrected at the start. If not, that is logged, and the broker starts
+/// all the same, because it can still save it later ([`WorkGroup::must_save`]).
+fn is_corrected<F: Filesystem>(fs: &F, group: &str, written: &Result<(), StorageError>) -> bool {
+    if let Err(e) = written {
+        tracing::error!(
+            log = fs.location(),
+            group,
+            error = %e,
+            "what is saved about a consumer group is still about messages that the log has lost; if the broker \
+             crashes before it can be saved again, the group can miss new messages"
+        );
+    }
+    written.is_ok()
+}
+
+/// The position without what is beyond the end of the log, `flushed`.
 fn limited_to(cursor: &AckCursor, flushed: u64) -> AckCursor {
     let committed = cursor.committed().get().min(flushed);
     let ahead: Vec<(u64, u64)> = cursor
         .ahead_ranges()
         .iter()
-        .copied()
-        .filter(|&(start, end)| start > committed && end <= flushed)
+        .map(|&(start, end)| (start, end.min(flushed)))
+        .filter(|&(start, end)| start < end)
         .collect();
-    // Filtering a valid ahead set keeps it valid, so `resume_with_ahead` succeeds; fall back to
+    // A valid ahead set stays valid if its end is cut off, so `resume_with_ahead` succeeds; fall back to
     // a bare resume rather than panic if a future change ever violates that.
     AckCursor::resume_with_ahead(Offset::new(committed), ahead)
         .unwrap_or_else(|_| AckCursor::resume(Offset::new(committed)))
@@ -2849,41 +2884,61 @@ fn attempts_snapshot_payload(pairs: &[(u64, u32)]) -> Vec<u8> {
     out
 }
 
-/// Reads the recovered snapshot bytes of a work-group's durable attempt-count checkpoint (#358),
-/// or `None` if the group has no attempts file yet (it never poisoned, or predates the feature).
-/// The dual-slot `AttemptsCheckpoint::open` discards a torn slot, so the bytes are either the last
-/// fully-durable snapshot or `None`; the caller decodes and clamps them.
+/// Reads the delivery counts of a work-group (#358) from its checkpoint in `fs`, as [`resume_cursor`] does it with its
+/// position: without those of messages beyond the end of the log, `flushed`, which are removed from the checkpoint at
+/// once. Otherwise, a new message with such an offset could be dead-lettered early.
+///
+/// The counts of messages before the position `committed` do no harm, because nobody gets these again, and are only
+/// left out. A torn, corrupt, or absent snapshot yields no counts: every in-flight message resumes at attempt 1, and a
+/// start never fails because of it.
 ///
 /// # Errors
-/// Propagates a genuine IO error from opening or reading the attempts checkpoint file.
-fn read_group_attempts<F: Filesystem>(fs: &F, group: &str) -> Result<Option<Vec<u8>>, EngineError> {
+/// Propagates a genuine IO error from opening or reading the checkpoint file.
+fn resume_attempts<F: Filesystem>(
+    fs: &F,
+    group: &str,
+    committed: u64,
+    flushed: u64,
+) -> Result<(Vec<(u64, u32)>, bool), EngineError> {
     let name = group_attempts_name(group);
     if !fs.exists(&name)? {
-        return Ok(None);
+        return Ok((Vec::new(), true));
     }
-    let (_, state) = AttemptsCheckpoint::open(fs.open(&name)?)?;
-    Ok(observe_checkpoint_damage(
-        state,
-        CheckpointArtifact::Attempts,
-    ))
+    let (mut checkpoint, state): (AttemptsCheckpoint<_>, _) =
+        SlotCheckpoint::open(fs.open(&name)?)?;
+    let saved = observe_checkpoint_damage(state, CheckpointArtifact::Attempts);
+    let saved = saved.and_then(|payload| decode_attempt_snapshot(&payload).ok());
+    let mut counts = saved.unwrap_or_default();
+    let all = counts.len();
+    counts.retain(|&(offset, _)| offset < flushed);
+    let mut is_right = true;
+    if counts.len() < all {
+        let written = checkpoint.write(&attempts_snapshot_payload(&counts));
+        is_right = is_corrected(fs, group, &written);
+    }
+    counts.retain(|&(offset, _)| offset >= committed);
+    Ok((counts, is_right))
 }
 
-/// Builds a [`WorkGroup`] around a recovered `cursor` and seeds its lease table with the durable
-/// attempt counts decoded from `attempts_recovered` (#358), clamped to the cursor's watermark and
-/// the durable head `flushed`. Shared by the default-group and named-group resume paths so the
-/// clamp-and-seed step lives in one place. A `None`/torn attempt payload yields no carried counts.
-fn resume_work_group(
-    cursor: AckCursor,
-    attempts_recovered: Option<&[u8]>,
+/// Resumes the work-group `group` from its checkpoints in `fs`: its position ([`resume_cursor`]) and its delivery
+/// counts ([`resume_attempts`]). They are read independently: a group with a poison message in flight that has never
+/// committed anything has counts, but no position. A group without either is a new one.
+///
+/// # Errors
+/// Propagates a genuine IO error from opening or reading a checkpoint file.
+fn resume_group<F: Filesystem>(
+    fs: &F,
+    group: &str,
     lease: LeaseConfig,
     opened_at: u64,
     flushed: u64,
-) -> WorkGroup {
-    let committed = cursor.committed().get();
-    let attempts = resume_attempts_from_snapshot(attempts_recovered, committed, flushed);
+) -> Result<WorkGroup, EngineError> {
+    let (cursor, is_position_right) = resume_cursor(fs, group, flushed)?;
+    let (counts, are_counts_right) = resume_attempts(fs, group, cursor.committed().get(), flushed)?;
     let mut group = WorkGroup::resume(cursor, lease, opened_at);
-    group.leases.resume_attempts(attempts);
-    group
+    group.leases.resume_attempts(counts);
+    group.must_save = !(is_position_right && are_counts_right);
+    Ok(group)
 }
 
 /// Discovers and resumes each NAMED work-group from its own `cursor-<hex>.ckpt` plus its
@@ -2920,19 +2975,8 @@ fn recover_named_groups<F: Filesystem>(
         if validate_group_name(&gname).is_err() || groups.contains_key(&gname) {
             continue;
         }
-        // Resume the cursor from `cursor-<hex>.ckpt` if present, else start fresh at offset 0 (the
-        // attempts-only case). Then seed the durable attempt counts from `attempts-<hex>.ckpt`,
-        // clamped exactly like the default group, so MaxDeliver survives a restart in every group.
-        let cursor_name = group_checkpoint_name(&gname);
-        let gcursor = if fs.exists(&cursor_name)? {
-            let (_, state) = Checkpoint::open(fs.open(&cursor_name)?)?;
-            resume_cursor(fs, &gname, state, flushed)
-        } else {
-            AckCursor::new()
-        };
-        group_last_checkpointed.insert(gname.clone(), gcursor.committed().get());
-        let recovered_a = read_group_attempts(fs, &gname)?;
-        let g = resume_work_group(gcursor, recovered_a.as_deref(), lease, opened_at, flushed);
+        let g = resume_group(fs, &gname, lease, opened_at, flushed)?;
+        group_last_checkpointed.insert(gname.clone(), g.cursor.committed().get());
         groups.insert(gname, g);
     }
     Ok(group_last_checkpointed)
@@ -2948,7 +2992,7 @@ fn recover_named_groups<F: Filesystem>(
 /// `""` is never a key here (it uses [`Engine::groups`]) and is skipped.
 ///
 /// This mirrors the default stream's durable-resume EXACTLY — same `AckCursor` snapshot format, same
-/// attempt-count snapshot (#358), same dual-slot [`Checkpoint`], same `resume_cursor_from_snapshot`
+/// attempt-count snapshot (#358), same dual-slot [`Checkpoint`], same [`resume_group`]
 /// clamp — so there is no parallel format; the only difference is the files' LOCATION (the stream's own
 /// subdir). A torn or short snapshot degrades to a lower committed watermark / no carried counts
 /// (at-least-once safe, redelivering only already-acked records and resuming a poison at attempt 1),
@@ -3071,20 +3115,8 @@ fn recover_stream_groups_at<F: Filesystem>(
         if validate_group_name(&group).is_err() {
             continue;
         }
-        // Resume the cursor from `cursor-<hex>.ckpt` if present, else start fresh at offset 0 (the
-        // attempts-only case, a poison in flight but never committed). Then seed the durable
-        // per-message attempt counts from `attempts-<hex>.ckpt`, clamped exactly like the default
-        // stream (#358), so `MaxDeliver` and the poison-cap survive a restart in every named stream.
-        let cursor_name = group_checkpoint_name(&group);
-        let cursor = if fs.exists(&cursor_name)? {
-            let (_, state) = Checkpoint::open(fs.open(&cursor_name)?)?;
-            resume_cursor(fs, &group, state, flushed)
-        } else {
-            AckCursor::new()
-        };
-        let committed = cursor.committed().get();
-        let recovered_a = read_group_attempts(fs, &group)?;
-        let g = resume_work_group(cursor, recovered_a.as_deref(), lease, opened_at, flushed);
+        let g = resume_group(fs, &group, lease, opened_at, flushed)?;
+        let committed = g.cursor.committed().get();
         ns.group_last_checkpointed.insert(group.clone(), committed);
         ns.groups.insert(group, g);
     }
@@ -3288,29 +3320,6 @@ pub(crate) fn decompose_priority_offset(composite: u64) -> (u32, Offset) {
     let mask = (1u64 << PRIORITY_LANE_SHIFT) - 1;
     let lane = u32::try_from(composite >> PRIORITY_LANE_SHIFT).unwrap_or(u32::MAX);
     (lane, Offset::new(composite & mask))
-}
-
-/// Reconstructs a group's carried attempt counts from a recovered `attempts.ckpt` payload, clamped
-/// to the durable log head `flushed` and the resumed committed watermark `committed`: a carried
-/// count is only meaningful for an offset that still exists (`< flushed`) and has NOT been committed
-/// past (`>= committed`), since a committed offset never redelivers. A torn, corrupt, or absent
-/// snapshot yields no carried counts (every in-flight message resumes at attempt 1, the pre-#358
-/// behavior), so a bad attempt snapshot can never block startup or invent a count.
-fn resume_attempts_from_snapshot(
-    recovered: Option<&[u8]>,
-    committed: u64,
-    flushed: u64,
-) -> Vec<(u64, u32)> {
-    let Some(payload) = recovered else {
-        return Vec::new();
-    };
-    let Ok(pairs) = decode_attempt_snapshot(payload) else {
-        return Vec::new();
-    };
-    pairs
-        .into_iter()
-        .filter(|&(offset, _)| offset >= committed && offset < flushed)
-        .collect()
 }
 
 /// The message a read for `offset` found, which is a later one if the log was compacted, or the damaged
@@ -3594,6 +3603,9 @@ struct WorkGroup {
     /// at subscribe time (the `SubTo` ephemeral flag), in-memory only by construction. Such a group stays
     /// in memory while its stream is closed (#565): nothing else knows that it exists.
     ephemeral: bool,
+    /// Whether the next opportunity to save this group must be used even if nothing has changed: its checkpoints are
+    /// still about messages that the log has lost, because they could not be corrected when that was found.
+    must_save: bool,
 }
 
 /// A work-group's live pause window (#771): the monotonic instant the pause BEGAN (`paused_at`,
@@ -3659,7 +3671,14 @@ impl WorkGroup {
             // group, byte-for-byte unchanged. Only the ephemeral subscribe paths (and the
             // intent-aware re-creation sites) flip this on.
             ephemeral: false,
+            must_save: false,
         }
+    }
+
+    /// The delivery counts have been saved. Whoever saves both checkpoints saves the position first.
+    fn note_attempts_saved(&mut self) {
+        self.leases.note_attempts_flushed();
+        self.must_save = false;
     }
 
     /// Whether the checkpoints of this group say everything about it, if they have just been written. Then the group
@@ -3679,6 +3698,7 @@ impl WorkGroup {
             pending_match,
             paused,
             ephemeral,
+            must_save: _,
         } = self;
         let is_plain =
             router.is_none() && !broadcast && !streaming && filter.is_none() && !ephemeral;
@@ -3688,12 +3708,15 @@ impl WorkGroup {
     }
 
     /// Forgets what the group knows about messages from the end of the log on, `head`. If the log has become shorter,
-    /// there will be others in their place.
+    /// there will be others in their place, and what is saved must be corrected, too.
     fn forget_from(&mut self, head: u64) {
-        self.cursor = limited_to(&self.cursor, head);
+        let cursor = limited_to(&self.cursor, head);
+        self.must_save |= cursor != self.cursor;
+        self.cursor = cursor;
         for (offset, _) in self.leases.all_attempt_counts() {
             if offset >= head {
                 self.leases.forget(Offset::new(offset), u64::MAX);
+                self.must_save = true;
             }
         }
         let is_gone = |next: &Delivery| next.offset.get() >= head;
@@ -4660,12 +4683,6 @@ type RecoveredProducerSeq<File> = (Option<ProducerSeqCheckpoint<File>>, Option<V
 /// plus the recovered snapshot bytes, or `None` if the file was absent or both slots were torn.
 type RecoveredBindings<File> = (Option<BindingsCheckpoint<File>>, Option<Vec<u8>>);
 
-/// The result of opening the durable attempt-count checkpoint (#358): the long-lived dual-slot
-/// handle plus the recovered snapshot bytes (decoded and clamped by the caller), or `None` if the
-/// file was fresh or its slots were torn. Named so the [`Engine::open_attempts_checkpoint`]
-/// signature stays simple.
-type RecoveredAttempts<File> = (AttemptsCheckpoint<File>, Option<Vec<u8>>);
-
 /// The result of [`Engine::open_log_and_streams`] (#676): the DEFAULT stream's root [`Log`] paired
 /// with the per-NAMED-stream [`StreamSet`] substrate, plus each opened stream's INDEPENDENT
 /// recovery summary (#575/#1130 — previously discarded, which left a named stream's torn-tail /
@@ -4925,18 +4942,40 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 (log, streams, None, recoveries, None)
             };
 
-        // Open (creating if absent) the cursor checkpoint through the log's filesystem.
-        let (checkpoint, cursor_state): (Checkpoint<_>, _) =
+        let flushed = log.flushed_offset().get();
+        // The open-time monotonic instant, used to seed each group's last-activity (#277), so a
+        // group recovered at open is treated as just-active and the idle eviction sweep cannot
+        // reclaim it before it has had a full idle window of inactivity after the restart.
+        let opened_at = log.now_monotonic();
+        // The default group's durable cursor, from `cursor.ckpt`, limited to the head, plus its
+        // durable attempt counts from `attempts.ckpt` (#358): a redelivered in-flight message
+        // resumes its attempt number instead of resetting to 1, so `MaxDeliver` routes a poison
+        // record to the DLQ after at least `MaxDeliver` attempts TOTAL across the restart (at most that
+        // plus the redeliveries not yet checkpointed when the crash hit; never below the durable floor).
+        let mut default_group = resume_group(
+            log.filesystem(),
+            DEFAULT_GROUP,
+            config.lease,
+            opened_at,
+            flushed,
+        )?;
+        let default_committed = default_group.cursor.committed().get();
+        // Its two checkpoints stay open, and are created if they do not exist. That comes after the group was
+        // resumed, because this can write to them.
+        let (checkpoint, saved_position): (Checkpoint<_>, _) =
             open_or_create_checkpoint(log.filesystem(), CURSOR_CHECKPOINT)?;
-        // A damaged position is proof of a consumer just like an intact one.
-        let has_saved_position = !matches!(cursor_state, RecoveredCheckpoint::Empty);
-
-        // Open (creating if absent) the default group's attempt-count checkpoint (#358) and recover
-        // its snapshot, so the durable per-message attempt counts seed the default lease table below
-        // and `MaxDeliver` survives an unclean restart. The handle is kept long-lived like the cursor
-        // checkpoint; the recovered bytes are clamped and applied after the cursor resumes. Factored
-        // out (like the counters checkpoint) to keep `open` readable.
-        let (attempts_checkpoint, recovered_attempts) = Self::open_attempts_checkpoint(&log)?;
+        let (attempts_checkpoint, saved_counts): (AttemptsCheckpoint<_>, _) =
+            open_or_create_checkpoint(log.filesystem(), ATTEMPTS_CHECKPOINT)?;
+        // The boot-created default group starts UNTOUCHED (#424) when it carries no durable
+        // consumer state at all: no `cursor.ckpt` and no `attempts.ckpt`. It exists structurally
+        // (the wire's unnamed group), so its fresh offset-0 cursor must not pin the retention
+        // protect floor for a deployment that only consumes through named groups. The first
+        // consumer interaction in this process, or any durable state at the next open, marks it
+        // a real consumer with the full slow-consumer protection. A damaged checkpoint is proof of
+        // a consumer just like an intact one.
+        default_group.touched = [saved_position, saved_counts]
+            .iter()
+            .any(|state| !matches!(state, RecoveredCheckpoint::Empty));
 
         // Open and recover the durable resilience-counters checkpoint (#98), seeding the in-memory
         // counters from the last snapshot (or all-zeros if it is missing or torn) AND reconciling the
@@ -4954,35 +4993,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // sequenced producer has no file and opens with an empty registry + no handle (disk unchanged).
         let (producer_seq_checkpoint, recovered_seq) = Self::open_producer_seq_checkpoint(&log)?;
 
-        let flushed = log.flushed_offset().get();
-        // The open-time monotonic instant, used to seed each group's last-activity (#277), so a
-        // group recovered at open is treated as just-active and the idle eviction sweep cannot
-        // reclaim it before it has had a full idle window of inactivity after the restart.
-        let opened_at = log.now_monotonic();
         // The broker start time as Unix SECONDS for `ironbus_start_time_seconds` (#97), read ONCE
         // from the clock seam (never a raw `SystemTime::now`); uptime derives from `opened_at`.
         let start_time_unix_seconds = log.now_unix_millis() / 1_000;
-        // The default group's durable cursor, from `cursor.ckpt`, clamped to the head, plus its
-        // durable attempt counts from `attempts.ckpt` (#358): a redelivered in-flight message
-        // resumes its attempt number instead of resetting to 1, so `MaxDeliver` routes a poison
-        // record to the DLQ after at least `MaxDeliver` attempts TOTAL across the restart (at most that
-        // plus the redeliveries not yet checkpointed when the crash hit; never below the durable floor).
-        let cursor = resume_cursor(log.filesystem(), "", cursor_state, flushed);
-        let default_committed = cursor.committed().get();
-        let mut default_group = resume_work_group(
-            cursor,
-            recovered_attempts.as_deref(),
-            config.lease,
-            opened_at,
-            flushed,
-        );
-        // The boot-created default group starts UNTOUCHED (#424) when it carries no durable
-        // consumer state at all: no `cursor.ckpt` and no `attempts.ckpt`. It exists structurally
-        // (the wire's unnamed group), so its fresh offset-0 cursor must not pin the retention
-        // protect floor for a deployment that only consumes through named groups. The first
-        // consumer interaction in this process, or any durable state at the next open, marks it
-        // a real consumer with the full slow-consumer protection.
-        default_group.touched = has_saved_position || recovered_attempts.is_some();
         let mut groups = BTreeMap::new();
         groups.insert(DEFAULT_GROUP.to_string(), default_group);
         // Discover and resume each NAMED work-group from its own `cursor-<hex>.ckpt` (#60),
@@ -5802,25 +5815,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         TxnStore::<F, C>::dir_exists(log.filesystem()).unwrap_or(false)
     }
 
-    /// Opens (creating if absent) the default group's durable per-message ATTEMPT-COUNT checkpoint
-    /// (#358) and recovers the last snapshot bytes, returning the checkpoint handle plus the
-    /// recovered payload (decoded and clamped by the caller after the cursor resumes). The handle is
-    /// kept long-lived like the cursor and counters checkpoints. A torn or missing snapshot is
-    /// surfaced as `None`/discarded by the dual-slot fallback, so it never blocks open; the only
-    /// errors are genuine IO failures from creating or reading the file.
-    ///
-    /// # Errors
-    /// Propagates a genuine IO error from creating or opening the attempts checkpoint file.
-    fn open_attempts_checkpoint(
-        log: &Log<F, C>,
-    ) -> Result<RecoveredAttempts<F::File>, EngineError> {
-        let (cp, state) = open_or_create_checkpoint(log.filesystem(), ATTEMPTS_CHECKPOINT)?;
-        Ok((
-            cp,
-            observe_checkpoint_damage(state, CheckpointArtifact::Attempts),
-        ))
-    }
-
     /// Opens the durable idempotent-producer SEQUENCE checkpoint (V2-M8) IF it already exists, and
     /// recovers the last snapshot bytes, returning `(Some(handle), recovered)`; if the file is absent
     /// it returns `(None, None)` WITHOUT creating it (a broker no producer sequences against never
@@ -6126,9 +6120,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // clean-disconnect flush is the right place to record it so those acks are not
         // redelivered after a restart. A forced checkpoint with nothing new (a connection
         // close that did no acking) stays a no-op. Only the default group is durable today.
+        let must_save = group.must_save;
         let has_ahead = !group.cursor.ahead_ranges().is_empty();
         let has_in_flight = group.leases.in_flight() > 0;
-        if committed > self.last_checkpointed || has_ahead {
+        if committed > self.last_checkpointed || has_ahead || must_save {
             let payload = self.cursor_checkpoint_payload();
             self.checkpoint.write(&payload)?;
             self.last_checkpointed = committed;
@@ -6139,7 +6134,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // live ∪ carried union (#565/#547), so a flush in a partially re-claimed recovery state
         // never regresses a still-carried count; acked or committed-past offsets leave both
         // inputs, so a clean ack still clears its durable count on the next write.
-        if committed > self.last_attempts_checkpointed || has_in_flight {
+        if committed > self.last_attempts_checkpointed || has_in_flight || must_save {
             self.checkpoint_default_attempts()?;
             self.last_attempts_checkpointed = committed;
         }
@@ -6182,7 +6177,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let payload = attempts_snapshot_payload(&pairs);
         self.attempts_checkpoint.write(&payload)?;
         if let Some(g) = self.groups.get_mut(DEFAULT_GROUP) {
-            g.leases.note_attempts_flushed();
+            g.note_attempts_saved();
         }
         Ok(())
     }
@@ -6222,7 +6217,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let (mut cp, _) = AttemptsCheckpoint::open(file)?;
         cp.write(&payload)?;
         if let Some(g) = self.groups.get_mut(group) {
-            g.leases.note_attempts_flushed();
+            g.note_attempts_saved();
         }
         Ok(())
     }
@@ -6340,11 +6335,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// # Errors
     /// Propagates a storage error from writing the checkpoint.
     pub fn maybe_checkpoint(&mut self) -> Result<bool, EngineError> {
-        let committed = self
-            .groups
-            .get(DEFAULT_GROUP)
-            .map_or(0, |g| g.cursor.committed().get());
-        if committed.saturating_sub(self.last_checkpointed) >= self.checkpoint_interval.max(1) {
+        let group = self.groups.get(DEFAULT_GROUP);
+        let committed = group.map_or(0, |g| g.cursor.committed().get());
+        let must_save = group.is_some_and(|g| g.must_save);
+        if must_save
+            || committed.saturating_sub(self.last_checkpointed) >= self.checkpoint_interval.max(1)
+        {
             let payload = self.cursor_checkpoint_payload();
             self.checkpoint.write(&payload)?;
             self.last_checkpointed = committed;
@@ -6428,6 +6424,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if g.ephemeral {
             return Ok(());
         }
+        let must_save = g.must_save;
         let committed = g.cursor.committed().get();
         let has_ahead = !g.cursor.ahead_ranges().is_empty();
         let has_in_flight = g.leases.in_flight() > 0;
@@ -6436,13 +6433,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .get(group)
             .copied()
             .unwrap_or(0);
-        if committed > last || has_ahead {
+        if committed > last || has_ahead || must_save {
             self.write_group_checkpoint(group, committed)?;
         }
         // Persist this named group's durable attempt counts (#358) when the cursor advanced or any
         // lease is in flight (a redelivery escalates a count without moving the cursor), exactly as
         // the default group does, so MaxDeliver survives a restart in every group.
-        if committed > last || has_in_flight {
+        if committed > last || has_in_flight || must_save {
             self.write_group_attempts(group)?;
         }
         Ok(())
@@ -6468,6 +6465,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if g.ephemeral {
             return Ok(false);
         }
+        let must_save = g.must_save;
         let committed = g.cursor.committed().get();
         let attempts_due = self.attempts_flush_due(&g.leases);
         let last = self
@@ -6475,7 +6473,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .get(group)
             .copied()
             .unwrap_or(0);
-        if committed.saturating_sub(last) >= self.checkpoint_interval.max(1) {
+        if must_save || committed.saturating_sub(last) >= self.checkpoint_interval.max(1) {
             self.write_group_checkpoint(group, committed)?;
             // Persist the named group's attempt counts on the same interval cadence (#358).
             self.write_group_attempts(group)?;
@@ -6674,7 +6672,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .get_mut(id)
             .and_then(|s| s.groups.get_mut(group))
         {
-            g.leases.note_attempts_flushed();
+            g.note_attempts_saved();
         }
         Ok(())
     }
@@ -6720,6 +6718,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if g.ephemeral {
             return Ok(());
         }
+        let must_save = g.must_save;
         let committed = g.cursor.committed().get();
         let has_ahead = !g.cursor.ahead_ranges().is_empty();
         let has_in_flight = g.leases.in_flight() > 0;
@@ -6729,7 +6728,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .and_then(|s| s.group_last_checkpointed.get(group))
             .copied()
             .unwrap_or(0);
-        if committed > last || has_ahead {
+        if committed > last || has_ahead || must_save {
             self.write_named_group_checkpoint(id, group, committed)?;
         }
         // Persist this named-stream group's durable attempt counts (#681 DLQ follow-up) when the cursor
@@ -6737,7 +6736,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // moving the cursor, so a retried poison must still record its rising count, exactly as the
         // default stream's `checkpoint_group` does (#358). This is what makes the attempt-count-resume
         // (a poison in flight resumes its attempt number after a restart) hold on the named path.
-        if committed > last || has_in_flight {
+        if committed > last || has_in_flight || must_save {
             self.write_named_group_attempts(id, group)?;
         }
         Ok(())
@@ -6763,6 +6762,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if g.ephemeral {
             return Ok(false);
         }
+        let must_save = g.must_save;
         let committed = g.cursor.committed().get();
         let attempts_due = self.attempts_flush_due(&g.leases);
         let last = self
@@ -6771,7 +6771,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .and_then(|s| s.group_last_checkpointed.get(group))
             .copied()
             .unwrap_or(0);
-        if committed.saturating_sub(last) >= self.checkpoint_interval.max(1) {
+        if must_save || committed.saturating_sub(last) >= self.checkpoint_interval.max(1) {
             self.write_named_group_checkpoint(id, group, committed)?;
             // Persist the named-stream group's attempt counts on the same interval cadence (#681 DLQ
             // follow-up), exactly as `maybe_checkpoint_group` does for the default stream (#358).
@@ -6848,22 +6848,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(());
         }
         let flushed = self.log.flushed_offset().get();
-        let name = group_checkpoint_name(group);
-        // Resume from the durable checkpoint if present (the evicted-then-re-created path), else
-        // start fresh at offset 0 (a genuinely new group). Clamped to the head exactly as `open`. The
-        // cursor and the attempt counts (#358) are read INDEPENDENTLY: a group evicted with poison in
-        // flight but uncommitted has an `attempts-<hex>.ckpt` yet no `cursor-<hex>.ckpt`, so the
-        // attempt counts must resume even when the cursor starts fresh, or MaxDeliver would reset.
-        let (cursor, recovered_a) = {
-            let fs = self.log.filesystem();
-            let cursor = if fs.exists(&name)? {
-                let (_, state) = Checkpoint::open(fs.open(&name)?)?;
-                resume_cursor(fs, group, state, flushed)
-            } else {
-                AckCursor::new()
-            };
-            (cursor, read_group_attempts(fs, group)?)
-        };
+        // From the durable checkpoints if present (the evicted-then-re-created path), else fresh at offset 0
+        // (a genuinely new group), exactly as `open` does it.
+        let fs = self.log.filesystem();
+        let g = resume_group(fs, group, self.lease_config, now, flushed)?;
         // Inserting the live group below also SUPERSEDES any ghost floor pin (#432): once the
         // name is live, `min_committed_offset` reads the touched resumed cursor (exactly the
         // ghost's value) instead of the ghost entry, so the floor follows the returning
@@ -6873,14 +6861,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // without resuming, which supersedes the ghost with a LOWER (more conservative) pin
         // until the declared group drains; the floor can move down there, never up.
         self.group_last_checkpointed
-            .insert(group.to_string(), cursor.committed().get());
-        let g = resume_work_group(
-            cursor,
-            recovered_a.as_deref(),
-            self.lease_config,
-            now,
-            flushed,
-        );
+            .insert(group.to_string(), g.cursor.committed().get());
         self.groups.insert(group.to_string(), g);
         Ok(())
     }
@@ -7949,7 +7930,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Interval-gated durable checkpoint (#545): write only after `checkpoint_interval` newly
         // committed offsets, so the ack hot path never pays a per-ack fsync. Best-effort: a write
         // failure only loses a lagging optimization, never correctness.
-        if committed.saturating_sub(last) >= self.checkpoint_interval.max(1) {
+        if g.must_save || committed.saturating_sub(last) >= self.checkpoint_interval.max(1) {
             let _ = self.checkpoint_partition_group(&id, PartitionIndex::new(partition), group);
         }
         AckResult::Acked
@@ -8019,6 +8000,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if let Some(s) = self.partition_consumers.get_mut(&key) {
             s.group_last_checkpointed
                 .insert(group.to_string(), committed);
+            if let Some(g) = s.groups.get_mut(group) {
+                g.must_save = false;
+            }
         }
         Ok(())
     }
@@ -9930,7 +9914,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let versioned = self.dead_letter_exchange.is_some();
         for slot in 0..self.dead_letter_targets.len() {
             let sink = self.named_dlq_slot(id, slot)?;
-            if sink.already_dead_lettered(group, off.get()) {
+            if sink.already_dead_lettered(group, &record) {
                 continue;
             }
             if versioned {
@@ -10233,9 +10217,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.named_streams.remove(id);
             return self.check_available(id.name()).map(|()| known);
         };
+        let groups = ns.groups.iter().filter(|(_, group)| group.must_save);
+        let wrong: Vec<String> = groups.map(|(name, _)| name.clone()).collect();
         self.named_streams.insert(id.clone(), ns);
         self.known_named_streams.insert(id.clone());
         self.streams.touch(id);
+        // At once, as at the start: others get the offsets of the lost messages with the next request.
+        for group in wrong {
+            let _ = self.checkpoint_named_group(id, &group);
+        }
         // #566 composes with the #565 hot-set LRU: a KNOWN stream reopened after eviction may hold
         // segments that AGED OUT (or that a consumer caught up past via `ack_in_stream`, which does not
         // reap) while the stream was closed with no produce to drive a reap. Run ONE retention pass now
@@ -12332,8 +12322,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// # Errors
     /// Propagates a storage error from writing the group's checkpoint.
     fn evict_group(&mut self, group: &str, ghost: GhostPolicy) -> Result<(), EngineError> {
-        let committed = match self.groups.get(group) {
-            Some(g) => g.cursor.committed().get(),
+        let (committed, must_save) = match self.groups.get(group) {
+            Some(g) => (g.cursor.committed().get(), g.must_save),
             None => return Ok(()),
         };
         // Persist the cursor at the head BEFORE removing the group. `write_group_checkpoint` is
@@ -12343,6 +12333,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // `write_group_checkpoint` call also refreshes `group_last_checkpointed`, so a kept ghost
         // pins at exactly the eviction-point head.
         self.write_group_checkpoint(group, committed)?;
+        // The saved delivery counts are of messages before that position and do no harm, unless they could not be
+        // corrected at the start.
+        if must_save {
+            self.write_group_attempts(group)?;
+        }
         self.groups.remove(group);
         if ghost == GhostPolicy::Release {
             self.group_last_checkpointed.remove(group);
@@ -12871,7 +12866,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // fixed `dlq/` target via the reason-less v1 append, byte-identical to before #551.
         self.fan_out_dead_letter(
             group,
-            off,
             attempt,
             &record,
             DeadLetterReason::MaxDeliverExceeded,
@@ -12889,7 +12883,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Crash-atomically appends the forensic dead-letter copy of `record` to EVERY dead-letter
     /// target (#551 fan-out), in the fixed [`Engine::dead_letter_targets`] order, fsyncing each
-    /// append. The caller commits the source cursor past `off` ONLY after this returns `Ok` — the
+    /// append. The caller commits the source cursor past the record ONLY after this returns `Ok`: the
     /// commit-past is strictly LAST, which is the whole crash-safety design:
     ///
     /// - A crash (or storage error) anywhere MID-fan-out leaves some targets durable and some not,
@@ -12908,7 +12902,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     fn fan_out_dead_letter(
         &mut self,
         group: &str,
-        off: Offset,
         attempt: u32,
         record: &OwnedRecord,
         reason: DeadLetterReason,
@@ -12921,7 +12914,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // re-poisoned message takes after a crash between an append and the cursor commit — the
             // targets appended before the crash skip, the rest append. A different (e.g. lower)
             // offset is appended, never suppressed by a higher one.
-            if sink.already_dead_lettered(group, off.get()) {
+            if sink.already_dead_lettered(group, record) {
                 continue;
             }
             if versioned {
@@ -13046,7 +13039,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // each, BEFORE committing the source cursor: the same crash-safety + per-target idempotency
         // contract as the max-deliver path (see `fan_out_dead_letter`). A re-expired message whose
         // EXACT source offset is already durable in a target skips that target (#800).
-        self.fan_out_dead_letter(group, off, attempt, &record, DeadLetterReason::TtlExpired)?;
+        self.fan_out_dead_letter(group, attempt, &record, DeadLetterReason::TtlExpired)?;
         self.commit_dead_letter_past(group, off);
         Ok(Poll::Parked {
             offset: off,
@@ -15543,13 +15536,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 // FAN OUT with reason Rejected, append+fsync BEFORE the commit below — the same
                 // ordering + per-target idempotency contract as `dead_letter_in`. An error
                 // propagates with the lease intact, so the message redelivers, never half-moved.
-                self.fan_out_dead_letter(
-                    group,
-                    token.offset,
-                    attempt,
-                    &record,
-                    DeadLetterReason::Rejected,
-                )?;
+                self.fan_out_dead_letter(group, attempt, &record, DeadLetterReason::Rejected)?;
                 // A recorded rejection IS a dead-letter: account it (the commit itself runs through
                 // the plain ack path below, which does not know it is a reject).
                 self.counters.dead_lettered += 1;
@@ -30942,6 +30929,315 @@ mod tests {
         assert_eq!(e.ack_in_stream("a", "g", &tokens[0]), AckResult::Acked);
         assert_eq!(e.ack_in_stream("a", "g", &tokens[2]), AckResult::Fenced);
         assert_eq!(e.committed_offset_in_stream("a", "g").get(), 2);
+    }
+
+    /// The checkpoints must not say anything about these messages either, or a crash would bring it back.
+    #[test]
+    fn a_crash_does_not_bring_back_what_was_beyond_the_end_of_a_reopened_log() {
+        use ironbus_storage::segment::SegmentReader;
+        for acked in [0..0, 1..5] {
+            let fs = InMemoryFs::new();
+            let open = || {
+                let config = EngineConfig {
+                    max_open_streams: 1,
+                    ..config(25, 5)
+                };
+                Engine::open(fs.clone(), Arc::new(ManualClock::new()), config).unwrap()
+            };
+            let mut e = open();
+            for _ in 0..2 {
+                publish_to(&mut e, "a", b"");
+            }
+            let dir = e.named_stream_dir(&sid("a")).unwrap().unwrap();
+            let segment = || dir.open(&segment_file_name(0)).unwrap();
+            let scan = SegmentReader::open(segment()).unwrap().scan_recovery();
+            let intact = scan.unwrap().valid_end;
+            for _ in 2..5 {
+                publish_to(&mut e, "a", b"");
+            }
+            let tokens: Vec<_> = (0..5).map(|_| message(poll_a(&mut e)).token).collect();
+            for token in &tokens[acked.clone()] {
+                assert_eq!(e.ack_in_stream("a", "g", token), AckResult::Acked);
+            }
+
+            close_a(&mut e);
+            segment().set_len(intact).unwrap();
+            for _ in 2..5 {
+                publish_to(&mut e, "a", b"");
+            }
+            drop(e);
+            let mut e = open();
+            for offset in (0..5).filter(|offset| *offset >= 2 || !acked.contains(offset)) {
+                let next = message(poll_a(&mut e));
+                let deliveries = if offset < 2 { 2 } else { 1 };
+                let next = (next.offset.get(), next.deliveries);
+                assert_eq!(next, (offset as u64, deliveries), "{acked:?}");
+            }
+            assert!(matches!(poll_a(&mut e), Poll::Idle), "{acked:?}");
+        }
+    }
+
+    /// Every kind of stream with a consumer group. The default stream also has one without a name.
+    fn kinds_and_groups<F: Filesystem + Clone>() -> impl Iterator<Item = (Kind<F>, &'static str)> {
+        let unnamed = kinds().into_iter().take(1).map(|kind| (kind, ""));
+        kinds().into_iter().map(|kind| (kind, "g")).chain(unnamed)
+    }
+
+    /// Whether the broker saves how often a group got a message, and has dead letters. It does neither for the
+    /// groups of partitions and priority lanes.
+    fn counts_deliveries<F: Filesystem>(kind: &Kind<F>) -> bool {
+        !matches!(kind.name, "partitioned" | "priority")
+    }
+
+    /// The file of the newest segment that the messages of `kind` are in, and where its last record ends.
+    fn newest_segment<F: Filesystem + Clone>(kind: &Kind<F>, e: &TestEngine<F>) -> (F::File, u64) {
+        use ironbus_storage::segment::SegmentReader;
+        let log = kind.log(e);
+        let name = segment_file_name(log.active_segment_id());
+        let open = || log.filesystem().open(&name).unwrap();
+        let scan = SegmentReader::open(open()).unwrap().scan_recovery();
+        (open(), scan.unwrap().valid_end)
+    }
+
+    /// Lets a group confirm five messages, takes the last three away, as a power loss does if they were not durable
+    /// yet, and returns how to start the broker again.
+    fn confirmed_and_lost<F: Filesystem + Clone>(
+        kind: &Kind<F>,
+        group: &str,
+        fs: F,
+    ) -> impl Fn() -> TestEngine<F> {
+        let config = EngineConfig {
+            storage_mode: kind.storage_mode,
+            ..config(10, 5)
+        };
+        let open = move || {
+            let clock = Arc::new(ManualClock::new());
+            Engine::open(fs.clone(), clock, config.clone()).unwrap()
+        };
+        let mut e = open();
+        (kind.declare)(&mut e).unwrap();
+        for number in 0..2 {
+            kind.publish(&mut e, number).unwrap();
+        }
+        let (segment, end) = newest_segment(kind, &e);
+        for number in 2..5 {
+            kind.publish(&mut e, number).unwrap();
+        }
+        kind.reads(&mut e, group, 0..5);
+        e.checkpoint_all_groups().unwrap();
+        drop(e);
+        segment.set_len(end).unwrap();
+        open
+    }
+
+    /// With a relaxed durability level, a consumer can confirm messages that a power loss takes away. Others get their
+    /// offsets then, and the group must get those, even if the broker crashes before it has saved anything.
+    #[test]
+    fn a_group_gets_the_messages_that_come_in_the_place_of_lost_ones() {
+        for (kind, group) in kinds_and_groups() {
+            let open = confirmed_and_lost(&kind, group, InMemoryFs::new());
+            let mut restarted = None;
+            let events = logged(|| restarted = Some(open()));
+            let mut e = restarted.unwrap();
+            // Other threads open the other logs.
+            if kind.name == "default" {
+                assert_eq!(events.len(), 1, "{events:?}");
+                let fields = format!(r#""group":"{group}","confirmed":5,"end":2"#);
+                assert!(events[0].contains(&fields), "{events:?}");
+            }
+            for number in 5..8 {
+                kind.publish(&mut e, number).unwrap();
+            }
+            drop(e);
+            kind.reads(&mut open(), group, 5..8);
+        }
+    }
+
+    /// The position cannot always be corrected at the start. Then that happens at the next opportunity, even if the
+    /// group has not confirmed anything since.
+    #[test]
+    fn a_position_that_cannot_be_corrected_at_the_start_is_corrected_later() {
+        for (kind, group) in kinds_and_groups() {
+            for is_stopped in [true, false] {
+                let (fs, control) = FaultFs::new(InMemoryFs::new());
+                let open = confirmed_and_lost(&kind, group, fs);
+                control.set_fail_write(true);
+                let mut restarted = None;
+                let events = logged(|| restarted = Some(open()));
+                let mut e = restarted.unwrap();
+                control.set_fail_write(false);
+                if kind.name == "default" {
+                    assert_eq!(events.len(), 2, "{events:?}");
+                    let fields = format!(r#""group":"{group}","error":"#);
+                    assert!(events[1].contains(&fields), "{events:?}");
+                }
+                if is_stopped {
+                    e.checkpoint_all_groups().unwrap();
+                }
+                for number in 5..8 {
+                    kind.publish(&mut e, number).unwrap();
+                }
+                let mut unread = 5..8;
+                if !is_stopped {
+                    assert_eq!(kind.read(&mut e, group), unread.next(), "{}", kind.name);
+                    // The confirmation itself saves the position in a partition. For others, the connection does it.
+                    let mut save = || e.maybe_checkpoint_in_stream(kind.stream, group).unwrap();
+                    assert_eq!(save(), counts_deliveries(&kind), "{}", kind.name);
+                    assert!(!save(), "{}", kind.name);
+                    let groups = e.partition_consumers.values().flat_map(|s| &s.groups);
+                    for (_, g) in groups {
+                        assert!(!g.must_save, "{}", kind.name);
+                    }
+                }
+                drop(e);
+                kind.reads(&mut open(), group, unread);
+            }
+        }
+    }
+
+    /// A start changes nothing about groups whose messages are all there.
+    #[test]
+    fn a_start_only_corrects_what_is_wrong() {
+        for (kind, group) in kinds_and_groups() {
+            let (fs, control) = FaultFs::new(InMemoryFs::new());
+            let config = EngineConfig {
+                storage_mode: kind.storage_mode,
+                ..config(10, 5)
+            };
+            let open = || {
+                let clock = Arc::new(ManualClock::new());
+                Engine::open(fs.clone(), clock, config.clone()).unwrap()
+            };
+            let mut e = open();
+            (kind.declare)(&mut e).unwrap();
+            for number in 0..3 {
+                kind.publish(&mut e, number).unwrap();
+            }
+            kind.reads(&mut e, group, 0..3);
+            kind.publish(&mut e, 3).unwrap();
+            let last = message((kind.poll)(&mut e, group, 0).unwrap());
+            assert_eq!(last.deliveries, 1);
+            e.checkpoint_all_groups().unwrap();
+            drop(e);
+
+            control.set_fail_write(true);
+            let events = logged(|| {
+                let mut e = open();
+                let groups = e.groups.values();
+                let named = e.named_streams.values().flat_map(|s| s.groups.values());
+                let partitions = e.partition_consumers.values();
+                let groups = groups
+                    .chain(named)
+                    .chain(partitions.flat_map(|s| s.groups.values()));
+                assert!(groups.into_iter().all(|g| !g.must_save), "{}", kind.name);
+                let next = message((kind.poll)(&mut e, group, 0).unwrap());
+                let deliveries = 1 + u32::from(counts_deliveries(&kind));
+                assert_eq!((next.offset, next.deliveries), (last.offset, deliveries));
+            });
+            assert_eq!(events, [""; 0], "{}", kind.name);
+        }
+    }
+
+    /// Otherwise a new message could be dead-lettered before the group had all its attempts.
+    #[test]
+    fn a_new_message_does_not_have_the_delivery_count_of_a_lost_one() {
+        for (kind, group) in kinds_and_groups().filter(|(kind, _)| counts_deliveries(kind)) {
+            // If the count cannot be corrected at the start, that happens when the group is saved or evicted.
+            for when in [
+                "at the start",
+                "at the stop",
+                "after a request",
+                "at eviction",
+            ] {
+                // Only named groups of the default stream are evicted.
+                if when == "at eviction" && (kind.name, group) != ("default", "g") {
+                    continue;
+                }
+                let (fs, control) = FaultFs::new(InMemoryFs::new());
+                let config = EngineConfig {
+                    storage_mode: kind.storage_mode,
+                    group_idle_evict_ms: 1,
+                    ..config(10, 5)
+                };
+                let open = || {
+                    let clock = Arc::new(ManualClock::new());
+                    Engine::open(fs.clone(), clock, config.clone()).unwrap()
+                };
+                let mut e = open();
+                (kind.declare)(&mut e).unwrap();
+                kind.publish(&mut e, 0).unwrap();
+                let (segment, end) = newest_segment(&kind, &e);
+                kind.publish(&mut e, 1).unwrap();
+                assert_eq!(kind.read(&mut e, group), Some(0));
+                for deliveries in 1..5 {
+                    let now = u64::from(deliveries) * 40;
+                    let lost = message((kind.poll)(&mut e, group, now).unwrap());
+                    assert_eq!(lost.deliveries, deliveries, "{}", kind.name);
+                }
+                e.checkpoint_all_groups().unwrap();
+                drop(e);
+                segment.set_len(end).unwrap();
+
+                control.set_fail_write(when != "at the start");
+                let mut e = open();
+                control.set_fail_write(false);
+                match when {
+                    "at the stop" => e.checkpoint_all_groups().unwrap(),
+                    "after a request" => {
+                        let is_saved = e.maybe_checkpoint_in_stream(kind.stream, group);
+                        assert!(is_saved.unwrap(), "{}", kind.name);
+                    }
+                    "at eviction" => {
+                        e.sweep_idle_groups(1_000_000);
+                        assert!(!e.groups.contains_key(group));
+                    }
+                    _ => {}
+                }
+                kind.publish(&mut e, 2).unwrap();
+                drop(e);
+                let new = message((kind.poll)(&mut open(), group, 0).unwrap());
+                let new = (new.offset.get(), new.deliveries);
+                assert_eq!(new, (1, 1), "{}, {when}", kind.name);
+            }
+        }
+    }
+
+    /// A dead letter is durable at once, also if the message itself is not. So another message with its offset can come
+    /// to the same end, and nobody would find that one if it was taken for the first.
+    #[test]
+    fn a_new_message_is_dead_lettered_like_the_lost_one_before_it() {
+        for (kind, group) in kinds_and_groups().filter(|(kind, _)| counts_deliveries(kind)) {
+            let fs = InMemoryFs::new();
+            let config = EngineConfig {
+                storage_mode: kind.storage_mode,
+                ..config(10, 1)
+            };
+            let open = || {
+                let clock = Arc::new(ManualClock::new());
+                Engine::open(fs.clone(), clock, config.clone()).unwrap()
+            };
+            let give_up = |e: &mut TestEngine<InMemoryFs>| {
+                message((kind.poll)(e, group, 0).unwrap());
+                let parked = (kind.poll)(e, group, 40).unwrap();
+                assert!(matches!(parked, Poll::Parked { .. }), "{parked:?}");
+            };
+            let mut e = open();
+            (kind.declare)(&mut e).unwrap();
+            kind.publish(&mut e, 0).unwrap();
+            let (segment, end) = newest_segment(&kind, &e);
+            kind.publish(&mut e, 1).unwrap();
+            assert_eq!(kind.read(&mut e, group), Some(0));
+            give_up(&mut e);
+            assert_eq!(e.dlq_records(), 1, "{}", kind.name);
+            e.checkpoint_all_groups().unwrap();
+            drop(e);
+            segment.set_len(end).unwrap();
+
+            let mut e = open();
+            kind.publish(&mut e, 2).unwrap();
+            give_up(&mut e);
+            assert_eq!(e.dlq_records(), 2, "{}", kind.name);
+        }
     }
 
     /// The groups of a closed stream can still be in memory when its log turns out to be damaged.

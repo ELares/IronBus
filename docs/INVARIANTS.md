@@ -223,7 +223,10 @@ from the recovered head, never below it. Damaged records count too, so their off
 are not given out again. Only what recovery cuts off at the end of the newest segment
 has no offsets any more: an unfinished record, which nobody was told about, or a
 damaged end of which nobody knows how many records it had
-([RECOVERY.md section 1.3](RECOVERY.md)). The id newtypes are exhaustion-loud:
+([RECOVERY.md section 1.3](RECOVERY.md)). And with a relaxed durability level, a power
+loss takes away the newest records although they were confirmed
+([DURABILITY.md section 3](DURABILITY.md)). Others get these offsets then, so what is
+still saved about the lost ones is corrected at the start (I5b). The id newtypes are exhaustion-loud:
 `Offset::checked_next` and `Seq::checked_next` return `None` (a hard failure)
 rather than wrapping, and the offset space treats `u64::MAX` as exhausted rather
 than reusing 0.
@@ -255,27 +258,34 @@ original ids, `SegmentWriter::append_at` writes a survivor at its original offse
 **Statement.** A committed-cursor checkpoint names only an offset that was
 already acked, never one that was not committed; it may lag the true cursor (a
 crash then redelivers a few already-processed messages, which at-least-once
-permits) but never leads it. On recovery the checkpoint is treated as a floor and
-clamped to the durable head.
+permits) but never leads it. If the log has lost its end, the checkpoint can be beyond
+it. Then the start limits it to the end of the log, on the disk as well, before another
+record can get one of these offsets.
 
 **Why it holds.** The cursor's `committed` watermark only advances over a
 contiguous acked prefix (see "committed cursor" in the glossary), so a
 checkpoint of it can never name an unacked offset. On open, the recovered
-committed offset is clamped to `min(recovered, flushed)` (the durable log head),
-and a debug assertion guards a checkpoint that exceeds the head; the acked-ahead
-ranges are filtered to those strictly above the clamped watermark and at or below
-the head. The persisted acked-ahead snapshot is CRC32C-validated, and a corrupt
-or torn snapshot falls back to the committed-only resume rather than restoring a
-broken cursor.
+committed offset is limited to `min(recovered, flushed)` (the durable log head), and so
+are the acked-ahead ranges. If that has changed anything, the checkpoint is written again
+at once. Otherwise a crash before the next regular write would bring the old position
+back, and the group would skip the records that have got these offsets in the meantime.
+If it cannot be written, the start goes on, and the next opportunity to save the group is
+used even if nothing else has changed. The delivery counts are corrected in the same way,
+and so is everything when a stream is opened again that `--max-open-streams` has closed.
+And a message counts as already dead-lettered only if the copy in the sink is one of the
+same message, not only of one with the same offset. The persisted acked-ahead snapshot is
+CRC32C-validated, and a corrupt or torn snapshot falls back to the committed-only resume
+rather than restoring a broken cursor.
 
 **Where.** `AckCursor` (the `committed` watermark, `ahead` ranges,
 `resume_with_ahead`, `encode_snapshot` / `decode_snapshot` with the trailing
-CRC32C) in `crates/ironbus-core/src/cursor.rs`. The clamp on recovery:
-`resume_cursor_from_snapshot` in `crates/ironbus-server/src/engine.rs`
-(`recovered_committed <= flushed` assertion, the `min(committed, flushed)`
-clamp, the `start > committed && end <= flushed` filter). The checkpoint
+CRC32C) in `crates/ironbus-core/src/cursor.rs`. The limit on recovery:
+`resume_cursor` and `resume_attempts` in `crates/ironbus-server/src/engine.rs`, and
+`WorkGroup::must_save` if it could not be written; for dead letters
+`DlqSink::already_dead_lettered` in `crates/ironbus-storage/src/dlq.rs`. The checkpoint
 durability (two-slot, CRC'd): `crates/ironbus-storage/src/checkpoint.rs`.
-Tests: the snapshot round-trip and single-bit-flip proptests in `cursor.rs`,
+Tests: `a_group_gets_the_messages_that_come_in_the_place_of_lost_ones` and those after
+it in `engine.rs`, the snapshot round-trip and single-bit-flip proptests in `cursor.rs`,
 the checkpoint corruption proptests in `crates/ironbus-storage/tests/`.
 
 ### I6: ordering never consults the wall clock
