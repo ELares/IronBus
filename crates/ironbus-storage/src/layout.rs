@@ -104,7 +104,7 @@ pub const SHARED_WAL_SUBDIR: &str = "shared-wal";
 /// The on-disk file name of the layout marker. It deliberately does NOT match the `seg-<hex>.log`
 /// or `cursor*.ckpt` naming, so segment enumeration ([`crate::naming::segment_ids`]) and cursor
 /// discovery skip it as a foreign file.
-const LAYOUT_MARKER_FILE: &str = "layout.meta";
+pub(crate) const LAYOUT_MARKER_FILE: &str = "layout.meta";
 
 /// The magic prefix of the marker payload (IronBus Data-Dir), distinguishing a real layout marker
 /// from an unrelated `layout.meta` a foreign tool might leave: a CRC-valid slot whose magic does

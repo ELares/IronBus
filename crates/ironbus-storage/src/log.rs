@@ -1315,6 +1315,24 @@ fn unstable_read(segment_id: u64) -> StorageError {
 /// one-thread-per-item.
 pub(crate) const RECOVERY_OPEN_MAX_WORKERS: usize = 8;
 
+/// Removes the directory `dir` in `parent` with a log that could not be created, so there are no messages in it. If
+/// there is no such directory, nothing happens.
+///
+/// This works although no more files can be opened, which may be why the log could not be created.
+pub(crate) fn remove_new_log<F: Filesystem>(parent: &F, dir: &str) -> std::io::Result<()> {
+    if parent.subdir_exists(dir)? {
+        let log = parent.subdir(dir)?;
+        for file in [crate::layout::LAYOUT_MARKER_FILE, &segment_file_name(0)] {
+            match log.remove(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        parent.remove_subdir(dir)?;
+    }
+    Ok(())
+}
+
 /// Runs `open` for every item across a bounded [`std::thread::scope`] worker set, returning one
 /// result per item in the SAME order as `items` (index-aligned to it), regardless of the order the
 /// workers finished. This is the OUTER, cross-subtree half of recovery (#822): each item is an

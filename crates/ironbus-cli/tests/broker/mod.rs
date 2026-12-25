@@ -38,7 +38,10 @@ pub struct Broker {
 }
 
 fn serve(data_dir: &Path, extra: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ironbus"));
+    with_arguments(Command::new(env!("CARGO_BIN_EXE_ironbus")), data_dir, extra)
+}
+
+fn with_arguments(mut command: Command, data_dir: &Path, extra: &[&str]) -> Command {
     command
         .args(["serve", "--addr", "127.0.0.1:0", "--data-dir"])
         .arg(data_dir)
@@ -48,9 +51,28 @@ fn serve(data_dir: &Path, extra: &[&str]) -> Command {
     command
 }
 
+/// The same with at most `files` open files.
+fn serve_with_files(files: u32, data_dir: &Path) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(format!("ulimit -n {files} && exec \"$0\" \"$@\""))
+        .arg(env!("CARGO_BIN_EXE_ironbus"));
+    with_arguments(command, data_dir, &[])
+}
+
 /// Starts a broker that must give up at once, and returns what it says on standard error.
 pub fn refused(data_dir: &Path, extra: &[&str]) -> String {
-    let mut process = serve(data_dir, extra)
+    gives_up(serve(data_dir, extra))
+}
+
+/// The same with at most `files` open files.
+pub fn refused_with_files(files: u32, data_dir: &Path) -> String {
+    gives_up(serve_with_files(files, data_dir))
+}
+
+fn gives_up(mut command: Command) -> String {
+    let mut process = command
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -73,11 +95,18 @@ impl Broker {
     /// Starts a broker that also answers what a monitoring system asks, and returns the address for that too.
     pub fn start_with_health(data_dir: &Path, extra: &[&str]) -> (Broker, String) {
         let extra = [&["--health-addr", "127.0.0.1:0"], extra].concat();
-        let (broker, stdout) = Broker::launch(Stdio::piped(), Stdio::piped(), data_dir, &extra);
+        let command = serve(data_dir, &extra);
+        let (broker, stdout) = Broker::launch(Stdio::piped(), Stdio::piped(), command);
         let mut line = String::new();
         stdout.unwrap().read_line(&mut line).unwrap();
         let addr = after(&line, "ironbus health endpoints on ").to_string();
         (broker, addr)
+    }
+
+    /// Starts a broker that can have at most `files` open files.
+    pub fn start_with_files(files: u32, data_dir: &Path) -> Broker {
+        let command = serve_with_files(files, data_dir);
+        Broker::launch(Stdio::piped(), Stdio::piped(), command).0
     }
 
     /// Reads the first line of the output and then closes it, as a supervisor may.
@@ -87,20 +116,15 @@ impl Broker {
         data_dir: &Path,
         extra: &[&str],
     ) -> Broker {
-        Broker::launch(stdout, stderr, data_dir, extra).0
+        Broker::launch(stdout, stderr, serve(data_dir, extra)).0
     }
 
     fn launch(
         stdout: Stdio,
         stderr: Stdio,
-        data_dir: &Path,
-        extra: &[&str],
+        mut command: Command,
     ) -> (Broker, Option<BufReader<ChildStdout>>) {
-        let mut process = serve(data_dir, extra)
-            .stdout(stdout)
-            .stderr(stderr)
-            .spawn()
-            .unwrap();
+        let mut process = command.stdout(stdout).stderr(stderr).spawn().unwrap();
         let (tx, log) = channel();
         if let Some(stderr) = process.stderr.take() {
             std::thread::spawn(move || {
