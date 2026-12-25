@@ -155,18 +155,46 @@ it would stay free, only this record is refused:
 - A new segment needs a directory entry and space for its header. If there is none, the
   next append tries again.
 
-This relies on a filesystem that holds what it has reserved, as ext4, XFS, F2FS, APFS and
-HFS+ do. The tests that fill up a real disk pass on all five.
+What that is worth depends on the filesystem, so `RandomAccessFile::preallocate` returns a
+`Reservation`:
 
-- UBIFS and NFS do not support this kind of reservation, and ZFS accepts it, but does not
-  hold it. There, only the write finds out that the disk is full. A log that commits after
-  each message (all but the one of the default stream) cuts off what the failed write has
-  left, and refuses only this message. The default stream writes the messages of a group
-  commit together, when they have their positions already, so it still stops until a restart.
-- NFS can even accept the write and report the full disk only when the data is synced. Then
-  every log stops, since nobody knows what is on the disk.
+- `Kept`: ext4, XFS, F2FS, tmpfs, APFS and HFS+ hold what they have reserved. NFS 4.2 passes the
+  request on to its server, and a log relies on the answer.
+- `Unsure`: the space is reserved, but a write into it can still find the disk full. Btrfs does not
+  overwrite in place, so it needs new space to write a block again, and almost every commit does
+  that with the last one. Overlayfs and FUSE only ask another filesystem, and do not say which.
+- `Nothing`: UBIFS and NFS before 4.2 cannot reserve space, and ZFS says yes without doing it.
+
+Without `Kept`, only the write itself can tell whether there is space. So a log writes a record
+before it accepts it. If that fails, it cuts off what the write has left, and refuses only this
+record. But records that are committed together then need a system call each, and not one for all.
+So they wait for the commit all the same while more than 4 GiB of the disk is free. The log looks at
+that for each commit, before the first of them has to wait.
+
+This is the price with 256 messages in flight (`ironbus bench` on hosted CI runners, medians of nine
+runs):
+
+- With less space, Btrfs was 1.2 to 1.7 times slower, and ZFS 2.2 to 2.7 times. FUSE with bindfs was
+  15 to 40 times slower, because another program has to do each write.
+- With more, there was no difference on Btrfs and ZFS, nor with bindfs if it handles several
+  requests at once. If it does not, looking has to wait for the last sync, which made it almost twice
+  as slow.
+
+With one message in flight, there was no difference in any case.
+
+If the commit finds the disk full nevertheless, the log stops until a restart. For that, another
+program would have to take those 4 GiB before the next commit. Or a quota would have to run out that
+the filesystem does not subtract from the free space. A record that is committed alone never waits,
+so named streams, for example, cannot stop like that.
+
+- NFS before 4.2 can even accept the write and report the full disk only when the data is synced.
+  Then the log stops until a restart, since nobody knows what is on the disk.
 - Btrfs and ZFS need new space even to overwrite something. So a broker cannot save the
-  positions of its consumers there while the disk is completely full.
+  positions of its consumers there while the disk is completely full. For the same reason, there is
+  no direct mode on them.
+- Btrfs only changes what it says is free when it commits, every 30 seconds by default. Until then
+  it can have given away gigabytes. It says under `/sys/fs/btrfs` how many bytes that are, so a log
+  subtracts them.
 
 ### The zero-fill end-of-data interaction (a recorded hazard)
 
@@ -244,7 +272,7 @@ costs the keep-size form was avoiding are handled head-on instead:
 
 | OS | Primitive | Reserves real blocks? | Durability note |
 |---|---|---|---|
-| **Linux** (production, musl) | `fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, len)` then `ftruncate` up to `len` | Yes | `fallocate` reserves real extents; the `ftruncate`-up then advances the logical size once per step, so the steady-state append writes into reserved blocks INSIDE the logical size and the commit `fdatasync` persists no length-grow and allocates no new blocks (the one-time state conversion of each reserved extent, from unwritten to written, is still journaled on first touch; the size-grow metadata commit of a step is paid by the first sync after it). On a filesystem that does not support allocation (`EOPNOTSUPP`/`ENOSYS`, rare on ext4/f2fs/xfs, the edge targets) the reservation half degrades and the logical extension still applies (a sparse extension still removes the per-commit `i_size` update; blocks are then allocated, and journaled, as appends land). A genuine `ENOSPC` is surfaced (not swallowed) at the seam. ext4 and XFS keep what a failed call has found before the space ran out, so it is given back. Neither half is the durability barrier: the I2 commit `fdatasync` still is. |
+| **Linux** (production, musl) | `fallocate(fd, FALLOC_FL_KEEP_SIZE, …)` for the bytes that the file does not have yet, without the flag if the filesystem does not know it (NFS), then `ftruncate` up to `len` | Yes | `fallocate` reserves real extents; the `ftruncate`-up then advances the logical size once per step, so the steady-state append writes into reserved blocks INSIDE the logical size and the commit `fdatasync` persists no length-grow and allocates no new blocks (the one-time state conversion of each reserved extent, from unwritten to written, is still journaled on first touch; the size-grow metadata commit of a step is paid by the first sync after it). On a filesystem that does not support allocation (`EOPNOTSUPP`/`ENOSYS`, rare on ext4/f2fs/xfs, the edge targets) the reservation half degrades and the logical extension still applies (a sparse extension still removes the per-commit `i_size` update; blocks are then allocated, and journaled, as appends land). A genuine `ENOSPC` is surfaced (not swallowed) at the seam. ext4, XFS and NFS keep what a failed call has found before the space ran out, so it is given back. Neither half is the durability barrier: the I2 commit `fdatasync` still is. |
 | **macOS** (developer, CI) | `fcntl(fd, F_PREALLOCATE)` with `F_ALLOCATECONTIG` and `F_ALLOCATEALL`, then with `F_ALLOCATEALL` alone, for the bytes that the file does not have yet, then `ftruncate` up to `len` | Yes (contiguous if possible) | `F_PREALLOCATE` reserves blocks without advancing the size; the `ftruncate`-up pairing (Apple's own documented recipe for a full preallocation) then advances the logical size once. On macOS the durability barrier is `F_FULLFSYNC`, which `std` already issues for both `sync_data` and `sync_all` (see `io.rs`); preallocation does not change that. If `F_PREALLOCATE` returns `ENOTSUP`, the reservation half degrades and the extension still applies; any other error is surfaced. |
 | **Windows** (v1 non-goal; flagged for #17) | `SetFilePointerEx(fd, len)` then `SetEndOfFile(fd)` to set the size; optionally `SetFileValidData` to mark the range valid without zeroing | Size set; blocks valid only with `SetFileValidData` | `SetFilePointerEx` + `SetEndOfFile` set the file size but leave the range as a zeroing-on-first-write valid-data region, so the wear/latency benefit is partial unless `SetFileValidData` is used. **`SetFileValidData` requires the `SE_MANAGE_VOLUME_NAME` privilege** and exposes previously-deleted disk contents in the unwritten range, so it is a deliberate, privileged opt-in, never the default. Without it, Windows preallocation sets the size (avoiding repeated grows) but the OS still zeroes-on-write; the durability barrier on Windows is `FlushFileBuffers`. Windows is a v1 NON-GOAL (the production targets are Linux musl and macOS; `io.rs` ships only the trait and `InMemoryFile` off Unix), so this row is the SPECIFIED Windows mapping for when the build matrix (#17) adds it, not shipped code. |
 
@@ -266,10 +294,10 @@ The preallocate primitive slots onto `RandomAccessFile` (`io.rs`), the same seam
 `sync_data` / `read_at` / `set_len` already use, so an implementation drops in without new
 plumbing:
 
-- The trait method is `fn preallocate(&self, len: u64) -> io::Result<()>` with a DEFAULT
+- The trait method is `fn preallocate(&self, len: u64) -> io::Result<Reservation>` with a DEFAULT
   no-op body, so adding it is non-breaking and IO-free-safe for the simulation. The default
-  is a literal no-op (`Ok(())`): a backend with no reservation primitive degrades to
-  grow-on-append, which is correct. The in-memory `InMemoryFile` overrides it to TRACK the
+  does nothing and says so (`Ok(Reservation::Nothing)`): a backend with no reservation primitive
+  degrades to grow-on-append, which is correct. The in-memory `InMemoryFile` overrides it to TRACK the
   requested reservation (a high-water `preallocated_to`) WITHOUT changing its bytes or its
   logical length. This is deliberate even though the production `StdFile` now ALSO extends
   the logical length: mirroring the extension in the simulation would materialize (and
@@ -284,10 +312,10 @@ plumbing:
   already exposes `from_file` for "a preallocated or handed-off descriptor" (`io.rs`), so
   the preallocation can also be done at create time and handed in; the trait method is the
   in-place form that the segment writer uses.
-- `RandomAccessFile::free_space` tells how much space is free on the disk of a file, or
-  `None` if nobody knows, which is the default. It is `fstatvfs` on Linux. On macOS it is
-  `fstatfs`, because the `statvfs` of macOS cuts the number of blocks to 32 bits, which
-  is too little for a volume of more than 16 TiB.
+- `RandomAccessFile::disk_space` tells how large the disk of a file is and how much of it is
+  free, or `None` if nobody knows, which is the default. It asks `fstatfs`, and on Btrfs also
+  `/sys/fs/btrfs`. The `fstatvfs` of Linux does not say which filesystem it is, and that of macOS
+  cuts the number of blocks to 32 bits, which is too little for a volume of more than 16 TiB.
 - The directory-level `Filesystem` seam (`fs.rs`) is UNCHANGED: preallocation is a
   per-file concern, and `create_new` + `sync_dir` already give the crash-safe create
   ordering (file `sync_all`, then directory `sync_dir`, then ack) that a preallocated
@@ -305,8 +333,8 @@ simulation, so the existing determinism, crash-recovery, and invariant sweeps co
 Tests in `log.rs` pin the steps of the reservation and that a filesystem need not support
 it. A full disk has a model of its own (`LimitedFs` in `limited.rs`), which counts the
 space of every file, also the reserved one. With it, `tests/full_disk.rs` runs a log on
-disks that get full at every possible byte. The same scenario runs on a real small disk,
-in CI on ext4.
+disks that get full at every possible byte. The same scenario runs on real small disks, in CI
+on ext4, and every night on XFS, F2FS, NFS, Btrfs and ZFS.
 
 > Implementation note (#330): the trait method ships with a no-op default body, so adding it
 > is non-breaking and keeps `ironbus-core` IO-free (the primitive lives in `ironbus-storage`,

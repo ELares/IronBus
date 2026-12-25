@@ -965,9 +965,10 @@ can never become durable behind it, and the writer **cannot self-thaw**. Recover
    `/readyz` 503 `writer frozen` is the freeze. The freeze is the SYMPTOM; the cause is under
    the mount, and the reason given says where to start. Check the kernel log (`dmesg` / journal) for `EIO` / device errors, the mount
    state (a read-only remount after an fs error is common), device health (SMART), and free
-   space at the fs layer (`df`). A full disk freezes a writer only on a file system that cannot reserve
-   space, such as NFS or ZFS. On all others, the broker refuses messages until there is space
-   ([WAL.md](WAL.md#when-the-disk-itself-is-full)). IronBus's own size limit freezes none.
+   space at the fs layer (`df`). A full disk freezes a writer only on NFS before 4.2, or if a quota
+   runs out that Btrfs, ZFS or FUSE does not subtract from the free space. Otherwise, the broker
+   refuses messages until there is space ([WAL.md](WAL.md#when-the-disk-itself-is-full)). IronBus's
+   own size limit freezes none.
 2. **Fix the underlying storage.** Remount read-write after clearing the fs error, free or
    extend the volume, or replace/repair the failing device — or move the data-dir onto a
    healthy volume (a restore, step 4b).

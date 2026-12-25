@@ -195,6 +195,46 @@ jobs:
         # the per-model "[loom] <name>: explored N interleavings" proof line in the job log.
         run: cargo test --manifest-path tools/loom-tests/Cargo.toml --locked --test loom_concurrency -- --nocapture --test-threads=1
 
+  full-disk:
+    # CI fills up a small disk with ext4. Other file systems find out in another way that they are full, and
+    # free the space of deleted files at another time, so this runs the same tests on them.
+    name: full disk (${{ matrix.fs }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fs: xfs
+            reservation: Kept
+          - fs: f2fs
+            reservation: Kept
+          - fs: nfs
+            reservation: Kept
+          # These need new space even to overwrite something. So a broker cannot save the positions of its
+          # consumers there while the disk is completely full, and says so when it stops.
+          - fs: btrfs
+            reservation: Unsure
+            skip: --skip a_broker_goes_on_after_its_disk_was_full
+          - fs: zfs
+            reservation: Nothing
+            skip: --skip a_broker_goes_on_after_its_disk_was_full
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: full-disk
+      - name: fill up a small disk
+        env:
+          IRONBUS_SMALL_DISK: ${{ runner.temp }}/small-disk
+          IRONBUS_SMALL_DISK_RESERVATION: ${{ matrix.reservation }}
+        run: |
+          sh scripts/ci/small-disk.sh ${{ matrix.fs }} "$IRONBUS_SMALL_DISK"
+          cargo test --workspace --all-features --locked --no-fail-fast --test full_disk -- --ignored ${{ matrix.skip }}
+
   coverage:
     # Measures the line coverage of the workspace with cargo-llvm-cov, keeps lcov.info for 90 days
     # (#21), and fails if the coverage fell too far below that of the last release (#385, #1068), which
@@ -277,7 +317,7 @@ jobs:
   report:
     # Nobody looks at a scheduled run by itself, so a job that does not pass opens an issue.
     name: report failed jobs
-    needs: [deep-sweep, fuzz, miri, loom, coverage]
+    needs: [deep-sweep, fuzz, miri, loom, full-disk, coverage]
     if: ${{ always() && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

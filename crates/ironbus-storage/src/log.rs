@@ -139,15 +139,6 @@ pub struct LogConfig {
     /// somewhere else, as a follower does from its leader.
     pub cut_at_damage: bool,
 
-    /// Whether each record is written to its file as soon as it is appended. It can still only be read, and is
-    /// only safe, after the next commit.
-    ///
-    /// The default is `false`: records are collected in memory, and the next commit writes them together,
-    /// which saves system calls. If the disk is full, a record is refused before that, because it gets its
-    /// space first. But some file systems cannot reserve any, and a commit that finds none for its records
-    /// stops the log. Set it for a log that commits after each record, so that it only refuses the record there.
-    pub write_at_once: bool,
-
     /// How many bytes of the disk stay free. A record that needs some of them is refused with
     /// [`StorageError::DiskFull`]. So there is always space for the rest that has to be stored, such as the
     /// positions of the consumers, and for the other programs on the machine.
@@ -246,7 +237,6 @@ impl LogConfig {
             tindex_stride_records: LogConfig::DEFAULT_TINDEX_STRIDE_RECORDS,
             damaged_segments: DamagedSegments::default(),
             cut_at_damage: false,
-            write_at_once: false,
             min_free_bytes: None,
         })
     }
@@ -362,7 +352,6 @@ impl Default for LogConfig {
             tindex_stride_records: LogConfig::DEFAULT_TINDEX_STRIDE_RECORDS,
             damaged_segments: DamagedSegments::default(),
             cut_at_damage: false,
-            write_at_once: false,
             min_free_bytes: None,
         }
     }
@@ -2448,13 +2437,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
     /// Gives the writer of a segment the settings of this log.
     fn configured(&self, writer: SegmentWriter<F::File>) -> SegmentWriter<F::File> {
-        writer
-            .writing_at_once(self.config.write_at_once)
-            .reserving(Reserving {
-                full: self.config.roll_bytes(),
-                others: self.sealed_record_bytes,
-                min_free_bytes: self.config.min_free_bytes,
-            })
+        writer.reserving(Reserving {
+            full: self.config.roll_bytes(),
+            others: self.sealed_record_bytes,
+            min_free_bytes: self.config.min_free_bytes,
+        })
     }
 
     /// Settles what recovery has found to be lost: the damaged records in the segments `flawed` and in the
@@ -8756,7 +8743,7 @@ mod tests {
         fn set_len(&self, len: u64) -> std::io::Result<()> {
             self.inner.set_len(len)
         }
-        fn preallocate(&self, _len: u64) -> std::io::Result<()> {
+        fn preallocate(&self, _len: u64) -> std::io::Result<crate::io::Reservation> {
             self.fails.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(std::io::Error::other("preallocate unsupported on this fs"))
         }
