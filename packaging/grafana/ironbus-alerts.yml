@@ -70,8 +70,8 @@ groups:
         for: 0m
         labels: {severity: critical}
         annotations:
-          summary: "IronBus on {{ $labels.instance }} runs without {{ $value }} stream(s) whose files are damaged"
-          description: "ironbus_streams_unavailable > 0: requests for these streams are refused, all others are served. The broker's log names them and the damage. Stop the broker and run `ironbus verify`, which says what can be done."
+          summary: "IronBus on {{ $labels.instance }} runs without {{ $value }} stream(s)"
+          description: "ironbus_streams_unavailable > 0: requests for these streams are refused, all others are served. The broker's log names them and says why. If their files are damaged, stop the broker and run `ironbus verify`, which says what can be done. If there was no space on the disk, make some and start the broker again."
 
   # -------------------------------------------------------------------------
   - name: ironbus.warning

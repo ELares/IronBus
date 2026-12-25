@@ -492,7 +492,7 @@ where
                 let body = match engine.unavailable_streams() {
                     0 => "ready".to_string(),
                     count => format!(
-                        "ready, but {count} stream(s) are not available because their files are damaged"
+                        "ready, but {count} stream(s) are not available; the broker's log says why"
                     ),
                 };
                 respond(&mut stream, 200, "OK", &body)
@@ -961,7 +961,7 @@ struct MetricsSnapshot {
     /// Bytes of real DATA loss at the last recovery (the loss report total with `TornTail`
     /// excluded, #59): the headline "bytes lost" figure that must not inflate on a brownout.
     recovery_data_loss: u64,
-    /// How many named streams are not available because their files are damaged.
+    /// How many named streams are not available.
     unavailable_streams: usize,
     /// How often a step that follows a commit has failed.
     housekeeping_failures: HousekeepingFailures,
@@ -1074,7 +1074,7 @@ fn broker_core_lines(
          # HELP ironbus_produced_bytes_total Logical message bytes appended by produce (key + headers + payload).\n\
          # TYPE ironbus_produced_bytes_total counter\n\
          ironbus_produced_bytes_total {produced_bytes}\n\
-         # HELP ironbus_produce_rejected_total Produces rejected because the durable log was at its byte cap (the drop-new shed).\n\
+         # HELP ironbus_produce_rejected_total Produces rejected because the durable log was at its byte cap (the drop-new shed) or the disk was full.\n\
          # TYPE ironbus_produce_rejected_total counter\n\
          ironbus_produce_rejected_total {produce_rejected}\n\
          # HELP ironbus_delivered_total Message deliveries handed out (a redelivery counts again).\n\
@@ -2100,7 +2100,7 @@ fn recovery_data_loss_lines(data_loss_bytes: u64) -> String {
 /// streams can be used, so this and the log are what tells an operator.
 fn unavailable_streams_lines(unavailable: usize) -> String {
     format!(
-        "# HELP ironbus_streams_unavailable Named streams that are not available because their files are damaged. The log names them.\n\
+        "# HELP ironbus_streams_unavailable Named streams that are not available, for example because their files are damaged. The log says why.\n\
          # TYPE ironbus_streams_unavailable gauge\n\
          ironbus_streams_unavailable {unavailable}\n"
     )

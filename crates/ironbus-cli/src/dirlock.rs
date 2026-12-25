@@ -15,6 +15,7 @@
 //!   released by `close(2)` on drop (and unconditionally by the kernel on process exit), so a crash
 //!   never leaves a stale lock the way a lock FILE's mere existence would.
 
+use ironbus_storage::io::is_no_space;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -117,21 +118,23 @@ fn create_data_dir(data_dir: &Path) -> Result<(), DirError> {
 /// read-only mount fails the create or the fsync, surfacing as [`DirError::NotWritable`] BEFORE the
 /// broker opens the log (so durability is never silently lost to an unwritable mount). The probe
 /// file is `.ironbus-write-probe`; it is removed on success and a best-effort cleanup on failure.
+///
+/// A full disk is no reason to refuse the directory. The broker can start on one, and its consumers go on.
 fn probe_writable(data_dir: &Path) -> Result<(), DirError> {
     let probe = data_dir.join(".ironbus-write-probe");
-    let map = |e: std::io::Error| DirError::NotWritable(data_dir.to_path_buf(), e);
-    let file = std::fs::OpenOptions::new()
+    // fsync the probe so a mount that accepts the write into cache but cannot persist it (a failing
+    // or read-only-after-mount device) is caught here, not at the first real append.
+    let written = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&probe)
-        .map_err(map)?;
-    // fsync the probe so a mount that accepts the write into cache but cannot persist it (a failing
-    // or read-only-after-mount device) is caught here, not at the first real append.
-    let sync = file.sync_all().map_err(map);
-    drop(file);
+        .and_then(|file| file.sync_all());
     let _ = std::fs::remove_file(&probe);
-    sync
+    match written {
+        Err(e) if !is_no_space(&e) => Err(DirError::NotWritable(data_dir.to_path_buf(), e)),
+        _ => Ok(()),
+    }
 }
 
 /// An exclusive, advisory, whole-file lock on the data directory's `LOCK` file, held for as long as

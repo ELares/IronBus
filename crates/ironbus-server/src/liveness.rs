@@ -120,7 +120,7 @@ pub struct ActorWatchdog {
     writer_healthy: AtomicBool,
     /// Why the writer froze. A frozen writer never thaws, so this is written at most once.
     freeze_reason: OnceLock<String>,
-    /// How many streams are not available because their files are damaged, published in the same way.
+    /// How many streams are not available, published in the same way.
     unavailable_streams: AtomicUsize,
 }
 
@@ -232,7 +232,7 @@ impl ActorWatchdog {
         self.freeze_reason.get().map(String::as_str)
     }
 
-    /// Publishes how many streams are not available because their files are damaged.
+    /// Publishes how many streams are not available.
     pub fn publish_unavailable_streams(&self, count: usize) {
         self.unavailable_streams.store(count, Ordering::Relaxed);
     }

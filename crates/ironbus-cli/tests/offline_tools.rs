@@ -541,7 +541,7 @@ fn the_broker_starts_without_a_damaged_stream() {
         let offset = client.publish_to(stream, &message(b"new"));
         assert_eq!(offset.unwrap(), RECORDS, "{stream}");
     }
-    let what = "ready, but 1 stream(s) are not available because their files are damaged";
+    let what = "ready, but 1 stream(s) are not available; the broker's log says why";
     let critical = format!("IRONBUS CRITICAL - {what}\n");
     assert_eq!(server("check", &health), (3, critical));
     assert_eq!(

@@ -625,10 +625,8 @@ impl<F: Filesystem, C: Clock + Clone> StreamSet<F, C> {
         // is a named stream: create streams/<hex(name)>/ and open a fresh independent log there.
         debug_assert!(!id.is_default(), "the default stream is always open");
         let root = self.root_fs();
-        let subtree = root.subdir(STREAMS_SUBDIR).map_err(StorageError::Io)?;
-        let this_stream_dir = subtree
-            .subdir(&stream_subdir_name(id.name()))
-            .map_err(StorageError::Io)?;
+        let subtree = root.subdir(STREAMS_SUBDIR)?;
+        let this_stream_dir = subtree.subdir(&stream_subdir_name(id.name()))?;
         // A named stream's log is opened (and, on the LRU reopen path, recovered) with the SAME at-rest
         // crypto as the default stream (#780), so a lazily-declared/reopened named stream is encrypted
         // exactly like every other stream — no plaintext leak on a fresh or reopened named stream.

@@ -166,6 +166,11 @@ the new produce; a consumer whose records were force-reaped sees a one-time trun
 notice and resumes at the oldest record still present. It applies to the default stream
 only. All others shed the new produce ([#1116](https://github.com/ELares/IronBus/issues/1116)).
 
+None of these flags looks at the free space of the disk. If the disk itself is full, all
+streams but the default one refuse new messages with the same `at capacity` error, and take
+them again once there is space. The default stream can stop until the broker is restarted.
+Consumers can go on in both cases.
+
 The two relevant metrics on `/metrics` are `ironbus_produce_rejected_total` (produces shed
 by the byte cap) and `ironbus_segments_reaped_total` (segments reclaimed by retention).
 
@@ -471,7 +476,7 @@ ironbus serve --data-dir /var/lib/ironbus --health-addr 127.0.0.1:9090
 | Endpoint | Meaning |
 |----------|---------|
 | `GET /healthz` | Liveness: `200 ok` whenever the process is up. |
-| `GET /readyz` | Readiness: `200 ready`, or `503` if the durable log writer has frozen. It goes on with `but` if a stream is missing, because its files are damaged. |
+| `GET /readyz` | Readiness: `200 ready`, or `503` if the durable log writer has frozen. It goes on with `but` if a stream is missing, for example because its files are damaged. |
 | `GET /metrics` | Prometheus text exposition format. |
 
 `/metrics` exposes the headline gauges and counters:

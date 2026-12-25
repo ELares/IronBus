@@ -10,6 +10,19 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+/// Whether `error` says that the disk is full, or the part of it that this user may fill.
+#[must_use]
+pub fn is_no_space(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::ENOSPC, libc::EDQUOT];
+    // ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL.
+    #[cfg(not(unix))]
+    let codes = [39, 112];
+    error
+        .raw_os_error()
+        .is_some_and(|code| codes.contains(&code))
+}
+
 /// A file supporting positioned (offset-addressed) reads and writes plus explicit
 /// data and metadata syncs.
 ///
@@ -554,6 +567,15 @@ impl RandomAccessFile for InMemoryFile {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_used_up_quota_is_a_full_disk_too() {
+        let is_full = |code| is_no_space(&io::Error::from_raw_os_error(code));
+        assert!(is_full(libc::ENOSPC) && is_full(libc::EDQUOT));
+        assert!(!is_full(libc::EIO) && !is_full(libc::EROFS));
+        assert!(!is_no_space(&io::Error::other("no space")));
+    }
 
     #[test]
     fn dirty_range_sync_matches_the_clone_everything_durable_image() {

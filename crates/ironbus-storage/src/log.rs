@@ -138,6 +138,14 @@ pub struct LogConfig {
     /// nothing without all those before it, and for one that gets what is missing at its end again from
     /// somewhere else, as a follower does from its leader.
     pub cut_at_damage: bool,
+
+    /// Whether each record is written to its file as soon as it is appended. It can still only be read, and is
+    /// only safe, after the next commit.
+    ///
+    /// The default is `false`: records are collected in memory, and the next commit writes them together,
+    /// which saves system calls. Set it for a log that commits after each record. If the disk is full, the
+    /// record is then refused, whereas a commit that cannot write its records stops the log.
+    pub write_at_once: bool,
 }
 
 /// What opening a log does if it finds damaged records in a finished segment, which only happens if the disk
@@ -229,6 +237,7 @@ impl LogConfig {
             tindex_stride_records: LogConfig::DEFAULT_TINDEX_STRIDE_RECORDS,
             damaged_segments: DamagedSegments::default(),
             cut_at_damage: false,
+            write_at_once: false,
         })
     }
 
@@ -336,6 +345,7 @@ impl Default for LogConfig {
             tindex_stride_records: LogConfig::DEFAULT_TINDEX_STRIDE_RECORDS,
             damaged_segments: DamagedSegments::default(),
             cut_at_damage: false,
+            write_at_once: false,
         }
     }
 }
@@ -1166,12 +1176,12 @@ pub struct Log<F: Filesystem, C: Clock> {
     /// dropping or rebuilding it changes nothing a reader observes.
     read_plane: std::cell::RefCell<Option<ReadPlane<F>>>,
     /// A roll that SEALED the predecessor but could not yet CREATE the next active segment, because
-    /// `start_segment` hit a transient resource fault (EMFILE from fd exhaustion, a short ENOSPC a
-    /// reap will clear, EINTR) at the roll boundary (#867). The seal is durable, so no data is lost;
+    /// that hit a transient resource fault (EMFILE from fd exhaustion, a full disk, EINTR) at the roll
+    /// boundary (#867), or when the log was opened. The seal is durable, so no data is lost;
     /// the next write retries the deferred creation via [`ensure_writable`](Log::ensure_writable), so
-    /// a recoverable fault no longer permanently freezes the writer. `None` in steady state: the only
-    /// thing that sets it is a failed `start_segment` during a roll, and the next successful create
-    /// clears it. While it is `Some`, `active` is `None` but the writer is RESUMABLE, not frozen.
+    /// a recoverable fault no longer permanently freezes the writer. `None` in steady state: the next
+    /// successful create clears it. While it is `Some`, `active` is `None` but the writer is RESUMABLE,
+    /// not frozen.
     pending_roll: Option<PendingRoll>,
     /// The durable per-log COLD-SEGMENT MANIFEST (#643, tiered storage): the record of which sealed
     /// segments have been offloaded to the [`ColdStore`] and are now REMOTE (their local file may be
@@ -2402,14 +2412,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             .insert(id, SegmentIndex::from_scan(scan));
         // The writer takes over the recovered maximum timestamp, so that the slot is still exact when this
         // segment is sealed.
-        self.active = Some(SegmentWriter::resume(
+        let writer = SegmentWriter::resume(
             self.fs.open(&segment_file_name(id))?,
             scan.header,
             scan.valid_end,
             u32::try_from(scan.record_count).map_err(|_| StorageError::SegmentFull)?,
             scan.last_seq,
             scan.max_timestamp_ms,
-        ));
+        );
+        self.active = Some(writer.writing_at_once(self.config.write_at_once));
         Ok(())
     }
 
@@ -3025,15 +3036,31 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
     /// Creates a fresh segment `id` with the given base, makes it durable (header sync
     /// plus dir sync), and installs it as the active segment.
+    ///
+    /// If the disk is full, that is put off as at any other roll, so that the log can be opened: its records can
+    /// be read, and deleting some of them makes room.
     fn start_segment(
         &mut self,
         id: u64,
         base_seq: Seq,
         base_offset: Offset,
     ) -> Result<(), StorageError> {
-        let mut writer = self.create_segment(id, base_seq, base_offset)?;
-        self.make_durable(&mut writer)?;
-        self.install_started_segment(writer, id, base_offset);
+        let created = self.create_segment(id, base_seq, base_offset);
+        let durable = created.and_then(|mut writer| {
+            self.make_durable(&mut writer)?;
+            Ok(writer)
+        });
+        match durable {
+            Err(e @ StorageError::DiskFull(_)) => {
+                let roll = PendingRoll {
+                    id,
+                    base_seq,
+                    base_offset,
+                };
+                self.put_off_roll(roll, &e);
+            }
+            durable => self.install_started_segment(durable?, id, base_offset),
+        }
         Ok(())
     }
 
@@ -3117,7 +3144,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // 64-byte header is on disk now (the `sync` above made it durable). Counted here, after the
         // create succeeded, so a failed create never inflates the physical-bytes total.
         self.charge_physical(SEGMENT_HEADER_LEN as u64);
-        self.active = Some(writer);
+        self.active = Some(writer.writing_at_once(self.config.write_at_once));
         self.active_id = id;
         // A fresh active segment starts empty; its per-segment retention metadata is filled in
         // when it is later sealed on a roll (from the writer's running totals).
@@ -3170,6 +3197,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// Seals the active segment and starts the next one, continuing the offset and
     /// sequence space. The old segment is sealed (durable footer) BEFORE the new segment
     /// becomes discoverable, so a crash in between is recovered by rolling forward.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DiskFull`] if there is no space for one of the two. The log goes on where this
+    /// has stopped as soon as there is: either the old segment is still the active one, or the next write
+    /// starts the new one.
     fn roll(&mut self) -> Result<(), StorageError> {
         // The next active segment id is strictly greater than ANY id ever used (ADR 0002), which now
         // includes COMPACTED segments (#337): a compacted segment took a FRESH high id, so the
@@ -3178,7 +3210,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let next_id = self.next_fresh_segment_id()?;
         // Take the active writer out and seal it. A failed seal freezes the writer and surfaces
         // `WriterFrozen` (the fatal, never-retried state) rather than the raw IO error, so the
-        // in-flight produce ends its session instead of retrying against a dead writer.
+        // in-flight produce ends its session instead of retrying against a dead writer. Only a full disk
+        // does not: it is found out before the barrier, so the segment can still take records.
+        match self.active_mut()?.put_footer() {
+            Ok(_) => {}
+            Err(e @ StorageError::DiskFull(_)) => return Err(e),
+            Err(e) => return Err(self.freeze("finishing a segment failed", &e)),
+        }
         let old = self.active.take().ok_or(StorageError::WriterFrozen)?;
         // The segment about to be sealed contributes its record bytes to the sealed total, so
         // the live durable-record-bytes total stays O(1) without rescanning every segment.
@@ -3193,7 +3231,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             slot.max_timestamp_ms = old_max_timestamp_ms;
             slot.record_bytes = old_record_bytes;
         }
-        if let Err(e) = old.seal() {
+        if let Err(e) = old.finish() {
             return Err(self.freeze("finishing a segment failed", &e));
         }
         // The seal flushed and fsynced every pending byte, so the just-sealed segment's whole record
@@ -3252,14 +3290,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// The predecessor was already sealed and fsynced before this is reached, so NOTHING here can lose
     /// durable data, and reads keep serving off the sealed plane regardless of the outcome:
     /// - **Create phase** ([`Log::create_segment`]): a failure is a transient resource
-    ///   fault (EMFILE from fd exhaustion, a short ENOSPC a reap will clear, EINTR). Record a
-    ///   [`PendingRoll`] and return the RAW error, which is NOT [`StorageError::WriterFrozen`], so
-    ///   [`EngineError::is_fatal`] is false and the writer stays RESUMABLE: the next write retries via
-    ///   [`ensure_writable`](Log::ensure_writable), so the writer resumes once the fault clears.
+    ///   fault (EMFILE from fd exhaustion, a full disk, EINTR). Record a [`PendingRoll`] and return the
+    ///   error, which is NOT [`StorageError::WriterFrozen`], so [`EngineError::is_fatal`] is false and the
+    ///   writer stays RESUMABLE: the next write retries via [`ensure_writable`](Log::ensure_writable), so
+    ///   the writer resumes once the fault clears.
     /// - **Durability-barrier phase** ([`Log::make_durable`]): a failure means the disk cannot make
-    ///   even the 64-byte header durable — a genuine durability fault — so FREEZE
+    ///   even the 64-byte header durable, which is a genuine durability fault, so FREEZE
     ///   ([`StorageError::WriterFrozen`]), exactly as a failed sync on the append path does, so a dead
-    ///   disk is surfaced fail-stop to health rather than retried forever.
+    ///   disk is surfaced fail-stop to health rather than retried forever. Only a full disk is as harmless
+    ///   as above: some file systems notice it here, and the file has no record yet that could be lost.
     ///
     /// Any partial orphan from a prior failed attempt is removed first so the retry's `create_new`
     /// cannot collide on the id; the orphan holds nothing durable (the predecessor is already sealed),
@@ -3271,24 +3310,16 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         base_offset: Offset,
     ) -> Result<(), StorageError> {
         let _ = self.fs.remove(&segment_file_name(id));
-        // Create phase — a failure is transient: DEFER (the predecessor is durably sealed, no loss).
+        let roll = PendingRoll {
+            id,
+            base_seq,
+            base_offset,
+        };
+        // Create phase: a failure is transient, so DEFER (the predecessor is durably sealed, no loss).
         let mut writer = match self.create_segment(id, base_seq, base_offset) {
             Ok(writer) => writer,
             Err(e) => {
-                let _ = self.fs.remove(&segment_file_name(id));
-                let retrying = self.pending_roll.replace(PendingRoll {
-                    id,
-                    base_seq,
-                    base_offset,
-                });
-                if retrying.is_none() {
-                    tracing::error!(
-                        log = self.fs.location(),
-                        segment = id,
-                        error = %e,
-                        "cannot start the next segment; writes are refused until it succeeds"
-                    );
-                }
+                self.put_off_roll(roll, &e);
                 return Err(e);
             }
         };
@@ -3296,8 +3327,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // pending roll so the freeze is TERMINAL even when this is a retry of a previously-deferred
         // roll, matching `WriterFrozen`'s "fatal, never-retried" contract (a later write must not
         // resume it via `ensure_writable`). The orphan new segment is recovered at boot (#868).
-        if let Err(e) = self.make_durable(&mut writer) {
-            return Err(self.freeze("flushing a new segment to disk failed", &e));
+        match self.make_durable(&mut writer) {
+            Ok(()) => {}
+            Err(e @ StorageError::DiskFull(_)) => {
+                self.put_off_roll(roll, &e);
+                return Err(e);
+            }
+            Err(e) => return Err(self.freeze("flushing a new segment to disk failed", &e)),
         }
         // Durable: install the new active segment and clear the pending roll.
         self.install_started_segment(writer, id, base_offset);
@@ -3311,15 +3347,45 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(())
     }
 
+    /// Remembers that the segment of `roll` could not be created, so that every write tries again.
+    fn put_off_roll(&mut self, roll: PendingRoll, error: &dyn std::fmt::Display) {
+        let _ = self.fs.remove(&segment_file_name(roll.id));
+        if self.pending_roll.replace(roll).is_none() {
+            tracing::error!(
+                log = self.fs.location(),
+                segment = roll.id,
+                %error,
+                "cannot start the next segment; writes are refused until it succeeds"
+            );
+        }
+    }
+
     /// Completes a roll whose active-segment creation was deferred by a transient fault (#867), so
     /// the writer resumes once the fault clears. A no-op when no roll is pending (the steady state).
-    /// Called at the top of every write entry point: if the deferred create still fails it returns
-    /// the raw (non-fatal) error and stays pending, so the write is refused without freezing.
+    /// Called before everything that needs the active segment: if the deferred create still fails it returns
+    /// the (non-fatal) error and stays pending, so the write is refused without freezing.
     fn ensure_writable(&mut self) -> Result<(), StorageError> {
         if let Some(p) = self.pending_roll {
             self.create_or_defer_segment(p.id, p.base_seq, p.base_offset)?;
         }
         Ok(())
+    }
+
+    /// Whether there is an active segment for a commit to flush. Without one, the last roll has made all records
+    /// durable, so there is nothing left to do, and the commit has succeeded.
+    ///
+    /// It tries to complete a deferred roll, too, because the records after this one need it.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::WriterFrozen`] if the writer is frozen, or if this freezes it.
+    fn has_active_to_flush(&mut self) -> Result<bool, StorageError> {
+        match self.ensure_writable() {
+            Err(_) if self.pending_roll.is_some() => Ok(false),
+            result => {
+                result?;
+                self.active().map(|_| true)
+            }
+        }
     }
 
     fn active(&self) -> Result<&SegmentWriter<F::File>, StorageError> {
@@ -3902,7 +3968,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
         // Complete any roll a transient fault deferred (#867) before touching the writer, so a
         // momentary EMFILE/ENOSPC at a previous roll boundary resolves on this write instead of having
-        // permanently frozen the stream. If the deferred create still fails, this returns the raw
+        // permanently frozen the stream. If the deferred create still fails, this returns the
         // (non-fatal) error and the produce is refused without freezing.
         self.ensure_writable()?;
         // Soft size cap: roll before appending if the active segment has reached the cap,
@@ -3933,7 +3999,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             .map_or(0, SegmentWriter::max_timestamp_ms);
         // Lay the record into the active segment (encode-and-checksum, or copy the already-validated
         // verbatim frame). Returns the assigned offset, the frame's start byte position, and its
-        // encoded length — the seek-index maintenance below needs all three.
+        // encoded length: the seek-index maintenance below needs all three. If it fails, the segment is
+        // as it was before, except for what may be in the file behind the last record.
         let (offset, pos_before, frame_len) = self.write_source(source, seq)?;
         // The ids advance only after the write returns Ok.
         self.next_seq = next_seq;
@@ -4006,10 +4073,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // and a health check sees the degraded state. Reads keep serving the durable prefix.
         // The sync needs the writer mutably (#452: it flushes the pending buffered records to
         // the file before its fdatasync, so durable keeps its meaning).
-        // Finish any transient-fault-deferred roll first (#867); the predecessor it sealed is already
-        // durable, so once the empty successor exists there is nothing pending to sync.
-        self.ensure_writable()?;
-        self.active()?;
+        if !self.has_active_to_flush()? {
+            return Ok(());
+        }
         if let Err(e) = self.active_mut()?.sync() {
             return Err(self.freeze("flushing records to disk failed", &e));
         }
@@ -4050,12 +4116,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// # Errors
     /// Returns [`StorageError::WriterFrozen`] if a prior fatal fsync already froze the writer.
     pub fn flush_no_sync(&mut self) -> Result<(), StorageError> {
-        // Finish any transient-fault-deferred roll first (#867) so a momentary roll-boundary fault
-        // does not leave the visible head stuck.
-        self.ensure_writable()?;
         // A frozen writer has no active segment: surface the fatal state rather than silently
         // advancing the visible head over records the writer can no longer own.
-        self.active()?;
+        if !self.has_active_to_flush()? {
+            return Ok(());
+        }
         // Flush the writer's pending buffered records to the page cache first (#452): raising
         // the visible head promises readers the bytes are in the file. A flush failure is the
         // fatal frozen-writer class, exactly like a failed sync barrier.
@@ -4107,10 +4172,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// Returns [`StorageError::WriterFrozen`] if the writer is already frozen, or if this fdatasync
     /// fails its durability barrier (which freezes the writer read-only).
     pub(crate) fn sync_data_only(&mut self) -> Result<(), StorageError> {
-        // Complete any transient-fault-deferred roll first (#867), so this barrier runs against a
-        // fully installed active segment rather than a momentarily-deferred one.
-        self.ensure_writable()?;
-        self.active()?;
+        if !self.has_active_to_flush()? {
+            return Ok(());
+        }
         if let Err(e) = self.active_mut()?.sync_data_only() {
             return Err(self.freeze("flushing records to disk failed", &e));
         }
@@ -4168,26 +4232,21 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// The three outcomes are DISTINCT by design (the false-ack conflation this API kills):
     /// - **frozen** writer => `Err(WriterFrozen)`, NEVER a clean `None` — a frozen writer also
     ///   reports `has_unsynced_records() == false`, so the frozen check precedes the clean check;
-    /// - **clean** log (nothing unsynced) => `Ok(None)`, no barrier owed;
+    /// - **clean** log (nothing unsynced) => `Ok(None)`, no barrier owed. So it is if the start of the next
+    ///   segment had to be deferred, because finishing the last one has made all records durable;
     /// - **dirtied** log => `Ok(Some((file, ticket)))`, one barrier owed.
     ///
     /// # Errors
     /// Returns [`StorageError::WriterFrozen`] if the writer is frozen (or if staging the pending
-    /// bytes fails, which freezes it — the same fatal class as in [`Log::flush_no_sync`]), or the
-    /// raw transient error from a deferred-roll retry (#867), exactly as [`Log::sync`] surfaces it.
+    /// bytes fails, which freezes it: the same fatal class as in [`Log::flush_no_sync`]).
     pub fn prepare_async_sync(&mut self) -> Result<StagedSync<F::File>, StorageError> {
-        // Finish a transient-fault-deferred roll first (#867), exactly as `sync` does, so the
-        // barrier is staged against a fully installed active segment.
-        self.ensure_writable()?;
         // FROZEN IS AN ERROR, NEVER A CLEAN None: `has_unsynced_records` reports `false` for a
         // frozen writer, so this check MUST come first or a dead writer would be
         // indistinguishable from a clean log and its parked producers would never be fataled.
-        if self.active.is_none() {
-            return Err(StorageError::WriterFrozen);
-        }
+        let has_active = self.has_active_to_flush()?;
         // CLEAN: nothing appended since the last covering barrier, no barrier owed. Distinct
         // from frozen by construction (the writer is live here).
-        if !self.has_unsynced_records() {
+        if !has_active || !self.has_unsynced_records() {
             return Ok(None);
         }
         // Stage the writer's pending bytes into the file so the external fdatasync covers every
@@ -5411,12 +5470,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return Err(StorageError::EncryptedMaintenanceUnsupported);
         }
         self.finish_deletions()?;
-        let active_present = self.active.is_some();
-        let sealed_count = if active_present {
-            self.segments.len().saturating_sub(1)
-        } else {
-            self.segments.len()
-        };
+        // The last one stays, even if it is finished because the next one could not be started: without it, the
+        // next start would not know where the log goes on.
+        let sealed_count = self.segments.len().saturating_sub(1);
         let keep = usize::try_from(self.cold_config.keep_recent_segments).unwrap_or(usize::MAX);
         if sealed_count <= keep {
             return Ok(0);
@@ -5772,14 +5828,22 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///
     /// The segment can be that large if there was no limit or a higher one when it was started, or if a
     /// message is.
+    ///
+    /// If the disk is full, this does nothing. The deletions that follow make room for the next call.
     pub(crate) fn finish_large_segment(&mut self) -> Result<(), StorageError> {
-        if self.is_at_capacity() {
-            self.ensure_writable()?;
+        if !self.is_at_capacity() {
+            return Ok(());
+        }
+        let finished = self.ensure_writable().and_then(|()| {
             if self.active_record_bytes() > self.config.max_total_bytes / 4 {
                 self.roll()?;
             }
+            Ok(())
+        });
+        match finished {
+            Err(StorageError::DiskFull(_)) => Ok(()),
+            finished => finished,
         }
-        Ok(())
     }
 
     /// Whether [`Log::housekeep`] would do anything now: the log can still be written to, and the last failure
@@ -6082,7 +6146,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // Commit the re-derived state. Everything recovered is durable, so both the visible and the
         // durable head are the recovered head (#341). The truncation only ever LOWERS these.
         self.segments = slots;
-        self.active = Some(writer);
+        self.active = Some(writer.writing_at_once(self.config.write_at_once));
         self.active_id = last_id;
         self.next_offset = new_next_offset;
         self.next_seq = Seq::new(next_base_seq);
@@ -6768,11 +6832,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 break; // this segment and every later one begins beyond the durable head
             }
             // The segment's max producer timestamp: the live writer max for the ACTIVE segment
-            // (its slot's stored max is stale/0 until sealed), else the slot's frozen max.
+            // (its slot's stored max is stale/0 until sealed), else the slot's frozen max. If there is no
+            // writer, because a roll is deferred or the log is frozen, the last segment is always searched.
             let seg_max = if slot.id == self.active_id {
                 self.active
                     .as_ref()
-                    .map_or(0, SegmentWriter::max_timestamp_ms)
+                    .map_or(u64::MAX, SegmentWriter::max_timestamp_ms)
             } else {
                 slot.max_timestamp_ms
             };

@@ -1353,8 +1353,8 @@ Notes:
     server probes the broker's existing health server (READ-ONLY): info (version + uptime from
     /metrics), healthz (liveness, GET /healthz), ready (readiness, GET /readyz), and check, a
     Nagios-style one-line probe with a FROZEN exit code: IRONBUS OK (live AND ready, exit 0),
-    IRONBUS CRITICAL (reachable but not ready/not live, or some streams are not available because
-    their files are damaged, exit 3 = the ran-to-completion degraded
+    IRONBUS CRITICAL (reachable but not ready/not live, or some streams are not available, for
+    example because their files are damaged, exit 3 = the ran-to-completion degraded
     finding), IRONBUS UNREACHABLE (health server down, exit 5), or IRONBUS UNKNOWN (a malformed
     response, exit 70). healthz and ready map to the broker's DISTINCT liveness vs readiness
     endpoints (the server already ships the split). The address resolves flag > context > default.

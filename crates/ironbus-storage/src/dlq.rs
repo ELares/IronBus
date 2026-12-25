@@ -524,7 +524,7 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
         clock: C,
         config: LogConfig,
     ) -> Result<DlqSink<F, C>, StorageError> {
-        let dlq_fs = parent_fs.subdir(subdir).map_err(StorageError::Io)?;
+        let dlq_fs = parent_fs.subdir(subdir)?;
         let log = Log::open(dlq_fs, clock, config)?;
         let mut sink = DlqSink {
             log,

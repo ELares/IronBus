@@ -139,7 +139,7 @@ fn run_probe(addr: &str, path: &str, label: &str, out: &mut impl Write) -> Resul
 
 /// The Nagios-style `check`: one line + a FROZEN exit code. It probes BOTH liveness (`/healthz`)
 /// and readiness (`/readyz`) and reports the worst state. A broker that is ready, but has to do without some
-/// streams because their files are damaged, says so in its answer, and that is a finding too:
+/// streams, for example because their files are damaged, says so in its answer, and that is a finding too:
 /// - nothing wrong           → `IRONBUS OK - live and ready`                    exit 0
 /// - reachable but degraded  → `IRONBUS CRITICAL - <reason>`                    exit 3
 /// - health server down      → `IRONBUS UNREACHABLE - <reason>`                 exit 5

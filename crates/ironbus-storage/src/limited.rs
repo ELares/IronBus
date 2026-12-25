@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! A disk that can be full, for tests.
+//!
+//! [`LimitedFs`] wraps another [`Filesystem`] and counts the space that its files take. What does not fit
+//! fails as it does on a real disk: a write puts as much into the file as there is space for before it fails,
+//! and the space of a deleted file is free once nobody has it open any more. Without any space, nothing new can be
+//! created, although a file or directory itself takes none. A [`Disk`] shows how much is free, and changes it, as
+//! other programs do that use the same disk.
+
+use crate::fs::Filesystem;
+use crate::io::RandomAccessFile;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// The error of a write that finds no space.
+fn no_space() -> io::Error {
+    #[cfg(unix)]
+    let code = libc::ENOSPC;
+    // ERROR_DISK_FULL.
+    #[cfg(not(unix))]
+    let code = 112;
+    io::Error::from_raw_os_error(code)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The space on the disk of a [`LimitedFs`]. All clones are the same disk.
+#[derive(Clone, Debug)]
+pub struct Disk {
+    space: Arc<Mutex<Space>>,
+}
+
+#[derive(Debug)]
+struct Space {
+    free: u64,
+    can_reserve: bool,
+    is_found_by_sync: bool,
+}
+
+impl Disk {
+    /// How many bytes are free.
+    #[must_use]
+    pub fn free(&self) -> u64 {
+        lock(&self.space).free
+    }
+
+    /// Changes how many bytes are free.
+    pub fn set_free(&self, bytes: u64) {
+        lock(&self.space).free = bytes;
+    }
+
+    /// Sets whether space can be reserved ([`RandomAccessFile::preallocate`]), which is so at the start. If not,
+    /// doing so succeeds all the same, but the space is only taken when something is written there. ZFS does
+    /// that, for example.
+    pub fn set_can_reserve(&self, can_reserve: bool) {
+        lock(&self.space).can_reserve = can_reserve;
+    }
+
+    /// Sets whether a write succeeds although there is no space for it, and the next sync of the file fails, as
+    /// it can happen with APFS and NFS. At the start, the write fails.
+    pub fn set_found_by_sync(&self, is_found_by_sync: bool) {
+        lock(&self.space).is_found_by_sync = is_found_by_sync;
+    }
+}
+
+/// The space that a file has, from its start on. It is free again when the file is deleted and no longer open.
+#[derive(Debug)]
+struct Extent {
+    disk: Disk,
+    /// Only changed while [`Disk::space`] is locked.
+    bytes: Mutex<u64>,
+    /// How far the writes go that have succeeded without space.
+    owed: Mutex<u64>,
+}
+
+impl Extent {
+    /// Gives the file what it still needs to reach up to `end`, or as much of that as there is. Returns how
+    /// far it reaches now.
+    fn grow(&self, end: u64) -> u64 {
+        let mut space = lock(&self.disk.space);
+        let mut bytes = lock(&self.bytes);
+        let taken = end.saturating_sub(*bytes).min(space.free);
+        space.free -= taken;
+        *bytes += taken;
+        *bytes
+    }
+
+    /// Gives the file all that it needs to reach up to `end`, or fails.
+    fn reserve(&self, end: u64) -> io::Result<()> {
+        let mut space = lock(&self.disk.space);
+        let mut bytes = lock(&self.bytes);
+        let needed = end.saturating_sub(*bytes);
+        if !space.can_reserve {
+            return Ok(());
+        }
+        if needed > space.free {
+            return Err(no_space());
+        }
+        space.free -= needed;
+        *bytes += needed;
+        Ok(())
+    }
+
+    /// Accepts a write up to `end` for which there is no space, if the disk does that.
+    fn owe(&self, end: u64) -> bool {
+        let is_accepted = lock(&self.disk.space).is_found_by_sync;
+        if is_accepted {
+            let mut owed = lock(&self.owed);
+            *owed = (*owed).max(end);
+        }
+        is_accepted
+    }
+
+    /// Takes the space for what was written without, or fails.
+    fn settle(&self) -> io::Result<()> {
+        let mut owed = lock(&self.owed);
+        if self.grow(*owed) < *owed {
+            return Err(no_space());
+        }
+        *owed = 0;
+        Ok(())
+    }
+
+    /// Takes away what the file has behind `end`.
+    fn shrink(&self, end: u64) {
+        let mut owed = lock(&self.owed);
+        *owed = (*owed).min(end);
+        let mut space = lock(&self.disk.space);
+        let mut bytes = lock(&self.bytes);
+        space.free += bytes.saturating_sub(end);
+        *bytes = (*bytes).min(end);
+    }
+}
+
+impl Drop for Extent {
+    fn drop(&mut self) {
+        self.shrink(0);
+    }
+}
+
+/// A [`Filesystem`] on a disk with limited space, see the [module](self).
+#[derive(Clone, Debug)]
+pub struct LimitedFs<F> {
+    inner: F,
+    disk: Disk,
+    /// The files by their path. The ones that were there before are added when they are first used.
+    files: Arc<Mutex<HashMap<String, Arc<Extent>>>>,
+    /// The directories that were used, by their path. An in-memory filesystem does not know the empty ones.
+    dirs: Arc<Mutex<HashSet<String>>>,
+    /// The path of this directory. It is empty or ends with a `/`.
+    path: String,
+}
+
+impl<F: Filesystem> LimitedFs<F> {
+    /// Puts `inner` on a disk that has `free` more bytes than it takes now.
+    pub fn new(inner: F, free: u64) -> (LimitedFs<F>, Disk) {
+        let disk = Disk {
+            space: Arc::new(Mutex::new(Space {
+                free,
+                can_reserve: true,
+                is_found_by_sync: false,
+            })),
+        };
+        let fs = LimitedFs {
+            inner,
+            disk: disk.clone(),
+            files: Arc::default(),
+            dirs: Arc::default(),
+            path: String::new(),
+        };
+        (fs, disk)
+    }
+
+    fn extent(&self, bytes: u64) -> Arc<Extent> {
+        Arc::new(Extent {
+            disk: self.disk.clone(),
+            bytes: Mutex::new(bytes),
+            owed: Mutex::new(0),
+        })
+    }
+}
+
+impl<F: Filesystem> Filesystem for LimitedFs<F> {
+    type File = LimitedFile<F::File>;
+
+    fn open(&self, name: &str) -> io::Result<Self::File> {
+        let inner = self.inner.open(name)?;
+        let len = inner.len()?;
+        let mut files = lock(&self.files);
+        let extent = files.entry(self.path.clone() + name);
+        let extent = Arc::clone(extent.or_insert_with(|| self.extent(len)));
+        Ok(LimitedFile { inner, extent })
+    }
+
+    fn create_new(&self, name: &str) -> io::Result<Self::File> {
+        if self.disk.free() == 0 && !self.inner.exists(name)? {
+            return Err(no_space());
+        }
+        let inner = self.inner.create_new(name)?;
+        let extent = self.extent(0);
+        lock(&self.files).insert(self.path.clone() + name, Arc::clone(&extent));
+        Ok(LimitedFile { inner, extent })
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        // Opening it first makes sure that its space is known.
+        let file = self.open(name)?;
+        self.inner.remove(name)?;
+        lock(&self.files).remove(&(self.path.clone() + name));
+        drop(file);
+        Ok(())
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+
+    fn sync_dir(&self) -> io::Result<()> {
+        self.inner.sync_dir()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Self> {
+        let path = format!("{}{name}/", self.path);
+        let exists = lock(&self.dirs).contains(&path) || self.inner.subdir_exists(name)?;
+        if !exists && self.disk.free() == 0 {
+            return Err(no_space());
+        }
+        let inner = self.inner.subdir(name)?;
+        lock(&self.dirs).insert(path.clone());
+        Ok(LimitedFs {
+            inner,
+            disk: self.disk.clone(),
+            files: Arc::clone(&self.files),
+            dirs: Arc::clone(&self.dirs),
+            path,
+        })
+    }
+
+    fn subdir_exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.subdir_exists(name)
+    }
+
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        self.inner.list_subdirs()
+    }
+
+    fn sync_is_real_barrier(&self) -> bool {
+        self.inner.sync_is_real_barrier()
+    }
+
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+}
+
+/// A file of a [`LimitedFs`].
+#[derive(Debug)]
+pub struct LimitedFile<F> {
+    inner: F,
+    extent: Arc<Extent>,
+}
+
+impl<F: RandomAccessFile> RandomAccessFile for LimitedFile<F> {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.inner.read_at(buf, offset)
+    }
+
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        let end = offset.saturating_add(buf.len() as u64);
+        let missing = end.saturating_sub(self.extent.grow(end));
+        if missing == 0 || self.extent.owe(end) {
+            return self.inner.write_all_at(buf, offset);
+        }
+        let missing = usize::try_from(missing).unwrap_or(usize::MAX);
+        let fitting = &buf[..buf.len().saturating_sub(missing)];
+        if !fitting.is_empty() {
+            self.inner.write_all_at(fitting, offset)?;
+        }
+        Err(no_space())
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.extent.settle()?;
+        self.inner.sync_data()
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        self.extent.settle()?;
+        self.inner.sync_all()
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)?;
+        // A file that gets longer takes no space until something is written there.
+        self.extent.shrink(len);
+        Ok(())
+    }
+
+    /// Makes the file longer, too, as [`StdFile`](crate::io::StdFile) does.
+    fn preallocate(&self, len: u64) -> io::Result<()> {
+        self.extent.reserve(len)?;
+        self.inner.preallocate(len)?;
+        if self.inner.len()? < len {
+            self.inner.set_len(len)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::InMemoryFs;
+    use crate::io::is_no_space;
+
+    fn fs(free: u64) -> (LimitedFs<InMemoryFs>, Disk) {
+        LimitedFs::new(InMemoryFs::new(), free)
+    }
+
+    fn content(file: &impl RandomAccessFile) -> Vec<u8> {
+        let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_write_puts_into_the_file_what_fits() {
+        let (fs, disk) = fs(10);
+        let file = fs.create_new("a").unwrap();
+        file.write_all_at(b"123456", 0).unwrap();
+        assert_eq!(disk.free(), 4);
+        // What is there already can be overwritten, and takes no space.
+        file.write_all_at(b"abcd", 1).unwrap();
+        assert_eq!(disk.free(), 4);
+
+        let error = file.write_all_at(b"789012", 6).unwrap_err();
+        assert!(is_no_space(&error), "{error}");
+        assert_eq!(disk.free(), 0);
+        assert_eq!(content(&file), b"1abcd67890");
+        file.write_all_at(b"xyz", 7).unwrap();
+        let error = file.write_all_at(b"1", 10).unwrap_err();
+        assert!(is_no_space(&error), "{error}");
+        assert_eq!(content(&file), b"1abcd67xyz");
+
+        // There is no space for another file either. One that exists is another error.
+        assert!(is_no_space(&fs.create_new("b").unwrap_err()));
+        assert_eq!(fs.list().unwrap(), ["a"]);
+        let error = fs.create_new("a").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+
+        disk.set_free(1);
+        file.write_all_at(b"1", 10).unwrap();
+        assert_eq!(disk.free(), 0);
+    }
+
+    #[test]
+    fn space_is_free_again_when_nobody_uses_it() {
+        let (fs, disk) = fs(10);
+        let file = fs.create_new("a").unwrap();
+        file.write_all_at(b"12345678", 0).unwrap();
+        file.set_len(5).unwrap();
+        assert_eq!(disk.free(), 5);
+        // Making it longer again takes no space until something is written there.
+        file.set_len(9).unwrap();
+        assert_eq!(disk.free(), 5);
+        assert_eq!(content(&file), b"12345\0\0\0\0");
+
+        // The space of a deleted file can only be used once no program has it open.
+        let reader = fs.open("a").unwrap();
+        fs.remove("a").unwrap();
+        drop(file);
+        assert_eq!(disk.free(), 5);
+        // A new file of that name has nothing to do with it.
+        let next = fs.create_new("a").unwrap();
+        next.write_all_at(b"12", 0).unwrap();
+        assert_eq!(disk.free(), 3);
+        drop(reader);
+        assert_eq!(disk.free(), 8);
+
+        let error = fs.remove("b").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn space_can_be_reserved() {
+        let (fs, disk) = fs(10);
+        let file = fs.create_new("a").unwrap();
+        file.write_all_at(b"123", 0).unwrap();
+        file.preallocate(8).unwrap();
+        assert_eq!(disk.free(), 2);
+        assert_eq!(content(&file), b"123\0\0\0\0\0");
+        disk.set_free(0);
+        file.write_all_at(b"45678", 3).unwrap();
+
+        // It gets all of it or nothing.
+        disk.set_free(3);
+        assert!(is_no_space(&file.preallocate(12).unwrap_err()));
+        assert_eq!((disk.free(), file.len().unwrap()), (3, 8));
+
+        disk.set_can_reserve(false);
+        file.preallocate(12).unwrap();
+        assert_eq!((disk.free(), file.len().unwrap()), (3, 12));
+        let error = file.write_all_at(b"9012", 8).unwrap_err();
+        assert!(is_no_space(&error), "{error}");
+        assert_eq!(content(&file), b"12345678901\0");
+    }
+
+    #[test]
+    fn a_sync_can_be_the_one_to_find_no_space() {
+        let (fs, disk) = fs(4);
+        disk.set_found_by_sync(true);
+        let file = fs.create_new("a").unwrap();
+        file.write_all_at(b"123", 0).unwrap();
+        file.sync_data().unwrap();
+        file.write_all_at(b"456789", 3).unwrap();
+        assert_eq!((disk.free(), content(&file)), (0, b"123456789".to_vec()));
+        assert!(is_no_space(&file.sync_data().unwrap_err()));
+        assert!(is_no_space(&file.sync_all().unwrap_err()));
+        // It is enough to cut off what has no space, or to get some.
+        file.set_len(6).unwrap();
+        assert!(is_no_space(&file.sync_all().unwrap_err()));
+        file.set_len(4).unwrap();
+        file.sync_all().unwrap();
+        file.write_all_at(b"567", 4).unwrap();
+        disk.set_free(5);
+        file.sync_data().unwrap();
+        assert_eq!((disk.free(), content(&file)), (2, b"1234567".to_vec()));
+    }
+
+    #[test]
+    fn directories_and_clones_share_the_disk() {
+        let inner = InMemoryFs::new();
+        let old = inner.subdir("s").unwrap().create_new("a").unwrap();
+        old.write_all_at(b"1234", 0).unwrap();
+        let (fs, disk) = LimitedFs::new(inner, 10);
+
+        // Files that were there before are part of the disk, but not of the 10 bytes.
+        let dir = fs.clone().subdir("s").unwrap();
+        dir.open("a").unwrap().write_all_at(b"123456", 0).unwrap();
+        assert_eq!(disk.free(), 8);
+        // This one has the same name, but is another one.
+        fs.create_new("a").unwrap().write_all_at(b"1", 0).unwrap();
+        assert_eq!(disk.free(), 7);
+        disk.set_free(0);
+        assert!(is_no_space(&fs.subdir("t").unwrap_err()));
+        fs.subdir("s").unwrap().remove("a").unwrap();
+        assert_eq!(disk.free(), 6);
+        fs.subdir("t").unwrap();
+        disk.set_free(0);
+        fs.subdir("t").unwrap();
+    }
+}

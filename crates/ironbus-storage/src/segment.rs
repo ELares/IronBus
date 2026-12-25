@@ -8,7 +8,7 @@
 //! the foundation of recovery.
 
 use crate::damage::DamagedRange;
-use crate::io::{last_nonzero_end, RandomAccessFile};
+use crate::io::{is_no_space, last_nonzero_end, RandomAccessFile};
 use crate::loss::{CapViolation, LossEvent, ReasonCode};
 use bytes::{Bytes, BytesMut};
 use ironbus_core::codec::{self, BodyChecksums, DecodeError, RecordView};
@@ -73,6 +73,9 @@ pub enum StorageError {
     },
     /// The segment is full: its record count or byte length would overflow.
     SegmentFull,
+    /// The disk has no space left, or this user may not use more of it. A record is refused then, and nothing
+    /// of it is stored. The log takes records again as soon as there is space.
+    DiskFull(io::Error),
     /// Recovery found a non-final segment that is not sealed, so two segments would be
     /// appendable at once.
     UnsealedPredecessor {
@@ -411,6 +414,7 @@ impl core::fmt::Display for StorageError {
                 f,
                 "durable log is at capacity ({durable_bytes} of {cap} bytes); produce rejected"
             ),
+            StorageError::DiskFull(e) => write!(f, "the disk is full: {e}"),
             StorageError::DailyWriteBudgetExceeded {
                 bytes_today,
                 budget,
@@ -478,7 +482,7 @@ impl core::fmt::Display for StorageError {
 impl std::error::Error for StorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            StorageError::Io(e) => Some(e),
+            StorageError::Io(e) | StorageError::DiskFull(e) => Some(e),
             StorageError::Record(e) => Some(e),
             StorageError::Segment(e) | StorageError::SegmentHeader { error: e, .. } => Some(e),
             StorageError::ExcessiveRecoveryLoss(e) => Some(e),
@@ -489,7 +493,11 @@ impl std::error::Error for StorageError {
 }
 impl From<io::Error> for StorageError {
     fn from(e: io::Error) -> Self {
-        StorageError::Io(e)
+        if is_no_space(&e) {
+            StorageError::DiskFull(e)
+        } else {
+            StorageError::Io(e)
+        }
     }
 }
 impl From<DecodeError> for StorageError {
@@ -504,19 +512,22 @@ impl From<SegmentError> for StorageError {
 }
 
 impl StorageError {
-    /// Whether this is the durable-log byte-cap shed ([`StorageError::AtCapacity`]): a normal,
+    /// Whether a record was refused because there is no room for it: the log is at its size limit
+    /// ([`StorageError::AtCapacity`]) or the disk is full ([`StorageError::DiskFull`]). This is a normal,
     /// recoverable, drop-new rejection, distinct from a transient IO failure or a fatal writer
     /// freeze. Callers use it to surface a stable, distinct signal to a producer (a shed is not
     /// a transient failure) without matching the message text.
     ///
-    /// This is ONLY the genuine disk-full byte-cap shed: it deliberately does NOT include the
-    /// daily-write-budget shed ([`StorageError::DailyWriteBudgetExceeded`]), because reclaiming
-    /// disk can relieve the byte cap (so the `DropOldest` policy may force-reap and retry on it)
-    /// but no reap ever relieves the daily budget. Use [`StorageError::is_daily_write_budget_exceeded`]
-    /// for that distinct, final shed.
+    /// It deliberately does NOT include the daily-write-budget shed
+    /// ([`StorageError::DailyWriteBudgetExceeded`]), because deleting old records can make room but never
+    /// relieves the daily budget. Use [`StorageError::is_daily_write_budget_exceeded`] for that distinct,
+    /// final shed.
     #[must_use]
     pub fn is_at_capacity(&self) -> bool {
-        matches!(self, StorageError::AtCapacity { .. })
+        matches!(
+            self,
+            StorageError::AtCapacity { .. } | StorageError::DiskFull(_)
+        )
     }
 
     /// Whether this is the OPT-IN daily-write-budget shed ([`StorageError::DailyWriteBudgetExceeded`]),
@@ -884,6 +895,9 @@ pub struct SegmentWriter<F: RandomAccessFile> {
     pending: Vec<u8>,
     /// The file position where `pending` begins: everything below it is already in the file.
     pending_base: u64,
+    /// The size at which `pending` is written without waiting for a flush point: [`PENDING_SPILL_BYTES`], or
+    /// 0 to write each record at once.
+    spill_at: usize,
     /// The active at-rest encryption context (#780), or `None` for a plaintext writer (the default).
     /// When `Some`, every record body this writer appends is AEAD-encrypted IN PLACE before framing
     /// (the frame carries the ciphertext + tag and the `ENCRYPTED` flag), keyed by the deterministic
@@ -1023,6 +1037,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             max_timestamp_ms: 0,
             pending: Vec::new(),
             pending_base: SEGMENT_HEADER_LEN as u64,
+            spill_at: PENDING_SPILL_BYTES,
             #[cfg(feature = "encryption")]
             crypto: None,
         })
@@ -1056,8 +1071,17 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             max_timestamp_ms: 0,
             pending: Vec::new(),
             pending_base: SEGMENT_HEADER_LEN as u64,
+            spill_at: PENDING_SPILL_BYTES,
             crypto: Some(crypto),
         })
+    }
+
+    /// Sets whether each record is written to the file as soon as it is appended. If the disk is full, that
+    /// refuses the record, and leaves none behind that has to be written later.
+    #[must_use]
+    pub(crate) fn writing_at_once(mut self, at_once: bool) -> SegmentWriter<F> {
+        self.spill_at = if at_once { 0 } else { PENDING_SPILL_BYTES };
+        self
     }
 
     /// Attaches an at-rest encryption context to a RESUMED writer (#780), for continuing to append to
@@ -1102,6 +1126,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             max_timestamp_ms,
             pending: Vec::new(),
             pending_base: write_pos,
+            spill_at: PENDING_SPILL_BYTES,
             #[cfg(feature = "encryption")]
             crypto: None,
         }
@@ -1136,6 +1161,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             max_timestamp_ms: 0,
             pending: Vec::new(),
             pending_base: SEGMENT_HEADER_LEN as u64,
+            spill_at: PENDING_SPILL_BYTES,
             #[cfg(feature = "encryption")]
             crypto: None,
         })
@@ -1468,7 +1494,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         self.write_pos = end;
         // Spill: bound the buffer regardless of how long a relaxed durability level defers the
         // sync. One write per spill still reduces syscalls by spill/record-size to one.
-        if self.pending.len() >= PENDING_SPILL_BYTES {
+        if self.pending.len() >= self.spill_at {
             if let Err(e) = self.flush_pending() {
                 // #859: the spill flush failed mid-append (ENOSPC / flash EIO). `write_pos` was already
                 // advanced and the just-encoded frame is still buffered, but `record_count`/`last_seq`
@@ -1543,7 +1569,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         self.write_pos = end;
         // Spill under the same bound as `append`, with the same #859 torn-writer roll back on a
         // mid-append flush IO error (restore `pending` and `write_pos` before `record_count` bumps).
-        if self.pending.len() >= PENDING_SPILL_BYTES {
+        if self.pending.len() >= self.spill_at {
             if let Err(e) = self.flush_pending() {
                 self.pending.truncate(before);
                 self.write_pos = pos_before;
@@ -1606,10 +1632,21 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        self.file.write_all_at(&self.pending, self.pending_base)?;
+        if let Err(e) = self.file.write_all_at(&self.pending, self.pending_base) {
+            self.cut_off(self.pending_base);
+            return Err(e.into());
+        }
         self.pending_base = self.write_pos;
         self.pending.clear();
         Ok(())
+    }
+
+    /// Removes what a failed write has left in the file behind `end`.
+    ///
+    /// Recovery would drop most of it. But a file can have zeros where the write did not get to, and a frame ends
+    /// with zeros, so a message that was refused could be complete, and the next start would deliver it.
+    fn cut_off(&self, end: u64) {
+        let _ = self.file.set_len(end);
     }
 
     /// A SHARED handle to the segment's backing file — the SAME kernel fd the writer stages into —
@@ -1645,6 +1682,16 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
     /// # Errors
     /// Propagates the underlying IO error.
     pub fn seal(mut self) -> Result<SegmentFooter, StorageError> {
+        let footer = self.put_footer()?;
+        self.finish()?;
+        Ok(footer)
+    }
+
+    /// The first half of [`SegmentWriter::seal`]: writes the footer and cuts off what the file has behind it.
+    ///
+    /// # Errors
+    /// Propagates the underlying IO error. The segment is as it was before then, and can take more records.
+    pub(crate) fn put_footer(&mut self) -> Result<SegmentFooter, StorageError> {
         // The footer must FOLLOW the records in the file (#452): flush the pending tail first.
         self.flush_pending()?;
         let footer = SegmentFooter {
@@ -1653,14 +1700,35 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             record_count: self.record_count,
             damaged_records: 0,
         };
-        write_footer(&self.file, &footer, self.write_pos)?;
+        if let Err(e) = put_footer(&self.file, &footer, self.write_pos) {
+            self.cut_off(self.write_pos);
+            return Err(e);
+        }
         Ok(footer)
+    }
+
+    /// The second half of [`SegmentWriter::seal`]: waits until the segment is on the disk.
+    ///
+    /// # Errors
+    /// Propagates the underlying IO error.
+    pub(crate) fn finish(self) -> Result<(), StorageError> {
+        Ok(self.file.sync_all()?)
     }
 }
 
 /// Writes the footer of a segment whose records end at `at`, cuts off what the file has behind it, and waits
 /// until both are on the disk.
 pub(crate) fn write_footer<F: RandomAccessFile>(
+    file: &F,
+    footer: &SegmentFooter,
+    at: u64,
+) -> Result<(), StorageError> {
+    put_footer(file, footer, at)?;
+    Ok(file.sync_all()?)
+}
+
+/// Writes the footer of a segment whose records end at `at`, and cuts off what the file has behind it.
+fn put_footer<F: RandomAccessFile>(
     file: &F,
     footer: &SegmentFooter,
     at: u64,
@@ -1672,7 +1740,6 @@ pub(crate) fn write_footer<F: RandomAccessFile>(
     if file.len()? > end {
         file.set_len(end)?;
     }
-    file.sync_all()?;
     Ok(())
 }
 

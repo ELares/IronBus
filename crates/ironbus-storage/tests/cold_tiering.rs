@@ -177,6 +177,37 @@ fn offloaded_segment_survives_restart_as_present_and_is_readable() {
     );
 }
 
+/// Only the last segment tells where the log goes on. It can be a finished one, if the next could not be started.
+#[test]
+fn the_last_segment_is_not_offloaded() {
+    let data_fs = InMemoryFs::new();
+    let cold_fs = InMemoryFs::new();
+    let (faulty, control) = FaultFs::new(data_fs.clone());
+    let mut log = Log::open(faulty, ManualClock::new(), config()).unwrap();
+    let store: Arc<dyn ColdStore> = Arc::new(FsColdStore::new(cold_fs.clone()));
+    log.set_cold_store(Arc::clone(&store), ColdStorageConfig::enabled(0));
+    append_n(&mut log, 20);
+    control.fail_create_new(1);
+    let append = |log: &mut Log<_, _>| {
+        log.append(&Append {
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: b"next",
+        })
+    };
+    assert!((0..20).any(|_| append(&mut log).is_err()));
+    let stored = read_all(&log);
+    assert!(log.offload_cold_segments().unwrap() > 1);
+    assert_eq!(local_segment_count(&data_fs), 1);
+
+    let mut log = Log::open(log.into_filesystem(), ManualClock::new(), config()).unwrap();
+    log.set_cold_store(store, ColdStorageConfig::enabled(0));
+    assert_eq!(read_all(&log), stored);
+    assert_eq!(append(&mut log).unwrap().get(), stored.len() as u64);
+}
+
 #[test]
 fn read_of_offloaded_segment_without_backend_fails_closed() {
     let data_fs = InMemoryFs::new();

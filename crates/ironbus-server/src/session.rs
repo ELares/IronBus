@@ -7691,10 +7691,10 @@ fn write_pub_reply(
             }
             Err(SessionError::EngineFatal(e))
         }
-        // The durable-log byte cap shed (drop-new): a distinct, stable message so a
-        // producer can tell a deliberate shed from a transient failure. The connection
-        // stays open, so the producer can keep going (a later produce succeeds once
-        // retention frees space).
+        // The durable-log byte cap shed (drop-new), or a full disk: a distinct, stable message
+        // so a producer can tell a deliberate shed from a transient failure. The connection
+        // stays open, so the producer can keep going (a later produce succeeds once there is
+        // space again).
         ProduceOutcome::AtCapacity => {
             if !fire_and_forget {
                 reply_err_coded(
