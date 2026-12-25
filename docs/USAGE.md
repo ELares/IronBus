@@ -330,7 +330,7 @@ cursor on disconnect.
 
 SIGINT and SIGTERM stop gracefully; SIGHUP no longer stops the broker. SIGHUP is now the
 runtime config-reload trigger (#380, refs #88): it re-reads the `--config` file and applies
-the live-reloadable subset (the consumer-safe retention bounds and the disk-full policy) to
+the live-reloadable subset (the consumer-safe retention bounds, the disk-full policy and the log level) to
 the running broker without dropping connections. A change to a restart-required key is
 reported on stderr but not applied live (it takes effect on the next restart); a cold-key
 change is rejected. With no `--config` set, SIGHUP is a logged no-op. To change a

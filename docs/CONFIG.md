@@ -16,7 +16,7 @@ strict typed-key + literal-grammar + coupled-set validation, and the
 immutable-config atomic re-read RELOAD engine are all now IMPLEMENTED (#87,
 #382); the reload engine runs as a validate-whole-then-swap startup self-check
 AND on a runtime trigger: SIGHUP re-reads the `--config` file and applies the
-live-reloadable subset (the retention bounds + the disk-full policy) to the
+live-reloadable subset (the retention bounds, the disk-full policy and the log level) to the
 running broker, restart-required keys reported but not applied live (#380). The other remaining residual is the MUTATING wire
 `CONFIG SET`/`SAVE` admin verbs, which need the #106 connection-scoped auth
 (there is no unauthenticated remote config mutation surface). Each layer is tagged with the issue that owns it, and the
@@ -79,7 +79,7 @@ precedence; the strict typed-key validation, the shared literal grammar, the
 coupled-set validators, and the immutable-config + atomic re-read RELOAD engine are
 wired (#382), the reload engine running as a startup self-check AND on a runtime
 trigger (SIGHUP re-reads `--config` and applies the live subset — the retention bounds
-+ the disk-full policy — restart-required keys reported but not applied live, #380).
++ the disk-full policy + the log level; restart-required keys reported but not applied live, #380).
 The remaining residual is the MUTATING
 wire `CONFIG SET`/`SAVE` admin verbs, which need the #106 connection-scoped auth
 (no unauthenticated remote config mutation). [CONTRACTS.md](CONTRACTS.md) records the same boundary from the
@@ -200,7 +200,7 @@ re-read RELOAD enforce the COLD/HOT distinction in the class column below (a COL
 change across a reload is rejected atomically, leaving the running config unchanged).
 The engine runs as a validate-whole-then-swap startup self-check AND on a runtime
 trigger: SIGHUP re-reads `--config` and applies the live-reloadable subset (the
-retention bounds + the disk-full policy) to the running broker, with restart-required
+retention bounds, the disk-full policy and the log level) to the running broker, with restart-required
 keys reported but not applied live ([#380](https://github.com/ELares/IronBus/issues/380)).
 Also still deferred are the MUTATING wire `CONFIG SET`/`SAVE` admin verbs, which need the #106 auth.
 
@@ -477,8 +477,15 @@ Per the #139 coherence resolution, the locked, fatal-on-unknown top-level sectio
 list is EXPANDED to include `[observability]` (#16) and `[auth]` (#18, with the
 at-rest encryption keys under `[storage]` or `[network.tls]`), so the
 fatal-on-unknown-key rule does not refuse to start a broker that carries its own
-observability or security config. These sections are entirely
-**SPECIFIED-NOT-YET-A-FIELD**: their keys are owned by [METRICS.md](METRICS.md) /
+observability or security config. One key is wired:
+
+| Knob (file key) | Flag / env | Type | Default | Units | Valid range | Reload |
+| --- | --- | --- | --- | --- | --- | --- |
+| `log_level` | `--log-level` / `IRONBUS_LOG_LEVEL` | enum | `info` | -- | `off \| error \| warn \| info \| debug \| trace` | HOT |
+
+A reload of a file that no longer sets `log_level` goes back to the level the broker started with.
+
+The others are **SPECIFIED-NOT-YET-A-FIELD**: they are owned by [METRICS.md](METRICS.md) /
 #16 (observability) and [AUTHENTICATION.md](AUTHENTICATION.md) /
 [SECRETS.md](SECRETS.md) / [AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md) / #18
 (auth and at-rest), and are listed here only to FREEZE the section names as part
@@ -666,7 +673,8 @@ SPECIFIED-NOT-YET-A-FIELD keys (`storage.segment_roll`, `durability.group_commit
 `network.tls.*`, the compression set) are NOT yet accepted and are omitted from the
 accepted example so a copied file validates; they land with their owning issues. The
 reserved `[observability]`/`[auth]`/`[compression]` sections are TOLERATED (any key
-under them is ignored, never rejected), so a broker carrying that config still starts.
+under them but `observability.log_level` is ignored with a warning, never rejected), so a broker
+carrying that config still starts.
 
 ```toml
 # the ACCEPTED file format (#382): serve --config <path> reads this with the precedence
@@ -713,7 +721,8 @@ checkpoint_interval = 1024
 listen = "127.0.0.1:7777"          # loopback only by default
 enable_admin = false
 
-[observability]                    # reserved section (#139): any key here is tolerated (owned by #16)
+[observability]                    # reserved section (#139): any other key is tolerated (owned by #16)
+log_level = "info"                 # off | error | warn | info | debug | trace
 [auth]                             # reserved section (#139): any key here is tolerated (owned by #18)
 ```
 

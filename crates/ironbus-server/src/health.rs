@@ -489,7 +489,11 @@ where
             } else if engine.writer_appears_healthy() {
                 respond(&mut stream, 200, "OK", "ready")
             } else {
-                respond(&mut stream, 503, "Service Unavailable", "writer frozen")
+                let body = match engine.writer_freeze_reason() {
+                    Some(reason) => format!("writer frozen: {reason}"),
+                    None => "writer frozen".to_string(),
+                };
+                respond(&mut stream, 503, "Service Unavailable", &body)
             }
         }
         "/metrics" => match metrics_snapshot(engine, connz, data_dir, shed.snapshot()) {
@@ -3177,6 +3181,10 @@ mod tests {
         fn actor_watchdog_overran(&self, _now_monotonic_nanos: u64) -> bool {
             self.wedged.load(Ordering::Relaxed)
         }
+        fn writer_freeze_reason(&self) -> Option<String> {
+            (!self.writer_appears_healthy()).then(|| "the disk is gone".to_string())
+        }
+
         fn writer_appears_healthy(&self) -> bool {
             self.writer_healthy.load(Ordering::Relaxed)
         }
@@ -3588,7 +3596,7 @@ mod tests {
             r2.starts_with("HTTP/1.1 503 Service Unavailable"),
             "readyz flips to 503 on a frozen writer: {r2}"
         );
-        assert!(r2.ends_with("writer frozen"), "{r2}");
+        assert!(r2.ends_with("writer frozen: the disk is gone"), "{r2}");
         let h = request(addr, "GET /healthz HTTP/1.1\r\n\r\n");
         assert!(
             h.starts_with("HTTP/1.1 200 OK"),

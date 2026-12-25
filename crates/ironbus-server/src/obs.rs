@@ -3,11 +3,10 @@
 //!
 //! IronBus instruments with the `tracing` crate. A JSON log layer is compiled in BY DEFAULT
 //! (`init_tracing`), so an operator gets structured, machine-parseable logs with no extra build
-//! flags. The layer records any ERROR/WARN event regardless of the sampling rate, so an emitted
-//! error is never sampled out. HONESTY NOTE: the corruption-skip, writer-freeze, and drop signals
-//! #16 forbids being silent are surfaced today as METRICS + the loss report — dedicated log EVENTS
-//! for them are not emitted yet (tracked #1074); a broker PANIC does emit a structured JSON line
-//! (`install_panic_hook`, #1080).
+//! flags: one object per line on standard error, at [`LogLevel::Info`] and above unless
+//! `--log-level` says otherwise. The sampling rate below concerns spans only and never drops a log
+//! line. The events an operator can count on are listed in `docs/METRICS.md`; a broker PANIC emits a
+//! line too (`install_panic_hook`, #1080).
 //!
 //! OTLP span export is FEATURE-GATED behind the non-default `otlp` Cargo feature and OFF at runtime
 //! by default: the default-shipped binary and the size-optimized `edge-min` build carry ZERO
@@ -23,8 +22,14 @@
 //! exporter, and the compile-out, so "off = zero cost" is a structural property, not a runtime
 //! promise.
 
+use std::collections::VecDeque;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
+
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::{reload, Registry};
 
 /// The default head-based trace sampling ratio (#16, #99): `0.0` means no spans are exported on the
 /// edge profile, the leanest default. ERROR and WARN events are recorded regardless (see
@@ -510,6 +515,8 @@ impl SpanSink {
 // move/clone is the right shape; nothing on the hot path copies it.
 #[derive(Clone, Debug)]
 pub struct TracingConfig {
+    /// The least severe events to log. Default [`LogLevel::Info`].
+    pub log_level: LogLevel,
     /// Whether to turn OTLP span export ON. Default `false` (off at runtime). Honored only when the
     /// `otlp` feature is compiled in; with the feature off this is a no-op (the export seam does not
     /// exist), which is what makes "off = zero cost" a compile-time fact on the default/edge-min
@@ -531,6 +538,7 @@ pub struct TracingConfig {
 impl Default for TracingConfig {
     fn default() -> TracingConfig {
         TracingConfig {
+            log_level: LogLevel::default(),
             otlp_export_enabled: false,
             otlp_endpoint: None,
             sample_ratio: DEFAULT_SAMPLE_RATIO,
@@ -554,6 +562,272 @@ pub const fn otlp_compiled_in() -> bool {
     cfg!(feature = "otlp")
 }
 
+/// The least severe events the broker logs (`--log-level`): each level includes the ones before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogLevel {
+    /// Nothing at all. A panic is still reported.
+    Off,
+    /// Something is broken and needs an operator: writes have stopped, data was lost.
+    Error,
+    /// The broker carried on, but something was damaged, dropped or refused.
+    Warn,
+    /// Normal operation.
+    #[default]
+    Info,
+    /// Detail for diagnosing a problem.
+    Debug,
+    /// Everything.
+    Trace,
+}
+
+impl LogLevel {
+    /// Every level, from the quietest to the most verbose.
+    pub const ALL: [LogLevel; 6] = [
+        LogLevel::Off,
+        LogLevel::Error,
+        LogLevel::Warn,
+        LogLevel::Info,
+        LogLevel::Debug,
+        LogLevel::Trace,
+    ];
+
+    /// The level called `name`, as [`LogLevel::as_str`] spells it.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<LogLevel> {
+        LogLevel::ALL.into_iter().find(|l| l.as_str() == name)
+    }
+
+    /// The name used by `--log-level`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Off => "off",
+            LogLevel::Error => "error",
+            LogLevel::Warn => "warn",
+            LogLevel::Info => "info",
+            LogLevel::Debug => "debug",
+            LogLevel::Trace => "trace",
+        }
+    }
+
+    const fn filter(self) -> LevelFilter {
+        match self {
+            LogLevel::Off => LevelFilter::OFF,
+            LogLevel::Error => LevelFilter::ERROR,
+            LogLevel::Warn => LevelFilter::WARN,
+            LogLevel::Info => LevelFilter::INFO,
+            LogLevel::Debug => LevelFilter::DEBUG,
+            LogLevel::Trace => LevelFilter::TRACE,
+        }
+    }
+}
+
+/// The level filter of the installed log layer. Empty until [`init_tracing`] has run, and in a process
+/// where someone else installed the global subscriber.
+static LOG_FILTER: OnceLock<reload::Handle<LevelFilter, Registry>> = OnceLock::new();
+
+/// Changes the level of a running broker's log. Returns whether it was another one before.
+pub fn set_log_level(level: LogLevel) -> bool {
+    let Some(filter) = LOG_FILTER.get() else {
+        return false;
+    };
+    let level = level.filter();
+    let changes = filter.with_current(|now| *now != level).unwrap_or(false);
+    // It fails only once the subscriber is gone, and the global one never goes.
+    changes && filter.reload(level).is_ok()
+}
+
+/// Lines on their way to standard error.
+///
+/// A thread of its own writes them, because standard error may be a pipe that nobody reads: writing to
+/// that blocks, and the threads that log also commit messages and stop the broker.
+#[derive(Default)]
+struct LogOutput {
+    pending: Mutex<PendingLines>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct PendingLines {
+    lines: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// How many lines did not fit since the last one that did.
+    left_out: u64,
+    /// How many lines were ever put in the queue, and how many of them are written.
+    queued: u64,
+    written: u64,
+}
+
+impl PendingLines {
+    fn push(&mut self, line: Vec<u8>) {
+        self.bytes += line.len();
+        self.queued += 1;
+        self.lines.push_back(line);
+    }
+
+    /// Queues a line that takes the place of those that were left out, if there are any.
+    fn report_left_out(&mut self) {
+        let left_out = std::mem::take(&mut self.left_out);
+        if left_out > 0 {
+            let message = "log lines were left out because standard error was not read";
+            self.push(
+                format!(
+                    "{{\"level\":\"WARN\",\"message\":\"{message}\",\"left_out\":{left_out}}}\n"
+                )
+                .into_bytes(),
+            );
+        }
+    }
+}
+
+/// The process's log output, once [`init_tracing`] has started it.
+static LOG_OUTPUT: OnceLock<LogOutput> = OnceLock::new();
+
+impl LogOutput {
+    /// How much may wait to be written. A single line may be longer.
+    const MAX_PENDING_BYTES: usize = 256 * 1024;
+
+    fn lock(&self) -> MutexGuard<'_, PendingLines> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, line: Vec<u8>) {
+        let mut pending = self.lock();
+        let full = pending.bytes.saturating_add(line.len()) > Self::MAX_PENDING_BYTES;
+        if full && !pending.lines.is_empty() {
+            pending.left_out = pending.left_out.saturating_add(1);
+        } else {
+            pending.report_left_out();
+            pending.push(line);
+        }
+        drop(pending);
+        self.changed.notify_all();
+    }
+
+    /// Writes the next line, waiting for one if there is none.
+    fn write_next(&self, out: &mut impl std::io::Write) {
+        let mut pending = self
+            .changed
+            .wait_while(self.lock(), |p| p.lines.is_empty() && p.left_out == 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        if pending.lines.is_empty() {
+            pending.report_left_out();
+        }
+        let Some(line) = pending.lines.pop_front() else {
+            return;
+        };
+        pending.bytes -= line.len();
+        drop(pending);
+        // There is nowhere to report a closed standard error.
+        let _ = out.write_all(&line).and_then(|()| out.flush());
+        self.lock().written += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits until everything that is in the queue now is written, but not longer than `limit`. Returns
+    /// whether it is.
+    fn flush(&self, limit: Duration) -> bool {
+        let mut pending = self.lock();
+        pending.report_left_out();
+        self.changed.notify_all();
+        let last = pending.queued;
+        self.changed
+            .wait_timeout_while(pending, limit, |p| p.written < last)
+            .is_ok_and(|(_, waited)| !waited.timed_out())
+    }
+}
+
+/// Writes whole lines to the broker's log output, which is standard error, without ever waiting for
+/// whoever reads it. Before [`init_tracing`] it writes to standard error directly.
+#[derive(Debug, Default)]
+pub struct LogWriter {
+    line: Vec<u8>,
+}
+
+impl LogWriter {
+    fn send(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        if line.is_empty() {
+            return;
+        }
+        if let Some(output) = LOG_OUTPUT.get() {
+            output.add(line);
+        } else {
+            let _ = std::io::stderr().write_all(&line);
+        }
+    }
+}
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+        self.line.extend_from_slice(part);
+        if part.ends_with(b"\n") {
+            self.send();
+        }
+        Ok(part.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send();
+        Ok(())
+    }
+}
+
+impl Drop for LogWriter {
+    fn drop(&mut self) {
+        self.send();
+    }
+}
+
+/// How long a process that is about to end waits for its last log lines to be written.
+const LAST_LINES: Duration = Duration::from_secs(1);
+
+/// Waits a moment for the log lines written so far. For the end of the process, which would lose them.
+/// Returns whether standard error took them all.
+pub fn flush_log() -> bool {
+    LOG_OUTPUT
+        .get()
+        .map_or(true, |output| output.flush(LAST_LINES))
+}
+
+/// Starts the thread that writes the log. Without it, log lines are written directly.
+fn start_log_output() {
+    use std::sync::Once;
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let writer = std::thread::Builder::new().name("ironbus-log".to_string());
+        let _ = writer.spawn(|| {
+            let output = LOG_OUTPUT.get_or_init(LogOutput::default);
+            loop {
+                output.write_next(&mut std::io::stderr());
+            }
+        });
+    });
+}
+
+/// Holds back a log line that could otherwise repeat with every message.
+#[derive(Debug, Default)]
+pub struct Throttle {
+    quiet_until_nanos: u64,
+    held_back: u64,
+}
+
+impl Throttle {
+    /// How long to stay quiet after a line.
+    pub const QUIET_NANOS: u64 = 10_000_000_000;
+
+    /// Whether to log the line now, on the monotonic clock. If so, returns how many were held back
+    /// since the last one.
+    pub fn admit(&mut self, now_nanos: u64) -> Option<u64> {
+        if now_nanos < self.quiet_until_nanos {
+            self.held_back = self.held_back.saturating_add(1);
+            return None;
+        }
+        self.quiet_until_nanos = now_nanos.saturating_add(Self::QUIET_NANOS);
+        Some(std::mem::take(&mut self.held_back))
+    }
+}
+
 /// Installs the process-wide tracing subscriber with a JSON log layer (#99). Idempotent: a second
 /// call is a no-op (the global subscriber can be set only once), so a test or a re-entrant caller
 /// does not panic.
@@ -575,7 +849,8 @@ pub const fn otlp_compiled_in() -> bool {
 #[must_use]
 pub fn init_tracing(config: &TracingConfig) -> std::sync::Arc<BoundedSpanQueue> {
     let queue = std::sync::Arc::new(BoundedSpanQueue::with_capacity(config.span_queue_capacity));
-    install_json_log_layer();
+    start_log_output();
+    install_json_log_layer(config.log_level);
     install_panic_hook();
     #[cfg(feature = "otlp")]
     {
@@ -591,8 +866,8 @@ pub fn init_tracing(config: &TracingConfig) -> std::sync::Arc<BoundedSpanQueue> 
 }
 
 /// Installs a process-wide PANIC HOOK that emits the crash reason as ONE structured JSON line on
-/// stdout — the same stream the JSON log layer writes to — BEFORE delegating to the previously
-/// installed hook (which keeps the plain-text stderr report and any test-harness capture intact).
+/// standard error, where the JSON log layer writes too, BEFORE delegating to the previously
+/// installed hook (which keeps the plain-text report and any test-harness capture intact).
 ///
 /// Why this exists: the release profile builds with `panic = "abort"` and `strip = true`, so on a
 /// panic the process dies with NO unwind and an unsymbolized backtrace; the default hook's
@@ -603,8 +878,8 @@ pub fn init_tracing(config: &TracingConfig) -> std::sync::Arc<BoundedSpanQueue> 
 ///
 /// The hook deliberately does NOT call `tracing`: a panic raised inside the logging stack itself
 /// would re-enter the subscriber from its own hook. It hand-serializes with a local JSON string
-/// escaper (`serde_json` is a dev-only dependency by the minimal-dep doctrine) and writes with one
-/// `println!`. Installed exactly once, idempotently, alongside the log layer.
+/// escaper (`serde_json` is a dev-only dependency by the minimal-dep doctrine). Installed exactly
+/// once, idempotently, alongside the log layer.
 fn install_panic_hook() {
     use std::sync::Once;
     static INSTALLED: Once = Once::new();
@@ -630,8 +905,12 @@ fn install_panic_hook() {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             );
-            println!("{line}");
-            previous(info);
+            let _ = writeln!(LogWriter::default(), "{line}");
+            // The previous hook writes to standard error itself. If nobody reads that, it would keep the
+            // process from ending.
+            if flush_log() {
+                previous(info);
+            }
         }));
     });
 }
@@ -674,21 +953,30 @@ fn json_escape(s: &str) -> String {
 
 /// Installs the default JSON log layer exactly once. Behind a helper so the one-time guard and the
 /// `tracing-subscriber` wiring live in one place; the layer is always part of the default build.
-fn install_json_log_layer() {
+fn install_json_log_layer(level: LogLevel) {
     use std::sync::Once;
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
-        // A JSON-formatted, flat-field log layer at INFO and above. `try_init` returns an Err if a
-        // global subscriber is already set (e.g. a test harness installed one); we ignore that so
-        // `init_tracing` stays idempotent and never panics.
+        // A JSON-formatted, flat-field log layer. It writes to standard error: standard output carries
+        // the startup lines, and whoever reads those may stop reading after them. `try_init` returns
+        // an Err if a global subscriber is already set (e.g. a test harness installed one); we ignore
+        // that so `init_tracing` stays idempotent and never panics.
         use tracing_subscriber::fmt;
         use tracing_subscriber::prelude::*;
+        let (filter, handle) = reload::Layer::new(level.filter());
         let json_layer = fmt::layer()
             .json()
             .flatten_event(true)
             .with_current_span(false)
-            .with_span_list(false);
-        let _ = tracing_subscriber::registry().with(json_layer).try_init();
+            .with_span_list(false)
+            .with_writer(LogWriter::default);
+        let installed = tracing_subscriber::registry()
+            .with(filter)
+            .with(json_layer)
+            .try_init();
+        if installed.is_ok() {
+            let _ = LOG_FILTER.set(handle);
+        }
     });
 }
 
@@ -1348,6 +1636,77 @@ pub mod otlp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_lines_that_nobody_takes_are_left_out_and_counted_in_their_place() {
+        let output = LogOutput::default();
+        let half = vec![b'x'; LogOutput::MAX_PENDING_BYTES / 2];
+        let write = |lines| {
+            let mut written = Vec::new();
+            (0..lines).for_each(|_| output.write_next(&mut written));
+            String::from_utf8(written.split_off(half.len())).unwrap()
+        };
+        for _ in 0..5 {
+            output.add(half.clone());
+        }
+        // There is room for one more line now.
+        assert_eq!(write(1), "");
+        output.add(b"next\n".to_vec());
+        let tail = write(3);
+        assert!(tail.ends_with("\"left_out\":3}\nnext\n"), "{tail}");
+        assert!(output.flush(Duration::ZERO));
+
+        // The last ones do not fit, and nothing follows them.
+        for _ in 0..4 {
+            output.add(half.clone());
+        }
+        assert_eq!(write(1), "");
+        let tail = write(2);
+        assert!(tail.ends_with("\"left_out\":2}\n"), "{tail}");
+        assert!(output.flush(Duration::ZERO));
+    }
+
+    #[test]
+    fn flushing_the_log_waits_for_the_lines_before_it_and_no_longer() {
+        let output = LogOutput::default();
+        output.add(b"first\n".to_vec());
+        // Nobody writes, so this gives up.
+        assert!(!output.flush(Duration::from_millis(10)));
+        std::thread::scope(|s| {
+            let flushed = s.spawn(|| output.flush(Duration::from_secs(60)));
+            // Lines keep coming. The queue is never empty, and that must not matter.
+            let mut written = Vec::new();
+            for _ in 0..10_000 {
+                output.add(b"another\n".to_vec());
+                output.write_next(&mut written);
+                if flushed.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!output.lock().lines.is_empty());
+            assert!(flushed.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn a_log_level_is_found_by_its_name() {
+        for level in LogLevel::ALL {
+            assert_eq!(LogLevel::parse(level.as_str()), Some(level));
+        }
+        assert_eq!(LogLevel::parse("warning"), None);
+        assert_eq!(LogLevel::default(), LogLevel::Info);
+    }
+
+    #[test]
+    fn a_throttle_lets_one_line_through_and_counts_the_rest() {
+        let mut throttle = Throttle::default();
+        assert_eq!(throttle.admit(5), Some(0));
+        assert_eq!(throttle.admit(6), None);
+        assert_eq!(throttle.admit(4 + Throttle::QUIET_NANOS), None);
+        assert_eq!(throttle.admit(5 + Throttle::QUIET_NANOS), Some(2));
+        assert_eq!(throttle.admit(6 + Throttle::QUIET_NANOS), None);
+    }
 
     #[test]
     fn panic_json_line_is_valid_json_with_the_expected_flat_fields() {

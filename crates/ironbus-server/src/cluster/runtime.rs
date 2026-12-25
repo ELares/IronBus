@@ -1216,6 +1216,8 @@ fn run_driver<F, C>(
     // Partitions we have already proposed an F2 promotion for (avoid re-proposing while it commits).
     // Cleared once the committed placement's leader is no longer the departed node (promotion landed).
     let mut failover_proposed: BTreeSet<u64> = BTreeSet::new();
+    // Why no promotion was proposed for a partition, as last logged: this is evaluated at every tick.
+    let mut withheld: BTreeMap<u64, &'static str> = BTreeMap::new();
     // The non-voting LEARNERS currently in the committed `ConfState` (#617), refreshed each cycle and
     // published in the status snapshot. A learner here counts as a member (it is replicated to) but NOT
     // toward quorum (it is not a voter).
@@ -1549,6 +1551,13 @@ fn run_driver<F, C>(
                 .get(p)
                 .is_some_and(|pl| departed_members.contains(&pl.leader))
         });
+        withheld.retain(|p, _| {
+            placements
+                .get(p)
+                .is_some_and(|pl| departed_members.contains(&pl.leader))
+        });
+        let mut newly_withheld =
+            |partition: u64, why: &'static str| withheld.insert(partition, why) != Some(why);
         if group.is_leader() && !departed_members.is_empty() {
             let inputs = shared.failover_inputs.lock().ok().and_then(|g| g.clone());
             if let Some(inputs) = inputs {
@@ -1563,25 +1572,31 @@ fn run_driver<F, C>(
                     // Absent (no checkpoint ever committed for this partition) => we cannot prove ANY
                     // successor safe => fail closed.
                     let Some(safe_bar) = group.state().committed_hw(partition) else {
-                        tracing::info!(
-                            partition,
-                            "cluster: F2 auto-failover WITHHELD — no persisted committed-HW checkpoint; \
-                             leaving the partition leaderless until a provably-complete replica is known"
-                        );
+                        if newly_withheld(partition, "no checkpoint") {
+                            tracing::info!(
+                                partition,
+                                "cluster: F2 auto-failover WITHHELD: no persisted committed-HW \
+                                 checkpoint; leaving the partition leaderless until a \
+                                 provably-complete replica is known"
+                            );
+                        }
                         continue;
                     };
                     // The ONLY successor we can PROVE complete is THIS node, and only when its own real
                     // durable frontier has reached the safe bar. We do not know remote frontiers.
                     let own_frontier = (inputs.own_frontier)(partition);
                     if own_frontier < safe_bar {
-                        tracing::info!(
-                            partition,
-                            own_frontier,
-                            safe_bar,
-                            "cluster: F2 auto-failover WITHHELD (fail-closed) — the metadata leader's own \
-                             frontier is behind the persisted committed-HW checkpoint; no provably-complete \
-                             replica is known, so the partition stays leaderless (recoverable)"
-                        );
+                        if newly_withheld(partition, "frontier behind") {
+                            tracing::info!(
+                                partition,
+                                own_frontier,
+                                safe_bar,
+                                "cluster: F2 auto-failover WITHHELD (fail-closed): the metadata \
+                                 leader's own frontier is behind the persisted committed-HW checkpoint; \
+                                 no provably-complete replica is known, so the partition stays \
+                                 leaderless (recoverable)"
+                            );
+                        }
                         continue;
                     }
                     // Build the self-promotion and re-verify it against CI5 (the runtime gate, not just a
@@ -1604,12 +1619,14 @@ fn run_driver<F, C>(
                             &failover,
                         )
                     {
-                        tracing::warn!(
-                            partition,
-                            %violation,
-                            "cluster: F2 auto-failover WITHHELD — the self-promotion failed the CI5 \
-                             committed-completeness gate; failing closed"
-                        );
+                        if newly_withheld(partition, "gate") {
+                            tracing::warn!(
+                                partition,
+                                %violation,
+                                "cluster: F2 auto-failover WITHHELD: the self-promotion failed the CI5 \
+                                 committed-completeness gate; failing closed"
+                            );
+                        }
                         continue;
                     }
                     // Survivors = the old replica set minus the departed leader, with THIS node ensured

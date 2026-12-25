@@ -109,6 +109,7 @@ use ironbus_client::{Client, ClientError};
 use ironbus_core::clock::Clock;
 use ironbus_proto::message::PubBody;
 use ironbus_server::clock::SystemClock;
+use ironbus_server::obs::LogLevel;
 // The metadata-cluster CLI surface (#684, V2-C1). `ClusterConfig` is constructed by the
 // cross-platform serve flag parser (and named in the platform-independent unit tests), so it is
 // imported unconditionally; `ClusterRuntime`/`RuntimeError` are only STARTED on the Unix serve
@@ -1021,6 +1022,7 @@ USAGE:
                   [--storage-mode <per-stream|shared-wal>] [--append-shards <auto|N>]
                   [--key-shared-group <name>]... [--broadcast-group <name>]...
                   [--visibility-timeout-ms <n>] [--health-addr <host:port>] [--enable-admin]
+                  [--log-level <off|error|warn|info|debug|trace>]
     ironbus dev   [--seed <n>] [--addr <host:port>] [--health-addr <host:port>]
                   (one-command local quickstart: spins up the broker on an ephemeral temp dir with
                    friendly loopback ports, pre-declares a demo stream + subjects, prints a
@@ -1501,8 +1503,9 @@ impl From<io::Error> for CliError {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
+    // Not locked: `serve` runs for the life of the process, and any other thread that printed would
+    // wait for that long.
+    let mut out = io::stdout();
     // The global `--json` flag (#579): when present, EVERY command emits the single frozen
     // envelope (`ironbus.cli.v1`) instead of its human output, and an error is reported AS the
     // envelope on stdout (so a script reads one stream). When absent the dispatch and output are
@@ -1511,16 +1514,20 @@ fn main() -> ExitCode {
     if json {
         return main_json(&rest, &mut out);
     }
-    match run(&args, &mut out) {
+    let code = match run(&args, &mut out) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            // Not `eprintln!`: `serve` may end while nobody reads its standard error.
+            let mut err = ironbus_server::obs::LogWriter::default();
+            let _ = writeln!(err, "error: {e}");
             if let CliError::Usage(_) = e {
-                eprintln!("\n{USAGE}");
+                let _ = writeln!(err, "\n{USAGE}");
             }
             ExitCode::from(e.exit_code())
         }
-    }
+    };
+    ironbus_server::obs::flush_log();
+    code
 }
 
 /// Runs the dispatch with the global `--json` envelope active: the command's normal human output is
@@ -1530,7 +1537,9 @@ fn main() -> ExitCode {
 /// global `--json` already stripped.
 fn main_json(rest: &[String], out: &mut impl Write) -> ExitCode {
     let mut captured: Vec<u8> = Vec::new();
-    match run(rest, &mut captured) {
+    let outcome = run(rest, &mut captured);
+    ironbus_server::obs::flush_log();
+    match outcome {
         Ok(()) => {
             let text = String::from_utf8_lossy(&captured);
             let envelope = json_envelope::success_envelope(&text);
@@ -2107,6 +2116,8 @@ struct ReloadPins {
     max_messages: bool,
     /// `backpressure.disk_full_policy` was set by `--disk-full-policy` or `IRONBUS_DISK_FULL_POLICY`.
     disk_full_policy: bool,
+    /// `observability.log_level` was set by `--log-level` or `IRONBUS_LOG_LEVEL`.
+    log_level: bool,
 }
 
 /// The fully-parsed `serve` invocation: the assembled tuning config plus the connection-level
@@ -2639,6 +2650,8 @@ struct ServeFlags {
     /// The security audit-event sink (#635): `stderr` or `@<path>`; `None` -> off (no audit stream).
     /// A reference, never an inline secret.
     audit_log: Option<String>,
+    /// The least severe events to log; `None` -> default (`info`).
+    log_level: Option<String>,
     key_shared_groups: Vec<String>,
     broadcast_groups: Vec<String>,
     /// This node's id within the metadata cluster (#684, V2-C1), from `--cluster-id <node-id>`.
@@ -2989,6 +3002,9 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             // inline secret.
             "--audit-log" => {
                 f.audit_log = Some(take_value("--audit-log", args, &mut i)?);
+            }
+            "--log-level" => {
+                f.log_level = Some(take_value("--log-level", args, &mut i)?);
             }
             // A bare boolean flag (no value): advance ONE token, not two, or the loop spins. The
             // explicit data-loss acknowledgement that gates the unbounded-loss durability levels.
@@ -3356,6 +3372,7 @@ fn parse_serve_flags_with_env_and_reader(
         max_messages: f.max_messages.is_some() || env(&env_var_name("--max-messages")).is_some(),
         disk_full_policy: f.disk_full_policy.is_some()
             || env(&env_var_name("--disk-full-policy")).is_some(),
+        log_level: f.log_level.is_some() || env(&env_var_name("--log-level")).is_some(),
     };
     // The combined env-then-file seam: env BEATS the file (env is the higher layer), so look env up
     // first and fall back to the file value. The existing `resolve_*` helpers consult THIS, so the
@@ -3499,6 +3516,25 @@ fn parse_serve_flags_with_env_and_reader(
         };
         CliError::Usage(format!(
             "`{source}` must be `buffered`, `direct`, or `auto`, got `{io_mode_arg}`"
+        ))
+    })?;
+    // The log level resolves the same way.
+    let log_level_from_flag = f.log_level.is_some();
+    let log_level_arg = resolve_string(
+        "--log-level",
+        f.log_level.clone(),
+        env,
+        LogLevel::default().as_str(),
+    );
+    let log_level = LogLevel::parse(&log_level_arg).ok_or_else(|| {
+        let source = if log_level_from_flag {
+            "--log-level".to_string()
+        } else {
+            env_var_name("--log-level")
+        };
+        CliError::Usage(format!(
+            "`{source}` must be `off`, `error`, `warn`, `info`, `debug` or `trace`, got \
+             `{log_level_arg}`"
         ))
     })?;
     // The compression CODEC (#12, #387) resolves like the disk-full policy: an enum string with
@@ -3908,6 +3944,7 @@ fn parse_serve_flags_with_env_and_reader(
             // The security audit-event sink (#635), flag > env > default `None` (off). A reference,
             // never an inline secret: `stderr` or `@<path>`.
             audit_log: resolve_opt_string("--audit-log", f.audit_log.clone(), env),
+            log_level,
             // At-rest encryption (#780 phase 3): the resolved+validated values (or all-`None` for the
             // plaintext default). `open_engine_with` turns a `Some(key_file)` into the live crypto.
             encryption_key_file,
@@ -5826,6 +5863,8 @@ struct ServeConfig {
     /// appends to a file at `<path>` (an owner-only audit log). Events carry the identity NAME and the
     /// mechanism/scope/verb tags only — NEVER a credential. Operator-selectable, off by default.
     audit_log: Option<String>,
+    /// The least severe events to log. Live-reloadable.
+    log_level: LogLevel,
     /// The resolved at-rest encryption RAW KEY-FILE path (#780 phase 3), or `None` for the plaintext
     /// default (byte-for-byte historical). When `Some`, `open_engine_with` loads the 32-byte key (the
     /// phase-1 fail-closed owner-only loader) and opens the engine's storage encrypted via
@@ -5948,6 +5987,7 @@ impl ServeConfig {
             // shipped `serve` default so a future bench teardown behaves like production.
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             audit_log: None,
+            log_level: LogLevel::default(),
             encryption_key_file: None,
             encryption_key_id: None,
             encryption_suite: None,
@@ -7747,6 +7787,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
     // signal — every mode keeps the barrier — so it sits next to the mechanism knobs, not the safety
     // ones.
     let io_mode = config.io_mode.as_str();
+    let log_level = config.log_level.as_str();
     // The storage backend echo (#443). Memory mode has no data dir, so the `data_dir=` field (kept
     // in place for field-order stability) carries the `none` sentinel there.
     let storage = config.storage.as_str();
@@ -7766,7 +7807,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
          flush_interval_ms={} \
          flush_max_bytes={} async_loss_ack={} wal_fsync_headroom_bytes={} storage={storage} \
          commit_gather_us={} sync_max_dirty_bytes={} storage_mode={storage_mode} \
-         append_shards={append_shards}",
+         append_shards={append_shards} log_level={log_level}",
         config.profile.name(),
         config.profile_schema_version,
         config.max_connections,
@@ -7838,6 +7879,26 @@ fn durability_loss_description(config: &ServeConfig) -> String {
     }
 }
 
+/// Passes output on as far as anyone takes it, and never fails.
+///
+/// Whoever starts a broker may stop reading its output at any time, and a notice that nobody reads is
+/// no reason for the broker to stop.
+#[cfg(unix)]
+struct BestEffort<W>(W);
+
+#[cfg(unix)]
+impl<W: Write> Write for BestEffort<W> {
+    fn write(&mut self, output: &[u8]) -> io::Result<usize> {
+        let _ = self.0.write_all(output);
+        Ok(output.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = self.0.flush();
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 // each input (addr, data dir, config, the declared groups,
@@ -7871,6 +7932,7 @@ fn cmd_serve(
     reload: ReloadSource<'_>,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let out = &mut BestEffort(out);
     // Install the structured-tracing subscriber with the JSON log layer (#16, #99) before any broker
     // work, so startup events are structured too. OTLP span export (#352) stays OFF by runtime default
     // and, on this default build, is COMPILED OUT entirely (the `otlp` feature is off), so the only
@@ -7904,6 +7966,7 @@ fn cmd_serve(
     // Held for the broker's lifetime (the drain thread also holds its own `Arc` clone): the bounded
     // span-export queue the OTLP exporter drains AND the produce/deliver emission sites push onto.
     let span_queue = ironbus_server::obs::init_tracing(&ironbus_server::obs::TracingConfig {
+        log_level: config.log_level,
         otlp_export_enabled: config.enable_otlp_export,
         otlp_endpoint: config.otlp_endpoint.clone(),
         sample_ratio: otlp_sample_ratio,
@@ -8852,10 +8915,7 @@ fn run_geo_puller(
     let addr: std::net::SocketAddr = match origin.addr.parse() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!(
-                "ironbus: geo: bad origin address {:?} ({e}); not pulling this origin",
-                origin.addr
-            );
+            tracing::error!(origin = origin.addr, error = %e, "geo: bad origin address; not pulling this origin");
             return;
         }
     };
@@ -9079,9 +9139,7 @@ fn run_leaf_forwarder(
     let addr: std::net::SocketAddr = match hub_addr.parse() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!(
-                "ironbus: leaf: bad hub address {hub_addr:?} ({e}); not forwarding this bridge"
-            );
+            tracing::error!(hub = hub_addr, error = %e, "leaf: bad hub address; not forwarding this bridge");
             return;
         }
     };
@@ -9334,8 +9392,9 @@ fn run_dataplane_bootstrap(
             }
         }
         if std::time::Instant::now() > deadline {
-            eprintln!(
-                "ironbus: data plane: no committed placement for partition {DEFAULT_PARTITION} within the bootstrap deadline; data plane not started"
+            tracing::error!(
+                partition = DEFAULT_PARTITION,
+                "data plane: not started: no committed placement within the bootstrap deadline"
             );
             return;
         }
@@ -9370,7 +9429,7 @@ fn run_dataplane_bootstrap(
     ) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("ironbus: data plane: cannot build the data-plane server from the committed placement: {e}");
+            tracing::error!(error = %e, "data plane: not started: cannot build it from the committed placement");
             return;
         }
     };
@@ -9378,7 +9437,10 @@ fn run_dataplane_bootstrap(
     // Resolve every peer's DATA-plane address (its metadata address with the fixed port offset) and
     // bind THIS node's data-plane listener at its own data address.
     let Some(&self_meta_addr) = peers.get(&node_id) else {
-        eprintln!("ironbus: data plane: this node's own address is missing from the peer map");
+        tracing::error!(
+            node_id,
+            "data plane: not started: this node's own address is missing from the peer map"
+        );
         return;
     };
     let self_data_addr = dataplane_addr(self_meta_addr);
@@ -9423,7 +9485,7 @@ fn run_dataplane_bootstrap(
     ) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("ironbus: data plane: cannot bind the data-plane peer listener; data plane not started: {e}");
+            tracing::error!(error = %e, "data plane: not started: cannot bind its peer listener");
             return;
         }
     };
@@ -9508,9 +9570,11 @@ fn run_dataplane_bootstrap(
         });
     }
 
-    eprintln!(
-        "ironbus: data plane started on node {node_id} for partition {DEFAULT_PARTITION} at cluster ack level {}: replicating + quorum-gating produces over the cluster",
-        configured_level.as_str()
+    tracing::info!(
+        node_id,
+        partition = DEFAULT_PARTITION,
+        ack_level = configured_level.as_str(),
+        "data plane: started; replicating, and confirming produces by quorum"
     );
 
     // Hold the runtime until the broker shuts down, then stop it (joins every data-plane peer thread).
@@ -9952,7 +10016,7 @@ fn run_broker<F: Filesystem + Clone + 'static>(
             // every fsync boundary, so an abandoned in-flight checkpoint is exactly the recoverable
             // state a `kill -9` would leave. Exit 0 (a bounded, deliberate stop), not an error.
             let _ = writeln!(
-                std::io::stderr(),
+                ironbus_server::obs::LogWriter::default(),
                 "WARN: graceful drain exceeded --drain-timeout-ms ({} ms); forcing exit. Every \
                  acked record is durable (fsynced before its ack); a restart may redeliver up to \
                  --checkpoint-interval of already-acked messages (the at-least-once contract).",
@@ -10205,10 +10269,9 @@ fn spawn_signal_thread<F: Filesystem + 'static>(
     let join = std::thread::spawn(move || {
         // Reload reports go to STDERR, the log stream: stdout is the startup-protocol stream (the
         // single "listening on" line a supervisor reads then stops reading, so further stdout writes
-        // risk SIGPIPE, per `run_broker`), AND `cmd_serve` holds the STDOUT lock for the whole serve
-        // lifetime, so a stdout write from this thread would deadlock. stderr is lock-free here and is
-        // where the materialized-config line and the config warnings already go.
-        let mut out = std::io::stderr();
+        // risk SIGPIPE, per `run_broker`). stderr is where the materialized-config line and the config
+        // warnings already go.
+        let mut out = ironbus_server::obs::LogWriter::default();
         for signal in signals.forever() {
             match signal {
                 SIGINT | SIGTERM => {
@@ -10295,8 +10358,8 @@ fn reload_value_u64(
 }
 
 /// Re-reads the `--config` file on a SIGHUP and applies the LIVE-reloadable subset to the running
-/// engine (#380, #382): the consumer-safe retention bounds (size/age/count) and the disk-full policy,
-/// the only knobs read OFF the per-message hot path and therefore safe to change on a running broker.
+/// engine (#380, #382): the consumer-safe retention bounds (size/age/count), the disk-full policy and
+/// the log level, the only knobs safe to change on a running broker.
 ///
 /// It first runs the freshly re-read candidate through the immutable-config handle, which validates
 /// the whole config and rejects a COLD-key change (segment size, data dir) ATOMICALLY: on a rejection
@@ -10435,6 +10498,9 @@ fn reload_running_config<F: Filesystem + 'static>(
         config_reload::ReloadOutcome::Applied { warnings } => warnings,
     };
 
+    // Before the engine, which does not answer while its disk hangs: that is when more detail helps.
+    reload_log_level(&layer, pins.log_level, current.log_level, out);
+
     // Push the live subset into the running engine. `with` runs the closure on the actor thread
     // between batches, so it serializes with produces/acks under the engine's single owner — no lock,
     // no per-message cost. The new retention bounds take effect on the next reap (the apply runs an
@@ -10480,6 +10546,43 @@ fn reload_running_config<F: Filesystem + 'static>(
         let _ = writeln!(out, "WARN: config reload: {w}");
     }
     warn_restart_required_changes(&layer, current, out);
+}
+
+/// Applies `observability.log_level` from a re-read config file. A file that no longer sets it goes
+/// back to `started_with`.
+#[cfg(unix)]
+fn reload_log_level(
+    layer: &config_file::FileLayer,
+    pinned: bool,
+    started_with: LogLevel,
+    out: &mut impl Write,
+) {
+    let Some(name) = layer.lookup_env_name("IRONBUS_LOG_LEVEL") else {
+        if ironbus_server::obs::set_log_level(started_with) {
+            let level = started_with.as_str();
+            let _ = writeln!(
+                out,
+                "config reload applied: log_level={level}, as at startup, because the file no longer \
+                 sets it"
+            );
+        }
+        return;
+    };
+    let complaint = match LogLevel::parse(&name) {
+        Some(level) if pinned && level != started_with => {
+            "a startup flag or environment variable sets it, which wins over the file"
+        }
+        Some(level) => {
+            ironbus_server::obs::set_log_level(level);
+            let _ = writeln!(out, "config reload applied: log_level={name}");
+            return;
+        }
+        None => "it is not `off`, `error`, `warn`, `info`, `debug` or `trace`",
+    };
+    let _ = writeln!(
+        out,
+        "WARN: config reload: `observability.log_level = {name}` is not applied: {complaint}"
+    );
 }
 
 /// Warns for each RESTART-REQUIRED key the re-read config file sets to a value DIFFERENT from the
@@ -10732,6 +10835,7 @@ fn cmd_serve(
         // recurring #288/#99 footgun).
         config.drain_timeout_ms,
         config.audit_log.is_some(),
+        config.log_level,
         key_shared_groups,
         // Read the broadcast groups under cfg(not(unix)) too: a field/param read only on cfg(unix)
         // breaks the Windows `-D warnings` build invisibly to a macOS reviewer (#288 note).
@@ -10752,6 +10856,7 @@ fn cmd_serve(
         reload.reload_pins.max_age_ms,
         reload.reload_pins.max_messages,
         reload.reload_pins.disk_full_policy,
+        reload.reload_pins.log_level,
         health_addr,
         // The metadata-cluster config (#684) is STARTED only on the Unix serve path (the
         // `ClusterRuntime`), so the non-Unix stub must consume the param too or the Windows
@@ -14902,6 +15007,7 @@ mod tests {
             // drain timeout) / off (no audit sink), so these validation/precedence tests are unaffected.
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             audit_log: None,
+            log_level: LogLevel::default(),
             encryption_key_file: None,
             encryption_key_id: None,
             encryption_suite: None,
@@ -19008,6 +19114,7 @@ mod tests {
             // drain timeout) / off (no audit sink), so these validation/precedence tests are unaffected.
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             audit_log: None,
+            log_level: LogLevel::default(),
             encryption_key_file: None,
             encryption_key_id: None,
             encryption_suite: None,
@@ -19433,6 +19540,57 @@ mod tests {
             .unwrap()
             .config;
         assert_eq!(cfg.io_mode, IoMode::Auto, "the env beats the file");
+    }
+
+    #[test]
+    fn serve_log_level_comes_from_the_flag_the_environment_or_the_file() {
+        use std::collections::HashMap;
+        let level = |args: &[&'static str], env: &[(&str, &str)], file: &'static str| {
+            let args = serve_args(&[&["--config", "cfg.toml"], args].concat());
+            let env = env.iter().map(|&(k, v)| (k.to_string(), v.to_string()));
+            let env: HashMap<String, String> = env.collect();
+            parse_with_env_and_file(&args, &env, file).map(|serve| {
+                assert_eq!(serve.config_warnings, Vec::<String>::new());
+                (serve.config.log_level, serve.reload_pins.log_level)
+            })
+        };
+        let file = "[observability]\nlog_level = \"error\"\n";
+        let env = [("IRONBUS_LOG_LEVEL", "debug")];
+        let flag = ["--log-level", "off"];
+        assert_eq!(level(&[], &[], "").unwrap(), (LogLevel::Info, false));
+        assert_eq!(level(&[], &[], file).unwrap(), (LogLevel::Error, false));
+        assert_eq!(level(&[], &env, file).unwrap(), (LogLevel::Debug, true));
+        assert_eq!(level(&flag, &env, file).unwrap(), (LogLevel::Off, true));
+
+        let bad_flag = level(&["--log-level", "loud"], &[], "").unwrap_err();
+        assert!(
+            bad_flag.to_string().contains("`--log-level` must be"),
+            "{bad_flag}"
+        );
+        let bad_env = level(&[], &[("IRONBUS_LOG_LEVEL", "INFO")], "").unwrap_err();
+        assert!(
+            bad_env.to_string().contains("`IRONBUS_LOG_LEVEL` must be"),
+            "{bad_env}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reload_says_whether_it_applies_the_log_level() {
+        let report = |file: &str, pinned: bool| {
+            let read = |_: &str| Ok(file.to_string());
+            let layer = config_file::load_config_file("cfg.toml", false, &read).unwrap();
+            let mut out = Vec::new();
+            reload_log_level(&layer, pinned, LogLevel::Info, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let debug = "[observability]\nlog_level = \"debug\"\n";
+        assert_eq!(report("", false), "");
+        assert!(report(debug, false).contains("applied: log_level=debug"));
+        assert!(report(debug, true).contains("wins over the file"));
+        assert!(
+            report("[observability]\nlog_level = \"loud\"\n", false).contains("it is not `off`")
+        );
     }
 
     #[test]

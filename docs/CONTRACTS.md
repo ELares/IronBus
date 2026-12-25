@@ -1093,7 +1093,7 @@ atomic re-read RELOAD (validate the whole config, reject a cold-key change atomi
 only on success) are in `ironbus-cli`. The hot/cold/coupled reload classes are enforced by
 that re-read engine. The engine runs as a startup self-check when `--config` is set, and it
 ALSO has a runtime trigger now: SIGHUP re-reads the `--config` file and applies the
-LIVE-reloadable subset (the consumer-safe retention bounds and the disk-full policy) to the
+LIVE-reloadable subset (the consumer-safe retention bounds, the disk-full policy and the log level) to the
 running engine without dropping connections, while a restart-required key change is reported
 on stderr but not applied live (#380, refs #88). A cold-key change (segment size, data dir) is
 rejected. SIGINT/SIGTERM remain the graceful stop (#195). The MUTATING wire `CONFIG SET` admin verbs need the #106 auth and
@@ -1419,7 +1419,8 @@ code; the code is canonical.
 
 - **TOML config FILE: IMPLEMENTED (#382).** The `Config` TOML (the frozen tables
   `[durability]`, `[storage]`, `[retention]`, `[backpressure]`, `[delivery]`, `[network]`, the
-  reserved-but-unwired `[observability]`/`[auth]`/`[compression]` sections, the bare `profile`
+  reserved `[observability]`/`[auth]`/`[compression]` sections, of which only
+  `observability.log_level` is wired, the bare `profile`
   key, the duration/size unit grammar, the hot/cold/coupled tags, and `--allow-unknown-config`)
   is now wired: `serve --config <path>` slots the file between env and default (precedence
   `flag > env > FILE > default`). The repository carries the pure-Rust `toml` dependency. The
@@ -1428,7 +1429,7 @@ code; the code is canonical.
   mutation surface). The read of the
   materialized config ships, and the validate-whole-then-swap re-read RELOAD engine ships both as a
   startup self-check and on a runtime trigger: SIGHUP invokes it at runtime (#380, refs #88),
-  re-reading `--config` and applying the live subset (the retention bounds + the disk-full policy)
+  re-reading `--config` and applying the live subset (the retention bounds, the disk-full policy and the log level)
   to the running engine, with restart-required keys reported on stderr but not applied live.
 
 ---

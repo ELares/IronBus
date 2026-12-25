@@ -92,6 +92,9 @@ toml = "0.5"
 # neither spawns the signal thread nor pulls the dependency.
 [target.'cfg(unix)'.dependencies]
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
+# `serve` starts the cluster, geo and leaf threads itself and logs what becomes of them. Already linked
+# by ironbus-server, no new crate.
+tracing = { version = "0.1", default-features = false }
 # Zeroizing wrapper for the raw cluster-secret-file bytes read at serve (#1067), so the secret is wiped
 # on scope exit rather than lingering in a plain Vec. Unix-only (serve/`load_peer_security` is Unix-only).
 # `alloc` gives `Zeroize for Vec<u8>` (so `Zeroizing<Vec<u8>>` works); already in the lock via

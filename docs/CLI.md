@@ -110,8 +110,8 @@ the wire protocol on `--addr`, optionally binds the health endpoints on `--healt
 and runs until signalled. SIGINT or SIGTERM triggers a graceful stop: the serve
 loop stops accepting, flushes every work-group's committed cursor, and exits 0. SIGHUP is
 the runtime config-reload trigger (#380, refs #88): it re-reads the `--config` file and
-applies the live-reloadable subset (the consumer-safe retention bounds and the disk-full
-policy) to the running broker without dropping connections; a restart-required key change is
+applies the live-reloadable subset (the consumer-safe retention bounds, the disk-full policy and
+the log level) to the running broker without dropping connections; a restart-required key change is
 reported on stderr but not applied live, and a cold-key change is rejected. With no `--config`
 set, SIGHUP is a logged no-op. SIGHUP keeps the broker running — it never stops it.
 
@@ -168,6 +168,7 @@ reject a non-numeric value as a usage error before the broker opens.
 | `--wal-fsync-headroom-bytes <n>` | u64 | `0` (DISABLED, `DEFAULT_WAL_FSYNC_HEADROOM_BYTES`) | bytes | The fsync-HEADROOM admission credit (#378): the most un-fsynced (buffered-but-not-durable) record bytes the BUFFERED write frontier may run ahead of the DURABLE frontier. `0` (the default) DISABLES it (a zero-config broker is unchanged). When set, a new produce that would push the un-fsynced backlog past the headroom first forces a group-commit drain; under `--durability-level sync` the drain frees the headroom and the produce is admitted (THROTTLE, never loses), under a relaxed level the drain defers the fsync so the produce is SHED with a typed `wal fsync headroom exhausted` signal (bounding the loss window). It NEVER drops an already-accepted record (I2 holds) and never wedges on an oversized produce. Reuses the engine's `unsynced_bytes()` frontier (#341). |
 | `--drain-timeout-ms <n>` | u64 | `30000` (30 s, `DEFAULT_DRAIN_TIMEOUT_MS`); `0` = wait indefinitely | milliseconds | The graceful-shutdown DRAIN TIMEOUT (#637). On `SIGTERM`/`SIGINT` the broker FIRST flips `/readyz` to 503 (so an orchestrator stops routing new work to it), THEN drains in-flight work (flush the pending produce batch + checkpoint every group, the #195 path), and force-exits if the drain has not finished within this window — so a k8s-style `terminationGracePeriod` never hangs. A force-exit loses NO acked data (every ack was fsynced before its ack, I2); at most the final cursor checkpoint is skipped, so a restart may redeliver up to `--checkpoint-interval` of already-acked messages (the at-least-once contract). `0` waits indefinitely (the historical unbounded drain). |
 | `--audit-log <stderr\|@path>` | string | off (no audit stream) | `stderr` or `@<path>` | The security AUDIT-EVENT stream sink (#635): where structured `authn_outcome` / `authz_denial` / `secret_permission_refusal` / `config_change` events are written. `stderr` writes to the broker's stderr log stream; `@<path>` appends to an owner-only (`0600`) audit file. Each event carries the identity NAME and the mechanism/scope/verb tags only — NEVER a credential (the emitter has no field for one). Off by default (a single relaxed counter bump, no formatting, no IO). A reference, never an inline secret. |
+| `--log-level <level>` | enum | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace` | The least severe events to log. The log goes to stderr, one JSON object per line ([METRICS.md](METRICS.md#logs)). The config-file key is `log_level` under `[observability]`, and SIGHUP applies a change to it. |
 | `--check-only` | flag (no value) | off | n/a | VALIDATE the serve config (the same checks `serve` runs at startup: the storage/cluster/geo interplay, the data-dir rule, the tuning ranges, and on Unix the fail-closed bind invariant + secret-file `StrictModes`) and exit WITHOUT binding, locking, or opening anything (#637). Exit 0 on valid (`ok: serve config is valid`), the frozen nonzero usage code on invalid. The in-process twin of `config validate`. |
 
 ### `serve` validation (each a usage error, exit 1)
@@ -361,7 +362,7 @@ the loud I2-waived durability warning):
 WARN: --storage memory: this broker is EPHEMERAL. Records live only in this process's RAM: NO files, NO fsync, NO power-loss or restart durability. ...
 ```
 
-It then prints the MATERIALIZED-CONFIG line (#87): one structured `key=value` line carrying
+It also writes the MATERIALIZED-CONFIG line (#87) to stderr: one structured `key=value` line carrying
 the active profile, the profile schema version, and every resolved tuning knob, so an
 operator can see exactly what the broker is running (and a profile content change is
 auditable across an upgrade):
@@ -370,7 +371,7 @@ auditable across an upgrade):
 materialized-config profile=<name> profile_schema_version=<n> addr=<addr> data_dir=<dir> max_connections=<n> max_segment_bytes=<n> ... enable_admin=<bool> ram_ceiling_bytes=<n>
 ```
 
-The line ends with an ADDITIVE trailing `storage=` field (#443): `storage=disk` on the default
+The line has an ADDITIVE `storage=` field (#443), followed by later ones such as `log_level=`: `storage=disk` on the default
 backend, `storage=memory` with `data_dir=none` in memory mode. A script detects an ephemeral
 broker by `storage=memory`, never by `data_dir=none` alone (a disk broker started with a literal
 relative directory named `none` emits the same `data_dir` token).

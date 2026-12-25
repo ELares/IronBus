@@ -92,7 +92,8 @@ runbook, [RECOVERY.md section 8.6](RECOVERY.md#86-the-runbook-the-writer-froze) 
 fail-stopped the writer to hold "acked ⇒ durable"; recovery is fix-storage-then-restart, since
 a freeze is terminal and cannot self-thaw). `IronbusForceReapDataLoss` /
 `IronbusConsumerTruncation` / `IronbusRecoveryDataLoss` → the data-loss and segment runbooks,
-[RECOVERY.md sections 8.1 and 8.4](RECOVERY.md).
+[RECOVERY.md sections 8.1 and 8.4](RECOVERY.md). The broker's log says where each of them happened,
+and why ([METRICS.md](METRICS.md#logs)).
 
 Warnings cover degrading-but-not-down posture: `IronbusPowerLossUnsafe` (relaxed
 durability is active), `IronbusFsyncP99High` (> 6 ms SLO), `IronbusConsumerLagHigh`,

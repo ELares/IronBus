@@ -775,6 +775,10 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
         self.inner.list_subdirs()
     }
 
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+
     fn sync_is_real_barrier(&self) -> bool {
         // Delegate: the fault layer adds test hooks, not durability — whether a sync is a real
         // barrier is decided by where the bytes actually land (#1026). A `FaultFs<InMemoryFs>` test

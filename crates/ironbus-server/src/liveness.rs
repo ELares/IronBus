@@ -15,6 +15,7 @@
 //! drives liveness.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// A shared monotonic "last made progress" timestamp the broker's main loop ticks and `/healthz`
 /// reads, the heart of the liveness hysteresis watchdog (#95).
@@ -117,6 +118,8 @@ pub struct ActorWatchdog {
     /// default for a fresh broker that has run no batch yet); `false` once a covering fsync RETURNED an
     /// error and froze the writer.
     writer_healthy: AtomicBool,
+    /// Why the writer froze. A frozen writer never thaws, so this is written at most once.
+    freeze_reason: OnceLock<String>,
 }
 
 impl ActorWatchdog {
@@ -128,6 +131,7 @@ impl ActorWatchdog {
             sync_inflight_since_nanos: AtomicU64::new(0),
             bound_nanos: AtomicU64::new(bound_nanos),
             writer_healthy: AtomicBool::new(true),
+            freeze_reason: OnceLock::new(),
         }
     }
 
@@ -148,13 +152,13 @@ impl ActorWatchdog {
     /// Clears the in-flight stamp so the watchdog cannot trip on an idle actor.
     ///
     /// This is a RELEASE store, and it is the publication point for the wedge→frozen handoff (#862): the
-    /// actor calls [`publish_writer_healthy`] (the writer's live/frozen state) and THEN `mark_idle`, so a
+    /// actor calls [`publish_writer`] (the writer's live/frozen state) and THEN `mark_idle`, so a
     /// health reader whose [`overran`] ACQUIRE-loads this cleared stamp is guaranteed to also observe that
     /// prior `writer_healthy` store. Without it, a weakly-ordered arch (e.g. aarch64) could let `/readyz`
     /// observe the cleared wedge but a stale-healthy flag for one probe, transiently reporting 200 on a
     /// writer that just froze. Release/Acquire closes that window; on x86 (TSO) it is a no-op anyway.
     ///
-    /// [`publish_writer_healthy`]: ActorWatchdog::publish_writer_healthy
+    /// [`publish_writer`]: ActorWatchdog::publish_writer
     /// [`overran`]: ActorWatchdog::overran
     pub fn mark_idle(&self) {
         self.processing_since.store(0, Ordering::Release);
@@ -210,10 +214,19 @@ impl ActorWatchdog {
         busy_overrun || sync_overrun
     }
 
-    /// Publishes the writer's live/frozen state (`engine.is_healthy()`), called by the actor after each
-    /// batch's covering commit (#862). One relaxed store on the per-batch boundary.
-    pub fn publish_writer_healthy(&self, healthy: bool) {
+    /// Publishes the writer's live/frozen state (`engine.is_healthy()`) and why it froze, called by the
+    /// actor after each batch's covering commit (#862). One relaxed store on the per-batch boundary.
+    pub fn publish_writer(&self, healthy: bool, freeze_reason: Option<&str>) {
+        if let Some(reason) = freeze_reason {
+            self.freeze_reason.get_or_init(|| reason.to_string());
+        }
         self.writer_healthy.store(healthy, Ordering::Relaxed);
+    }
+
+    /// Why the writer froze, if it has.
+    #[must_use]
+    pub fn freeze_reason(&self) -> Option<&str> {
+        self.freeze_reason.get().map(String::as_str)
     }
 
     /// The last-published writer live/frozen state, read non-blockingly by `/readyz` (#862) so it never
@@ -374,12 +387,13 @@ mod tests {
             w.writer_healthy(),
             "a fresh watchdog reports the writer live"
         );
-        w.publish_writer_healthy(false);
+        w.publish_writer(false, Some("the disk is gone"));
+        assert_eq!(w.freeze_reason(), Some("the disk is gone"));
         assert!(
             !w.writer_healthy(),
             "a frozen writer is published and read back"
         );
-        w.publish_writer_healthy(true);
+        w.publish_writer(true, None);
         assert!(
             w.writer_healthy(),
             "a live writer reads back live again (not a one-way latch here)"

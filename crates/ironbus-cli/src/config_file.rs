@@ -194,6 +194,7 @@ fn key_to_env_name(key: &str) -> Option<&'static str> {
         "network.health_allow_public" => "IRONBUS_HEALTH_ALLOW_PUBLIC",
         "network.health_liveness_window_ms" => "IRONBUS_HEALTH_LIVENESS_WINDOW_MS",
         "network.enable_admin" => "IRONBUS_ENABLE_ADMIN",
+        "observability.log_level" => "IRONBUS_LOG_LEVEL",
         // [encryption] — optional at-rest AEAD encryption (#780 phase 3). Feature-gated behind the CLI
         // `encryption` cargo feature: a build WITHOUT the feature refuses these fail-closed at resolve.
         "encryption.key_file" => "IRONBUS_ENCRYPTION_KEY_FILE",

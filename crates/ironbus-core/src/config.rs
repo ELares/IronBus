@@ -239,11 +239,11 @@ pub struct KeySpec {
 /// Every key an operator may set in the TOML file appears here exactly once, with its
 /// kind. The strict parser rejects ANY dotted key not in this table (with the closest
 /// match as a did-you-mean), so a typo that would silently disable durability or retention
-/// is a fatal config error, not a warn-and-ignore. The reserved-but-unwired `[observability]`
-/// and `[auth]` sections (and the SPECIFIED-NOT-YET-A-FIELD `[compression]` set) are
-/// intentionally NOT enumerated key-by-key here: a whole reserved SECTION is tolerated by
-/// [`is_reserved_section`] so a broker that carries its own #16/#18 config still starts,
-/// without this table inventing fields the binary does not wire.
+/// is a fatal config error, not a warn-and-ignore. The reserved `[observability]` and `[auth]`
+/// sections (and the SPECIFIED-NOT-YET-A-FIELD `[compression]` set) are intentionally NOT
+/// enumerated key-by-key here: a whole reserved SECTION is tolerated by [`is_reserved_section`] so a
+/// broker that carries its own #16/#18 config still starts, without this table inventing fields the
+/// binary does not wire. A key of theirs that IS wired is listed like any other.
 pub const KEY_TABLE: &[KeySpec] = &[
     // The bare top-level `profile` selector (a string enum), the one un-sectioned key.
     KeySpec {
@@ -465,6 +465,12 @@ pub const KEY_TABLE: &[KeySpec] = &[
     },
     KeySpec {
         key: "encryption.suite",
+        kind: KeyKind::Str,
+    },
+    // [observability]: the section is reserved, but this key is wired. `off`, `error`, `warn`, `info`
+    // (the default), `debug` or `trace`.
+    KeySpec {
+        key: "observability.log_level",
         kind: KeyKind::Str,
     },
 ];
@@ -812,7 +818,7 @@ pub fn validate_known_keys(keys: &RawKeyMap) -> Vec<UnknownKey> {
 #[must_use]
 pub fn reserved_section_warnings(keys: &RawKeyMap) -> Vec<String> {
     let mut by_section: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for key in keys.keys() {
+    for key in keys.keys().filter(|key| lookup_key(key).is_none()) {
         if let Some((section, _)) = key.split_once('.') {
             if is_reserved_section(section) {
                 by_section.entry(section).or_default().push(key);
