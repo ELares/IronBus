@@ -3,8 +3,9 @@
 IronBus ships as a single static `musl` binary for three edge triples, through two release
 channels:
 
-- **Rolling, calendar-versioned** releases, published AUTOMATICALLY on EVERY push to main by the
-  `Rolling release` workflow (`.github/workflows/rolling-release.yml`). The version is `YYMM.1DD.1{Build}`
+- **Rolling, calendar-versioned** releases, published AUTOMATICALLY once CI has passed on main by the
+  `Rolling release` workflow (`.github/workflows/rolling-release.yml`). If main has moved on by then,
+  only the newer commit is released, after its own CI run. The version is `YYMM.1DD.1{Build}`
   (the UTC date plus a per-day build number, e.g. `2607.108.11` then `2607.108.12`, resetting the
   next day). Each rolling build publishes the three static musl binaries, their per-binary
   `.sha256`, a consolidated `SHA256SUMS`, and a Sigstore build-provenance attestation, as a NORMAL
@@ -66,16 +67,18 @@ git add -A
 git commit -s -m "chore(release): prepare v0.2.0"    # -s: DCO sign-off, per CONTRIBUTING.md
 gh pr create --fill
 
-# 3. After the PR merges, tag the merge commit and push the tag — this triggers the release:
+# 3. After the PR merges and CI has passed on main, tag the merge commit and push the tag. This
+#    triggers the release:
 git tag -s v0.2.0 -m "v0.2.0"                          # signed tag (or -a for annotated)
 git push origin v0.2.0
 ```
 
 Pushing the `v*` tag triggers the `Release` workflow (`.github/workflows/release.yml`), which:
 
-1. asserts the tag version equals the `[workspace.package]` version (`version-gate`, via
-   `scripts/ci/assert-tag-version.sh`) and the changelog section is non-empty (`changelog-gate`,
-   #128) — either failing loudly BEFORE any binary is built;
+1. asserts that CI passed on main for the tagged commit (`ci-gate`, via
+   `scripts/ci/require-ci-passed.sh`), the tag version equals the `[workspace.package]` version
+   (`version-gate`, via `scripts/ci/assert-tag-version.sh`) and the changelog section is non-empty
+   (`changelog-gate`, #128). Each fails loudly BEFORE any binary is built;
 2. cross-builds the three static musl binaries (the same `cross` matrix the CI `musl build` jobs
    prove on every PR), packages a `.deb` per triple, and builds/pushes the distroless container;
 3. publishes the GitHub Release with the SHA256SUMS, both SBOMs, and the Sigstore attestation, using

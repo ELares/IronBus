@@ -43,6 +43,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 - The broker no longer exits when its standard output is closed after the first line and a later startup line follows, as with `--health-addr`.
 - `cargo deny check` passes again: the client crates' path-only dev-dependencies are an allowed exception to the wildcard ban, which had been failing since they were introduced (refs #1201, #1202).
 - The mTLS client-certificate verifier uses the broker's own crypto provider instead of the process-wide default (refs #766).
+- Releases wait for CI. A rolling release was published for every push to main, including commits that did not build or whose tests failed; it is now published once CI has passed. A tagged release checks the same first (refs #128).
 
 ### Security
 
