@@ -90,10 +90,12 @@ fn main() -> Result<()> {
     );
     let stats = run(&cfg)?;
     println!(
-        "done: wrote {} records in {} snapshot(s); table watermark = offset {} (broker cursor committed to {}); \
+        "done: wrote {} records in {} snapshot(s), {} lost by the broker; \
+         table watermark = offset {} (broker cursor committed to {}); \
          {} compaction pass(es), {} snapshot(s) expired, {} stale metadata file(s) reclaimed",
         stats.records_written,
         stats.batches,
+        stats.records_lost,
         stats.final_next_offset,
         stats.last_committed_offset,
         stats.compactions,

@@ -1012,6 +1012,7 @@ struct MetricsSnapshot {
 /// operational counters. Held in its own function so [`metrics_body`] stays under the line cap and
 /// the big inline `format!` is one focused unit. Consumer lag is `flushed - committed`.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)] // one entry per metric
 fn broker_core_lines(
     committed: u64,
     flushed: u64,
@@ -1095,6 +1096,12 @@ fn broker_core_lines(
          # HELP ironbus_truncated_records_total Records skipped by below-earliest truncations (the record-count span of ironbus_truncations_total).\n\
          # TYPE ironbus_truncated_records_total counter\n\
          ironbus_truncated_records_total {truncated_records}\n\
+         # HELP ironbus_damage_skips_total Times a consumer group was moved past messages whose records are damaged on disk (its consumer is told).\n\
+         # TYPE ironbus_damage_skips_total counter\n\
+         ironbus_damage_skips_total {damage_skips}\n\
+         # HELP ironbus_damage_skipped_records_total Damaged messages that consumer groups were moved past (the messages in all ironbus_damage_skips_total).\n\
+         # TYPE ironbus_damage_skipped_records_total counter\n\
+         ironbus_damage_skipped_records_total {damage_skipped_records}\n\
          # HELP ironbus_dedup_hits_total Benign producer dedup hits: a msg_id already seen within the producer's window, so the original offset was returned (duplicate=true) and no second copy appended.\n\
          # TYPE ironbus_dedup_hits_total counter\n\
          ironbus_dedup_hits_total {dedup_hits}\n\
@@ -1118,6 +1125,8 @@ fn broker_core_lines(
         segments_force_reaped = counters.segments_force_reaped,
         truncations = counters.truncations,
         truncated_records = counters.truncated_records,
+        damage_skips = counters.damage_skips,
+        damage_skipped_records = counters.damage_skipped_records,
         dedup_hits = counters.dedup_hits,
         dedup_out_of_window = counters.dedup_out_of_window,
         producer_out_of_order = counters.producer_out_of_order,
@@ -2762,6 +2771,7 @@ mod tests {
     use ironbus_core::lease::LeaseConfig;
     use ironbus_core::types::RecordFlags;
     use ironbus_storage::fs::InMemoryFs;
+    use ironbus_storage::io::RandomAccessFile;
     use ironbus_storage::log::{Append, LogConfig};
     use std::sync::{Arc, Mutex};
 
@@ -5149,6 +5159,7 @@ mod tests {
                         Poll::Truncated { .. } => panic!("unexpected truncation"),
                         Poll::Compacted { .. } => panic!("unexpected compaction"),
                         Poll::Filtered { .. } => panic!("unexpected filtered"),
+                        Poll::Damaged(_) => panic!("unexpected damage"),
                         Poll::Idle => break,
                     }
                 }
@@ -5204,6 +5215,7 @@ mod tests {
                         Poll::Truncated { .. } => panic!("unexpected truncation"),
                         Poll::Compacted { .. } => panic!("unexpected compaction"),
                         Poll::Filtered { .. } => panic!("unexpected filtered"),
+                        Poll::Damaged(_) => panic!("unexpected damage"),
                         Poll::Idle => break,
                     }
                 }
@@ -5237,8 +5249,21 @@ mod tests {
         std::thread::JoinHandle<()>,
         SharedEngine<InMemoryFs, SystemClock>,
     ) {
+        start_on(InMemoryFs::new(), max_total_bytes)
+    }
+
+    /// [`start_with_drop_oldest`] on a disk that the test can reach.
+    fn start_on(
+        disk: InMemoryFs,
+        max_total_bytes: u64,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+        SharedEngine<InMemoryFs, SystemClock>,
+    ) {
         let engine = Engine::open(
-            InMemoryFs::new(),
+            disk,
             SystemClock::new(),
             EngineConfig {
                 min_splice_bytes: 0,
@@ -5497,6 +5522,53 @@ mod tests {
     }
 
     #[test]
+    fn metrics_count_the_damaged_messages_that_groups_were_moved_past() {
+        let disk = InMemoryFs::new();
+        let (addr, shutdown, handle, engine) = start_on(disk.clone(), 0);
+        let counters = |skips: u64, records: u64, last: u64| {
+            let metrics = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
+            let expected = format!("\nironbus_last_skip_offset {last}\n");
+            assert!(metrics.contains(&expected), "{expected}{metrics}");
+            for (name, value) in [
+                ("ironbus_damage_skips_total", skips),
+                ("ironbus_damage_skipped_records_total", records),
+            ] {
+                let expected = format!("\n# TYPE {name} counter\n{name} {value}\n");
+                assert!(metrics.contains(&expected), "{expected}{metrics}");
+            }
+        };
+        counters(0, 0, 0);
+
+        let mut broker = engine.lock().unwrap();
+        for payload in [&b"first"[..], b"second", b"third"] {
+            let message = Append {
+                timestamp_ms: 0,
+                flags: RecordFlags::EMPTY,
+                key: b"",
+                headers: b"",
+                payload,
+            };
+            broker.produce(&message).unwrap();
+        }
+        let file = disk.open("seg-0000000000000000.log").unwrap();
+        let mut content = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
+        file.read_exact_at(&mut content, 0).unwrap();
+        for payload in [&b"first"[..], b"second"] {
+            let at = content.windows(payload.len()).position(|p| p == payload);
+            file.write_all_at(b"X", at.unwrap() as u64).unwrap();
+        }
+        assert!(matches!(
+            broker.poll_now_in("group").unwrap(),
+            Poll::Damaged(_)
+        ));
+        drop(broker);
+        counters(1, 2, 2);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn metrics_render_the_reconciliation_counter_and_skip_loss_gauges() {
         // The checkpoint-plus-replay reconciliation surface (#307) renders on /metrics: the new
         // `_total` repair counter (with TYPE/HELP, so the frozen-taxonomy parser accepts it) and the
@@ -5591,6 +5663,8 @@ mod tests {
         "ironbus_segments_force_reaped_total",
         "ironbus_truncations_total",
         "ironbus_truncated_records_total",
+        "ironbus_damage_skips_total",
+        "ironbus_damage_skipped_records_total",
         // The checkpoint-plus-replay reconciliation/repair counter (#307): a reconciliation on open
         // raised a recovery-loss counter above its durable snapshot (the snapshot alone would have
         // resumed too low across a hard crash). A lower-bound-recovery signal, never a silent drop,
@@ -5777,6 +5851,8 @@ mod tests {
         ("ironbus_segments_force_reaped_total", "counter"),
         ("ironbus_truncations_total", "counter"),
         ("ironbus_truncated_records_total", "counter"),
+        ("ironbus_damage_skips_total", "counter"),
+        ("ironbus_damage_skipped_records_total", "counter"),
         ("ironbus_counter_checkpoint_repair_total", "counter"),
         ("ironbus_consumer_labels_dropped_total", "counter"),
         // Opt-in effectively-once dedup counters (#3, #33): the benign-hit and out-of-window counts.

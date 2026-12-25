@@ -176,13 +176,17 @@ pub(crate) struct SealedSegment {
 }
 
 impl SealedSegment {
+    /// The first log offset behind this segment.
+    fn covered_end(&self) -> u64 {
+        self.base_offset.saturating_add(self.record_count)
+    }
+
     /// The SEEK target for `offset`: the `(anchor offset, anchor byte position)` of the nearest
     /// anchor AT OR BEFORE `offset`, mirroring `SegmentIndex::seek_anchor` but over the snapshot's
     /// owned anchors. `None` when `offset` is below the base, at/past the covered end, or there is no
     /// anchor (a compacted or empty slot) — the caller then has nothing to seek to here.
     fn seek_anchor(&self, offset: u64) -> Option<(u64, u64)> {
-        let covered_end = self.base_offset.saturating_add(self.record_count);
-        if offset < self.base_offset || offset >= covered_end {
+        if offset < self.base_offset || offset >= self.covered_end() {
             return None;
         }
         let idx = self
@@ -258,7 +262,8 @@ pub struct SealedRead {
     /// order. May be empty (the start is already in the active tail, or nothing is below `flushed`).
     pub records: Vec<OwnedRecord>,
     /// `Some(off)` when the read stopped at a boundary the off-actor plane does not serve (the
-    /// sealed prefix is exhausted at `off` but `off < flushed`, or `off` lands on a compacted slot):
+    /// sealed prefix is exhausted at `off` but `off < flushed`, `off` lands on a compacted slot, or
+    /// the record at `off` is damaged):
     /// the caller resumes the read at `off` through the actor. `None` when the read is COMPLETE
     /// off-actor (it hit `max`, the byte cap, or the flushed frontier within the sealed prefix).
     pub fallback_from: Option<u64>,
@@ -378,8 +383,8 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
     /// `Log::read_range` exactly (the differential test asserts identical results).
     ///
     /// Returns a [`SealedRead`] whose `fallback_from` is `Some(off)` when the run reached the active
-    /// tail (or a compacted slot) below `flushed`, so the caller serves `[off, flushed)` through the
-    /// actor; `None` when the read completed within the sealed prefix.
+    /// tail (or a compacted slot, or a damaged record) below `flushed`, so the caller serves
+    /// `[off, flushed)` through the actor; `None` when the read completed within the sealed prefix.
     fn read_range(
         &self,
         start: u64,
@@ -433,18 +438,19 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
             }
             let seg_start = start.max(slot.base_offset);
             let Some((anchor_offset, byte_pos)) = slot.seek_anchor(seg_start) else {
-                // The snapshot's anchors do not cover `seg_start` (it is at/past this sealed
-                // segment's covered records): nothing more here; advance to the next slot.
-                continue;
+                // Without an anchor at or before `seg_start` the segment starts with a damaged record.
+                fallback_from = Some(seg_start);
+                break;
             };
             let remaining = max_records - out.len();
             // #664: bound the read span to the WINDOW (`remaining` records from `seg_start`), not the
             // whole sealed segment, so a forward off-actor drain reads O(window) bytes per fetch.
             let read_end = slot.window_read_end(seg_start, remaining);
             let gap = usize::try_from(seg_start.saturating_sub(anchor_offset)).unwrap_or(0);
-            let below_flushed =
-                usize::try_from(flushed.saturating_sub(anchor_offset)).unwrap_or(usize::MAX);
-            let want = remaining.saturating_add(gap).min(below_flushed);
+            let visible_end = slot.covered_end().min(flushed);
+            let below_visible =
+                usize::try_from(visible_end.saturating_sub(anchor_offset)).unwrap_or(usize::MAX);
+            let want = remaining.saturating_add(gap).min(below_visible);
             let Some(reader) = self.reader_or_retired(slot_index, slot)? else {
                 // #803: this segment was concurrently retired by compaction (unlinked before the
                 // read plane was republished). The data still exists in the republished compacted
@@ -454,6 +460,7 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
                 break;
             };
             let records = reader.scan_from(byte_pos, Offset::new(anchor_offset), read_end, want)?;
+            let read = records.len();
             for record in records {
                 // Skip the bounded run the anchor preceded `seg_start` by.
                 if record.offset.get() < seg_start {
@@ -474,6 +481,11 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
                         fallback_from: None,
                     });
                 }
+            }
+            if read < want {
+                // The next record is damaged. The log can tell how far that goes.
+                fallback_from = Some(seg_start.max(anchor_offset + read as u64));
+                break;
             }
         }
         // Drained the sealed prefix without hitting `max`/`max_bytes`/`flushed`. If the flushed
@@ -559,8 +571,7 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
         // at or past `flushed`, and bound the want by how many frames lie below the frontier from the
         // anchor (the gap the anchor preceded `seg_start` by is dropped after the read).
         let gap = usize::try_from(seg_start.saturating_sub(anchor_offset)).unwrap_or(0);
-        let covered_end = slot.base_offset.saturating_add(slot.record_count);
-        let seg_visible_end = covered_end.min(flushed);
+        let seg_visible_end = slot.covered_end().min(flushed);
         let below_visible =
             usize::try_from(seg_visible_end.saturating_sub(anchor_offset)).unwrap_or(usize::MAX);
         let want = max_records.saturating_add(gap).min(below_visible);

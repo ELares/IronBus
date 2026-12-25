@@ -438,6 +438,8 @@ func DecodeTruncated(body []byte) (*TruncatedBody, error) {
 const (
 	GapReasonTrimmed   = 1
 	GapReasonCompacted = 2
+	GapReasonFiltered  = 3
+	GapReasonDamaged   = 4
 )
 
 // GapMarkerBody is the opt-in richer twin of Truncated: the half-open offset

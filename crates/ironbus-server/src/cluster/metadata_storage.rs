@@ -86,7 +86,7 @@ use ironbus_storage::checkpoint::MetadataSnapshotCheckpoint;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::{Append, Log, LogConfig};
 use ironbus_storage::loss::LossReport;
-use ironbus_storage::segment::StorageError;
+use ironbus_storage::segment::{OwnedRecord, StorageError};
 
 use protobuf::Message as _;
 use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
@@ -400,12 +400,9 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
     /// checkpoints. The `Log` has already recovered to its longest valid prefix, so this only
     /// ever sees CRC-valid frames.
     fn replay_into(log: &Log<F, C>, core: &mut Core) -> Result<(), MetadataStorageError> {
-        // Read every durable (flushed) record in offset order, starting at the EARLIEST retained
-        // offset (which rises past 0 once compaction has reaped prefix segments — reading from a
-        // reaped offset is `OffsetOutOfRange`). The metadata log is small (one group's control
-        // plane), so a single forward pass at open is cheap.
-        let records = log.read_from(log.earliest_offset(), usize::MAX)?;
-        for record in records {
+        // The metadata log is small (one group's control plane), so a single forward pass at open is
+        // cheap.
+        for record in Self::read_all(log)? {
             let headers = record.headers.as_ref();
             let kind = *headers
                 .first()
@@ -433,6 +430,25 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
             }
         }
         Ok(())
+    }
+
+    /// Every durable (flushed) record in offset order, from the EARLIEST retained one on (compaction
+    /// reaps prefix segments, and reading from a reaped offset is `OffsetOutOfRange`).
+    ///
+    /// # Errors
+    /// Fails if a record is damaged: a vote or an entry that goes missing unnoticed breaks what raft
+    /// relies on.
+    fn read_all(log: &Log<F, C>) -> Result<Vec<OwnedRecord>, MetadataStorageError> {
+        let mut records = Vec::new();
+        let mut next = log.earliest_offset();
+        while next < log.flushed_offset() {
+            // A read ends before a damaged record, and the next one fails.
+            let read = log.read_from(next, usize::MAX)?;
+            let Some(last) = read.last() else { break };
+            next = Offset::new(last.offset.get() + 1);
+            records.extend(read);
+        }
+        Ok(records)
     }
 
     /// Append one entry record to the durable log, WITHOUT fsync (the caller fsyncs once at
@@ -729,7 +745,7 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
     fn reclaim_log_prefix(&mut self, snapshot_index: u64) -> Result<(), MetadataStorageError> {
         // Find the protect floor: the lowest IronBus offset of a record that must be RETAINED.
         // Anything strictly below this floor is fully superseded and may be reaped.
-        let records = self.log.read_from(Offset::ZERO, usize::MAX)?;
+        let records = Self::read_all(&self.log)?;
         let mut protect_floor: Option<u64> = None;
         for record in &records {
             let headers = record.headers.as_ref();
@@ -1247,6 +1263,60 @@ mod tests {
     /// the storage carries them as `Snapshot.data`).
     fn sm_bytes(tag: &str) -> Vec<u8> {
         format!("SM-STATE@{tag}").into_bytes()
+    }
+
+    /// The first compaction deletes the start of the log. The next one must still find its way in it.
+    #[test]
+    fn a_compaction_after_one_that_reclaimed_segments_works() {
+        let fs = InMemoryFs::new();
+        let mut storage =
+            MetadataLogStorage::open(&fs, ManualClock::new(), LogConfig::new(512).unwrap(), &[1])
+                .expect("open");
+        let entries: Vec<Entry> = (1..=40).map(|i| entry(i, 1, b"payload-bytes")).collect();
+        storage.append(&entries).expect("append");
+        storage.sync().expect("sync");
+        let mut records = storage.log().durable_record_count();
+        for index in [15, 30] {
+            storage
+                .create_snapshot_and_compact(index, 1, &sm_bytes("state"))
+                .expect("snapshot+compact");
+            assert!(storage.log().durable_record_count() < records);
+            records = storage.log().durable_record_count();
+        }
+        assert_eq!(storage.last_index().unwrap(), 40);
+    }
+
+    /// A vote or an entry that cannot be read any more is not one that never existed.
+    #[test]
+    fn a_damaged_record_is_never_left_out() {
+        let fs = InMemoryFs::new();
+        let config = LogConfig::new(64 * 1024).unwrap();
+        let mut storage =
+            MetadataLogStorage::open(&fs, ManualClock::new(), config, &[1]).expect("open");
+        let entries: Vec<Entry> = (1..=20).map(|i| entry(i, 1, b"payload-bytes")).collect();
+        storage.append(&entries).expect("append");
+        storage.sync().expect("sync");
+        assert_eq!(
+            MetadataLogStorage::read_all(storage.log()).unwrap().len(),
+            20
+        );
+
+        let file = storage
+            .log()
+            .filesystem()
+            .open(&segment_file_name(0))
+            .unwrap();
+        let mut raw = file.snapshot();
+        raw[600] ^= 1;
+        file.write_all_at(&raw, 0).unwrap();
+        let error = MetadataLogStorage::read_all(storage.log()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                MetadataStorageError::Storage(StorageError::Damaged(_))
+            ),
+            "{error}"
+        );
     }
 
     /// Append many entries, snapshot + compact at an index, and confirm the durable log is

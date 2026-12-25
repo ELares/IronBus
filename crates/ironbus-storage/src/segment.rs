@@ -7,6 +7,7 @@
 //! records and scans them back, stopping cleanly at a torn or corrupt tail, which is
 //! the foundation of recovery.
 
+use crate::damage::DamagedRange;
 use crate::io::RandomAccessFile;
 use crate::loss::{CapViolation, ReasonCode};
 use bytes::{Bytes, BytesMut};
@@ -48,6 +49,9 @@ pub enum StorageError {
     Io(io::Error),
     /// A record frame failed to decode.
     Record(DecodeError),
+    /// The first record a read asked for is damaged and cannot be delivered. The records after the range can
+    /// be read.
+    Damaged(DamagedRange),
     /// A segment header or footer failed to decode.
     Segment(SegmentError),
     /// A sealed footer's `segment_id` did not match its header.
@@ -281,6 +285,16 @@ impl core::fmt::Display for StorageError {
         match self {
             StorageError::Io(e) => write!(f, "io error: {e}"),
             StorageError::Record(e) => write!(f, "record decode error: {e}"),
+            StorageError::Damaged(range) => write!(
+                f,
+                "damaged records at offsets {} to {} (segment {}, bytes {} to {}, {})",
+                range.from,
+                range.to.saturating_sub(1),
+                range.segment_id,
+                range.start_byte,
+                range.end_byte,
+                range.reason.metric_label()
+            ),
             StorageError::Segment(e) => write!(f, "segment decode error: {e}"),
             StorageError::FooterSegmentMismatch { header, footer } => {
                 write!(
@@ -844,6 +858,31 @@ const PENDING_SPILL_BYTES: usize = 256 * 1024;
 /// window, except that a single frame larger than the window grows it just enough to fit that one
 /// frame — the same one-record bound the previous per-record path already tolerated.
 const RECOVERY_WINDOW_BYTES: usize = 256 * 1024;
+
+/// The byte stride between [`SegmentIndex`](crate::log) anchors (#537): one sparse anchor per this many
+/// bytes of frame data, Kafka's `.index` default interval. It bounds a resident dense-segment index's RAM to
+/// `O(region_bytes / stride)` (independent of the record count) and the per-read forward scan from
+/// an anchor to `stride` bytes. 4 KiB on an 8 MiB edge segment is ~2048 anchors ≈ 32 KiB resident
+/// (vs ~1.86 MiB for a dense one-entry-per-36-byte-record index), well inside the tiny-profile RAM
+/// budget while keeping the bounded scan tiny (~114 minimum-size frames). NOT an on-disk constant:
+/// the index is in-memory only, rebuilt from the durable frames on reopen, so changing it is a pure
+/// memory/latency trade with no format or recovery impact.
+pub(crate) const SEGMENT_INDEX_STRIDE_BYTES: u64 = 4096;
+
+/// An offset and the position in the segment file where the record with that offset starts. For the offset
+/// after the last record this is where the last record ends.
+pub(crate) type Position = (u64, u64);
+
+/// Adds the position of a record to the anchors of a seek index, unless the last anchor is less than
+/// [`SEGMENT_INDEX_STRIDE_BYTES`] before it.
+pub(crate) fn add_anchor(anchors: &mut Vec<Position>, at: Position) {
+    if anchors
+        .last()
+        .map_or(true, |last| at.1 >= last.1 + SEGMENT_INDEX_STRIDE_BYTES)
+    {
+        anchors.push(at);
+    }
+}
 
 /// Frames one PLAINTEXT record into `pending`, dispatching on the optional subject (#594) / stream-tag
 /// (#597) slots and the off-actor precomputed checksums (#830). This is the historical
@@ -1618,6 +1657,9 @@ pub struct RecoveryScan {
     pub tail_reason: Option<ReasonCode>,
     /// The byte offset at which the valid record region ends (the durable prefix length).
     pub valid_end: u64,
+    /// The seek index of an unsealed segment: the positions of some of its records, see [`add_anchor`].
+    /// Empty for a sealed one, whose index is built when it is first read.
+    pub(crate) anchors: Vec<Position>,
 }
 
 /// The result of scanning a COMPACTED (`version` = 2) segment (#337): the validated v2 header, its
@@ -1663,54 +1705,6 @@ struct PositionWalk {
     positions: Vec<u64>,
     /// The last valid record's sequence (`None` if the region held no record), for the seal check.
     last_seq: Option<Seq>,
-    /// Bytes consumed relative to the walk's start offset (the valid prefix length).
-    cursor: u64,
-    /// `true` if the region decoded cleanly with no torn or corrupt tail.
-    clean: bool,
-}
-
-/// The SPARSE anchor list a [`SegmentReader::sparse_record_byte_positions`] walk produces (#537):
-/// each entry is `(log offset of the anchored record, that record's frame START byte position)`,
-/// ascending by offset. It is SPARSE — Kafka's `.index` design — holding ONE anchor per `stride`
-/// bytes of frame data rather than one per record, so a resident index built from it costs
-/// `O(region_bytes / stride)` regardless of how many (small) records the segment packs, bounding
-/// the per-segment RAM independent of the record count. A read SEEKS to the nearest anchor at or
-/// before the target offset and scans FORWARD at most `stride` bytes (a bounded number of frames)
-/// to reach the exact record, so the consume locate stays O(stride) — a small constant — instead
-/// of the pre-#483 O(records-per-segment) full rescan, with a fraction of the dense index's RAM.
-///
-/// The first record (offset `base_offset`) is ALWAYS anchored, so any in-range offset has an anchor
-/// at or before it to seek from. `region_end` is the byte offset at which the valid record region
-/// ends (a sealed segment's footer start, or the active segment's torn-free prefix end), the
-/// read-forward upper bound so a seek never reads past the durable prefix into a torn tail/footer.
-struct SparseWalk {
-    /// The sparse `(offset, frame START byte position)` anchors, ascending by offset (#537).
-    anchors: Vec<(u64, u64)>,
-    /// The last valid record's sequence (`None` if the region held no record), for the seal check.
-    last_seq: Option<Seq>,
-    /// How many valid records the walk decoded (the seal check cross-checks the footer's count).
-    count: u64,
-    /// Bytes consumed relative to the walk's start offset (the valid prefix length).
-    cursor: u64,
-    /// `true` if the region decoded cleanly with no torn or corrupt tail.
-    clean: bool,
-}
-
-/// The result of [`SegmentReader::sparse_record_byte_positions`] (#537): the SPARSE `(offset, frame
-/// START byte position)` anchor list (see [`SparseWalk`]) paired with the byte offset at which the
-/// valid record region ends (`valid_end`), the read-forward upper bound.
-pub type SparsePositions = (Vec<(u64, u64)>, u64);
-
-/// The running result of a [`SegmentReader::walk_time_anchors`] walk (#772): the sparse
-/// `(offset, exclusive prefix-max timestamp)` anchors plus the seal cross-check facts (record count
-/// and last sequence) and whether the region decoded cleanly.
-struct TimeAnchorWalk {
-    /// The sparse `(offset, exclusive prefix-max timestamp)` anchors, ascending by offset.
-    anchors: Vec<(u64, u64)>,
-    /// The last valid record's sequence (`None` if the region held no record), for the seal check.
-    last_seq: Option<Seq>,
-    /// How many valid records the walk decoded (the seal check cross-checks the footer's count).
-    count: u64,
     /// Bytes consumed relative to the walk's start offset (the valid prefix length).
     cursor: u64,
     /// `true` if the region decoded cleanly with no torn or corrupt tail.
@@ -1903,6 +1897,13 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         Ok(out)
     }
 
+    /// Where the records of a finished ordinary segment end: at its footer, the last thing in the file.
+    pub(crate) fn records_end(&self) -> u64 {
+        self.file_len
+            .saturating_sub(SEGMENT_FOOTER_LEN as u64)
+            .max(SEGMENT_HEADER_LEN as u64)
+    }
+
     /// Clamps this reader's view of the file to end at `end` (never grown past the real length,
     /// never cut into the 64-byte header `open` validated).
     ///
@@ -1941,7 +1942,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
     /// # Errors
     /// Propagates the IO error from the read (including `UnexpectedEof` on a short region); on any
     /// error the buffer is dropped with length 0, so no uninitialized byte is ever observable.
-    fn read_into_fresh(&self, len: usize, start: u64) -> Result<Bytes, StorageError> {
+    pub(crate) fn read_into_fresh(&self, len: usize, start: u64) -> Result<Bytes, StorageError> {
         if len == 0 {
             return Ok(Bytes::new());
         }
@@ -2200,288 +2201,6 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             positions,
             last_seq,
             cursor: cursor as u64,
-            clean,
-        })
-    }
-
-    /// Walks the DENSE (v1) record region and returns SPARSE anchors — one `(log offset, frame
-    /// START byte position)` per `stride` bytes of frame data, Kafka `.index` style (#537) — so the
-    /// caller can build a resident seek index whose RAM is `O(region_bytes / stride)` REGARDLESS of
-    /// how many small records the segment packs (the dense [`SegmentReader::record_byte_positions`]
-    /// costs `O(records)`, ~1.86 MiB for a fully-packed 8 MiB edge segment of 36-byte frames; the
-    /// sparse list is a small constant). The first record is always anchored, so any in-range offset
-    /// has an anchor at or before it; a read seeks to that anchor and scans forward at most `stride`
-    /// bytes (a bounded frame count) to the exact record, the bounded scan between index points.
-    ///
-    /// It steps frame-by-frame, reading each whole frame and FULL-CRC-validating it with the SAME
-    /// `codec::decode` [`SegmentReader::scan`] uses (header AND body CRC), so it delimits the EXACT
-    /// SAME valid prefix `scan` does — it stops at the first torn OR body-corrupt frame, never
-    /// stepping past a frame whose body fails its CRC (a header-only step would, which would let an
-    /// anchor point past `scan`'s prefix). The walk's own memory is one reusable per-frame scratch
-    /// buffer (no whole-region buffering), so the build is bounded to the largest single record.
-    /// The active segment is walked over the whole file; a sealed segment's body-consistent footer
-    /// is excluded first, exactly as [`SegmentReader::scan`] and [`SegmentReader::record_byte_positions`]
-    /// do, keeping the valid prefix byte-identical.
-    ///
-    /// `stride` is clamped up to one byte so a degenerate `0` cannot anchor every record.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::FooterSegmentMismatch`] if a body-consistent footer names a different
-    /// segment (the same recycled/mixed-file guard `scan` applies), or an IO error.
-    pub fn sparse_record_byte_positions(
-        &self,
-        stride: u64,
-    ) -> Result<SparsePositions, StorageError> {
-        let header_end = SEGMENT_HEADER_LEN as u64;
-        let footer_len = SEGMENT_FOOTER_LEN as u64;
-        let stride = stride.max(1);
-
-        // Mirror `record_byte_positions`/`scan` seal handling so the walked region is byte-identical:
-        // a trailing footer is trusted (and excluded) only when it is consistent with the body.
-        let candidate = if self.file_len >= header_end + footer_len {
-            let mut fbuf = [0u8; SEGMENT_FOOTER_LEN];
-            self.file
-                .read_exact_at(&mut fbuf, self.file_len - footer_len)?;
-            SegmentFooter::decode(&fbuf).ok()
-        } else {
-            None
-        };
-
-        if let Some(footer) = candidate {
-            let body_end = self.file_len - footer_len;
-            let walk = self.walk_sparse_positions(header_end, body_end, stride)?;
-            let ends_at_footer = walk.clean && header_end + walk.cursor == body_end;
-            let expected_last_seq = walk.last_seq.unwrap_or(self.header.base_seq);
-            let body_matches = u64::from(footer.record_count) == walk.count
-                && footer.last_seq == expected_last_seq;
-            if ends_at_footer && body_matches {
-                if footer.segment_id != self.header.segment_id {
-                    return Err(StorageError::FooterSegmentMismatch {
-                        header: self.header.segment_id,
-                        footer: footer.segment_id,
-                    });
-                }
-                return Ok((walk.anchors, body_end));
-            }
-            // The candidate does not describe the body: treat the segment as unsealed and walk the
-            // valid prefix from the full file, exactly as `scan` does.
-        }
-
-        let walk = self.walk_sparse_positions(header_end, self.file_len, stride)?;
-        Ok((walk.anchors, header_end + walk.cursor))
-    }
-
-    /// Rebuilds the SPARSE timestamp -> offset anchors for this segment's `.tindex` (#772) from a
-    /// validating frame walk of the durable record region: one `(offset, exclusive prefix-max
-    /// timestamp)` anchor every `stride_records` records (index `0, stride, 2*stride, ...`),
-    /// byte-identical to the anchors [`crate::tindex::build_anchors`] produces from the same
-    /// timestamps (the seal path accumulates those incrementally; this is the rebuild path for a
-    /// missing/torn/corrupt sidecar). It steps the SAME full-CRC-validating `codec::decode` walk the
-    /// offset-index build uses, so it stops at the exact valid prefix a scan would and never anchors
-    /// a timestamp past a torn or body-corrupt frame. Memory is bounded to one per-frame scratch
-    /// buffer plus the sparse anchors, never the whole region.
-    ///
-    /// `stride_records` is clamped up to 1 so a degenerate `0` cannot anchor every record.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::FooterSegmentMismatch`] if a body-consistent footer names a different
-    /// segment (the recycled/mixed-file guard `scan` applies), or an IO error reading the region.
-    pub fn time_anchors(&self, stride_records: u32) -> Result<Vec<(u64, u64)>, StorageError> {
-        let header_end = SEGMENT_HEADER_LEN as u64;
-        let footer_len = SEGMENT_FOOTER_LEN as u64;
-        // Mirror `sparse_record_byte_positions`/`scan` seal handling so the walked region (and thus
-        // the anchor set) is byte-identical to what the append path sealed: a trailing footer is
-        // trusted (and excluded) only when it is consistent with the body.
-        let candidate = if self.file_len >= header_end + footer_len {
-            let mut fbuf = [0u8; SEGMENT_FOOTER_LEN];
-            self.file
-                .read_exact_at(&mut fbuf, self.file_len - footer_len)?;
-            SegmentFooter::decode(&fbuf).ok()
-        } else {
-            None
-        };
-        if let Some(footer) = candidate {
-            let body_end = self.file_len - footer_len;
-            let walk = self.walk_time_anchors(header_end, body_end, stride_records)?;
-            let ends_at_footer = walk.clean && header_end + walk.cursor == body_end;
-            let expected_last_seq = walk.last_seq.unwrap_or(self.header.base_seq);
-            let body_matches = u64::from(footer.record_count) == walk.count
-                && footer.last_seq == expected_last_seq;
-            if ends_at_footer && body_matches {
-                if footer.segment_id != self.header.segment_id {
-                    return Err(StorageError::FooterSegmentMismatch {
-                        header: self.header.segment_id,
-                        footer: footer.segment_id,
-                    });
-                }
-                return Ok(walk.anchors);
-            }
-        }
-        Ok(self
-            .walk_time_anchors(header_end, self.file_len, stride_records)?
-            .anchors)
-    }
-
-    /// Streams `[start, end)` frame-by-frame, FULL-CRC-validating each frame (the SAME `codec::decode`
-    /// the offset-index/recovery walks use), collecting one `(offset, exclusive prefix-max
-    /// timestamp)` anchor every `stride_records` records and stopping at the first torn OR
-    /// body-corrupt frame (#772). The running max is the max producer timestamp across the records
-    /// strictly BEFORE the anchored offset, exactly the value [`crate::tindex::build_anchors`]
-    /// stores, so a rebuilt index resolves the same offset as the append-seeded one.
-    fn walk_time_anchors(
-        &self,
-        start: u64,
-        end: u64,
-        stride_records: u32,
-    ) -> Result<TimeAnchorWalk, StorageError> {
-        let stride = u64::from(stride_records.max(1));
-        let base = self.header.base_offset.get();
-        let mut scratch: Vec<u8> = Vec::new();
-        let mut pos = start;
-        let mut count = 0u64;
-        let mut running_max = 0u64;
-        let mut last_seq = None;
-        let mut clean = true;
-        let mut anchors: Vec<(u64, u64)> = Vec::new();
-        while pos < end {
-            let remaining = end - pos;
-            if remaining < RECORD_HEADER_LEN as u64 {
-                clean = false;
-                break;
-            }
-            scratch.resize(RECORD_HEADER_LEN, 0);
-            self.file.read_exact_at(&mut scratch, pos)?;
-            if has_post_header_prefix_field(scratch[ironbus_core::format::header_offsets::FLAGS])
-                && remaining >= (RECORD_HEADER_LEN + RECORD_SUBJECT_LEN_PREFIX) as u64
-            {
-                scratch.resize(RECORD_HEADER_LEN + RECORD_SUBJECT_LEN_PREFIX, 0);
-                self.file.read_exact_at(
-                    &mut scratch[RECORD_HEADER_LEN..],
-                    pos + RECORD_HEADER_LEN as u64,
-                )?;
-            }
-            let Ok(total) = codec::decoded_len(&scratch) else {
-                clean = false;
-                break;
-            };
-            if total as u64 > remaining {
-                clean = false;
-                break;
-            }
-            scratch.resize(total, 0);
-            self.file.read_exact_at(
-                &mut scratch[RECORD_HEADER_LEN..],
-                pos + RECORD_HEADER_LEN as u64,
-            )?;
-            let Ok((view, consumed)) = codec::decode(&scratch) else {
-                clean = false;
-                break;
-            };
-            // Anchor this record when it starts a new stride bucket, carrying the EXCLUSIVE prefix
-            // max (the running max BEFORE folding in this record's timestamp).
-            if count % stride == 0 {
-                anchors.push((base.saturating_add(count), running_max));
-            }
-            running_max = running_max.max(view.timestamp_ms);
-            last_seq = Some(view.seq);
-            count += 1;
-            pos += consumed as u64;
-        }
-        Ok(TimeAnchorWalk {
-            anchors,
-            last_seq,
-            count,
-            cursor: pos - start,
-            clean,
-        })
-    }
-
-    /// Streams `[start, end)` frame-by-frame, FULL-CRC-validating each frame (the SAME `codec::decode`
-    /// `scan`/`walk_positions` use), and collects a SPARSE anchor every `stride` bytes of frame data,
-    /// stopping at the first torn OR body-corrupt frame (#537), so the prefix it accepts is IDENTICAL
-    /// to the buffered `walk_positions`. A header-only step would walk PAST a body-corrupt frame
-    /// (the header CRC alone cannot see a bad body), letting an anchor point past `scan`'s prefix, so
-    /// the body CRC is validated here even though only the position is kept. The FIRST record is
-    /// always anchored (`next_anchor_at` starts at the region start), and after each anchor the next
-    /// boundary advances by `stride`, so anchors are at most `stride` bytes apart — the bound a read
-    /// forward-scans between. Memory is one reusable per-frame scratch buffer (the largest record),
-    /// never the whole region.
-    fn walk_sparse_positions(
-        &self,
-        start: u64,
-        end: u64,
-        stride: u64,
-    ) -> Result<SparseWalk, StorageError> {
-        let mut scratch: Vec<u8> = Vec::new();
-        let mut pos = start;
-        let mut count = 0u64;
-        let mut last_seq = None;
-        let mut clean = true;
-        let mut anchors: Vec<(u64, u64)> = Vec::new();
-        // The next frame START at or past this boundary is anchored; it starts at `start`, so the
-        // first record is always anchored, then advances by `stride` after each anchor taken.
-        let mut next_anchor_at = start;
-        while pos < end {
-            let remaining = end - pos;
-            if remaining < RECORD_HEADER_LEN as u64 {
-                // Fewer bytes than a record header: a torn tail, not a whole frame.
-                clean = false;
-                break;
-            }
-            // Learn the frame length from the (header-CRC-validated) header, then read the WHOLE
-            // frame and full-CRC-validate it, exactly as the streaming recovery scan does.
-            scratch.resize(RECORD_HEADER_LEN, 0);
-            self.file.read_exact_at(&mut scratch, pos)?;
-            // A HAS_SUBJECT (#594) or HAS_STREAM_TAG (#597) record carries a `u16` length prefix
-            // immediately after the header, and the header-only length walk needs those extra bytes
-            // to size the frame. Read them into `scratch` before `decoded_len` when either flag is set
-            // and the region is long enough; a shorter region is a torn tail, which `decoded_len` then
-            // reports as Truncated (clean=false) below, exactly like any incomplete frame.
-            if has_post_header_prefix_field(scratch[ironbus_core::format::header_offsets::FLAGS])
-                && remaining >= (RECORD_HEADER_LEN + RECORD_SUBJECT_LEN_PREFIX) as u64
-            {
-                scratch.resize(RECORD_HEADER_LEN + RECORD_SUBJECT_LEN_PREFIX, 0);
-                self.file.read_exact_at(
-                    &mut scratch[RECORD_HEADER_LEN..],
-                    pos + RECORD_HEADER_LEN as u64,
-                )?;
-            }
-            let Ok(total) = codec::decoded_len(&scratch) else {
-                clean = false;
-                break;
-            };
-            if total as u64 > remaining {
-                // The header is intact but the frame would run past the region: a torn tail.
-                clean = false;
-                break;
-            }
-            scratch.resize(total, 0);
-            self.file.read_exact_at(
-                &mut scratch[RECORD_HEADER_LEN..],
-                pos + RECORD_HEADER_LEN as u64,
-            )?;
-            let Ok((view, consumed)) = codec::decode(&scratch) else {
-                // A corrupt body (or trailer): ends the valid prefix, exactly as `scan` stops.
-                clean = false;
-                break;
-            };
-            // Anchor this frame if it is the first frame at or past the pending boundary. Because
-            // frames vary in length, advance the boundary to `pos + stride` (relative to THIS
-            // anchor) so consecutive anchors are at least `stride` apart, never less, bounding the
-            // forward scan a read does from an anchor to the next at `stride` bytes.
-            if pos >= next_anchor_at {
-                anchors.push((self.header.base_offset.get().saturating_add(count), pos));
-                next_anchor_at = pos.saturating_add(stride);
-            }
-            last_seq = Some(view.seq);
-            count += 1;
-            pos += consumed as u64;
-        }
-        Ok(SparseWalk {
-            anchors,
-            last_seq,
-            count,
-            cursor: pos - start,
             clean,
         })
     }
@@ -2839,12 +2558,13 @@ impl<F: RandomAccessFile> SegmentReader<F> {
     ) -> Result<Option<RawFdRun<'_>>, StorageError> {
         Ok(self
             .raw_fd_range_with_plan(start_byte, start_offset, read_end, max, max_bytes)?
-            .map(|(run, _plan)| run))
+            .map(|(run, _plan, _window)| run))
     }
 
     /// [`SegmentReader::raw_fd_range`] plus the admitted frames' LENGTH PLAN (#1198): the per-frame
     /// on-disk lengths of the run's frames, in order, so [`trim_fd_run`] can trim and re-bound the run
-    /// with pure arithmetic instead of re-walking the same headers off disk.
+    /// with pure arithmetic instead of re-walking the same headers off disk. The bytes the walk read come
+    /// along, for a check of the frames in them.
     ///
     /// This is where the #1198 fd-assembly regression is fixed. The old walk read each frame HEADER
     /// with its own positioned `pread64` (`frame_len_at`), and the trim re-walked them: ~2 syscalls PER
@@ -2873,7 +2593,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         read_end: u64,
         max: usize,
         max_bytes: Option<usize>,
-    ) -> Result<Option<(RawFdRun<'_>, Vec<usize>)>, StorageError> {
+    ) -> Result<Option<(RawFdRun<'_>, Vec<usize>, Bytes)>, StorageError> {
         // Only a backend with a spliceable descriptor can serve the zero-copy path; otherwise the
         // caller copies. Take the fd first so `None` short-circuits before any IO.
         let Some(fd) = self.file.splice_fd() else {
@@ -2888,7 +2608,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             next_offset: start_offset,
         };
         if max == 0 || start_byte >= read_end {
-            return Ok(Some((run, Vec::new())));
+            return Ok(Some((run, Vec::new(), Bytes::new())));
         }
         // The region is `[start_byte, read_end)` — the exact window `raw_byte_range` reads into `body`.
         let region_len = usize::try_from(read_end.saturating_sub(start_byte))
@@ -2901,7 +2621,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         run.len = byte_total;
         run.record_count = count as u64;
         run.next_offset = Offset::new(start_offset.get().saturating_add(count as u64));
-        Ok(Some((run, plan)))
+        Ok(Some((run, plan, window)))
     }
 
     /// Materializes the bytes of `[file_offset, file_offset + len)` into an owned [`Bytes`] — the
@@ -3262,7 +2982,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
 
         if let Some(footer) = candidate {
             let body_end = self.file_len - footer_len;
-            let walk = self.scan_body_streaming(header_end, body_end)?;
+            let walk = self.scan_body_streaming(header_end, body_end, |_| {})?;
             let ends_at_footer = walk.clean && header_end + walk.cursor == body_end;
             let body_matches =
                 u64::from(footer.record_count) == walk.count && footer.last_seq == walk.last_seq;
@@ -3282,13 +3002,17 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                     clean: true,
                     tail_reason: None,
                     valid_end: body_end,
+                    anchors: Vec::new(),
                 });
             }
             // The candidate does not describe the body: recover the valid prefix from the
             // full file (the candidate bytes are then just record data or a torn tail).
         }
 
-        let walk = self.scan_body_streaming(header_end, self.file_len)?;
+        let mut anchors = Vec::new();
+        let walk = self.scan_body_streaming(header_end, self.file_len, |at| {
+            add_anchor(&mut anchors, at);
+        })?;
         Ok(RecoveryScan {
             header: self.header,
             footer: None,
@@ -3298,18 +3022,24 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             clean: walk.clean,
             tail_reason: walk.tail_reason,
             valid_end: header_end + walk.cursor,
+            anchors,
         })
     }
 
     /// Streams `[start, end)` one record at a time, validating each frame and the
     /// sequence run, stopping at the first torn or corrupt frame. Peak memory is one
     /// bounded read window (`RECOVERY_WINDOW_BYTES`), or a single over-window frame,
-    /// never the whole region. Returns the valid
+    /// never the whole region. Calls `on_record` with the position of each valid record. Returns the valid
     /// record count, the maximum record timestamp, the last valid sequence, the bytes
     /// consumed, and whether the region decoded cleanly. A valid frame with an
     /// out-of-order sequence is a hard error, the same structural check `Log::recover`
     /// applies to a buffered scan.
-    fn scan_body_streaming(&self, start: u64, end: u64) -> Result<BodyWalk, StorageError> {
+    fn scan_body_streaming(
+        &self,
+        start: u64,
+        end: u64,
+        mut on_record: impl FnMut(Position),
+    ) -> Result<BodyWalk, StorageError> {
         // The reused read window: `win` holds the file bytes `[win_start, win_start + win.len())`.
         // Frames are decoded out of this window (byte-for-byte the same header/body/CRC/sequence
         // decisions the per-record path made), refilling only when the next frame's header or body
@@ -3343,10 +3073,9 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             // immediately after the header, and the header-only length walk needs those extra bytes to
             // size the frame. `fill_window(need=36)` may leave EXACTLY 36-37 bytes buffered at a window
             // edge (it returns early once `have >= need`), so ensure 38 bytes are windowed before
-            // `decoded_len` when either flag is set and the region is long enough — mirroring
-            // `walk_sparse_positions`. A shorter region is a torn tail, which `decoded_len` then
-            // reports as `Truncated` below (ended as a corrupt/torn header), exactly like any
-            // incomplete frame. The flags byte is untrusted here, but `decoded_len`'s header-CRC
+            // `decoded_len` when either flag is set and the region is long enough. A shorter region is a
+            // torn tail, which `decoded_len` then reports as `Truncated` below (ended as a corrupt/torn
+            // header), exactly like any incomplete frame. The flags byte is untrusted here, but `decoded_len`'s header-CRC
             // check is the real gate; peeking it only decides how many bytes to buffer.
             if has_post_header_prefix_field(win[rel + ironbus_core::format::header_offsets::FLAGS])
                 && remaining >= (RECORD_HEADER_LEN + RECORD_SUBJECT_LEN_PREFIX) as u64
@@ -3416,6 +3145,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             // timestamps are not monotonic, so recovery must reconstruct the same max the writer
             // tracked, for the age-retention reaper.
             max_timestamp_ms = max_timestamp_ms.max(timestamp_ms);
+            on_record((self.header.base_offset.get() + count, pos));
             count += 1;
             pos += consumed as u64;
         }
@@ -3948,87 +3678,6 @@ mod tests {
         assert_eq!(got[0].payload.as_ref(), b"good1");
     }
 
-    /// Every sparse anchor (#537) locates the CORRECT record's frame: seeking to an anchor and
-    /// reading one record yields exactly the record `scan` reports at that anchor's offset, for both
-    /// an unsealed and a sealed segment, and the anchor list is genuinely SPARSE (far fewer than one
-    /// per record at a small stride).
-    #[test]
-    fn sparse_record_byte_positions_anchors_locate_the_right_records() {
-        for sealed in [false, true] {
-            let file = Arc::new(InMemoryFile::new());
-            let mut w = SegmentWriter::create(Arc::clone(&file), header()).unwrap();
-            for i in 0..40u64 {
-                w.append(&rec(i, &[u8::try_from(i % 256).unwrap(); 11]))
-                    .unwrap();
-            }
-            if sealed {
-                w.seal().unwrap();
-            } else {
-                w.sync().unwrap();
-            }
-            let reader = SegmentReader::open(Arc::clone(&file)).unwrap();
-            let scan = reader.scan().unwrap();
-            // A small stride relative to the frame size forces several anchors but far fewer than the
-            // 40 records — the sparse property.
-            let stride = 128u64;
-            let (anchors, valid_end) = reader.sparse_record_byte_positions(stride).unwrap();
-            assert_eq!(valid_end, scan.valid_end, "valid_end matches scan");
-            assert!(!anchors.is_empty(), "at least the first record is anchored");
-            assert_eq!(anchors[0].0, 0, "the first record is always anchored");
-            assert!(
-                anchors.len() < scan.records.len(),
-                "sparse: fewer anchors ({}) than records ({})",
-                anchors.len(),
-                scan.records.len()
-            );
-            // Each anchor's byte position locates exactly its claimed offset's record.
-            for &(offset, pos) in &anchors {
-                let got = reader
-                    .scan_from(pos, Offset::new(offset), valid_end, 1)
-                    .unwrap();
-                assert_eq!(got.len(), 1, "one record from the anchor");
-                assert_eq!(
-                    got[0],
-                    scan.records[usize::try_from(offset).unwrap()],
-                    "anchor at offset {offset} locates the right record"
-                );
-            }
-            // Consecutive anchors are at least `stride` bytes apart (the forward-scan bound).
-            for w in anchors.windows(2) {
-                assert!(
-                    w[1].1 - w[0].1 >= stride,
-                    "anchors are at least a stride apart"
-                );
-            }
-        }
-    }
-
-    /// The sparse walk (#537) stops at a torn tail at the SAME prefix boundary `scan` does: anchors
-    /// never point past the valid prefix.
-    #[test]
-    fn sparse_record_byte_positions_stops_at_a_torn_tail_exactly_like_scan() {
-        let file = Arc::new(InMemoryFile::new());
-        let mut w = SegmentWriter::create(Arc::clone(&file), header()).unwrap();
-        w.append(&rec(0, b"good1")).unwrap();
-        let after_first = w.write_pos();
-        w.append(&rec(1, b"good2")).unwrap();
-        w.sync().unwrap();
-        let mut bytes = file.snapshot();
-        let body_byte = usize::try_from(after_first + RECORD_HEADER_LEN as u64 + 1).unwrap();
-        bytes[body_byte] ^= 0x01;
-        file.set_len(0).unwrap();
-        file.write_all_at(&bytes, 0).unwrap();
-
-        let reader = SegmentReader::open(Arc::clone(&file)).unwrap();
-        let (anchors, valid_end) = reader.sparse_record_byte_positions(1).unwrap();
-        assert_eq!(
-            valid_end, after_first,
-            "valid_end stops at the first record"
-        );
-        assert_eq!(anchors.len(), 1, "only the good record is anchored");
-        assert_eq!(anchors[0], (0, SEGMENT_HEADER_LEN as u64));
-    }
-
     #[test]
     fn scan_from_full_crc_rejects_a_corrupt_seeked_frame() {
         // A position that lands on a record whose BODY is corrupt must yield NO record (the body CRC
@@ -4447,7 +4096,7 @@ mod tests {
         // Count ONLY the assembly: the anchor walk over the whole N-record window plus the trim
         // re-bound (leading-gap drop + re-cap), the exact pair `Log::read_range_fd_range` runs.
         let before = file.reads.load(Ordering::Relaxed);
-        let (anchor, plan) = reader
+        let (anchor, plan, _window) = reader
             .raw_fd_range_with_plan(positions[0], Offset::new(0), valid_end, usize::MAX, None)
             .unwrap()
             .expect("a StdFile-backed reader has a splice fd");

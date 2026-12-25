@@ -16,6 +16,8 @@ use crate::table::{IcebergTable, Record};
 pub struct SinkStats {
     /// The number of records newly written to the table (post-dedup).
     pub records_written: u64,
+    /// The number of messages that the broker reported as lost, and the table therefore lacks.
+    pub records_lost: u64,
     /// The number of non-empty windows committed as snapshots.
     pub batches: u64,
     /// The highest offset the broker cursor was committed to.
@@ -86,13 +88,28 @@ pub fn run(cfg: &SinkConfig) -> Result<SinkStats> {
     let mut client = connect(cfg)?;
 
     let mut stats = SinkStats::default();
+    // Where to go on: everything before it is in the table, or lost.
+    let mut position = table.next_offset();
     loop {
-        let watermark = table.next_offset();
         let fetch = client
-            .stream_fetch(watermark as u64, cfg.batch_max_records, cfg.batch_max_bytes)
+            .stream_fetch(position as u64, cfg.batch_max_records, cfg.batch_max_bytes)
             .context("fetching a window from the broker")?;
 
+        let start = position;
+        for lost in &fetch.truncations {
+            eprintln!(
+                "ironbus-iceberg-sink: the broker lost {} message(s), which are missing from the table; \
+                 going on at offset {}",
+                lost.skipped, lost.earliest_retained
+            );
+            stats.records_lost += lost.skipped;
+            position = lost.earliest_retained as i64;
+        }
+
         if fetch.messages.is_empty() {
+            if position > start {
+                continue;
+            }
             match cfg.mode {
                 RunMode::DrainAndExit => break,
                 RunMode::Follow => {
@@ -115,13 +132,14 @@ pub fn run(cfg: &SinkConfig) -> Result<SinkStats> {
         // window entirely at/below the requested start offset (a protocol violation — `stream_fetch`
         // honors `start_offset`). Re-fetching would loop forever, so fail loudly instead.
         let committed = table.next_offset();
-        if committed <= watermark {
+        if committed <= position {
             bail!(
-                "broker delivered {} record(s) but none advanced the table past offset {watermark} \
+                "broker delivered {} record(s) but none advanced the table past offset {position} \
                  (over-delivery below the requested start offset); refusing to spin",
                 fetch.messages.len()
             );
         }
+        position = committed;
         // Then advance the broker cursor so retention can progress. The table watermark (already
         // durable) is the dedup authority, so a crash here just redelivers a batch the table drops.
         client

@@ -952,6 +952,9 @@ impl AsyncClient {
         // window is not falsely rejected.
         let max_aggregate = self.fetch_decompressed_cap();
         let mut decompressed_bytes = 0usize;
+        // Whether the messages of this fetch end at a damaged record. What follows it is left for the next
+        // fetch, which starts with it, so that the broker can report the damage.
+        let mut cut_short = false;
         loop {
             // Buffer one complete frame, then decode its body by BORROWING it out of `self.buf`
             // (#818) rather than copying it into a throwaway owned `Vec` as `read_frame_from` does. Every
@@ -984,6 +987,7 @@ impl AsyncClient {
                 frames += 1;
             }
             match frame_type {
+                FrameType::Deliver | FrameType::DeliverBatch if cut_short => {}
                 FrameType::Deliver => {
                     let d = decode_deliver(body).map_err(ClientError::Body)?;
                     ingest_delivery(
@@ -1013,10 +1017,13 @@ impl AsyncClient {
                     let mut offset = header.first_offset;
                     let mut decoded = 0u32;
                     while cursor < record_bytes.len() {
-                        let (view, consumed) = ironbus_core::codec::decode(&record_bytes[cursor..])
-                            .map_err(|_| {
-                                ClientError::BadResponse("malformed record in DeliverBatch body")
-                            })?;
+                        // The broker sends the records as they lie on its disk, and checks only the first.
+                        let Ok((view, consumed)) =
+                            ironbus_core::codec::decode(&record_bytes[cursor..])
+                        else {
+                            cut_short = true;
+                            break;
+                        };
                         let d = DeliverBody {
                             offset,
                             generation: header.generation,
@@ -1037,7 +1044,13 @@ impl AsyncClient {
                         decoded = decoded.saturating_add(1);
                         cursor += consumed;
                     }
-                    if cursor != record_bytes.len() || decoded != header.record_count {
+                    if cut_short {
+                        if messages.is_empty() {
+                            return Err(ClientError::BadResponse(
+                                "DeliverBatch starts with a malformed record",
+                            ));
+                        }
+                    } else if cursor != record_bytes.len() || decoded != header.record_count {
                         return Err(ClientError::BadResponse(
                             "DeliverBatch record_count or body length mismatch",
                         ));
@@ -2211,35 +2224,45 @@ impl AsyncStreamingConsumer<'_> {
     /// not negotiated, or a commit was refused), or a malformed/over-cap response. An interrupted or
     /// cancelled call closes the [`AsyncClient`].
     pub async fn next_batch(&mut self) -> Result<StreamBatch, ClientError> {
-        // Read this window, in priority order: (1) one that is already held; (2) a pipelined read-ahead
-        // response outstanding on the wire; (3) a fresh awaited fetch. All three yield the SAME run from
-        // `next_offset`: the read-ahead only moves WHEN the request was written, never WHICH records come
-        // back.
-        let read = if let Some(held) = self.stashed.take() {
-            Ok(held)
-        } else if let Some(limit) = self.prefetch.take() {
-            self.client.read_stream_fetch_response(limit).await
-        } else {
-            self.client
-                .stream_fetch(
-                    self.next_offset,
-                    self.window_records(),
-                    self.config.max_bytes,
-                )
-                .await
-        };
         let commit_due = self.batches_since_commit >= self.commit_cadence();
-        let window = match read {
-            Ok(window) => window,
-            Err(e) => {
-                // The caller is done with the earlier windows whether or not there is another one.
-                if commit_due && !self.client.is_closed() {
-                    let _ = self.commit_now().await;
+        let mut window = Fetch::default();
+        let mut next_offset = self.next_offset;
+        loop {
+            // Read this window, in priority order: (1) one that is already held; (2) a pipelined read-ahead
+            // response outstanding on the wire; (3) a fresh awaited fetch. All three yield the SAME run from
+            // `next_offset`: the read-ahead only moves WHEN the request was written, never WHICH records
+            // come back.
+            let read = if let Some(held) = self.stashed.take() {
+                Ok(held)
+            } else if let Some(limit) = self.prefetch.take() {
+                self.client.read_stream_fetch_response(limit).await
+            } else {
+                self.client
+                    .stream_fetch(next_offset, self.window_records(), self.config.max_bytes)
+                    .await
+            };
+            let read = match read {
+                Ok(read) => read,
+                Err(e) => {
+                    // The caller is done with the earlier windows whether or not there is another one.
+                    if commit_due && !self.client.is_closed() {
+                        let _ = self.commit_now().await;
+                    }
+                    return Err(e);
                 }
-                return Err(e);
+            };
+            let start = next_offset;
+            next_offset = read.next_offset(start);
+            window.messages = read.messages;
+            window.dead_letters.extend(read.dead_letters);
+            window.truncations.extend(read.truncations);
+            window.gaps.extend(read.gaps);
+            // Notices about lost messages can fill a whole window. The stream goes on behind them, and an
+            // empty batch would tell the caller that it ends here.
+            if !window.messages.is_empty() || next_offset == start {
+                break;
             }
-        };
-        let next_offset = window.next_offset(self.next_offset);
+        }
         let drained = window.messages.is_empty();
         let mut notices = Fetch::default();
         if drained {
@@ -2516,6 +2539,93 @@ mod tests {
         assert_eq!(c.negotiated_credit_bytes(), None);
         assert_eq!(c.fetch_decompressed_cap(), floor);
         drop(c);
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_damaged_record_ends_a_fetch_and_the_next_one_starts_with_it() {
+        // The broker sends a batch without checking its records (#1074).
+        let mut records = Vec::new();
+        let mut starts = Vec::new();
+        for payload in [&b"zero"[..], b"damaged", b"two"] {
+            starts.push(records.len());
+            let record = ironbus_core::codec::RecordView {
+                seq: ironbus_core::types::Seq::new(0),
+                timestamp_ms: 0,
+                flags: RecordFlags::EMPTY,
+                key: b"",
+                headers: b"",
+                payload,
+            };
+            ironbus_core::codec::encode(&record, &mut records).unwrap();
+        }
+        let at = records.windows(7).position(|part| part == b"damaged");
+        records[at.unwrap()] ^= 1;
+        let batch_from = |first: u32| {
+            let mut batch = Vec::new();
+            let header = ironbus_proto::message::DeliverBatchHeader {
+                first_offset: u64::from(first),
+                generation: 0,
+                record_count: 3 - first,
+            };
+            let records = &records[starts[first as usize]..];
+            ironbus_proto::message::encode_deliver_batch(&header, records, &mut batch);
+            frame(FrameType::DeliverBatch, &batch)
+        };
+        let deliver = |offset, payload| {
+            let mut body = Vec::new();
+            let message = DeliverBody {
+                offset,
+                generation: 0,
+                flags: 0,
+                timestamp_ms: 0,
+                key: b"",
+                headers: b"",
+                payload,
+            };
+            ironbus_proto::message::encode_deliver(&message, &mut body).unwrap();
+            frame(FrameType::Deliver, &body)
+        };
+        let mut marker = Vec::new();
+        let gap = ironbus_proto::message::GapMarkerBody {
+            from: 1,
+            to: 2,
+            bytes_skipped: 51,
+            reason: ironbus_proto::message::gap_reason::DAMAGED,
+        };
+        ironbus_proto::message::encode_gap_marker(&gap, &mut marker);
+        let script = [
+            frame(FrameType::Info, b""),
+            batch_from(0),
+            deliver(3, b"three"),
+            frame(FrameType::FlowEnd, &4u32.to_le_bytes()),
+            // What the broker answers to a fetch from 1 on.
+            frame(FrameType::GapMarker, &marker),
+            deliver(2, b"two"),
+            deliver(3, b"three"),
+            frame(FrameType::FlowEnd, &2u32.to_le_bytes()),
+            // What it answers if the record has only just gone bad.
+            batch_from(1),
+            frame(FrameType::FlowEnd, &2u32.to_le_bytes()),
+        ]
+        .concat();
+        let (addr, handle) = raw_server(script);
+        let mut client = AsyncClient::connect(addr).await.unwrap();
+        let offsets = |fetch: &Fetch| fetch.messages.iter().map(|m| m.offset).collect::<Vec<_>>();
+        let first = client.stream_fetch(0, 10, 0).await.unwrap();
+        assert_eq!(offsets(&first), [0]);
+        assert!(first.gaps.is_empty());
+        let second = client.stream_fetch(1, 10, 0).await.unwrap();
+        assert_eq!(second.gaps[0].from..second.gaps[0].to, 1..2);
+        assert_eq!(second.gaps[0].reason, 4);
+        assert_eq!(offsets(&second), [2, 3]);
+        // An empty fetch would mean that there is nothing left to read.
+        let third = client.stream_fetch(1, 10, 0).await;
+        assert!(
+            matches!(third, Err(ClientError::BadResponse(_))),
+            "{third:?}"
+        );
+        drop(client);
         handle.join().unwrap();
     }
 

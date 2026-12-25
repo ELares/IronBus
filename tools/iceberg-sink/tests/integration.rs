@@ -10,6 +10,7 @@
 //!      has N+M contiguous offsets with NO duplicates, and that a third run with no new data writes
 //!      nothing.
 
+use std::io::{Seek, SeekFrom, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -23,7 +24,7 @@ use ironbus_proto::message::PubBody;
 struct Broker {
     child: Child,
     addr: String,
-    _data: tempfile::TempDir,
+    data: tempfile::TempDir,
 }
 
 impl Drop for Broker {
@@ -65,11 +66,7 @@ fn boot_broker(bin: &str) -> Broker {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    Broker {
-        child,
-        addr,
-        _data: data,
-    }
+    Broker { child, addr, data }
 }
 
 fn now_ms() -> u64 {
@@ -191,6 +188,40 @@ fn end_to_end_materialize_and_resume() {
     unique.dedup();
     assert_eq!(all.len(), unique.len(), "no duplicate offsets in the table");
     assert_eq!(all.len(), 17);
+}
+
+/// A message that goes bad on the broker's disk is reported and left out. Every other one gets into the
+/// table, even if the broker's report fills a whole window.
+#[test]
+fn a_damaged_message_is_all_the_table_lacks() {
+    let Ok(bin) = std::env::var("IRONBUS_BIN") else {
+        eprintln!("SKIP: IRONBUS_BIN not set");
+        return;
+    };
+    let broker = boot_broker(&bin);
+    produce(&broker.addr, 0, 10);
+    let segment = broker.data.path().join("seg-0000000000000000.log");
+    let content = std::fs::read(&segment).unwrap();
+    let at = content
+        .windows(7)
+        .position(|part| part == b"event-4")
+        .unwrap();
+    let mut file = std::fs::File::options().write(true).open(&segment).unwrap();
+    file.seek(SeekFrom::Start(at as u64)).unwrap();
+    file.write_all(b"E").unwrap();
+
+    for batch_max_records in [1, 3] {
+        let table_dir = tempfile::tempdir().unwrap();
+        let output = table_dir.path().join("damaged_table");
+        let output = output.to_str().unwrap();
+        let config = SinkConfig {
+            batch_max_records,
+            ..sink_config(&broker.addr, output)
+        };
+        let stats = run(&config).expect("sink run");
+        assert_eq!((stats.records_written, stats.records_lost), (9, 1));
+        assert_eq!(sorted_offsets(output), [0, 1, 2, 3, 5, 6, 7, 8, 9]);
+    }
 }
 
 /// End-to-end proof that compaction fires DURING a real sink run against a live broker, that the

@@ -69,8 +69,9 @@ bound** from #306: the operational counters (produced, delivered, acks,
 dead-lettered, reaped, …) cannot be replay-derived from the log, and so cannot the
 **consumer-truncation** counters `ironbus_truncations_total` /
 `ironbus_truncated_records_total` (a force-reap-driven, transient, consumer-cursor
-quantity that is not in the durable loss report) nor the consumer-truncation
-contribution to `ironbus_last_skip_offset`. For all of those a `kill -9` can still
+quantity that is not in the durable loss report), the **damage** counters
+`ironbus_damage_skips_total` / `ironbus_damage_skipped_records_total`, nor what
+truncations and damage contribute to `ironbus_last_skip_offset`. For all of those a `kill -9` can still
 lose the increments since the last cadence snapshot; that is the only viable design
 for a non-replay-derivable quantity. (`ironbus_truncated_records_total` is
 deliberately **not** reconciled against the recovery loss report: they are
@@ -97,6 +98,8 @@ snapshot already dominates the replay increments nothing).
 | `ironbus_segments_force_reaped_total` | A whole old sealed segment is **force-reaped** by the disk-full **drop-oldest** policy to make room for an over-cap `produce`, ignoring consumer safety. | **Drop-oldest**: the data-loss-bearing reclamation. May delete records a slow consumer has not consumed; that consumer then sees a one-time truncation. |
 | `ironbus_truncations_total` | A consumer's cursor had fallen **below the oldest retained record** (its data was force-reaped out from under it) and `poll` surfaces a one-time `Poll::Truncated`, resetting the cursor up to `earliest_retained`. One event per surfaced truncation (the same gap never re-counts). | **Skip**: a live consumer loses the span `[old_cursor, earliest_retained)`. Counted the moment it is surfaced so the skip is never silent. The consumer-side complement of `segments_force_reaped`. |
 | `ironbus_truncated_records_total` | The sum of the skipped record span over every `Poll::Truncated`. | The **record count** lost to truncations (the span of `ironbus_truncations_total`). A **consumer-truncation** quantity, not in the durable loss report, so it keeps #306's snapshot-only lower bound and is **not** replay-reconciled (#307). |
+| `ironbus_damage_skips_total` | The next messages for a consumer group are **damaged on disk** (their records fail their checksums), so the group is moved past them and its consumer is told. A streaming consumer that reads the same place again is told, and counted, again. | **Skip**: these messages are lost. The broker's log says where (see [Logs](#logs)). |
+| `ironbus_damage_skipped_records_total` | The sum of the skipped record span over every such skip. | The **record count** behind `ironbus_damage_skips_total`. Several groups that pass the same damage each count it. |
 | `ironbus_counter_checkpoint_repair_total` | A reconciliation on open raised a **recovery-loss** value (`ironbus_records_skipped`, `ironbus_bytes_skipped`, or the recovery-head component of `ironbus_last_skip_offset`) above its durable snapshot, because the **checkpoint-plus-replay** lower bound (`max(snapshot, durable log / loss report)`) implied a higher value than the cadence snapshot alone (#307). Zero when the snapshot already dominated the replay (the clean-shutdown case). | **Lower-bound recovery**: the signal that a hard crash (`kill -9`) lost post-snapshot recovery-loss increments and reconciliation restored them from the durable log, so the counter never silently resumes lower than before the crash. |
 | `ironbus_consumer_labels_dropped_total` | A new consumer is refused a distinct `ironbus_consumer_lag_records{consumer}` series because the **1024-series cardinality cap** was reached; its lag is folded into `{consumer="__overflow__"}` instead (#97). | **Cardinality shed**: the registry refuses an unbounded number of distinct consumer labels (which would OOM the very node metrics protect), but the dropped label and its lag are never silent. An operator's cardinality-pressure signal. |
 | `ironbus_dedup_hits_total` | An opt-in dedup `produce` carried a `msg_id` already seen within the producer's bounded window, so the broker returned the **original** offset (`PubAckDuplicate`, `duplicate = true`, `rc = 0`) and appended **no** second copy (#33). | **Dedup hit (benign)**: the effectively-once window absorbed a producer's retry rather than double-storing it. A non-zero rate means idempotent retries are being deduplicated, never an error. |
@@ -252,8 +255,9 @@ recovery landed on, i.e. an **upper bound** on the highest skipped offset, not t
 exact last skip offset (recovery truncates to the last intact record, and any loss
 reached up to that head). On open it is raised to `max(checkpoint, replay)`, so its
 recovery-derived contribution is reconciled across a restart; its runtime
-consumer-truncation contribution (raised to `earliest_retained` on a below-earliest
-truncation) is not replay-derivable and keeps only the #306 snapshot lower bound.
+contributions (raised to `earliest_retained` on a below-earliest truncation, and to
+the end of the damage when a group is moved past damaged messages) are not
+replay-derivable and keep only the #306 snapshot lower bound.
 
 The fsync latency histogram is `ironbus_fsync_seconds` (cumulative `le` buckets,
 plus `_sum` and `_count`): the produce-time durability-barrier latency. A latency
@@ -835,12 +839,14 @@ These events go with the metrics above and say where and why. The names are the 
 | `recovery dropped an unfinished write` | info | `log`, `segment`, `reason`, `bytes` | Normal after a crash or a power loss. |
 | `deleted the oldest messages to make room, whether or not they were read` | warn | `oldest_kept`, `held_back` | `--disk-full-policy drop-oldest` at its size limit. |
 | `messages were deleted before a consumer group read them` | warn | `stream`, `group`, `skipped`, `held_back` | The group was told, and continues with the oldest message kept. Not logged for a group that has never acknowledged anything, because it looks like a new one. |
+| `found damaged records` | error | `log`, `segment`, `reason`, `first_offset`, `last_offset`, `records`, `bytes` | Found while reading. The messages are lost. Written once per damaged place each time the broker runs. |
+| `a consumer group was moved past damaged messages` | warn | `stream`, `group`, `first_offset`, `skipped`, `held_back` | The group was told, and continues behind the damage. |
+| `reading messages failed` | warn | `stream`, `group`, `reason`, `held_back` | A fetch failed, for example because of a disk error. Nothing was skipped; the next fetch tries again. |
 | `refusing new messages` | warn | `stream`, `reason`, `held_back` | The size limit or the daily write budget is reached, or the disk refuses a write. |
 
 `log` is the directory of the log concerned; `stream` is empty for the default stream. An event
 that could repeat with every message is written at most once in 10 seconds, over all streams, groups
-and reasons. `held_back` counts the events left out since the last line, not messages. Damage that is found later, while reading, only shows in the
-metrics so far (#1074).
+and reasons. `held_back` counts the events left out since the last line, not messages.
 
 A panic writes one JSON line at every log level, `off` included (#1080).
 

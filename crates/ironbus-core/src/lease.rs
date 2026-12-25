@@ -416,6 +416,18 @@ impl LeaseTable {
         }
     }
 
+    /// Forgets the lease and the attempt count of `offset`, whose message can no longer be delivered to
+    /// anyone. Changes nothing and returns `false` while a consumer still holds the message, or while it
+    /// waits out the delay of a nack.
+    pub fn forget(&mut self, offset: Offset, now: u64) -> bool {
+        if !self.is_claimable(offset, now) {
+            return false;
+        }
+        self.leases.remove(&offset.get());
+        self.carried.remove(&offset.get());
+        true
+    }
+
     /// Extends the lease named by `token` by one visibility window from `now`, clamped to
     /// the hard cap from the attempt start. A stale token is fenced; a lease already at
     /// its cap returns [`ExtendOutcome::CapReached`].
@@ -971,6 +983,24 @@ mod tests {
         assert_eq!(t.ack(&original), AckOutcome::Fenced);
         // B's current token acks for real.
         assert_eq!(t.ack(&token(redelivered)), AckOutcome::Acked);
+    }
+
+    #[test]
+    fn forget_drops_everything_about_an_offset_nobody_holds() {
+        let mut t = LeaseTable::new(cfg());
+        t.resume_attempts([(1, 4), (2, 4)]);
+        assert!(matches!(t.claim(off(1), 0), Claim::Granted { .. }));
+        // Held, so its consumer can still ack it.
+        assert!(!t.forget(off(1), 29));
+        assert_eq!(t.all_attempt_counts(), [(1, 5), (2, 4)]);
+        // Its lease has run out.
+        assert!(t.forget(off(1), 30));
+        // Delivered before a restart, not since.
+        assert!(t.forget(off(2), 30));
+        // Never delivered.
+        assert!(t.forget(off(3), 30));
+        assert_eq!(t.all_attempt_counts(), []);
+        assert_eq!(t.in_flight(), 0);
     }
 
     #[test]

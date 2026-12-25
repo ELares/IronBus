@@ -1,0 +1,849 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Messages that go bad on the disk while the broker runs. Nobody can receive them any more. A consumer
+//! group is moved past them, and its consumer is told which ones it misses. Every other message still
+//! arrives, whichever way it is consumed.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ironbus_core::clock::ManualClock;
+use ironbus_core::codec;
+use ironbus_core::delivery::DeliveryConfig;
+use ironbus_core::keyshared::{KeyOrdering, MemberId};
+use ironbus_core::lease::{LeaseConfig, LeaseToken};
+use ironbus_core::partition::{partition_for_key, PartitionCount};
+use ironbus_core::types::{Offset, RecordFlags};
+use ironbus_server::engine::{
+    AckResult, DamageGap, DiskFullPolicy, DurabilityLevel, Engine, EngineConfig, EngineError, Poll,
+};
+use ironbus_storage::compaction::CompactionConfig;
+use ironbus_storage::fault::FaultFs;
+use ironbus_storage::fs::{Filesystem, InMemoryFs};
+use ironbus_storage::io::RandomAccessFile;
+use ironbus_storage::log::{Append, LogConfig};
+use ironbus_storage::shared_wal::StorageMode;
+use ironbus_storage::sim::SplitMix64;
+
+/// How long a consumer may hold a message.
+const VISIBILITY_NANOS: u64 = 1_000;
+/// The stream and the group that the tests use where they need a name.
+const STREAM: &str = "orders";
+const GROUP: &str = "workers";
+/// The lanes of a priority stream have offsets of their own, with the lane in the highest byte. These
+/// tests do the same with partitions.
+const LANE_SHIFT: u32 = 56;
+
+/// The ways to consume messages one by one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Default,
+    DefaultByKey,
+    DefaultFiltered,
+    Named,
+    NamedByKey,
+    NamedFiltered,
+    Shared,
+    SharedByKey,
+    Partition,
+    Priority,
+}
+
+const ROUTES: [Route; 10] = [
+    Route::Default,
+    Route::DefaultByKey,
+    Route::DefaultFiltered,
+    Route::Named,
+    Route::NamedByKey,
+    Route::NamedFiltered,
+    Route::Shared,
+    Route::SharedByKey,
+    Route::Partition,
+    Route::Priority,
+];
+
+fn config(storage_mode: StorageMode) -> EngineConfig {
+    EngineConfig {
+        min_splice_bytes: 0,
+        consume_longpoll_ms: 0,
+        storage_mode,
+        log: LogConfig {
+            max_segment_bytes: 600,
+            max_total_bytes: 0,
+            ..LogConfig::default()
+        },
+        lease: LeaseConfig {
+            visibility_nanos: VISIBILITY_NANOS,
+            hard_cap_nanos: u64::MAX,
+        },
+        delivery: DeliveryConfig::new(1_000, false, vec![]).unwrap(),
+        max_in_flight: 16,
+        consumer_credit: 64,
+        consumer_credit_bytes: 0,
+        checkpoint_interval: 1024,
+        max_acked_ahead_runs: 1024,
+        max_retained_bytes: 0,
+        max_age_ms: 0,
+        max_messages: 0,
+        disk_full_policy: DiskFullPolicy::DropNew,
+        max_groups: 1024,
+        max_streams: 0,
+        max_open_streams: 0,
+        max_metric_streams: 1024,
+        group_idle_evict_ms: 0,
+        ram_ceiling_bytes: 0,
+        dedup: ironbus_core::dedup::DedupConfig::default(),
+        durability_level: DurabilityLevel::Sync,
+        flush_interval_ms: 0,
+        flush_max_bytes: 0,
+        codel_target_ms: 0,
+        codel_interval_ms: 0,
+        retry_budget_ratio_per_million: 0,
+        retry_budget_window_ms: 0,
+        fire_and_forget_msg_rate: 0,
+        fire_and_forget_byte_rate: 0,
+        fire_and_forget_refill_ms: 0,
+        egress_limit: 0,
+        wal_fsync_headroom_bytes: 0,
+        sync_max_dirty_bytes: 0,
+        compression: ironbus_core::compress::Codec::None,
+        default_message_ttl_ms: 0,
+        max_delay_ms: 0,
+        dead_letter_exchange: None,
+        dead_letter_expired: false,
+    }
+}
+
+fn payload(number: u64) -> Vec<u8> {
+    let mut payload = format!("message {number};").into_bytes();
+    payload.resize(
+        payload.len() + usize::try_from(number * 7 % 60).unwrap(),
+        b'.',
+    );
+    payload
+}
+
+fn key(number: u64) -> [u8; 1] {
+    [b'a' + u8::try_from(number * number % 5).unwrap()]
+}
+
+/// Whether the filter of the filtered routes lets a message through.
+fn wanted(number: u64) -> bool {
+    number * number % 7 < 4
+}
+
+/// The files with messages, wherever they are on the disk.
+fn segments(disk: &InMemoryFs) -> Vec<<InMemoryFs as Filesystem>::File> {
+    let mut found = Vec::new();
+    for name in disk.list().unwrap() {
+        if name.starts_with("seg-") {
+            found.push(disk.open(&name).unwrap());
+        }
+    }
+    for name in disk.list_subdirs().unwrap() {
+        found.extend(segments(&disk.subdir(&name).unwrap()));
+    }
+    found
+}
+
+/// Flips a bit of the byte that lies `at` bytes behind the start of `text` on the disk.
+fn flip(disk: &InMemoryFs, text: &[u8], at: i64, bit: u64) {
+    for file in segments(disk) {
+        let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        if let Some(start) = bytes.windows(text.len()).position(|part| part == text) {
+            let at = usize::try_from(i64::try_from(start).unwrap() + at).unwrap();
+            let flipped = [bytes[at] ^ (1 << bit)];
+            file.write_all_at(&flipped, at as u64).unwrap();
+            return;
+        }
+    }
+    panic!("{:?} is not on the disk", String::from_utf8_lossy(text));
+}
+
+/// What became of a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    Waiting,
+    Acked,
+    /// The group's filter does not let it through.
+    Filtered,
+    /// The consumer was told that it is lost.
+    Lost,
+}
+
+/// A broker, its disk, and the messages of the stream under test.
+struct Broker<F: Filesystem> {
+    engine: Engine<F, ManualClock>,
+    disk: InMemoryFs,
+    route: Route,
+    now: u64,
+    /// By offset: which message it is and what became of it.
+    messages: BTreeMap<u64, (u64, Fate)>,
+    damaged: BTreeSet<u64>,
+}
+
+impl Broker<InMemoryFs> {
+    fn new(route: Route) -> Broker<InMemoryFs> {
+        let disk = InMemoryFs::new();
+        Broker::on(disk.clone(), disk, route)
+    }
+}
+
+impl<F: Filesystem + Clone> Broker<F> {
+    fn on(fs: F, disk: InMemoryFs, route: Route) -> Broker<F> {
+        let mode = match route {
+            Route::Shared | Route::SharedByKey => StorageMode::SharedWal,
+            _ => StorageMode::PerStreamLogs,
+        };
+        let mut engine = Engine::open(fs, ManualClock::new(), config(mode)).unwrap();
+        let by_key = KeyOrdering::KeyShared;
+        let members = (0..3).map(MemberId::new);
+        match route {
+            Route::Default => {}
+            Route::DefaultByKey => {
+                engine.set_key_ordering_in(GROUP, by_key).unwrap();
+                for member in members {
+                    engine.join_member_in(GROUP, member);
+                }
+            }
+            Route::DefaultFiltered => {
+                engine.set_subject_filter_in(GROUP, Some("keep.*")).unwrap();
+            }
+            Route::Named | Route::Shared => {
+                engine.declare_stream(STREAM).unwrap();
+            }
+            Route::NamedByKey | Route::SharedByKey => {
+                engine.declare_stream(STREAM).unwrap();
+                engine
+                    .set_key_ordering_in_stream(STREAM, GROUP, by_key)
+                    .unwrap();
+                for member in members {
+                    engine.join_member_in_stream(STREAM, GROUP, member);
+                }
+            }
+            Route::NamedFiltered => {
+                engine.declare_stream(STREAM).unwrap();
+                engine
+                    .set_subject_filter_in_stream(STREAM, GROUP, Some("keep.*"))
+                    .unwrap();
+            }
+            Route::Partition => {
+                engine.declare_partitioned_stream(STREAM, 2).unwrap();
+            }
+            Route::Priority => {
+                engine.declare_priority_stream(STREAM, 2).unwrap();
+            }
+        }
+        Broker {
+            engine,
+            disk,
+            route,
+            now: 0,
+            messages: BTreeMap::new(),
+            damaged: BTreeSet::new(),
+        }
+    }
+
+    fn produce(&mut self) {
+        let number = self.messages.len() as u64;
+        let (key, payload) = (key(number), payload(number));
+        let message = Append {
+            timestamp_ms: number,
+            flags: RecordFlags::EMPTY,
+            key: &key,
+            headers: b"",
+            payload: &payload,
+        };
+        let subject: &[u8] = if wanted(number) {
+            b"keep.it"
+        } else {
+            b"drop.it"
+        };
+        let lane = match self.route {
+            Route::Priority => number % 3 % 2,
+            Route::Partition => {
+                let partition = partition_for_key(&key, PartitionCount::new(2).unwrap());
+                u64::from(partition.get())
+            }
+            _ => 0,
+        };
+        let engine = &mut self.engine;
+        match self.route {
+            Route::Default | Route::DefaultByKey => engine.produce(&message),
+            Route::DefaultFiltered => engine.produce_with_subject(&message, subject),
+            Route::NamedFiltered => {
+                engine.produce_in_stream_with_subject(STREAM, &message, subject)
+            }
+            Route::Named | Route::NamedByKey | Route::Partition => {
+                engine.produce_in_stream(STREAM, &message)
+            }
+            Route::Shared | Route::SharedByKey => {
+                // The messages of another stream lie in between.
+                let other = Append {
+                    payload: b"noise",
+                    ..message
+                };
+                engine.produce_in_stream("other", &other).unwrap();
+                engine.produce_in_stream(STREAM, &message)
+            }
+            Route::Priority => {
+                let priority = u8::try_from(lane).unwrap();
+                engine.produce_in_stream_prioritized(STREAM, &message, priority)
+            }
+        }
+        .unwrap();
+        let in_lane = |offset: &&u64| *offset >> LANE_SHIFT == lane;
+        let offset = self.messages.keys().filter(in_lane).count() as u64;
+        self.messages
+            .insert(lane << LANE_SHIFT | offset, (number, Fate::Waiting));
+    }
+
+    /// Damages the body of the message at `offset`, unless that has happened already.
+    fn damage(&mut self, offset: u64, bit: u64) {
+        if self.damaged.insert(offset) {
+            flip(&self.disk, &payload(self.messages[&offset].0), 3, bit);
+        }
+    }
+
+    /// Asks for a message as one of three consumers.
+    fn poll(&mut self, consumer: u32) -> Result<Poll, EngineError> {
+        let (engine, now) = (&mut self.engine, self.now);
+        let member = MemberId::new(u64::from(consumer));
+        match self.route {
+            Route::Default | Route::DefaultFiltered => engine.poll_in(GROUP, now),
+            Route::DefaultByKey => engine.poll_in_member(GROUP, member, now),
+            Route::Named | Route::NamedFiltered | Route::Shared => {
+                engine.poll_in_stream(STREAM, GROUP, now)
+            }
+            Route::NamedByKey | Route::SharedByKey => {
+                engine.poll_in_stream_member(STREAM, GROUP, member, now)
+            }
+            Route::Priority => engine.poll_priority(STREAM, GROUP, now),
+            Route::Partition => {
+                let partition = consumer % 2;
+                let tag =
+                    |offset: Offset| Offset::new(u64::from(partition) << LANE_SHIFT | offset.get());
+                let mut polled = engine.poll_partition(STREAM, partition, GROUP, now)?;
+                match &mut polled {
+                    Poll::Message(delivery) => {
+                        delivery.offset = tag(delivery.offset);
+                        delivery.token.offset = delivery.offset;
+                    }
+                    Poll::Damaged(gap) => (gap.from, gap.to) = (tag(gap.from), tag(gap.to)),
+                    _ => {}
+                }
+                Ok(polled)
+            }
+        }
+    }
+
+    fn ack(&mut self, token: &LeaseToken) -> AckResult {
+        let engine = &mut self.engine;
+        match self.route {
+            Route::Default | Route::DefaultByKey | Route::DefaultFiltered => {
+                engine.ack_in(GROUP, token)
+            }
+            Route::Priority => engine.ack_priority(STREAM, GROUP, token),
+            Route::Partition => {
+                let partition = u32::try_from(token.offset.get() >> LANE_SHIFT).unwrap();
+                let offset = Offset::new(token.offset.get() & ((1 << LANE_SHIFT) - 1));
+                let token = LeaseToken { offset, ..*token };
+                engine.ack_partition(STREAM, partition, GROUP, &token)
+            }
+            _ => engine.ack_in_stream(STREAM, GROUP, token),
+        }
+    }
+
+    fn settle(&mut self, offset: u64, fate: Fate) {
+        let message = self.messages.get_mut(&offset).unwrap();
+        assert_eq!(message.1, Fate::Waiting, "{offset} was settled before");
+        message.1 = fate;
+    }
+
+    /// Notes what a poll says about the messages, and checks it. Returns the token of a delivered one.
+    fn note(&mut self, polled: Poll) -> Option<LeaseToken> {
+        match polled {
+            Poll::Message(delivery) => {
+                let (number, fate) = self.messages[&delivery.offset.get()];
+                assert_eq!(fate, Fate::Waiting, "message {number} came again");
+                assert_eq!(delivery.record.payload, payload(number));
+                assert_eq!(delivery.record.key, key(number)[..]);
+                return Some(delivery.token);
+            }
+            Poll::Damaged(gap) => {
+                assert!(gap.from < gap.to, "{gap:?}");
+                for offset in gap.from.get()..gap.to.get() {
+                    assert!(self.damaged.contains(&offset), "{offset} is intact");
+                    self.settle(offset, Fate::Lost);
+                }
+            }
+            Poll::Filtered { from, to } => {
+                assert!(from < to);
+                for offset in from.get()..to.get() {
+                    assert!(!wanted(self.messages[&offset].0), "{offset} was wanted");
+                    self.settle(offset, Fate::Filtered);
+                }
+            }
+            Poll::Idle => {}
+            other => panic!("unexpected: {other:?}"),
+        }
+        None
+    }
+
+    /// Consumes everything that is left.
+    fn drain(&mut self) {
+        let mut consumer = 0;
+        while consumer < 3 {
+            let polled = self.poll(consumer).unwrap();
+            if matches!(polled, Poll::Idle) {
+                consumer += 1;
+                continue;
+            }
+            consumer = 0;
+            if let Some(token) = self.note(polled) {
+                assert_eq!(self.ack(&token), AckResult::Acked);
+                self.settle(token.offset.get(), Fate::Acked);
+            }
+        }
+    }
+
+    fn with_fate(&self, fate: Fate) -> Vec<u64> {
+        let found = self
+            .messages
+            .iter()
+            .filter(|(_, message)| message.1 == fate);
+        found.map(|(&offset, _)| offset).collect()
+    }
+}
+
+#[test]
+fn every_message_arrives_or_is_reported_as_lost() {
+    for route in ROUTES {
+        for seed in 0..60 {
+            let mut random = SplitMix64::new(seed);
+            let mut broker = Broker::new(route);
+            let mut held = Vec::new();
+            for _ in 0..150 {
+                match random.below(12) {
+                    0..=3 => broker.produce(),
+                    4 if !broker.messages.is_empty() => {
+                        let at = random.below(broker.messages.len() as u64);
+                        let mut offsets = broker.messages.keys().copied();
+                        let offset = offsets.nth(usize::try_from(at).unwrap()).unwrap();
+                        broker.damage(offset, random.below(8));
+                    }
+                    5..=8 => {
+                        let consumer = u32::try_from(random.below(3)).unwrap();
+                        let polled = broker.poll(consumer).unwrap();
+                        held.extend(broker.note(polled));
+                    }
+                    9..=10 if !held.is_empty() => {
+                        let at = random.below(held.len() as u64);
+                        let token = held.swap_remove(usize::try_from(at).unwrap());
+                        assert_eq!(broker.ack(&token), AckResult::Acked);
+                        broker.settle(token.offset.get(), Fate::Acked);
+                    }
+                    11 if random.below(4) == 0 => {
+                        // A message that is found behind filtered ones is leased at once, and delivered
+                        // by the next poll.
+                        loop {
+                            let polled = broker.poll(0).unwrap();
+                            let more = matches!(polled, Poll::Filtered { .. });
+                            broker.note(polled);
+                            if !more {
+                                break;
+                            }
+                        }
+                        // The consumers are gone. What they held is delivered again.
+                        held.clear();
+                        broker.now += 2 * VISIBILITY_NANOS;
+                    }
+                    _ => {}
+                }
+            }
+            broker.now += 2 * VISIBILITY_NANOS;
+            broker.drain();
+            let waiting = broker.with_fate(Fate::Waiting);
+            assert!(waiting.is_empty(), "{route:?}, seed {seed}: {waiting:?}");
+            let lost = broker.with_fate(Fate::Lost).len() as u64;
+            assert_eq!(broker.engine.counters().damage_skipped_records, lost);
+        }
+    }
+}
+
+#[test]
+fn a_damaged_message_costs_nothing_but_itself() {
+    for route in ROUTES {
+        // One bit in the header, just before the body, in the body, and twice in the trailer.
+        for (at, bit) in [(-37, 0), (-2, 6), (4, 3), (67, 1), (73, 7)] {
+            let mut broker = Broker::new(route);
+            for _ in 0..40 {
+                broker.produce();
+            }
+            let mut messages = broker.messages.iter();
+            let (&offset, _) = messages.find(|(_, message)| message.0 == 8).unwrap();
+            broker.damaged.insert(offset);
+            flip(&broker.disk, &payload(8), at, bit);
+            broker.drain();
+            assert_eq!(broker.with_fate(Fate::Lost), [offset], "{route:?} {at}");
+            assert!(broker.with_fate(Fate::Waiting).is_empty());
+            assert_eq!(broker.engine.counters().damage_skips, 1);
+        }
+    }
+}
+
+#[test]
+fn a_notice_covers_no_message_that_a_consumer_got() {
+    for route in [Route::Default, Route::Named, Route::Shared] {
+        let mut broker = Broker::new(route);
+        for _ in 0..10 {
+            broker.produce();
+        }
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let polled = broker.poll(0).unwrap();
+            held.extend(broker.note(polled));
+        }
+        for offset in 0..8 {
+            broker.damage(offset, 0);
+        }
+        // The consumer got 0 to 4 before they were damaged. It finishes 2, and lets go of the rest.
+        assert_eq!(broker.ack(&held[2]), AckResult::Acked);
+        broker.now += 2 * VISIBILITY_NANOS;
+        let mut lost = Vec::new();
+        for _ in 0..10 {
+            let Poll::Damaged(gap) = broker.poll(0).unwrap() else {
+                break;
+            };
+            lost.extend(gap.from.get()..gap.to.get());
+            // The size of the whole run is known, but not that of a part. In a shared WAL every message is
+            // a run of its own.
+            assert_eq!(gap.bytes > 0, matches!(route, Route::Shared), "{gap:?}");
+        }
+        assert_eq!(lost, [0, 1, 3, 4, 5, 6, 7], "{route:?}");
+    }
+}
+
+#[test]
+fn a_lost_message_does_not_hold_up_the_others_with_its_key() {
+    for route in [Route::DefaultByKey, Route::NamedByKey, Route::SharedByKey] {
+        let mut broker = Broker::new(route);
+        for _ in 0..5 {
+            broker.produce();
+        }
+        // What the consumers get if they finish nothing. Only one message of a key is out at a time.
+        let hold = |broker: &mut Broker<InMemoryFs>| {
+            let mut held = Vec::new();
+            for consumer in 0..3 {
+                for _ in 0..10 {
+                    let polled = broker.poll(consumer).unwrap();
+                    held.extend(broker.note(polled).map(|token| token.offset.get()));
+                }
+            }
+            held.sort_unstable();
+            held
+        };
+        assert_eq!((key(1), key(2)), (key(4), key(3)));
+        assert_eq!(hold(&mut broker), [0, 1, 2], "{route:?}");
+        broker.damage(1, 0);
+        broker.now += 2 * VISIBILITY_NANOS;
+        assert_eq!(hold(&mut broker), [0, 2, 4], "{route:?}");
+        assert_eq!(broker.with_fate(Fate::Lost), [1]);
+    }
+}
+
+/// Compaction removes a message once a later one has the same key. Nobody misses those.
+#[test]
+fn messages_that_compaction_removed_do_not_count_as_damaged() {
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Got {
+        Message(u64),
+        Removed(u64, u64),
+        Damaged(u64, u64),
+    }
+    for route in [
+        Route::Default,
+        Route::DefaultByKey,
+        Route::Named,
+        Route::NamedByKey,
+    ] {
+        let named = matches!(route, Route::Named | Route::NamedByKey);
+        let stream = if named { STREAM } else { "" };
+        let fetch = |broker: &mut Broker<InMemoryFs>, start| {
+            let (engine, member) = (&mut broker.engine, MemberId::new(9));
+            engine
+                .stream_fetch_in_stream(stream, "reader", member, Offset::new(start), 1_000, None)
+                .unwrap()
+        };
+        let compacted = || {
+            let mut broker = Broker::new(route);
+            let engine = &mut broker.engine;
+            engine.set_compaction_config(CompactionConfig::enabled());
+            engine
+                .set_streaming_in_stream(stream, "reader", true)
+                .unwrap();
+            for _ in 0..60 {
+                broker.produce();
+            }
+            // The places of the messages in a compacted segment are noted when it is first read.
+            assert!(fetch(&mut broker, 0).records.len() < 50, "{route:?}");
+            broker
+        };
+        let consume = |broker: &mut Broker<InMemoryFs>| {
+            let mut got = Vec::new();
+            let mut consumer = 0;
+            while consumer < 3 {
+                got.push(match broker.poll(consumer).unwrap() {
+                    Poll::Idle => {
+                        consumer += 1;
+                        continue;
+                    }
+                    Poll::Message(delivery) => {
+                        assert_eq!(broker.ack(&delivery.token), AckResult::Acked);
+                        Got::Message(delivery.offset.get())
+                    }
+                    Poll::Compacted { from, to } => Got::Removed(from.get(), to.get()),
+                    Poll::Damaged(gap) => Got::Damaged(gap.from.get(), gap.to.get()),
+                    other => panic!("unexpected: {other:?}"),
+                });
+                consumer = 0;
+            }
+            got.sort();
+            got
+        };
+        let intact = consume(&mut compacted());
+        let mut holes = 0;
+        for got in &intact {
+            let Got::Removed(start, behind) = *got else {
+                continue;
+            };
+            holes += 1;
+            let mut broker = compacted();
+            broker.damage(behind, 0);
+            let gap = fetch(&mut broker, start).gap.unwrap();
+            assert_eq!((gap.from.get(), gap.to.get()), (behind, behind + 1));
+            assert!(gap.bytes > 0);
+            let mut expected = intact.clone();
+            let message = expected
+                .iter_mut()
+                .find(|got| **got == Got::Message(behind));
+            *message.unwrap() = Got::Damaged(behind, behind + 1);
+            expected.sort();
+            assert_eq!(consume(&mut broker), expected, "{route:?}");
+            assert_eq!(broker.engine.counters().damage_skipped_records, 2);
+        }
+        assert!(holes > 1, "{route:?}: {intact:?}");
+    }
+}
+
+#[test]
+fn a_message_that_a_consumer_still_holds_is_reported_once_it_lets_go() {
+    let mut broker = Broker::new(Route::Default);
+    for _ in 0..6 {
+        broker.produce();
+    }
+    let polled = broker.poll(0).unwrap();
+    let first = broker.note(polled).unwrap();
+    broker.now += VISIBILITY_NANOS / 2;
+    let polled = broker.poll(0).unwrap();
+    broker.note(polled).unwrap();
+    for offset in 0..4 {
+        broker.damage(offset, 0);
+    }
+    // The first message is free again, and the second one is not.
+    broker.now += VISIBILITY_NANOS / 2 + 1;
+    let mut lost = || match broker.poll(0).unwrap() {
+        Poll::Damaged(DamageGap { from, to, .. }) => (from.get(), to.get()),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(lost(), (0, 1));
+    assert_eq!(lost(), (2, 4));
+    broker.now += VISIBILITY_NANOS;
+    let mut lost = || match broker.poll(0).unwrap() {
+        Poll::Damaged(DamageGap { from, to, .. }) => (from.get(), to.get()),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(lost(), (1, 2));
+    // Too late: the consumer was told that this one is lost.
+    assert_eq!(broker.ack(&first), AckResult::Fenced);
+}
+
+#[test]
+fn a_failing_disk_is_not_taken_for_damage() {
+    for route in ROUTES {
+        let disk = InMemoryFs::new();
+        let (fs, faults) = FaultFs::new(disk.clone());
+        let mut broker = Broker::on(fs, disk, route);
+        for _ in 0..12 {
+            broker.produce();
+        }
+        faults.set_fail_read(true);
+        for consumer in 0..3 {
+            let failed = broker.poll(consumer);
+            assert!(
+                matches!(failed, Err(EngineError::Storage(_))),
+                "{route:?}: {failed:?}"
+            );
+            broker.now += 2 * VISIBILITY_NANOS;
+        }
+        faults.set_fail_read(false);
+        broker.drain();
+        assert!(broker.with_fate(Fate::Lost).is_empty(), "{route:?}");
+        assert!(broker.with_fate(Fate::Waiting).is_empty(), "{route:?}");
+        assert_eq!(broker.engine.counters().damage_skips, 0);
+    }
+}
+
+/// The ways to read a stream from an offset on.
+#[derive(Clone, Copy, Debug)]
+enum Fetch {
+    Records,
+    Raw,
+}
+
+fn streaming_broker(stream: &str) -> (Engine<InMemoryFs, ManualClock>, InMemoryFs) {
+    let disk = InMemoryFs::new();
+    let config = config(StorageMode::PerStreamLogs);
+    let mut engine = Engine::open(disk.clone(), ManualClock::new(), config).unwrap();
+    if !stream.is_empty() {
+        engine.declare_stream(stream).unwrap();
+    }
+    engine.set_streaming_in_stream(stream, GROUP, true).unwrap();
+    (engine, disk)
+}
+
+fn produce(engine: &mut Engine<InMemoryFs, ManualClock>, stream: &str, number: u64) {
+    let message = Append {
+        timestamp_ms: number,
+        flags: RecordFlags::EMPTY,
+        key: b"",
+        headers: b"",
+        payload: &payload(number),
+    };
+    engine.produce_in_stream(stream, &message).unwrap();
+}
+
+/// Fetches from `start` on, checks what comes back, and returns the notice, how many messages followed it,
+/// and where to go on.
+fn fetch(
+    engine: &mut Engine<InMemoryFs, ManualClock>,
+    how: Fetch,
+    stream: &str,
+    start: u64,
+    max_records: usize,
+    max_bytes: Option<usize>,
+) -> (Option<DamageGap>, usize, u64) {
+    let (member, from) = (MemberId::new(1), Offset::new(start));
+    let mut messages = Vec::new();
+    let (gap, tail, mut next) = match how {
+        Fetch::Records => {
+            let batch = engine
+                .stream_fetch_in_stream(stream, GROUP, member, from, max_records, max_bytes)
+                .unwrap();
+            (batch.gap, batch.records, batch.next_offset.get())
+        }
+        Fetch::Raw => {
+            let mut batch = engine
+                .stream_fetch_raw_in_stream(stream, GROUP, member, from, max_records, max_bytes)
+                .unwrap();
+            let mut next = batch.next_offset.get();
+            let mut offset = batch.raw.first_offset.get();
+            let mut rest = &batch.raw.bytes[..];
+            while !rest.is_empty() {
+                // The client checks the bodies of a raw run. It takes what comes before the damage, and
+                // asks again from there.
+                let Ok((record, len)) = codec::decode(rest) else {
+                    assert!(!messages.is_empty(), "the run starts with a damaged record");
+                    batch.tail.clear();
+                    next = offset;
+                    break;
+                };
+                messages.push((offset, record.payload.to_vec()));
+                offset += 1;
+                rest = &rest[len..];
+            }
+            (batch.gap, batch.tail, next)
+        }
+    };
+    messages.extend(
+        tail.into_iter()
+            .map(|r| (r.offset.get(), r.payload.to_vec())),
+    );
+    if let Some(gap) = gap {
+        assert_eq!(gap.from.get(), start);
+    }
+    // A client counts the notice like a message, and takes no more than it asked for.
+    assert!(messages.len() + usize::from(gap.is_some()) <= max_records);
+    let mut expected = gap.map_or(start, |gap| gap.to.get());
+    for (offset, bytes) in &messages {
+        assert_eq!(*offset, expected, "an offset was skipped or repeated");
+        assert_eq!(*bytes, payload(expected));
+        expected += 1;
+    }
+    assert_eq!(next, expected);
+    next = expected;
+    (gap, messages.len(), next)
+}
+
+#[test]
+fn a_streaming_consumer_gets_every_message_or_a_notice() {
+    for stream in ["", STREAM] {
+        for how in [Fetch::Records, Fetch::Raw] {
+            for seed in 0..60 {
+                let mut random = SplitMix64::new(seed);
+                let (mut engine, disk) = streaming_broker(stream);
+                let (mut written, mut next) = (0, 0);
+                let mut damaged = BTreeSet::new();
+                while written < 60 || next < written {
+                    if written < 60 && random.below(2) == 0 {
+                        produce(&mut engine, stream, written);
+                        written += 1;
+                        continue;
+                    }
+                    if written > 0 && random.below(5) == 0 {
+                        let number = random.below(written);
+                        if damaged.insert(number) {
+                            flip(&disk, &payload(number), 3, random.below(8));
+                        }
+                    }
+                    let max_records = 1 + usize::try_from(random.below(8)).unwrap();
+                    let max_bytes = (random.below(3) == 0).then_some(300);
+                    let (gap, _, after) =
+                        fetch(&mut engine, how, stream, next, max_records, max_bytes);
+                    assert!(after > next || next == written, "stuck at {next}");
+                    for number in gap.map_or(0..0, |gap| gap.from.get()..gap.to.get()) {
+                        assert!(damaged.contains(&number), "{number} is intact");
+                    }
+                    next = after;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_notice_takes_the_place_of_a_message() {
+    for how in [Fetch::Records, Fetch::Raw] {
+        let (mut engine, disk) = streaming_broker("");
+        for number in 0..30 {
+            produce(&mut engine, "", number);
+        }
+        flip(&disk, &payload(4), 3, 0);
+        let gap = DamageGap {
+            from: Offset::new(4),
+            to: Offset::new(5),
+            // Its header, payload and trailer.
+            bytes: 36 + payload(4).len() as u64 + 8,
+        };
+        let mut fetch = |start, max| fetch(&mut engine, how, "", start, max, None);
+        // Nothing asked for, nothing said.
+        assert_eq!(fetch(4, 0), (None, 0, 4));
+        assert_eq!(fetch(4, 1), (Some(gap), 0, 5));
+        assert_eq!(fetch(4, 3), (Some(gap), 2, 7));
+        // Damage further on ends the batch, and the next one starts with it.
+        assert_eq!(fetch(2, 10), (None, 2, 4));
+        // Two notices, and four messages. A raw batch also counts those that its client does not take.
+        let counters = engine.counters();
+        assert_eq!(counters.damage_skips, 2);
+        assert!(counters.delivered >= 4, "{how:?}: {}", counters.delivered);
+    }
+}

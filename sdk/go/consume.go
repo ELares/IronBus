@@ -41,8 +41,10 @@ type DeadLetter struct {
 	Reason byte
 }
 
-// Truncation is the legacy advisory that the cursor fell below the oldest
-// retained record (the disk-full drop-oldest reap).
+// Truncation is the legacy advisory that Skipped messages are gone, and that
+// delivery continues at EarliestRetained: the cursor fell below the oldest
+// retained record (the disk-full drop-oldest reap), or the next messages are
+// damaged on the broker's disk.
 type Truncation struct {
 	EarliestRetained uint64
 	Skipped          uint64
@@ -54,7 +56,11 @@ type Gap struct {
 	From         uint64
 	To           uint64
 	BytesSkipped uint64
-	Reason       byte
+	// Reason is 1 for messages deleted by retention or a full disk, 2 for those
+	// removed by compaction, 3 for those the group's subject filter does not let
+	// through, and 4 for those damaged on the broker's disk, which are lost. A
+	// newer broker may send others.
+	Reason byte
 }
 
 // FetchResult is one drained fetch window: the deliveries plus any interleaved

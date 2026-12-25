@@ -95,12 +95,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let batch = stream.next_batch()?;
 
-        // A window can also carry in-band advisories (dead-letter / truncation / gap notices) exactly
-        // like a work-group fetch — a real reader should at least log them.
-        for gap in &batch.gaps {
+        // A window can also carry a notice about messages that are damaged on the broker's disk, and
+        // therefore lost. A real reader should at least log it. (With `request_gap_marker` it arrives in
+        // `batch.gaps` instead.)
+        for lost in &batch.truncations {
             println!(
-                "advisory: offsets [{}, {}) were skipped (a retention reap)",
-                gap.from, gap.to
+                "{} messages before offset {} are lost",
+                lost.skipped, lost.earliest_retained
             );
         }
 

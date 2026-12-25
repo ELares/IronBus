@@ -19,6 +19,9 @@ pub mod compaction;
 /// encrypted segment).
 #[cfg(feature = "encryption")]
 pub mod crypto;
+/// Finding the damaged records of a segment and the intact ones behind them, so that a read can report the
+/// former and go on with the latter.
+pub mod damage;
 /// The on-disk trained-dictionary sidecar store and resolver (`dicts/<dict_id>.zstd`), behind the
 /// OPT-IN `zstd` feature (#357, `docs/DICTIONARY_LIFECYCLE.md` §3-§4). Absent from the default build.
 #[cfg(feature = "zstd")]

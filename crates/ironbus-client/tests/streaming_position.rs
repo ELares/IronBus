@@ -127,34 +127,42 @@ fn a_hole_in_the_log_does_not_repeat_messages() {
     }
 }
 
+/// The notice that the messages from `from` up to `to` are gone.
+fn gap(from: u64, to: u64) -> Frame {
+    let gap = GapMarkerBody {
+        from,
+        to,
+        bytes_skipped: 0,
+        reason: 1,
+    };
+    let mut body = Vec::new();
+    encode_gap_marker(&gap, &mut body);
+    (FrameType::GapMarker, body)
+}
+
 #[test]
-fn a_reported_gap_moves_the_position_past_it() {
-    let addr = broker(|peer| {
-        peer.serve(|ty, body| {
-            assert_eq!(ty, FrameType::StreamFetch);
-            let start = decode_stream_fetch(body).unwrap().start_offset;
-            if start >= 50 {
-                return vec![deliver(start), flow_end()];
-            }
-            let mut gap = Vec::new();
-            encode_gap_marker(
-                &GapMarkerBody {
-                    from: start,
-                    to: 50,
-                    bytes_skipped: 0,
-                    reason: 1,
-                },
-                &mut gap,
-            );
-            vec![(FrameType::GapMarker, gap), flow_end()]
-        });
-    });
-    let mut client = connect(addr);
-    let mut consumer = client.streaming_consumer_with("g", &config(false));
-    let batch = consumer.next_batch().unwrap();
-    assert!(batch.is_empty());
-    assert_eq!(batch.gaps[0].to, 50);
-    assert_eq!(consumer.next_offset(), 50);
+fn a_window_without_messages_is_not_the_end_of_the_stream() {
+    for read_ahead in [false, true] {
+        // A notice about lost messages can fill a window.
+        let read = |start, _| match start {
+            0 | 50 => vec![deliver(start)],
+            1..=49 => vec![gap(start, 50)],
+            51..=59 => vec![gap(start, 60)],
+            _ => Vec::new(),
+        };
+        let (addr, _commits) = serving(read, never);
+        let mut client = connect(addr);
+        let mut consumer = client.streaming_consumer_with("g", &config(read_ahead));
+        assert_eq!(offsets(&consumer.next_batch().unwrap()), [0]);
+        let batch = consumer.next_batch().unwrap();
+        assert_eq!(offsets(&batch), [50]);
+        assert_eq!((batch.gaps[0].from, batch.gaps[0].to), (1, 50));
+        // Here it does end, and the caller still hears about the loss.
+        let batch = consumer.next_batch().unwrap();
+        assert!(batch.is_empty());
+        assert_eq!((batch.gaps[0].from, batch.gaps[0].to), (51, 60));
+        assert_eq!(consumer.next_offset(), 60);
+    }
 }
 
 #[test]
