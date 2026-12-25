@@ -166,10 +166,11 @@ the new produce; a consumer whose records were force-reaped sees a one-time trun
 notice and resumes at the oldest record still present. It applies to the default stream
 only. All others shed the new produce ([#1116](https://github.com/ELares/IronBus/issues/1116)).
 
-None of these flags looks at the free space of the disk. If the disk itself is full, all
-streams but the default one refuse new messages with the same `at capacity` error, and take
-them again once there is space. The default stream can stop until the broker is restarted.
-Consumers can go on in both cases.
+None of these flags looks at the free space of the disk. If the disk itself is full, the
+broker refuses new messages with the same `at capacity` error, and takes them again once
+there is space. Consumers can go on meanwhile. This needs a file system that can reserve
+space. On ZFS the default stream can stop instead, until the broker is restarted, and on NFS
+every stream can.
 
 The two relevant metrics on `/metrics` are `ironbus_produce_rejected_total` (produces shed
 by the byte cap) and `ironbus_segments_reaped_total` (segments reclaimed by retention).

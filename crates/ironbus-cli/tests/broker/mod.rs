@@ -4,6 +4,10 @@
 
 use ironbus_client::proto::PubBody;
 use ironbus_client::{Client, ClientConfig};
+use ironbus_storage::fs::{Filesystem as _, StdFs};
+use ironbus_storage::io::RandomAccessFile as _;
+use ironbus_storage::naming::{segment_file_name, segment_ids};
+use ironbus_storage::segment::SegmentReader;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -12,6 +16,18 @@ use std::time::{Duration, Instant};
 
 /// Long enough for a very busy machine. Only a broken broker takes this long.
 pub const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Writes `bytes` behind the last record of the newest segment in `data`, which is where a power cut can leave part
+/// of a record. The file goes on with zeros there, the space that the segment has reserved for more records.
+pub fn write_behind_records(data: &Path, bytes: &[u8]) {
+    let fs = StdFs::new(data.to_path_buf());
+    let newest = segment_file_name(*segment_ids(&fs).unwrap().last().unwrap());
+    let reader = SegmentReader::open(fs.open(&newest).unwrap()).unwrap();
+    let end = reader.scan_recovery().unwrap().valid_end;
+    let file = fs.open(&newest).unwrap();
+    file.write_all_at(bytes, end).unwrap();
+    file.sync_all().unwrap();
+}
 
 /// A running `ironbus serve`, killed when dropped.
 pub struct Broker {
@@ -135,8 +151,9 @@ impl Broker {
                 None => std::thread::sleep(Duration::from_millis(20)),
             }
         };
-        assert!(status.success(), "{status}");
-        self.log.iter().collect()
+        let log = self.log.iter().collect();
+        assert!(status.success(), "{status}: {log:?}");
+        log
     }
 }
 

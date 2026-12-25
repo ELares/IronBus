@@ -19,6 +19,9 @@
 //! this whole acceptance test is gated to Unix.
 #![cfg(unix)]
 
+mod broker;
+
+use broker::write_behind_records;
 use ironbus_client::Client;
 use ironbus_proto::message::PubBody;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -579,30 +582,6 @@ fn dump_loss_bytes(out: &str) -> Option<u64> {
     })
 }
 
-/// Appends `garbage` to the active (lexicographically-last) `seg-*.log` in `data_dir`, modeling a
-/// power cut that left a partial record never completed at the tail. Segments grow (they are not
-/// pre-allocated), so this lands the torn bytes immediately past the last durable record.
-fn append_torn_tail(data_dir: &str, garbage: &[u8]) {
-    let seg = std::fs::read_dir(data_dir)
-        .expect("read data dir")
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension().and_then(|e| e.to_str()) == Some("log")
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("seg-"))
-        })
-        .max()
-        .expect("an active segment file");
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&seg)
-        .expect("open the active segment for append");
-    f.write_all(garbage).expect("append the torn tail");
-    f.sync_all().expect("persist the torn tail");
-}
-
 #[test]
 fn golden_path_power_cut_recovers_the_durable_prefix_and_reports_loss() {
     // #133 steps 6 and 7: a power cut leaves a torn tail (a partial record never completed) in
@@ -626,7 +605,7 @@ fn golden_path_power_cut_recovers_the_durable_prefix_and_reports_loss() {
 
     // Simulate the power cut: append a torn tail (0xFF bytes, which cannot start a valid record
     // since they are not the 0x4942 record magic) past the last durable record.
-    append_torn_tail(&data_dir, &[0xFF_u8; TORN]);
+    write_behind_records(&dir, &[0xFF_u8; TORN]);
 
     // Offline (broker stopped): dump shows the four durable records AND reports the torn tail,
     // never reading past the durable head.

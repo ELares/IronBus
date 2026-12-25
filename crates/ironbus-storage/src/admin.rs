@@ -38,7 +38,7 @@ use crate::checkpoint::{Checkpoint, RecoveredCheckpoint};
 use crate::compaction::directory_has_compacted_segment;
 use crate::dlq::{dead_letters_in, open_dead_letters, read_dlq_entries, DlqEntry, DLQ_SUBDIR};
 use crate::fs::Filesystem;
-use crate::io::RandomAccessFile;
+use crate::io::{last_nonzero_end, RandomAccessFile};
 use crate::layout::STREAMS_SUBDIR;
 use crate::log::{Append, AtRestCrypto, Log, LogConfig};
 use crate::naming::{
@@ -239,7 +239,8 @@ pub struct UnreadableCursor {
 }
 
 /// The cursors in the directory of a log that [`cursors_of`] leaves out because they cannot be read (#1206).
-/// An empty file is not one of them: the broker creates the file before it has something to write.
+/// A file with nothing but zeros is not one of them: the broker creates it, and reserves its space, before it has
+/// something to write.
 ///
 /// # Errors
 /// [`StorageError`] for an IO fault.
@@ -247,7 +248,7 @@ pub fn unreadable_cursors<F: Filesystem>(fs: &F) -> Result<Vec<UnreadableCursor>
     let mut found = Vec::new();
     for (group, name) in cursor_checkpoint_names(fs)? {
         let file = fs.open(&name)?;
-        if file.len()? == 0 {
+        if last_nonzero_end(&file, 0, file.len()?)? == 0 {
             continue;
         }
         let is_damaged = match Checkpoint::open(file)?.1 {
@@ -1319,8 +1320,8 @@ where
     // file at the root. This is the faithful copy: every committed artifact, by enumeration.
     //
     // TODO(perf/r5 follow-up): the ACTIVE segment is captured at its full preallocated LOGICAL
-    // length (`docs/PREALLOCATION.md`): the broker extends it to the roll size at create, so this
-    // verbatim copy reads and stores up to `max_segment_bytes` (64 MiB default) of mostly
+    // length (`docs/PREALLOCATION.md`): the broker extends it ahead of its records, so this
+    // verbatim copy reads and stores up to `max_segment_bytes` (64 MiB default) of
     // never-written zeros in EVERY backup. Correctness is unaffected (a restore + open recovers
     // and silently truncates the zero tail), but the backup is bloated; a sparse-aware capture
     // (bound the active segment's read at its recovered `valid_end`, recorded in the manifest) is
@@ -1724,6 +1725,13 @@ mod tests {
         write("first-write-torn", &two[..1]);
         flip("first-write-torn", 1);
         write("never-written", &[]);
+        let reserved = fs.create_new(&cursor_checkpoint_name("reserved"));
+        let (mut checkpoint, _): (Checkpoint<_>, _) = Checkpoint::open(reserved.unwrap()).unwrap();
+        checkpoint.reserve();
+        // The files in memory only note what is reserved.
+        let reserved = fs.open(&cursor_checkpoint_name("reserved")).unwrap();
+        reserved.set_len(reserved.preallocated_to()).unwrap();
+        assert_eq!(reserved.len().unwrap(), 2 * SLOT);
         let mut newer = snapshot(2);
         newer[0] += 1;
         write("newer-version", &[&newer]);

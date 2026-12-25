@@ -47,7 +47,7 @@ use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::checkpoint::{
     record_checkpoint_damage, AttemptsCheckpoint, BindingsCheckpoint, Checkpoint,
     CheckpointArtifact, CountersCheckpoint, ProducerSeqCheckpoint, RecoveredCheckpoint,
-    ATTEMPTS_PAYLOAD, BINDINGS_PAYLOAD, MAX_PAYLOAD, PRODUCER_SEQ_PAYLOAD,
+    SlotCheckpoint, ATTEMPTS_PAYLOAD, BINDINGS_PAYLOAD, MAX_PAYLOAD, PRODUCER_SEQ_PAYLOAD,
 };
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::{DeadLetterExchange, DeadLetterReason, DlqSink, DLQ_SUBDIR};
@@ -4729,6 +4729,18 @@ fn open_or_create_checkpoint_file<Fs: Filesystem>(
     }
 }
 
+/// Opens the checkpoint in the file `name`, which is created if it does not exist. It has all its space from the
+/// start on, so that a stop can write it even if the disk is full by then.
+fn open_or_create_checkpoint<Fs: Filesystem, const CAP: usize>(
+    fs: &Fs,
+    name: &str,
+) -> Result<(SlotCheckpoint<Fs::File, CAP>, RecoveredCheckpoint), EngineError> {
+    let file = open_or_create_checkpoint_file(fs, name)?;
+    let (mut checkpoint, state) = SlotCheckpoint::open(file)?;
+    checkpoint.reserve();
+    Ok((checkpoint, state))
+}
+
 /// A typed MODE-vs-LAYOUT mismatch refusal (#597): surfaced through the Storage error channel
 /// (`InvalidData`, matching the shared WAL's own fail-closed refusals) rather than minting a wire
 /// error code for an open-time-only rejection.
@@ -4896,17 +4908,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             };
 
         // Open (creating if absent) the cursor checkpoint through the log's filesystem.
-        let checkpoint_file = {
-            let fs = log.filesystem();
-            if fs.exists(CURSOR_CHECKPOINT)? {
-                fs.open(CURSOR_CHECKPOINT)?
-            } else {
-                let file = fs.create_new(CURSOR_CHECKPOINT)?;
-                fs.sync_dir()?; // the new file's directory entry must be durable
-                file
-            }
-        };
-        let (checkpoint, cursor_state) = Checkpoint::open(checkpoint_file)?;
+        let (checkpoint, cursor_state): (Checkpoint<_>, _) =
+            open_or_create_checkpoint(log.filesystem(), CURSOR_CHECKPOINT)?;
         // A damaged position is proof of a consumer just like an intact one.
         let has_saved_position = !matches!(cursor_state, RecoveredCheckpoint::Empty);
 
@@ -5843,17 +5846,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     fn open_attempts_checkpoint(
         log: &Log<F, C>,
     ) -> Result<RecoveredAttempts<F::File>, EngineError> {
-        let attempts_file = {
-            let fs = log.filesystem();
-            if fs.exists(ATTEMPTS_CHECKPOINT)? {
-                fs.open(ATTEMPTS_CHECKPOINT)?
-            } else {
-                let file = fs.create_new(ATTEMPTS_CHECKPOINT)?;
-                fs.sync_dir()?; // the new file's directory entry must be durable
-                file
-            }
-        };
-        let (cp, state) = AttemptsCheckpoint::open(attempts_file)?;
+        let (cp, state) = open_or_create_checkpoint(log.filesystem(), ATTEMPTS_CHECKPOINT)?;
         Ok((
             cp,
             observe_checkpoint_damage(state, CheckpointArtifact::Attempts),
@@ -5994,17 +5987,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     fn open_counters_checkpoint(
         log: &Log<F, C>,
     ) -> Result<(CountersCheckpoint<F::File>, Counters), EngineError> {
-        let counters_file = {
-            let fs = log.filesystem();
-            if fs.exists(COUNTERS_CHECKPOINT)? {
-                fs.open(COUNTERS_CHECKPOINT)?
-            } else {
-                let file = fs.create_new(COUNTERS_CHECKPOINT)?;
-                fs.sync_dir()?; // the new file's directory entry must be durable
-                file
-            }
-        };
-        let (counters_checkpoint, counters_state) = CountersCheckpoint::open(counters_file)?;
+        let (counters_checkpoint, counters_state) =
+            open_or_create_checkpoint(log.filesystem(), COUNTERS_CHECKPOINT)?;
         let recovered = observe_checkpoint_damage(counters_state, CheckpointArtifact::Counters);
         let mut counters = recovered
             .as_deref()
@@ -17962,13 +17946,17 @@ mod tests {
         let steps = faults.change_count() - before;
         assert_eq!(lost(e, partition), 0);
 
+        let mut failed = 0;
         for step in 1..=steps {
             let (mut e, faults, partition) = consumed();
             faults.fail_change_on(step);
-            assert!(e.checkpoint_all_groups().is_err(), "step {step}");
+            // It can do without the space that is reserved for a new checkpoint, but must not hide anything else.
+            let can_lose = usize::from(e.checkpoint_all_groups().is_err());
             assert!(!faults.is_failure_pending(), "step {step}");
-            assert!(lost(e, partition) <= 1, "step {step}");
+            assert!(lost(e, partition) <= can_lose, "step {step}");
+            failed += can_lose;
         }
+        assert!(failed > 12, "{failed} of {steps}");
     }
 
     #[test]
@@ -21648,7 +21636,7 @@ mod tests {
     }
 
     /// Publishes a message with a payload of 16 bytes.
-    fn publish_to(e: &mut FaultyEngine, stream: &str, key: &[u8]) {
+    fn publish_to<F: Filesystem + Clone>(e: &mut TestEngine<F>, stream: &str, key: &[u8]) {
         try_publish_to(e, stream, key, &[0xab; 16]).unwrap();
     }
 
@@ -22435,9 +22423,13 @@ mod tests {
 
     #[test]
     fn a_full_disk_refuses_messages_and_consumers_go_on() {
-        // The default stream commits several messages at once, and stops when that finds no space.
-        for kind in kinds().into_iter().skip(1) {
+        for (i, kind) in kinds().into_iter().enumerate() {
             for can_reserve in [true, false] {
+                // The default stream commits several messages at once. If that finds no space, it stops, so it
+                // needs a file system that can reserve some.
+                if i == 0 && !can_reserve {
+                    continue;
+                }
                 let config = EngineConfig {
                     storage_mode: kind.storage_mode,
                     ..config(1_000, 5)
@@ -22473,6 +22465,42 @@ mod tests {
                 kind.reads(&mut open(), "c", 0..refused + 20);
             }
         }
+    }
+
+    /// A position needs no more space to be saved again, and none at all if it is the one of the default group.
+    #[test]
+    fn a_shutdown_on_a_full_disk_saves_the_positions() {
+        let (disk, open) = limited_disk(InMemoryFs::new(), config(10, 5));
+        let consume = |e: &mut TestEngine<_>, group: &str| {
+            let d = message(e.poll_in(group, 0).unwrap());
+            assert_eq!(e.ack_in(group, &d.token), AckResult::Acked);
+        };
+        let consume_orders = |e: &mut TestEngine<_>| {
+            let d = message(e.poll_in_stream("orders", "a", 0).unwrap());
+            let acked = e.ack_in_stream("orders", "a", &d.token);
+            assert_eq!(acked, AckResult::Acked);
+        };
+
+        let mut e = open();
+        for _ in 0..3 {
+            publish_to(&mut e, "", b"key");
+            publish_to(&mut e, "orders", b"key");
+        }
+        consume(&mut e, "a");
+        consume_orders(&mut e);
+        e.checkpoint_all_groups().unwrap();
+        let mut e = open();
+        disk.set_free(0);
+        consume(&mut e, "");
+        consume(&mut e, "a");
+        consume_orders(&mut e);
+        e.checkpoint_all_groups().unwrap();
+
+        let e = open();
+        assert_eq!(e.committed_offset_in(""), Offset::new(1));
+        assert_eq!(e.committed_offset_in("a"), Offset::new(2));
+        let saved = e.committed_offset_in_stream("orders", "a");
+        assert_eq!(saved, Offset::new(2));
     }
 
     /// Others can have the space, so that deleting messages makes no room. It must not cost all of them.

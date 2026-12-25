@@ -15,7 +15,7 @@ use crate::cold::{
 };
 use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
-use crate::io::RandomAccessFile;
+use crate::io::{cut_off, RandomAccessFile};
 use crate::loss::{LossEvent, LossReport, ReasonCode};
 use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
 use crate::read_plane::{ReadPlane, SealedSegment};
@@ -65,8 +65,8 @@ pub struct LogConfig {
     ///
     /// HONEST-ACCOUNTING NOTE (#493): this cap counts ONLY the framed record region. It does NOT
     /// count the per-segment headers (64 B) and footers (32 B), the per-segment index cache, the
-    /// in-memory image, or a disk backend's per-active-segment preallocation (`max_segment_bytes`,
-    /// 64 MiB by default). So the log's true RESIDENT/disk footprint runs ABOVE this cap — up to
+    /// in-memory image, or the space that the active segment reserves in advance (up to as much as the log has
+    /// already). So the log's true RESIDENT/disk footprint runs ABOVE this cap: up to
     /// ~`1.85x` on small records (where the fixed 44-byte record framing dominates) and higher
     /// still with preallocation. The basis is INTENTIONALLY left at the record region: it is the
     /// only term that retention/reap decrements in O(1), and the parallel resident terms (the
@@ -143,8 +143,9 @@ pub struct LogConfig {
     /// only safe, after the next commit.
     ///
     /// The default is `false`: records are collected in memory, and the next commit writes them together,
-    /// which saves system calls. Set it for a log that commits after each record. If the disk is full, the
-    /// record is then refused, whereas a commit that cannot write its records stops the log.
+    /// which saves system calls. If the disk is full, a record is refused before that, because it gets its
+    /// space first. But some file systems cannot reserve any, and a commit that finds none for its records
+    /// stops the log. Set it for a log that commits after each record, so that it only refuses the record there.
     pub write_at_once: bool,
 }
 
@@ -2420,8 +2421,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             scan.last_seq,
             scan.max_timestamp_ms,
         );
-        self.active = Some(writer.writing_at_once(self.config.write_at_once));
+        self.active = Some(self.configured(writer));
         Ok(())
+    }
+
+    /// Gives the writer of a segment the settings of this log.
+    fn configured(&self, writer: SegmentWriter<F::File>) -> SegmentWriter<F::File> {
+        writer
+            .writing_at_once(self.config.write_at_once)
+            .reserving(self.config.roll_bytes(), self.sealed_record_bytes)
     }
 
     /// Settles what recovery has found to be lost: the damaged records in the segments `flawed` and in the
@@ -2491,7 +2499,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         if scan.footer.is_none() {
             let file = self.fs.open(&segment_file_name(scan.header.segment_id))?;
             if scan.valid_end < file.len()? {
-                file.set_len(scan.valid_end)?;
+                cut_off(&file, scan.valid_end)?;
                 file.sync_all()?;
             }
         }
@@ -3102,35 +3110,17 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         SegmentWriter::create(file, header)
     }
 
-    /// Makes the header of a new segment and its directory entry durable, and reserves the space for its
-    /// records in between.
+    /// Makes the header of a new segment and its directory entry durable. The space for its records comes
+    /// later, when there are some ([`SegmentWriter::reserving`]).
     fn make_durable(&self, writer: &mut SegmentWriter<F::File>) -> Result<(), StorageError> {
         writer.sync()?;
-        // Preallocate the new active segment to its full size BEFORE the first append: the
-        // production backend reserves the blocks AND advances the LOGICAL length to the roll size
-        // (`docs/PREALLOCATION.md`), so every steady-state append lands inside both the reserved
-        // space and the logical size and the per-commit fdatasync carries no i_size update (the
-        // one-time unwritten→written extent-state conversions are still journaled on first touch;
-        // `io.rs` has the honest accounting). This is a BEST-EFFORT optimization: a filesystem
-        // with no reservation primitive (or any preallocate error) degrades to today's
-        // grow-on-append, so the failure is SWALLOWED and never fails the create. The unwritten
-        // tail is zeros that recovery's torn-tail scan stops at (the frozen #45 zero-window
-        // fixture) and truncates SILENTLY (never-written space, not loss), and `seal` truncates
-        // the file down to the footer end, so preallocation cannot break recovery or footer
-        // discovery: a freshly preallocated empty segment (header then zeros) recovers as no
-        // records, and a partially-written one recovers to its longest valid prefix. A genuine
-        // create-time out-of-space is therefore not surfaced here as a distinct fail-fast event;
-        // it falls back to grow-on-append and surfaces at the append/sync as it does today (the
-        // doc's ENOSPC-to-`AtCapacity` routing is a forward refinement, not required for
-        // correctness).
-        let _ = writer.preallocate(self.config.roll_bytes());
         self.fs.sync_dir()?;
         Ok(())
     }
 
     /// Installs a freshly created + durably-headered active segment into the in-memory log state: the
     /// active writer, its id, its (empty) retention slot, and its empty resident seek index, and
-    /// charges the header's physical write volume. The IO half (create + preallocate + header/dir
+    /// charges the header's physical write volume. The IO half (create + header/dir
     /// fsync) is done by the caller ([`start_segment`](Log::start_segment) or
     /// [`create_or_defer_segment`](Log::create_or_defer_segment)); this is the infallible commit that
     /// makes the new segment the active one once it is durable.
@@ -3144,7 +3134,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // 64-byte header is on disk now (the `sync` above made it durable). Counted here, after the
         // create succeeded, so a failed create never inflates the physical-bytes total.
         self.charge_physical(SEGMENT_HEADER_LEN as u64);
-        self.active = Some(writer.writing_at_once(self.config.write_at_once));
+        self.active = Some(self.configured(writer));
         self.active_id = id;
         // A fresh active segment starts empty; its per-segment retention metadata is filled in
         // when it is later sealed on a roll (from the writer's running totals).
@@ -3518,10 +3508,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///
     /// What this estimate DELIBERATELY excludes, because both are backend- and config-dependent
     /// (an honest single number cannot fold them in):
-    /// - DISK PREALLOCATION: a disk-backed broker preallocates the active segment to its full size
-    ///   (`max_segment_bytes`, default 64 MiB, or a quarter of `max_total_bytes` if that is less), so
-    ///   its true disk footprint is up to that much higher than this estimate; the in-memory backend
-    ///   reserves nothing.
+    /// - DISK PREALLOCATION: with a disk-backed broker, the active segment reserves as much as the log has
+    ///   already, at least 64 KiB, and never more than a full one has (`max_segment_bytes`, default
+    ///   64 MiB, or a quarter of `max_total_bytes` if that is less). So its true disk footprint is up to
+    ///   that much higher than this estimate; the in-memory backend reserves nothing.
     /// - the in-memory backend's IMAGE multiplier (the historical 2x copy, being reduced to 1x in
     ///   #492), and the per-segment index cache.
     ///
@@ -6007,7 +5997,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.finish_deletions()?;
 
         // Capture the active writer's data end BEFORE dropping it: when the KEPT segment is the
-        // active one, its preallocated logical extension makes the file roll-size long, and the
+        // active one, its preallocated logical extension can make the file much longer, and the
         // `record_byte_positions` walk below would otherwise eagerly allocate and read the whole
         // zero tail. Bounding the reader at `write_pos` is byte-identical for the walk (zeros
         // decode no frame) and leaves the truncate-down below untouched.
@@ -6091,7 +6081,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let truncate_at = positions.get(within).copied().unwrap_or(body_end);
         let file = self.fs.open(&keep_name)?;
         if truncate_at < file.len()? {
-            file.set_len(truncate_at)?;
+            cut_off(&file, truncate_at)?;
             file.sync_all()?;
         }
         // Persist the unlinks + the truncation durably before we trust the new on-disk shape.
@@ -6146,13 +6136,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // Commit the re-derived state. Everything recovered is durable, so both the visible and the
         // durable head are the recovered head (#341). The truncation only ever LOWERS these.
         self.segments = slots;
-        self.active = Some(writer.writing_at_once(self.config.write_at_once));
+        self.sealed_record_bytes = sealed_record_bytes;
+        self.active = Some(self.configured(writer));
         self.active_id = last_id;
         self.next_offset = new_next_offset;
         self.next_seq = Seq::new(next_base_seq);
         self.flushed_offset = new_next_offset;
         self.synced_offset = new_next_offset;
-        self.sealed_record_bytes = sealed_record_bytes;
         self.total_record_count = total_record_count;
         self.unsynced_record_bytes = 0;
         // At-rest encryption (#780 phase 2): the writer was RESUMED over the truncated bytes with no
@@ -8205,44 +8195,73 @@ mod tests {
     }
 
     #[test]
-    fn start_segment_preallocates_the_active_segment_to_the_roll_size() {
-        // `start_segment` preallocates each new active segment to the full roll size up front
-        // (#330, `docs/PREALLOCATION.md`). The in-memory backend records the reservation request,
-        // so we can assert the first segment AND a rolled-to segment were each preallocated to
-        // `max_segment_bytes`, without changing the deterministic on-disk image.
-        let cfg = LogConfig {
-            max_segment_bytes: 256,
+    fn a_segment_takes_up_to_a_quarter_of_the_limit() {
+        let default = LogConfig::DEFAULT_MAX_SEGMENT_BYTES;
+        for (limit, expected) in [
+            (0, default),
+            (8_000, 4_096),
+            (400_000, 100_000),
+            (4 * default, default),
+            (u64::MAX, default),
+        ] {
+            let config = LogConfig::default().with_max_total_bytes(limit);
+            assert_eq!(config.roll_bytes(), expected, "{limit}");
+        }
+    }
+
+    /// How much space the segment `id` has reserved so far. Only the in-memory files tell.
+    fn reserved(log: &Log<InMemoryFs, ManualClock>, id: u64) -> u64 {
+        let file = log.filesystem().open(&segment_file_name(id)).unwrap();
+        file.preallocated_to()
+    }
+
+    /// Each step is as much again as the log has already. So a log with few messages takes little space, and one
+    /// that has filled a segment reserves the next one at once.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_segment_reserves_its_space_in_steps() {
+        let config = LogConfig {
+            max_segment_bytes: 400_000,
             ..LogConfig::default()
         };
-        let mut log = open_mem(cfg);
-        // The first active segment (created on open) was preallocated to the roll size.
-        let seg0 = log.filesystem().open(&segment_file_name(0)).unwrap();
-        assert_eq!(
-            seg0.preallocated_to(),
-            256,
-            "segment 0 is preallocated to the roll size on open"
-        );
-        // Append past the cap so a roll creates segment 1, then assert it too was preallocated.
-        for _ in 0..16 {
-            log.append(&rec(b"payload-payload")).unwrap();
-            log.sync().unwrap();
+        let limited = LogConfig::default().with_max_total_bytes(400_000);
+        for (config, first, second) in [
+            (
+                config,
+                &[0, 65_536, 131_736, 265_368, 400_000, 400_992][..],
+                [400_000, 400_992],
+            ),
+            (
+                limited,
+                &[0, 65_536, 100_000, 100_320][..],
+                [100_000, 100_320],
+            ),
+        ] {
+            let mut log = open_mem(config);
+            for id in 0..2 {
+                let mut steps = vec![reserved(&log, id)];
+                for _ in 0..500 {
+                    log.append(&rec(&[7; 1_000])).unwrap();
+                    if log.active_segment_id() > id {
+                        break;
+                    }
+                    let step = reserved(&log, id);
+                    let end = log.active().unwrap().write_pos();
+                    assert!(end + SEGMENT_FOOTER_LEN as u64 <= step, "{end} of {step}");
+                    if step != steps[steps.len() - 1] {
+                        steps.push(step);
+                    }
+                }
+                // The first message of the second segment has been there from the start.
+                assert_eq!(steps, if id == 0 { first } else { &second });
+            }
         }
-        assert!(
-            log.active_segment_id() >= 1,
-            "the workload rolled at least once"
-        );
-        let seg1 = log.filesystem().open(&segment_file_name(1)).unwrap();
-        assert_eq!(
-            seg1.preallocated_to(),
-            256,
-            "a rolled-to active segment is also preallocated to the roll size"
-        );
     }
 
     #[test]
     fn a_preallocated_then_crashed_empty_segment_recovers_as_no_records() {
         // A freshly preallocated active segment is header + zeros. The active segment is created
-        // and dir-synced on open, but no record was ever appended. A power loss (the zero tail is
+        // and dir-synced on open, but no record was ever committed. A power loss (the zero tail is
         // not durable in the in-memory model, but even a durable header + zeros must recover empty)
         // then a reopen must recover ZERO records with no spurious record minted from the zero
         // region (the preallocated tail is the torn/zero tail recovery truncates). This is the
@@ -8251,15 +8270,10 @@ mod tests {
             max_segment_bytes: 4096,
             ..LogConfig::default()
         };
-        let log = open_mem(cfg);
-        // Confirm the segment was preallocated, then crash before any append.
-        assert_eq!(
-            log.filesystem()
-                .open(&segment_file_name(0))
-                .unwrap()
-                .preallocated_to(),
-            4096
-        );
+        let mut log = open_mem(cfg);
+        // Confirm the segment was preallocated, then crash before the first commit.
+        log.append(&rec(b"never committed")).unwrap();
+        assert_eq!(reserved(&log, 0), 4096);
         log.filesystem().simulate_power_loss();
         let fs = log.into_filesystem();
         let mut log = Log::open(fs, ManualClock::new(), cfg).unwrap();
@@ -8596,9 +8610,9 @@ mod tests {
         assert!(log.loss_report().events.is_empty());
     }
 
-    /// A file whose `preallocate` always errors (an unsupported FS or an out-of-space reservation),
+    /// A file whose `preallocate` always errors (an unsupported FS),
     /// counting each failure so a test can prove the failing path was genuinely taken; every other
-    /// op delegates to the inner file. Used to exercise `start_segment`'s best-effort swallow.
+    /// op delegates to the inner file.
     struct FailPreallocFile<G> {
         inner: G,
         fails: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -8677,11 +8691,11 @@ mod tests {
 
     #[test]
     fn a_preallocate_failure_is_non_fatal_and_the_broker_still_starts_and_appends() {
-        // Preallocation is a best-effort optimization: a filesystem whose `preallocate` ALWAYS
-        // errors must NOT prevent the broker from opening or appending. `start_segment` swallows the
-        // error and falls back to grow-on-append. `FailPreallocFs` fails (and counts) every
-        // segment's preallocate, so the test proves the failing path was genuinely taken (no false
-        // pass) AND the broker still opens, rolls, and appends.
+        // A filesystem need not be able to reserve space: one whose `preallocate` ALWAYS
+        // errors must NOT prevent the broker from opening or appending. The writer ignores the
+        // error, and the records take their space when they are written. `FailPreallocFs` fails (and
+        // counts) every segment's preallocate, so the test proves the failing path was genuinely taken
+        // (no false pass) AND the broker still opens, rolls, and appends.
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;
 
@@ -8695,13 +8709,8 @@ mod tests {
             max_segment_bytes: 256,
             ..LogConfig::default()
         };
-        // The broker OPENS despite the first segment's preallocate failing (best-effort, swallowed).
         let mut log = Log::open(fs, ManualClock::new(), cfg)
             .expect("the broker opens even though every preallocate fails");
-        assert!(
-            fails.load(Ordering::SeqCst) >= 1,
-            "the failing preallocate was taken on open"
-        );
         // It appends, rolls, and the records are durable: grow-on-append fallback works end to end.
         for _ in 0..16 {
             log.append(&rec(b"payload-payload")).unwrap();
@@ -8712,8 +8721,8 @@ mod tests {
             "the workload rolled despite failing preallocate"
         );
         assert!(
-            fails.load(Ordering::SeqCst) >= 2,
-            "a rolled-to segment re-attempted (and swallowed) the failing preallocate"
+            fails.load(Ordering::SeqCst) > log.active_segment_id(),
+            "every segment has tried it"
         );
         assert_eq!(
             read_back(log.filesystem(), 0)[0].payload.as_ref(),

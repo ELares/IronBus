@@ -1012,6 +1012,10 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
         // full disk, which has no space to reserve, is [`LimitedFs`](crate::limited::LimitedFs).
         self.inner.preallocate(len)
     }
+
+    fn free_space(&self) -> Option<u64> {
+        self.inner.free_space()
+    }
 }
 
 #[cfg(test)]

@@ -16396,6 +16396,9 @@ mod tests {
                 .unwrap();
         }
         drop(engine);
+        // Starting again gives back the space that is reserved for more records, so that the file ends with the
+        // last one. The tests damage it there.
+        drop(open_disk_engine(&dir, &test_serve_config(64, 1), &[], &[]).unwrap());
         dir
     }
 

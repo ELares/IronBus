@@ -5396,8 +5396,13 @@ mod live_runtime_tests {
             let leader_bytes = leader
                 .get(name)
                 .unwrap_or_else(|| panic!("leader missing replicated segment file {name}"));
+            // Behind the records comes the space that the segment has reserved, which is not part of the replica.
+            let end = bytes
+                .iter()
+                .rposition(|&byte| byte != 0)
+                .map_or(0, |last| last + 1);
             assert!(
-                leader_bytes.starts_with(bytes),
+                leader_bytes.starts_with(&bytes[..end]),
                 "follower segment {name} is not a byte-identical prefix of the leader's"
             );
             any_exact |= bytes == leader_bytes;

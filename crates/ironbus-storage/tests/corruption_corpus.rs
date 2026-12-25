@@ -856,8 +856,8 @@ fn all_zeros_record_region() {
     // zero word is not a valid record magic, so recovery decodes zero records — and, because the
     // tail is PROVABLY all zeros (never-written space, never acked data), it truncates the span
     // SILENTLY: no loss event and nothing quarantined. Production preallocates every active
-    // segment to the roll size with an advanced logical length, so an all-zero tail is the
-    // NORMAL every-boot shape, not a corruption; reporting it would claim a roll size of "loss"
+    // segment ahead of its records with an advanced logical length, so an all-zero tail is the
+    // NORMAL every-boot shape, not a corruption; reporting it would claim megabytes of "loss"
     // on each boot and trip the I3 caps for bytes that never held data.
     let n = 4u64;
     let good = good_unsealed_segment(n);

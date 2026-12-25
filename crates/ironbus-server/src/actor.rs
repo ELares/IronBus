@@ -4184,10 +4184,10 @@ mod tests {
     }
 
     /// Drains the actor and joins it, returning the recovered engine.
-    fn recover(
-        handle: EngineHandle<FaultFs<InMemoryFs>, ManualClock>,
-        actor: std::thread::JoinHandle<Engine<FaultFs<InMemoryFs>, ManualClock>>,
-    ) -> Engine<FaultFs<InMemoryFs>, ManualClock> {
+    fn recover<F: Filesystem + Clone + 'static>(
+        handle: EngineHandle<F, ManualClock>,
+        actor: std::thread::JoinHandle<Engine<F, ManualClock>>,
+    ) -> Engine<F, ManualClock> {
         let _ = handle.shutdown();
         drop(handle);
         actor.join().unwrap()
@@ -5882,8 +5882,8 @@ mod tests {
     /// the deterministic pass-stager: while the job blocks, everything the test queues lands in
     /// the channel and is drained TOGETHER in a later pass (or, queued during the SAME pass's
     /// drain, in the very next one), with no sleeps and no races.
-    fn send_blocking_job(
-        handle: &EngineHandle<FaultFs<InMemoryFs>, ManualClock>,
+    fn send_blocking_job<F: Filesystem + Clone + 'static>(
+        handle: &EngineHandle<F, ManualClock>,
     ) -> (Receiver<()>, SyncSender<()>) {
         let (entered_tx, entered_rx) = sync_channel::<()>(1);
         let (release_tx, release_rx) = sync_channel::<()>(1);
@@ -7495,6 +7495,58 @@ mod tests {
             }
             assert!(matches!(outcome(publish()), ProduceOutcome::Appended(o) if o.get() == 2));
             let _ = recover(handle, actor);
+        }
+    }
+
+    /// The messages of a group commit are written together. One for which there is no space must be refused
+    /// before that, or it would take the others along.
+    #[test]
+    fn a_group_commit_on_a_full_disk_refuses_only_what_does_not_fit() {
+        use crate::engine::DurabilityLevel;
+        use ironbus_storage::limited::LimitedFs;
+        const PLENTY: u64 = 1 << 20;
+        for durability_level in [DurabilityLevel::Sync, DurabilityLevel::None] {
+            let mut some_fit = 0;
+            for free in (0..4_000).step_by(100) {
+                let (fs, disk) = LimitedFs::new(InMemoryFs::new(), PLENTY);
+                let config = EngineConfig {
+                    log: LogConfig {
+                        max_segment_bytes: 700,
+                        ..LogConfig::default()
+                    },
+                    durability_level,
+                    ..config()
+                };
+                let engine = Engine::open(fs, ManualClock::new(), config).unwrap();
+                let (handle, actor) = spawn_actor(engine, DEFAULT_CHANNEL_BOUND);
+                let (entered, release) = send_blocking_job(&handle);
+                entered.recv().unwrap();
+                disk.set_free(free);
+                let publish = |_| handle.produce_async(append(&[7; 100])).unwrap();
+                let replies: Vec<_> = (0..20).map(publish).collect();
+                release.send(()).unwrap();
+                let mut accepted = 0;
+                for reply in replies {
+                    match reply.recv_timeout(std::time::Duration::from_secs(10)) {
+                        Ok(ProduceOutcome::Appended(offset)) => {
+                            assert_eq!(offset.get(), accepted, "{free}");
+                            accepted += 1;
+                        }
+                        Ok(ProduceOutcome::AtCapacity) => {}
+                        other => panic!("{durability_level:?} {free}: {other:?}"),
+                    }
+                }
+                some_fit += usize::from((1..20).contains(&accepted));
+
+                disk.set_free(PLENTY);
+                match handle.produce(append(b"next")).unwrap() {
+                    ProduceOutcome::Appended(offset) => assert_eq!(offset.get(), accepted),
+                    other => panic!("{durability_level:?} {free}: {other:?}"),
+                }
+                let engine = recover(handle, actor);
+                assert_eq!(engine.flushed_offset().get(), accepted + 1);
+            }
+            assert!(some_fit > 20, "{durability_level:?}: {some_fit}");
         }
     }
 

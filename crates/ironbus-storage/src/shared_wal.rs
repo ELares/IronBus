@@ -1582,10 +1582,15 @@ mod tests {
 
             control.fail_change_on(ordinal);
             let done = wal.housekeep(bounds, head);
+            if ordinal == 3 {
+                // The checkpoint can be written without a reservation.
+                assert!(done.failed.is_none() && wal.stream_earliest(&a) > 0);
+                continue;
+            }
             assert!(done.failed.is_some(), "{ordinal}");
             if wal.stream_earliest(&a) > 0 {
                 // It was written, and the first deletion has failed.
-                assert!(ordinal > 4, "{ordinal}");
+                assert_eq!(ordinal, 6);
                 return;
             }
             assert_eq!(wal.segment_count(), segments, "{ordinal}");

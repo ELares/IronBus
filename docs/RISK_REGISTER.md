@@ -117,14 +117,17 @@ the defending mechanism and a test cited to the source.
   to a consumer whose cursor fell below earliest-retained, counted as
   `ironbus_segments_force_reaped_total` (#82). Tested at the storage, engine,
   `/metrics`, and golden-path levels (including #133 step 8 over the real binary).
-  If the device fills up all the same, every log but the default stream's refuses
-  messages with the non-fatal `StorageError::DiskFull` until there is space again
+  If the device fills up all the same, a log refuses messages with the non-fatal
+  `StorageError::DiskFull` until there is space again, because it reserves the space
+  for a message before it accepts it
   ([WAL.md](WAL.md#when-the-disk-itself-is-full), #867).
 - **Residual risk:** the caps are per-log and opt-in (`0` = unlimited is the
   default). The DLQ sink, the cursor checkpoints, and the data log are not jointly
   budgeted against device free space by a single high-water enforcer (this was R7
   in the design hunt; the joint budget is not built). The DLQ never reaps by
-  design, so a poison storm grows it without bound.
+  design, so a poison storm grows it without bound. A file system that cannot reserve
+  space (NFS, UBIFS) or does not hold it (ZFS) only says that it is full when a record is
+  written or synced, and that can still freeze a writer until a restart.
 
 ### RR-04 Poison-message redelivery loops
 
@@ -192,9 +195,10 @@ the defending mechanism and a test cited to the source.
   `sync_all`, matching the conservative real-disk contract recovery follows.
   Crash-recovery test: `a_torn_write_during_append_is_truncated_by_recovery`.
 - **Residual risk:** the zero-fill end-of-data rule interacts with preallocation
-  (R13 in the design hunt); preallocation and recycling are not implemented, so the
-  shipped model is size-rolled segments without that specific interaction, but the
-  rule remains a latent hazard if preallocation lands.
+  (R13 in the design hunt). The space reserved for more records reads as zeros, so
+  zeros at the end of the active segment are taken for unused space, and not reported
+  ([PREALLOCATION.md](PREALLOCATION.md)). If a device loses the last records and
+  returns zeros for them, nobody is told. Recycling is not implemented.
 
 ### RR-07 Lost acks on graceful stop
 

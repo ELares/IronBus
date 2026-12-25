@@ -202,6 +202,8 @@ fn encode_slot<const CAP: usize>(seq: u64, payload: &[u8]) -> Vec<u8> {
 pub struct SlotCheckpoint<F: RandomAccessFile, const PAYLOAD_CAP: usize> {
     file: F,
     next_seq: u64,
+    /// Whether the file is as long as both slots.
+    is_whole: bool,
 }
 
 /// The crash-safe checkpoint for the committed consumer cursor (the historical checkpoint): a
@@ -498,7 +500,21 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
             };
             (1, recovered)
         };
-        Ok((SlotCheckpoint { file, next_seq }, recovered))
+        let checkpoint = SlotCheckpoint {
+            file,
+            next_seq,
+            is_whole: len >= Self::FILE_LEN,
+        };
+        Ok((checkpoint, recovered))
+    }
+
+    /// Reserves the space for both slots, if the file is not that long yet, so that the checkpoint can still be
+    /// written when the disk is full. If that is not possible, the first write to each slot takes its space.
+    pub fn reserve(&mut self) {
+        if !self.is_whole {
+            // The file gets zeros, which are slots that were never written.
+            self.is_whole = self.file.preallocate(Self::FILE_LEN).is_ok();
+        }
     }
 
     /// Durably writes a new checkpoint payload (fsync). The previous value remains intact
@@ -515,6 +531,7 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
         let slot_index = seq % 2;
         let offset = slot_index * Self::SLOT_LEN as u64;
         let slot = encode_slot::<PAYLOAD_CAP>(seq, payload);
+        self.reserve();
         self.file.write_all_at(&slot, offset)?;
         self.file.sync_all()?;
         self.next_seq = seq.checked_add(1).ok_or(StorageError::SegmentFull)?;
@@ -525,7 +542,9 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::{Filesystem, InMemoryFs};
     use crate::io::InMemoryFile;
+    use crate::limited::LimitedFs;
     use proptest::prelude::*;
     use std::sync::Arc;
 
@@ -572,6 +591,51 @@ mod tests {
         assert_eq!(recovered, RecoveredCheckpoint::Empty);
         cp.write(b"hello").unwrap();
         assert_eq!(reopen(&file), Some(b"hello".to_vec()));
+    }
+
+    /// The first write goes to the second slot. The next one would need space for the first slot, which a file
+    /// system can leave out until then.
+    #[test]
+    fn a_checkpoint_has_the_space_for_both_slots_before_it_is_written() {
+        let file = fresh();
+        let (mut cp, _) = Checkpoint::open(Arc::clone(&file)).unwrap();
+        assert_eq!(file.preallocated_to(), 0);
+        cp.write(b"one").unwrap();
+        assert_eq!(file.preallocated_to(), CHECKPOINT_LEN);
+
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), CHECKPOINT_LEN);
+        let (mut cp, _) = Checkpoint::open(fs.create_new("a").unwrap()).unwrap();
+        cp.reserve();
+        assert_eq!(disk.free(), 0);
+        for payload in [b"one", b"two", b"six"] {
+            let (_, state) = Checkpoint::open(fs.open("a").unwrap()).unwrap();
+            assert_ne!(state, RecoveredCheckpoint::Damaged);
+            cp.write(payload).unwrap();
+            let (_, state) = Checkpoint::open(fs.open("a").unwrap()).unwrap();
+            assert_eq!(state, RecoveredCheckpoint::Valid(payload.to_vec()));
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_can_be_written_once_there_is_space() {
+        let inner = InMemoryFs::new();
+        let (fs, disk) = LimitedFs::new(inner.clone(), 1);
+        let (mut cp, _) = Checkpoint::open(fs.create_new("a").unwrap()).unwrap();
+        for _ in 0..2 {
+            let refused = cp.write(b"one").unwrap_err();
+            assert!(matches!(refused, StorageError::DiskFull(_)), "{refused}");
+        }
+        let (_, state) = Checkpoint::open(fs.open("a").unwrap()).unwrap();
+        assert_eq!(state, RecoveredCheckpoint::Empty);
+        disk.set_free(CHECKPOINT_LEN);
+        cp.write(b"two").unwrap();
+        // It has tried again to reserve the space.
+        let file = inner.open("a").unwrap();
+        assert_eq!(file.preallocated_to(), CHECKPOINT_LEN);
+        disk.set_free(0);
+        cp.write(b"six").unwrap();
+        let (_, state) = Checkpoint::open(fs.open("a").unwrap()).unwrap();
+        assert_eq!(state, RecoveredCheckpoint::Valid(b"six".to_vec()));
     }
 
     #[test]

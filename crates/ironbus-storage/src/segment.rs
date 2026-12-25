@@ -8,7 +8,7 @@
 //! the foundation of recovery.
 
 use crate::damage::DamagedRange;
-use crate::io::{is_no_space, last_nonzero_end, RandomAccessFile};
+use crate::io::{cut_off, is_no_space, last_nonzero_end, no_space, RandomAccessFile};
 use crate::loss::{CapViolation, LossEvent, ReasonCode};
 use bytes::{Bytes, BytesMut};
 use ironbus_core::codec::{self, BodyChecksums, DecodeError, RecordView};
@@ -898,6 +898,10 @@ pub struct SegmentWriter<F: RandomAccessFile> {
     /// The size at which `pending` is written without waiting for a flush point: [`PENDING_SPILL_BYTES`], or
     /// 0 to write each record at once.
     spill_at: usize,
+    /// How far the file has its space on the disk, as far as the file system can reserve it.
+    reserved_to: u64,
+    /// How space is reserved in advance, or `None` if it is only taken when records are written.
+    reserving: Option<Reserving>,
     /// The active at-rest encryption context (#780), or `None` for a plaintext writer (the default).
     /// When `Some`, every record body this writer appends is AEAD-encrypted IN PLACE before framing
     /// (the frame carries the ciphertext + tag and the `ENCRYPTED` flag), keyed by the deterministic
@@ -912,6 +916,18 @@ pub struct SegmentWriter<F: RandomAccessFile> {
 /// long unsynced window, so the buffer flushes to the file (one write, NO fsync) whenever it
 /// reaches this size, bounding the writer's heap at a constant instead of the unsynced window.
 const PENDING_SPILL_BYTES: usize = 256 * 1024;
+
+/// How much space a segment reserves at least, unless that is more than a full one.
+const MIN_RESERVED_BYTES: u64 = 64 * 1024;
+
+/// What a segment has to know to reserve its space in steps.
+#[derive(Clone, Copy, Debug)]
+struct Reserving {
+    /// The size at which the log starts the next segment.
+    full: u64,
+    /// How many bytes of records the other segments of the log have.
+    others: u64,
+}
 
 /// The read window the streaming recovery walk ([`SegmentReader::scan_body_streaming`]) fills per
 /// `read_exact_at` (#816). The body is validated one frame at a time, but frames are decoded out of
@@ -1026,21 +1042,13 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
     /// Propagates IO errors writing the header.
     pub fn create(file: F, header: SegmentHeader) -> Result<SegmentWriter<F>, StorageError> {
         file.write_all_at(&header.encode(), 0)?;
-        Ok(SegmentWriter {
-            // Wrapped internally (#1040): callers keep passing a bare `F`; the `Arc` exists only
-            // so `shared_file` can hand the flusher a co-owned handle to the same fd.
-            file: Arc::new(file),
-            header,
-            write_pos: SEGMENT_HEADER_LEN as u64,
-            record_count: 0,
-            last_seq: header.base_seq,
-            max_timestamp_ms: 0,
-            pending: Vec::new(),
-            pending_base: SEGMENT_HEADER_LEN as u64,
-            spill_at: PENDING_SPILL_BYTES,
-            #[cfg(feature = "encryption")]
-            crypto: None,
-        })
+        Ok(SegmentWriter::empty(file, header))
+    }
+
+    /// The writer of a segment that has only its header yet.
+    fn empty(file: F, header: SegmentHeader) -> SegmentWriter<F> {
+        let write_pos = SEGMENT_HEADER_LEN as u64;
+        SegmentWriter::resume(file, header, write_pos, 0, header.base_seq, 0)
     }
 
     /// Creates a new AEAD-ENCRYPTED segment (#780): writes the header via
@@ -1062,18 +1070,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             &header.encode_encrypted(crypto.suite().id(), crypto.key_id()),
             0,
         )?;
-        Ok(SegmentWriter {
-            file: Arc::new(file),
-            header,
-            write_pos: SEGMENT_HEADER_LEN as u64,
-            record_count: 0,
-            last_seq: header.base_seq,
-            max_timestamp_ms: 0,
-            pending: Vec::new(),
-            pending_base: SEGMENT_HEADER_LEN as u64,
-            spill_at: PENDING_SPILL_BYTES,
-            crypto: Some(crypto),
-        })
+        Ok(SegmentWriter::empty(file, header).with_crypto(crypto))
     }
 
     /// Sets whether each record is written to the file as soon as it is appended. If the disk is full, that
@@ -1081,6 +1078,14 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
     #[must_use]
     pub(crate) fn writing_at_once(mut self, at_once: bool) -> SegmentWriter<F> {
         self.spill_at = if at_once { 0 } else { PENDING_SPILL_BYTES };
+        self
+    }
+
+    /// Makes the segment reserve the space for each record before it accepts it. `full` is the size at which
+    /// the log starts the next segment, and `others` is how many bytes of records it has in its other ones.
+    #[must_use]
+    pub(crate) fn reserving(mut self, full: u64, others: u64) -> SegmentWriter<F> {
+        self.reserving = Some(Reserving { full, others });
         self
     }
 
@@ -1117,7 +1122,8 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         max_timestamp_ms: u64,
     ) -> SegmentWriter<F> {
         SegmentWriter {
-            // Wrapped internally (#1040), exactly as in `create`.
+            // Wrapped internally (#1040): callers keep passing a bare `F`; the `Arc` exists only
+            // so `shared_file` can hand the flusher a co-owned handle to the same fd.
             file: Arc::new(file),
             header,
             write_pos,
@@ -1127,6 +1133,8 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             pending: Vec::new(),
             pending_base: write_pos,
             spill_at: PENDING_SPILL_BYTES,
+            reserved_to: write_pos,
+            reserving: None,
             #[cfg(feature = "encryption")]
             crypto: None,
         }
@@ -1151,20 +1159,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             "create_compacted requires the COMPACTED flag so the header encodes version 2"
         );
         file.write_all_at(&header.encode(), 0)?;
-        Ok(SegmentWriter {
-            // Wrapped internally (#1040), exactly as in `create`.
-            file: Arc::new(file),
-            header,
-            write_pos: SEGMENT_HEADER_LEN as u64,
-            record_count: 0,
-            last_seq: header.base_seq,
-            max_timestamp_ms: 0,
-            pending: Vec::new(),
-            pending_base: SEGMENT_HEADER_LEN as u64,
-            spill_at: PENDING_SPILL_BYTES,
-            #[cfg(feature = "encryption")]
-            crypto: None,
-        })
+        Ok(SegmentWriter::empty(file, header))
     }
 
     /// Appends one survivor record at its ORIGINAL offset and sequence into a COMPACTED segment
@@ -1210,28 +1205,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             self.pending.truncate(before);
             return Err(StorageError::SegmentFull);
         }
-        // On a length-overflow or byte-position overflow, truncate the buffer back so a rejected
-        // survivor leaves no partial frame behind (the same contract `append` upholds).
-        let Some(end) = u64::try_from(self.pending.len() - before)
-            .ok()
-            .and_then(|len| self.write_pos.checked_add(len))
-        else {
-            self.pending.truncate(before);
-            return Err(StorageError::SegmentFull);
-        };
-        let pos_before = self.write_pos;
-        self.write_pos = end;
-        // Spill: bound the buffer regardless of the survivor count, one write per spill window.
-        if self.pending.len() >= PENDING_SPILL_BYTES {
-            if let Err(e) = self.flush_pending() {
-                // #859: same torn-writer roll back as `append` - a spill-flush IO error mid-append left
-                // `write_pos` advanced and the frame buffered with `record_count` un-bumped. Restore the
-                // pre-append state so the next survivor append cannot reuse this offset/seq, then propagate.
-                self.pending.truncate(before);
-                self.write_pos = pos_before;
-                return Err(e);
-            }
-        }
+        self.take_in(before)?;
         self.record_count += 1;
         self.last_seq = record.seq;
         self.max_timestamp_ms = self.max_timestamp_ms.max(record.timestamp_ms);
@@ -1485,32 +1459,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             self.pending.truncate(before);
             return Err(StorageError::SegmentFull);
         }
-        let len =
-            u64::try_from(self.pending.len() - before).map_err(|_| StorageError::SegmentFull)?;
-        let pos_before = self.write_pos;
-        let end = pos_before
-            .checked_add(len)
-            .ok_or(StorageError::SegmentFull)?;
-        self.write_pos = end;
-        // Spill: bound the buffer regardless of how long a relaxed durability level defers the
-        // sync. One write per spill still reduces syscalls by spill/record-size to one.
-        if self.pending.len() >= self.spill_at {
-            if let Err(e) = self.flush_pending() {
-                // #859: the spill flush failed mid-append (ENOSPC / flash EIO). `write_pos` was already
-                // advanced and the just-encoded frame is still buffered, but `record_count`/`last_seq`
-                // have NOT been bumped yet - a TORN writer state. Left as-is, the NEXT append would reuse
-                // this offset/seq (`record_count` did not advance) and, when a later flush succeeds, write
-                // BOTH frames under one count - corrupting the log and silently losing the acked record.
-                // Roll back to the EXACT pre-append state (drop the encoded frame, restore `write_pos`) so
-                // the writer stays consistent and a retry is safe, then propagate the IO error so the
-                // producer is never acked. `flush_pending` leaves `pending` / `pending_base` untouched on
-                // error, so only the frame and `write_pos` need undoing; this mirrors the encode-failure
-                // roll back above.
-                self.pending.truncate(before);
-                self.write_pos = pos_before;
-                return Err(e);
-            }
-        }
+        self.take_in(before)?;
         self.record_count += 1;
         self.last_seq = record.seq;
         // Track the MAX timestamp (not the last): producer timestamps are not monotonic, and the
@@ -1518,6 +1467,76 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         // has aged out.
         self.max_timestamp_ms = self.max_timestamp_ms.max(record.timestamp_ms);
         Ok(Offset::new(offset))
+    }
+
+    /// Accepts the frame that begins at `before` in the pending buffer: makes sure that it has its space on
+    /// the disk, and advances the write position. If the buffer is large enough, it is written now, so that
+    /// it stays bounded however long a relaxed durability level defers the sync.
+    ///
+    /// On an error, the frame is dropped and the writer is as it was before the append. The caller counts the
+    /// record only after this, so if the frame stayed, the next one would get the same offset, and a later
+    /// flush would write both (#859).
+    fn take_in(&mut self, before: usize) -> Result<(), StorageError> {
+        let pos_before = self.write_pos;
+        let accepted = self.advance(before);
+        if accepted.is_err() {
+            self.pending.truncate(before);
+            self.write_pos = pos_before;
+        }
+        accepted
+    }
+
+    /// What [`SegmentWriter::take_in`] does, except for the way back.
+    fn advance(&mut self, before: usize) -> Result<(), StorageError> {
+        let len = u64::try_from(self.pending.len() - before).ok();
+        let end = len.and_then(|len| self.write_pos.checked_add(len));
+        self.write_pos = end.ok_or(StorageError::SegmentFull)?;
+        self.reserve()?;
+        if self.pending.len() >= self.spill_at {
+            self.flush_pending()?;
+        }
+        Ok(())
+    }
+
+    /// Makes sure that the file has the space for all records so far, and for the footer. A full disk is then
+    /// found out before a record is accepted, and not when it is written, together with others that have been.
+    ///
+    /// The space is reserved in steps. Each is as much again as the log has already. So a log with few messages
+    /// does not take the space of a whole segment from the others, and a large one, which a step could hold up,
+    /// takes only one for each segment.
+    ///
+    /// # Errors
+    /// [`StorageError::DiskFull`] if there is no space. Every other error is ignored, since a file system need
+    /// not be able to reserve any. It is then taken when the records are written.
+    fn reserve(&mut self) -> Result<(), StorageError> {
+        let needed = self.write_pos.saturating_add(SEGMENT_FOOTER_LEN as u64);
+        let (full, others) = match self.reserving {
+            Some(Reserving { full, others }) if needed > self.reserved_to => (full, others),
+            _ => return Ok(()),
+        };
+        let twice = needed.saturating_mul(2).saturating_add(others);
+        let mut end = twice.max(MIN_RESERVED_BYTES).min(full).max(needed);
+        if let Some(free) = self.file.free_space() {
+            if needed - self.reserved_to > free {
+                return Err(StorageError::DiskFull(no_space()));
+            }
+            // What is left is for all logs. None of them takes most of it for records that may never come.
+            end = end
+                .min(self.reserved_to.saturating_add(free / 2))
+                .max(needed);
+        }
+        let mut reserved = self.file.preallocate(end);
+        if end > needed && matches!(&reserved, Err(e) if is_no_space(e)) {
+            end = needed;
+            reserved = self.file.preallocate(end);
+        }
+        match reserved {
+            Err(e) if is_no_space(&e) => Err(StorageError::DiskFull(e)),
+            _ => {
+                self.reserved_to = end;
+                Ok(())
+            }
+        }
     }
 
     /// Appends a PRE-ENCODED, ALREADY-VALIDATED frame VERBATIM — the follower replication ingest
@@ -1559,23 +1578,9 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         // Copy the verbatim frame straight into the shared pending buffer — ONE contiguous memcpy in
         // place of the codec's re-encode (4 extend_from_slice copies + 2x crc32c + xxh3). The bytes
         // reach the file at the next flush point, exactly like an encoded frame.
-        let len = u64::try_from(frame.len()).map_err(|_| StorageError::SegmentFull)?;
         let before = self.pending.len();
         self.pending.extend_from_slice(frame);
-        let pos_before = self.write_pos;
-        let end = pos_before
-            .checked_add(len)
-            .ok_or(StorageError::SegmentFull)?;
-        self.write_pos = end;
-        // Spill under the same bound as `append`, with the same #859 torn-writer roll back on a
-        // mid-append flush IO error (restore `pending` and `write_pos` before `record_count` bumps).
-        if self.pending.len() >= self.spill_at {
-            if let Err(e) = self.flush_pending() {
-                self.pending.truncate(before);
-                self.write_pos = pos_before;
-                return Err(e);
-            }
-        }
+        self.take_in(before)?;
         self.record_count += 1;
         self.last_seq = seq;
         self.max_timestamp_ms = self.max_timestamp_ms.max(timestamp_ms);
@@ -1645,8 +1650,10 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
     ///
     /// Recovery would drop most of it. But a file can have zeros where the write did not get to, and a frame ends
     /// with zeros, so a message that was refused could be complete, and the next start would deliver it.
-    fn cut_off(&self, end: u64) {
-        let _ = self.file.set_len(end);
+    fn cut_off(&mut self, end: u64) {
+        let _ = cut_off(&*self.file, end);
+        // The space that was reserved behind it is gone with it.
+        self.reserved_to = self.reserved_to.min(end);
     }
 
     /// A SHARED handle to the segment's backing file — the SAME kernel fd the writer stages into —
@@ -1660,11 +1667,6 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
     /// a little later.
     pub(crate) fn shared_file(&self) -> Arc<F> {
         Arc::clone(&self.file)
-    }
-
-    /// Reserves space for a segment of `len` bytes, see [`RandomAccessFile::preallocate`].
-    pub(crate) fn preallocate(&self, len: u64) -> std::io::Result<()> {
-        self.file.preallocate(len)
     }
 
     /// Seals the segment by writing the footer, truncating any preallocated zero tail down to the
@@ -3463,7 +3465,9 @@ impl<F: RandomAccessFile> SegmentReader<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::{Filesystem, InMemoryFs};
     use crate::io::InMemoryFile;
+    use crate::limited::LimitedFs;
     use ironbus_core::format::{RECORD_HEADER_LEN, XXH3_PAYLOAD_THRESHOLD};
     use std::sync::Arc;
 
@@ -3579,6 +3583,27 @@ mod tests {
             headers: b"",
             payload,
         }
+    }
+
+    /// The space that was reserved behind the end is gone, so the next record has to reserve it again.
+    #[test]
+    fn a_segment_reserves_its_space_again_after_something_was_cut_off() {
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 20);
+        let file = fs.create_new("a").unwrap();
+        let mut w = SegmentWriter::create(file, header())
+            .unwrap()
+            .reserving(1 << 20, 0);
+        let created = disk.free();
+        w.append(&rec(0, b"first")).unwrap();
+        let reserved = disk.free();
+        assert_eq!(reserved, (1 << 20) - MIN_RESERVED_BYTES);
+        w.append(&rec(1, b"second")).unwrap();
+        assert_eq!(disk.free(), reserved);
+
+        w.cut_off(SEGMENT_HEADER_LEN as u64);
+        assert_eq!(disk.free(), created);
+        w.append(&rec(2, b"third")).unwrap();
+        assert_eq!(disk.free(), reserved);
     }
 
     #[test]

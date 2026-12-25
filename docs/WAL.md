@@ -292,28 +292,31 @@ of stream. If that is not enough, its disk-full policy decides
 
 ### When the disk itself is full
 
-The cap does not look at the free space of the disk. If a write finds none, or the quota of
-the user is used up, a log with `LogConfig::write_at_once` refuses the message with
-`StorageError::DiskFull`. It keeps what it has, and goes on as soon as there is space again,
-without a restart. The engine sets this for every log that it commits after each message:
-named streams, partitions, priority lanes, the shared log, dead letters and transactions.
-The producer is told `at capacity`, as at the cap, and `produce_rejected` counts it.
-Consumers go on. A broker that is started on a full disk behaves the same. This does not
-depend on the policy above, since deleting the oldest messages need not make any room: a
-snapshot or another program can have the space.
+The cap does not look at the free space of the disk. But a log reserves the space for each
+message before it accepts it ([PREALLOCATION.md](PREALLOCATION.md)). If there is none, or the
+quota of the user is used up, it refuses this message with `StorageError::DiskFull`. It keeps
+what it has, and goes on as soon as there is space again, without a restart. The producer is
+told `at capacity`, as at the cap, and `produce_rejected` counts it. Consumers go on. A broker
+that is started on a full disk behaves the same. This does not depend on the policy above,
+since deleting the oldest messages need not make any room: a snapshot or another program can
+have the space.
 
-- What the failed write has left in the file is cut off. Otherwise the next start could take
-  it for a message that was accepted.
-- If the next segment cannot be started for want of space, every write tries that again. This
-  goes for all logs.
-- The default stream writes all messages of a group commit together. They have offsets by
-  then, so if the disk is full, this log stops until the broker is restarted
-  ([RECOVERY.md](RECOVERY.md) section 8.6). Its segments reserve their space when they are
-  started ([PREALLOCATION.md](PREALLOCATION.md)), but if there is not enough for a whole one,
-  it is started without.
-- Ext4 and most other file systems report a full disk when data is written. Some, such as
-  APFS and NFS, can accept the data and fail to sync it. Then any log stops, as after every
-  failed sync, because nobody knows what is on the disk.
+- If the next segment cannot be started for want of space, every write tries that again.
+- A consumer group whose position has been saved once can save it on a full disk, too, unless
+  the file system is Btrfs or ZFS: they need new space even to overwrite something. The first
+  time needs a new file everywhere. If a broker cannot save a position when it is stopped, it
+  exits with `70`, and after the restart the group gets again what it has confirmed.
+- Some file systems cannot reserve space, such as UBIFS and NFS, or do not hold it, such as
+  ZFS. There, only the write finds out that the disk is full. A log with
+  `LogConfig::write_at_once` writes each message before it accepts it. So it can still refuse
+  the message, and cuts off what the failed write has left in the file. Otherwise the next
+  start could take that for a message that was accepted. The engine sets this for every log
+  that it commits after each message: named streams, partitions, priority lanes, the shared
+  log, dead letters and transactions. The default stream writes all messages of a group commit
+  together. They have offsets by then, so its log stops until the broker is restarted
+  ([RECOVERY.md](RECOVERY.md) section 8.6).
+- NFS can accept data and fail to sync it, because the disk is full. Then any log stops, as
+  after every failed sync, because nobody knows what is on the disk.
 
 ### Back-pressure in v1
 
@@ -508,8 +511,8 @@ code.
   `segment_ids_increase_monotonically_and_are_never_recycled`. There are no generation
   tags in the segment header; with ids never reused, none is needed (recycling becomes
   a v2 nonce-safety decision, #40). Preallocation, by contrast, is now IMPLEMENTED
-  (#330): `start_segment` preallocates each new active segment to the roll size
-  best-effort through the `RandomAccessFile::preallocate` seam (Linux `fallocate`,
+  (#330): the space of the active segment is reserved ahead of its records, in steps up to
+  the roll size, through the `RandomAccessFile::preallocate` seam (Linux `fallocate`,
   macOS `fcntl(F_PREALLOCATE)`, falling back to grow-on-append), per the design in
   [PREALLOCATION.md](PREALLOCATION.md).
 - **A dedicated append actor + commit thread, group-commit batching, admission

@@ -1,18 +1,19 @@
 # Cross-platform segment preallocation, and why v1 never recycles a segment
 
-This document specifies how IronBus preallocates the active segment to its full roll
-size in a portable way, and resolves the open question of whether sealed-then-deleted
+This document specifies how IronBus reserves the space of the active segment ahead of its
+records in a portable way, and resolves the open question of whether sealed-then-deleted
 segments are recycled. The preallocation primitive is now IMPLEMENTED (#330): the IO seam
-carries a `RandomAccessFile::preallocate(len)` method, `start_segment` preallocates each
-new active segment to the roll size best-effort, and the production `StdFile` reserves
+carries a `RandomAccessFile::preallocate(len)` method, the segment writer reserves space
+in steps of up to the roll size, always before it accepts a record that
+needs it (#867), and the production `StdFile` reserves
 real blocks per OS (Linux `fallocate` with `FALLOC_FL_KEEP_SIZE`, macOS
-`fcntl(F_PREALLOCATE)`) AND advances the file's LOGICAL length up to the roll size
+`fcntl(F_PREALLOCATE)`) AND advances the file's LOGICAL length along with them
 (a `set_len`-up pairing), falling back gracefully on a filesystem that supports less.
 The logical extension is a measured refinement over the original keep-size-only form:
 with every append landing INSIDE the logical size, the per-commit `fdatasync` no longer
-journals an inode-size (`i_size`) update. It is NOT metadata-free — on ext4 an append's
-first touch of a reserved-but-unwritten extent still journals that extent's one-time
-unwritten→written state conversion (both measurement arms paid those) — the EVERY-COMMIT
+journals an inode-size (`i_size`) update. It is NOT metadata-free: on ext4 an append's
+first touch of a reserved-but-unwritten extent still journals the one-time state conversion
+of that extent, from unwritten to written (both measurement arms paid those). The EVERY-COMMIT
 `i_size` update is what the extension eliminates (measured on the ext4/virtio bench VM:
 ~13us / 7% p50 and ~26us / 10% p99 saved per fdatasync). Two compensating rules keep the
 rest of the engine unchanged: the seal truncates the file back down to the footer end (a
@@ -73,39 +74,50 @@ engine knowing. v1 satisfies it with `pread`/`ReadFile`-positioned IO on every t
 
 ## Preallocation: specified behavior
 
-### Default ON, the active segment, to full roll size
+### Default ON, the active segment, in steps up to the roll size
 
-Preallocation is **default ON**. When a new active segment is created (`Log::open` for the
-first segment, `Log::start_segment` on every roll), the file is preallocated to the
-configured roll size (`LogConfig::max_segment_bytes`, default 64 MiB; 8 MiB at the edge
-size; or a quarter of `LogConfig::max_total_bytes` if that is less) BEFORE the first record is
-appended, and after the header of the segment is on the
+Preallocation is **default ON**. A new segment has only its header at first. Before the
+writer accepts a record for which the space reserved so far is not enough, it reserves more
+(`SegmentWriter::reserve`):
+
+- It has the space for all records of the segment so far, and for the footer.
+- Each step reserves as much again as the whole log has, but at least 64 KiB, and not beyond
+  the roll size (`LogConfig::max_segment_bytes`, default 64 MiB; 8 MiB at the edge size; or
+  a quarter of `LogConfig::max_total_bytes` if that is less). So a stream with few messages
+  takes 64 KiB from the others, and not 64 MiB. The first 64 MiB of a log take at most eleven
+  steps. After that, each segment takes one, since a step can have to wait for the sync that
+  is in progress.
+- A step takes at most half of the space that is free on the disk, unless the record needs
+  more. What is left is for all logs.
+- If there is no space for a whole step, it reserves only what is needed now. If there is
+  not even that, the record is refused, see below.
+
+The first step comes with the first record, when the header of the segment is on the
 disk: a crash in between must not leave a file full of zeros, which nobody could tell from a
 segment that was wiped. The production preallocation does two things in
-one call: the *physical blocks* backing the roll size are reserved up front (one call, not
-block by block as appends arrive), and the file's *logical length* is advanced to the roll
-size, so appends land inside the logical size. The write position remains the append
-cursor tracked by the writer — it is never derived from `file.len()` — and the unwritten
+one call: the *physical blocks* are reserved up front (once for each step, not
+block by block as appends arrive), and the file's *logical length* is advanced along with
+them, so appends land inside the logical size. The write position remains the append
+cursor tracked by the writer (it is never derived from `file.len()`), and the unwritten
 remainder past the cursor reads back as zeros until it is either overwritten by appends,
 truncated down at seal, or truncated silently at recovery.
 
 A knob to disable it for filesystems or operators that prefer not to (`preallocate`,
 default `true`) is a forward config key (there is no TOML config in code yet; see
 CONTRACTS.md), coordinated with #14 like the other storage knobs. The IMPLEMENTED v1
-wiring is unconditional-but-best-effort: `start_segment` always attempts the reservation
-and SWALLOWS any failure, falling back to grow-on-append, so disabling the optimization is
-already the natural behavior on any filesystem that cannot reserve. Exposing the explicit
+wiring always attempts the reservation, and ignores every failure but a full disk. On a
+filesystem that cannot reserve, the space is taken when the records are written, so
+disabling the optimization is already the natural behavior there. Exposing the explicit
 `preallocate = false` knob (to skip the attempt entirely) rides the same #14 config plumbing
 as the other storage knobs and is deferred to it.
 
 ### The wear and latency rationale (Edge First)
 
-Preallocating the active segment to full roll size buys two things that matter most on an
-edge node:
+Preallocating the active segment buys two things that matter most on an edge node:
 
-- **Contiguity.** One up-front reservation lets the filesystem place the segment as one
-  contiguous (or near-contiguous) extent instead of growing it a block at a time as
-  appends arrive. A contiguous file reduces fragmentation and keeps sequential append and
+- **Contiguity.** One reservation, or a few of them in the first segment of a log, lets the
+  filesystem place the segment in few contiguous extents instead of growing it a block at a
+  time as appends arrive. A contiguous file reduces fragmentation and keeps sequential append and
   sequential recovery scan fast on the slow flash an edge device runs on.
 - **One fewer fdatasync cost per commit.** When a file grows, its *length* is metadata. On
   the grow-on-append path, the commit `fdatasync` (the I2 ack-implies-durable barrier in
@@ -114,37 +126,46 @@ edge node:
   into already-allocated space, so the per-commit `fdatasync` flushes record DATA without
   also forcing an inode-metadata write on every commit. Fewer metadata writes is directly
   less flash wear and lower, more predictable commit latency, which is the Edge First
-  tenet: trade a single larger up-front allocation for steadier, cheaper steady-state
+  tenet: trade a few larger allocations up front for steadier, cheaper steady-state
   commits.
+
+  Until #867, the segment that a broker went on with after a start had no reserved space,
+  and neither had the first one of a new default stream. That shows what it is worth:
+  `ironbus bench` with one producer that waits for each answer went from 3,300 to 5,600
+  messages of 1 KiB per second on ext4 (a hosted CI runner, nine runs each in turns). On
+  APFS it is the other way round, from 252 to 240, since a commit flushes the whole drive
+  there, and takes slightly longer in reserved space.
 
 This is the same reasoning that makes the log-is-WAL single-file design (ADR 0001) win on
 flash: minimize write amplification on a device that is already wearing.
 
-### ENOSPC at roll is a fail-fast event, not a mid-stream surprise
+### A full disk is found out before a record is accepted
 
-Reserving the whole roll size up front means a disk that cannot hold another full segment
-fails at SEGMENT CREATION, deterministically, instead of partway through filling the
-segment when an append happens to land on the first unbacked block. This is a feature: the
-out-of-space condition surfaces at the roll boundary, where the engine already has a clean
-overflow path, not as a surprise mid-append.
+Every record has its space before it is accepted (#867). If the disk is full, only this
+record is refused:
 
-An `ENOSPC` (or any allocation failure) from the preallocate call at roll is routed to the
-existing disk-full / overflow handling, NOT a new code path:
+- The writer drops the frame that it has just encoded, and returns
+  `StorageError::DiskFull`. Nothing was written, so nothing has to be cut off. All records
+  that were accepted before have their space, also the ones that wait for a group commit,
+  and so has the footer. The log goes on as soon as there is space, without a restart.
+- The producer is told `ERR_AT_CAPACITY`, as at the size limit. `disk_full_policy =
+  drop-oldest` deletes nothing then, because others can take the space that this frees
+  ([WAL.md](WAL.md), "When the disk itself is full").
+- A new segment needs a directory entry and space for its header. If there is none, the
+  next append tries again.
 
-- It is reported as the same non-fatal `StorageError::AtCapacity` the byte-cap overflow
-  uses (WAL.md, "Overflow"), so the engine's `disk_full_policy` (#10) decides: `DropNew`
-  sheds the produce and tells the producer promptly via `AtCapacity` with the
-  `produce_rejected` counter; `DropOldest` runs the reaper / `reap_oldest_forced` to free
-  a whole sealed segment (#13) and retries the roll. The writer stays live; a later roll
-  succeeds once retention frees space.
-- The active segment is never half-preallocated into an inconsistent state: a failed
-  preallocate at roll leaves the new segment uncreated (or removed on the failure path),
-  so recovery sees the prior sealed chain plus a still-appendable active segment, exactly
-  the state it already handles.
+This relies on a filesystem that holds what it has reserved, as ext4, XFS, F2FS, APFS and
+HFS+ do. The tests that fill up a real disk pass on all five.
 
-This is precisely the "ENOSPC during preallocation becomes a fail-fast-at-roll event,
-which #10 and #13 handle cleanly rather than a mid-stream surprise" property the issue
-calls for, and it reuses the shipped overflow path rather than inventing one.
+- UBIFS and NFS do not support this kind of reservation, and ZFS accepts it, but does not
+  hold it. There, only the write finds out that the disk is full. A log that commits after
+  each message (all but the one of the default stream) cuts off what the failed write has
+  left, and refuses only this message. The default stream writes the messages of a group
+  commit together, when they have their positions already, so it still stops until a restart.
+- NFS can even accept the write and report the full disk only when the data is synced. Then
+  every log stops, since nobody knows what is on the disk.
+- Btrfs and ZFS need new space even to overwrite something. So a broker cannot save the
+  positions of its consumers there while the disk is completely full.
 
 ### The zero-fill end-of-data interaction (a recorded hazard)
 
@@ -167,8 +188,10 @@ unbounded span would fail the boot on the I3 per-event 64 MiB cap whenever
 `max_segment_bytes` exceeds it, and would flood the quarantine store with near-all-zero
 blobs). The I3 cap check runs BEFORE recovery's truncate, so a cap-exceeding boot fails
 closed with the evidence still on disk. The file truncation itself still cuts at
-`valid_end`. The recovery-scan tests pin all of this on an extended file (log-level and
-`StdFs` end-to-end).
+`valid_end`. A copy-on-write filesystem such as APFS needs space even to shorten a file.
+If the disk is full, recovery fills the written part of the tail with zeros instead, and
+the next start cuts the tail off. The recovery-scan tests pin all of this on an extended
+file (log-level and `StdFs` end-to-end).
 
 ---
 
@@ -180,7 +203,7 @@ backing blocks for the file without changing the bytes a reader sees, then make 
 reservation effective for the steady-state appends that follow.
 
 The implemented form pairs a KEEP-SIZE block reservation with an explicit logical
-extension (`set_len` up to the roll size, never down) — together equivalent to Linux's
+extension (`set_len` up to the end of the reservation, never down), together equivalent to Linux's
 mode-0 `fallocate` and to Apple's documented `F_PREALLOCATE` + `ftruncate` recipe. This
 REVERSES the earlier keep-size-only refinement, on measurement: with the keep-size form
 every append advanced `i_size`, so every commit `fdatasync` also journaled an inode-size
@@ -220,20 +243,19 @@ costs the keep-size form was avoiding are handled head-on instead:
 
 | OS | Primitive | Reserves real blocks? | Durability note |
 |---|---|---|---|
-| **Linux** (production, musl) | `fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, len)` then `ftruncate` up to `len` | Yes | `fallocate` reserves real extents; the `ftruncate`-up then advances the logical size once, so the steady-state append writes into reserved blocks INSIDE the logical size and the commit `fdatasync` persists no length-grow and allocates no new blocks (each reserved extent's one-time unwritten→written state conversion is still journaled on first touch; the one-time size-grow metadata commit is paid by the first sync after the preallocate). On a filesystem that does not support allocation (`EOPNOTSUPP`/`ENOSYS`, rare on ext4/f2fs/xfs, the edge targets) the reservation half degrades and the logical extension still applies (a sparse extension still removes the per-commit `i_size` update; block allocation then happens — and journals — as appends land). A genuine `ENOSPC` is surfaced (not swallowed) at the seam. Neither half is the durability barrier: the I2 commit `fdatasync` still is. |
-| **macOS** (developer, CI) | `fcntl(fd, F_PREALLOCATE)` with `F_ALLOCATECONTIG` then `F_ALLOCATEALL`, then `ftruncate` up to `len` | Yes (contiguous if possible) | `F_PREALLOCATE` reserves blocks without advancing the size; the `ftruncate`-up pairing (Apple's own documented recipe for a full preallocation) then advances the logical size once. On macOS the durability barrier is `F_FULLFSYNC`, which `std` already issues for both `sync_data` and `sync_all` (see `io.rs`); preallocation does not change that. If `F_PREALLOCATE` returns `ENOTSUP`, the reservation half degrades and the extension still applies; any other error is surfaced. |
+| **Linux** (production, musl) | `fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, len)` then `ftruncate` up to `len` | Yes | `fallocate` reserves real extents; the `ftruncate`-up then advances the logical size once per step, so the steady-state append writes into reserved blocks INSIDE the logical size and the commit `fdatasync` persists no length-grow and allocates no new blocks (the one-time state conversion of each reserved extent, from unwritten to written, is still journaled on first touch; the size-grow metadata commit of a step is paid by the first sync after it). On a filesystem that does not support allocation (`EOPNOTSUPP`/`ENOSYS`, rare on ext4/f2fs/xfs, the edge targets) the reservation half degrades and the logical extension still applies (a sparse extension still removes the per-commit `i_size` update; blocks are then allocated, and journaled, as appends land). A genuine `ENOSPC` is surfaced (not swallowed) at the seam. ext4 and XFS keep what a failed call has found before the space ran out, so it is given back. Neither half is the durability barrier: the I2 commit `fdatasync` still is. |
+| **macOS** (developer, CI) | `fcntl(fd, F_PREALLOCATE)` with `F_ALLOCATECONTIG` and `F_ALLOCATEALL`, then with `F_ALLOCATEALL` alone, for the bytes that the file does not have yet, then `ftruncate` up to `len` | Yes (contiguous if possible) | `F_PREALLOCATE` reserves blocks without advancing the size; the `ftruncate`-up pairing (Apple's own documented recipe for a full preallocation) then advances the logical size once. On macOS the durability barrier is `F_FULLFSYNC`, which `std` already issues for both `sync_data` and `sync_all` (see `io.rs`); preallocation does not change that. If `F_PREALLOCATE` returns `ENOTSUP`, the reservation half degrades and the extension still applies; any other error is surfaced. |
 | **Windows** (v1 non-goal; flagged for #17) | `SetFilePointerEx(fd, len)` then `SetEndOfFile(fd)` to set the size; optionally `SetFileValidData` to mark the range valid without zeroing | Size set; blocks valid only with `SetFileValidData` | `SetFilePointerEx` + `SetEndOfFile` set the file size but leave the range as a zeroing-on-first-write valid-data region, so the wear/latency benefit is partial unless `SetFileValidData` is used. **`SetFileValidData` requires the `SE_MANAGE_VOLUME_NAME` privilege** and exposes previously-deleted disk contents in the unwritten range, so it is a deliberate, privileged opt-in, never the default. Without it, Windows preallocation sets the size (avoiding repeated grows) but the OS still zeroes-on-write; the durability barrier on Windows is `FlushFileBuffers`. Windows is a v1 NON-GOAL (the production targets are Linux musl and macOS; `io.rs` ships only the trait and `InMemoryFile` off Unix), so this row is the SPECIFIED Windows mapping for when the build matrix (#17) adds it, not shipped code. |
 
 The common fallback ladder on every OS is: **block reservation + logical extension, then
 logical extension alone (a sparse extension, when the filesystem cannot reserve), then
-no-prealloc (grow-on-append, when the whole preallocate call errors and `start_segment`
-swallows it)**. Every rung is correct for durability; a lower rung only gives up part of
-the wear/latency benefit (the sparse rung still removes the per-commit `i_size` update
-but loses the contiguity and journals block allocations as appends land; the bottom rung
-keeps neither), never the ack-implies-durable guarantee (which is always the commit
-`fdatasync`, independent of preallocation). The bottom rung is exactly the pre-#330
-behavior, so a platform or filesystem that supports nothing degrades to the old code, not
-to an unsafe one.
+no-prealloc (grow-on-append, when the whole preallocate call fails for another reason than a
+full disk, which the writer ignores)**. Every rung is correct for durability; a lower rung
+only gives up part of the wear/latency benefit (the sparse rung still removes the per-commit
+`i_size` update but loses the contiguity and journals block allocations as appends land; the
+bottom rung keeps neither), never the ack-implies-durable guarantee (which is always the
+commit `fdatasync`, independent of preallocation). On the lower rungs a full disk is only
+found out by a write (see above).
 
 ---
 
@@ -256,25 +278,34 @@ plumbing:
   behavior is pinned instead by tests that write the zero tail out for real (the log-level
   extended-tail recovery tests, the seal-truncation tests, the `StdFs` end-to-end test, and
   the frozen #45 zero-window fixture), while the tracked reservation still lets a test
-  assert the roll-size request was made.
+  check how much was requested.
 - The production `StdFile` (Unix) overrides it with the per-OS syscall above. `StdFile`
   already exposes `from_file` for "a preallocated or handed-off descriptor" (`io.rs`), so
   the preallocation can also be done at create time and handed in; the trait method is the
-  in-place form used on roll.
+  in-place form that the segment writer uses.
+- `RandomAccessFile::free_space` tells how much space is free on the disk of a file, or
+  `None` if nobody knows, which is the default. It is `fstatvfs` on Linux. On macOS it is
+  `fstatfs`, because the `statvfs` of macOS cuts the number of blocks to 32 bits, which
+  is too little for a volume of more than 16 TiB.
 - The directory-level `Filesystem` seam (`fs.rs`) is UNCHANGED: preallocation is a
   per-file concern, and `create_new` + `sync_dir` already give the crash-safe create
   ordering (file `sync_all`, then directory `sync_dir`, then ack) that a preallocated
-  segment also uses. Preallocate runs after `create_new` and before the first append, on
-  the file handle `create_new` returns.
+  segment also uses. The first reservation comes with the first append, when the header and
+  the directory entry of the segment are on the disk.
+- The checkpoints (`checkpoint.rs`: consumer positions, delivery attempts, counters) use the
+  primitive, too. A file with two slots reserves the space for both before its first write,
+  so that a broker can save them and stop cleanly while its disk is full.
 
 The deterministic simulation exercises the preallocate path (a preallocated active segment,
 appends into it, a power loss, a recovery scan that recovers the longest valid prefix and
 drops the unwritten tail) with no new fault model: because the in-memory backend tracks the
 reservation without changing bytes, a preallocated segment IS a grow-on-append one to the
-simulation, so the existing determinism, crash-recovery, and invariant sweeps cover it, and
-the implementing PR adds the explicit `start_segment`-preallocates-the-roll-size,
-empty-segment-recovers-as-empty, partial-segment-recovers-longest-prefix, and
-preallocate-failure-is-non-fatal tests.
+simulation, so the existing determinism, crash-recovery, and invariant sweeps cover it.
+Tests in `log.rs` pin the steps of the reservation and that a filesystem need not support
+it. A full disk has a model of its own (`LimitedFs` in `limited.rs`), which counts the
+space of every file, also the reserved one. With it, `tests/full_disk.rs` runs a log on
+disks that get full at every possible byte. The same scenario runs on a real small disk,
+in CI on ext4.
 
 > Implementation note (#330): the trait method ships with a no-op default body, so adding it
 > is non-breaking and keeps `ironbus-core` IO-free (the primitive lives in `ironbus-storage`,
@@ -407,9 +438,9 @@ matrix (#17), which must be flagged so the portability promise is tested, not as
 | Item | Status |
 |---|---|
 | The four-primitive shim (preallocate, file-datasync, directory-sync, sealed-read-map) | (a)(b)(c)(d) all IMPLEMENTED in the seam (a = `RandomAccessFile::preallocate`, #330) |
-| Preallocation always-on best-effort, active segment, full roll size, wear/latency rationale | IMPLEMENTED (`start_segment`, #330); an explicit disable knob is deferred to #14 config |
-| Logical extension to the roll size (no per-commit `i_size` journal; seal truncates down; recovery + offline tools silent on all-zero tails, reports bounded at the last non-zero byte) | IMPLEMENTED (perf/r5): `StdFile::preallocate` = reservation + `set_len`-up; `seal`/`seal_compacted` truncate to the trailer end; recovery and `OfflineReader` report loss only for non-zero tails, bounded to the written span |
-| ENOSPC at roll | A reservation `ENOSPC` is surfaced at the seam; v1 wiring SWALLOWS it in `start_segment` and falls back to grow-on-append (the doc's route-to-`AtCapacity` refinement is a forward improvement, not required for correctness) |
+| Preallocation always on, active segment, in steps up to the roll size, wear/latency rationale | IMPLEMENTED (`SegmentWriter::reserve`, #330, #867); an explicit disable knob is deferred to #14 config |
+| Logical extension along with the reservation (no per-commit `i_size` journal; seal truncates down; recovery + offline tools silent on all-zero tails, reports bounded at the last non-zero byte) | IMPLEMENTED (perf/r5): `StdFile::preallocate` = reservation + `set_len`-up; `seal`/`seal_compacted` truncate to the trailer end; recovery and `OfflineReader` report loss only for non-zero tails, bounded to the written span |
+| A full disk | IMPLEMENTED (#867): the space is reserved before a record is accepted, and only this record is refused if there is none (`StorageError::DiskFull`). On a filesystem that cannot hold a reservation, the write finds it out ([WAL.md](WAL.md), "When the disk itself is full") |
 | Per-OS preallocate (Linux `fallocate` + `FALLOC_FL_KEEP_SIZE` + `ftruncate`-up, macOS `fcntl(F_PREALLOCATE)` + `ftruncate`-up; Windows `SetEndOfFile`/`SetFileValidData` still SPECIFIED for #17) | IMPLEMENTED for Linux + macOS; any other Unix gets the sparse extension; Windows degrades to the no-op default |
 | Segment recycling | RESOLVED: v1 NEVER recycles (ADR 0002); no generation stamp; recycling is a v2 nonce-safety decision |
 | Build-matrix implications | FLAGGED to #17 |
