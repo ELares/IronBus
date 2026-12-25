@@ -572,8 +572,8 @@ async fn async_streaming_consumer_durably_consumes_and_commits_against_a_real_se
     }
 
     // A Tier-S consumer subscribed to a streaming group consumes in windows of 4 with a commit cadence
-    // of 2 (commit after windows 2 and 3 — periodic, NOT per record). Read-ahead off keeps the assertions
-    // on committed/next offsets deterministic.
+    // of 2 (commit once windows 1 and 2 are processed, and on drain: periodic, NOT per record). Read-ahead
+    // off keeps the assertions on committed/next offsets deterministic.
     let mut c = AsyncClient::connect_with(addr, &config_streaming())
         .await
         .unwrap();
@@ -617,11 +617,10 @@ async fn async_streaming_consumer_durably_consumes_and_commits_against_a_real_se
         for m in &b1.messages {
             seen.push(m.offset);
         }
-        // The cadence (2) is reached: the cumulative commit covers offsets [0, 8).
         assert_eq!(
             consumer.committed_offset(),
-            8,
-            "periodic commit after two windows"
+            0,
+            "window two is still being processed"
         );
 
         let b2 = consumer.next_batch().await.unwrap();
@@ -630,6 +629,12 @@ async fn async_streaming_consumer_durably_consumes_and_commits_against_a_real_se
             seen.push(m.offset);
         }
         assert_eq!(consumer.next_offset(), 10);
+        // The cadence (2) is reached: the cumulative commit covers offsets [0, 8).
+        assert_eq!(
+            consumer.committed_offset(),
+            8,
+            "periodic commit once two windows are processed"
+        );
 
         // Drained: an empty window flushes the final commit so the whole prefix is durable.
         let b3 = consumer.next_batch().await.unwrap();

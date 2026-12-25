@@ -697,6 +697,21 @@ pub struct Fetch {
     pub gaps: Vec<Gap>,
 }
 
+impl Fetch {
+    /// The offset to read next after this window was fetched from `start_offset`: past its last message,
+    /// and past every span the broker reported absent. Counting the messages instead is wrong as soon as
+    /// the log has a hole (compacted, trimmed or damaged records), because offsets are never reused.
+    #[must_use]
+    pub fn next_offset(&self, start_offset: u64) -> u64 {
+        let last = self.messages.iter().map(|m| m.offset.saturating_add(1));
+        let absent = self.gaps.iter().map(|gap| gap.to);
+        let trimmed = self.truncations.iter().map(|t| t.earliest_retained);
+        last.chain(absent)
+            .chain(trimmed)
+            .fold(start_offset, u64::max)
+    }
+}
+
 /// One correlated reply returned by [`Client::request`] / [`Client::request_many`] (#764, V2-M4-I5):
 /// a responder's answer whose `ib-corr-id` header matched the request's correlation id. Carries the
 /// reply payload plus its raw header blob (the `ib-corr-id` line and any responder-set headers, e.g.
@@ -897,8 +912,8 @@ pub const DEFAULT_PIPELINE_WINDOW: usize = 64;
 pub const DEFAULT_STREAM_FETCH_RECORDS: u32 = 2048;
 
 /// The default periodic-commit cadence (Tier-S, #550): a [`StreamingConsumer`] auto-commits its
-/// cumulative offset once every this-many fetched windows (and always when the stream drains or the
-/// handle finishes). Commit cadence is the at-least-once knob — a larger cadence amortizes the commit
+/// cumulative offset once every this-many processed windows (and always when the stream drains or the
+/// handle finishes). Commit cadence is the at-least-once knob: a larger cadence amortizes the commit
 /// across more windows (cheaper) at the cost of a larger redeliver-on-crash span; `1` commits after
 /// every window. Configurable via [`StreamConsumerConfig::commit_every_batches`].
 pub const DEFAULT_STREAM_COMMIT_EVERY_BATCHES: u32 = 8;
@@ -4359,10 +4374,11 @@ pub struct StreamConsumerConfig {
     /// buffer — the prefetched window obeys the same byte budget — so the consumer's outstanding
     /// memory is at most two windows of this size. Defaults to `0`.
     pub max_bytes: u64,
-    /// The periodic-commit cadence: auto-commit the cumulative offset once every this-many fetched
-    /// windows (and always on drain / [`StreamingConsumer::finish`]). Defaults to
-    /// [`DEFAULT_STREAM_COMMIT_EVERY_BATCHES`]. A `0` is treated as `1` (commit after every window).
-    /// This is the at-least-once knob: a crash redelivers everything fetched since the last commit.
+    /// The periodic-commit cadence: auto-commit the cumulative offset once this many windows have been
+    /// processed (and always on drain / [`StreamingConsumer::finish`]). A window counts as processed
+    /// when the caller asks for the next one. Defaults to [`DEFAULT_STREAM_COMMIT_EVERY_BATCHES`]. A `0`
+    /// is treated as `1` (commit after every window). This is the at-least-once knob: a crash
+    /// redelivers at most this many windows, the one in hand included.
     pub commit_every_batches: u32,
     /// The offset to begin consuming at: normally the consumer's last committed offset (so a reconnect
     /// resumes exactly where it left off and the uncommitted span redelivers). Defaults to `0` (the
@@ -4444,19 +4460,25 @@ impl StreamBatch {
 ///
 /// # At-least-once preserved
 ///
-/// The handle commits only offsets it has HANDED to the caller and whose window the commit cadence has
-/// reached; a prefetched-but-not-yet-returned window is never committed. So a crash redelivers every
-/// fetched-but-uncommitted record (including anything read-ahead pulled) and loses nothing — the same
-/// consumer-managed at-least-once contract as the raw [`Client::stream_fetch`]. To tighten the
-/// redeliver window, lower [`StreamConsumerConfig::commit_every_batches`] or call
-/// [`StreamingConsumer::commit_now`] at a precise processed-up-to point.
+/// The periodic commit covers only windows the caller is DONE with: calling
+/// [`StreamingConsumer::next_batch`] says that every window returned before has been processed. The one
+/// in hand and a prefetched one are never committed. So a crash redelivers every uncommitted record and
+/// loses nothing: the same consumer-managed at-least-once contract as the raw [`Client::stream_fetch`].
+/// To tighten the redeliver window, lower [`StreamConsumerConfig::commit_every_batches`], or call
+/// [`StreamingConsumer::commit_now`] as soon as a window is processed.
 ///
 /// # Errors and connection state
 ///
-/// An error affects the underlying [`Client`] exactly as it does for [`Client::fetch_batch`]: a server
-/// error (e.g. the group is not streaming) leaves it usable, an interrupted request closes it. Dropping
-/// the handle without [`StreamingConsumer::finish`] is safe too: the next request on the [`Client`]
-/// discards a read-ahead that is still in flight.
+/// An error affects the underlying [`Client`] exactly as it does for [`Client::fetch_batch`].
+///
+/// - A server error (the group is not streaming, a commit was refused) leaves it usable. A window that was
+///   read before the error is returned by the next call. A refused commit is tried again a few windows later
+///   with the position reached by then.
+/// - An interrupted request closes it. Whatever was not committed is delivered again to a new consumer
+///   that starts at [`StreamingConsumer::committed_offset`].
+///
+/// Dropping the handle without [`StreamingConsumer::finish`] is safe too: the next request on the [`Client`] discards a
+/// read-ahead that is still in flight.
 #[derive(Debug)]
 pub struct StreamingConsumer<'a> {
     client: &'a mut Client,
@@ -4464,26 +4486,25 @@ pub struct StreamingConsumer<'a> {
     group: String,
     /// The window size, commit cadence, and read-ahead policy.
     config: StreamConsumerConfig,
-    /// The next offset to fetch from: advanced by the count of records each window delivers. This is
-    /// the consumer's own cursor; it is what a reconnect would resume from.
+    /// The next offset to fetch from: one past everything handed to the caller. This is the consumer's
+    /// own cursor.
     next_offset: u64,
     /// The highest offset the handle has COMMITTED up to (exclusive). Starts at `start_offset` (already
     /// durable from a prior run). The retention floor for this group is pinned here, not at
     /// `next_offset`.
     committed: u64,
-    /// How many windows have been fetched since the last commit: when it reaches
-    /// `commit_every_batches`, the handle commits up to `next_offset` and resets this to `0`.
+    /// How many windows have been handed out since the last commit: once it has reached
+    /// `commit_every_batches`, the next call commits up to `next_offset` and resets this to `0`.
     batches_since_commit: u32,
     /// The BOUNDED read-ahead slot: `Some(limit)` when a next-window `StreamFetch` has been pipelined
     /// and its response is not yet drained (the `limit` is the frame cap that read must honor); `None`
     /// when no prefetch is outstanding. At most one is ever held, which is what bounds the read-ahead.
     prefetch: Option<usize>,
-    /// A drained-but-not-yet-returned read-ahead window, held when [`StreamingConsumer::commit_now`] had
-    /// to clear the wire (a `StreamCommit` is a request/reply that cannot run with a prefetch response
-    /// unread on the FIFO). The next [`StreamingConsumer::next_batch`] returns this BEFORE issuing a new
-    /// fetch, so no record is lost and the at-most-one-window-ahead bound still holds (the stash IS that
-    /// one window, just already materialized). `None` in the common path, where the periodic commit runs
-    /// on an already-clean wire and never needs to drain a prefetch.
+    /// A window that has been read but not returned yet: the read-ahead one, when
+    /// [`StreamingConsumer::commit_now`] had to clear the wire (a `StreamCommit` is a request/reply that
+    /// cannot run with a prefetch response unread on the FIFO), or the current one, while
+    /// [`StreamingConsumer::next_batch`] can still fail. The next `next_batch` returns this BEFORE
+    /// issuing a new fetch, so no record is lost and the at-most-one-window-ahead bound still holds.
     stashed: Option<Fetch>,
 }
 
@@ -4501,51 +4522,66 @@ impl StreamingConsumer<'_> {
     }
 
     /// Fetches the NEXT window of streaming records (Tier-S, #550) and advances the consumer's cursor,
-    /// committing the cumulative offset PERIODICALLY (per [`StreamConsumerConfig::commit_every_batches`])
-    /// and (by default) PREFETCHING the window after this one. Returns the batch's messages and any
-    /// advisories; an EMPTY batch ([`StreamBatch::is_empty`]) means the stream has drained to its
-    /// durable head.
+    /// committing the windows returned BEFORE it PERIODICALLY (per
+    /// [`StreamConsumerConfig::commit_every_batches`]) and (by default) PREFETCHING the window after it.
+    /// Returns the batch's messages and any advisories; an EMPTY batch ([`StreamBatch::is_empty`]) means
+    /// the stream has drained to its durable head.
     ///
-    /// The caller processes the returned `messages` and then calls `next_batch` again; it does NOT ack
-    /// them individually (the handle commits cumulatively by offset). To force a commit at a precise
-    /// processed-up-to point, call [`StreamingConsumer::commit_now`] between batches.
+    /// Call this only once the previous batch has been processed: that is what allows committing it. The
+    /// caller does NOT ack messages individually (the handle commits cumulatively by offset). To commit
+    /// a batch without asking for the next one, call [`StreamingConsumer::commit_now`].
     ///
     /// # Errors
-    /// Returns a [`ClientError`] on an IO error, a server error (the group is not streaming, or Tier-S
-    /// was not negotiated), or a malformed/over-cap response. An interrupted request closes the
-    /// [`Client`].
+    /// Returns a [`ClientError`] on an IO error, a server error (the group is not streaming, Tier-S was
+    /// not negotiated, or a commit was refused), or a malformed/over-cap response. An interrupted request
+    /// closes the [`Client`].
     pub fn next_batch(&mut self) -> Result<StreamBatch, ClientError> {
-        let start = self.next_offset;
-        // Read this window, in priority order: (1) a window a precise `commit_now` already drained and
-        // stashed; (2) a pipelined read-ahead response outstanding on the wire; (3) a fresh synchronous
-        // fetch. All three yield the SAME contiguous run starting at `start` — the read-ahead only moves
-        // WHEN the request was written, never WHICH records come back.
-        let fetch = if let Some(stashed) = self.stashed.take() {
-            stashed
+        // Read this window, in priority order: (1) one that is already held; (2) a pipelined read-ahead
+        // response outstanding on the wire; (3) a fresh synchronous fetch. All three yield the SAME run
+        // from `next_offset`: the read-ahead only moves WHEN the request was written, never WHICH
+        // records come back.
+        let read = if let Some(held) = self.stashed.take() {
+            Ok(held)
         } else if let Some(limit) = self.prefetch.take() {
-            self.client.read_stream_fetch_response(limit)?
+            self.client.read_stream_fetch_response(limit)
         } else {
-            self.client
-                .stream_fetch(start, self.window_records(), self.config.max_bytes)?
+            self.client.stream_fetch(
+                self.next_offset,
+                self.window_records(),
+                self.config.max_bytes,
+            )
         };
-        let delivered = u64::try_from(fetch.messages.len()).unwrap_or(u64::MAX);
-        self.next_offset = self.next_offset.saturating_add(delivered);
-
-        // Periodic cumulative commit FIRST, before any read-ahead is in flight. A `StreamCommit` is a
-        // request/REPLY round-trip, and this is a single FIFO connection: committing while a pipelined
-        // prefetch response sat unread would make the commit consume the prefetch's
-        // delivery instead of the commit's `Ok`. Doing the commit on a CLEAN wire (no prefetch
-        // outstanding — the slot was `take`n above) keeps the FIFO unambiguous. Count this window, and
-        // when the cadence is reached commit up to the consumer's cursor (exclusive) so retention
-        // advances and the at-least-once redeliver window is bounded to the windows fetched since. An
-        // empty window does not tick the cadence (no new ground) but still flushes any pending progress
-        // so a drained stream durably checkpoints.
-        if delivered > 0 {
-            self.batches_since_commit = self.batches_since_commit.saturating_add(1);
-            if self.batches_since_commit >= self.commit_cadence() {
-                self.commit_now()?;
+        let commit_due = self.batches_since_commit >= self.commit_cadence();
+        let window = match read {
+            Ok(window) => window,
+            Err(e) => {
+                // The caller is done with the earlier windows whether or not there is another one.
+                if commit_due && !self.client.is_closed() {
+                    let _ = self.commit_now();
+                }
+                return Err(e);
             }
+        };
+        let next_offset = window.next_offset(self.next_offset);
+        let drained = window.messages.is_empty();
+        let mut notices = Fetch::default();
+        if drained {
+            notices = window;
         } else {
+            // Hold the window until nothing can fail any more, so that an error does not lose it. An empty
+            // one is not worth holding: there may be messages by the time of the next call.
+            self.stashed = Some(window);
+        }
+
+        // Periodic cumulative commit of the windows returned EARLIER. The caller asked for another, so
+        // it is done with those; the window just read must not be covered, because a crash while the
+        // caller processes it would then lose it. An empty window flushes any pending progress, so that a
+        // drained stream durably checkpoints. This runs before the read-ahead is sent: a `StreamCommit`
+        // is a request/REPLY round-trip on this single FIFO connection, so it needs a CLEAN wire.
+        if drained || commit_due {
+            // A refusal can be final, when retention has passed this offset. So it is reported once, and
+            // the commit is not due again until the next few windows: the next call returns the held one.
+            self.batches_since_commit = 0;
             self.commit_now()?;
         }
 
@@ -4555,9 +4591,9 @@ impl StreamingConsumer<'_> {
         // block), and only ONE is ever outstanding (`self.prefetch` holds at most one slot), which bounds
         // it. The prefetched window obeys the same `max_records` / `max_bytes` budget, so the outstanding
         // memory is at most two windows and never an unbounded buffer.
-        if self.config.read_ahead && delivered > 0 {
+        if self.config.read_ahead && !drained {
             let limit = self.client.send_stream_fetch(
-                self.next_offset,
+                next_offset,
                 self.window_records(),
                 self.config.max_bytes,
                 None,
@@ -4567,19 +4603,24 @@ impl StreamingConsumer<'_> {
             self.prefetch = Some(limit);
         }
 
+        self.next_offset = next_offset;
+        if !drained {
+            self.batches_since_commit = self.batches_since_commit.saturating_add(1);
+        }
+        let window = self.stashed.take().unwrap_or(notices);
         Ok(StreamBatch {
-            messages: fetch.messages,
-            dead_letters: fetch.dead_letters,
-            truncations: fetch.truncations,
-            gaps: fetch.gaps,
+            messages: window.messages,
+            dead_letters: window.dead_letters,
+            truncations: window.truncations,
+            gaps: window.gaps,
         })
     }
 
     /// Commits the cumulative offset NOW, up to the consumer's current cursor (every record handed to
-    /// the caller so far): the precise-commit hook over the handle's periodic auto-commit. Idempotent —
-    /// a no-op when nothing new has been fetched since the last commit. Use it to checkpoint at an exact
-    /// processed boundary, or before pausing, so the at-least-once redeliver window is exactly the
-    /// records not yet processed.
+    /// the caller so far, INCLUDING the last batch): the precise-commit hook over the handle's periodic
+    /// auto-commit. Call it only once that batch has been processed. Idempotent: a no-op when nothing new
+    /// has been returned since the last commit. Use it to checkpoint at an exact processed boundary, or
+    /// before pausing, so the at-least-once redeliver window is exactly the records not yet processed.
     ///
     /// # Errors
     /// Returns [`ClientError::Server`] if the server rejects the commit (the group is not streaming, or
@@ -4603,9 +4644,10 @@ impl StreamingConsumer<'_> {
         Ok(())
     }
 
-    /// Drains any outstanding read-ahead response and COMMITS the consumer's cursor, returning the
-    /// final committed offset (exclusive). Call this instead of dropping the handle, so that a pending
-    /// periodic commit is not lost.
+    /// Drains any outstanding read-ahead response and COMMITS the consumer's cursor (every record handed
+    /// to the caller, INCLUDING the last batch), returning the final committed offset (exclusive). Call
+    /// this instead of dropping the handle once the last batch has been processed, so that a pending
+    /// periodic commit is not lost. If processing failed, drop the handle: the batch is then redelivered.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or a malformed response while draining
@@ -8306,10 +8348,10 @@ toYtkjmdU2eQ2pK/3gM=
     #[test]
     fn streaming_consumer_default_fetches_in_batches_and_commits_periodically_not_per_record() {
         // #550: the batched DEFAULT. A window of 4 over 10 records is 3 fetches (4 + 4 + 2), and a
-        // commit cadence of 2 commits after windows 2 and 3 — NOT once per record. We drive the
-        // consumer to drain, then a SECOND streaming consumer subscribed to the SAME group resumes
-        // from the committed offset and sees NOTHING (everything was committed), proving the periodic
-        // commit advanced the durable cursor cumulatively.
+        // commit cadence of 2 commits once windows 1 and 2 are processed, and again on drain: NOT once
+        // per record. We drive the consumer to drain, then a SECOND streaming consumer subscribed to the
+        // SAME group resumes from the committed offset and sees NOTHING (everything was committed),
+        // proving the periodic commit advanced the durable cursor cumulatively.
         let (addr, shutdown, handle) = start_server();
         produce_n(addr, 10);
 
@@ -8338,16 +8380,21 @@ toYtkjmdU2eQ2pK/3gM=
         let b1 = consumer.next_batch().unwrap();
         assert_eq!(b1.messages.len(), 4);
         assert_eq!(b1.messages[0].offset, 4);
-        // The cadence (2) is reached: the cumulative commit covers offsets [0, 8).
         assert_eq!(
             consumer.committed_offset(),
-            8,
-            "periodic commit after two windows"
+            0,
+            "window two is still being processed"
         );
 
         let b2 = consumer.next_batch().unwrap();
         assert_eq!(b2.messages.len(), 2, "the short tail window");
         assert_eq!(consumer.next_offset(), 10);
+        // The cadence (2) is reached: the cumulative commit covers offsets [0, 8).
+        assert_eq!(
+            consumer.committed_offset(),
+            8,
+            "periodic commit once two windows are processed"
+        );
 
         // Drained: an empty window flushes the final commit so the whole prefix is durable.
         let b3 = consumer.next_batch().unwrap();
@@ -8401,32 +8448,21 @@ toYtkjmdU2eQ2pK/3gM=
         let mut consumer = c.streaming_consumer_with("s", &cfg);
 
         let mut seen = Vec::new();
-        // Two windows: [0,4) then [4,8). The cadence-2 commit fires after the second, committing [0,8).
-        for _ in 0..2 {
+        // Three windows: [0,4), [4,8), [8,10). Asking for the third says that the first two are
+        // processed, which reaches the cadence and commits [0,8). The third is in the caller's hands and
+        // NOT committed: this is the at-risk span.
+        for _ in 0..3 {
             for m in consumer.next_batch().unwrap().messages {
                 seen.push(m.offset);
             }
-        }
-        let committed = consumer.committed_offset();
-        assert_eq!(
-            committed, 8,
-            "the periodic commit durably checkpointed [0,8)"
-        );
-        // A third window fetches [8,10) and hands it to the caller, but the cadence has NOT been
-        // reached again, so it is NOT committed: this is the uncommitted, at-risk span.
-        for m in consumer.next_batch().unwrap().messages {
-            seen.push(m.offset);
         }
         assert_eq!(
             seen,
             (0..10).collect::<Vec<u64>>(),
             "all 10 delivered pre-crash"
         );
-        assert_eq!(
-            consumer.committed_offset(),
-            8,
-            "[8,10) is uncommitted at crash"
-        );
+        let committed = consumer.committed_offset();
+        assert_eq!(committed, 8, "[8,10) is uncommitted at crash");
         // CRASH: drop the consumer and the connection WITHOUT finishing/committing the last window.
         drop(consumer);
         drop(c);
