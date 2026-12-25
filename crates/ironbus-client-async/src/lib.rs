@@ -2118,14 +2118,16 @@ impl AsyncFireForgetProducer<'_> {
 ///
 /// # Errors and connection state
 ///
-/// An error affects the underlying [`AsyncClient`] exactly as it does for [`AsyncClient::fetch_batch`]: a
-/// server error (e.g. the group is not streaming) leaves it usable, an interrupted or cancelled call
-/// closes it. No record is lost either way: a window that was read before the error is returned by the
-/// next call. Dropping the handle without [`AsyncStreamingConsumer::finish`] is safe too: the next
-/// request on the [`AsyncClient`] discards a read-ahead that is still in flight. A verbatim port of the sync
-/// `StreamingConsumer`'s FIFO discipline — the single-connection commit-on-a-clean-wire rule (drain any
-/// outstanding prefetch into the stash before a `StreamCommit`) holds identically, since the wire
-/// contract is unchanged and only the IO awaits.
+/// An error affects the underlying [`AsyncClient`] exactly as it does for [`AsyncClient::fetch_batch`].
+///
+/// - A server error (the group is not streaming, a commit was refused) leaves it usable. A window that was
+///   read before the error is returned by the next call. A refused commit is tried again a few windows later
+///   with the position reached by then.
+/// - An interrupted or cancelled call closes it. Whatever was not committed is delivered again to a new consumer
+///   that starts at [`AsyncStreamingConsumer::committed_offset`].
+///
+/// Dropping the handle without [`AsyncStreamingConsumer::finish`] is safe too: the next request on the
+/// [`AsyncClient`] discards a read-ahead that is still in flight.
 #[derive(Debug)]
 pub struct AsyncStreamingConsumer<'a> {
     client: &'a mut AsyncClient,
@@ -2186,10 +2188,10 @@ impl AsyncStreamingConsumer<'_> {
         // response outstanding on the wire; (3) a fresh awaited fetch. All three yield the SAME run from
         // `next_offset`: the read-ahead only moves WHEN the request was written, never WHICH records come
         // back.
-        let window = if let Some(held) = self.stashed.take() {
-            held
+        let read = if let Some(held) = self.stashed.take() {
+            Ok(held)
         } else if let Some(limit) = self.prefetch.take() {
-            self.client.read_stream_fetch_response(limit).await?
+            self.client.read_stream_fetch_response(limit).await
         } else {
             self.client
                 .stream_fetch(
@@ -2197,19 +2199,39 @@ impl AsyncStreamingConsumer<'_> {
                     self.window_records(),
                     self.config.max_bytes,
                 )
-                .await?
+                .await
+        };
+        let commit_due = self.batches_since_commit >= self.commit_cadence();
+        let window = match read {
+            Ok(window) => window,
+            Err(e) => {
+                // The caller is done with the earlier windows whether or not there is another one.
+                if commit_due && !self.client.is_closed() {
+                    let _ = self.commit_now().await;
+                }
+                return Err(e);
+            }
         };
         let next_offset = window.next_offset(self.next_offset);
         let drained = window.messages.is_empty();
-        // Hold the window until nothing can fail or be cancelled any more, so that neither loses it.
-        self.stashed = Some(window);
+        let mut notices = Fetch::default();
+        if drained {
+            notices = window;
+        } else {
+            // Hold the window until nothing can fail any more, so that an error does not lose it. An empty
+            // one is not worth holding: there may be messages by the time of the next call.
+            self.stashed = Some(window);
+        }
 
         // Periodic cumulative commit of the windows returned EARLIER. The caller asked for another, so
         // it is done with those; the window just read must not be covered, because a crash while the
         // caller processes it would then lose it. An empty window flushes any pending progress, so that a
         // drained stream durably checkpoints. This runs before the read-ahead is sent: a `StreamCommit`
         // is a request/REPLY round-trip on this single FIFO connection, so it needs a CLEAN wire.
-        if drained || self.batches_since_commit >= self.commit_cadence() {
+        if drained || commit_due {
+            // A refusal can be final, when retention has passed this offset. So it is reported once, and
+            // the commit is not due again until the next few windows: the next call returns the held one.
+            self.batches_since_commit = 0;
             self.commit_now().await?;
         }
 
@@ -2235,7 +2257,7 @@ impl AsyncStreamingConsumer<'_> {
         if !drained {
             self.batches_since_commit = self.batches_since_commit.saturating_add(1);
         }
-        let window = self.stashed.take().unwrap_or_default();
+        let window = self.stashed.take().unwrap_or(notices);
         Ok(StreamBatch {
             messages: window.messages,
             dead_letters: window.dead_letters,

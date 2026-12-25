@@ -15,8 +15,9 @@
 //! `next_batch` again — it does NOT ack records one by one.
 //!
 //! Delivery is at-least-once: everything in `[committed_offset(), next_offset())` redelivers on a
-//! crash, so processing must be idempotent. [`StreamingConsumer::finish`] flushes a final commit, so a
-//! rerun of this example resumes from the durable cursor and sees only new records.
+//! crash, so processing must be idempotent. [`StreamingConsumer::finish`] flushes a final commit. A
+//! consumer starts at [`StreamConsumerConfig::start_offset`], which is 0 here, so a rerun of this example
+//! reads everything again. To resume, save the committed offset and start there.
 //!
 //! Run a broker, then the example:
 //!
@@ -117,9 +118,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Flush a final commit and report the durable cursor. A rerun resumes from here: it will see
-    // only records produced after this point, because the periodic + final commits advanced the
-    // group's durable offset cumulatively.
+    // Flush a final commit and report the durable cursor. To go on from here in the next run, save this
+    // offset and pass it as `StreamConsumerConfig::start_offset`.
     let committed = stream.finish()?;
     println!("done: streamed {total} records; durable cursor now at offset {committed}");
     Ok(())

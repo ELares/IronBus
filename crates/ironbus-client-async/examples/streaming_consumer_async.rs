@@ -7,7 +7,8 @@
 //! commits the cumulative offset periodically. The caller processes each window and awaits the next —
 //! it does NOT ack records individually. Delivery is at-least-once:
 //! `[committed_offset(), next_offset())` redelivers on a crash, so processing must be idempotent, and
-//! [`AsyncStreamingConsumer::finish`] flushes a final commit so a rerun resumes from the durable cursor.
+//! [`AsyncStreamingConsumer::finish`] flushes a final commit. A rerun reads
+//! everything again: to resume, save the committed offset and pass it as `StreamConsumerConfig::start_offset`.
 //!
 //! One `AsyncClient` per task: the wire is request-response FIFO per connection.
 //!
