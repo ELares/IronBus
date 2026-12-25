@@ -702,13 +702,20 @@ zero on a broker with no DoS defense configured; see
 
 ```
 ironbus_disk_free_bytes        free bytes on the filesystem the durable log lives on (-1 = in-memory / unavailable)
+ironbus_disk_min_free_bytes    bytes that stay free there, --min-free-bytes (-1 if ironbus_disk_free_bytes is)
+ironbus_disk_full              1 if there is no space for more messages, 0 if there is
 ironbus_durable_record_bytes   stored record bytes currently durable on disk (the footprint disk-free is measured against)
 ironbus_segment_count          open + sealed durable-log segment files on disk
 ```
 
-Disk-free is read **out-of-band** (a `df -k -P` on the data-dir filesystem) in the
-scrape, off the engine lock, like RSS; it degrades to the `-1` sentinel for an
-in-memory broker or a platform where `df` is unavailable.
+The first two are read **out-of-band** in the scrape (the broker asks the filesystem of the
+data directory), off the engine lock, like RSS. They are `-1` for an in-memory broker, and
+where the filesystem does not say how much space it has.
+
+A message is refused if it does not fit between the two. `ironbus_disk_full` is `1` once they
+are less than 1 MiB apart, and also if the last message was refused because the disk is full,
+which can have other reasons, such as a quota or a filesystem without free inodes. A refusal
+counts for 5 minutes, or until a message is accepted. The text of `/readyz` says the same.
 
 ### RAM ratios (#574)
 

@@ -6,9 +6,11 @@ mod broker;
 
 use broker::{message, Broker};
 use ironbus_client::{Client, ClientConfig, ClientError, ServerErrorCode};
+use ironbus_storage::io::DiskSpace;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// 96 kB that no compression makes smaller, neither in the broker nor in the file system.
 fn random(number: u64) -> Vec<u8> {
@@ -74,44 +76,99 @@ fn fill_up(file: &Path) {
     assert!(is_full, "the disk is too large");
 }
 
+/// Whether a broker tells a monitoring system that its disk is full.
+fn reports_a_full_disk(health: &str) -> bool {
+    let check = Command::new(env!("CARGO_BIN_EXE_ironbus"))
+        .args(["server", "check", "--health-addr", health])
+        .output()
+        .unwrap();
+    let answer = String::from_utf8(check.stdout).unwrap();
+    // Not every disk can tell how much of it a program can really use.
+    let is_full = [
+        "bytes are free on the disk, so new messages can be refused",
+        "new messages are refused because the disk is full",
+    ];
+    let is_full = is_full.iter().any(|text| answer.contains(text));
+    let code = if is_full { 3 } else { 0 };
+    assert_eq!(check.status.code(), Some(code), "{answer}");
+    is_full
+}
+
+/// No disk has so much space that this broker takes a message. It says why, to everybody who asks.
+#[test]
+fn a_broker_leaves_space_free_for_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let min_free = u64::MAX.to_string();
+    let settings = ["--min-free-bytes", &min_free];
+    let (broker, health) = Broker::start_with_health(dir.path(), &settings);
+    assert!(reports_a_full_disk(&health)); // It knows before it has refused any.
+    for stream in ["", "orders"] {
+        let mut client = connect(&broker, stream, "a");
+        assert!(!publish(&mut client, stream, 0));
+        consume(&mut client, 0, 0);
+    }
+    assert!(reports_a_full_disk(&health));
+
+    let log = broker.stop();
+    let why = format!("bytes are free, and {min_free} are to stay free");
+    let mut refusals = log.iter().filter(|line| line.contains(&why));
+    assert!(
+        refusals.any(|line| line.contains("refusing new messages")),
+        "{log:?}"
+    );
+}
+
 /// It needs `IRONBUS_SMALL_DISK`, a directory on a disk with some 100 MB, which it fills up.
 #[test]
 #[ignore = "needs a small disk, as CI has one"]
 fn a_broker_goes_on_after_its_disk_was_full() {
     let small_disk = PathBuf::from(std::env::var_os("IRONBUS_SMALL_DISK").unwrap());
     for stream in ["", "orders"] {
-        let dir = tempfile::tempdir_in(&small_disk).unwrap();
-        fill_up_and_go_on(dir.path(), stream);
+        for min_free_bytes in [None, Some("0")] {
+            let dir = tempfile::tempdir_in(&small_disk).unwrap();
+            fill_up_and_go_on(dir.path(), stream, min_free_bytes);
+        }
     }
 }
 
-fn fill_up_and_go_on(dir: &Path, stream: &str) {
+fn fill_up_and_go_on(dir: &Path, stream: &str, min_free_bytes: Option<&str>) {
     let data = dir.join("data");
     let others = dir.join("others");
     let some: Vec<u8> = (0..500).flat_map(random).collect();
     std::fs::write(&others, some).unwrap();
 
     // This saves the position of the consumer for the first time, for which it needs space.
-    let segments = ["--max-segment-bytes", "4000000"];
-    let broker = Broker::start(&data, &segments);
+    let mut settings = vec!["--max-segment-bytes", "4000000"];
+    if let Some(bytes) = min_free_bytes {
+        settings.extend(["--min-free-bytes", bytes]);
+    }
+    let broker = Broker::start(&data, &settings);
     let mut client = connect(&broker, stream, "a");
     assert!(publish(&mut client, stream, 0));
     consume(&mut client, 0, 1);
     broker.stop();
 
-    let broker = Broker::start(&data, &segments);
+    let (broker, health) = Broker::start_with_health(&data, &settings);
+    assert!(!reports_a_full_disk(&health));
     let mut client = connect(&broker, stream, "a");
     let end = (1..2_000)
         .find(|&number| !publish(&mut client, stream, number))
         .unwrap();
     assert!(end > 50, "{end}");
+    assert!(reports_a_full_disk(&health));
+    if min_free_bytes.is_none() {
+        let disk = DiskSpace::of_directory(dir).unwrap();
+        let min_free = disk.total / 20;
+        assert!(disk.free > min_free * 9 / 10, "{disk:?}");
+        assert!(disk.free < min_free + 1_000_000, "{disk:?}");
+    }
     fill_up(&others);
     assert!(!publish(&mut client, stream, end));
     consume(&mut client, 1, end);
     broker.stop();
 
     fill_up(&others);
-    let broker = Broker::start(&data, &segments);
+    let (broker, health) = Broker::start_with_health(&data, &settings);
     // The start gives back what a segment has reserved, but not used.
     fill_up(&others);
     let mut client = connect(&broker, stream, "a");
@@ -123,8 +180,9 @@ fn fill_up_and_go_on(dir: &Path, stream: &str) {
     for number in end..end + 100 {
         assert!(publish(&mut client, stream, number), "{number}");
     }
+    assert!(!reports_a_full_disk(&health));
     consume(&mut client, end, end + 100);
     broker.stop();
-    let broker = Broker::start(&data, &segments);
+    let broker = Broker::start(&data, &settings);
     consume(&mut connect(&broker, stream, "c"), 0, end + 100);
 }

@@ -20,8 +20,8 @@ use crate::loss::{LossEvent, LossReport, ReasonCode};
 use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
 use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
-    add_anchor, write_footer, OwnedRecord, Position, RawByteRun, RecoveryScan, SegmentReader,
-    SegmentWriter, StorageError,
+    add_anchor, write_footer, OwnedRecord, Position, RawByteRun, RecoveryScan, Reserving,
+    SegmentReader, SegmentWriter, StorageError,
 };
 use bytes::Bytes;
 use ironbus_core::clock::Clock;
@@ -147,6 +147,14 @@ pub struct LogConfig {
     /// space first. But some file systems cannot reserve any, and a commit that finds none for its records
     /// stops the log. Set it for a log that commits after each record, so that it only refuses the record there.
     pub write_at_once: bool,
+
+    /// How many bytes of the disk stay free. A record that needs some of them is refused with
+    /// [`StorageError::DiskFull`]. So there is always space for the rest that has to be stored, such as the
+    /// positions of the consumers, and for the other programs on the machine.
+    ///
+    /// `None`, the default, keeps a twentieth of the disk free, but at most 64 MiB. `0` uses all of it. This has
+    /// no effect if the free space is not known, as in memory.
+    pub min_free_bytes: Option<u64>,
 }
 
 /// What opening a log does if it finds damaged records in a finished segment, which only happens if the disk
@@ -239,6 +247,7 @@ impl LogConfig {
             damaged_segments: DamagedSegments::default(),
             cut_at_damage: false,
             write_at_once: false,
+            min_free_bytes: None,
         })
     }
 
@@ -291,6 +300,13 @@ impl LogConfig {
     #[must_use]
     pub fn with_tindex_stride_records(mut self, stride: u32) -> LogConfig {
         self.tindex_stride_records = stride.max(1);
+        self
+    }
+
+    /// Sets how much of the disk stays free ([`LogConfig::min_free_bytes`]).
+    #[must_use]
+    pub fn with_min_free_bytes(mut self, min_free_bytes: Option<u64>) -> LogConfig {
+        self.min_free_bytes = min_free_bytes;
         self
     }
 
@@ -347,6 +363,7 @@ impl Default for LogConfig {
             damaged_segments: DamagedSegments::default(),
             cut_at_damage: false,
             write_at_once: false,
+            min_free_bytes: None,
         }
     }
 }
@@ -2429,7 +2446,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     fn configured(&self, writer: SegmentWriter<F::File>) -> SegmentWriter<F::File> {
         writer
             .writing_at_once(self.config.write_at_once)
-            .reserving(self.config.roll_bytes(), self.sealed_record_bytes)
+            .reserving(Reserving {
+                full: self.config.roll_bytes(),
+                others: self.sealed_record_bytes,
+                min_free_bytes: self.config.min_free_bytes,
+            })
     }
 
     /// Settles what recovery has found to be lost: the damaged records in the segments `flawed` and in the

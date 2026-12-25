@@ -122,6 +122,9 @@ pub struct ActorWatchdog {
     freeze_reason: OnceLock<String>,
     /// How many streams are not available, published in the same way.
     unavailable_streams: AtomicUsize,
+    /// When the last message was refused because the disk is full, published in the same way. `0` if the last one
+    /// was accepted.
+    refused_for_space_at: AtomicU64,
 }
 
 impl ActorWatchdog {
@@ -135,6 +138,7 @@ impl ActorWatchdog {
             writer_healthy: AtomicBool::new(true),
             freeze_reason: OnceLock::new(),
             unavailable_streams: AtomicUsize::new(0),
+            refused_for_space_at: AtomicU64::new(0),
         }
     }
 
@@ -241,6 +245,21 @@ impl ActorWatchdog {
     #[must_use]
     pub fn unavailable_streams(&self) -> usize {
         self.unavailable_streams.load(Ordering::Relaxed)
+    }
+
+    /// Publishes when the last message was refused because the disk is full. `None` if the last one was accepted.
+    pub fn publish_refused_for_space(&self, at: Option<u64>) {
+        let at = at.map_or(0, |at| at.max(1));
+        self.refused_for_space_at.store(at, Ordering::Relaxed);
+    }
+
+    /// Whether the last message was refused because the disk is full, as published last. That counts for five
+    /// minutes. After that, there can be space again, and nobody has published anything since.
+    #[must_use]
+    pub fn refuses_for_space(&self, now_monotonic_nanos: u64) -> bool {
+        const COUNTS_FOR_NANOS: u64 = 5 * 60 * 1_000_000_000;
+        let at = self.refused_for_space_at.load(Ordering::Relaxed);
+        at != 0 && now_monotonic_nanos.saturating_sub(at) < COUNTS_FOR_NANOS
     }
 
     /// The last-published writer live/frozen state, read non-blockingly by `/readyz` (#862) so it never

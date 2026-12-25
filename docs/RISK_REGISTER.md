@@ -119,7 +119,8 @@ the defending mechanism and a test cited to the source.
   `/metrics`, and golden-path levels (including #133 step 8 over the real binary).
   If the device fills up all the same, a log refuses messages with the non-fatal
   `StorageError::DiskFull` until there is space again, because it reserves the space
-  for a message before it accepts it
+  for a message before it accepts it. It leaves a twentieth of the device free, at
+  most 64 MiB, or what `--min-free-bytes` says
   ([WAL.md](WAL.md#when-the-disk-itself-is-full), #867).
 - **Residual risk:** the caps are per-log and opt-in (`0` = unlimited is the
   default). The DLQ sink, the cursor checkpoints, and the data log are not jointly

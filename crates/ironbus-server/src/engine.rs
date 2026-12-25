@@ -4516,6 +4516,9 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// named `b/g` on a stream `a/orders` keeps its full #566 consumer-safe protection (no silent loss).
     cross_tenant_sharing_active: bool,
     log_throttles: LogThrottles,
+    /// When the last message was refused because the disk is full, on the monotonic clock. `None` if the last one
+    /// was accepted.
+    refused_for_space_at: Option<u64>,
     housekeeping_failures: HousekeepingFailures,
     /// When [`Engine::sweep_idle_groups`] goes on after a failure, on the monotonic clock.
     idle_sweep_resumes_at: u64,
@@ -5031,6 +5034,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             damaged_segments: config.log.damaged_segments,
             cut_at_damage: false,
             write_at_once: true,
+            // A consumer can only go on once its poison message is stored here.
+            min_free_bytes: Some(0),
         };
         // The dead-letter TARGET subdirs (#551): the configured dead-letter EXCHANGE's ordered
         // target list, or the single default fixed `dlq/` (byte-identical to today) when none is
@@ -5199,6 +5204,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             damaged_segments: config.log.damaged_segments,
             cut_at_damage: false,
             write_at_once: true,
+            min_free_bytes: config.log.min_free_bytes,
         };
         let txn = if Self::txn_dir_exists(&log) {
             Some(TxnStore::open(
@@ -5412,6 +5418,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // (#1170): a single-tenant broker never excludes a group from the reap floor.
             cross_tenant_sharing_active: false,
             log_throttles: LogThrottles::default(),
+            refused_for_space_at: None,
             housekeeping_failures: HousekeepingFailures::default(),
             idle_sweep_resumes_at: 0,
             // The opt-in dedup registry (#33), sized by the configured window. Empty until a
@@ -7211,7 +7218,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // name (bounded + overflow-folded so an unbounded stream cardinality cannot OOM the node). The
         // default stream is counted in `append_no_sync` under the empty label; a named produce never
         // reaches `append_no_sync` (it routes through the StreamSet), so the two paths never double-count.
-        self.registry.record_stream_produced(stream.as_bytes());
+        self.accepted(stream);
         // ONE coordinated commit tick (#678): K dirtied named streams => K fdatasync barriers,
         // amortized over the batch; a clean stream costs nothing. The default `""` slot is never
         // dirtied here, so this never syncs the root a second time.
@@ -7284,7 +7291,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let position = appended.map_err(|e| self.append_failed(id.name(), e))?;
         // Per-stream PRODUCE throughput (#571), keyed by the stream name exactly as the per-stream
         // mode counts it (bounded + overflow-folded).
-        self.registry.record_stream_produced(id.name().as_bytes());
+        self.accepted(id.name());
         // ONE covering fdatasync on the ONE shared log, BEFORE the ack (I2, ack-implies-durable). A
         // failed barrier freezes the shared log's writer and surfaces here — the record is NOT acked
         // and every subsequent shared append is refused (`WriterFrozen`), the same fail-closed
@@ -7616,7 +7623,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let idx = ps.next_partition(message.key);
         let offset = self.append_to_partition(id, idx, message)?;
         // Per-stream PRODUCE throughput (#571), keyed by the stream name (bounded/overflow-folded).
-        self.registry.record_stream_produced(id.name().as_bytes());
+        self.accepted(id.name());
         // ONE cross-partition group-commit tick (#591): K dirtied partitions => K fdatasync barriers,
         // amortized over the batch; a clean partition costs nothing. A partition whose covering
         // fdatasync FAILED is FROZEN (its durable head did not advance) -> surface WriterFrozen rather
@@ -8294,7 +8301,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let idx = PartitionIndex::new(u32::from(priority).min(top));
         let offset = self.append_to_partition(id, idx, message)?;
         // Per-stream PRODUCE throughput (#571), keyed by the stream name (bounded/overflow-folded).
-        self.registry.record_stream_produced(id.name().as_bytes());
+        self.accepted(id.name());
         // ONE cross-lane group-commit tick (#591): a lane whose covering fdatasync FAILED is FROZEN
         // (its durable head did not advance) -> surface WriterFrozen rather than ack a non-durable
         // record (I2), exactly as the key-partitioned produce path does on a froze.
@@ -10943,7 +10950,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // record exactly once. A NAMED stream's produce routes through `produce_in_stream` and is
         // counted there under its own label. Bounded + overflow-folded; allocation-free for the (single)
         // default-stream label.
-        self.registry.record_stream_produced(b"");
+        self.accepted("");
         self.counters.produced += 1;
         let bytes = message.key.len() + message.headers.len() + message.payload.len();
         self.counters.produced_bytes = self
@@ -11283,6 +11290,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
+    /// Accounts for a message that `stream` has accepted.
+    fn accepted(&mut self, stream: &str) {
+        self.registry.record_stream_produced(stream.as_bytes());
+        self.refused_for_space_at = None;
+    }
+
+    /// When the last message was refused because the disk is full, on the monotonic clock. `None` if the last one
+    /// was accepted.
+    #[must_use]
+    pub fn refused_for_space_at(&self) -> Option<u64> {
+        self.refused_for_space_at
+    }
+
     /// The error for a message that could not be appended. It is logged if the cause is the broker or its
     /// disk, and not the message. A frozen writer has said so already.
     fn append_failed(&mut self, stream: &str, error: StorageError) -> EngineError {
@@ -11295,6 +11315,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // bound enforced at enqueue that holds even when a stalled drain produces no sojourn samples
             // CoDel could see. `ironbus_codel_backstop_shed_total` is the unified signal for that.
             self.record_backstop_shed();
+        }
+        if matches!(error, StorageError::DiskFull(_)) {
+            self.refused_for_space_at = Some(self.log.now_monotonic());
         }
         if is_over_limit || matches!(error, StorageError::Io(_)) {
             self.log_refused(stream, &error);
@@ -22357,6 +22380,7 @@ mod tests {
             let refused = refused.unwrap();
             assert!(refused > 200, "{}: {refused}", kind.name);
             kind.is_full(&mut e);
+            assert_eq!(e.refused_for_space_at(), None, "{}", kind.name); // The disk is not full.
 
             // It comes back and finds everything.
             kind.reads(&mut e, "g", 1..refused);
@@ -22372,8 +22396,9 @@ mod tests {
         config: EngineConfig,
     ) -> (Disk, impl Fn() -> TestEngine<LimitedFs<F>>) {
         let (fs, disk) = LimitedFs::new(inner, PLENTY);
+        let small = LogConfig::new(400).unwrap();
         let config = EngineConfig {
-            log: LogConfig::new(400).unwrap(),
+            log: small.with_min_free_bytes(config.log.min_free_bytes),
             ..config
         };
         let open =
@@ -22409,6 +22434,7 @@ mod tests {
                 assert!(refused > 20, "{}: {refused}", kind.name);
                 disk.set_free(0);
                 kind.is_full(&mut e);
+                assert!(e.refused_for_space_at().is_some(), "{}", kind.name);
                 kind.reads(&mut e, "a", 0..refused);
                 kind.is_full(&mut e);
                 drop(e);
@@ -22423,6 +22449,7 @@ mod tests {
                 for number in refused..refused + 20 {
                     kind.publish(&mut e, number).unwrap();
                 }
+                assert_eq!(e.refused_for_space_at(), None, "{}", kind.name);
                 kind.reads(&mut e, "b", refused..refused + 20);
                 drop(e);
                 kind.reads(&mut open(), "c", 0..refused + 20);
@@ -22464,6 +22491,45 @@ mod tests {
         assert_eq!(e.committed_offset_in("a"), Offset::new(2));
         let saved = e.committed_offset_in_stream("orders", "a");
         assert_eq!(saved, Offset::new(2));
+    }
+
+    /// That is what a part of the disk stays free for: a consumer can go on, whatever it does with a message.
+    #[test]
+    fn positions_and_dead_letters_may_use_the_space_that_stays_free() {
+        let [default, named, ..] = kinds();
+        for kind in [default, named] {
+            let name = kind.name;
+            let mut config = config(10, 1);
+            config.log.min_free_bytes = Some(200_000);
+            let (disk, open) = limited_disk(InMemoryFs::new(), config);
+            let mut e = open();
+            kind.publish(&mut e, 0).unwrap();
+            disk.set_free(200_000);
+            let refused = (1..30).find(|&i| kind.publish(&mut e, i).is_err());
+            assert!(refused.is_some_and(|i| i > 1), "{name}: {refused:?}");
+
+            message((kind.poll)(&mut e, "g", 0).unwrap());
+            match (kind.poll)(&mut e, "g", 30).unwrap() {
+                Poll::Parked { offset, .. } => assert_eq!(offset.get(), 0, "{name}"),
+                other => panic!("{name}: {other:?}"),
+            }
+            assert_eq!(e.dlq_records(), 1, "{name}");
+            let next = message((kind.poll)(&mut e, "g", 30).unwrap());
+            assert_eq!(
+                (kind.ack)(&mut e, "g", &next.token),
+                AckResult::Acked,
+                "{name}"
+            );
+            e.checkpoint_all_groups().unwrap();
+            drop(e);
+
+            assert!(disk.free() > 0, "{name}");
+            let mut e = open();
+            assert_eq!(e.dlq_records(), 1, "{name}");
+            let next = message((kind.poll)(&mut e, "g", 60).unwrap());
+            assert_eq!(next.offset.get(), 2, "{name}");
+            kind.is_full(&mut e);
+        }
     }
 
     /// Others can have the space, so that deleting messages makes no room. It must not cost all of them.
@@ -22628,6 +22694,26 @@ mod tests {
         assert_eq!(e.txn_prepared_count(), 0);
         let [_, named, ..] = kinds();
         named.reads(&mut e, "g", 7..8);
+    }
+
+    /// Its message is stored twice, first with the transactions and then in the stream.
+    #[test]
+    fn a_transaction_leaves_some_of_the_disk_free() {
+        let mut config = config(10, 5);
+        config.log.min_free_bytes = Some(200_000);
+        let (disk, open) = limited_disk(InMemoryFs::new(), config);
+        let mut e = open();
+        disk.set_free(200_000);
+        let error = e.txn_prepare(b"a", "s", &txn_half(b"a"), b"").unwrap_err();
+        assert!(error.is_at_capacity(), "{error}");
+        disk.set_free(PLENTY);
+        e.txn_prepare(b"a", "s", &txn_half(b"a"), b"").unwrap();
+
+        disk.set_free(200_000);
+        let error = e.txn_commit(b"a").unwrap_err();
+        assert!(error.is_at_capacity(), "{error}");
+        disk.set_free(PLENTY);
+        assert_eq!(e.txn_commit(b"a").unwrap(), Offset::ZERO);
     }
 
     /// Whether a log has one large segment or many small ones, there is always something to delete.

@@ -137,6 +137,7 @@ reject a non-numeric value as a usage error before the broker opens.
 | `--consumer-credit-bytes <n>` | u64 | `8388608` (8 MiB, `DEFAULT_CONSUMER_CREDIT_BYTES`, aliased to `ironbus_server::engine::DEFAULT_CONSUMER_CREDIT_BYTES`); `0` = unlimited | bytes | The per-CONNECTION un-acked BYTE budget (key + headers + payload), so a large-payload consumer cannot blow the RAM ceiling despite a small message count. Effective credit per fetch is `min(message credit, byte budget)`. NOT floored: a single message larger than the whole budget is still delivered when nothing is in flight (so it never wedges), but is otherwise blocked. |
 | `--max-segment-bytes <n>` | u64 | `67108864` (64 MiB, `DEFAULT_MAX_SEGMENT_BYTES`) | bytes | The soft per-segment size cap. A quarter of `--max-total-bytes` applies if that is less. Must be at least `4096` (`MIN_MAX_SEGMENT_BYTES`); smaller caps make segments proliferate one record at a time. |
 | `--max-total-bytes <bytes>` | u64 | `0` = unlimited (`DEFAULT_MAX_TOTAL_BYTES`) | bytes | The hard durable-log byte cap (the drop-new shed backstop). At or over it, a produce is rejected until retention has made room, so set one of its bounds too. |
+| `--min-free-bytes <bytes>` | u64 | a twentieth of the disk, at most `67108864` (64 MiB) | bytes | How much of the disk stays free. A produce that needs some of it is refused with `at capacity`, whatever `--disk-full-policy` says. Consumers go on. `0` uses the disk up to the end ([CONFIG.md](CONFIG.md#min_free_bytes-leaves-some-of-the-disk-free)). |
 | `--max-retained-bytes <bytes>` | u64 | `0` = off (`DEFAULT_MAX_RETAINED_BYTES`) | bytes | Size-based retention: reap whole old fully-consumed sealed segments while the durable log exceeds this many record bytes. |
 | `--max-age-ms <ms>` | u64 | `0` = off (`DEFAULT_MAX_AGE_MS`) | milliseconds | Age-based retention: reap a fully-consumed sealed segment whose newest record is older than this. |
 | `--max-messages <n>` | u64 | `0` = off (`DEFAULT_MAX_MESSAGES`) | messages | Count-based retention: reap oldest fully-consumed sealed segments while the total durable record count exceeds this bound. |
@@ -231,6 +232,7 @@ here. Each row below is a pinned decision, not an accident:
   which is what keeps a long-running memory broker under its byte cap.
 - `--disk-full-policy`: LEGAL, identical semantics despite the name: at the byte cap `drop-new`
   sheds the produce and `drop-oldest` force-reaps the oldest sealed in-RAM segment to admit it.
+- `--min-free-bytes`: LEGAL, but without effect. It is about the free space of a disk.
 - `--checkpoint-interval` (and the per-group cursor checkpoints): LEGAL and MEANINGFUL. Group
   cursors, attempts counts, and redelivery semantics hold within the process lifetime, and the
   checkpoint machinery runs against the in-memory filesystem unchanged (deliberately NOT
@@ -289,6 +291,7 @@ it). With no `--profile`, the default profile is `balanced`, whose values ARE th
 | `--consumer-credit-bytes` | `IRONBUS_CONSUMER_CREDIT_BYTES` |
 | `--max-segment-bytes` | `IRONBUS_MAX_SEGMENT_BYTES` |
 | `--max-total-bytes` | `IRONBUS_MAX_TOTAL_BYTES` |
+| `--min-free-bytes` | `IRONBUS_MIN_FREE_BYTES` |
 | `--max-retained-bytes` | `IRONBUS_MAX_RETAINED_BYTES` |
 | `--max-age-ms` | `IRONBUS_MAX_AGE_MS` |
 | `--max-messages` | `IRONBUS_MAX_MESSAGES` |
@@ -374,7 +377,7 @@ auditable across an upgrade):
 materialized-config profile=<name> profile_schema_version=<n> addr=<addr> data_dir=<dir> max_connections=<n> max_segment_bytes=<n> ... enable_admin=<bool> ram_ceiling_bytes=<n>
 ```
 
-The line has an ADDITIVE `storage=` field (#443), followed by later ones such as `log_level=` and `damaged_segments=`: `storage=disk` on the default
+The line has an ADDITIVE `storage=` field (#443), followed by later ones such as `log_level=`, `damaged_segments=` and `min_free_bytes=` (`auto` if it was not set): `storage=disk` on the default
 backend, `storage=memory` with `data_dir=none` in memory mode. A script detects an ephemeral
 broker by `storage=memory`, never by `data_dir=none` alone (a disk broker started with a literal
 relative directory named `none` emits the same `data_dir` token).

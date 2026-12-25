@@ -1500,6 +1500,13 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
         0
     }
 
+    /// Whether the last message was refused because the disk is full, published and read the same way
+    /// ([`ActorWatchdog::refuses_for_space`]).
+    fn refuses_for_space(&self, now_monotonic_nanos: u64) -> bool {
+        let _ = now_monotonic_nanos;
+        false
+    }
+
     /// Whether the append actor is still RUNNING (#922): a cheap LOCAL, non-blocking atomic read of the
     /// shared `actor_alive` flag (#949) — `true` while [`run_actor`] runs, flipped `false` by its drop
     /// guard on return OR unwind (a PANIC also clears it). The DEFAULT impl returns `true` (no actor /
@@ -1705,6 +1712,10 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
 
     fn unavailable_streams(&self) -> usize {
         self.actor_watchdog.unavailable_streams()
+    }
+
+    fn refuses_for_space(&self, now_monotonic_nanos: u64) -> bool {
+        self.actor_watchdog.refuses_for_space(now_monotonic_nanos)
     }
 
     fn actor_alive(&self) -> bool {
@@ -1944,6 +1955,12 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
             .iter()
             .map(EngineAccess::unavailable_streams)
             .sum()
+    }
+
+    fn refuses_for_space(&self, now_monotonic_nanos: u64) -> bool {
+        self.shards
+            .iter()
+            .any(|shard| shard.refuses_for_space(now_monotonic_nanos))
     }
 
     fn actor_alive(&self) -> bool {
@@ -2819,6 +2836,7 @@ where
         // so it can never hang behind the writer. A cheap local read + one relaxed store, per batch.
         watchdog.publish_writer(engine.is_healthy(), engine.freeze_reason());
         watchdog.publish_unavailable_streams(engine.unavailable_streams());
+        watchdog.publish_refused_for_space(engine.refused_for_space_at());
         // The batch committed (its fsync returned) and the queue drained: the actor returns to IDLE
         // (it blocks in `rx.recv()` next), so clear the watchdog — an idle actor is never wedged (#862).
         // ORDER IS LOAD-BEARING: `mark_idle` is a RELEASE store that publishes the `publish_writer`
@@ -3032,6 +3050,7 @@ where
         // the busy stamp.
         watchdog.publish_writer(engine.is_healthy(), engine.freeze_reason());
         watchdog.publish_unavailable_streams(engine.unavailable_streams());
+        watchdog.publish_refused_for_space(engine.refused_for_space_at());
         watchdog.mark_idle();
     }
 }
@@ -4382,6 +4401,49 @@ mod tests {
 
             let (handle, actor) = start();
             assert_eq!(handle.unavailable_streams(), 1, "{durability_level:?}");
+            let _ = handle.shutdown();
+            actor.join().unwrap();
+        }
+    }
+
+    /// `/readyz` tells that messages are refused, whatever the disk says about its free space.
+    #[test]
+    fn the_actor_publishes_that_there_is_no_space_for_messages() {
+        use crate::engine::DurabilityLevel;
+        const FIVE_MINUTES: u64 = 5 * 60 * 1_000_000_000;
+        for durability_level in [DurabilityLevel::Sync, DurabilityLevel::Interval] {
+            let (fs, disk) = ironbus_storage::limited::LimitedFs::new(InMemoryFs::new(), 1 << 20);
+            let clock = Arc::new(ManualClock::new());
+            clock.advance_monotonic_nanos(10);
+            let config = EngineConfig {
+                durability_level,
+                ..config()
+            };
+            let engine = Engine::open(fs, Arc::clone(&clock), config).unwrap();
+            let (handle, actor) = spawn_actor(engine, DEFAULT_CHANNEL_BOUND);
+            let publish = |free| {
+                disk.set_free(free);
+                match handle.produce(append(b"message")).unwrap() {
+                    ProduceOutcome::Appended(_) => assert!(free > 0),
+                    ProduceOutcome::AtCapacity => assert_eq!(free, 0),
+                    _ => panic!("another outcome"),
+                }
+                handle.with(|_| ()).unwrap(); // the batch before this one is finished now
+            };
+            let refuses = || handle.refuses_for_space(clock.now_monotonic_nanos());
+            assert!(!refuses());
+            for _ in 0..2 {
+                publish(0);
+                assert!(refuses(), "{durability_level:?}");
+                clock.advance_monotonic_nanos(FIVE_MINUTES - 1);
+                assert!(refuses());
+                clock.advance_monotonic_nanos(1);
+                assert!(!refuses());
+            }
+            publish(0);
+            assert!(refuses());
+            publish(1 << 20);
+            assert!(!refuses(), "{durability_level:?}");
             let _ = handle.shutdown();
             actor.join().unwrap();
         }

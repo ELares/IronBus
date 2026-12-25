@@ -87,39 +87,6 @@ fn current_rss_bytes_macos() -> Option<u64> {
 /// convention on `/metrics`.
 pub const UNAVAILABLE: i64 = -1;
 
-/// Reads the FREE (available-to-an-unprivileged-process) bytes on the filesystem that holds `path`,
-/// or `None` if it cannot be determined on this platform (so the caller reports "unavailable" rather
-/// than a misleading zero).
-///
-/// Implemented without `unsafe` and without a new dependency by shelling out to the POSIX
-/// `df -k -P <path>` (the portable, header-stable form), exactly as [`current_rss_bytes`] shells to
-/// `ps` on macOS: it parses the "Available" 1024-byte-block column and multiplies to bytes. It is
-/// available on Linux and macOS (the edge target and the dev host); anywhere `df` is absent or
-/// unparseable it degrades to `None`. Best-effort and side-effect-free beyond the read; never panics
-/// and never blocks the broker. Read OUT-OF-BAND (not from any in-process accounting), like RSS.
-#[must_use]
-pub fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
-    // `df -P` (POSIX mode) guarantees a stable single header line then one data line per filesystem;
-    // `-k` pins the block size to 1024 bytes so the "Available" column is portable across Linux and
-    // macOS (which otherwise default to different block sizes). Pass the path so we measure the
-    // filesystem the data dir actually lives on, not the cwd's.
-    let out = std::process::Command::new("df")
-        .args(["-k", "-P"])
-        .arg(path)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    // The data line is the LAST non-empty line (a long device name can wrap onto two lines in some
-    // `df` variants, but `-P` forbids that wrap, so the single data line is the last one). Columns:
-    // Filesystem, 1024-blocks, Used, Available, Capacity, Mounted-on. "Available" is index 3.
-    let data = text.lines().rfind(|l| !l.trim().is_empty())?;
-    let available_kib: u64 = data.split_whitespace().nth(3)?.parse().ok()?;
-    Some(available_kib.saturating_mul(1024))
-}
-
 /// Computes the `ironbus_ram_headroom_bytes` value from the configured RAM `ceiling` and a measured
 /// `rss`: the bytes of headroom remaining below the ceiling (saturating at `0` once RSS reaches or
 /// exceeds the ceiling), or [`RSS_UNAVAILABLE`] when either input is unusable.
@@ -1076,20 +1043,5 @@ mod tests {
         assert_eq!(ram_headroom_ratio_permille(100, None), UNAVAILABLE);
         assert_eq!(rss_over_cap_ratio_permille(0, Some(40)), UNAVAILABLE);
         assert_eq!(rss_over_cap_ratio_permille(100, None), UNAVAILABLE);
-    }
-
-    #[test]
-    #[cfg(all(test, unix))]
-    fn disk_free_reads_a_nonzero_available_on_a_real_fs() {
-        // On a unix dev/edge host `df` reads the temp dir's filesystem and reports a non-zero free
-        // figure. Anywhere `df` is unavailable or unparseable this degrades to `None`, which the
-        // test tolerates rather than failing the build on an exotic environment.
-        let dir = std::env::temp_dir();
-        if let Some(free) = disk_free_bytes(&dir) {
-            assert!(
-                free > 0,
-                "the temp filesystem should report some free space"
-            );
-        }
     }
 }

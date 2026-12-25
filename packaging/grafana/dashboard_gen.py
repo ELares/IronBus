@@ -203,6 +203,10 @@ ROWS = [
          "targets": [(f"ironbus_flushed_offset{{{J}}}", "flushed (durable head)"),
                      (f"ironbus_committed_offset{{{J}}}", "committed (default cursor)")],
          "desc": "ironbus_flushed_offset (durable log head) and ironbus_committed_offset (default-group cursor). The gap is the lag; both should climb together."},
+        {"kind": "ts", "title": "Free space on the disk", "w": 12, "unit": "bytes",
+         "targets": [(f"ironbus_disk_free_bytes{{{J}}} != -1", "free"),
+                     (f"ironbus_disk_min_free_bytes{{{J}}} != -1", "minimum")],
+         "desc": "ironbus_disk_free_bytes on the disk of the data directory, and ironbus_disk_min_free_bytes, which stay free. Where they meet, new messages are refused. Not shown if they are not known (-1), as for a broker in memory."},
     ]),
 ]
 

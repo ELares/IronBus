@@ -33,6 +33,37 @@ pub(crate) fn no_space() -> io::Error {
     io::Error::from_raw_os_error(code)
 }
 
+/// The space on a disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskSpace {
+    /// How many more bytes this program can store there.
+    pub free: u64,
+    /// How many bytes the disk has.
+    pub total: u64,
+}
+
+impl DiskSpace {
+    /// The space of the disk that `dir` is on. `None` if that is not known.
+    #[must_use]
+    pub fn of_directory(dir: &std::path::Path) -> Option<DiskSpace> {
+        #[cfg(unix)]
+        return disk_space(&std::fs::File::open(dir).ok()?);
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            None
+        }
+    }
+
+    /// How many bytes stay free if a log has the setting `min_free_bytes`
+    /// ([`LogConfig::min_free_bytes`](crate::log::LogConfig::min_free_bytes)).
+    #[must_use]
+    pub fn min_free(&self, min_free_bytes: Option<u64>) -> u64 {
+        const MOST: u64 = 64 << 20;
+        min_free_bytes.unwrap_or((self.total / 20).min(MOST))
+    }
+}
+
 /// A file supporting positioned (offset-addressed) reads and writes plus explicit
 /// data and metadata syncs.
 ///
@@ -179,9 +210,8 @@ pub trait RandomAccessFile: Send + Sync {
         Ok(())
     }
 
-    /// How many more bytes this program can store on the disk that the file is on. `None`, the default, if
-    /// that is not known.
-    fn free_space(&self) -> Option<u64> {
+    /// The space of the disk that the file is on. `None`, the default, if that is not known.
+    fn disk_space(&self) -> Option<DiskSpace> {
         None
     }
 
@@ -1271,8 +1301,8 @@ impl RandomAccessFile for StdFile {
         preallocate_file(&self.file, len)
     }
 
-    fn free_space(&self) -> Option<u64> {
-        free_space(&self.file)
+    fn disk_space(&self) -> Option<DiskSpace> {
+        disk_space(&self.file)
     }
 
     // The buffered production file IS spliceable: `sendfile(2)` reads it straight from the page cache
@@ -1285,10 +1315,10 @@ impl RandomAccessFile for StdFile {
     }
 }
 
-/// How many more bytes this program can store on the disk that `file` is on.
+/// The space of the disk that `file` is on.
 #[cfg(unix)]
 #[allow(clippy::useless_conversion)] // The numbers have another size on each system.
-fn free_space(file: &std::fs::File) -> Option<u64> {
+fn disk_space(file: &std::fs::File) -> Option<DiskSpace> {
     // The `fstatvfs` of macOS cuts its numbers to 32 bits, so a disk with 16 TB of free space could look full.
     #[cfg(target_vendor = "apple")]
     use libc::{fstatfs as ask, statfs as Disk};
@@ -1315,7 +1345,11 @@ fn free_space(file: &std::fs::File) -> Option<u64> {
     if disk.f_blocks == 0 {
         return None;
     }
-    Some(u64::from(disk.f_bavail).saturating_mul(u64::from(block)))
+    let bytes = |blocks: u64| blocks.saturating_mul(u64::from(block));
+    Some(DiskSpace {
+        free: bytes(u64::from(disk.f_bavail)),
+        total: bytes(u64::from(disk.f_blocks)),
+    })
 }
 
 /// Reserves `len` backing blocks for `file` AND advances its LOGICAL length up to `len`, with the
@@ -1737,9 +1771,15 @@ mod std_file_tests {
         let dir = tempfile::tempdir().unwrap();
         let buffered = StdFile::create(&dir.path().join("a")).unwrap();
         let direct = DirectFile::create_new(&dir.path().join("b")).unwrap();
-        assert!(buffered.free_space().unwrap() > 1 << 20);
-        assert!(direct.free_space().unwrap() > 1 << 20);
-        assert_eq!(InMemoryFile::new().free_space(), None);
+        let of_directory = DiskSpace::of_directory(dir.path());
+        for space in [buffered.disk_space(), direct.disk_space(), of_directory] {
+            let space = space.unwrap();
+            assert!(space.free > 1 << 20, "{space:?}");
+            assert!(space.total > space.free, "{space:?}");
+        }
+        assert_eq!(InMemoryFile::new().disk_space(), None);
+        let missing = dir.path().join("missing");
+        assert_eq!(DiskSpace::of_directory(&missing), None);
     }
 
     #[test]
@@ -2244,8 +2284,8 @@ impl RandomAccessFile for DirectFile {
         formatted
     }
 
-    fn free_space(&self) -> Option<u64> {
-        free_space(&self.write)
+    fn disk_space(&self) -> Option<DiskSpace> {
+        disk_space(&self.write)
     }
 
     // NOT spliceable — return `None` so the splice caller takes the copy path (#1034 / #658). A
@@ -2319,10 +2359,10 @@ impl RandomAccessFile for MaybeDirectFile {
             MaybeDirectFile::Direct(f) => f.preallocate(len),
         }
     }
-    fn free_space(&self) -> Option<u64> {
+    fn disk_space(&self) -> Option<DiskSpace> {
         match self {
-            MaybeDirectFile::Buffered(f) => f.free_space(),
-            MaybeDirectFile::Direct(f) => f.free_space(),
+            MaybeDirectFile::Buffered(f) => f.disk_space(),
+            MaybeDirectFile::Direct(f) => f.disk_space(),
         }
     }
     // Delegate so the filesystem-selected file reports its true spliceability: the buffered arm hands
@@ -2361,8 +2401,8 @@ impl<F: RandomAccessFile + ?Sized> RandomAccessFile for &F {
     fn preallocate(&self, len: u64) -> io::Result<()> {
         (**self).preallocate(len)
     }
-    fn free_space(&self) -> Option<u64> {
-        (**self).free_space()
+    fn disk_space(&self) -> Option<DiskSpace> {
+        (**self).disk_space()
     }
     #[cfg(unix)]
     fn splice_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
@@ -2393,8 +2433,8 @@ impl<F: RandomAccessFile + ?Sized> RandomAccessFile for std::sync::Arc<F> {
     fn preallocate(&self, len: u64) -> io::Result<()> {
         (**self).preallocate(len)
     }
-    fn free_space(&self) -> Option<u64> {
-        (**self).free_space()
+    fn disk_space(&self) -> Option<DiskSpace> {
+        (**self).disk_space()
     }
     #[cfg(unix)]
     fn splice_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {

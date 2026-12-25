@@ -211,6 +211,7 @@ Also still deferred are the MUTATING wire `CONFIG SET`/`SAVE` admin verbs, which
 | `segment_size` | `--max-segment-bytes` / `IRONBUS_MAX_SEGMENT_BYTES` | u64 | `67108864` (64 MiB, `DEFAULT_MAX_SEGMENT_BYTES`) | bytes | `>= 4096` (`MIN_MAX_SEGMENT_BYTES`) | COLD (coupled with `segment_roll`) |
 | `data_dir` | `--data-dir` / `IRONBUS_DATA_DIR` | path | required (no default) | path | a writable directory; created 0700 if absent, probe-write verified (#89) | COLD |
 | `max_total_bytes` | `--max-total-bytes` / `IRONBUS_MAX_TOTAL_BYTES` | u64 | `0` = unlimited (`DEFAULT_MAX_TOTAL_BYTES`) | bytes | `0` (off) or any u64 | HOT |
+| `min_free_bytes` | `--min-free-bytes` / `IRONBUS_MIN_FREE_BYTES` | u64 | a twentieth of the disk, at most 64 MiB ([below](#min_free_bytes-leaves-some-of-the-disk-free)) | bytes | `0` (off) or any u64 | COLD |
 | `tindex_stride_records` | `--tindex-stride-records` / `IRONBUS_TINDEX_STRIDE_RECORDS` | u32 | `1024` (`DEFAULT_TINDEX_STRIDE_RECORDS`) | records | any u32; clamped up to `1` | HOT (applies to segments sealed after the change; a derived, rebuildable accelerator) |
 | `damaged_segments` | `--damaged-segments` / `IRONBUS_DAMAGED_SEGMENTS` | enum | `refuse` (`DamagedSegments::default`) | -- | `refuse \| accept` ([RECOVERY.md](RECOVERY.md#36-damage-in-a-finished-segment-when-the-broker-starts-1133)) | COLD |
 | `segment_roll` | SPECIFIED-NOT-YET-A-FIELD | duration | `0` = size-only (specified) | duration (`{ms,s,m,h,d}`) | `0` (off) or a positive duration | COLD (coupled with `segment_size`) |
@@ -247,6 +248,22 @@ others have been read, and the broker warns about that at the start
 
 Only finished segments can be deleted. With a cap, a segment therefore takes at most a quarter
 of it (but at least 4096 bytes), even if `segment_size` is larger.
+
+#### `min_free_bytes` leaves some of the disk free
+
+A completely full disk is a problem for every program that uses it, and also for the broker,
+which then cannot create a file for the position of a new consumer group. So a message is
+refused with `at capacity` if less than `min_free_bytes` would stay free after it
+([WAL.md](WAL.md#when-the-disk-itself-is-full)). Consumers go on, and the broker takes messages
+again once there is more space. `disk_full_policy` has no influence on this.
+
+Without a setting, a twentieth of the disk stays free, but at most 64 MiB. A larger value, for
+example `"2GiB"`, leaves more to others. With `0`, messages can use the disk up to the end. The
+rest of the broker may use the space that stays free: the positions of consumers, dead letters,
+the log in which a cluster keeps its metadata, and compaction.
+
+The setting has no effect with `--storage memory`, and where the file system does not say how
+large it is.
 
 #### `max_total_bytes` is a RECORD-region cap, not a disk/RAM budget (#493)
 

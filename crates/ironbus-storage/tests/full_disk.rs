@@ -273,6 +273,56 @@ fn a_log_leaves_half_of_the_space_to_others() {
     check(&log, &stored);
 }
 
+/// Other programs need some of the space, and so does the broker itself for more than messages.
+#[test]
+fn a_log_keeps_some_of_the_disk_free() {
+    // The setting, how large the disk is, and what has to stay free.
+    let cases = [
+        (Some(5_000), 1 << 40, 5_000),
+        (Some(0), 1 << 40, 0),
+        (None, 200_000, 10_000),
+        (None, 1 << 40, 64 << 20),
+    ];
+    for setup in SETUPS.into_iter().filter(|setup| setup.is_told) {
+        for (min_free_bytes, total, min_free) in cases {
+            let (fs, disk) = setup.disk(&InMemoryFs::new(), min_free + 3_000);
+            disk.set_total(total);
+            let config = LogConfig {
+                min_free_bytes,
+                ..setup.config()
+            };
+            let mut log = open(fs, config);
+            let mut stored = Vec::new();
+            // Only the header of the last segment can be in the space that stays free.
+            let check_free = |stored: &[_]| {
+                let free = disk.free();
+                let expected = min_free.saturating_sub(64)..min_free + 200;
+                assert!(expected.contains(&free), "{setup:?} {total} {free}");
+                assert!(stored.len() > 20, "{setup:?} {total} {}", stored.len());
+            };
+            assert!((0..200).any(|i| !publish(&mut log, &mut stored, message(i))));
+            check_free(&stored);
+
+            // Others take space as well, and later there is more of it again.
+            disk.set_free(min_free / 2);
+            let mut log = open(log.into_filesystem(), config);
+            check(&log, &stored);
+            disk.set_free(min_free / 2);
+            let refused = append(&mut log, &message(1)).unwrap_err().to_string();
+            if min_free > 0 {
+                let numbers = format!("{} bytes are free, and {min_free} are to", min_free / 2);
+                assert!(refused.contains(&numbers), "{refused}");
+            }
+            assert!(refused.starts_with("the disk is full: "), "{refused}");
+            disk.set_free(min_free + 3_000);
+            assert!(publish(&mut log, &mut stored, message(1)));
+            assert!((0..200).any(|i| !publish(&mut log, &mut stored, message(i))));
+            check_free(&stored);
+            check(&log, &stored);
+        }
+    }
+}
+
 /// If the space for a message cannot be reserved, it is still better to refuse it than to stop at the commit.
 #[test]
 fn a_disk_is_known_to_be_full_even_if_no_space_can_be_reserved() {
@@ -546,7 +596,7 @@ fn check_reservations(small_disk: &std::path::Path, mode: ResolvedIoMode) {
         assert!((mb * MB..(mb + 1) * MB).contains(&taken), "{taken}");
     };
     check_len(3);
-    let free = file.free_space().unwrap() / MB;
+    let free = file.disk_space().unwrap().free / MB;
     let error = file.preallocate((free + 10) * MB).unwrap_err();
     assert!(is_no_space(&error), "{error}");
     check_len(3);
@@ -583,6 +633,7 @@ fn a_log_goes_on_after_a_real_disk_was_full() {
         let config = LogConfig {
             max_segment_bytes: 8 << 20,
             write_at_once,
+            min_free_bytes: Some(0),
             ..LogConfig::default()
         };
         let dir = tempfile::tempdir_in(&small_disk).unwrap();

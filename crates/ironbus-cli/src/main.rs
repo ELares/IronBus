@@ -160,7 +160,7 @@ use ironbus_server::actor::{spawn_actor_with_gather, DEFAULT_CHANNEL_BOUND};
 #[cfg(unix)]
 use ironbus_server::engine::{DiskFullPolicy, DurabilityLevel, Engine, EngineConfig};
 #[cfg(unix)]
-use ironbus_server::health::serve_health_connz_draining;
+use ironbus_server::health::{serve_health_connz_draining, DataDisk};
 #[cfg(unix)]
 use ironbus_storage::admin::{cursors_of, unreadable_cursors, CursorStatus, UnreadableCursor};
 #[cfg(unix)]
@@ -1019,7 +1019,7 @@ USAGE:
                   [--checkpoint-interval <n>] [--max-deliver <n>] [--allow-unlimited-deliver]
                   [--backoff-ms <ms,ms,...>] [--max-in-flight <n>]
                   [--consumer-credit <n>] [--consumer-credit-bytes <n>]
-                  [--max-segment-bytes <n>] [--max-total-bytes <bytes>]
+                  [--max-segment-bytes <n>] [--max-total-bytes <bytes>] [--min-free-bytes <bytes>]
                   [--max-retained-bytes <bytes>] [--max-age-ms <ms>] [--max-messages <n>]
                   [--max-groups <n>] [--max-streams <n>] [--max-open-streams <n>]
                   [--group-idle-evict-ms <ms>]
@@ -1196,6 +1196,9 @@ Notes:
     one-time truncation notice and resumes at the oldest record still present. Under drop-new, only
     retention makes room again, so set one of its bounds too, for example --max-retained-bytes to
     the same value.
+    --min-free-bytes (default: a twentieth of the disk, at most 64 MiB) is how much of the disk stays
+    free. A produce that needs some of it is refused, whatever --disk-full-policy says, and consumers go
+    on. 0 uses the disk up to the end.
     --storage-mode (default per-stream) selects how NAMED streams are stored (#597): per-stream
     gives every named stream its own log under streams/<hex>/ (per-stream resilience isolation,
     today's behavior byte-for-byte); shared-wal is the high-stream-count density fallback where
@@ -2054,16 +2057,24 @@ fn resolve_number<T>(flag: &str, cli: Option<T>, env: &EnvFn<'_>, default: T) ->
 where
     T: std::str::FromStr,
 {
-    if let Some(value) = cli {
-        return Ok(value);
+    Ok(resolve_opt_number(flag, cli, env)?.unwrap_or(default))
+}
+
+/// [`resolve_number`] for a setting whose default is not a number: `None` if nobody has set it.
+fn resolve_opt_number<T>(flag: &str, cli: Option<T>, env: &EnvFn<'_>) -> Result<Option<T>, CliError>
+where
+    T: std::str::FromStr,
+{
+    if cli.is_some() {
+        return Ok(cli);
     }
     let name = env_var_name(flag);
-    match env(&name) {
-        Some(raw) => raw
-            .parse::<T>()
-            .map_err(|_| CliError::Usage(format!("`{name}` needs a number, got `{raw}`"))),
-        None => Ok(default),
-    }
+    env(&name)
+        .map(|raw| {
+            raw.parse::<T>()
+                .map_err(|_| CliError::Usage(format!("`{name}` needs a number, got `{raw}`")))
+        })
+        .transpose()
 }
 
 /// Resolves a comma-separated `u64` LIST setting (`--backoff-ms`) with flag > env > default. The
@@ -2530,6 +2541,7 @@ struct ServeFlags {
     consumer_credit_bytes: Option<u64>,
     max_segment_bytes: Option<u64>,
     max_total_bytes: Option<u64>,
+    min_free_bytes: Option<u64>,
     tindex_stride_records: Option<u32>,
     max_retained_bytes: Option<u64>,
     max_age_ms: Option<u64>,
@@ -2902,6 +2914,9 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             }
             "--max-total-bytes" => {
                 f.max_total_bytes = Some(take_number("--max-total-bytes", args, &mut i)?);
+            }
+            "--min-free-bytes" => {
+                f.min_free_bytes = Some(take_number("--min-free-bytes", args, &mut i)?);
             }
             "--tindex-stride-records" => {
                 f.tindex_stride_records =
@@ -3702,6 +3717,7 @@ fn parse_serve_flags_with_env_and_reader(
                 env,
                 DEFAULT_MAX_TOTAL_BYTES,
             )?,
+            min_free_bytes: resolve_opt_number("--min-free-bytes", f.min_free_bytes, env)?,
             tindex_stride_records: resolve_number(
                 "--tindex-stride-records",
                 f.tindex_stride_records,
@@ -5610,6 +5626,8 @@ struct ServeConfig {
     /// Hard durable-log total byte cap, the drop-new shed backstop (#10). `0` means unlimited
     /// (the cap is off), which is the default and preserves the spill-by-default behavior.
     max_total_bytes: u64,
+    /// How much of the disk stays free ([`LogConfig::min_free_bytes`]). `None`, the default, depends on its size.
+    min_free_bytes: Option<u64>,
     /// The seek-by-time `.tindex` density (#772): one sparse timestamp anchor per this many records.
     /// A pure memory/latency trade over the seek-by-time accelerator — smaller scans fewer records
     /// per seek at a larger sidecar, larger the reverse — that never affects correctness, durability,
@@ -5997,6 +6015,7 @@ impl ServeConfig {
             consumer_credit_bytes: DEFAULT_CONSUMER_CREDIT_BYTES,
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            min_free_bytes: None,
             tindex_stride_records: DEFAULT_TINDEX_STRIDE_RECORDS,
             max_retained_bytes: DEFAULT_MAX_RETAINED_BYTES,
             max_age_ms: DEFAULT_MAX_AGE_MS,
@@ -7831,6 +7850,14 @@ fn wire_plaintext_optin_without_auth_refusal(addr: &str) -> CliError {
     ))
 }
 
+/// The setting `--min-free-bytes` as it is shown: `auto` if it depends on the size of the disk.
+fn shown_min_free(config: &ServeConfig) -> String {
+    match config.min_free_bytes {
+        Some(bytes) => bytes.to_string(),
+        None => "auto".to_string(),
+    }
+}
+
 /// Builds the MATERIALIZED-CONFIG line (#87): one structured `key=value` line carrying the active
 /// profile, the [`PROFILE_SCHEMA_VERSION`], and EVERY resolved tuning knob, so an operator can see
 /// exactly what a broker is running and a profile content change is auditable across an upgrade. It
@@ -7866,6 +7893,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
     // The storage backend echo (#443). Memory mode has no data dir, so the `data_dir=` field (kept
     // in place for field-order stability) carries the `none` sentinel there.
     let storage = config.storage.as_str();
+    let min_free_bytes = shown_min_free(config);
     format!(
         "materialized-config profile={} profile_schema_version={} addr={addr} \
          data_dir={data_dir} max_connections={} max_segment_bytes={} max_total_bytes={} \
@@ -7882,7 +7910,8 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
          flush_interval_ms={} \
          flush_max_bytes={} async_loss_ack={} wal_fsync_headroom_bytes={} storage={storage} \
          commit_gather_us={} sync_max_dirty_bytes={} storage_mode={storage_mode} \
-         append_shards={append_shards} log_level={log_level} damaged_segments={}",
+         append_shards={append_shards} log_level={log_level} damaged_segments={} \
+         min_free_bytes={min_free_bytes}",
         config.profile.name(),
         config.profile_schema_version,
         config.max_connections,
@@ -9046,6 +9075,7 @@ fn side_log_config(config: &ServeConfig) -> Result<LogConfig, CliError> {
         .map_err(|e| CliError::Internal(format!("log config: {e}")))?;
     Ok(log_config
         .with_max_total_bytes(config.max_total_bytes)
+        .with_min_free_bytes(config.min_free_bytes)
         .with_damaged_segments(config.damaged_segments))
 }
 
@@ -10264,7 +10294,12 @@ fn start_health_server<F: Filesystem + Clone + 'static>(
     // `/metrics` scrape exposes the LIVE connection signals and the pre-auth DoS rejection counters.
     let connz = Arc::clone(connz);
     let data_dir = data_dir.map(Path::to_path_buf);
+    let min_free_bytes = config.min_free_bytes;
     Ok(Some(std::thread::spawn(move || {
+        let disk = data_dir.as_deref().map(|dir| DataDisk {
+            dir,
+            min_free_bytes,
+        });
         let _ = serve_health_connz_draining(
             &health_listener,
             &engine,
@@ -10275,7 +10310,7 @@ fn start_health_server<F: Filesystem + Clone + 'static>(
             liveness_window_nanos,
             &health_clock,
             &connz,
-            data_dir.as_deref(),
+            disk,
         );
     })))
 }
@@ -10702,6 +10737,11 @@ fn warn_restart_required_changes(
             current.max_total_bytes.to_string(),
         ),
         (
+            "storage.min_free_bytes",
+            "IRONBUS_MIN_FREE_BYTES",
+            shown_min_free(current),
+        ),
+        (
             "storage.damaged_segments",
             "IRONBUS_DAMAGED_SEGMENTS",
             current.damaged_segments.as_str().to_string(),
@@ -10828,6 +10868,7 @@ fn cmd_serve(
         config.consumer_credit_bytes,
         config.max_segment_bytes,
         config.max_total_bytes,
+        config.min_free_bytes,
         config.max_retained_bytes,
         config.max_age_ms,
         config.max_messages,
@@ -11206,6 +11247,7 @@ fn open_engine_with<F: Filesystem + Clone>(
         log: LogConfig::new(config.max_segment_bytes)
             .map_err(|e| CliError::Internal(format!("log config: {e}")))?
             .with_max_total_bytes(config.max_total_bytes)
+            .with_min_free_bytes(config.min_free_bytes)
             .with_tindex_stride_records(config.tindex_stride_records)
             .with_damaged_segments(config.damaged_segments),
         lease: LeaseConfig::from_millis(visibility_ms, visibility_ms.max(DEFAULT_HARD_CAP_MS)),
@@ -15665,6 +15707,7 @@ mod tests {
             consumer_credit_bytes: DEFAULT_CONSUMER_CREDIT_BYTES,
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            min_free_bytes: None,
             tindex_stride_records: DEFAULT_TINDEX_STRIDE_RECORDS,
             max_retained_bytes: DEFAULT_MAX_RETAINED_BYTES,
             max_age_ms: DEFAULT_MAX_AGE_MS,
@@ -19876,6 +19919,7 @@ mod tests {
             consumer_credit_bytes: DEFAULT_CONSUMER_CREDIT_BYTES,
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            min_free_bytes: None,
             tindex_stride_records: DEFAULT_TINDEX_STRIDE_RECORDS,
             max_retained_bytes: DEFAULT_MAX_RETAINED_BYTES,
             max_age_ms: DEFAULT_MAX_AGE_MS,
@@ -20393,6 +20437,50 @@ mod tests {
             bad_env.to_string().contains("`IRONBUS_LOG_LEVEL` must be"),
             "{bad_env}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_min_free_bytes_comes_from_the_flag_the_environment_or_the_file() {
+        use std::collections::HashMap;
+        let setting = |args: &[&'static str], env: &[(&str, &str)], file: &'static str| {
+            let args = serve_args(&[&["--config", "cfg.toml"], args].concat());
+            let env = env.iter().map(|&(k, v)| (k.to_string(), v.to_string()));
+            let env: HashMap<String, String> = env.collect();
+            let serve = parse_with_env_and_file(&args, &env, file).map_err(|e| e.to_string())?;
+            let line = materialized_config_line(&serve.config, "addr", None);
+            let shown = line
+                .split(' ')
+                .find_map(|f| f.strip_prefix("min_free_bytes="));
+            Ok::<_, String>((serve.config.min_free_bytes, shown.unwrap().to_string()))
+        };
+        let is = |bytes: u64| Ok((Some(bytes), bytes.to_string()));
+        let file = "[storage]\nmin_free_bytes = \"1GiB\"\n";
+        let env = [("IRONBUS_MIN_FREE_BYTES", "2000")];
+        assert_eq!(setting(&[], &[], ""), Ok((None, "auto".to_string())));
+        assert_eq!(setting(&[], &[], file), is(1 << 30));
+        assert_eq!(setting(&[], &env, file), is(2_000));
+        assert_eq!(setting(&["--min-free-bytes", "0"], &env, file), is(0));
+
+        let error = setting(&["--min-free-bytes", "1GiB"], &[], "").unwrap_err();
+        assert!(error.contains("`--min-free-bytes` needs a number"));
+        let error = setting(&[], &[("IRONBUS_MIN_FREE_BYTES", "auto")], "").unwrap_err();
+        assert!(error.contains("`IRONBUS_MIN_FREE_BYTES` needs a number"));
+
+        // It counts for every log.
+        let args = serve_args(&["--min-free-bytes", "2000"]);
+        let config = parse_serve_flags(&args).unwrap().config;
+        let side_log = side_log_config(&config).unwrap();
+        assert_eq!(side_log.min_free_bytes, Some(2_000));
+
+        // A running broker does not take it over from a changed file, and says so.
+        let read = |_: &str| Ok(file.to_string());
+        let layer = config_file::load_config_file("cfg.toml", false, &read).unwrap();
+        let running = parse_serve_flags(&serve_args(&[])).unwrap().config;
+        let mut out = Vec::new();
+        warn_restart_required_changes(&layer, &running, &mut out);
+        let warning = String::from_utf8(out).unwrap();
+        assert!(warning.contains("keeps `auto` until"), "{warning}");
     }
 
     #[cfg(unix)]

@@ -338,10 +338,12 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
         let meta_fs = parent_fs
             .subdir(METADATA_SUBDIR)
             .map_err(StorageError::Io)?;
-        // The state is what all records together make of it, so a single one cannot be given up.
+        // The state is what all records together make of it, so a single one cannot be given up. And there must
+        // be space for them, or the cluster can agree on nothing any more.
         let config = LogConfig {
             damaged_segments: DamagedSegments::Refuse,
             cut_at_damage: true,
+            min_free_bytes: Some(0),
             ..config
         };
         let log = Log::open(meta_fs, clock, config)?;
@@ -1019,6 +1021,7 @@ mod tests {
     use ironbus_storage::fault::FaultFs;
     use ironbus_storage::fs::InMemoryFs;
     use ironbus_storage::io::RandomAccessFile as _;
+    use ironbus_storage::limited::LimitedFs;
     use ironbus_storage::naming::segment_file_name;
     use raft::storage::GetEntriesContext;
 
@@ -1059,6 +1062,22 @@ mod tests {
 
     fn ctx() -> GetEntriesContext {
         GetEntriesContext::empty(false)
+    }
+
+    /// No disk has so much space that a message could be stored with this setting. The cluster can still agree.
+    #[test]
+    fn it_may_use_the_space_that_messages_leave_free() {
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1_000_000);
+        let config = config().with_min_free_bytes(Some(u64::MAX));
+        let open = || MetadataLogStorage::open(&fs, ManualClock::new(), config, &[1]).unwrap();
+        let mut storage = open();
+        let entries: Vec<_> = (1..50).map(|i| entry(i, 1, b"something")).collect();
+        storage.append(&entries).unwrap();
+        storage.set_hard_state(&hard_state(1, 1, 49)).unwrap();
+        storage.sync().unwrap();
+        assert!((1..1_000_000).contains(&disk.free()));
+        drop(storage);
+        assert_eq!(open().last_index().unwrap(), 49);
     }
 
     /// Append entries, persist a hard state, fsync, then REOPEN over the same durable image:

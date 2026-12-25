@@ -87,8 +87,9 @@ writer accepts a record for which the space reserved so far is not enough, it re
   takes 64 KiB from the others, and not 64 MiB. The first 64 MiB of a log take at most eleven
   steps. After that, each segment takes one, since a step can have to wait for the sync that
   is in progress.
-- A step takes at most half of the space that is free on the disk, unless the record needs
-  more. What is left is for all logs.
+- `LogConfig::min_free_bytes` of the disk stay free ([WAL.md](WAL.md), "When the disk itself
+  is full"). A step takes at most half of the rest, unless the record needs more. What is left
+  is for all logs.
 - If there is no space for a whole step, it reserves only what is needed now. If there is
   not even that, the record is refused, see below.
 
@@ -141,8 +142,8 @@ flash: minimize write amplification on a device that is already wearing.
 
 ### A full disk is found out before a record is accepted
 
-Every record has its space before it is accepted (#867). If the disk is full, only this
-record is refused:
+Every record has its space before it is accepted (#867). If the disk is full, or too little of
+it would stay free, only this record is refused:
 
 - The writer drops the frame that it has just encoded, and returns
   `StorageError::DiskFull`. Nothing was written, so nothing has to be cut off. All records
