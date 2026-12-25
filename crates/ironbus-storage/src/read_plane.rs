@@ -349,8 +349,8 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
     /// `Arc` still lists them). That surfaces as `Io(NotFound)` for data that still exists in the
     /// republished compacted segment. Return `Ok(None)` for exactly that case so the caller degrades to a
     /// single through-actor fallback (the authoritative current slot set) rather than propagating a
-    /// spurious hard error that would drop the serve link. Any OTHER error — a real IO fault or a decode
-    /// failure — still propagates.
+    /// spurious hard error that would drop the serve link. A segment whose header cannot be read goes the
+    /// same way. A real IO fault still propagates.
     fn reader_or_retired(
         &self,
         i: usize,
@@ -359,6 +359,8 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
         match self.reader_for(i, slot) {
             Ok(reader) => Ok(Some(reader)),
             Err(StorageError::Io(ref e)) if e.kind() == ErrorKind::NotFound => Ok(None),
+            // If the header is damaged, the log still knows what was in it.
+            Err(StorageError::Segment(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }

@@ -2163,7 +2163,8 @@ mod tests {
         let fs = fs_with_named_stream(log_with(1), "orders", 3);
         let dir = open_named_stream_subdir(&fs, "orders").unwrap();
         let segment = dir.open(&segment_file_name(0)).unwrap();
-        segment.write_all_at(b"????", 0).unwrap();
+        let len = usize::try_from(segment.len().unwrap()).unwrap();
+        segment.write_all_at(&vec![b'?'; len], 0).unwrap();
         assert!(create_stream(&fs, ManualClock::new(), cfg(), "events").unwrap());
         let error = create_stream(&fs, ManualClock::new(), cfg(), "orders").unwrap_err();
         assert!(error.is_damage(), "{error}");

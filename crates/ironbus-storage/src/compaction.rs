@@ -565,17 +565,17 @@ pub fn is_recoverable_segment_name(name: &str) -> bool {
 
 /// Whether the data directory contains at least one COMPACTED (v2) segment (#337). Recovery uses
 /// this cheap probe to decide whether it must run the v2-aware overlapping-range reconciliation, or
-/// fall through to the unchanged v1 recovery for an all-ordinary directory. It validates each
-/// segment header (so a torn or foreign header surfaces here exactly as in recovery) and stops at
-/// the first compacted one.
+/// fall through to the unchanged v1 recovery for an all-ordinary directory. It stops at the first
+/// compacted one. If a header cannot be read, recovery finds out what that means.
 ///
 /// # Errors
-/// Propagates an IO error or a segment header decode error.
+/// Propagates an IO error.
 pub fn directory_has_compacted_segment<F: Filesystem>(fs: &F) -> Result<bool, StorageError> {
     for id in segment_ids(fs)? {
-        let reader = SegmentReader::open(fs.open(&segment_file_name(id))?)?;
-        if reader.header().is_compacted() {
-            return Ok(true);
+        match SegmentReader::open(fs.open(&segment_file_name(id))?) {
+            Ok(reader) if reader.header().is_compacted() => return Ok(true),
+            Ok(_) | Err(StorageError::Segment(_)) => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(false)

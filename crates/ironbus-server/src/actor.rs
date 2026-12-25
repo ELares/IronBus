@@ -4386,7 +4386,7 @@ mod tests {
             let dir = dir.subdir(&name).unwrap();
             let segment = ironbus_storage::naming::segment_file_name(0);
             let file = dir.open(&segment).unwrap();
-            file.write_all_at(b"????", 0).unwrap();
+            file.write_all_at(&[b'?'; 80], 0).unwrap(); // the header and the start of the only message
             assert!(!handle.with(move |e| publish(e, "closed")).unwrap());
             handle.with(|_| ()).unwrap(); // the batch before this one is finished now
             assert_eq!(handle.unavailable_streams(), 1, "{durability_level:?}");

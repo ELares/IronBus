@@ -210,8 +210,15 @@ impl<F: Filesystem> OfflineReader<F> {
     /// The finished segments whose footer is damaged while all their records are intact. That costs nothing:
     /// recovery writes the footer again.
     pub fn damaged_footers(&self) -> impl Iterator<Item = u64> + '_ {
-        let intact = self.flawed.iter().filter(|scan| scan.damaged.is_empty());
+        let footers = self.flawed.iter().filter(|scan| scan.stale_footer);
+        let intact = footers.filter(|scan| scan.damaged.is_empty());
         intact.map(|scan| scan.header.segment_id)
+    }
+
+    /// The segments whose header is damaged. That alone costs nothing either: recovery restores it.
+    pub fn damaged_headers(&self) -> impl Iterator<Item = u64> + '_ {
+        let headers = self.flawed.iter().filter(|scan| scan.stale_header);
+        headers.map(|scan| scan.header.segment_id)
     }
 
     /// The validated segment ids, ascending. Iterate them to read the whole directory one
@@ -231,12 +238,17 @@ impl<F: Filesystem> OfflineReader<F> {
     /// Propagates an IO error (including a segment id not present in the directory) or a decode
     /// error from the segment header.
     pub fn read_segment(&self, id: u64) -> Result<Vec<OwnedRecord>, StorageError> {
-        let reader = SegmentReader::open(self.fs.open(&segment_file_name(id))?)?;
+        let file = self.fs.open(&segment_file_name(id))?;
         let mut flawed = self.flawed.iter();
-        match flawed.find(|scan| scan.header.segment_id == id) {
-            Some(scan) => reader.intact_records(&scan.damaged, scan.valid_end),
-            None => Ok(reader.scan()?.records),
-        }
+        let Some(scan) = flawed.find(|scan| scan.header.segment_id == id) else {
+            return Ok(SegmentReader::open(file)?.scan()?.records);
+        };
+        let reader = if scan.stale_header {
+            SegmentReader::open_without_header(file, id, scan.header.base_offset.get())?
+        } else {
+            SegmentReader::open(file)?
+        };
+        reader.intact_records(&scan.damaged, scan.valid_end)
     }
 
     /// The filesystem of the directory.

@@ -1247,14 +1247,17 @@ mod tests {
             })
         };
 
-        set_header("b", &[1; 64]);
+        // The record behind the header is damaged as well, or the header would be restored.
+        set_header("b", &[1; 80]);
         let ((set, recoveries), damaged) = open_shard().unwrap();
         let others = [StreamId::default_stream(), ids[0].clone(), ids[2].clone()];
         assert_eq!(set.stream_ids(), others);
         assert!(recoveries.keys().eq(&others));
         assert!(damaged.keys().eq([&ids[1]]));
-        assert!(matches!(damaged[&ids[1]], StorageError::Segment(_)));
-        assert!(matches!(open_all(), Some(StorageError::Segment(_))));
+        for error in [damaged.get(&ids[1]), open_all().as_ref()] {
+            let is_header = matches!(error, Some(StorageError::SegmentHeader { .. }));
+            assert!(is_header, "{error:?}");
+        }
 
         // Nobody knows what is in this one without the key.
         let header = SegmentHeader {

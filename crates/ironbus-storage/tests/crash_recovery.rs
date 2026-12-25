@@ -792,10 +792,9 @@ proptest! {
     }
 
     /// A single corrupted byte anywhere in the segment never panics or hangs: recovery
-    /// either fails cleanly (a damaged segment header) or loses the record with that byte and
-    /// no other.
+    /// loses the record with that byte and no other. In the segment header it costs nothing.
     #[test]
-    fn arbitrary_byte_corruption_loses_one_record_or_is_a_clean_error(
+    fn arbitrary_byte_corruption_loses_one_record_at_most(
         n in 1u64..12,
         idx in any::<prop::sample::Index>(),
         xor in 1u8..=255,
@@ -812,12 +811,12 @@ proptest! {
         file.write_all_at(&bytes, 0).unwrap();
         file.sync_data().unwrap();
 
-        let opened = Log::open(fs, ManualClock::new(), big_config());
+        let log = Log::open(fs, ManualClock::new(), big_config()).unwrap();
         if let Some(in_records) = pos.checked_sub(SEGMENT_HEADER_LEN) {
             let frame = (bytes.len() - SEGMENT_HEADER_LEN) / usize::try_from(n).unwrap();
-            assert_only_lost(&opened.unwrap(), (in_records / frame) as u64, n);
+            assert_only_lost(&log, (in_records / frame) as u64, n);
         } else {
-            prop_assert!(opened.is_err());
+            assert_prefix(&log, n);
         }
     }
 
@@ -1543,7 +1542,8 @@ fn a_first_segment_of_zeros_is_replaced_only_on_request() {
     file.set_len(5_000).unwrap();
     file.write_all_at(&[1], 4_000).unwrap();
     let error = Log::open(fs, ManualClock::new(), accept).unwrap_err();
-    assert!(matches!(error, StorageError::Segment(_)), "{error}");
+    let is_header = matches!(error, StorageError::SegmentHeader { segment_id: 0, .. });
+    assert!(is_header, "{error}");
 }
 
 #[test]

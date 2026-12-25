@@ -17614,10 +17614,10 @@ mod tests {
             .iter()
             .fold(fs.clone(), |dir, name| dir.subdir(name).unwrap());
         let first = ironbus_storage::naming::segment_file_name(0);
-        let header = dead_letters.open(&first).unwrap();
-        let mut magic = [0; 4];
-        header.read_exact_at(&mut magic, 0).unwrap();
-        header.write_all_at(b"????", 0).unwrap();
+        let segment = dead_letters.open(&first).unwrap();
+        let mut start = [0; 80]; // the header and the start of the only message
+        segment.read_exact_at(&mut start, 0).unwrap();
+        segment.write_all_at(&[b'?'; 80], 0).unwrap();
 
         let mut e = open();
         assert_eq!(e.unavailable_streams(), 1);
@@ -17630,7 +17630,7 @@ mod tests {
         e.checkpoint_all_groups().unwrap();
         drop(e);
 
-        header.write_all_at(&magic, 0).unwrap();
+        segment.write_all_at(&start, 0).unwrap();
         let mut e = open();
         let unread = message(e.poll_in_stream("orders", "g", 0).unwrap());
         assert_eq!(unread.record.payload.as_ref(), b"unread");

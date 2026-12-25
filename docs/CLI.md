@@ -632,12 +632,14 @@ offsets are damaged records. The others are the end of a log, which the next sta
 `--json` form (the single versioned result object, `ironbus.cli.scrub.v1`):
 
 ```json
-{"schema":"ironbus.cli.scrub.v1","data_dir":"<dir>","segments":<n>,"skipped_spans":<k>,"data_loss_spans":<d>,"data_loss_bytes":<db>,"torn_tail_bytes":<tb>,"events":[{"log":"<directory>","stream":"<name>","segment":<id>,"start":<s>,"end":<e>,"reason":"<reason>","data_loss":<bool>,"first_offset":<first>,"last_offset":<last>}],"unreadable":[{"log":"<directory>","stream":"<name>","error":"<why>"}],"given_up_records":<n>,"damaged_footers":<n>,"start_refused":<bool>,"unavailable_streams":["<name>"],"ok":<bool>,"exit_code":<code>}
+{"schema":"ironbus.cli.scrub.v1","data_dir":"<dir>","segments":<n>,"skipped_spans":<k>,"data_loss_spans":<d>,"data_loss_bytes":<db>,"torn_tail_bytes":<tb>,"events":[{"log":"<directory>","stream":"<name>","segment":<id>,"start":<s>,"end":<e>,"reason":"<reason>","data_loss":<bool>,"first_offset":<first>,"last_offset":<last>}],"unreadable":[{"log":"<directory>","stream":"<name>","error":"<why>"}],"given_up_records":<n>,"damaged_headers":<n>,"damaged_footers":<n>,"start_refused":<bool>,"unavailable_streams":["<name>"],"ok":<bool>,"exit_code":<code>}
 ```
 
 `log` is missing for the log of the default stream, and `stream` if the log is not that of a
 named stream. Only damaged records have `first_offset` and `last_offset`, and the end of a log
 that the next start cuts off does not.
+`damaged_headers` and `damaged_footers` count segments of which only that part is damaged. This
+costs no record, and the next start repairs it.
 `start_refused` says whether there are damaged records in a finished segment, so that the broker
 does not start with its default settings. `unavailable_streams` has the names of the streams that
 it starts without, because their files are damaged.
@@ -674,7 +676,7 @@ With `--apply`, `repair`:
    recoverable than recovery already would (it IS recovery). The data directory's
    uid/gid/mode are preserved because recovery only truncates existing files in place; it
    never recreates the directory. A log whose only segment is the first one and holds nothing
-   but zeros begins anew ([RECOVERY.md section 3.4](RECOVERY.md#34-corrupt-active-segment-header)).
+   but zeros begins anew ([RECOVERY.md section 3.4](RECOVERY.md#34-a-damaged-segment-header)).
 3. Gives up the damaged records, those in finished segments like a start with
    `serve --damaged-segments accept`, and says which ones. They stay where they are, and only
    the footer of their segment is written, with the number of damaged records. Then the

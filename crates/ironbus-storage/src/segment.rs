@@ -54,6 +54,13 @@ pub enum StorageError {
     Damaged(DamagedRange),
     /// A segment header or footer failed to decode.
     Segment(SegmentError),
+    /// The header of a segment cannot be read, and what it said does not follow from the rest of the log.
+    SegmentHeader {
+        /// The segment.
+        segment_id: u64,
+        /// What is wrong with its header.
+        error: SegmentError,
+    },
     /// The only segment of a log has a damaged header and nothing but zeros behind it. It was wiped, or a crash
     /// interrupted an earlier version while it created the log. Only an operator can tell which.
     BlankLog,
@@ -288,13 +295,12 @@ impl StorageError {
     pub fn is_damage(&self) -> bool {
         match self {
             // Here a key is missing, or a newer version has written the segment. Nothing is wrong with it.
-            StorageError::Record(DecodeError::Encrypted)
-            | StorageError::Segment(
-                SegmentError::UnsupportedVersion(_) | SegmentError::UnsupportedChecksumAlgo(_),
-            ) => false,
+            StorageError::Record(DecodeError::Encrypted) => false,
+            StorageError::Segment(error) | StorageError::SegmentHeader { error, .. } => {
+                error.is_damage()
+            }
             StorageError::Record(_)
             | StorageError::Damaged(_)
-            | StorageError::Segment(_)
             | StorageError::BlankLog
             | StorageError::FooterSegmentMismatch { .. }
             | StorageError::UnsealedPredecessor { .. }
@@ -332,6 +338,9 @@ impl core::fmt::Display for StorageError {
                 range.reason.metric_label()
             ),
             StorageError::Segment(e) => write!(f, "segment decode error: {e}"),
+            StorageError::SegmentHeader { segment_id, error } => {
+                write!(f, "the header of segment {segment_id} cannot be read: {error}")
+            }
             StorageError::BlankLog => write!(
                 f,
                 "the only segment has a damaged header and nothing but zeros behind it"
@@ -471,7 +480,7 @@ impl std::error::Error for StorageError {
         match self {
             StorageError::Io(e) => Some(e),
             StorageError::Record(e) => Some(e),
-            StorageError::Segment(e) => Some(e),
+            StorageError::Segment(e) | StorageError::SegmentHeader { error: e, .. } => Some(e),
             StorageError::ExcessiveRecoveryLoss(e) => Some(e),
             StorageError::ColdFetch { source, .. } => Some(source),
             _ => None,
@@ -1727,12 +1736,14 @@ pub struct RecoveryScan {
     /// Whether the segment is to get `footer`: the file has another one or none, because that one is damaged
     /// itself or was never written, or because more records are damaged than it knows of.
     pub(crate) stale_footer: bool,
+    /// Whether the segment is to get `header`, because the one in the file is damaged.
+    pub(crate) stale_header: bool,
 }
 
 impl RecoveryScan {
-    /// Whether the segment has damaged records or a damaged footer.
+    /// Whether the segment has damaged records, or a damaged header or footer.
     pub(crate) fn is_flawed(&self) -> bool {
-        self.stale_footer || !self.damaged.is_empty()
+        self.stale_header || self.stale_footer || !self.damaged.is_empty()
     }
 
     /// Whether records are damaged that nobody has given up yet.
@@ -1864,6 +1875,30 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             file_len,
             #[cfg(feature = "encryption")]
             aead,
+            #[cfg(feature = "encryption")]
+            keyring: None,
+        })
+    }
+
+    /// Opens the ordinary segment `id` without its header, which is damaged. Its first record has the offset and
+    /// the sequence `start`: both begin with zero in a log, and each record adds one to both.
+    pub(crate) fn open_without_header(
+        file: F,
+        id: u64,
+        start: u64,
+    ) -> Result<SegmentReader<F>, StorageError> {
+        Ok(SegmentReader {
+            file_len: file.len()?,
+            file,
+            header: SegmentHeader {
+                segment_id: id,
+                base_seq: Seq::new(start),
+                base_offset: Offset::new(start),
+                created_unix_ms: 0, // not known any more, and only there to be looked at
+                flags: 0,
+            },
+            #[cfg(feature = "encryption")]
+            aead: None,
             #[cfg(feature = "encryption")]
             keyring: None,
         })
@@ -2008,6 +2043,27 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let mut bytes = [0u8; SEGMENT_FOOTER_LEN];
         self.file.read_exact_at(&mut bytes, start)?;
         Ok(SegmentFooter::decode(&bytes).ok())
+    }
+
+    /// Whether the file ends with the block that only a compacted segment has.
+    pub(crate) fn ends_like_compacted(&self) -> Result<bool, StorageError> {
+        let Some(start) = self.file_len.checked_sub(COMPACTION_META_LEN as u64) else {
+            return Ok(false);
+        };
+        let mut block = [0u8; COMPACTION_META_LEN];
+        self.file.read_exact_at(&mut block, start)?;
+        Ok(CompactionMeta::decode(&block).is_ok())
+    }
+
+    /// The sequence that stands where the first record should be. Nothing has checked it.
+    pub(crate) fn first_sequence(&self) -> Result<Option<u64>, StorageError> {
+        let at = SEGMENT_HEADER_LEN + ironbus_core::format::header_offsets::SEQ;
+        let mut bytes = [0; 8];
+        if self.file_len < (at + bytes.len()) as u64 {
+            return Ok(None);
+        }
+        self.file.read_exact_at(&mut bytes, at as u64)?;
+        Ok(Some(u64::from_le_bytes(bytes)))
     }
 
     /// The length of the segment file.
@@ -3114,6 +3170,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                     anchors: Vec::new(),
                     damaged: Vec::new(),
                     stale_footer: false,
+                    stale_header: false,
                 });
             }
             // The candidate does not describe the body: recover the valid prefix from the
@@ -3138,6 +3195,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             anchors,
             damaged: Vec::new(),
             stale_footer: false,
+            stale_header: false,
         })
     }
 
@@ -3360,6 +3418,13 @@ mod tests {
             StorageError::Segment(SegmentError::BadCrc),
             StorageError::Segment(SegmentError::BadMagic),
             StorageError::Segment(SegmentError::Truncated),
+            // This version knows both, so a segment that has one of them is not newer.
+            StorageError::Segment(SegmentError::UnsupportedVersion(1)),
+            StorageError::Segment(SegmentError::UnsupportedVersion(2)),
+            StorageError::SegmentHeader {
+                segment_id: 0,
+                error: SegmentError::BadCrc,
+            },
             StorageError::Record(DecodeError::BadBodyCrc),
             StorageError::FooterSegmentMismatch {
                 header: 0,
@@ -3408,6 +3473,10 @@ mod tests {
         for other in [
             StorageError::Segment(SegmentError::UnsupportedVersion(3)),
             StorageError::Segment(SegmentError::UnsupportedChecksumAlgo(2)),
+            StorageError::SegmentHeader {
+                segment_id: 0,
+                error: SegmentError::UnsupportedVersion(3),
+            },
             StorageError::Record(DecodeError::Encrypted),
             StorageError::EncryptedSegmentNoKey { segment_id: 0 },
             StorageError::IncompatibleLayoutVersion {
