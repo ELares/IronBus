@@ -108,7 +108,7 @@
 use crate::fs::Filesystem;
 use crate::layout::STREAMS_SUBDIR;
 use crate::log::{
-    par_recover_open, par_sync_data_only, Append, AtRestCrypto, Log, LogConfig,
+    par_recover_open, par_sync_data_only, remove_new_log, Append, AtRestCrypto, Log, LogConfig,
     RECOVERY_OPEN_MAX_WORKERS,
 };
 use crate::loss::LossReport;
@@ -587,7 +587,8 @@ impl<F: Filesystem, C: Clock + Clone> StreamSet<F, C> {
     /// LRU (it is the most-recently-touched stream by definition).
     ///
     /// # Errors
-    /// Propagates a [`StorageError`] from creating the subdir or opening the stream's log.
+    /// Propagates a [`StorageError`] from creating the subdir or opening the stream's log. If the stream is new,
+    /// nothing of it stays then, because the next start would take even an empty directory for a stream.
     pub fn declare(&mut self, id: &StreamId) -> Result<bool, StorageError> {
         if self.streams.contains_key(id) {
             return Ok(false);
@@ -595,22 +596,40 @@ impl<F: Filesystem, C: Clock + Clone> StreamSet<F, C> {
         // Create streams/<hex(name)>/ and open a fresh independent log there.
         debug_assert!(!id.is_default(), "the default stream has no such folder");
         let subtree = self.root.subdir(STREAMS_SUBDIR)?;
-        let this_stream_dir = subtree.subdir(&stream_subdir_name(id.name()))?;
-        // A named stream's log is opened (and, on the LRU reopen path, recovered) with the SAME at-rest
-        // crypto as the default stream (#780), so a lazily-declared/reopened named stream is encrypted
-        // exactly like every other stream — no plaintext leak on a fresh or reopened named stream.
-        let log = Log::open_with_at_rest(
-            this_stream_dir,
-            self.clock.clone(),
-            self.config,
-            self.at_rest.clone(),
-        )?;
-        self.streams.insert(id.clone(), log);
+        let dir = stream_subdir_name(id.name());
+        let is_new = !subtree.subdir_exists(&dir)?;
+        let opened = self.open_log(&subtree, &dir);
+        if is_new && opened.is_err() {
+            if let Err(error) = remove_new_log(&subtree, &dir) {
+                tracing::warn!(
+                    log = subtree.location(),
+                    stream = id.name(),
+                    %error,
+                    "cannot remove what there is of a stream that could not be created; the next start finds an \
+                     empty stream"
+                );
+            }
+        }
+        self.streams.insert(id.clone(), opened?);
         // A newly-opened (or reopened) named stream is the most-recently-used by definition: push it to
         // the MRU end of the hot-set LRU so it is the LAST to be evicted (#565). `declare` returns early
         // above when the stream is already open, so this never double-inserts an id.
         self.lru.push(id.clone());
         Ok(true)
+    }
+
+    /// Opens (recovering, or creating) the log of the named stream in `subtree/<dir>/`.
+    ///
+    /// It gets the SAME at-rest crypto as the default stream (#780), so a lazily-declared/reopened named stream is
+    /// encrypted exactly like every other stream: no plaintext leak on a fresh or reopened named stream.
+    fn open_log(&self, subtree: &F, dir: &str) -> Result<Log<F, C>, StorageError> {
+        let clock = self.clock.clone();
+        Log::open_with_at_rest(
+            subtree.subdir(dir)?,
+            clock,
+            self.config,
+            self.at_rest.clone(),
+        )
     }
 }
 
@@ -1170,6 +1189,65 @@ mod tests {
             set.read_range(&b, Offset::ZERO, 100, None).unwrap().len(),
             1
         );
+    }
+
+    /// The next start would take even an empty directory for a stream.
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn a_stream_that_cannot_be_created_leaves_no_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        // The in-memory filesystem has no empty directories.
+        let fs = crate::fs::StdFs::new(dir.path().to_path_buf());
+        let (faulty, control) = FaultFs::new(fs.clone());
+        let (mut set, _) = StreamSet::open(&faulty, ManualClock::new(), cfg()).unwrap();
+        let mut created = Vec::new();
+        for step in 1..50 {
+            let id = StreamId::named(&format!("{step:02}")).unwrap();
+            control.fail_change_on(step);
+            // It gets along without some of the steps.
+            if set.declare(&id).is_ok() {
+                created.push(stream_subdir_name(id.name()));
+            }
+            let streams = fs.subdir(STREAMS_SUBDIR).unwrap().list_subdirs().unwrap();
+            assert_eq!(streams, created, "after a failure at step {step}");
+            if control.is_failure_pending() {
+                let failures = usize::try_from(step).unwrap() - created.len();
+                assert!(failures > 5, "{failures} failures are too few");
+                return;
+            }
+        }
+        panic!("creating a stream takes too many steps");
+    }
+
+    /// What there is of a new stream that cannot be opened is removed. One that exists must stay, whatever keeps it
+    /// from being opened.
+    #[test]
+    fn a_failure_to_open_a_stream_removes_nothing() {
+        let kinds: [fn(&FaultControl, u64); 3] = [
+            FaultControl::fail_open_on,
+            FaultControl::fail_read_on,
+            FaultControl::fail_change_on,
+        ];
+        let id = StreamId::named("orders").unwrap();
+        let mut failures = 0;
+        for fail_on in kinds {
+            for step in 1..30 {
+                let (fs, control) = FaultFs::new(InMemoryFs::new());
+                let (mut set, _) = StreamSet::open(&fs, ManualClock::new(), cfg()).unwrap();
+                set.declare(&id).unwrap();
+                set.append_to(&id, &rec(b"record")).unwrap();
+                set.sync_all().unwrap();
+                set.close(&id);
+
+                fail_on(&control, step);
+                failures += u32::from(set.declare(&id).is_err());
+                fail_on(&control, 0);
+                set.declare(&id).unwrap();
+                let records = set.read_range(&id, Offset::ZERO, 100, None).unwrap();
+                assert_eq!(records.len(), 1, "after step {step}");
+            }
+        }
+        assert!(failures > 5, "{failures} failures are too few");
     }
 
     /// The broker serves the streams that are left, so it wants to know which ones are damaged. Whoever opens all

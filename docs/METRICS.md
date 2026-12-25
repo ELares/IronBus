@@ -206,8 +206,9 @@ a gauge (no `_total`), so it is outside the frozen counter set by construction.
 
 `ironbus_streams_unavailable` (#1133) is the number of named streams that the broker does
 without because their files are damaged: at the start, or when a stream is opened again that was
-closed to stay within `--max-open-streams`. It also counts a partitioned stream whose creation
-was interrupted, if the start had no space for the partitions that it lacks. `/readyz` stays at
+closed to stay within `--max-open-streams`. It also counts a partitioned stream if only a part of
+it exists: a crash interrupted its creation, and the start had no space for the rest; or creating it
+failed, and the part could not be removed. `/readyz` stays at
 200, because all other streams are served, but its text has the number too. The broker's log
 names each of these streams once, with the reason, and [RECOVERY.md section 3.6](RECOVERY.md)
 says what to do. It is `0` again once the damage is repaired or accepted, or there is space,
@@ -866,6 +867,9 @@ These events go with the metrics above and say where and why. The names are the 
 | `the footer of a segment was damaged and has been restored; no message is lost` | warn | `log`, `segment` | Found while opening the log. |
 | `cannot write the footer of a damaged segment; the next start finds the damage again` | warn | `log`, `segment`, `error` | The damaged messages were given up, but the segment could not remember that. |
 | `a consumer group was moved past damaged messages` | warn | `stream`, `group`, `first_offset`, `skipped`, `held_back` | The group was told, and continues behind the damage. |
+| `a stream is not available, because …` | error | `stream`, `reason` | Its files are damaged, or a part of it is missing and cannot be created. All other streams are served ([RECOVERY.md](RECOVERY.md) section 3.6). |
+| `cannot remove the partitions of a stream that could not be created completely` | warn | `log`, `error` | The stream is not available until the next start, which creates the rest of it. |
+| `cannot remove what there is of a stream that could not be created; the next start finds an empty stream` | warn | `log`, `stream`, `error` | It does no harm, but its name counts as taken then. |
 | `reading messages failed` | warn | `stream`, `group`, `reason`, `held_back` | A fetch failed, for example because of a disk error. Nothing was skipped; the next fetch tries again. |
 | `refusing new messages` | warn | `stream`, `reason`, `held_back` | The size limit or the daily write budget is reached, the disk is full, or it refuses a write. |
 | `a replica cannot store what its leader has sent; trying again` | warn | `partition`, `error`, `held_back` | A cluster node cannot keep up with the leader of the partition, for example because its disk is full. It tries again every second. Until it succeeds, messages that need its confirmation (quorum) wait. |

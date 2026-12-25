@@ -32,7 +32,7 @@
 
 use ironbus_core::clock::ManualClock;
 use ironbus_core::format::{RECORD_HEADER_LEN, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN};
-use ironbus_core::partition::PartitionCount;
+use ironbus_core::partition::{PartitionCount, PartitionIndex};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
@@ -1462,10 +1462,163 @@ fn check_interrupted_partitions<F: Filesystem + Clone>(disk: impl Fn() -> F, cra
     panic!("creating a stream takes too many steps");
 }
 
+/// If one partition cannot be created, the others must not stay. Otherwise, the next start would find a stream with
+/// all of them, even if it was created with another number of partitions in the meantime.
+fn check_failed_partitions<F: Filesystem + Clone>(
+    disk: impl Fn() -> F,
+    crash: impl Fn(&F),
+    count: u32,
+) {
+    let config = LogConfig::default();
+    let [count, later] = [count, 2].map(|count| PartitionCount::new(count).unwrap());
+    let mut failures = 0;
+    for step in 1..200 {
+        let fs = disk();
+        // The index is too high for a partition, so this does not count, and it must stay.
+        let other = fs.subdir("p-00001000").unwrap();
+        other.create_new("file").unwrap();
+        fs.sync_dir().unwrap();
+
+        let (faulty, control) = FaultFs::new(fs.clone());
+        control.fail_change_on(step);
+        let created = PartitionedStream::open(&faulty, ManualClock::new(), config, count);
+        if control.is_failure_pending() {
+            assert!(created.is_ok());
+            assert!(
+                failures > 3 * count.get(),
+                "{failures} failures are too few"
+            );
+            return;
+        }
+        if created.is_ok() {
+            continue; // It gets along without this step.
+        }
+        failures += 1;
+        crash(&fs);
+        assert_eq!(partition_count_in(&fs).unwrap(), None, "step {step}");
+        assert_eq!(fs.list_subdirs().unwrap(), ["p-00001000"]);
+        assert_eq!(other.list().unwrap(), ["file"]);
+        let (stream, _) = PartitionedStream::open(&fs, ManualClock::new(), config, later).unwrap();
+        assert_eq!(stream.count(), later);
+        assert_eq!(partition_count_in(&fs).unwrap(), Some(later));
+    }
+    panic!("creating a stream takes too many steps");
+}
+
+/// The operator must learn about all damaged partitions at once, so the first one does not end the search.
+#[test]
+fn partitions_are_tried_although_one_is_damaged() {
+    let fs = InMemoryFs::new();
+    let config = LogConfig::new(LogConfig::MIN_MAX_SEGMENT_BYTES).unwrap();
+    let count = PartitionCount::new(64).unwrap();
+    let (mut stream, _) = PartitionedStream::open(&fs, ManualClock::new(), config, count).unwrap();
+    let log = stream.partition_mut(PartitionIndex::new(0)).unwrap();
+    for i in 0..6 {
+        append_at(log, i);
+    }
+    log.sync().unwrap();
+    assert!(log.active_segment_id() > 0);
+    drop(stream);
+    let partition = fs.subdir("p-00000000").unwrap();
+    let finished = partition.open(&segment_file_name(0)).unwrap();
+    let first_record = SEGMENT_HEADER_LEN as u64;
+    finished.write_all_at(b"damage", first_record).unwrap();
+
+    let (faulty, control) = FaultFs::new(fs);
+    match PartitionedStream::open(&faulty, ManualClock::new(), config, count) {
+        Ok(_) => panic!("the damage was not found"),
+        Err(error) => assert!(error.is_damage(), "{error}"),
+    }
+    // Each of them has at least one file.
+    let opened = control.open_count();
+    assert!(opened >= u64::from(count.get()), "{opened} files");
+}
+
+/// Removing the partitions can fail, or a crash can interrupt it. Then what is left must tell the right number.
+#[test]
+fn partitions_that_cannot_be_removed_tell_their_number() {
+    let config = LogConfig::default();
+    let count = PartitionCount::new(4).unwrap();
+    let mut were_left = 0;
+    for step in 1..60 {
+        for later in 0..60 {
+            for is_power_loss in [false, true] {
+                let fs = InMemoryFs::new();
+                let (faulty, control) = FaultFs::new(fs.clone());
+                control.fail_change_on(step);
+                control.stop_after(step + later);
+                let created = PartitionedStream::open(&faulty, ManualClock::new(), config, count);
+                if is_power_loss {
+                    fs.simulate_power_loss();
+                }
+                let found = partition_count_in(&fs).unwrap();
+                let is_right = [None, Some(count)].contains(&found);
+                assert!(is_right, "stopped {later} steps after {step}: {found:?}");
+                if created.is_err() && found.is_some() {
+                    were_left += 1;
+                }
+                let (stream, _) =
+                    PartitionedStream::open(&fs, ManualClock::new(), config, count).unwrap();
+                assert_eq!(stream.count(), count);
+            }
+        }
+    }
+    assert!(were_left > 100, "{were_left} are too few");
+}
+
+/// What a failed creation leaves behind is removed. A stream that exists must stay, whatever keeps it from being
+/// opened.
+#[test]
+fn a_failure_to_open_partitions_removes_nothing() {
+    let config = LogConfig::default();
+    let count = PartitionCount::new(3).unwrap();
+    let kinds: [fn(&FaultControl, u64); 3] = [
+        FaultControl::fail_open_on,
+        FaultControl::fail_read_on,
+        FaultControl::fail_change_on,
+    ];
+    let mut failures = 0;
+    for fail_on in kinds {
+        for step in 1..100 {
+            let fs = InMemoryFs::new();
+            let (mut stream, _) =
+                PartitionedStream::open(&fs, ManualClock::new(), config, count).unwrap();
+            for index in 0..count.get() {
+                let log = stream.partition_mut(PartitionIndex::new(index)).unwrap();
+                append_at(log, 0);
+                log.sync().unwrap();
+            }
+            drop(stream);
+
+            let (faulty, control) = FaultFs::new(fs.clone());
+            fail_on(&control, step);
+            let opened = PartitionedStream::open(&faulty, ManualClock::new(), config, count);
+            failures += u32::from(opened.is_err());
+            drop(opened);
+            let (stream, _) =
+                PartitionedStream::open(&fs, ManualClock::new(), config, count).unwrap();
+            for index in 0..count.get() {
+                assert_prefix(stream.partition(PartitionIndex::new(index)).unwrap(), 1);
+            }
+            if control.is_failure_pending() {
+                break;
+            }
+        }
+    }
+    assert!(failures > 5, "{failures} failures are too few");
+}
+
 #[test]
 fn a_crash_while_partitions_are_created_does_not_change_their_number() {
     check_interrupted_partitions(InMemoryFs::new, |_| ());
     check_interrupted_partitions(InMemoryFs::new, InMemoryFs::simulate_power_loss);
+}
+
+#[test]
+fn a_failed_creation_of_partitions_leaves_nothing_behind() {
+    // More than are created at the same time.
+    check_failed_partitions(InMemoryFs::new, |_| (), 12);
+    check_failed_partitions(InMemoryFs::new, InMemoryFs::simulate_power_loss, 12);
 }
 
 #[test]
@@ -1503,6 +1656,7 @@ fn a_crash_while_real_files_are_created_does_not_keep_the_broker_from_starting()
         };
         check_interrupted_creation(disk, |_, _| ());
         check_interrupted_partitions(disk, |_| ());
+        check_failed_partitions(disk, |_| (), 3);
     }
 }
 

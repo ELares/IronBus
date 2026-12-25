@@ -103,7 +103,8 @@
 
 use crate::fs::Filesystem;
 use crate::log::{
-    par_recover_open, par_sync_data_only, Append, Log, LogConfig, RECOVERY_OPEN_MAX_WORKERS,
+    par_recover_open, par_sync_data_only, remove_new_log, Append, Log, LogConfig,
+    RECOVERY_OPEN_MAX_WORKERS,
 };
 use crate::loss::LossReport;
 use crate::naming::{parse_partition_subdir_name, partition_subdir_name};
@@ -113,6 +114,8 @@ use ironbus_core::partition::{
     partition_for_key, PartitionCount, PartitionIndex, PartitionSelector,
 };
 use ironbus_core::types::Offset;
+use std::io;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A per-partition recovery summary: how partition `i` recovered (its bounded, reported loss),
 /// produced by [`PartitionedStream::open`] for every partition. Because each partition recovers
@@ -136,6 +139,9 @@ pub struct PartitionRecovery {
 /// INDEPENDENT recovery summary (indexed by partition, `0..P`). Named so the two-element tuple does
 /// not trip the `type_complexity` lint and reads as one value at the call site.
 pub type OpenedPartitionedStream<F, C> = (PartitionedStream<F, C>, Vec<PartitionRecovery>);
+
+/// A partition that has been opened, and what its recovery did.
+type OpenedPartition<F, C> = (PartitionRecovery, Log<F, C>);
 
 /// The result of one [`PartitionedStream::commit_tick`]: which partitions the tick synced, how many
 /// `fdatasync` barriers it issued, and which (if any) FROZE on their barrier. The cross-PARTITION
@@ -219,6 +225,71 @@ pub fn partition_count_in<F: Filesystem>(root: &F) -> Result<Option<PartitionCou
     Ok(last.and_then(|last| PartitionCount::new(last + 1)))
 }
 
+/// Opens the partitions of a stream with more than one, each with a summary of its recovery.
+///
+/// Each partition i is an INDEPENDENT log at `root/p-<08x(i)>/`. The partition subdir is created on first open
+/// ([`Filesystem::subdir`] creates it) and recovered on reopen. They are opened in PARALLEL across a bounded worker
+/// set (#822): each partition recovers over its own durable bytes alone, so a torn segment in one cannot touch a
+/// sibling. The results are in the order of the partitions, as is the first error, so this is byte-for-byte what a
+/// serial open does.
+///
+/// If one cannot be opened although it is not damaged, those behind it are not tried. There may be thousands of them,
+/// and a full disk, for example, would most likely stop them as well.
+fn open_partitions<F: Filesystem + Clone, C: Clock + Clone>(
+    root: &F,
+    clock: &C,
+    config: LogConfig,
+    count: PartitionCount,
+) -> Result<Vec<OpenedPartition<F, C>>, StorageError> {
+    // The last one comes first if it is new, for `partition_count_in`.
+    let last = partition_subdir_name(count.get() - 1);
+    if root.subdir_exists(&last)? {
+        for partition in 0..count.get() {
+            if !root.subdir_exists(&partition_subdir_name(partition))? {
+                tracing::warn!(
+                    log = root.location(),
+                    partition,
+                    "a partition is missing, as after a crash while the stream was created; it starts anew"
+                );
+            }
+        }
+    } else {
+        Log::open(root.subdir(&last)?, clock.clone(), config)?;
+    }
+    let indices: Vec<u32> = (0..count.get()).collect();
+    let failed = AtomicU32::new(u32::MAX);
+    let opened = par_recover_open(&indices, RECOVERY_OPEN_MAX_WORKERS, |&i| {
+        if i > failed.load(Ordering::Relaxed) {
+            // Nobody sees this error, because the one of an earlier partition comes first.
+            return Err(io::Error::other("a partition before this one cannot be opened").into());
+        }
+        let partition = root.subdir(&partition_subdir_name(i));
+        let log = partition.map_err(StorageError::from);
+        let log = log.and_then(|partition| Log::open(partition, clock.clone(), config));
+        if matches!(&log, Err(e) if !e.is_damage()) {
+            failed.fetch_min(i, Ordering::Relaxed);
+        }
+        log.map(|log| (recovery_of(PartitionIndex::new(i), &log), log))
+    });
+    opened.into_iter().collect()
+}
+
+/// Removes what there is of a new stream with `count` partitions, which nobody has written to yet. The last partition
+/// goes last, because it tells how many there were if a crash interrupts this ([`partition_count_in`]).
+fn remove_new_partitions<F: Filesystem>(
+    root: &F,
+    count: PartitionCount,
+) -> Result<(), StorageError> {
+    for index in 0..count.get() {
+        if index + 1 == count.get() {
+            root.sync_dir()?;
+        }
+        remove_new_log(root, &partition_subdir_name(index))?;
+    }
+    root.sync_dir()?;
+    Ok(())
+}
+
 impl<F: Filesystem + Clone, C: Clock + Clone> PartitionedStream<F, C> {
     /// Opens (recovering, or creating fresh) a stream with `count` partitions rooted at `root`.
     ///
@@ -243,6 +314,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> PartitionedStream<F, C> {
     /// and the first error surfaced are byte-for-byte identical to a strictly serial open. The
     /// single-partition (`count == 1`) path opens inline on the calling thread, unchanged.
     ///
+    /// If not all partitions of a new stream can be created, the others are removed again. Otherwise, the next start
+    /// would find a stream with `count` partitions. [`partition_count_in`] tells whether removing them has worked.
+    ///
     /// # Errors
     /// Propagates a [`StorageError`] from opening/recovering any partition (including the fail-closed
     /// `IncompatibleLayoutVersion` from a partition's #670 marker check) or from creating a partition
@@ -253,53 +327,28 @@ impl<F: Filesystem + Clone, C: Clock + Clone> PartitionedStream<F, C> {
         config: LogConfig,
         count: PartitionCount,
     ) -> Result<OpenedPartitionedStream<F, C>, StorageError> {
-        let mut partitions = Vec::with_capacity(count.get() as usize);
-        let mut recoveries = Vec::with_capacity(count.get() as usize);
-
+        let partitions: Vec<_>;
+        let recoveries: Vec<_>;
         if count.is_single() {
             // P = 1: the one partition IS the stream's own root log. This is the EXISTING single-log
             // open at `root`, with the same #670 marker check and the same recovery, so a
             // single-partition stream is byte-for-byte a non-partitioned stream. No `p-*/` subdir.
             let log = Log::open(root.clone(), clock, config)?;
-            recoveries.push(recovery_of(PartitionIndex::ZERO, &log));
-            partitions.push(log);
+            recoveries = vec![recovery_of(PartitionIndex::ZERO, &log)];
+            partitions = vec![log];
         } else {
-            // P > 1: each partition i is an INDEPENDENT log at root/p-<08x(i)>/. The partition subdir
-            // is created on first open (Filesystem::subdir creates it) and recovered on reopen. Open
-            // them in PARALLEL across a bounded worker set (#822): each partition recovers over its
-            // own durable bytes alone, so a torn segment in one cannot touch a sibling. Results are
-            // index-aligned to `0..count`; the fold below pushes them in index order, so
-            // `partitions[i]` is partition i and every `PartitionRecovery` (and the first error
-            // surfaced) is byte-for-byte the serial-open result.
-            //
-            // The last one comes first if it is new, for `partition_count_in`.
-            let last = partition_subdir_name(count.get() - 1);
-            if root.subdir_exists(&last)? {
-                for partition in 0..count.get() {
-                    if !root.subdir_exists(&partition_subdir_name(partition))? {
-                        tracing::warn!(
-                            log = root.location(),
-                            partition,
-                            "a partition is missing, as after a crash while the stream was created; it starts anew"
-                        );
-                    }
+            let is_new = partition_count_in(root)?.is_none();
+            let opened = open_partitions(root, &clock, config, count);
+            if is_new && opened.is_err() {
+                if let Err(error) = remove_new_partitions(root, count) {
+                    tracing::warn!(
+                        log = root.location(),
+                        %error,
+                        "cannot remove the partitions of a stream that could not be created completely"
+                    );
                 }
-            } else {
-                Log::open(root.subdir(&last)?, clock.clone(), config)?;
             }
-            let indices: Vec<u32> = (0..count.get()).collect();
-            let opened = par_recover_open(&indices, RECOVERY_OPEN_MAX_WORKERS, |&i| {
-                let dir = partition_subdir_name(i);
-                let part_fs = root.subdir(&dir)?;
-                let log = Log::open(part_fs, clock.clone(), config)?;
-                let recovery = recovery_of(PartitionIndex::new(i), &log);
-                Ok::<_, StorageError>((recovery, log))
-            });
-            for result in opened {
-                let (recovery, log) = result?;
-                recoveries.push(recovery);
-                partitions.push(log);
-            }
+            (recoveries, partitions) = opened?.into_iter().unzip();
         }
 
         Ok((

@@ -3215,6 +3215,7 @@ where
         if let Err(EngineError::Storage(StorageError::DiskFull(e))) = &recovered {
             tracing::error!(
                 stream = name,
+                reason = e.to_string(),
                 "a stream is not available, because it lacks a partition, and there is no space to create it; \
                  start the broker again when there is"
             );
@@ -7494,11 +7495,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         // Distinct-stream cap (#863): count partitions alongside named streams (inode/fd bound).
         self.check_partition_cap(pc)?;
-        let root = self.partitioned_stream_root(&id)?;
-        let config = self.log.config();
-        let (ps, _recoveries) = PartitionedStream::open(&root, self.log.clock_clone(), config, pc)
-            .map_err(EngineError::Storage)?;
-        self.partitioned.insert(id, ps);
+        self.create_partitions(&id, PARTITIONED_STREAMS_SUBDIR, pc)?;
         Ok(true)
     }
 
@@ -7548,16 +7545,49 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.partitioned.get(&id).map(PartitionedStream::count)
     }
 
-    /// Resolves the `pstreams/<hex(name)>/` root filesystem for a partitioned stream `id`, creating the
-    /// `pstreams/` subtree + the stream's subdir on first use. The [`PartitionedStream`] then roots its
-    /// `p-<08x(i)>/` sub-logs under this handle.
-    fn partitioned_stream_root(&self, id: &StreamId) -> Result<F, EngineError>
+    /// Creates the stream `id` with `count` partitions or priority lanes, which get a directory each in
+    /// `<subdir>/<hex(name)>/`.
+    ///
+    /// # Errors
+    /// A storage error if they cannot all be created. Then nothing of the stream stays, so that it can be declared in
+    /// another way. If the partitions that were created cannot be removed, the stream is not available until the next
+    /// start, which finds a stream with `count` partitions and creates the others.
+    fn create_partitions(
+        &mut self,
+        id: &StreamId,
+        subdir: &str,
+        count: PartitionCount,
+    ) -> Result<(), EngineError>
     where
         F: Clone,
     {
-        let pfs = self.log.filesystem().subdir(PARTITIONED_STREAMS_SUBDIR)?;
-        let root = pfs.subdir(&stream_subdir_name(id.name()))?;
-        Ok(root)
+        let streams = self.log.filesystem().subdir(subdir)?;
+        let dir = stream_subdir_name(id.name());
+        let root = streams.subdir(&dir)?;
+        let config = self.log.config();
+        let error = match PartitionedStream::open(&root, self.log.clock_clone(), config, count) {
+            Ok((stream, _recoveries)) => {
+                self.partitioned.insert(id.clone(), stream);
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        // Only an empty directory can be removed. It does no harm if it stays, and neither does one without partitions.
+        let is_removed = streams.remove_subdir(&dir).is_ok();
+        if !is_removed && !matches!(partition_count_in(&root), Ok(None)) {
+            tracing::error!(
+                stream = id.name(),
+                reason = error.to_string(),
+                "a stream is not available, because only a part of it could be created, and that part could not be \
+                 removed; start the broker again"
+            );
+            let reason = format!(
+                "only a part of it could be created ({error}), and that part could not be removed; start the \
+                 broker again"
+            );
+            self.unavailable.insert(id.name().to_string(), reason);
+        }
+        Err(error.into())
     }
 
     /// Produces `message` to the partitioned stream `id` (#693), ROUTING it by key to `xxh3_64(key) % P`
@@ -8201,26 +8231,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         // Distinct-stream cap (#863): count lanes alongside named streams (inode/fd bound).
         self.check_partition_cap(pc)?;
-        let root = self.priority_stream_root(&id)?;
-        let config = self.log.config();
-        let (ps, _recoveries) = PartitionedStream::open(&root, self.log.clock_clone(), config, pc)
-            .map_err(EngineError::Storage)?;
-        self.partitioned.insert(id.clone(), ps);
+        self.create_partitions(&id, PRIORITY_STREAMS_SUBDIR, pc)?;
         self.priority_streams.insert(id);
         Ok(true)
-    }
-
-    /// Resolves the `prstreams/<hex(name)>/` root filesystem for a priority stream `id` (#553), creating
-    /// the `prstreams/` subtree + the stream's subdir on first use. The [`PartitionedStream`] then roots
-    /// its `P` lane sub-logs under this handle. The priority-mode twin of
-    /// [`Engine::partitioned_stream_root`] — a SEPARATE subtree so the mode is encoded in the path.
-    fn priority_stream_root(&self, id: &StreamId) -> Result<F, EngineError>
-    where
-        F: Clone,
-    {
-        let pfs = self.log.filesystem().subdir(PRIORITY_STREAMS_SUBDIR)?;
-        let root = pfs.subdir(&stream_subdir_name(id.name()))?;
-        Ok(root)
     }
 
     /// Produces `message` to the priority stream `id` at `priority` (#553), routing it to the LANE of
@@ -10377,9 +10390,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // declare's `Log::open` dir-syncs its new subtree.
             let root = self.log.filesystem();
             let sfs = root.subdir(STREAMS_SUBDIR)?;
-            let _meta = sfs.subdir(&stream_subdir_name(id.name()))?;
-            sfs.sync_dir()?;
-            root.sync_dir()?;
+            let dir = stream_subdir_name(id.name());
+            let created = sfs.subdir(&dir).and_then(|_| sfs.sync_dir());
+            if let Err(error) = created.and_then(|()| root.sync_dir()) {
+                // The next start would take it for a stream. Only an empty directory can be removed.
+                let _ = sfs.remove_subdir(&dir);
+                return Err(error.into());
+            }
             self.known_named_streams.insert(id.clone());
         }
         self.named_streams
@@ -23059,22 +23076,59 @@ mod tests {
                 if restart {
                     drop(e);
                     e = open();
-                    // There was only space for one of its two partitions.
-                    let is_incomplete = i > 2 && free == 1;
-                    assert_eq!(e.unavailable_streams(), usize::from(is_incomplete));
-                    let error = kind.publish(&mut e, 0).unwrap_err().to_string();
-                    let is_told = error.contains("because it lacks a partition");
-                    assert_eq!(is_told, is_incomplete, "{error}");
-                    drop(e);
-                    disk.set_free(PLENTY);
-                    e = open();
+                    assert_eq!(e.unavailable_streams(), 0, "{}", kind.name);
+                }
+                // There is only space for one directory, which is not enough for two partitions.
+                let exists = i < 3 && free == 1;
+                assert_eq!(e.stream_exists("s"), exists, "{}", kind.name);
+                if exists {
+                    kind.is_full(&mut e);
                 }
                 disk.set_free(PLENTY);
-                (kind.declare)(&mut e).unwrap();
+                assert_eq!((kind.declare)(&mut e).unwrap(), !exists, "{}", kind.name);
                 kind.publish(&mut e, 0).unwrap();
                 drop(e);
                 kind.reads(&mut open(), "a", 0..1);
             }
+        }
+    }
+
+    /// A crash can interrupt the creation of a stream, and then the next start creates the rest of it.
+    #[test]
+    fn a_stream_that_lacks_a_partition_waits_for_space() {
+        let subdirs = [PARTITIONED_STREAMS_SUBDIR, PRIORITY_STREAMS_SUBDIR];
+        for (kind, subdir) in kinds().into_iter().skip(3).zip(subdirs) {
+            let fs = InMemoryFs::new();
+            let mut e = limited_disk(fs.clone(), config(10, 5)).1();
+            (kind.declare)(&mut e).unwrap();
+            drop(e);
+            let mut partition = fs.clone();
+            let first = ironbus_storage::naming::partition_subdir_name(0);
+            for dir in [subdir, &stream_subdir_name("s"), &first] {
+                partition = partition.subdir(dir).unwrap();
+            }
+            for file in partition.list().unwrap() {
+                partition.remove(&file).unwrap();
+            }
+
+            let (disk, open) = limited_disk(fs, config(10, 5));
+            disk.set_free(0);
+            let mut e = open();
+            assert_eq!(e.unavailable_streams(), 1, "{}", kind.name);
+            for error in [
+                kind.publish(&mut e, 0).unwrap_err().to_string(),
+                (kind.declare)(&mut e).unwrap_err().to_string(),
+            ] {
+                assert!(error.contains("because it lacks a partition"), "{error}");
+            }
+            drop(e);
+
+            disk.set_free(PLENTY);
+            let mut e = open();
+            assert!(!(kind.declare)(&mut e).unwrap(), "{}", kind.name);
+            kind.publish(&mut e, 0).unwrap();
+            drop(e);
+            kind.reads(&mut open(), "a", 0..1);
         }
     }
 
@@ -30517,6 +30571,119 @@ mod tests {
                 e.declare_partitioned_stream("orders", 4)
             };
             assert!(!is_new.unwrap());
+        }
+    }
+
+    /// A client can ask for more partitions than the broker has files for. Then there must be no such stream, neither
+    /// now nor after the next start.
+    #[test]
+    fn a_stream_that_cannot_be_created_can_be_declared_anew() {
+        type Declare = fn(&mut FaultyEngine) -> Result<bool, EngineError>;
+        let declarations: [(u32, Declare); 5] = [
+            (6, |e| e.declare_partitioned_stream("orders", 6)),
+            (6, |e| e.declare_priority_stream("orders", 6)),
+            (2, |e| e.declare_partitioned_stream("orders", 2)),
+            (3, |e| e.declare_priority_stream("orders", 3)),
+            (1, |e| e.declare_stream("orders")),
+        ];
+        let id = StreamId::named("orders").unwrap();
+        let messages = |e: &FaultyEngine| -> u64 {
+            let Some(stream) = e.partitioned.get(&id) else {
+                return e.streams.get(&id).unwrap().next_offset().get();
+            };
+            let logs = (0..stream.count().get()).map(PartitionIndex::new);
+            logs.map(|i| stream.partition(i).unwrap().next_offset().get())
+                .sum()
+        };
+        let mut failures = 0;
+        for (_, first) in [&declarations[0], &declarations[1], &declarations[4]] {
+            for (logs, second) in &declarations {
+                for step in 1..30 {
+                    let (mut e, control, clock) = open_faulty(config(10, 5));
+                    control.fail_change_on(step);
+                    if first(&mut e).is_ok() {
+                        continue; // It gets along without this step.
+                    }
+                    failures += 1;
+                    assert!(!e.stream_exists("orders"));
+                    assert!(second(&mut e).unwrap(), "after a failure at step {step}");
+                    publish_to(&mut e, "orders", b"key");
+
+                    let e = Engine::open(e.into_filesystem(), clock, config(10, 5)).unwrap();
+                    assert_eq!(e.logs_of("orders"), *logs);
+                    assert_eq!(messages(&e), 1);
+                    assert_eq!(e.unavailable_streams(), 0);
+                }
+            }
+        }
+        assert!(failures > 100, "{failures} failures are too few");
+    }
+
+    /// If what there is of such a stream cannot be removed either, the next start takes it for a stream with as many
+    /// partitions as were asked for. Until then, nobody may create another one with this name.
+    #[test]
+    fn a_stream_that_was_created_in_part_is_not_available() {
+        let mut failures = 0;
+        // At the first of these steps, one partition is complete.
+        for step in 10..30 {
+            let (mut e, control, clock) = open_faulty(config(10, 5));
+            control.set_undeletable(Some(&segment_file_name(0)));
+            control.fail_change_on(step);
+            let mut error = None;
+            let events = logged(|| error = e.declare_partitioned_stream("orders", 6).err());
+            let Some(error) = error else {
+                continue; // It gets along without this step.
+            };
+            failures += 1;
+            assert!(matches!(error, EngineError::Storage(_)), "{error}");
+            let is_told = |event: &String| event.contains("only a part of it could be created");
+            assert!(events.iter().any(is_told), "{events:?}");
+            for error in [
+                e.declare_partitioned_stream("orders", 2).unwrap_err(),
+                e.declare_priority_stream("orders", 2).unwrap_err(),
+                e.declare_stream("orders").unwrap_err(),
+                try_publish_to(&mut e, "orders", b"", b"payload").unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, EngineError::StreamUnavailable { .. }),
+                    "{error}"
+                );
+            }
+            assert_eq!(e.unavailable_streams(), 1);
+            publish_to(&mut e, "other", b"");
+
+            control.set_undeletable(None);
+            let mut e = Engine::open(e.into_filesystem(), clock, config(10, 5)).unwrap();
+            assert_eq!(e.unavailable_streams(), 0);
+            assert_eq!(e.logs_of("orders"), 6);
+            publish_to(&mut e, "orders", b"");
+        }
+        assert!(failures > 5, "{failures} failures are too few");
+    }
+
+    /// In a shared log, a stream has nothing but a directory at first, and the next start would take it for a stream.
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_stream_that_cannot_be_created_leaves_no_directory() {
+        let config = EngineConfig {
+            storage_mode: StorageMode::SharedWal,
+            ..config(10, 5)
+        };
+        // It creates two directories, one in the other, and then syncs what is above them.
+        for step in 1..=4 {
+            // The in-memory filesystem has no empty directories.
+            let dir = tempfile::tempdir().unwrap();
+            let fs = ironbus_storage::fs::StdFs::new(dir.path().to_path_buf());
+            let (faulty, control) = FaultFs::new(fs.clone());
+            let clock = Arc::new(ManualClock::new());
+            let mut e = Engine::open(faulty, Arc::clone(&clock), config.clone()).unwrap();
+            control.fail_change_on(step);
+            e.declare_stream("orders").unwrap_err();
+            drop(e);
+
+            let mut e = Engine::open(fs, clock, config.clone()).unwrap();
+            assert!(!e.stream_exists("orders"), "after a failure at step {step}");
+            assert!(e.declare_stream("orders").unwrap());
         }
     }
 

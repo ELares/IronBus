@@ -578,6 +578,10 @@ exception is a partitioned or priority stream whose creation was interrupted. Th
 creates the partitions it lacks, and if there is no space for them, only this stream is
 unavailable.
 
+A broker that cannot create a new stream refuses the declaration and removes what there is
+of the stream at once, so the next start does not find it. If the partitions that were
+created cannot be removed either, the stream is unavailable until then.
+
 At a start there is no seek index yet. If the headers of two records in a segment are
 damaged, all records between them count as damaged. This is also true for the newest
 segment.

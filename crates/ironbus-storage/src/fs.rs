@@ -119,6 +119,17 @@ pub trait Filesystem: Send + Sync {
     /// Propagates the underlying IO error.
     fn list_subdirs(&self) -> io::Result<Vec<String>>;
 
+    /// Removes the `name` subdirectory, which must be empty. The default says that this is not possible. A wrapper
+    /// should delegate to its inner backend.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::InvalidInput`] for an unsafe `name`, or an IO error, also if there is anything in
+    /// the subdirectory.
+    fn remove_subdir(&self, name: &str) -> io::Result<()> {
+        let _ = name;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Whether this backend's sync operations are REAL durability barriers — an actual device
     /// flush (or a faithful model of one, like [`InMemoryFs`]'s durable-image commit) with a
     /// per-call cost worth amortizing across a batch. `false` only for a backend whose syncs are
@@ -157,6 +168,15 @@ pub trait Filesystem: Send + Sync {
 /// path resolution and the subdirectory check.
 fn is_plain_component(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+/// [`Filesystem::remove_subdir`] of the stores in memory. They have no entries for directories, so there is nothing
+/// to remove, and a directory exists as long as anything is in it.
+fn remove_flat_subdir(fs: &impl Filesystem, name: &str) -> io::Result<()> {
+    if fs.subdir_exists(name)? {
+        return Err(io::Error::other("the subdirectory is not empty"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -360,6 +380,10 @@ impl Filesystem for InMemoryFs {
         }
         Ok(dirs.into_iter().collect())
     }
+
+    fn remove_subdir(&self, name: &str) -> io::Result<()> {
+        remove_flat_subdir(self, name)
+    }
 }
 
 /// An EPHEMERAL in-memory [`Filesystem`] for the real `--storage memory` broker (#492).
@@ -510,6 +534,10 @@ impl Filesystem for EphemeralFs {
             }
         }
         Ok(dirs.into_iter().collect())
+    }
+
+    fn remove_subdir(&self, name: &str) -> io::Result<()> {
+        remove_flat_subdir(self, name)
     }
 
     // The whole point of the ephemeral backend (#492): its file and directory syncs are no-ops by
@@ -703,6 +731,10 @@ impl Filesystem for StdFs {
         })
     }
 
+    fn remove_subdir(&self, name: &str) -> io::Result<()> {
+        std::fs::remove_dir(self.resolve(name)?)
+    }
+
     fn subdir_exists(&self, name: &str) -> io::Result<bool> {
         match std::fs::symlink_metadata(self.resolve(name)?) {
             Ok(meta) => Ok(meta.is_dir()),
@@ -790,6 +822,30 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(fs.open("nope").unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn only_an_empty_subdirectory_can_be_removed() {
+        fn check(fs: &impl Filesystem) {
+            let file = "file";
+            fs.subdir("dir").unwrap().create_new(file).unwrap();
+            fs.subdir("other").unwrap().create_new(file).unwrap();
+            fs.remove_subdir("dir").unwrap_err();
+            fs.subdir("dir").unwrap().remove(file).unwrap();
+            fs.remove_subdir("dir").unwrap();
+            assert_eq!(fs.list_subdirs().unwrap(), ["other"]);
+            let error = fs.remove_subdir("../other").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        check(&InMemoryFs::new());
+        check(&EphemeralFs::new());
+        check(&crate::fault::FaultFs::new(InMemoryFs::new()).0);
+        check(&crate::limited::LimitedFs::new(InMemoryFs::new(), 1_000).0);
+        #[cfg(all(unix, not(miri)))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            check(&StdFs::new(dir.path().to_path_buf()));
+        }
     }
 
     #[test]

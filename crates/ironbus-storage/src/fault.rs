@@ -889,6 +889,11 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
         self.inner.list_subdirs()
     }
 
+    fn remove_subdir(&self, name: &str) -> io::Result<()> {
+        self.control.change()?;
+        self.inner.remove_subdir(name)
+    }
+
     fn location(&self) -> String {
         self.inner.location()
     }

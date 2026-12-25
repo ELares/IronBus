@@ -325,6 +325,12 @@ impl<F: Filesystem> Filesystem for LimitedFs<F> {
         self.inner.list_subdirs()
     }
 
+    fn remove_subdir(&self, name: &str) -> io::Result<()> {
+        self.inner.remove_subdir(name)?;
+        lock(&self.dirs).remove(&format!("{}{name}/", self.path));
+        Ok(())
+    }
+
     fn sync_is_real_barrier(&self) -> bool {
         self.inner.sync_is_real_barrier()
     }
