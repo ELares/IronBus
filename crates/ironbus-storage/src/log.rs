@@ -418,6 +418,41 @@ pub struct ReapOutcome {
     pub bytes_reaped: u64,
 }
 
+/// What [`Log::housekeep`] has done.
+#[derive(Debug, Default)]
+pub struct Housekeeping {
+    /// What retention has deleted, also if something failed after that.
+    pub reaped: ReapOutcome,
+    /// The step that failed, if one did, and why.
+    pub failed: Option<(HousekeepingStep, StorageError)>,
+}
+
+/// A step of [`Log::housekeep`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HousekeepingStep {
+    /// Deleting segments that are no longer needed.
+    Retention,
+    /// Compacting segments.
+    Compaction,
+}
+
+/// How long [`Log::housekeep`] does nothing after a failure. It is called after every commit, so without a
+/// pause a disk in trouble would get no rest.
+pub const HOUSEKEEPING_PAUSE_NANOS: u64 = 10_000_000_000;
+
+/// What is left to do about segment files that are not, or no longer, part of the log.
+///
+/// Such a file does no harm as long as the segments are there whose messages it has too: [`Log::open`] knows
+/// which ones count. Without them, it would leave a hole in the log or bring back deleted messages. So the
+/// log deletes, cuts off or offloads nothing else until all of these files are gone for good.
+#[derive(Debug, Default)]
+struct Leftovers {
+    /// The ids of these files.
+    ids: Vec<u64>,
+    /// Whether a crash could still undo the last deletions, because the folder has not been synced since.
+    sync_owed: bool,
+}
+
 /// What a [`Log::truncate_to`] dropped: the typed, REPORTED result of a leader-epoch divergence
 /// truncation (C2-I4, #599). A divergence truncation is NEVER silent — the caller surfaces this as a
 /// divergence event / metric (the beat over NATS #5576, where a divergent replica returns with no
@@ -466,6 +501,9 @@ struct SegmentSlot {
     /// so the age-retention reaper deletes a segment only when ALL its records are older than the
     /// bound. Meaningful for a SEALED segment, like `record_count`.
     max_timestamp_ms: u64,
+    /// How many bytes the records take up in the file, which is this segment's share of
+    /// `Log::sealed_record_bytes`. Meaningful for a SEALED segment, like `record_count`.
+    record_bytes: u64,
     /// For a COMPACTED (v2) segment (#337): the covered range `[covered_base_offset,
     /// covered_end_offset)` of the ORIGINAL source set this segment supersedes (the SPARSE survivor
     /// offsets within are a subset of `[base_offset, covered_end_offset)`). `None` for an ordinary
@@ -499,6 +537,18 @@ impl SegmentSlot {
             None => self.base_offset,
         }
     }
+}
+
+/// What compaction-aware recovery (#337) has made of the segment files in a directory.
+struct ReconciledSegments {
+    /// The ordinary segments that are part of the log.
+    ordinaries: Vec<OrdinaryCandidate>,
+    /// The compacted segments that are part of the log.
+    compacteds: Vec<CompactedCandidate>,
+    /// What compacted segments would have contributed that are damaged (#836).
+    corrupt_losses: Vec<LossEvent>,
+    /// All other files.
+    leftovers: Leftovers,
 }
 
 /// One ORDINARY (v1) segment discovered during compaction-aware recovery (#337), used to reconcile against
@@ -1127,6 +1177,10 @@ pub struct Log<F: Filesystem, C: Clock> {
     /// The tiered-storage policy (#643): disabled by default (the log never offloads and writes no
     /// new bytes). Set alongside the backend by [`Log::set_cold_store`].
     cold_config: ColdStorageConfig,
+    /// The segment files that are still to be deleted.
+    leftovers: Leftovers,
+    /// When [`Log::housekeep`] goes on after a failure, on the monotonic clock.
+    housekeeping_resumes_at: u64,
 }
 
 /// A deferred active-segment creation: a [`Log::roll`] sealed the old segment but a transient fault
@@ -1634,6 +1688,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     cold_manifest: None,
                     cold_store: None,
                     cold_config: ColdStorageConfig::default(),
+                    leftovers: Leftovers::default(),
+                    housekeeping_resumes_at: 0,
                 };
                 log.start_segment(FIRST_SEGMENT_ID, Seq::new(0), Offset::ZERO)?;
                 log
@@ -2040,11 +2096,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             let base_seq = header.base_seq.get();
             // The highest (active unless rolled forward) segment's slot is corrected when it is
             // installed as the writer or sealed; the rest are sealed predecessors.
+            let record_bytes = scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64);
             slots.push(SegmentSlot {
                 id,
                 base_offset,
                 record_count: scan.record_count,
                 max_timestamp_ms: scan.max_timestamp_ms,
+                record_bytes,
                 // This v1 path is only reached for an all-ordinary directory (the compaction
                 // reconciliation in `open` routes a directory containing a compacted segment
                 // elsewhere), so every slot here is ordinary.
@@ -2070,8 +2128,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             next_base_seq = base_seq
                 .checked_add(count)
                 .ok_or(StorageError::SegmentFull)?;
-            durable_bytes = durable_bytes
-                .saturating_add(scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64));
+            durable_bytes = durable_bytes.saturating_add(record_bytes);
             total_record_count = total_record_count.saturating_add(count);
             if is_last {
                 highest = Some(scan);
@@ -2292,6 +2349,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_manifest: None,
             cold_store: None,
             cold_config: ColdStorageConfig::default(),
+            leftovers: Leftovers::default(),
+            housekeeping_resumes_at: 0,
         };
 
         log.settle_losses(&flawed, Some(&scan), durable_bytes)?;
@@ -2590,17 +2649,17 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // carried into `build_compacted_chain` so they land in the recovered log's `LossReport` and
         // are subject to the I3 bounded-loss caps alongside any active-segment torn tail.
         let mut corrupt_losses: Vec<LossEvent> = Vec::new();
+        // The segments that turn out not to be needed. They are deleted once it is certain that the log can
+        // be opened without them.
+        let mut leftovers = Vec::new();
         for c in classified {
             match c? {
                 Classified::Ordinary(o) => ordinaries.push(o),
                 Classified::Compacted(cc) => compacteds.push(cc),
-                Classified::CompactedOrphan { id } => {
-                    // A compacted-flagged segment with a torn/CRC-bad trailing footer or block did
-                    // NOT reach its commit point: discard it as a crash-before-commit orphan. Nothing
-                    // was committed, so the originals remain authoritative and this is not a loss.
-                    fs.remove(&segment_file_name(id))?;
-                    fs.sync_dir()?;
-                }
+                // A compacted-flagged segment with a torn/CRC-bad trailing footer or block did NOT reach
+                // its commit point: discard it as a crash-before-commit orphan. Nothing was committed, so
+                // the originals remain authoritative and this is not a loss.
+                Classified::CompactedOrphan { id } => leftovers.push(id),
                 Classified::CompactedCorrupt {
                     id,
                     record_region_start,
@@ -2634,11 +2693,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                         );
                     }
                     corrupt_losses.push(event);
-                    // Remove the poisoned live copy AFTER the forensic capture: this mirrors the
-                    // orphan unlink, but only once the loss is preserved (quarantine) and reported
-                    // (LossReport), so it is never a SILENT drop.
-                    fs.remove(&segment_file_name(id))?;
-                    fs.sync_dir()?;
+                    // The poisoned live copy goes like an orphan, but only once the loss is preserved
+                    // (quarantine) and reported (LossReport), so it is never a SILENT drop.
+                    leftovers.push(id);
                 }
             }
         }
@@ -2658,15 +2715,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     // lower. Because we iterate in covered-base order, `prev` is the lower base; the
                     // overlap tie-break is by id.
                     if cand.id > prev.id {
-                        let dropped = keep_compacted.pop();
-                        if let Some(d) = dropped {
-                            fs.remove(&segment_file_name(d.id))?;
-                            fs.sync_dir()?;
-                        }
+                        leftovers.extend(keep_compacted.pop().map(|dropped| dropped.id));
                         keep_compacted.push(cand);
                     } else {
-                        fs.remove(&segment_file_name(cand.id))?;
-                        fs.sync_dir()?;
+                        leftovers.push(cand.id);
                     }
                     continue;
                 }
@@ -2675,8 +2727,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         }
 
         // Step 2: drop any ordinary segment fully inside some surviving compacted segment's covered
-        // range (a superseded original from a crash mid-retire). Unlink it; its surviving records
-        // are present in the compacted segment, so this is not a loss.
+        // range (a superseded original from a crash mid-retire). Its surviving records are present in
+        // the compacted segment, so this is not a loss.
         let mut keep_ordinary: Vec<OrdinaryCandidate> = Vec::new();
         for ord in ordinaries {
             let superseded = keep_compacted.iter().any(|c| {
@@ -2684,10 +2736,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     && ord.end_offset() <= c.cover.covered_end_offset
             });
             if superseded {
-                fs.remove(&segment_file_name(ord.id))?;
-                fs.sync_dir()?;
+                leftovers.push(ord.id);
             } else {
                 keep_ordinary.push(ord);
+            }
+        }
+        if !leftovers.is_empty() {
+            // A broker that was killed may not have made durable yet what is to replace the others.
+            for compacted in &keep_compacted {
+                fs.open(&segment_file_name(compacted.id))?.sync_all()?;
             }
         }
 
@@ -2700,9 +2757,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             clock,
             config,
             at_rest,
-            keep_ordinary,
-            keep_compacted,
-            corrupt_losses,
+            ReconciledSegments {
+                ordinaries: keep_ordinary,
+                compacteds: keep_compacted,
+                corrupt_losses,
+                leftovers: Leftovers {
+                    sync_owed: !leftovers.is_empty(),
+                    ids: leftovers,
+                },
+            },
         )
     }
 
@@ -2720,15 +2783,19 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         clock: C,
         config: LogConfig,
         at_rest: AtRestCrypto,
-        ordinaries: Vec<OrdinaryCandidate>,
-        compacteds: Vec<CompactedCandidate>,
-        corrupt_losses: Vec<LossEvent>,
+        segments: ReconciledSegments,
     ) -> Result<Log<F, C>, StorageError> {
         // A reconciled chain entry, sorted by covered/actual base offset.
         enum Entry {
             Ordinary(OrdinaryCandidate),
             Compacted(CompactedCandidate),
         }
+        let ReconciledSegments {
+            ordinaries,
+            compacteds,
+            corrupt_losses,
+            leftovers,
+        } = segments;
         let mut entries: Vec<Entry> = Vec::with_capacity(ordinaries.len() + compacteds.len());
         entries.extend(ordinaries.into_iter().map(Entry::Ordinary));
         entries.extend(compacteds.into_iter().map(Entry::Compacted));
@@ -2797,8 +2864,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             // actual on-disk record region and survivor/record count, not the covered span.
             next_base_offset = end_offset;
             next_base_seq = end_seq;
-            durable_bytes =
-                durable_bytes.saturating_add(valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64));
+            let record_bytes = valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64);
+            durable_bytes = durable_bytes.saturating_add(record_bytes);
             total_record_count = total_record_count.saturating_add(rec_count);
 
             let slot = SegmentSlot {
@@ -2806,6 +2873,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 base_offset,
                 record_count: rec_count,
                 max_timestamp_ms: max_ts,
+                record_bytes,
                 compacted_covered: match &entry {
                     Entry::Ordinary(_) => None,
                     Entry::Compacted(c) => Some(c.cover),
@@ -2885,6 +2953,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_manifest: None,
             cold_store: None,
             cold_config: ColdStorageConfig::default(),
+            leftovers,
+            housekeeping_resumes_at: 0,
         };
 
         // #836: record the covered survivor loss of any COMMITTED-but-corrupt compacted segment the
@@ -2901,9 +2971,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             log.loss_report.push(event);
         }
 
-        // The orphan and superseded segments unlinked above lose nothing, because their data is present
-        // elsewhere.
+        // The orphan and superseded segments lose nothing, because their data is present elsewhere.
         log.settle_losses(&flawed, active.as_ref().map(|a| &a.scan), durable_bytes)?;
+        if let Err(e) = log.finish_deletions() {
+            tracing::warn!(
+                log = log.fs.location(),
+                error = %e,
+                "cannot delete segments that are no longer needed; it is tried again later"
+            );
+        }
         match active {
             // The highest-range entry is an UNSEALED ordinary segment: it is the active WAL. Resume appending
             // at the valid prefix end, exactly as the v1 recovery does.
@@ -3023,6 +3099,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             base_offset: base_offset.get(),
             record_count: 0,
             max_timestamp_ms: 0,
+            record_bytes: 0,
             // A freshly started active segment is always an ordinary (v1) segment; only the
             // off-hot-path cleaner ever writes a compacted segment, and it never becomes active.
             compacted_covered: None,
@@ -3049,12 +3126,14 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// highest slot id) + 1`. With compaction (#337) a compacted segment carries a HIGH id but a LOW
     /// covered range, so the highest slot id can exceed `active_id`; a fresh id must clear it to
     /// honor ADR 0002 (ids never recycled). For a plain log the max id is `active_id`, so this is
-    /// `active_id + 1`.
+    /// `active_id + 1`. The id of a file that is still to be deleted is taken, too: that would otherwise
+    /// delete the new segment.
     fn next_fresh_segment_id(&self) -> Result<u64, StorageError> {
         let highest = self
             .segments
             .iter()
             .map(|s| s.id)
+            .chain(self.leftovers.ids.iter().copied())
             .max()
             .unwrap_or(self.active_id)
             .max(self.active_id);
@@ -3085,6 +3164,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         if let Some(slot) = self.segments.last_mut() {
             slot.record_count = old_record_count;
             slot.max_timestamp_ms = old_max_timestamp_ms;
+            slot.record_bytes = old_record_bytes;
         }
         if let Err(e) = old.seal() {
             return Err(self.freeze("finishing a segment failed", &e));
@@ -5219,6 +5299,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 base_offset: entry.base_offset,
                 record_count: entry.record_count,
                 max_timestamp_ms: entry.max_timestamp_ms,
+                record_bytes,
                 compacted_covered: None,
             });
         }
@@ -5295,6 +5376,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         if self.at_rest.is_encrypted() {
             return Err(StorageError::EncryptedMaintenanceUnsupported);
         }
+        self.finish_deletions()?;
         let active_present = self.active.is_some();
         let sealed_count = if active_present {
             self.segments.len().saturating_sub(1)
@@ -5463,49 +5545,71 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(())
     }
 
-    /// Retires the OLDEST segment's on-disk STORAGE for a reap and returns its (record bytes, record
-    /// count) for the running-total decrement (#643). Handles a REMOTE (offloaded) oldest segment: it
-    /// removes the manifest entry (fsync) FIRST — so no dangling REMOTE pointer can survive a crash —
-    /// then best-effort deletes the cold object (a failed delete leaks a bounded orphan, swept by a
-    /// follow-up, never blocks retention) and any lingering local cache file. A LOCAL oldest segment
-    /// keeps the exact prior discipline: read its bytes/count, unlink, dir-sync. In both cases the
-    /// durable removal precedes the caller's in-memory slot removal, so disk and memory never disagree.
-    fn reap_retire_oldest_files(
-        &mut self,
-        oldest: &SegmentSlot,
-    ) -> Result<(u64, u64), StorageError> {
-        if self.is_segment_remote(oldest.id) {
-            let entry = *self
-                .cold_manifest
-                .as_ref()
-                .and_then(|m| m.get(oldest.id))
-                .expect("is_segment_remote implies a manifest entry");
-            let record_bytes = entry
-                .byte_len
-                .saturating_sub(SEGMENT_HEADER_LEN as u64)
-                .saturating_sub(SEGMENT_FOOTER_LEN as u64);
-            // Manifest entry removal (fsync) FIRST: after this the segment is no longer REMOTE-recorded,
-            // so a crash before the object delete leaves at worst a bounded orphan object (no dangling
-            // pointer, no data-availability error). This is the only fatal step; if it fails the slot
-            // and manifest are unchanged, so a retry is consistent.
-            self.cold_manifest
-                .as_mut()
-                .expect("remote implies a manifest")
-                .remove(oldest.id)?;
-            // Best-effort object + local-cache cleanup: a failure here must not block retention or
-            // leave the manifest (already clean) inconsistent with the removed slot.
-            if let Some(store) = self.cold_store.as_ref() {
-                let _ = store.delete(&cold_object_name(oldest.id));
-            }
-            let _ = self.fs.remove(&segment_file_name(oldest.id));
-            let _ = self.fs.sync_dir();
-            Ok((record_bytes, entry.record_count))
-        } else {
-            let (bytes, count) = self.segment_record_bytes_and_count(oldest)?;
-            self.fs.remove(&segment_file_name(oldest.id))?;
-            self.fs.sync_dir()?;
-            Ok((bytes, count))
+    /// Deletes the file of the segment `id`. A crash can still undo that until [`Log::sync_deletions`].
+    fn delete_segment_file(&mut self, id: u64) -> Result<(), StorageError> {
+        match self.fs.remove(&segment_file_name(id)) {
+            // It is gone, whoever deleted it.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
+        self.leftovers.sync_owed = true;
+        Ok(())
+    }
+
+    /// Makes sure that a crash cannot undo the last deletions.
+    fn sync_deletions(&mut self) -> Result<(), StorageError> {
+        if self.leftovers.sync_owed {
+            self.fs.sync_dir()?;
+            self.leftovers.sync_owed = false;
+        }
+        Ok(())
+    }
+
+    /// Deletes the files that are not part of the log, for good. Everything that takes something else out of
+    /// the log must do this first ([`Leftovers`]).
+    fn finish_deletions(&mut self) -> Result<(), StorageError> {
+        // After a restart, this makes sure of the segments that have replaced these files.
+        self.sync_deletions()?;
+        while let Some(&id) = self.leftovers.ids.last() {
+            self.delete_segment_file(id)?;
+            self.leftovers.ids.pop();
+        }
+        self.sync_deletions()
+    }
+
+    /// Deletes the OLDEST segment, which the caller has checked is not the active one, and returns what that
+    /// has freed. If it fails, the segment is still there.
+    ///
+    /// Of a REMOTE (offloaded) segment (#643), the manifest entry goes FIRST, durably, so that no dangling
+    /// pointer can survive a crash. Deleting the cold object and a lingering local cache file is best effort
+    /// after that: a failure leaks a bounded orphan, which the sweep of a later start removes, and never
+    /// blocks retention.
+    fn retire_oldest(&mut self) -> Result<ReapOutcome, StorageError> {
+        // This includes the sync for the segment before this one. A crash could otherwise undo the deletion
+        // of that one only, which leaves a hole in the log.
+        self.finish_deletions()?;
+        let oldest = self.segments[0];
+        match self.cold_manifest.as_mut() {
+            Some(manifest) if manifest.contains(oldest.id) => {
+                manifest.remove(oldest.id)?;
+                if let Some(store) = self.cold_store.as_ref() {
+                    let _ = store.delete(&cold_object_name(oldest.id));
+                }
+                let _ = self.fs.remove(&segment_file_name(oldest.id));
+                let _ = self.fs.sync_dir();
+            }
+            _ => self.delete_segment_file(oldest.id)?,
+        }
+        self.segments.remove(0);
+        // Its resident seek index (#483) and its cached reader go with it, so that they never outlive the
+        // segment they describe.
+        self.evict_segment_index(oldest.id);
+        self.sealed_record_bytes = self.sealed_record_bytes.saturating_sub(oldest.record_bytes);
+        self.total_record_count = self.total_record_count.saturating_sub(oldest.record_count);
+        Ok(ReapOutcome {
+            segments_reaped: 1,
+            bytes_reaped: oldest.record_bytes,
+        })
     }
 
     /// Reclaims disk by deleting whole OLD SEALED segments under any of three composable retention
@@ -5540,95 +5644,53 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// inside a segment is never rewritten or partially removed.
     ///
     /// `now` is read from the log's clock seam (so the deterministic simulation drives it, never
-    /// the host wall clock), once per pass, and compared against each oldest segment's running
+    /// the host wall clock) and compared against each oldest segment's running
     /// max timestamp (set when the segment was sealed and recomputed at recovery). The max (not
     /// the min) timestamp is used so age never deletes a segment that still holds a record newer
     /// than the bound.
     ///
-    /// Each unlink is crash-safe and ordered so disk and memory never disagree: the segment file
-    /// is removed and the directory fsynced (so the removal is durable) BEFORE the slot leaves
-    /// `segments` and the running `sealed_record_bytes`/`total_record_count` totals are
-    /// decremented. A crash after some unlinks leaves a shorter contiguous chain with a non-zero
-    /// start, which recovery already accepts; a crash mid-unlink is fine because the unlink is
-    /// atomic and the in-memory state was not yet changed, so the next open simply recomputes the
-    /// running totals from what survived.
+    /// Each deletion is crash-safe: a file is only removed once the removal of the one before it is
+    /// durable, and the pass ends by making the last one durable. So a crash leaves a shorter contiguous
+    /// chain with a non-zero start, which recovery accepts, or one that is longer by the segment that was
+    /// removed last.
     ///
-    /// The byte accounting decrements `sealed_record_bytes` by each reaped segment's record region,
-    /// read as `valid_end - SEGMENT_HEADER_LEN` from a streaming recovery scan: this is EXACTLY the
-    /// per-segment term the sealed-bytes total accumulated on each roll (a sealed segment's
-    /// `valid_end` is the start of its footer, so it excludes both the 64-byte header and the
-    /// 32-byte footer). The count accounting decrements `total_record_count` by the same scan's
-    /// `record_count`. Both cross-check the slot's stored metadata, so after a reap the running
-    /// totals still equal a fresh reopen's recomputed values.
+    /// The running `sealed_record_bytes` and `total_record_count` totals are decremented by exactly what the
+    /// segment had added to them, so after a reap they still equal a fresh reopen's recomputed values.
     ///
     /// Returns a [`ReapOutcome`] reporting the segments and bytes reclaimed (zero for a no-op).
     ///
     /// # Errors
-    /// Returns [`StorageError`] from reading a segment's length, unlinking it, or the directory
-    /// sync. On such an error the in-memory state is left consistent with disk: any segment
-    /// removed-and-synced before the failure has already been dropped from `segments` and the
-    /// running totals; the failing segment is NOT removed from memory, so it is never orphaned.
-    /// This is best-effort space reclamation, so a caller may log and continue, but a real IO error
-    /// is surfaced (never swallowed into silent state corruption).
+    /// Returns [`StorageError`] from deleting a segment or syncing the directory. The log is still
+    /// consistent then: it no longer has the segments that were deleted before the failure, and still has
+    /// the one that could not be. The next pass goes on where this one stopped.
     pub fn reap(
         &mut self,
         bounds: RetentionBounds,
         protect_below_offset: u64,
     ) -> Result<ReapOutcome, StorageError> {
         let mut outcome = ReapOutcome::default();
-        // Every bound off (the default) is unlimited: retention is off, so reap nothing.
-        if bounds.max_bytes == 0 && bounds.max_age_ms == 0 && bounds.max_messages == 0 {
-            return Ok(outcome);
-        }
-        // `now` is read once per pass from the clock seam (never the host wall clock), so the
-        // deterministic simulation drives the age check.
-        let now_ms = self.clock.now_unix_millis();
-        // Loop while a SECOND slot exists: that keeps the ACTIVE segment (the last slot) off the
-        // table, so with only one slot (the single segment IS the active one) the loop ends.
-        // The "fully consumed" test is the NEXT segment's COVERED base (== the oldest segment's
-        // covered end): every offset in the oldest segment, including any compacted-away holes, is
-        // strictly below it, so a consumer at or past it needs none of them.
-        while let Some(next_base) = self.segments.get(1).map(SegmentSlot::covered_base_offset) {
-            let oldest = self.segments[0];
-            // Is the OLDEST sealed segment eligible under any enabled bound? Size and count are
-            // log-wide totals; age is per-segment (the oldest segment's max timestamp).
-            let over_bytes =
-                bounds.max_bytes != 0 && self.durable_record_bytes() > bounds.max_bytes;
-            let over_count =
-                bounds.max_messages != 0 && self.durable_record_count() > bounds.max_messages;
-            // Aged out iff the bound is set AND the segment's NEWEST record is older than the
-            // bound: `max_timestamp_ms < now - max_age_ms`. Rearranged to avoid underflow when
-            // `now < max_age_ms` (then nothing is old enough): `max_timestamp_ms + max_age_ms < now`.
-            let aged_out = bounds.max_age_ms != 0
-                && oldest.max_timestamp_ms.saturating_add(bounds.max_age_ms) < now_ms;
-            if !(over_bytes || over_count || aged_out) {
-                break;
-            }
-            // The oldest segment is fully consumed only if it ends at or below the protect floor.
-            // Its end is exactly the next segment's covered base (contiguous), so every record in it
-            // is strictly below `next_base <= protect_below_offset`, hence needed by no consumer.
-            if next_base > protect_below_offset {
-                break;
-            }
-            // The reaped segment's durable RECORD bytes and COUNT, and its storage retirement. A
-            // LOCAL oldest is read + unlinked as before; a REMOTE (offloaded) oldest removes its
-            // manifest entry (fsync) first, then best-effort deletes the cold object so no orphan
-            // leaks (#643). Either way the durable removal precedes the in-memory slot removal below,
-            // so memory never claims a segment is gone while it survives on disk.
-            let (segment_record_bytes, segment_record_count) =
-                self.reap_retire_oldest_files(&oldest)?;
-            self.segments.remove(0);
-            // EVICT this retired segment's resident seek index (#483) the moment its slot leaves
-            // memory: the id is now free to be... never reused (ADR 0002), but evicting here keeps
-            // the resident set bounded to live segments and guarantees no stale entry can survive a
-            // segment's retirement. Done after the slot is removed so memory and the index agree.
-            self.evict_segment_index(oldest.id);
-            self.sealed_record_bytes = self
-                .sealed_record_bytes
-                .saturating_sub(segment_record_bytes);
-            self.total_record_count = self.total_record_count.saturating_sub(segment_record_count);
-            outcome.segments_reaped = outcome.segments_reaped.saturating_add(1);
-            outcome.bytes_reaped = outcome.bytes_reaped.saturating_add(segment_record_bytes);
+        self.reap_into(&mut outcome, bounds, protect_below_offset)?;
+        Ok(outcome)
+    }
+
+    /// Does what [`Log::reap`] does, and adds to `outcome` what has been deleted, also if it fails after that.
+    fn reap_into(
+        &mut self,
+        outcome: &mut ReapOutcome,
+        bounds: RetentionBounds,
+        protect_below_offset: u64,
+    ) -> Result<(), StorageError> {
+        let mut result = Ok(());
+        // The oldest segment ends where the next one begins, compacted-away holes included, so a consumer at
+        // or past that offset needs none of its records.
+        while result.is_ok()
+            && self.retention_tripped(bounds)
+            && self.segments[1].covered_base_offset() <= protect_below_offset
+        {
+            result = self.retire_oldest().map(|freed| {
+                outcome.segments_reaped += freed.segments_reaped;
+                outcome.bytes_reaped += freed.bytes_reaped;
+            });
         }
         // A reap RETIRED sealed segments (raising `oldest` and deleting their files), so REPUBLISH
         // the off-actor read plane (#539) — the new sealed snapshot no longer references the
@@ -5639,7 +5701,50 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         if outcome.segments_reaped > 0 {
             self.republish_read_plane();
         }
-        Ok(outcome)
+        result.and_then(|()| self.sync_deletions())
+    }
+
+    /// Does what is due after a commit but has nothing to do with the messages in it: deletes the segments
+    /// that `bounds` no longer keep ([`Log::reap`]), and compacts others ([`Log::maybe_compact`]).
+    ///
+    /// The messages are safe on disk whether or not this succeeds. So a failure is part of the result and
+    /// not an error, and until some time has passed after it, further calls do nothing.
+    pub fn housekeep(
+        &mut self,
+        bounds: RetentionBounds,
+        protect_below_offset: u64,
+        compaction: &crate::compaction::CompactionConfig,
+    ) -> Housekeeping {
+        let mut done = Housekeeping::default();
+        if !self.is_housekeeping_due() {
+            return done;
+        }
+        let result = self
+            .finish_deletions()
+            .and_then(|()| self.reap_into(&mut done.reaped, bounds, protect_below_offset))
+            .map_err(|e| (HousekeepingStep::Retention, e))
+            .and_then(|()| match self.maybe_compact(compaction) {
+                Ok(_) => Ok(()),
+                Err(e) => Err((HousekeepingStep::Compaction, e)),
+            });
+        if result.is_err() {
+            self.pause_housekeeping();
+        }
+        done.failed = result.err();
+        done
+    }
+
+    /// Whether [`Log::housekeep`] would do anything now: the log can still be written to, and the last failure
+    /// is long enough ago.
+    pub(crate) fn is_housekeeping_due(&self) -> bool {
+        self.freeze_reason.is_none() && self.now_monotonic() >= self.housekeeping_resumes_at
+    }
+
+    /// Lets [`Log::housekeep`] wait after a failure.
+    pub(crate) fn pause_housekeeping(&mut self) {
+        self.housekeeping_resumes_at = self
+            .now_monotonic()
+            .saturating_add(HOUSEKEEPING_PAUSE_NANOS);
     }
 
     /// The size-only segment reaper: deletes whole old sealed segments while the durable log
@@ -5649,8 +5754,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// consumer-safety, ordering, and accounting contract.
     ///
     /// # Errors
-    /// Returns [`StorageError`] from reading a segment's length, unlinking it, or the directory
-    /// sync, leaving the in-memory state consistent with disk (see [`Log::reap`]).
+    /// As [`Log::reap`].
     pub fn reap_to_size(
         &mut self,
         max_retained_bytes: u64,
@@ -5677,51 +5781,28 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// `base_offset` (see [`Log::earliest_offset`]); a consumer whose cursor is below it has lost
     /// the span `[old_cursor, new_earliest)`.
     ///
-    /// Crash-safety and accounting are IDENTICAL to [`Log::reap`]: the segment file is unlinked and
-    /// the directory fsynced (so the removal is durable) BEFORE the slot leaves `segments` and the
-    /// running `sealed_record_bytes` / `total_record_count` totals are decremented by exactly that
-    /// segment's record region (`valid_end - SEGMENT_HEADER_LEN`) and record count, read the same
-    /// way the totals were accumulated. A crash before the in-memory update leaves the slot and the
-    /// totals untouched (memory never claims a segment is gone while it survives on disk); a crash
-    /// after leaves a shorter contiguous chain with a non-zero start, which recovery already
-    /// accepts and from which it recomputes the running totals. So after a force-reap the running
-    /// totals still equal a fresh reopen's recomputed values.
+    /// Crash-safety and accounting are IDENTICAL to [`Log::reap`].
     ///
     /// Returns `Ok(Some(outcome))` reporting the one segment and its bytes reclaimed, or `Ok(None)`
     /// when only the active segment remains (nothing was reaped).
     ///
     /// # Errors
-    /// Returns [`StorageError`] from reading the reaped segment's scan, unlinking it, or the
-    /// directory sync, leaving the in-memory state consistent with disk (as [`Log::reap`]).
+    /// Returns [`StorageError`] if the segment could not be deleted. It is still there then.
     pub fn reap_oldest_forced(&mut self) -> Result<Option<ReapOutcome>, StorageError> {
         // A second slot must exist so the ACTIVE segment (the last slot) is never reaped. With
         // only one slot (the single segment IS the active one) there is nothing to force-reap.
         if self.segments.len() < 2 {
             return Ok(None);
         }
-        let oldest = self.segments[0];
-        // The reaped segment's durable RECORD bytes and COUNT, and its storage retirement (a REMOTE
-        // oldest deletes its manifest entry + cold object, #643). The durable removal precedes the
-        // in-memory slot removal below, so memory never claims a segment is gone while it survives.
-        let (segment_record_bytes, segment_record_count) =
-            self.reap_retire_oldest_files(&oldest)?;
-        self.segments.remove(0);
-        // EVICT the force-reaped segment's resident seek index (#483) as its slot leaves memory, so
-        // no stale index can outlive the segment it described (the same retirement guarantee `reap`
-        // makes).
-        self.evict_segment_index(oldest.id);
-        self.sealed_record_bytes = self
-            .sealed_record_bytes
-            .saturating_sub(segment_record_bytes);
-        self.total_record_count = self.total_record_count.saturating_sub(segment_record_count);
+        let freed = self.retire_oldest()?;
+        // If this fails, the segment is gone all the same, and the caller must hear of it. It is tried again
+        // before the next deletion.
+        let _ = self.sync_deletions();
         // The force-reap RETIRED a sealed segment (raising `oldest`, deleting its file): REPUBLISH
         // the off-actor read plane (#539) so its snapshot drops the now-deleted segment and no
         // concurrent reader can seek into it. A no-op if no plane is built.
         self.republish_read_plane();
-        Ok(Some(ReapOutcome {
-            segments_reaped: 1,
-            bytes_reaped: segment_record_bytes,
-        }))
+        Ok(Some(freed))
     }
 
     /// TRUNCATES the log so its durable bytes end exactly at `target` — dropping the suffix
@@ -5810,6 +5891,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 next_offset: next,
             });
         }
+
+        self.finish_deletions()?;
 
         // Capture the active writer's data end BEFORE dropping it: when the KEPT segment is the
         // active one, its preallocated logical extension makes the file roll-size long, and the
@@ -5998,8 +6081,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///
     /// # Errors
     /// Returns [`StorageError::WriterFrozen`] if the writer is frozen (no compaction on a dead
-    /// writer), or propagates an IO/segment error from the pass. On an error mid-retire the
-    /// directory may be partially swapped; the next [`Log::open`] reconciles it deterministically.
+    /// writer), or propagates an IO/segment error from the pass. The log is still consistent then: it has
+    /// either the source segments or the compacted one. Files of the other are deleted before anything else
+    /// is, or by the next [`Log::open`].
     pub fn maybe_compact(
         &mut self,
         config: &crate::compaction::CompactionConfig,
@@ -6020,6 +6104,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // Never compact on a frozen writer (it has no active segment to protect against, but the
         // log is degraded; do no extra IO).
         self.active()?;
+        self.finish_deletions()?;
         // Feed the trigger the resident sealed-segment metadata (#824) so discovery reads the record
         // counts already in RAM instead of re-scanning + CRC-validating every sealed segment on each
         // produce commit. The active slot is included but skipped by `select_dirty_run`'s
@@ -6057,96 +6142,75 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // segment carries a HIGH id but a LOW covered range. The active roll uses the SAME allocator,
         // so the active segment never collides with a compacted id.
         let fresh_id = self.next_fresh_segment_id()?;
-        // Capture the source segments' on-disk record bytes and counts BEFORE the pass retires them
-        // (after retire the files are gone), so the running-total adjustment below is exact. Each is
-        // read the same way the running totals were accumulated.
-        let source_set: std::collections::HashSet<u64> = source_ids.iter().copied().collect();
-        let mut source_bytes = 0u64;
-        let mut source_count = 0u64;
-        // Clone the covered slots out so we do not hold a borrow of `self.segments` across the
-        // mutating call below.
-        let covered_slots: Vec<SegmentSlot> = self
-            .segments
-            .iter()
-            .filter(|s| source_set.contains(&s.id))
-            .copied()
-            .collect();
-        for slot in &covered_slots {
-            let (bytes, count) = self.segment_record_bytes_and_count(slot)?;
-            source_bytes = source_bytes.saturating_add(bytes);
-            source_count = source_count.saturating_add(count);
-        }
-        let outcome =
-            crate::compaction::compact_run(&self.fs, &self.clock, config, &source_ids, fresh_id)?;
-        // Update the in-memory slot set to match the swapped directory: drop the covered ordinary
-        // slots and insert the new compacted slot in their place, recomputed from the just-written
-        // segment so the running totals stay exact. The sealed-record-byte total changes by the
-        // (smaller) survivor bytes replacing the (larger) source bytes.
-        if let Some(compacted_id) = outcome.compacted_segment_id {
-            self.install_compacted_slot(compacted_id, &source_set, source_bytes, source_count)?;
-        }
+        // The new segment is not part of the log until it has replaced its sources.
+        self.leftovers.ids.push(fresh_id);
+        let written =
+            crate::compaction::compact_run(&self.fs, &self.clock, config, &source_ids, fresh_id)
+                .and_then(|outcome| Ok((outcome, self.read_compacted_slot(fresh_id)?)));
+        let (outcome, compacted) = match written {
+            Ok(written) => written,
+            Err(e) => {
+                // The log goes on with the sources, none of which has been touched.
+                let _ = self.finish_deletions();
+                return Err(e);
+            }
+        };
+        self.install_compacted_slot(compacted, &source_ids);
+        // From here on the sources are what is not part of the log.
+        self.leftovers.ids = source_ids;
+        self.finish_deletions()?;
         Ok(outcome)
     }
 
-    /// Replaces the in-memory ordinary slots covered by a freshly written compacted segment with the
-    /// compacted slot, adjusting the running byte and count totals so they stay exact (#337). The
-    /// source segments' bytes and counts are captured by the caller BEFORE the pass retired them.
-    /// Called only by [`Log::maybe_compact`] after a successful pass.
-    fn install_compacted_slot(
-        &mut self,
-        compacted_id: u64,
-        source_set: &std::collections::HashSet<u64>,
-        source_bytes: u64,
-        source_count: u64,
-    ) -> Result<(), StorageError> {
-        let reader = SegmentReader::open(self.fs.open(&segment_file_name(compacted_id))?)?;
-        let Some(scan) = reader.scan_compacted()? else {
-            // The just-written segment must scan as a valid compacted segment; if not, surface a
-            // fatal error rather than corrupt the in-memory totals.
-            return Err(StorageError::WriterFrozen);
-        };
-        let survivor_bytes = scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64);
-        let survivor_count = scan.records.len() as u64;
-        // Drop the covered ordinary slots, then insert the compacted slot, then re-sort by covered
-        // base offset so the slot vector stays offset-ordered for the binary search.
-        self.segments.retain(|s| !source_set.contains(&s.id));
-        // EVICT each superseded source segment's resident seek index (#483): those ordinary slots
-        // are gone, so their dense indexes must go too. The freshly installed compacted segment is
-        // SPARSE and is never indexed here — the read path routes it through the v2 scan — so there
-        // is nothing to add, only the source entries to drop. This is the compaction-retirement leg
-        // of the evict-on-every-retirement guarantee.
-        for id in source_set {
-            self.evict_segment_index(*id);
-        }
-        self.segments.push(SegmentSlot {
-            id: compacted_id,
+    /// Reads the compacted segment `id` back from the disk, and returns the slot that describes it.
+    fn read_compacted_slot(&self, id: u64) -> Result<SegmentSlot, StorageError> {
+        let reader = SegmentReader::open(self.fs.open(&segment_file_name(id))?)?;
+        let scan = reader.scan_compacted()?.ok_or_else(|| unstable_read(id))?;
+        Ok(SegmentSlot {
+            id,
             base_offset: scan.header.base_offset.get(),
-            record_count: survivor_count,
+            record_count: scan.records.len() as u64,
             max_timestamp_ms: scan.max_timestamp_ms,
+            record_bytes: scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64),
             compacted_covered: Some(CompactedCover {
                 covered_base_offset: scan.meta.covered_base_offset,
                 covered_end_offset: scan.meta.covered_end_offset,
                 covered_base_seq: scan.meta.covered_base_seq,
                 covered_end_seq: scan.meta.covered_end_seq,
             }),
-        });
-        self.segments.sort_by_key(SegmentSlot::covered_base_offset);
-        // Adjust the running totals: the survivors replace the (larger) source set on disk.
+        })
+    }
+
+    /// Replaces the in-memory slots of the segments `source_ids` with the one of the compacted segment that
+    /// covers them, and adjusts the running byte and count totals so that they stay exact (#337).
+    fn install_compacted_slot(&mut self, compacted: SegmentSlot, source_ids: &[u64]) {
         self.sealed_record_bytes = self
             .sealed_record_bytes
-            .saturating_sub(source_bytes)
-            .saturating_add(survivor_bytes);
+            .saturating_add(compacted.record_bytes);
         self.total_record_count = self
             .total_record_count
-            .saturating_sub(source_count)
-            .saturating_add(survivor_count);
-        // Compaction RETIRED the source ordinary segments (their files are gone) and installed a
-        // SPARSE compacted slot in their place: REPUBLISH the off-actor read plane (#539) so its
-        // snapshot drops the now-deleted source files. The compacted slot is recorded as a fallback
-        // marker in the snapshot (the off-actor plane does not serve the sparse v2 scan), so a read
-        // of its covered range routes through the actor — identical to today's compacted read path.
+            .saturating_add(compacted.record_count);
+        let (sources, mut kept): (Vec<SegmentSlot>, Vec<SegmentSlot>) = self
+            .segments
+            .iter()
+            .partition(|slot| source_ids.contains(&slot.id));
+        for source in sources {
+            self.sealed_record_bytes = self.sealed_record_bytes.saturating_sub(source.record_bytes);
+            self.total_record_count = self.total_record_count.saturating_sub(source.record_count);
+            // EVICT the resident seek index (#483) of each superseded source: its slot is gone, so its dense
+            // index must go too. There is nothing to add: the compacted segment is SPARSE and is never
+            // indexed here, because the read path routes it through the v2 scan.
+            self.evict_segment_index(source.id);
+        }
+        // The slots stay sorted by covered base offset for the binary search.
+        kept.push(compacted);
+        kept.sort_by_key(SegmentSlot::covered_base_offset);
+        self.segments = kept;
+        // REPUBLISH the off-actor read plane (#539), so that its snapshot drops the source files before they
+        // are deleted. The compacted slot is recorded as a fallback marker in the snapshot (the off-actor
+        // plane does not serve the sparse v2 scan), so a read of its covered range routes through the
+        // actor.
         self.republish_read_plane();
-        Ok(())
     }
 
     /// The OLDEST retained log offset: the oldest segment's `base_offset`, the first offset still
@@ -6182,9 +6246,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let over_bytes = bounds.max_bytes != 0 && self.durable_record_bytes() > bounds.max_bytes;
         let over_count =
             bounds.max_messages != 0 && self.durable_record_count() > bounds.max_messages;
-        let now_ms = self.clock.now_unix_millis();
+        // Aged out iff the segment's NEWEST record is older than the bound. The sum on the left avoids the
+        // underflow of `now - max_age_ms` when `now < max_age_ms` (then nothing is old enough).
         let aged_out = bounds.max_age_ms != 0
-            && oldest.max_timestamp_ms.saturating_add(bounds.max_age_ms) < now_ms;
+            && oldest.max_timestamp_ms.saturating_add(bounds.max_age_ms)
+                < self.clock.now_unix_millis();
         over_bytes || over_count || aged_out
     }
 
@@ -6208,25 +6274,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             }
         }
         end
-    }
-
-    /// The durable RECORD bytes and record COUNT of one sealed segment, exactly as they went into the running
-    /// totals, so that a reap's decrement is exact. They come from the length of the file and from the slot and
-    /// not from reading the header or the records, some of which may have been damaged since.
-    fn segment_record_bytes_and_count(
-        &self,
-        slot: &SegmentSlot,
-    ) -> Result<(u64, u64), StorageError> {
-        let file = self.fs.open(&segment_file_name(slot.id))?;
-        let reader = SegmentReader::open_without_header(file, slot.id, slot.base_offset)?;
-        let mut end = reader.records_end();
-        if slot.compacted_covered.is_some() {
-            end = end.saturating_sub(COMPACTION_META_LEN as u64);
-        }
-        Ok((
-            end.saturating_sub(SEGMENT_HEADER_LEN as u64),
-            slot.record_count,
-        ))
     }
 
     /// Whether damaged records have been found in the segment `id` so far.

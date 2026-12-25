@@ -394,6 +394,32 @@ fn retention_reap_of_an_offloaded_segment_deletes_the_remote_object() {
     );
 }
 
+/// After a restart, the sizes of the offloaded segments come from the manifest.
+#[test]
+fn a_reap_after_a_restart_takes_the_offloaded_segments_off_the_totals() {
+    let data_fs = InMemoryFs::new();
+    let cold_fs = InMemoryFs::new();
+    let mut log = open_with_cold(&data_fs, &cold_fs);
+    append_n(&mut log, 60);
+    log.offload_cold_segments().unwrap();
+    drop(log);
+
+    let mut log = open_with_cold(&data_fs, &cold_fs);
+    let offloaded_before = log.cold_offloaded_count();
+    let bounds = RetentionBounds {
+        max_messages: 30,
+        ..RetentionBounds::default()
+    };
+    let head = log.next_offset().get();
+    log.reap(bounds, head).unwrap();
+    assert!((1..offloaded_before).contains(&log.cold_offloaded_count()));
+
+    let totals = |log: &TestLog| (log.durable_record_count(), log.durable_record_bytes());
+    let expected = totals(&log);
+    drop(log);
+    assert_eq!(totals(&open_with_cold(&data_fs, &cold_fs)), expected);
+}
+
 #[test]
 fn disabled_offload_is_byte_identical_and_writes_no_manifest() {
     // Two identical workloads: one with a cold store attached but DISABLED, one with no cold tier at

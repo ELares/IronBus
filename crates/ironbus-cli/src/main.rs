@@ -10566,22 +10566,13 @@ fn reload_running_config<F: Filesystem + 'static>(
         DiskFullPolicyArg::DropNew => DiskFullPolicy::DropNew,
     };
     match engine.with(move |e| e.apply_reloadable_config(retention, policy)) {
-        Ok(Ok(())) => {
+        Ok(()) => {
             let _ = writeln!(
                 out,
                 "config reload applied (re-read {path}): live retention/disk-full updated \
                  (max_retained_bytes={new_max_retained}, max_age_ms={new_max_age_ms}, \
                  max_messages={new_max_messages}, disk_full_policy={})",
                 new_policy.as_str()
-            );
-        }
-        Ok(Err(e)) => {
-            // The new bounds and policy are installed; only the EAGER reclamation hit a storage
-            // error (it retries on the next produce). Honest: the config DID change.
-            let _ = writeln!(
-                out,
-                "config reload applied (re-read {path}): new bounds installed, but the immediate \
-                 retention reap hit a storage error (it retries on the next produce): {e}"
             );
         }
         Err(_) => {

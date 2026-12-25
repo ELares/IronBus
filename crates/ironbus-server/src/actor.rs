@@ -3181,19 +3181,10 @@ where
                 // (4) Release the FIFO prefix the completed barrier covered (INV-1).
                 self.release_ready(engine);
                 // (5) The once-per-commit tail (retention reap + sweeps), AFTER dispatch and
-                // release so bookkeeping never idles the disk or the producers. An error freezes
-                // (the R2 disposition): the acks already released were covered by a RETURNED
-                // barrier, so I2 holds; everything still parked is fataled by the reconcile.
-                match engine.commit_tail_after_async_completion() {
-                    Ok(()) => {
-                        // (6) The no-wedge lemma's per-completion reconcile point.
-                        self.reconcile_writer_freeze(engine, None);
-                    }
-                    Err(e) => {
-                        let _ = engine.fail_commit_tail(&e);
-                        self.reconcile_writer_freeze(engine, Some(e));
-                    }
-                }
+                // release so bookkeeping never idles the disk or the producers.
+                engine.commit_tail_after_async_completion();
+                // (6) The no-wedge lemma's per-completion reconcile point.
+                self.reconcile_writer_freeze(engine, None);
                 // (7) The durable byte total moved: refresh the fast-reject gate (#476).
                 refresh_cap_gate(self.cap_gate, engine);
             }
@@ -3418,20 +3409,13 @@ where
         );
         if engine.has_unsynced_records() {
             if let Err(e) = engine.commit_batch() {
-                // Two distinct failure classes hide behind one `Err`. A BARRIER failure froze the
-                // writer: `reconcile_writer_freeze` releases the durable prefix (none) and
-                // fatal-fans the rest. A commit-TAIL failure (retention reap / idle sweep) AFTER a
-                // durable barrier leaves the writer WRITABLE with the durable head already
-                // advanced — there `reconcile` is a no-op, so we MUST fall through to
-                // `release_ready` (below) or the covered waiter wedges on an idle broker with its
-                // record durable but its ack never sent (the reap retries next cycle; an
-                // already-durable ack must never block on it). This mirrors the async completion
-                // path, which releases on the advanced durable head BEFORE its commit-tail runs.
+                // The barrier froze the writer: this releases the durable prefix (none) and
+                // fatal-fans the rest.
                 self.reconcile_writer_freeze(engine, Some(e));
             }
         }
-        // Runs after every barrier — Ok, frozen (parked already drained by the fatal-fan, so this
-        // is a no-op), or writable-tail-error (releases the durable-but-still-parked waiter).
+        // Runs after every barrier. After a failed one it is a no-op, because the fatal-fan has
+        // drained the parked replies.
         self.release_ready(engine);
     }
 
@@ -7650,6 +7634,39 @@ mod tests {
             "the per-completion commit tail reaps acked, over-retention segments \
              (still {segments} segment files on disk)"
         );
+        let _ = recover(handle, actor);
+    }
+
+    /// Deleting an old segment can fail for a moment. The messages in flight have nothing to do with it.
+    #[test]
+    fn a_failed_deletion_does_not_stop_the_broker() {
+        let cfg = EngineConfig {
+            consume_longpoll_ms: 0,
+            storage_mode: ironbus_storage::shared_wal::StorageMode::PerStreamLogs,
+            log: LogConfig {
+                max_segment_bytes: 256,
+                ..LogConfig::default()
+            },
+            max_retained_bytes: 512,
+            ..config()
+        };
+        let (handle, actor, control, _probe) = rig_probed_with(cfg);
+        control.set_undeletable(Some("seg-0000000000000000.log"));
+        for i in 0..20 {
+            let (first, second) = stage_burst_pass(&handle, append(&[i; 48]), append(&[i; 48]));
+            for reply in [first, second] {
+                let outcome = reply.recv_timeout(std::time::Duration::from_secs(10));
+                assert!(
+                    matches!(outcome, Ok(ProduceOutcome::Appended(_))),
+                    "{i}: {outcome:?}"
+                );
+            }
+        }
+        let (is_writable, failures) = handle
+            .with(|e| (e.log_is_writable(), e.housekeeping_failures()))
+            .unwrap();
+        assert!(is_writable);
+        assert_eq!(failures.retention, 1);
         let _ = recover(handle, actor);
     }
 

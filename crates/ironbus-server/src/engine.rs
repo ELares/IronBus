@@ -55,7 +55,10 @@ use ironbus_storage::fs::Filesystem;
 use ironbus_storage::layout::{
     PARTITIONED_STREAMS_SUBDIR, PRIORITY_STREAMS_SUBDIR, SHARED_WAL_SUBDIR, STREAMS_SUBDIR,
 };
-use ironbus_storage::log::{Append, AtRestCrypto, Log, LogConfig, RetentionBounds, SyncTicket};
+use ironbus_storage::log::{
+    Append, AtRestCrypto, Housekeeping, HousekeepingStep, Log, LogConfig, RetentionBounds,
+    SyncTicket, HOUSEKEEPING_PAUSE_NANOS,
+};
 use ironbus_storage::loss::{LossEvent, LossReport};
 use ironbus_storage::naming::{parse_stream_subdir_name, stream_subdir_name, MAX_STREAM_NAME_LEN};
 use ironbus_storage::partitioned::{
@@ -1817,6 +1820,19 @@ struct LogThrottles {
     truncated: Throttle,
     damaged: Throttle,
     failed_fetch: Throttle,
+    housekeeping: Throttle,
+}
+
+/// How often one of the steps that follow a commit has failed since the broker started. No message was
+/// affected: those are safe on disk before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HousekeepingFailures {
+    /// Deleting segments that are no longer needed.
+    pub retention: u64,
+    /// Compacting segments.
+    pub compaction: u64,
+    /// Removing idle consumer groups from memory, for which their positions have to be written.
+    pub idle_groups: u64,
 }
 
 /// The durable counters-snapshot format version (#98). A future field addition bumps this only if
@@ -4488,6 +4504,9 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// named `b/g` on a stream `a/orders` keeps its full #566 consumer-safe protection (no silent loss).
     cross_tenant_sharing_active: bool,
     log_throttles: LogThrottles,
+    housekeeping_failures: HousekeepingFailures,
+    /// When [`Engine::sweep_idle_groups`] goes on after a failure, on the monotonic clock.
+    idle_sweep_resumes_at: u64,
     /// The opt-in effectively-once dedup registry (#3, #33): the per-producer bounded windows of
     /// `(msg_id -> offset)`. Empty until a producer opts in by sending a `msg_id`, so a broker no
     /// producer dedups against costs nothing here. Consulted on the produce path (the actor thread,
@@ -5362,6 +5381,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // (#1170): a single-tenant broker never excludes a group from the reap floor.
             cross_tenant_sharing_active: false,
             log_throttles: LogThrottles::default(),
+            housekeeping_failures: HousekeepingFailures::default(),
+            idle_sweep_resumes_at: 0,
             // The opt-in dedup registry (#33), sized by the configured window. Empty until a
             // producer opts in by sending a `msg_id`, so it costs nothing for a no-dedup workload.
             dedup: ironbus_core::dedup::DedupRegistry::new(config.dedup),
@@ -5694,27 +5715,22 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// restart; the caller diffs those itself and refuses to apply a change here.
     ///
     /// Runs an immediate reap so a reload that TIGHTENS retention reclaims space at once rather than
-    /// waiting for the next produce (produce-path reaping is otherwise only triggered by a produce).
-    ///
-    /// # Errors
-    /// [`EngineError`] if the immediate retention reap hits a storage error. The new bounds and
-    /// policy are already installed before the reap runs (a failed reclamation never undoes a durable
-    /// record, mirroring [`Engine::reap_for_retention`]'s own contract), so a reap on the next
-    /// produce simply continues from the new bounds.
+    /// waiting for the next produce (produce-path reaping is otherwise only triggered by a produce). If that
+    /// fails, a later produce goes on with it.
     pub fn apply_reloadable_config(
         &mut self,
         retention: RetentionBounds,
         disk_full_policy: DiskFullPolicy,
-    ) -> Result<(), EngineError> {
+    ) {
         self.retention = retention;
         self.disk_full_policy = disk_full_policy;
-        self.reap_for_retention()?;
+        self.reap_for_retention();
         // SHARED-WAL mode (#597): the named streams share ONE log, so a tightened reload runs ONE
         // immediate GLOBAL reap (floored at the min committed across every stream's groups) instead
         // of the per-stream loop below (which is inert in shared mode: no per-stream log is open).
         if self.shared_wal.is_some() {
-            self.shared_reap_for_retention()?;
-            return Ok(());
+            self.shared_reap_for_retention();
+            return;
         }
         // #566: a reload that TIGHTENS retention reclaims from RESIDENT named streams at once too, not
         // just the default stream — the shared policy applies per stream. Each evicted stream reaps on
@@ -5728,9 +5744,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .filter(|id| !id.is_default())
             .collect();
         for id in resident {
-            self.reap_named_for_retention(&id)?;
+            self.reap_named_for_retention(&id);
         }
-        Ok(())
     }
 
     /// Seeds the metric registry from the recovered durable state (#97), so the per-consumer lag
@@ -7195,11 +7210,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // disk on THIS stream's own log by reaping fully-consumed old sealed segments past its
         // retention bound (floored at its own min-committed offset) and running one off-hot-path
         // compaction pass — reusing the default stream's `Log::reap` / `Log::maybe_compact` machinery,
-        // per stream. Runs AFTER the durable commit (a reap error never undoes the record), exactly as
-        // the default stream's `reap_for_retention` runs after `commit_batch`. A no-op unless retention
-        // or compaction is configured, so an unconfigured broker's named produce is byte-for-byte
-        // unchanged.
-        self.reap_named_for_retention(&id)?;
+        // per stream. Runs AFTER the durable commit, exactly as the default stream's
+        // `reap_for_retention` runs after `commit_batch`. A no-op unless retention or compaction is
+        // configured, so an unconfigured broker's named produce is byte-for-byte unchanged.
+        self.reap_named_for_retention(&id);
         Ok(offset)
     }
 
@@ -7224,9 +7238,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// # Errors
     /// The unsupported-subject reject above, [`EngineError::TooManyStreams`] from the distinct-
-    /// stream cap, or a storage error from the tagged append, the covering sync (a failed barrier
+    /// stream cap, or a storage error from the tagged append or the covering sync (a failed barrier
     /// freezes the shared log's writer: nothing is acked, exactly the default stream's `commit_batch`
-    /// contract), or the reap.
+    /// contract).
     fn produce_in_shared_stream(
         &mut self,
         id: &StreamId,
@@ -7270,7 +7284,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // The GLOBAL reap (shared-mode retention, #566's reduced contract): floored at the min
         // committed across ALL streams' groups, run AFTER the durable commit exactly as the
         // per-stream produce reaps after its commit tick. A no-op unless retention is configured.
-        self.shared_reap_for_retention()?;
+        self.shared_reap_for_retention();
         Ok(Offset::new(position))
     }
 
@@ -7282,26 +7296,60 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// wired for the shared log (its demux index is position-ordered and compaction would punch
     /// interior holes in it), so `maybe_compact` is deliberately absent here. A no-op when retention
     /// is off, so an unconfigured shared-mode broker reaps nothing.
-    ///
-    /// # Errors
-    /// Propagates a storage error from the reap (including its demux-floor checkpoint write).
-    fn shared_reap_for_retention(&mut self) -> Result<(), EngineError> {
+    fn shared_reap_for_retention(&mut self) {
         if self.retention == RetentionBounds::default() {
-            return Ok(());
+            return;
         }
         let floor = self.shared_reap_floor();
-        let bounds = self.retention;
-        let Some(wal) = self.shared_wal.as_mut() else {
-            return Ok(());
-        };
-        let outcome = wal
-            .reap(bounds, Offset::new(floor))
-            .map_err(EngineError::Storage)?;
+        if let Some(wal) = self.shared_wal.as_mut() {
+            let done = wal.housekeep(self.retention, Offset::new(floor));
+            self.record_housekeeping(SHARED_WAL_SUBDIR, done);
+        }
+    }
+
+    /// Enters into the counters what the housekeeping of `stream` has done. A failure is counted and logged
+    /// here, and goes no further: it affects no message, and the housekeeping goes on after a pause.
+    fn record_housekeeping(&mut self, stream: &str, done: Housekeeping) {
         self.counters.segments_reaped = self
             .counters
             .segments_reaped
-            .saturating_add(outcome.segments_reaped);
-        Ok(())
+            .saturating_add(done.reaped.segments_reaped);
+        let failures = &mut self.housekeeping_failures;
+        match done.failed {
+            None => {}
+            Some((HousekeepingStep::Retention, e)) => {
+                failures.retention += 1;
+                self.log_housekeeping_failure(stream, "retention", &e);
+            }
+            Some((HousekeepingStep::Compaction, e)) => {
+                failures.compaction += 1;
+                self.log_housekeeping_failure(stream, "compaction", &e);
+            }
+        }
+    }
+
+    fn log_housekeeping_failure(
+        &mut self,
+        stream: &str,
+        step: &str,
+        error: &dyn std::fmt::Display,
+    ) {
+        let now = self.log.now_monotonic();
+        if let Some(held_back) = self.log_throttles.housekeeping.admit(now) {
+            tracing::warn!(
+                stream,
+                step,
+                error = %error,
+                held_back,
+                "cleaning up after a commit failed; no message is affected, and it is tried again later"
+            );
+        }
+    }
+
+    /// How often one of the steps that follow a commit has failed since the broker started.
+    #[must_use]
+    pub fn housekeeping_failures(&self) -> HousekeepingFailures {
+        self.housekeeping_failures
     }
 
     /// The shared-mode retention PROTECT floor (#597 wiring): the minimum, across EVERY declared
@@ -7562,53 +7610,29 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Per-PARTITION retention + compaction (#566, per partition): reclaim disk on the chosen
         // partition's own sub-log, floored at that partition's min-committed offset so a slow consumer's
         // records are never reaped. A no-op unless retention/compaction is configured.
-        self.reap_partition_for_retention(id, idx)?;
+        self.reap_partition_for_retention(id, idx);
         Ok((idx, offset))
     }
 
     /// Per-partition retention + compaction (#693), the per-partition twin of
     /// [`Engine::reap_named_for_retention`]: reaps fully-consumed old sealed segments of partition
     /// `idx`'s sub-log past the retention bound (floored at that partition's own min-committed offset)
-    /// and runs one off-hot-path compaction pass, reusing the same [`Log::reap`] / [`Log::maybe_compact`]
-    /// machinery per partition. A no-op unless retention or compaction is configured.
-    ///
-    /// # Errors
-    /// Propagates a storage error from the partition's reap or compaction pass.
-    fn reap_partition_for_retention(
-        &mut self,
-        id: &StreamId,
-        idx: PartitionIndex,
-    ) -> Result<(), EngineError> {
-        if self.retention != RetentionBounds::default() {
-            let protect_below = self.min_committed_offset_partition(id, idx);
-            let bounds = self.retention;
-            if let Some(log) = self
-                .partitioned
-                .get_mut(id)
-                .and_then(|ps| ps.partition_mut(idx))
-            {
-                let outcome = log
-                    .reap(bounds, protect_below)
-                    .map_err(EngineError::Storage)?;
-                self.counters.segments_reaped = self
-                    .counters
-                    .segments_reaped
-                    .saturating_add(outcome.segments_reaped);
-            }
+    /// and runs one off-hot-path compaction pass, reusing the same [`Log::housekeep`] machinery per
+    /// partition. A no-op unless retention or compaction is configured.
+    fn reap_partition_for_retention(&mut self, id: &StreamId, idx: PartitionIndex) {
+        let protect_below = if self.retention == RetentionBounds::default() {
+            0
+        } else {
+            self.min_committed_offset_partition(id, idx)
+        };
+        if let Some(log) = self
+            .partitioned
+            .get_mut(id)
+            .and_then(|ps| ps.partition_mut(idx))
+        {
+            let done = log.housekeep(self.retention, protect_below, &self.compaction);
+            self.record_housekeeping(id.name(), done);
         }
-        if self.compaction.enabled {
-            let compaction = self.compaction;
-            if let Some(log) = self
-                .partitioned
-                .get_mut(id)
-                .and_then(|ps| ps.partition_mut(idx))
-            {
-                let _ = log
-                    .maybe_compact(&compaction)
-                    .map_err(EngineError::Storage)?;
-            }
-        }
-        Ok(())
     }
 
     /// The min committed offset across partition `(id, idx)`'s consumer groups (#693), the retention
@@ -8244,7 +8268,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Per-LANE retention + compaction (#566, reused per lane): reclaim disk on the chosen lane's own
         // sub-log, floored at that lane's min-committed offset so a slow consumer's records are never
         // reaped. A no-op unless retention/compaction is configured.
-        self.reap_partition_for_retention(id, idx)?;
+        self.reap_partition_for_retention(id, idx);
         Ok((idx, offset))
     }
 
@@ -10289,7 +10313,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // cursor / attempts / DLQ (the reap only unlinks whole segments below the min-committed floor;
         // those live in separate files). A brand-new stream (`!known`) has no segments to reap.
         if known {
-            self.reap_named_for_retention(id)?;
+            self.reap_named_for_retention(id);
         }
         Ok(!known)
     }
@@ -10470,7 +10494,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         //      resumes at a valid offset; the DLQ (a separate `dlq/` subtree) is untouched. A no-op when
         //      retention/compaction is off, so an unconfigured broker's eviction is byte-for-byte the
         //      #565 path. It runs AFTER the sync above so the reap acts on the fully-durable log.
-        self.reap_named_for_retention(id)?;
+        self.reap_named_for_retention(id);
         // 2) Persist each group's committed cursor + FULL attempt counts at the current watermark, before
         //    the in-memory state is dropped. The cursor write is unconditional so the LATEST committed
         //    position is durable even if no interval checkpoint fired since the last ack; the attempts
@@ -11577,9 +11601,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// # Errors
     /// Propagates a storage error from the durability barrier (a failed `fdatasync` freezes the
-    /// writer, the fatal `WriterFrozen`), the retention reap, or the idle-group sweep. A frozen writer
-    /// surfaces the fatal error under every level (the relaxed `flush_no_sync` still refuses a frozen
-    /// writer), so a relaxed level never silently swallows a fatal storage fault.
+    /// writer, the fatal `WriterFrozen`). A frozen writer surfaces the fatal error under every level
+    /// (the relaxed `flush_no_sync` still refuses a frozen writer), so a relaxed level never silently
+    /// swallows a fatal storage fault. The bookkeeping after the barrier cannot fail the commit,
+    /// because the records are safe by then.
     pub fn commit_batch(&mut self) -> Result<(), EngineError> {
         // The durability barrier, chosen by the active level. Returns whether a REAL `fdatasync` ran
         // this batch, so the fsync/append-latency histograms record only genuine barriers (a relaxed
@@ -11607,13 +11632,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let produce_ack_nanos = self.log.now_monotonic().saturating_sub(produce_ack_start);
             self.registry.observe_produce_ack_nanos(produce_ack_nanos);
         }
+        self.commit_tail();
+        Ok(())
+    }
+
+    /// The bookkeeping that follows a barrier, once per group commit.
+    fn commit_tail(&mut self) {
         // Consumer-safe retention (refs #13, #80): after the records are durable, reclaim disk by the
         // size, age, or count bound, by deleting whole old SEALED segments while the log is over the
         // retention bound, but never one any consumer still needs. Run once per group commit so space
         // is freed as the log grows; it is a no-op unless a bound is set. The protect floor is the
         // MINIMUM committed offset across every TOUCHED group (#424), so the slowest consumer's
         // records are never reaped while an untouched structural group cannot pin the floor.
-        self.reap_for_retention()?;
+        self.reap_for_retention();
         // Idle named-group eviction sweep (#277): the produce seam is the second deterministic tick
         // (the poll seam is the first), so a broker that produces but is not being polled still
         // reclaims idle groups against the clock seam. The sweep is a no-op when the window is
@@ -11621,7 +11652,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // caught up is now behind and (correctly) not evictable until it catches up again; the sweep
         // here therefore reclaims only groups that were already idle AND caught up before this batch.
         let now = self.log.now_monotonic();
-        self.sweep_idle_groups(now)?;
+        self.sweep_idle_groups(now);
         // The Level-2 confirm-timeout sweep (#497): on the SAME produce/group-commit tick, time out
         // any pending L2 confirm no consumer has acked within the registry TTL, so a slow or absent
         // consumer cannot pin a confirm (or grow the registry) forever. A no-op unless the TTL is set
@@ -11629,7 +11660,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // tick rather than a new timer, and runs regardless of the idle-eviction window so the TTL
         // bound holds even when group idle-eviction is disabled.
         self.sweep_l2_confirm_timeouts();
-        Ok(())
     }
 
     /// Decides and issues the durability barrier for the current `commit_batch`, by the active level
@@ -11749,23 +11779,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Step 2 of completing a pipelined async commit (#1040), run AFTER the caller dispatched
     /// the next barrier and released the covered acks (bookkeeping must never idle the disk or
-    /// the producers): the once-per-commit tail of [`Engine::commit_batch`], split out verbatim —
-    /// the consumer-safe retention reap, the idle-group sweep, and the L2 confirm-timeout sweep.
-    ///
-    /// # Errors
-    /// Propagates a storage error from the retention reap or the idle-group sweep, exactly as
-    /// `commit_batch` does; the caller treats it as fatal (freeze + fan out), noting the acks
-    /// already released were covered by a RETURNED barrier, so I2 still holds.
-    pub fn commit_tail_after_async_completion(&mut self) -> Result<(), EngineError> {
-        // Consumer-safe retention (refs #13, #80): reclaim disk once per completed barrier (the
-        // pipelined tier's once-per-group-commit cadence), never a segment a consumer needs.
-        self.reap_for_retention()?;
-        // Idle named-group eviction sweep (#277) on the same deterministic produce-seam tick.
-        let now = self.log.now_monotonic();
-        self.sweep_idle_groups(now)?;
-        // The Level-2 confirm-timeout sweep (#497), riding the same tick.
-        self.sweep_l2_confirm_timeouts();
-        Ok(())
+    /// the producers). It is the same once-per-commit tail that [`Engine::commit_batch`] ends with: the
+    /// consumer-safe retention reap, the idle-group sweep, and the L2 confirm-timeout sweep.
+    pub fn commit_tail_after_async_completion(&mut self) {
+        self.commit_tail();
     }
 
     /// The pipelined async commit's barrier FAILED on the flusher (#1040): freeze the writer
@@ -11776,16 +11793,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// the failed barrier. Idempotent.
     #[must_use]
     pub fn fail_async_commit(&mut self, cause: &dyn std::fmt::Display) -> EngineError {
-        self.fail_commit("flushing records to disk failed", cause)
-    }
-
-    /// [`Engine::fail_async_commit`] for the work that follows a barrier which succeeded.
-    pub(crate) fn fail_commit_tail(&mut self, cause: &dyn std::fmt::Display) -> EngineError {
-        self.fail_commit("cleaning up after a commit failed", cause)
-    }
-
-    fn fail_commit(&mut self, failed: &str, cause: &dyn std::fmt::Display) -> EngineError {
-        self.log.freeze_after_external_failure(failed, cause);
+        self.log
+            .freeze_after_external_failure("flushing records to disk failed", cause);
         EngineError::Storage(StorageError::WriterFrozen)
     }
 
@@ -12082,32 +12091,24 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// engine clock seam (shared with the log), so the deterministic sim drives it. Counts the
     /// reaped segments (saturating), regardless of which bound triggered.
     ///
-    /// A reap is best-effort space reclamation, but a real IO error from a sync or unlink is a
-    /// storage error: it propagates rather than being swallowed, since [`Log::reap`] keeps
-    /// `segments` and the running byte/count totals consistent with disk on a partial failure (the
-    /// in-memory removal happens only after the durable unlink), so propagating never corrupts
-    /// state. It is called only after the produce already succeeded and was counted, so a reap
-    /// error does not undo a durable record.
-    fn reap_for_retention(&mut self) -> Result<(), EngineError> {
-        // The `compact_and_delete` order (#337) is fixed and load-bearing: the cheap WHOLE-SEGMENT
-        // reaper runs FIRST (so CPU and flash are never spent compacting a segment about to be
-        // reaped), THEN, if compaction is enabled, one rate-limited compaction pass.
-        if self.retention != RetentionBounds::default() {
-            let protect_below = self.min_committed_offset();
-            let outcome = self.log.reap(self.retention, protect_below)?;
-            self.counters.segments_reaped = self
-                .counters
-                .segments_reaped
-                .saturating_add(outcome.segments_reaped);
-        }
-        // The OPT-IN, OFF-HOT-PATH compaction pass (#337): a no-op unless an operator enabled it.
-        // It only ever reads SEALED segments and writes a NEW v2 segment, never the active one, so
-        // it does not race or block the append path. It runs here, off the critical produce write,
-        // after the produce already succeeded and was acked.
-        if self.compaction.enabled {
-            // A frozen writer has no active segment; skip compaction rather than touch a dead log.
-            let _ = self.log.maybe_compact(&self.compaction)?;
-        }
+    /// This is called only after a produce already succeeded and was counted. A failure does not undo that
+    /// ([`Engine::record_housekeeping`]).
+    ///
+    /// The `compact_and_delete` order (#337) is fixed and load-bearing: the cheap WHOLE-SEGMENT
+    /// reaper runs FIRST (so CPU and flash are never spent compacting a segment about to be
+    /// reaped), THEN, if an operator enabled compaction, one rate-limited pass of it. That only ever reads
+    /// SEALED segments and writes a NEW v2 segment, never the active one, so it does not race or block
+    /// the append path.
+    fn reap_for_retention(&mut self) {
+        let protect_below = if self.retention == RetentionBounds::default() {
+            0
+        } else {
+            self.min_committed_offset()
+        };
+        let done = self
+            .log
+            .housekeep(self.retention, protect_below, &self.compaction);
+        self.record_housekeeping("", done);
         // The OPT-IN tiered-storage offload (#643): after compaction, tier the cold sealed prefix out
         // to the object store. A no-op (cheap early return) unless a backend is attached AND offload
         // is enabled, so a non-tiered broker pays nothing. Runs here on the retention tick, serialized
@@ -12130,13 +12131,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                  the next tick retries (produce path unaffected)"
             );
         }
-        Ok(())
     }
 
     /// The per-NAMED-stream twin of [`Engine::reap_for_retention`] (#566): reclaims disk on stream
     /// `id`'s OWN log by reaping fully-consumed old sealed segments once it trips any enabled
     /// retention bound (size / age / count), then — if compaction is enabled — running ONE
-    /// off-hot-path key-compaction pass. It REUSES the SAME [`Log::reap`] + [`Log::maybe_compact`]
+    /// off-hot-path key-compaction pass. It REUSES the SAME [`Log::housekeep`]
     /// machinery the default stream uses, floored at THIS stream's own consumer protect offset
     /// ([`Engine::min_committed_offset_named`]) so a reap NEVER deletes a segment any of this stream's
     /// groups still needs. The SHARED engine retention policy (`self.retention` / `self.compaction`,
@@ -12154,42 +12154,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// unlinks whole SEALED segments strictly below the min-committed floor, and those files live in
     /// separate paths (`cursor-<hex>.ckpt`, `attempts-<hex>.ckpt`, `dlq/`) — so retention composes
     /// with the #681 durable cursor and the #1110 named DLQ without corrupting either.
-    ///
-    /// # Errors
-    /// Propagates a storage error from the reap or the compaction pass, exactly as
-    /// [`Engine::reap_for_retention`]. It is called only AFTER a produce already succeeded and was
-    /// counted (or from the evict / reopen seams), so a reap error never undoes a durable record.
-    fn reap_named_for_retention(&mut self, id: &StreamId) -> Result<(), EngineError> {
-        // The WHOLE-SEGMENT reaper FIRST (#337 order), floored at this stream's min committed offset
-        // so a live/slow group's unconsumed records are never reaped (the consumer-safety guarantee,
-        // per stream). `bounds` is copied out before the `&mut self.streams` borrow so the immutable
-        // `self.retention` read does not overlap the mutable log borrow.
-        if self.retention != RetentionBounds::default() {
-            let protect_below = self.min_committed_offset_named(id);
-            let bounds = self.retention;
-            if let Some(log) = self.streams.get_mut(id) {
-                let outcome = log
-                    .reap(bounds, protect_below)
-                    .map_err(EngineError::Storage)?;
-                self.counters.segments_reaped = self
-                    .counters
-                    .segments_reaped
-                    .saturating_add(outcome.segments_reaped);
-            }
+    fn reap_named_for_retention(&mut self, id: &StreamId) {
+        let protect_below = if self.retention == RetentionBounds::default() {
+            0
+        } else {
+            self.min_committed_offset_named(id)
+        };
+        if let Some(log) = self.streams.get_mut(id) {
+            let done = log.housekeep(self.retention, protect_below, &self.compaction);
+            self.record_housekeeping(id.name(), done);
         }
-        // The OPT-IN, OFF-HOT-PATH compaction pass (#337), a no-op unless an operator enabled it. It
-        // only ever reads SEALED segments and writes a NEW v2 segment (never the active one), so it
-        // does not race the per-stream append path. `compaction` is copied out for the same disjoint-
-        // borrow reason as `bounds` above.
-        if self.compaction.enabled {
-            let compaction = self.compaction;
-            if let Some(log) = self.streams.get_mut(id) {
-                let _ = log
-                    .maybe_compact(&compaction)
-                    .map_err(EngineError::Storage)?;
-            }
-        }
-        Ok(())
     }
 
     /// The retention protect floor: the minimum committed offset across every work-group that
@@ -12346,16 +12320,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// re-pin the durable cursor as a live touched group anyway, so the ghost only makes the
     /// pre-restart runtime consistent with that). If the
     /// checkpoint write fails, the group is KEPT in memory (not evicted), so a disk error can never
-    /// cost a committed position. Evicting frees the group's slot against the `max_groups` cap
-    /// immediately.
-    ///
-    /// # Errors
-    /// Propagates a storage error from durably checkpointing an evicted group at the head.
-    fn sweep_idle_groups(&mut self, now: u64) -> Result<(), EngineError> {
+    /// cost a committed position. The sweep is then counted as failed and tried again after a pause; whoever
+    /// polls or publishes has nothing to do with it. Evicting frees the group's slot against the
+    /// `max_groups` cap immediately.
+    fn sweep_idle_groups(&mut self, now: u64) {
         // Disabled: never evict. The common path is a single comparison, so the sweep is cheap on
         // every produce/poll when the operator has not opted in.
-        if self.group_idle_evict_nanos == 0 {
-            return Ok(());
+        if self.group_idle_evict_nanos == 0 || now < self.idle_sweep_resumes_at {
+            return;
         }
         let flushed = self.log.flushed_offset().get();
         let window = self.group_idle_evict_nanos;
@@ -12375,12 +12347,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .filter(|&(name, g)| Self::is_evictable(name, g, flushed, now, window))
             .map(|(name, _)| name.clone())
             .collect();
+        let mut failure = None;
         for name in evictable {
             // The sweep KEEPS the ghost (#432): an idle consumer never renounced its position,
             // so its eviction-point checkpoint keeps pinning the retention protect floor.
-            self.evict_group(&name, GhostPolicy::Keep)?;
+            failure = self.evict_group(&name, GhostPolicy::Keep).err().or(failure);
         }
-        Ok(())
+        if let Some(e) = failure {
+            self.idle_sweep_resumes_at = now.saturating_add(HOUSEKEEPING_PAUSE_NANOS);
+            self.housekeeping_failures.idle_groups += 1;
+            self.log_housekeeping_failure("", "idle_groups", &e);
+        }
     }
 
     /// Durably persists a caught-up group's cursor at the head and then drops it from memory (#277):
@@ -12476,19 +12453,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Idle for at least the window, measured on the monotonic clock seam. `saturating_sub`
         // guards a non-monotonic `now` (it never under-reports the idle span into a false eviction).
         now.saturating_sub(group.last_activity) >= window
-    }
-
-    /// Drives the idle-group eviction sweep from the engine's own clock seam (#277), the
-    /// caller-supplied-`now`-free entry point. The server runs this from the same actor that owns
-    /// the engine, so eviction stays clock-driven and single-writer, never a background thread.
-    /// Equivalent to [`Engine::sweep_idle_groups`] at the current monotonic time; a no-op when the
-    /// idle window is disabled.
-    ///
-    /// # Errors
-    /// Propagates a storage error from durably checkpointing an evicted group at the head.
-    pub fn sweep_idle_groups_now(&mut self) -> Result<(), EngineError> {
-        let now = self.log.now_monotonic();
-        self.sweep_idle_groups(now)
     }
 
     /// Evicts a SPECIFIC named work-group RIGHT NOW if it is safe to drop (#277), used by the
@@ -12597,7 +12561,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // poll: a group at a previously-full cap can be (re-)created the moment an idle peer is
         // reclaimed. The just-refreshed `group` is never evicted here, nor is the default group, a
         // behind group, or a group with in-flight leases.
-        self.sweep_idle_groups(now)?;
+        self.sweep_idle_groups(now);
         // Create a new group only if it is well-named and the group cap allows it (#240):
         // this bounds memory once the wire can name groups. The default group and any
         // existing group are exempt (already present, so they never hit this gate); a
@@ -13561,7 +13525,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Sweep idle groups first so a reclaimable durable slot frees for this subscribe, exactly
         // as the poll-side creation gate does (#277), then enforce the cap (#240): an ephemeral
         // group COUNTS against `max_groups` — it is bounded memory like any other group.
-        self.sweep_idle_groups(now)?;
+        self.sweep_idle_groups(now);
         if self.max_groups != 0 && self.groups.len() >= self.max_groups {
             return Err(EngineError::TooManyGroups {
                 max: self.max_groups,
@@ -13916,7 +13880,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // regardless of which poll entry point a consumer uses. A key_shared group is never itself
         // evicted (it carries live-member state), so polling one only ever reclaims OTHER idle
         // plain groups.
-        self.sweep_idle_groups(now)?;
+        self.sweep_idle_groups(now);
         // The group exists and is key_shared (the check above created/looked it up), so the cap and
         // name gates have already passed via set_key_ordering_in.
         let earliest = self.log.earliest_offset().get();
@@ -16434,6 +16398,7 @@ mod tests {
     use ironbus_core::clock::ManualClock;
     use ironbus_core::delivery::DeliveryConfig;
     use ironbus_core::types::RecordFlags;
+    use ironbus_storage::fault::{FaultControl, FaultFs};
     use ironbus_storage::fs::InMemoryFs;
 
     #[test]
@@ -16803,7 +16768,7 @@ mod tests {
         // Exactly ONE real barrier was recorded, with the flusher's measured duration.
         assert_eq!(e.fsync_histogram().count(), fsyncs_before + 1);
         // The split-out commit tail (reap + sweeps) runs cleanly after the completion.
-        e.commit_tail_after_async_completion().unwrap();
+        e.commit_tail_after_async_completion();
         // Clean now: no further barrier owed.
         assert!(e.begin_async_commit().unwrap().is_none());
     }
@@ -21614,6 +21579,28 @@ mod tests {
         probe.durable_record_bytes()
     }
 
+    type FaultyEngine = Engine<FaultFs<InMemoryFs>, Arc<ManualClock>>;
+
+    /// An engine whose disk can be made to fail, and its clock.
+    fn open_faulty(config: EngineConfig) -> (FaultyEngine, FaultControl, Arc<ManualClock>) {
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
+        let clock = Arc::new(ManualClock::new());
+        let engine = Engine::open(fs, Arc::clone(&clock), config).unwrap();
+        (engine, control, clock)
+    }
+
+    /// Publishes a message with a payload of 16 bytes.
+    fn publish_to(e: &mut FaultyEngine, stream: &str, key: &[u8]) {
+        let message = Append {
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key,
+            headers: b"",
+            payload: &[0xab; 16],
+        };
+        e.produce_in_stream(stream, &message).unwrap();
+    }
+
     /// Runs `f` and returns what it logged, one JSON object per line.
     fn logged(f: impl FnOnce()) -> Vec<String> {
         #[derive(Clone, Default)]
@@ -21758,11 +21745,164 @@ mod tests {
     }
 
     #[test]
+    fn a_segment_that_cannot_be_deleted_does_not_fail_a_publish() {
+        type Declare = fn(&mut FaultyEngine);
+
+        let logs = config_with_retention(2 * one_record_bytes());
+        let shared = EngineConfig {
+            storage_mode: StorageMode::SharedWal,
+            ..logs.clone()
+        };
+        let kinds: [(&str, &str, EngineConfig, Declare); 5] = [
+            ("", "", logs.clone(), |_| {}),
+            ("orders", "orders", logs.clone(), |_| {}),
+            ("orders", "shared-wal", shared, |_| {}),
+            ("orders", "orders", logs.clone(), |e| {
+                e.declare_partitioned_stream("orders", 2).unwrap();
+            }),
+            ("orders", "orders", logs.clone(), |e| {
+                e.declare_priority_stream("orders", 2).unwrap();
+            }),
+        ];
+        for (number, (stream, log, config, declare)) in kinds.into_iter().enumerate() {
+            let events = logged(|| {
+                let (mut e, control, clock) = open_faulty(config);
+                declare(&mut e);
+                control.set_undeletable(Some(&segment_file_name(0)));
+                for attempts in 1..=2 {
+                    // It is tried only once until the pause is over.
+                    for _ in 0..30 {
+                        publish_to(&mut e, stream, b"key");
+                    }
+                    let expected = HousekeepingFailures {
+                        retention: attempts,
+                        ..HousekeepingFailures::default()
+                    };
+                    assert_eq!(e.housekeeping_failures(), expected, "{number}");
+                    clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS);
+                }
+                assert_eq!(e.counters().segments_reaped, 0, "{number}");
+
+                control.set_undeletable(None);
+                publish_to(&mut e, stream, b"key");
+                assert!(e.counters().segments_reaped > 10, "{number}");
+                assert_eq!(e.housekeeping_failures().retention, 2, "{number}");
+            });
+            assert_eq!(events.len(), 2, "{number}: {events:?}");
+            let fields = format!(r#""stream":"{log}","step":"retention""#);
+            assert!(
+                events.iter().all(|e| e.contains(&fields)),
+                "{number}: {events:?}"
+            );
+        }
+    }
+
+    /// On a disk in trouble, every stream fails.
+    #[test]
+    fn failures_on_many_streams_are_logged_once() {
+        let events = logged(|| {
+            let config = config_with_retention(2 * one_record_bytes());
+            let (mut e, control, _clock) = open_faulty(config);
+            control.set_undeletable(Some(&segment_file_name(0)));
+            for stream in ["", "a", "b"] {
+                for _ in 0..30 {
+                    publish_to(&mut e, stream, b"");
+                }
+            }
+            assert_eq!(e.housekeeping_failures().retention, 3);
+        });
+        assert_eq!(events.len(), 1, "{events:?}");
+    }
+
+    #[test]
+    fn a_failed_compaction_does_not_fail_a_publish() {
+        for stream in ["", "orders"] {
+            let events = logged(|| {
+                let (mut e, control, clock) = open_faulty(config_with_retention(0));
+                for _ in 0..30 {
+                    publish_to(&mut e, stream, b"key");
+                }
+                e.compaction = ironbus_storage::compaction::CompactionConfig::enabled();
+                control.fail_open_on(1);
+                publish_to(&mut e, stream, b"key");
+                assert!(!control.is_failure_pending());
+                let expected = HousekeepingFailures {
+                    compaction: 1,
+                    ..HousekeepingFailures::default()
+                };
+                assert_eq!(e.housekeeping_failures(), expected);
+
+                let records = |e: &FaultyEngine| {
+                    let named = e.streams.get(&sid("orders"));
+                    named.unwrap_or(&e.log).durable_record_count()
+                };
+                assert_eq!(records(&e), 31);
+                clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS);
+                publish_to(&mut e, stream, b"key");
+                assert!(records(&e) < 25, "{}", records(&e));
+                assert_eq!(e.housekeeping_failures(), expected);
+            });
+            assert_eq!(events.len(), 1, "{events:?}");
+            let fields = format!(r#""stream":"{stream}","step":"compaction""#);
+            assert!(events[0].contains(&fields), "{events:?}");
+        }
+    }
+
+    /// The limits of a reload count at once for every stream, whatever happens on one of them.
+    #[test]
+    fn a_reload_goes_on_with_the_other_streams_after_a_failure() {
+        let (mut e, control, _clock) = open_faulty(config_with_retention(0));
+        for _ in 0..30 {
+            publish_to(&mut e, "", b"");
+            publish_to(&mut e, "orders", b"");
+        }
+        control.fail_remove_on(1);
+        let bounds = RetentionBounds {
+            max_bytes: one_record_bytes(),
+            ..RetentionBounds::default()
+        };
+        // The default stream comes first.
+        e.apply_reloadable_config(bounds, DiskFullPolicy::DropNew);
+        assert_eq!(e.housekeeping_failures().retention, 1);
+        assert_eq!(e.log.earliest_offset(), Offset::ZERO);
+        let orders = e.streams.get(&sid("orders")).unwrap();
+        assert!(orders.earliest_offset() > Offset::ZERO);
+    }
+
+    #[test]
+    fn an_idle_group_that_cannot_be_saved_fails_no_request() {
+        let events = logged(|| {
+            let (mut e, control, clock) = open_faulty(config_with_retention_and_evict(0, 10));
+            publish_to(&mut e, "", b"");
+            for group in ["a", "b"] {
+                let delivery = message(e.poll_in(group, 0).unwrap());
+                assert_eq!(e.ack_in(group, &delivery.token), AckResult::Acked);
+            }
+            clock.advance_millis(11);
+            control.fail_change_on(1);
+            assert!(matches!(e.poll_now_in("c").unwrap(), Poll::Message(_)));
+            let groups = |e: &FaultyEngine| ["a", "b"].map(|group| e.has_group(group));
+            assert_eq!(groups(&e), [true, false], "only the first one is affected");
+            assert_eq!(e.housekeeping_failures().idle_groups, 1);
+
+            let changes = control.change_count();
+            assert!(matches!(e.poll_now_in("c").unwrap(), Poll::Idle));
+            assert_eq!(control.change_count(), changes, "it did not pause");
+            clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS);
+            assert!(matches!(e.poll_now_in("c").unwrap(), Poll::Message(_)));
+            assert_eq!(groups(&e), [false, false]);
+            assert_eq!(e.housekeeping_failures().idle_groups, 1);
+        });
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].contains(r#""step":"idle_groups""#), "{events:?}");
+    }
+
+    #[test]
     fn a_freeze_names_the_step_that_failed() {
         let mut e = open(config(10, 5));
-        let _ = e.fail_commit_tail(&"injected");
+        let _ = e.fail_async_commit(&"injected");
         let reason = e.log.freeze_reason().unwrap();
-        assert_eq!(reason, "cleaning up after a commit failed: injected");
+        assert_eq!(reason, "flushing records to disk failed: injected");
     }
 
     #[test]
@@ -32904,7 +33044,7 @@ mod tests {
         // Fully caught up, lease-free, idle FAR past the window: a durable group would be evicted
         // (checkpoint-at-head + drop) here — the ephemeral group must survive, because eviction
         // would leave the next poll to re-create the name as a durable group.
-        e.sweep_idle_groups(10_000_000_000).unwrap();
+        e.sweep_idle_groups(10_000_000_000);
         assert!(e.groups.contains_key("eph"), "the sweep never touches it");
         assert!(e.is_ephemeral_in("eph"));
         // The explicit-Unsub durable reclaim (#277) also refuses it (its lifecycle is the reap).

@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! [`Log::housekeep`] with a disk that fails in the middle of it, or a process that is killed there. That must
+//! cost no message, the log must go on taking new ones, and what could not be done must be made up for.
+
+use ironbus_core::clock::ManualClock;
+use ironbus_core::types::{Offset, RecordFlags};
+use ironbus_storage::cold::{ColdStorageConfig, FsColdStore};
+use ironbus_storage::compaction::CompactionConfig;
+use ironbus_storage::fault::{FaultControl, FaultFs};
+use ironbus_storage::fs::{Filesystem, InMemoryFs};
+use ironbus_storage::log::{
+    Append, Housekeeping, Log, LogConfig, RetentionBounds, HOUSEKEEPING_PAUSE_NANOS,
+};
+use ironbus_storage::naming::{segment_file_name, segment_ids};
+use ironbus_storage::segment::{OwnedRecord, SegmentReader, StorageError};
+use std::sync::Arc;
+
+type TestLog = Log<FaultFs<InMemoryFs>, Arc<ManualClock>>;
+
+/// More than anything here has steps. No loop goes further, so that no test can run forever.
+const MANY: u64 = 200;
+
+fn config() -> LogConfig {
+    LogConfig {
+        max_segment_bytes: 200,
+        ..LogConfig::default()
+    }
+}
+
+fn open(fs: FaultFs<InMemoryFs>) -> (TestLog, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new());
+    let log = Log::open(fs, Arc::clone(&clock), config()).unwrap();
+    (log, clock)
+}
+
+fn append(log: &mut TestLog, key: &[u8], payload: &[u8]) {
+    let record = Append {
+        timestamp_ms: 0,
+        flags: RecordFlags::EMPTY,
+        key,
+        headers: b"",
+        payload,
+    };
+    log.append(&record).unwrap();
+    log.sync().unwrap();
+}
+
+/// The disk of a log with several finished segments, in which retention and compaction both find work.
+fn disk() -> InMemoryFs {
+    let (mut log, _clock) = open(FaultFs::new(InMemoryFs::new()).0);
+    for version in 0..7 {
+        append(&mut log, b"alpha", &[version; 12]);
+        append(&mut log, b"beta", &[version + 100; 12]);
+    }
+    append(&mut log, b"", b"keyless");
+    log.into_filesystem().into_inner()
+}
+
+fn at_most(max_messages: u64) -> RetentionBounds {
+    RetentionBounds {
+        max_messages,
+        ..RetentionBounds::default()
+    }
+}
+
+/// Has the two kinds of work done, or only compaction.
+fn housekeep(log: &mut TestLog, retention: bool) -> Housekeeping {
+    let bounds = at_most(if retention { 10 } else { 0 });
+    let head = log.flushed_offset().get();
+    log.housekeep(bounds, head, &CompactionConfig::enabled())
+}
+
+fn records(log: &TestLog) -> Vec<OwnedRecord> {
+    let count = usize::try_from(log.flushed_offset().get()).unwrap();
+    log.read_from(log.earliest_offset(), count).unwrap()
+}
+
+/// The records of [`disk`] before [`housekeep`] and after it.
+fn before_and_after(retention: bool) -> (Vec<OwnedRecord>, Vec<OwnedRecord>) {
+    let (mut log, _clock) = open(FaultFs::new(disk()).0);
+    let before = records(&log);
+    let done = housekeep(&mut log, retention);
+    assert!(done.failed.is_none(), "{done:?}");
+    assert_eq!(done.reaped.segments_reaped > 0, retention, "{done:?}");
+    let after = records(&log);
+    assert!(after.len() + 5 < before.len(), "{after:?}");
+    (before, after)
+}
+
+/// Asserts that a log that has got stuck somewhere between `before` and `after` has nothing else, and lacks
+/// nothing.
+fn assert_between(log: &TestLog, before: &[OwnedRecord], after: &[OwnedRecord], context: &str) {
+    let now = records(log);
+    let is_part_of = |part: &[OwnedRecord], whole: &[OwnedRecord]| {
+        let mut whole = whole.iter();
+        part.iter().all(|r| whole.any(|w| w == r))
+    };
+    assert!(is_part_of(after, &now), "{context}: something is missing");
+    assert!(is_part_of(&now, before), "{context}: {now:?}");
+    let losses = &log.loss_report().events;
+    assert!(
+        losses.iter().all(|loss| loss.bytes_skipped == 0),
+        "{context}: {losses:?}"
+    );
+}
+
+/// How many segments, records and bytes the log says it has.
+fn totals(log: &TestLog) -> (usize, u64, u64) {
+    (
+        log.segment_count(),
+        log.durable_record_count(),
+        log.durable_record_bytes(),
+    )
+}
+
+/// Asserts that the log has exactly the messages `expected`, that there are no other files than those of its
+/// segments, and that a power loss changes nothing.
+fn assert_settled(log: TestLog, expected: &[OwnedRecord], context: &str) {
+    assert_eq!(records(&log), expected, "{context}");
+    let totals_before = totals(&log);
+    let fs = log.into_filesystem();
+    let files = segment_ids(&fs).unwrap();
+    assert_eq!(files.len(), totals_before.0, "{context}: {files:?}");
+    fs.inner().simulate_power_loss();
+    let (log, _clock) = open(fs);
+    assert_eq!(records(&log), expected, "{context}: after a power loss");
+    assert_eq!(totals(&log), totals_before, "{context}: after a power loss");
+    assert_eq!(segment_ids(&log.into_filesystem()).unwrap(), files);
+}
+
+fn compacted_segments(fs: &InMemoryFs) -> usize {
+    let is_compacted = |&id: &u64| {
+        let file = fs.open(&segment_file_name(id)).unwrap();
+        SegmentReader::open(file).is_ok_and(|segment| segment.header().is_compacted())
+    };
+    segment_ids(fs)
+        .unwrap()
+        .iter()
+        .filter(|id| is_compacted(id))
+        .count()
+}
+
+#[test]
+fn whatever_fails_is_made_up_for_after_a_pause() {
+    type FailOn = fn(&FaultControl, u64);
+    let kinds: [(&str, FailOn); 3] = [
+        ("change", FaultControl::fail_change_on),
+        ("open", FaultControl::fail_open_on),
+        ("read", FaultControl::fail_read_on),
+    ];
+    let (before, after) = before_and_after(true);
+    for (kind, fail_on) in kinds {
+        let mut failed = 0;
+        for ordinal in 1..=MANY {
+            let (fs, control) = FaultFs::new(disk());
+            let (mut log, clock) = open(fs);
+            fail_on(&control, ordinal);
+            let done = housekeep(&mut log, true);
+            if control.is_failure_pending() {
+                break;
+            }
+            failed = ordinal;
+            let context = format!("{kind} {ordinal}: {:?}", done.failed);
+            assert!(done.failed.is_some(), "{context}");
+            assert_between(&log, &before, &after, &context);
+            assert!(log.is_writable(), "{context}");
+
+            let changes = control.change_count();
+            clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS - 1);
+            assert!(housekeep(&mut log, true).failed.is_none(), "{context}");
+            assert_eq!(control.change_count(), changes, "{context}: no pause");
+
+            clock.advance_monotonic_nanos(1);
+            let done = housekeep(&mut log, true);
+            assert!(done.failed.is_none(), "{context}, then {done:?}");
+            assert_settled(log, &after, &context);
+        }
+        assert!((5..MANY).contains(&failed), "{kind}: {failed}");
+    }
+}
+
+#[test]
+fn retention_reports_what_it_deleted_before_it_failed() {
+    let (fs, control) = FaultFs::new(disk());
+    let (mut log, _clock) = open(fs);
+    control.fail_remove_on(2);
+    let done = housekeep(&mut log, true);
+    assert!(done.failed.is_some());
+    assert_eq!(done.reaped.segments_reaped, 1);
+    assert_eq!(log.earliest_offset(), Offset::new(3));
+}
+
+#[test]
+fn deleting_a_segment_takes_no_file_handle() {
+    let (fs, control) = FaultFs::new(disk());
+    let (mut log, _clock) = open(fs);
+    control.fail_open_on(1);
+    let done = log.housekeep(at_most(10), 15, &CompactionConfig::default());
+    assert!(done.failed.is_none(), "{done:?}");
+    assert_eq!(done.reaped.segments_reaped, 2);
+    assert!(control.is_failure_pending(), "a file has been opened");
+}
+
+/// After a restart, too, a deleted segment takes off the totals what it had added to them.
+#[test]
+fn deleting_a_compacted_segment_after_a_restart_keeps_the_totals_right() {
+    let (mut log, _clock) = open(FaultFs::new(disk()).0);
+    assert!(housekeep(&mut log, false).failed.is_none());
+    for number in 0..10 {
+        append(&mut log, b"", &[number; 12]);
+    }
+    let (mut log, _clock) = open(log.into_filesystem());
+    assert_eq!(log.earliest_offset(), Offset::ZERO);
+    let head = log.flushed_offset().get();
+    log.reap(at_most(8), head).unwrap();
+    assert!(log.earliest_offset() > Offset::new(12));
+    let expected = records(&log);
+    assert_settled(log, &expected, "");
+}
+
+/// A crash that undoes the first of two deletions but not the second leaves a hole in the log.
+#[test]
+fn every_deletion_is_durable_before_the_next_one() {
+    let (fs, control) = FaultFs::new(disk());
+    let (mut log, _clock) = open(fs);
+    let syncs = control.sync_dir_count();
+    let reaped = log.reap(at_most(10), 15).unwrap();
+    assert_eq!(reaped.segments_reaped, 2);
+    assert_eq!(control.sync_dir_count(), syncs + 2);
+}
+
+#[test]
+fn a_deletion_that_a_crash_could_undo_is_made_certain_later() {
+    let (fs, control) = FaultFs::new(disk());
+    let (mut log, clock) = open(fs);
+    let mut reap_one = || log.housekeep(at_most(12), 15, &CompactionConfig::default());
+    control.set_fail_sync_dir(true);
+    let done = reap_one();
+    assert!(done.failed.is_some());
+    assert_eq!(done.reaped.segments_reaped, 1);
+
+    control.set_fail_sync_dir(false);
+    clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS);
+    let done = reap_one();
+    assert!(done.failed.is_none(), "{done:?}");
+    assert_eq!(done.reaped.segments_reaped, 0);
+    let expected = records(&log);
+    assert_settled(log, &expected, "");
+}
+
+/// Readers on other threads must not look for a segment that is gone.
+#[test]
+fn the_read_plane_knows_what_was_deleted_before_a_failure() {
+    let (fs, control) = FaultFs::new(disk());
+    let (mut log, _clock) = open(fs);
+    let plane = log.read_plane().unwrap();
+    assert_eq!(plane.read_one(Offset::ZERO).unwrap().records.len(), 1);
+    control.fail_remove_on(2);
+    assert!(housekeep(&mut log, true).failed.is_some());
+    let gone = plane.read_one(Offset::ZERO);
+    assert!(
+        matches!(gone, Err(StorageError::OffsetOutOfRange { .. })),
+        "{gone:?}"
+    );
+    let kept = plane.read_one(log.earliest_offset()).unwrap();
+    assert_eq!(kept.records.len(), 1);
+}
+
+/// Logs in which a compaction has failed and has left its result behind, complete or not.
+fn with_leftovers(mut check: impl FnMut(TestLog, &FaultControl, &ManualClock, &str)) {
+    let mut complete = 0;
+    for ordinal in 1..=MANY {
+        let disk = disk();
+        let (fs, control) = FaultFs::new(disk.clone());
+        let (mut log, clock) = open(fs);
+        control.fail_open_on(ordinal);
+        control.fail_remove_on(1);
+        let removals = control.remove_count();
+        let done = housekeep(&mut log, false);
+        if control.is_failure_pending() {
+            assert!(ordinal > 5 && complete > 0, "{ordinal}, {complete}");
+            return;
+        }
+        let context = format!("open {ordinal}: {:?}", done.failed);
+        assert!(done.failed.is_some(), "{context}");
+        if control.remove_count() == removals {
+            // There was no result yet.
+            continue;
+        }
+        complete += compacted_segments(&disk);
+        check(log, &control, &clock, &context);
+    }
+    panic!("a pass opens too many files");
+}
+
+/// Without the segments whose messages it has too, a file that was left behind would count after a restart.
+#[test]
+fn nothing_else_is_taken_out_of_the_log_before_what_was_left_behind() {
+    type Operation = fn(&mut TestLog) -> Result<(), StorageError>;
+    let operations: [(&str, Operation); 5] = [
+        ("reap", |log| log.reap(at_most(10), 15).map(drop)),
+        ("forced reap", |log| log.reap_oldest_forced().map(drop)),
+        ("truncation", |log| {
+            log.truncate_to(Offset::new(3)).map(drop)
+        }),
+        ("compaction", |log| {
+            log.maybe_compact(&CompactionConfig::enabled()).map(drop)
+        }),
+        ("offload", |log| log.offload_cold_segments().map(drop)),
+    ];
+    let (before, _) = before_and_after(false);
+    for (name, operation) in operations {
+        with_leftovers(|mut log, control, _clock, context| {
+            let context = format!("{name}, {context}");
+            let store = FsColdStore::new(InMemoryFs::new());
+            log.set_cold_store(Arc::new(store), ColdStorageConfig::enabled(1));
+            control.fail_remove_on(1);
+            assert!(operation(&mut log).is_err(), "{context}");
+            assert_eq!(records(&log), before, "{context}");
+
+            operation(&mut log).unwrap();
+            let local = log.segment_count() - log.cold_offloaded_count();
+            let files = segment_ids(&log.into_filesystem()).unwrap();
+            assert_eq!(files.len(), local, "{context}: {files:?}");
+        });
+    }
+}
+
+#[test]
+fn deleting_what_was_left_behind_does_not_hit_a_new_segment() {
+    let (before, _) = before_and_after(false);
+    with_leftovers(|mut log, _control, clock, context| {
+        for number in 0..10 {
+            append(&mut log, b"", &[number; 12]);
+        }
+        let expected = records(&log);
+        assert_eq!(expected.len(), before.len() + 10, "{context}");
+        assert_eq!(expected[..before.len()], before, "{context}");
+
+        clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS);
+        let head = log.flushed_offset().get();
+        let done = log.housekeep(
+            RetentionBounds::default(),
+            head,
+            &CompactionConfig::default(),
+        );
+        assert!(done.failed.is_none(), "{context}, then {done:?}");
+        assert_settled(log, &expected, context);
+    });
+}
+
+#[test]
+fn messages_that_were_cut_off_do_not_come_back() {
+    let (before, _) = before_and_after(false);
+    with_leftovers(|mut log, control, _clock, context| {
+        let syncs = control.sync_dir_count();
+        log.truncate_to(Offset::new(3)).unwrap();
+        // What was left behind is gone for good before anything is cut off.
+        assert_eq!(control.sync_dir_count(), syncs + 2, "{context}");
+        assert_settled(log, &before[..3], context);
+    });
+}
+
+/// The disk of a broker that was killed after the first `changes` changes of a pass, or `None` if the pass has
+/// no more than that.
+fn killed_after(changes: u64) -> Option<InMemoryFs> {
+    let disk = disk();
+    let (fs, control) = FaultFs::new(disk.clone());
+    let (mut log, _clock) = open(fs);
+    control.stop_after(control.change_count() + changes);
+    let is_complete = housekeep(&mut log, true).failed.is_none();
+    assert!(!is_complete || changes > 10, "{changes}");
+    (!is_complete).then_some(disk)
+}
+
+#[test]
+fn a_restart_after_a_kill_completes_the_pass() {
+    let (before, after) = before_and_after(true);
+    for changes in 0..MANY {
+        let Some(disk) = killed_after(changes) else {
+            return;
+        };
+        let context = format!("killed after {changes} changes");
+        let (mut log, _clock) = open(FaultFs::new(disk).0);
+        assert_between(&log, &before, &after, &context);
+        let done = housekeep(&mut log, true);
+        assert!(done.failed.is_none(), "{context}, then {done:?}");
+        assert_settled(log, &after, &context);
+    }
+    panic!("a pass has too many steps");
+}
+
+/// A restarted broker deletes what a finished compaction has replaced. If the one before it was killed, that
+/// may not have been durable yet.
+#[test]
+fn a_power_loss_during_a_restart_after_a_kill_loses_nothing() {
+    let (before, after) = before_and_after(true);
+    for changes in 0..MANY {
+        for restart_changes in 0..MANY {
+            let Some(disk) = killed_after(changes) else {
+                return;
+            };
+            let context = format!("killed after {changes} changes, then {restart_changes}");
+            let (fs, control) = FaultFs::new(disk.clone());
+            control.stop_after(restart_changes);
+            let _ = Log::open(fs, ManualClock::new(), config());
+            let is_complete = control.change_count() <= restart_changes;
+            disk.simulate_power_loss();
+
+            let (log, _clock) = open(FaultFs::new(disk).0);
+            assert_between(&log, &before, &after, &context);
+            if is_complete {
+                break;
+            }
+            assert!(restart_changes + 1 < MANY, "{context}");
+        }
+    }
+    panic!("a pass has too many steps");
+}
+
+/// Restarted logs in which the segments that a compaction has replaced are still there, because they cannot be
+/// deleted. The broker before that was killed.
+fn restarted_with_leftovers(mut check: impl FnMut(TestLog, &InMemoryFs, &str)) {
+    let mut starts = 0;
+    for changes in 0..MANY {
+        let Some(disk) = killed_after(changes) else {
+            assert!(starts > 5, "{starts}");
+            return;
+        };
+        if compacted_segments(&disk) == 0 {
+            continue;
+        }
+        let (fs, control) = FaultFs::new(disk.clone());
+        control.fail_remove_on(1);
+        let (log, _clock) = open(fs);
+        if control.remove_count() == 0 {
+            // Everything had been deleted, and only the last step was missing.
+            continue;
+        }
+        starts += 1;
+        check(log, &disk, &format!("killed after {changes} changes"));
+    }
+    panic!("a pass has too many steps");
+}
+
+#[test]
+fn a_start_does_not_fail_because_of_a_file_that_is_no_longer_needed() {
+    let (before, after) = before_and_after(true);
+    restarted_with_leftovers(|mut log, _disk, context| {
+        assert_between(&log, &before, &after, context);
+        let done = housekeep(&mut log, true);
+        assert!(done.failed.is_none(), "{context}, then {done:?}");
+        assert_settled(log, &after, context);
+    });
+}
+
+/// What a start finds must be certain before it deletes anything. A later start could find something else.
+#[test]
+fn a_power_loss_after_a_restart_with_leftovers_changes_nothing() {
+    restarted_with_leftovers(|log, disk, context| {
+        let found = records(&log);
+        disk.simulate_power_loss();
+        let (log, _clock) = open(FaultFs::new(disk.clone()).0);
+        assert_eq!(records(&log), found, "{context}");
+    });
+}
+
+#[test]
+fn a_frozen_log_is_left_alone() {
+    let (fs, control) = FaultFs::new(disk());
+    let (mut log, _clock) = open(fs);
+    log.freeze_after_external_failure("flushing", &"injected");
+    let changes = control.change_count();
+    let done = housekeep(&mut log, true);
+    assert!(done.failed.is_none(), "{done:?}");
+    assert_eq!(control.change_count(), changes);
+}

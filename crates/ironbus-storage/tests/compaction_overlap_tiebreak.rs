@@ -12,20 +12,16 @@
 //! (higher-id-is-`cand` vs higher-id-is-`prev`) was exercised. These two tests build exactly that
 //! image with REAL compaction passes and assert the higher id wins in both arms.
 //!
-//! How the two clean compacted segments are placed on ONE disk (the realistic crash shape: a pass
-//! committed a compacted segment but crashed before retiring the originals, then a later pass
-//! re-compacted the still-present originals and committed a SECOND compacted segment before recovery
-//! reconciled): a real `compact_run` writes the LOWER-id compacted segment and retires its sources;
-//! the retired source files are then restored byte-for-byte from a pre-pass snapshot; a second
-//! `compact_run` writes the HIGHER-id compacted segment over the (restored) originals. The result is
-//! two committed, CRC-valid compacted segments whose covered ranges overlap, exactly as recovery
-//! must reconcile.
+//! How the two clean compacted segments are placed on ONE disk (a pass committed a compacted segment, but
+//! neither its originals nor it were deleted before a later pass re-compacted the originals and committed a
+//! SECOND compacted segment): `compact_run` leaves the deletion of the sources to its caller, so running it
+//! twice over the same ones writes the LOWER-id and then the HIGHER-id compacted segment. The result is two
+//! committed, CRC-valid compacted segments whose covered ranges overlap, exactly as recovery must reconcile.
 
 use ironbus_core::clock::ManualClock;
 use ironbus_core::types::Offset;
 use ironbus_storage::compaction::{compact_run, CompactionConfig};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
-use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{Append, Log, LogConfig};
 use ironbus_storage::naming::{segment_file_name, segment_ids};
 use ironbus_storage::segment::{OwnedRecord, SegmentReader};
@@ -86,24 +82,6 @@ fn sealed_source_ids(fs: &InMemoryFs) -> (Vec<u64>, u64) {
     (sources, active)
 }
 
-/// Snapshots the full bytes of `name` on `fs`.
-fn snapshot(fs: &InMemoryFs, name: &str) -> Vec<u8> {
-    let file = fs.open(name).unwrap();
-    let len = usize::try_from(file.len().unwrap()).unwrap();
-    let mut buf = vec![0u8; len];
-    file.read_exact_at(&mut buf, 0).unwrap();
-    buf
-}
-
-/// Restores `name` on `fs` from a snapshot IFF it is currently absent (a source a compaction retired).
-fn restore_if_absent(fs: &InMemoryFs, name: &str, bytes: &[u8]) {
-    if !fs.exists(name).unwrap() {
-        let file = fs.create_new(name).unwrap();
-        file.write_all_at(bytes, 0).unwrap();
-        file.sync_all().unwrap();
-    }
-}
-
 /// The ground-truth recovered read of a SINGLE clean full compaction over `[0, active_base)` plus the
 /// active tail: exactly the survivor set the surviving HIGHER-id compacted segment must yield. Built
 /// on an independent disk (a fresh dirty log), so it does not alias the disk under test.
@@ -131,7 +109,7 @@ fn reference_survivors() -> Vec<OwnedRecord> {
 }
 
 /// Builds a disk carrying TWO committed, CRC-valid compacted segments (`LOWER_ID` and `HIGHER_ID`)
-/// whose covered ranges OVERLAP, plus the untouched active segment.
+/// whose covered ranges OVERLAP, plus the untouched originals and active segment.
 ///
 /// `lower_is_full`:
 /// - `true`  — both segments compact the FULL source run `[0, active_base)`, so they share the SAME
@@ -156,14 +134,6 @@ fn two_overlapping_compacted(lower_is_full: bool) -> InMemoryFs {
         "the fresh compacted ids must sit above every live segment id (active={active})"
     );
 
-    // Snapshot every source BEFORE any pass retires it, so the second pass can compact the same
-    // originals over again.
-    let names: Vec<String> = full_sources
-        .iter()
-        .map(|&id| segment_file_name(id))
-        .collect();
-    let snapshots: Vec<Vec<u8>> = names.iter().map(|n| snapshot(&fs, n)).collect();
-
     // Pass 1: write the LOWER-id compacted segment. In the sub-range arm it covers only `[1..]`
     // (segment 0 is left out, giving it a higher covered base); in the full arm it covers everything.
     let lower_sources: &[u64] = if lower_is_full {
@@ -175,16 +145,11 @@ fn two_overlapping_compacted(lower_is_full: bool) -> InMemoryFs {
     let cfg = CompactionConfig::enabled();
     compact_run(&fs, &clock, &cfg, lower_sources, LOWER_ID).unwrap();
 
-    // Restore any source the first pass retired, so the second pass re-compacts the SAME originals.
-    for (name, bytes) in names.iter().zip(&snapshots) {
-        restore_if_absent(&fs, name, bytes);
-    }
-
-    // Pass 2: write the HIGHER-id compacted segment over the FULL original run, retiring the sources.
+    // Pass 2: write the HIGHER-id compacted segment over the FULL original run.
     compact_run(&fs, &clock, &cfg, &full_sources, HIGHER_ID).unwrap();
 
-    // The disk now holds exactly the two committed compacted segments plus the active segment: an
-    // overlapping-covered-range pair recovery must reconcile.
+    // The disk now holds the two committed compacted segments, an overlapping-covered-range pair recovery
+    // must reconcile.
     let ids = segment_ids(&fs).unwrap();
     assert!(
         ids.contains(&LOWER_ID) && ids.contains(&HIGHER_ID),

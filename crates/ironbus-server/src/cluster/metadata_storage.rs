@@ -645,8 +645,8 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
     ///
     /// # Errors
     ///
-    /// Returns [`MetadataStorageError`] if the snapshot fails to encode, the checkpoint write
-    /// (fsync) fails, or the physical reclamation read/reap fails.
+    /// Returns [`MetadataStorageError`] if the snapshot fails to encode, or the checkpoint write
+    /// (fsync) fails.
     pub fn create_snapshot_and_compact(
         &mut self,
         index: u64,
@@ -688,7 +688,7 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
         }
 
         // (3) Physically reclaim the superseded durable log prefix (best-effort).
-        self.reclaim_log_prefix(index)?;
+        self.reclaim_log_prefix(index);
         Ok(())
     }
 
@@ -705,8 +705,8 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
     ///
     /// # Errors
     ///
-    /// Returns [`MetadataStorageError`] if the snapshot fails to encode, the checkpoint write
-    /// (fsync) fails, or the physical reclamation fails.
+    /// Returns [`MetadataStorageError`] if the snapshot fails to encode, or the checkpoint write
+    /// (fsync) fails.
     pub fn install_received_snapshot(
         &mut self,
         snapshot: &Snapshot,
@@ -734,7 +734,7 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
             true
         };
         // Reclaim the now-superseded durable log prefix (the whole log is below the snapshot here).
-        self.reclaim_log_prefix(index)?;
+        self.reclaim_log_prefix(index);
         Ok(installed)
     }
 
@@ -746,9 +746,18 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
     /// then reaps every sealed segment that lies entirely below that floor. A segment containing any
     /// retained tail record is NEVER reaped, so the retained tail always survives; the active
     /// segment is never reaped. Recovery stays correct whether or not this runs (the snapshot
-    /// checkpoint subsumes the prefix), so any reap error is surfaced but the compaction itself has
-    /// already succeeded durably.
-    fn reclaim_log_prefix(&mut self, snapshot_index: u64) -> Result<(), MetadataStorageError> {
+    /// checkpoint subsumes the prefix), so a failure is only logged. An error would stop the node for
+    /// good, although the snapshot is durable. The next snapshot makes up for it.
+    fn reclaim_log_prefix(&mut self, snapshot_index: u64) {
+        if let Err(e) = self.try_reclaim_log_prefix(snapshot_index) {
+            tracing::warn!(
+                error = %e,
+                "cluster: cannot delete metadata that a snapshot has replaced; the next one tries again"
+            );
+        }
+    }
+
+    fn try_reclaim_log_prefix(&mut self, snapshot_index: u64) -> Result<(), MetadataStorageError> {
         // Find the protect floor: the lowest IronBus offset of a record that must be RETAINED.
         // Anything strictly below this floor is fully superseded and may be reaped.
         let records = Self::read_all(&self.log)?;
@@ -1007,6 +1016,7 @@ impl<F: Filesystem, C: Clock> Storage for MetadataLogStorage<F, C> {
 mod tests {
     use super::*;
     use ironbus_core::clock::ManualClock;
+    use ironbus_storage::fault::FaultFs;
     use ironbus_storage::fs::InMemoryFs;
     use ironbus_storage::io::RandomAccessFile as _;
     use ironbus_storage::naming::segment_file_name;
@@ -1290,6 +1300,31 @@ mod tests {
             records = storage.log().durable_record_count();
         }
         assert_eq!(storage.last_index().unwrap(), 40);
+    }
+
+    /// The snapshot is durable by then. An error would stop the node.
+    #[test]
+    fn a_failed_deletion_does_not_fail_a_snapshot() {
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
+        let config = LogConfig::new(512).unwrap();
+        let mut storage =
+            MetadataLogStorage::open(&fs, ManualClock::new(), config, &[1]).expect("open");
+        let entries: Vec<Entry> = (1..=40).map(|i| entry(i, 1, b"payload-bytes")).collect();
+        storage.append(&entries).expect("append");
+        storage.sync().expect("sync");
+        let records = storage.log().durable_record_count();
+
+        control.set_undeletable(Some(&segment_file_name(0)));
+        storage
+            .create_snapshot_and_compact(15, 1, &sm_bytes("own"))
+            .expect("snapshot+compact");
+        let received = |index| build_snapshot(index, 2, conf_state(vec![1], vec![]), b"received");
+        assert!(storage.install_received_snapshot(&received(50)).unwrap());
+        assert_eq!(storage.log().durable_record_count(), records);
+
+        control.set_undeletable(None);
+        assert!(storage.install_received_snapshot(&received(60)).unwrap());
+        assert!(storage.log().durable_record_count() < records);
     }
 
     /// A vote or an entry that cannot be read any more is not one that never existed.

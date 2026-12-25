@@ -153,6 +153,15 @@ groups:
           summary: "IronBus produce SATURATED on {{ $labels.instance }} (throughput collapse signal)"
           description: "ironbus_produce_saturated == 1: the broker has shed at least one produce (admission exhaustion). The portable throughput-collapse signal #118 defines."
 
+      - alert: IronbusHousekeepingFailing
+        # A single failure is made up for 10 seconds later.
+        expr: sum by (job, instance, step) (rate(ironbus_housekeeping_failures_total[5m])) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "IronBus on {{ $labels.instance }} keeps failing at the clean-up step {{ $labels.step }}"
+          description: "ironbus_housekeeping_failures_total has been increasing for 10m. No message is affected, but old segments keep their disk space (retention, compaction) or idle consumer groups their memory (idle_groups). The broker's log has the error."
+
       - alert: IronbusWriteAmplificationHigh
         # The LIVE bound is ~20x, NOT the 4x figure. The 4x is the `--compression none`
         # raw-bytes CI gate; the live ratio is defined over STORED (post-lz4) bytes, so a
