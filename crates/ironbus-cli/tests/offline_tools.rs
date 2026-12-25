@@ -7,6 +7,7 @@ mod broker;
 use broker::{message, refused, Broker};
 use ironbus_client::{Client, ClientConfig};
 use ironbus_core::clock::ManualClock;
+use ironbus_core::format::SEGMENT_HEADER_CRC_RANGE;
 use ironbus_core::types::RecordFlags;
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::dlq::encode_dlq_headers;
@@ -233,7 +234,7 @@ fn what_a_broker_leaves_behind_is_clean() {
         assert_all_in(
             &json,
             &[
-                "\"events\":[],\"unreadable\":[],\"given_up_records\":0,\"damaged_footers\":0,",
+                "\"events\":[],\"unreadable\":[],\"given_up_records\":0,\"damaged_headers\":0,\"damaged_footers\":0,",
                 "\"cursor_mismatches\":0,",
             ],
         );
@@ -435,7 +436,7 @@ fn every_log_is_checked_and_repaired() {
                  \"data_loss\":true,\"first_offset\":5,\"last_offset\":6},{\"log\":\"replicas/4\",\"segment\":0,",
                 "{\"log\":\"streams/6f7264657273\",\"stream\":\"orders\",\"segment\":0,",
                 "{\"log\":\"txn\",\"segment\":0,",
-                "],\"unreadable\":[],\"given_up_records\":0,\"damaged_footers\":0,\"start_refused\":true,\
+                "],\"unreadable\":[],\"given_up_records\":0,\"damaged_headers\":0,\"damaged_footers\":0,\"start_refused\":true,\
                  \"unavailable_streams\":[\"orders\"],",
                 "\"ok\":false,\"exit_code\":3}",
             ],
@@ -676,6 +677,8 @@ fn a_log_that_cannot_be_read_does_not_hide_the_others() {
     let first = &segments(&newer)[0];
     let mut bytes = std::fs::read(first).unwrap();
     bytes[8] = 9;
+    let checksum = crc32c::crc32c(&bytes[SEGMENT_HEADER_CRC_RANGE]);
+    bytes[SEGMENT_HEADER_CRC_RANGE.end..][..4].copy_from_slice(&checksum.to_le_bytes());
     std::fs::write(first, bytes).unwrap();
     let (code, json, _) = ironbus("verify --json", dir);
     assert_eq!(code, 4);
@@ -744,30 +747,61 @@ fn a_log_that_needs_every_record_is_not_repaired() {
 }
 
 #[test]
-fn a_damaged_footer_costs_nothing() {
+fn a_damaged_header_or_footer_costs_nothing() {
+    for (what, other) in [("header", "footer"), ("footer", "header")] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let orders = dir.join(ORDERS);
+        write_log(dir);
+        write_log(&orders);
+        let file = &segments(&orders)[1];
+        let intact = std::fs::read(file).unwrap();
+        let mut bytes = intact.clone();
+        let at = if what == "header" { 0 } else { bytes.len() - 1 };
+        bytes[at] ^= 1;
+        std::fs::write(file, bytes).unwrap();
+
+        let counts = || {
+            let (code, json, _) = ironbus("verify --json", dir);
+            assert_eq!(code, 0, "{json}");
+            let count = |of: &str| -> usize {
+                let (_, rest) = json.split_once(&format!("\"damaged_{of}s\":")).unwrap();
+                rest.split_once(',').unwrap().0.parse().unwrap()
+            };
+            (count(what), count(other))
+        };
+        assert_eq!(counts(), (1, 0));
+        for command in ["verify", "scrub", "repair", "repair --apply --force"] {
+            let (code, human, _) = ironbus(command, dir);
+            assert_eq!(code, 0, "{human}");
+            let note = format!("note: 1 segment {what}(s) are damaged");
+            assert_all_in(&human, &["is clean", &note]);
+            assert!(!human.contains(other), "{human}");
+        }
+        assert_eq!(counts(), (0, 0));
+        // Only the time at which the segment was created is lost with its header.
+        assert!(std::fs::read(file).unwrap()[64..] == intact[64..]);
+        assert_eq!(readable(&orders), all_but(&[]));
+    }
+}
+
+/// The broker also starts if it is its newest segment that has lost its header.
+#[test]
+fn the_broker_starts_with_damaged_headers() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    let orders = dir.join(ORDERS);
     write_log(dir);
-    write_log(&orders);
-    let file = &segments(&orders)[1];
-    let intact = std::fs::read(file).unwrap();
-    let mut bytes = intact.clone();
-    *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(file, bytes).unwrap();
-
-    for command in ["verify", "scrub", "repair", "repair --apply --force"] {
-        let (code, human, _) = ironbus(command, dir);
-        assert_eq!(code, 0, "{human}");
-        assert_all_in(
-            &human,
-            &["is clean", "note: 1 segment footer(s) are damaged"],
-        );
+    for file in segments(dir) {
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[..64].fill(0);
+        std::fs::write(&file, bytes).unwrap();
     }
-    let (code, json, _) = ironbus("verify --json", dir);
-    assert_eq!(code, 0);
-    assert_all_in(&json, &["\"damaged_footers\":0,"]);
-    assert!(std::fs::read(file).unwrap() == intact);
+    let broker = Broker::start(dir, &[]);
+    let offset = connect(&broker).publish_to("", &message(b"next"));
+    assert_eq!(offset.unwrap(), RECORDS);
+    broker.stop();
+    assert_eq!(ironbus("verify", dir).0, 0);
+    assert_eq!(open(dir).next_offset().get(), RECORDS + 1);
 }
 
 #[test]

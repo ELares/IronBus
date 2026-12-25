@@ -61,6 +61,19 @@ pub enum SegmentError {
     BadCrc,
 }
 
+impl SegmentError {
+    /// Whether the bytes are damaged. If not, a newer version may have written them.
+    #[must_use]
+    pub fn is_damage(&self) -> bool {
+        match *self {
+            // This version knows both, but one of the two says that the segment is compacted and one does not.
+            SegmentError::UnsupportedVersion(version) => version <= FORMAT_VERSION_COMPACTED,
+            SegmentError::UnsupportedChecksumAlgo(_) => false,
+            SegmentError::Truncated | SegmentError::BadMagic | SegmentError::BadCrc => true,
+        }
+    }
+}
+
 impl core::fmt::Display for SegmentError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -194,6 +207,16 @@ impl SegmentHeader {
         Self::decode_inner(bytes, false)
     }
 
+    /// Whether the checksum of the header is right if the byte at `at` is `value`, which it is not. Then that
+    /// byte is damaged. No newer version has written it, because the checksum covers it.
+    fn is_damaged_only_at(bytes: &[u8], at: usize, value: u8) -> bool {
+        let mut header = [0u8; SEGMENT_HEADER_LEN];
+        header.copy_from_slice(&bytes[..SEGMENT_HEADER_LEN]);
+        let is_other = core::mem::replace(&mut header[at], value) != value;
+        let crc = crc32c::crc32c(&header[SEGMENT_HEADER_CRC_RANGE]);
+        is_other && crc == read_u32(&header, hoff::HEADER_CRC)
+    }
+
     fn decode_inner(bytes: &[u8], allow_v2: bool) -> Result<SegmentHeader, SegmentError> {
         if bytes.len() < SEGMENT_HEADER_LEN {
             return Err(SegmentError::Truncated);
@@ -212,10 +235,21 @@ impl SegmentHeader {
         let v1_ok = version == FORMAT_VERSION && !compacted;
         let v2_ok = allow_v2 && version == FORMAT_VERSION_COMPACTED && compacted;
         if !(v1_ok || v2_ok) {
+            let known = if compacted {
+                FORMAT_VERSION_COMPACTED
+            } else {
+                FORMAT_VERSION
+            };
+            if Self::is_damaged_only_at(bytes, hoff::VERSION, known) {
+                return Err(SegmentError::BadCrc);
+            }
             return Err(SegmentError::UnsupportedVersion(version));
         }
         let algo = bytes[hoff::CHECKSUM_ALGO];
         if algo != CHECKSUM_ALGO_CRC32C {
+            if Self::is_damaged_only_at(bytes, hoff::CHECKSUM_ALGO, CHECKSUM_ALGO_CRC32C) {
+                return Err(SegmentError::BadCrc);
+            }
             return Err(SegmentError::UnsupportedChecksumAlgo(algo));
         }
         if crc32c::crc32c(&bytes[SEGMENT_HEADER_CRC_RANGE]) != read_u32(bytes, hoff::HEADER_CRC) {
@@ -455,6 +489,52 @@ mod tests {
             SegmentHeader::decode(&b2),
             Err(SegmentError::UnsupportedChecksumAlgo(9))
         );
+    }
+
+    #[test]
+    fn what_a_newer_version_may_have_written_is_not_damage() {
+        for error in [
+            SegmentError::UnsupportedVersion(FORMAT_VERSION_COMPACTED + 1),
+            SegmentError::UnsupportedChecksumAlgo(9),
+        ] {
+            assert!(!error.is_damage(), "{error}");
+        }
+        for error in [
+            SegmentError::Truncated,
+            SegmentError::BadMagic,
+            SegmentError::BadCrc,
+            SegmentError::UnsupportedVersion(0),
+            SegmentError::UnsupportedVersion(FORMAT_VERSION),
+            SegmentError::UnsupportedVersion(FORMAT_VERSION_COMPACTED),
+        ] {
+            assert!(error.is_damage(), "{error}");
+        }
+    }
+
+    /// Whoever writes another version or algorithm also writes the checksum for it.
+    #[test]
+    fn the_checksum_tells_a_damaged_version_from_a_newer_one() {
+        for flags in [0, SEGMENT_FLAG_COMPACTED] {
+            let header = SegmentHeader {
+                flags,
+                ..sample_header()
+            };
+            for at in [hoff::VERSION, hoff::CHECKSUM_ALGO] {
+                for bit in 0..8 {
+                    let mut bytes = header.encode();
+                    bytes[at] ^= 1 << bit;
+                    assert_eq!(SegmentHeader::decode(&bytes), Err(SegmentError::BadCrc));
+                    let checksum = crc32c::crc32c(&bytes[SEGMENT_HEADER_CRC_RANGE]);
+                    bytes[hoff::HEADER_CRC..].copy_from_slice(&checksum.to_le_bytes());
+                    let expected = if at == hoff::VERSION {
+                        SegmentError::UnsupportedVersion(bytes[at])
+                    } else {
+                        SegmentError::UnsupportedChecksumAlgo(bytes[at])
+                    };
+                    assert_eq!(SegmentHeader::decode(&bytes), Err(expected));
+                }
+            }
+        }
     }
 
     #[test]

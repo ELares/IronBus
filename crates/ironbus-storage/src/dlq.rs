@@ -968,6 +968,33 @@ mod tests {
         }
     }
 
+    /// The header of a segment is restored at the start, but the disk may not take it.
+    #[test]
+    fn a_damaged_header_costs_no_dead_letter() {
+        use crate::fault::FaultFs;
+        let fs = InMemoryFs::new();
+        let mut config = config();
+        config.max_segment_bytes = 500;
+        let mut sink = DlqSink::open(&fs, ManualClock::new(), config).unwrap();
+        for offset in 0..12 {
+            let source = source_record(offset, b"", b"", b"poison");
+            sink.append_poison("orders", &source, 6).unwrap();
+        }
+        assert!(sink.log().segment_count() > 1);
+        let file = fs.subdir(DLQ_SUBDIR).unwrap();
+        let file = file.open(&crate::naming::segment_file_name(0)).unwrap();
+        file.write_all_at(&[0xff; 64], 0).unwrap();
+
+        let (disk, faults) = FaultFs::new(fs.clone());
+        faults.set_fail_write(true);
+        let sink = DlqSink::open(&disk, ManualClock::new(), config).unwrap();
+        assert_eq!(sink.records(), 12);
+        assert_eq!(file.snapshot()[..64], [0xff; 64]);
+        let sink = DlqSink::open(&fs, ManualClock::new(), config).unwrap();
+        assert_eq!(sink.records(), 12);
+        assert_ne!(file.snapshot()[..64], [0xff; 64]);
+    }
+
     #[test]
     fn append_dead_letter_records_the_reason_and_a_configurable_target() {
         // A dead-letter EXCHANGE (#551): route to a NON-default subdir and record the reason.

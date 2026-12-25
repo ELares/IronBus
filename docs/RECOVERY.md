@@ -275,7 +275,8 @@ finished. If not, the span from this frame to the end of what was written is dro
 | 10 | Bad `body_crc` mid-log (header intact, flipped body byte) | Give up | `CorruptRecordBody` | yes | `decode` `BadBodyCrc`; `flipped_record_body_crc`, `planted_false_magic_mid_log_is_rejected_at_the_checksum` |
 | 11 | Bad `total_len` sentinel mid-log (length field disagrees with computed total) | Give up | `CorruptRecordBody` | yes | `decode` `BadLength`; covered by the body-validation path in `scan_body_streaming` (`codec::decode` rejects) |
 | 12 | Bad xxh3-64 on an over-threshold record (CRC32C passes, xxh3 flipped) | Give up | `CorruptRecordBody` | yes | `decode` `BadXxh3`; `flipped_xxh3_field_on_over_threshold_record` |
-| 13 | Bad segment header CRC (or bad magic / unsupported version / unsupported `checksum_algo`) | Fail the whole segment closed; no partial recovery | none in `LossReport` (typed `StorageError`); the reserved report reason is `CorruptSegmentHeader` | n/a (open fails) | `SegmentReader::open` -> `SegmentHeader::decode`; `flipped_segment_header_crc`, `unsupported_segment_header_version`, `unsupported_segment_header_checksum_algo`, `all_zeros_whole_segment_fails_closed` |
+| 13 | Damaged segment header: bad `magic` or header CRC | Read the segment without its header and write the header again, if an intact record proves what was in it (section 3.4). Otherwise fail closed; no partial recovery | none | no, or n/a (open fails with a typed `SegmentHeader`) | `scan_without_header`; `damaged_headers.rs`, `flipped_segment_header_crc`, `all_zeros_whole_segment_fails_closed` |
+| 13a | Unsupported `version` or `checksum_algo` in a segment header | Fail closed: a newer version may have written the segment. If only that byte is damaged, the checksum shows it (row 13) | none | n/a (open fails with a typed `SegmentHeader`) | `SegmentError::is_damage`; `unsupported_segment_header_version`, `unsupported_segment_header_checksum_algo` |
 | 14 | Segment file shorter than a 64-byte header | If it is the newest one, and the first of the log or behind an intact one: create it again (section 3.4). Otherwise fail closed, typed structural error | `CorruptSegmentHeader` with 0 bytes, or none (typed `SegmentError::Truncated`) | no, or n/a (open fails) | `SegmentReader::open` length guard; `short_file_is_typed_truncation_not_io`, `truncated_short_segment_header` |
 | 15 | Valid frame whose `seq != base_seq + index` mid-log (recycled / mixed-up frame) | Give up if a certain place follows. If not, fail the whole recovery closed; never accepted, never truncated past | `SequenceGap`, or none (hard `StorageError`) | yes, or n/a (open fails) | `scan_newest`, `scan_body_streaming` seq check -> `RecoveredSequenceMismatch`; `a_wrong_record_in_the_newest_segment_costs_only_itself`, `scan_recovery_reports_a_recycled_frame_with_a_bad_seq`, `recycled_frame_with_a_stale_sequence` |
 | 16 | Body-consistent footer that names a DIFFERENT `segment_id` | Fail closed (recycled / mixed file) | none (typed `FooterSegmentMismatch`) | n/a (open fails) | `scan_recovery` footer branch; `footer_from_wrong_segment_is_rejected`, `footer_header_segment_id_mismatch` |
@@ -298,12 +299,11 @@ Notes that keep the table honest against the merged code:
   and then nobody had been told that these records are safe), but it is a real
   divergence from the draft wording and is recorded as such, not smoothed over.
 - **Rows 13 to 20 are not `LossReport` rows**, except row 18. A segment-level or
-  chain-level fault fails `Log::open` with a typed `StorageError` and never produces
-  a `LossReport`; recovery never silently serves a structurally inconsistent log.
-  `CorruptSegmentHeader` (reason code 4) is DEFINED in the frozen `ReasonCode`
-  vocabulary but NEVER produced by recovery today (see the `loss.rs`
-  frozen-vocabulary test). It is reserved so the metrics taxonomy is frozen up
-  front. `SequenceGap` (reason code 5) is only produced if a record with the wrong
+  chain-level fault costs nothing or fails `Log::open` with a typed `StorageError`,
+  but it never produces a loss; recovery never silently serves a structurally
+  inconsistent log. `CorruptSegmentHeader` (reason code 4) is only produced with 0 bytes,
+  for a segment that is created again because nothing was ever in it (row 14).
+  `SequenceGap` (reason code 5) is only produced if a record with the wrong
   sequence is given up (rows 15 and 18).
 - Every row maps to a code symbol AND, where one exists, a named test. The only
   rows without a dedicated single-purpose test are row 11 (the `BadLength`
@@ -402,7 +402,7 @@ The highest-id segment is the active one unless it is sealed or has damaged reco
   segment need some space on the disk. Without it the start fails, and can be repeated
   once there is some.
 
-### 3.4 Corrupt active-segment header
+### 3.4 A damaged segment header
 
 A crash can come while a segment is created. Its header is the first thing that goes
 into the new file, and is on the disk before the space for the records is reserved. So a
@@ -411,19 +411,39 @@ segment of a log, recovery logs that and creates it again. If older segments are
 it does so for a file without its header and with nothing but zeros behind it too,
 which earlier versions could leave behind.
 
-If the active (highest) segment's HEADER is itself unreadable (bad magic,
-unsupported version, bad header CRC, or a file too short to hold a header),
-recovery does NOT partially recover it and does NOT silently open a fresh
-segment around it. It FAILS `Log::open` CLOSED with a typed `StorageError`
-(rows 13 to 14). This is a deliberate DIVERGENCE from the #58 draft, which
-proposed quarantining a corrupt active-segment header and opening a fresh new-id
-segment to avoid a producer wedge. In the shipped model a corrupt segment header
-is a structural fault that fails closed rather than risk inventing a new active
-segment over an unverified one; the "open a fresh segment" automatic-repair is
-not implemented. An operator-driven recovery (move the bad file aside) is the
-intended path, and the fail-closed behavior is pinned by
-`flipped_segment_header_crc`, `unsupported_segment_header_version`, and
-`all_zeros_whole_segment_fails_closed`.
+In any other segment, the header has been damaged later. Nothing is lost by that, because
+all that the header of an ordinary segment says is also known from elsewhere:
+
+- The id of the segment is in the name of its file.
+- The offset of its first record, which is also the sequence of that record, is 0 in the
+  first segment of a log. For any other, it follows from the footer of the segment, or from
+  the end of the segment before it, or it is the sequence that the first record has.
+- When the segment was created is not known any more, but nothing uses that. It becomes 0.
+
+Recovery reads the segment without its header, writes the header again, and logs that. This
+is the same for the active segment and a finished one, and with both settings of
+`--damaged-segments`. Records that are damaged in the same place are given up or refused as
+in any other place (sections 1.3 and 3.6).
+
+It only does so with proof: one intact record in the segment must have the sequence that
+follows for it. Without that, or if the header may hold more than what is known, it FAILS
+`Log::open` CLOSED with a typed `StorageError`, whatever the setting, and changes nothing
+(rows 13 to 14):
+
+- No record in the segment can be read, or the file is shorter than a header.
+- The segment is encrypted or compacted. Only its header says with which key, or that
+  offsets are missing on purpose.
+- The version or the `checksum_algo` in the header is not known. A newer version may have
+  written the segment. But if only that byte is damaged, the checksum of the header is right
+  for the known value, and so the header can be restored.
+- It is the only segment of the log, older ones have been deleted, and its first record is
+  damaged as well.
+
+An operator then has to restore the segment from a backup, or to do without the log (section
+3.6). The #58 draft proposed to quarantine a segment with a damaged header and to go on in a
+fresh one. That would give up all its records, although they are intact. All of this is
+pinned by `damaged_headers.rs`, `flipped_segment_header_crc`,
+`unsupported_segment_header_version`, and `all_zeros_whole_segment_fails_closed`.
 
 There is one case that an operator can settle with a command: the first segment of a log
 is the only one, and all of it is zeros. Earlier versions left it like that if they were
@@ -503,7 +523,8 @@ more records are damaged than the footer says. That includes damage which was fi
 found while the broker was running. If it is accepted, the report covers all damaged
 records of the segment once more, because the footer only has their number.
 
-A damaged footer alone costs nothing. The broker writes it again and logs that.
+A damaged footer or header (section 3.4) alone costs nothing. The broker writes it again and
+logs that.
 
 The setting does not count for the newest segment. There, recovery always gives the
 damaged records up and logs it, because a power cut can leave the same picture: the disk
@@ -518,8 +539,8 @@ message of that transaction may arrive twice.
 
 These are refused with both settings:
 
-- The header of a segment is damaged, or a segment is missing or does not fit its
-  neighbors (rows 13, 14, 16 and 19). Section 3.4 has the exceptions.
+- The header of a segment is damaged and cannot be restored (section 3.4), or a segment is
+  missing or does not fit its neighbors (rows 13 to 14, 16 and 19).
 - More would be given up than the caps allow (section 1.4).
 - The damage is in the shared WAL (`--storage-mode shared-wal`) or in the metadata
   log of a cluster node. Every later message of the stream would get the wrong
@@ -706,7 +727,7 @@ overlap resolution, the before-vs-after identical-recovery gate, and the fail-cl
 | Byte-by-byte two-record resync after a corrupt record, then resume | No search. Resume only where an intact header or the length at the end of a record leads to, and otherwise drop everything from the bad frame on | Sections 3.1 and 5, `planted_false_magic_mid_log_is_rejected_at_the_checksum` |
 | 8 MiB scan window + poison-set memoization | Not implemented; no forward scan exists to bound or memoize | Section 5 |
 | Three recovery modes (resync / strict / salvage) via #14 | One safe behavior, which already covers the safe half of `strict`; the only choice is what to do about damage in finished segments | Sections 3.6 and 4 |
-| Corrupt active-segment header: quarantine and open a fresh new-id segment | Fail `Log::open` closed with a typed error; no automatic fresh-segment repair, unless nothing was ever in the segment | Section 3.4 |
+| Corrupt active-segment header: quarantine and open a fresh new-id segment | Restore the header, which follows from the rest of the log. Without proof, fail `Log::open` closed with a typed error; no automatic fresh-segment repair, unless nothing was ever in the segment | Section 3.4 |
 | Zero-fill / 0xFF to EOF always a torn tail | Zeros to EOF are unwritten space and no loss at all; zeros or 0xFF where a record should start, with something else behind them, are `CorruptRecordHeader` | Rows 5 and 6, `all_zeros_record_region` |
 | `SequenceGap` reason emitted for an out-of-order frame | Only if a certain place follows. If not, an out-of-order frame in the newest segment is the hard `RecoveredSequenceMismatch` error | Rows 15 and 18, `loss.rs` frozen vocabulary |
 
@@ -756,11 +777,11 @@ every byte.
   corruption, a cursor-vs-log mismatch OR a damaged cursor, **2** the data dir is missing, **4** the
   chain of a log is structurally unreadable (or a future layout marker blocks the open,
   section 1.1). The report covers all other logs then too. Damaged records that were given
-  up earlier are only a note, and so is a damaged footer that costs nothing.
+  up earlier are only a note, and so is a damaged header or footer that costs nothing.
   `--json` emits a single `ironbus.cli.verify.v1` object with the
   segment `events` (log + segment id + byte span + reason + `data_loss`, and the offsets,
   except for a tail that is cut off), the logs that are `unreadable`, `given_up_records`,
-  `damaged_footers`, `start_refused`, `unavailable_streams`, the `cursors`
+  `damaged_headers`, `damaged_footers`, `start_refused`, `unavailable_streams`, the `cursors`
   array, the `unreadable_cursors` (with `damaged: false` for one whose very first write a crash
   has torn, so that there was no position to lose), `dlq_records`, `quarantine_bytes`,
   `layout_version`, and the `exit_code`.

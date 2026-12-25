@@ -469,6 +469,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             anchors: survey.anchors,
             damaged: survey.damaged,
             stale_footer: stored != Some(footer),
+            stale_header: false,
         }))
     }
 
@@ -569,6 +570,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             anchors: survey.anchors,
             damaged: survey.damaged,
             stale_footer: stored != Some(footer),
+            stale_header: false,
         })
     }
 

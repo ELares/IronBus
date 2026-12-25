@@ -45,7 +45,7 @@ use ironbus_core::format::{
     header_offsets, segment_header_offsets, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, RECORD_XXH3_LEN,
     SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN, XXH3_PAYLOAD_THRESHOLD,
 };
-use ironbus_core::segment::{SegmentFooter, SegmentHeader};
+use ironbus_core::segment::{SegmentError, SegmentFooter, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
@@ -549,14 +549,17 @@ fn unsupported_segment_header_version() {
     // typed segment error, never a panic, and never a partial recovery.
     let n = 3u64;
     let mut bytes = good_unsealed_segment(n);
-    bytes[segment_header_offsets::VERSION] = 0x02;
+    bytes[segment_header_offsets::VERSION] = 0x03;
     let crc = crc32c::crc32c(&bytes[0..SEGMENT_HEADER_LEN - 4]);
     bytes[SEGMENT_HEADER_LEN - 4..SEGMENT_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
     let err = Log::open(disk_with_segment0(&bytes), ManualClock::new(), big_config()).unwrap_err();
     assert!(
         matches!(
             err,
-            StorageError::Segment(ironbus_core::segment::SegmentError::UnsupportedVersion(2))
+            StorageError::SegmentHeader {
+                segment_id: 0,
+                error: SegmentError::UnsupportedVersion(3)
+            }
         ),
         "got {err:?}"
     );
@@ -575,7 +578,10 @@ fn unsupported_segment_header_checksum_algo() {
     assert!(
         matches!(
             err,
-            StorageError::Segment(ironbus_core::segment::SegmentError::UnsupportedChecksumAlgo(9))
+            StorageError::SegmentHeader {
+                segment_id: 0,
+                error: SegmentError::UnsupportedChecksumAlgo(9)
+            }
         ),
         "got {err:?}"
     );
@@ -583,19 +589,14 @@ fn unsupported_segment_header_checksum_algo() {
 
 #[test]
 fn flipped_segment_header_crc() {
-    // A bit flipped inside the segment header's CRC-protected range fails the header CRC, so the
-    // whole segment is unreadable and recovery fails closed with a typed BadCrc.
+    // A bit flipped inside the segment header's CRC-protected range fails the header CRC. What the
+    // header said is also known from the rest of the log, so nothing is lost (`damaged_headers.rs`).
     let n = 3u64;
     let mut bytes = good_unsealed_segment(n);
     bytes[segment_header_offsets::SEGMENT_ID] ^= 0x01;
-    let err = Log::open(disk_with_segment0(&bytes), ManualClock::new(), big_config()).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            StorageError::Segment(ironbus_core::segment::SegmentError::BadCrc)
-        ),
-        "got {err:?}"
-    );
+    let rec = recover_ok(disk_with_segment0(&bytes));
+    assert_valid_prefix(&rec, n);
+    assert!(rec.loss.is_empty());
 }
 
 #[test]
@@ -609,7 +610,10 @@ fn truncated_short_segment_header() {
     assert!(
         matches!(
             err,
-            StorageError::Segment(ironbus_core::segment::SegmentError::Truncated)
+            StorageError::SegmentHeader {
+                segment_id: 1,
+                error: SegmentError::Truncated
+            }
         ),
         "got {err:?}"
     );
@@ -890,7 +894,8 @@ use proptest::prelude::*;
 /// The shared per-flip oracle: given the bytes of a corrupted segment 0 whose KNOWN-GOOD original held
 /// `n` records, and which differs from it at the byte `flipped`, assert recovery is a typed result,
 /// never a panic or an OOB read, and that it costs exactly the record with that byte (I2, with loss
-/// within the caps, I3). Returns `Err(String)` describing the first violation so both the exhaustive
+/// within the caps, I3), or nothing if that byte is in the header of the segment. Returns `Err(String)`
+/// describing the first violation so both the exhaustive
 /// sweep and the proptest can report it. Reaching this function at all (no unwind through `Log::open`)
 /// already proves the no-panic invariant.
 fn recovery_loses_only_the_flipped_record(
@@ -898,20 +903,27 @@ fn recovery_loses_only_the_flipped_record(
     flipped: usize,
     n: u64,
 ) -> Result<(), String> {
+    let version = [
+        segment_header_offsets::VERSION,
+        segment_header_offsets::CHECKSUM_ALGO,
+    ];
     let log = match Log::open(disk_with_segment0(bytes), ManualClock::new(), big_config()) {
         Ok(log) => log,
-        // Without its header, a segment cannot be read. The point is that it did not panic.
-        Err(_) if flipped < SEGMENT_HEADER_LEN => return Ok(()),
+        // A newer version could have written this.
+        Err(e) if version.contains(&flipped) && !e.is_damage() => return Ok(()),
         Err(e) => return Err(e.to_string()),
     };
     let head = log.flushed_offset().get();
     if head != n {
         return Err(format!("the log ends at {head}, not at {n}"));
     }
-    let lost = ((flipped - SEGMENT_HEADER_LEN) / FRAME_LEN) as u64;
+    // What was in the header is known from elsewhere.
+    let lost = flipped.checked_sub(SEGMENT_HEADER_LEN);
+    let lost = lost.map(|at| (at / FRAME_LEN) as u64);
     let damaged = log.damaged();
-    if damaged.len() != 1 || (damaged[0].from, damaged[0].to) != (lost, lost + 1) {
-        return Err(format!("{damaged:?} are damaged, not {lost}"));
+    let ranges = damaged.iter().map(|range| (range.from, range.to));
+    if !ranges.eq(lost.map(|lost| (lost, lost + 1))) {
+        return Err(format!("{damaged:?} are damaged, not {lost:?}"));
     }
     let records = read_intact(&log).map_err(|e| e.to_string())?;
     check_only_damage_is_missing(&records, &damaged, head).map_err(|v| v.to_string())?;

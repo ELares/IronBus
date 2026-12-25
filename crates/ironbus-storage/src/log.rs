@@ -1825,10 +1825,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// - The trailing BODY is provably EMPTY (see
     ///   [`segment_body_is_all_zero`](Log::segment_body_is_all_zero)): if ANY non-zero record byte
     ///   follows the bad header, the segment may hold acked records (for example a bit-rotted
-    ///   ACTIVE-segment header over real frames), so it must NOT be deleted — it is left for the
-    ///   strict scan to fail closed and PRESERVE the file for forensics. This body proof is the line
+    ///   ACTIVE-segment header over real frames), so it must NOT be deleted. It is left for the
+    ///   scan, which restores the header or fails. This body proof is the line
     ///   between an availability recovery and data loss.
-    /// - A bad header on any NON-final segment is untouched here and still hard-fails in the scan.
+    /// - A bad header on any NON-final segment is left for the scan, too.
     /// - A real IO error (not a structural header error) is propagated, never masked into a reap.
     pub(crate) fn bad_trailing_segment(
         fs: &F,
@@ -2023,9 +2023,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let mut highest: Option<RecoveryScan> = None;
         let mut slots: Vec<SegmentSlot> = Vec::with_capacity(ids.len());
         let total = ids.len();
-        let scans = Self::par_scan_segments(fs, ids, |fs, id| {
-            let reader = SegmentReader::open(fs.open(&segment_file_name(id))?)?;
-            Self::scan_ordinary(fs, ids, id, &reader, cut_at_damage)
+        let scans = Self::par_scan_segments(fs, ids, |fs, id| match Self::open_segment(fs, id) {
+            Ok(reader) => Self::scan_ordinary(fs, ids, id, &reader, cut_at_damage),
+            Err(error) => Self::scan_without_header(fs, ids, id, cut_at_damage, error),
         });
         for (i, (&id, scan)) in ids.iter().zip(scans).enumerate() {
             let scan = scan?;
@@ -2092,6 +2092,84 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         })
     }
 
+    /// Opens the segment `id`. If its header cannot be read, the error says which segment it is.
+    fn open_segment(fs: &F, id: u64) -> Result<SegmentReader<F::File>, StorageError> {
+        SegmentReader::open(fs.open(&segment_file_name(id))?).map_err(|e| match e {
+            StorageError::Segment(error) => StorageError::SegmentHeader {
+                segment_id: id,
+                error,
+            },
+            other => other,
+        })
+    }
+
+    /// Scans the ordinary segment `id`, one of `ids`, which could not be opened because of `error`. If its header
+    /// is damaged, that costs nothing, because all that was in it is also known from the name of the file and
+    /// from [`start_without_header`](Log::start_without_header).
+    ///
+    /// Fails with `error` if that is not certain. It is if a record in the segment has the sequence that it must
+    /// have then. This excludes encrypted segments, which say more in their header.
+    fn scan_without_header(
+        fs: &F,
+        ids: &[u64],
+        id: u64,
+        cut_at_damage: bool,
+        error: StorageError,
+    ) -> Result<RecoveryScan, StorageError> {
+        if !matches!(error, StorageError::SegmentHeader { .. }) || !error.is_damage() {
+            return Err(error);
+        }
+        let Some(start) = Self::start_without_header(fs, ids, id)? else {
+            return Err(error);
+        };
+        let reader =
+            SegmentReader::open_without_header(fs.open(&segment_file_name(id))?, id, start)?;
+        let mut scan = match Self::scan_ordinary(fs, ids, id, &reader, cut_at_damage) {
+            Ok(scan) => scan,
+            Err(e @ StorageError::Io(_)) => return Err(e),
+            Err(_) => return Err(error),
+        };
+        let damaged = scan.damaged.iter().map(DamagedRange::records).sum::<u64>();
+        if scan.record_count <= damaged {
+            return Err(error);
+        }
+        scan.stale_header = true;
+        Ok(scan)
+    }
+
+    /// The offset and sequence of the first record in the segment `id`, one of `ids`, whose header is damaged. The
+    /// footer of the segment tells, or the end of the one before it. If neither is there, its first record does,
+    /// unless that is damaged as well.
+    ///
+    /// Returns `None` if it is a compacted segment, which does not have all records.
+    fn start_without_header(fs: &F, ids: &[u64], id: u64) -> Result<Option<u64>, StorageError> {
+        let Some(previous) = id.checked_sub(1) else {
+            return Ok(Some(0));
+        };
+        let reader = SegmentReader::open_without_header(fs.open(&segment_file_name(id))?, id, 0)?;
+        if reader.ends_like_compacted()? {
+            return Ok(None);
+        }
+        if let Some(footer) = reader.stored_footer()? {
+            let end = footer.last_seq.get().checked_add(1);
+            return Ok(end.and_then(|end| end.checked_sub(u64::from(footer.record_count))));
+        }
+        if ids.binary_search(&previous).is_ok() {
+            match SegmentReader::open(fs.open(&segment_file_name(previous))?) {
+                // A compacted segment has something else at its end.
+                Ok(before) => {
+                    if let Some(footer) = before.stored_footer()? {
+                        let start = before.header().base_seq.get();
+                        return Ok(start.checked_add(u64::from(footer.record_count)));
+                    }
+                }
+                Err(StorageError::Segment(_)) => {} // It is damaged as well.
+                Err(e) => return Err(e),
+            }
+        }
+        reader.first_sequence()
+    }
+
     /// Scans the ordinary segment `id`, one of `ids`. If its records cannot be read up to its footer, there are
     /// two reasons: it is the newest segment, and ends where writing stopped, or some of it is damaged. It is
     /// damaged if there is a later ordinary segment, because one is only started when the one before it is
@@ -2115,6 +2193,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             let next = match SegmentReader::open(fs.open(&segment_file_name(later))?) {
                 Ok(next) if next.header().is_compacted() => continue,
                 Ok(next) if later == id + 1 => Some(next.header().base_offset.get()),
+                Err(e @ StorageError::Io(_)) => return Err(e),
                 _ => None,
             };
             return match reader.scan_finished(next)? {
@@ -2302,7 +2381,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     log = self.fs.location(),
                     segment = scan.header.segment_id,
                     error = %e,
-                    "cannot write the footer of a damaged segment; the next start finds the damage again"
+                    "cannot repair the header or footer of a segment; the next start tries it again"
                 );
             }
         }
@@ -2312,7 +2391,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         if scan.is_flawed() {
             // Unlike above, this must not fail: without a footer, the next segment cannot be started.
             self.settle_segment(scan)?;
-        } else if scan.footer.is_none() {
+        }
+        if scan.footer.is_none() {
             let file = self.fs.open(&segment_file_name(scan.header.segment_id))?;
             if scan.valid_end < file.len()? {
                 file.set_len(scan.valid_end)?;
@@ -2322,10 +2402,20 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(())
     }
 
-    /// Makes the footer of a segment match what was found in it, and enters its damaged records into the seek
-    /// index, which spares the first read from looking for them again.
+    /// Makes the header and the footer of a segment match what was found in it, and enters its damaged records
+    /// into the seek index, which spares the first read from looking for them again.
     fn settle_segment(&mut self, scan: &RecoveryScan) -> Result<(), StorageError> {
         let id = scan.header.segment_id;
+        if scan.stale_header {
+            let file = self.fs.open(&segment_file_name(id))?;
+            file.write_all_at(&scan.header.encode(), 0)?;
+            file.sync_all()?;
+            tracing::warn!(
+                log = self.fs.location(),
+                segment = id,
+                "the header of a segment was damaged and has been restored"
+            );
+        }
         let lost = scan.damaged.iter().map(DamagedRange::records).sum::<u64>();
         if lost > 0 {
             let mut idx = SegmentIndex::from_scan(scan);
@@ -2342,7 +2432,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     "the footer of a segment was damaged and has been restored; no message is lost"
                 );
             }
-        } else {
+        } else if lost > 0 {
             tracing::info!(
                 log = self.fs.location(),
                 segment = id,
@@ -2445,7 +2535,14 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             },
         }
         let classified = Self::par_scan_segments(&fs, ids, |fs, id| {
-            let reader = SegmentReader::open(fs.open(&segment_file_name(id))?)?;
+            let reader = match Self::open_segment(fs, id) {
+                Ok(reader) => reader,
+                Err(error) => {
+                    let cut_at_damage = config.cut_at_damage;
+                    let scan = Self::scan_without_header(fs, ids, id, cut_at_damage, error)?;
+                    return Ok(Classified::Ordinary(OrdinaryCandidate { id, scan }));
+                }
+            };
             if reader.header().is_compacted() {
                 // Three distinct outcomes (#836): a valid committed compacted segment (`Ok(Some)`),
                 // a crash-before-commit orphan with no valid trailer (`Ok(None)`, silently unlinked
@@ -4348,30 +4445,40 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             self.ensure_segment_local(id)?;
         }
         if id == self.active_id {
-            return Ok(std::sync::Arc::new(
-                self.open_reader(self.fs.open(&segment_file_name(id))?)?,
-            ));
+            return Ok(std::sync::Arc::new(self.open_reader(id)?));
         }
         if let Some(reader) = self.sealed_readers.get(id) {
             return Ok(reader);
         }
-        let reader = std::sync::Arc::new(self.open_reader(self.fs.open(&segment_file_name(id))?)?);
+        let reader = std::sync::Arc::new(self.open_reader(id)?);
         self.sealed_readers
             .insert(id, std::sync::Arc::clone(&reader));
         Ok(reader)
     }
 
-    /// Opens a [`SegmentReader`] over `file`, attaching the at-rest READ keyring when one is configured
-    /// (#780 phase 2) so `scan_range`'s decrypt loop can decrypt an encrypted segment on read. A
-    /// plaintext log (no keyring) opens the reader exactly as before, byte-identically; a plaintext
-    /// segment ignores the ring (its header carries no AEAD params, so the plaintext decode path runs).
-    #[allow(clippy::unused_self)] // uses `self.at_rest` only under the `encryption` feature
-    fn open_reader(&self, file: F::File) -> Result<SegmentReader<F::File>, StorageError> {
+    /// Opens a [`SegmentReader`] for the segment `id`, attaching the at-rest READ keyring when one is
+    /// configured (#780 phase 2) so `scan_range`'s decrypt loop can decrypt an encrypted segment on read. A
+    /// plaintext segment ignores the ring (its header carries no AEAD params, so the plaintext decode path
+    /// runs).
+    ///
+    /// The header can have been damaged since the start. That does not matter, because the log still knows what
+    /// was in it. The next start restores it.
+    fn open_reader(&self, id: u64) -> Result<SegmentReader<F::File>, StorageError> {
+        let file = self.fs.open(&segment_file_name(id))?;
         #[cfg(feature = "encryption")]
         if let Some(ring) = self.at_rest.keyring.clone() {
             return SegmentReader::open_with_keyring(file, ring);
         }
-        SegmentReader::open(file)
+        let opened = SegmentReader::open(file);
+        let is_damaged = matches!(&opened, Err(StorageError::Segment(error)) if error.is_damage());
+        let mut slots = self.segments.iter().filter(|_| is_damaged);
+        match slots.find(|slot| slot.id == id && slot.compacted_covered.is_none()) {
+            Some(slot) => {
+                let file = self.fs.open(&segment_file_name(id))?;
+                SegmentReader::open_without_header(file, id, slot.base_offset)
+            }
+            None => opened,
+        }
     }
 
     /// Reads ONE segment's contribution to a [`Log::read_range`] in a single forward pass, pushing
@@ -5775,7 +5882,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // offset (it held only surviving records), nothing inside it is cut beyond removing a sealed
         // footer — which unseals it into the active writer, matching a fresh log's shape.
         let keep_name = segment_file_name(keep_slot.id);
-        let mut reader = SegmentReader::open(self.fs.open(&keep_name)?)?;
+        let mut reader = self.open_reader(keep_slot.id)?;
         if let Some(end) = keep_data_end {
             reader = reader.with_data_end(end);
         }
@@ -6105,12 +6212,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
     /// The durable RECORD bytes and record COUNT of one sealed segment, exactly as they went into the running
     /// totals, so that a reap's decrement is exact. They come from the length of the file and from the slot and
-    /// not from reading the records, some of which may have been damaged since.
+    /// not from reading the header or the records, some of which may have been damaged since.
     fn segment_record_bytes_and_count(
         &self,
         slot: &SegmentSlot,
     ) -> Result<(u64, u64), StorageError> {
-        let reader = SegmentReader::open(self.fs.open(&segment_file_name(slot.id))?)?;
+        let file = self.fs.open(&segment_file_name(slot.id))?;
+        let reader = SegmentReader::open_without_header(file, slot.id, slot.base_offset)?;
         let mut end = reader.records_end();
         if slot.compacted_covered.is_some() {
             end = end.saturating_sub(COMPACTION_META_LEN as u64);
@@ -6131,7 +6239,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
     /// Reads all records of the ordinary segment `id`, except for the damaged ones that recovery has found.
     pub(crate) fn intact_records(&self, id: u64) -> Result<Vec<OwnedRecord>, StorageError> {
-        let reader = SegmentReader::open(self.fs.open(&segment_file_name(id))?)?;
+        let reader = self.open_reader(id)?;
         let indexes = self.segment_indexes.borrow();
         let damaged = indexes.get(&id).map_or(&[][..], |idx| &idx.damaged);
         if damaged.is_empty() {
@@ -7099,6 +7207,8 @@ mod tests {
     use crate::fs::InMemoryFs;
     use crate::segment::OwnedRecord;
     use ironbus_core::clock::ManualClock;
+    use ironbus_core::format::segment_header_offsets;
+    use ironbus_core::segment::SegmentError;
 
     /// A minimal thread-local `tracing` subscriber that records the fields of every warning and error,
     /// so a test can check that an operator is told. Written out here to keep the
@@ -7892,8 +8002,8 @@ mod tests {
         }
 
         // (3) The cardinal case (data-loss safety): a POPULATED trailing segment whose header rotted
-        // holds sole-copy acked records. It must NOT be reaped — recovery fails closed AND the file
-        // is preserved for forensics. seg-0 sealed, seg-1 active with a real record, then seg-1's
+        // holds sole-copy acked records. It must NOT be reaped. Its header is restored, and the record is
+        // there. seg-0 sealed, seg-1 active with a real record, then seg-1's
         // magic is clobbered while the record frame after the header stays intact.
         let fs = InMemoryFs::new();
         let f0 = fs.create_new(&segment_file_name(0)).unwrap();
@@ -7910,15 +8020,10 @@ mod tests {
         let f1 = fs.open(&segment_file_name(1)).unwrap();
         f1.write_all_at(&[0u8; 8], 0).unwrap();
         f1.sync_data().unwrap();
-        let probe = fs.clone();
-        assert!(
-            Log::open(fs, ManualClock::new(), small_config()).is_err(),
-            "a populated trailing segment with a rotted header must hard-fail, never silently reap"
-        );
-        assert!(
-            probe.exists(&segment_file_name(1)).unwrap(),
-            "the populated segment must be preserved (not deleted) for forensics"
-        );
+        let log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+        assert_eq!(log.next_offset(), Offset::new(2));
+        let records = read_back(log.filesystem(), 1);
+        assert_eq!(records[0].payload.as_ref(), b"sole-copy-acked-record");
     }
 
     #[test]
@@ -8860,10 +8965,37 @@ mod tests {
         ));
     }
 
+    /// A compacted segment does not have all records. It must never be taken for an ordinary one, because then
+    /// those behind the first gap would count as damaged.
     #[test]
-    fn rejects_a_corrupt_predecessor_segment() {
-        // A predecessor that no longer decodes its header must fail recovery, not be
-        // discovered as garbage only when a reader later reaches it.
+    fn only_an_ordinary_segment_tells_where_it_starts_without_its_header() {
+        let mut log = open_mem(small_config());
+        for i in 0..20u8 {
+            let key = [i % 3];
+            let record = Append {
+                key: &key,
+                ..rec(b"payload of 20 bytes.")
+            };
+            log.append(&record).unwrap();
+        }
+        log.sync().unwrap();
+        let config = crate::compaction::CompactionConfig::enabled();
+        let compacted = log.maybe_compact(&config).unwrap().compacted_segment_id;
+        assert!(compacted.is_some());
+        for i in 20..40 {
+            log.append(&rec(&[i; 20])).unwrap();
+        }
+        let ids: Vec<u64> = log.segments.iter().map(|slot| slot.id).collect();
+        for slot in &log.segments {
+            let expected = (Some(slot.id) != compacted).then_some(slot.base_offset);
+            let start = Log::<_, ManualClock>::start_without_header(&log.fs, &ids, slot.id);
+            assert_eq!(start.unwrap(), expected, "segment {}", slot.id);
+        }
+    }
+
+    #[test]
+    fn rejects_a_predecessor_segment_that_a_newer_version_has_written() {
+        // It must fail recovery, not be discovered only when a reader later reaches it.
         let mut log = open_mem(small_config());
         for i in 0..7u8 {
             log.append(&rec(&[i; 20])).unwrap();
@@ -8872,14 +9004,23 @@ mod tests {
         assert!(log.active_segment_id() >= 1);
         let f = log.filesystem().open(&segment_file_name(0)).unwrap();
         let mut bytes = f.snapshot();
-        bytes[0] ^= 0xff; // corrupt segment 0's header magic
+        bytes[segment_header_offsets::VERSION] = 3;
+        let crc = segment_header_offsets::HEADER_CRC;
+        let checksum = crc32c::crc32c(&bytes[..crc]).to_le_bytes();
+        bytes[crc..crc + 4].copy_from_slice(&checksum);
         f.set_len(0).unwrap();
         f.write_all_at(&bytes, 0).unwrap();
         f.sync_data().unwrap();
         let fs = log.into_filesystem();
 
         let err = Log::open(fs, ManualClock::new(), small_config()).unwrap_err();
-        assert!(matches!(err, StorageError::Segment(_)));
+        assert!(matches!(
+            err,
+            StorageError::SegmentHeader {
+                segment_id: 0,
+                error: SegmentError::UnsupportedVersion(3)
+            }
+        ));
     }
 
     #[test]

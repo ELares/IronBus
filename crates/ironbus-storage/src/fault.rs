@@ -22,7 +22,7 @@
 use crate::fs::Filesystem;
 use crate::io::RandomAccessFile;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// A shared handle for arming and disarming injected faults. Cloning shares the same state,
@@ -84,8 +84,10 @@ pub struct FaultControl {
     /// A monotonic count of every `open` that ran, so a test can assert that a repeated read of one
     /// sealed segment opens it ONCE (the #808 reader cache), not once per read.
     open_count: Arc<AtomicU64>,
-    /// While non-zero, the `open` that would bring `open_count` to this number fails, and disarms this.
-    fail_open_on: Arc<AtomicU64>,
+    /// Lets one `open` fail.
+    open_failure: SingleFailure,
+    /// Lets one `read_at` fail.
+    read_failure: SingleFailure,
     /// A condvar gate the READ path waits on while closed — the read analogue of `sync_gate` (#809).
     /// Lets a test park a fetch-serve mid-read (in a positioned `read_at`) and then prove the server lock
     /// is NOT held during the serve (off-lock fetch-serve), without a wall-clock sleep.
@@ -116,6 +118,30 @@ pub struct FaultControl {
     change_count: Arc<AtomicU64>,
     /// While non-zero, every such operation whose 1-based ordinal is at or above this threshold fails.
     stop_at: Arc<AtomicU64>,
+}
+
+/// Lets one call out of many fail.
+#[derive(Clone, Debug, Default)]
+struct SingleFailure {
+    /// How many calls there still are until the one that fails, itself included. After that, and if none is to
+    /// fail, it is not positive.
+    calls_left: Arc<AtomicI64>,
+}
+
+impl SingleFailure {
+    fn arm(&self, ordinal: u64) {
+        let calls = i64::try_from(ordinal).unwrap_or(i64::MAX);
+        self.calls_left.store(calls, Ordering::SeqCst);
+    }
+
+    fn is_armed(&self) -> bool {
+        self.calls_left.load(Ordering::SeqCst) > 0
+    }
+
+    /// Counts a call, and says whether it is the one that fails.
+    fn is_now(&self) -> bool {
+        self.calls_left.fetch_sub(1, Ordering::SeqCst) == 1
+    }
 }
 
 /// A condvar-backed gate the sync path waits on while closed (#177): `open` starts open (syncs pass),
@@ -313,22 +339,22 @@ impl FaultControl {
         self.open_count.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Lets the `ordinal`-th `open` from now on fail once, as if there were no file handle left for it. `0`
-    /// disables it.
+    /// Lets the `ordinal`-th `open` of an existing file from now on fail once, as if there were no file handle
+    /// left for it. `0` disables it.
     pub fn fail_open_on(&self, ordinal: u64) {
-        let target = match ordinal {
-            0 => 0,
-            ordinal => self.open_count() + ordinal,
-        };
-        self.fail_open_on.store(target, Ordering::SeqCst);
+        self.open_failure.arm(ordinal);
     }
 
-    /// Whether the current `open` is the one that is armed to fail.
-    fn open_should_fail(&self) -> bool {
-        let current = self.open_count() + 1;
-        self.fail_open_on
-            .compare_exchange(current, 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+    /// Lets the `ordinal`-th `read_at` from now on fail once. `0` disables it.
+    pub fn fail_read_on(&self, ordinal: u64) {
+        self.read_failure.arm(ordinal);
+    }
+
+    /// Whether the failure that [`fail_open_on`](FaultControl::fail_open_on) or
+    /// [`fail_read_on`](FaultControl::fail_read_on) has asked for is still to come.
+    #[must_use]
+    pub fn is_failure_pending(&self) -> bool {
+        self.open_failure.is_armed() || self.read_failure.is_armed()
     }
 
     /// Arms (or disarms) short reads: while `limit` is non-zero, every `read_at` returns at most
@@ -625,7 +651,7 @@ impl FaultControl {
     }
 
     fn read_should_fail(&self) -> bool {
-        self.fail_read.load(Ordering::SeqCst)
+        self.fail_read.load(Ordering::SeqCst) || self.read_failure.is_now()
     }
 
     fn short_read_limit(&self) -> u64 {
@@ -674,6 +700,8 @@ impl FaultControl {
         self.set_short_read(0);
         self.set_fail_sync_dir(false);
         self.fail_create_new(0);
+        self.fail_open_on(0);
+        self.fail_read_on(0);
         // Consume any still-armed one-shot torn write so it cannot fire on a later op.
         let _ = self.take_torn_write();
     }
@@ -738,10 +766,10 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
     type File = FaultFile<F::File>;
 
     fn open(&self, name: &str) -> io::Result<Self::File> {
-        if self.control.open_should_fail() {
+        let file = self.inner.open(name)?;
+        if self.control.open_failure.is_now() {
             return Err(io::Error::other("injected fault: open failed"));
         }
-        let file = self.inner.open(name)?;
         // Count only a SUCCESSFUL open, so an open-count assertion measures real fd opens (#808).
         self.control.record_open();
         Ok(FaultFile {
@@ -1083,6 +1111,27 @@ mod tests {
         let n = f.read_at(&mut buf, 0).unwrap();
         assert_eq!(n, 5);
         assert_eq!(&buf, b"hello");
+    }
+
+    #[test]
+    fn a_single_open_or_read_can_fail() {
+        let (fs, control) = faulted();
+        fs.create_new("seg").unwrap();
+        control.fail_open_on(2);
+        assert!(fs.open("nothing").is_err(), "it does not count");
+        assert!(fs.open("seg").is_ok());
+        assert!(control.is_failure_pending());
+        assert!(fs.open("seg").is_err());
+        assert!(!control.is_failure_pending());
+        let file = fs.open("seg").unwrap();
+        assert_eq!(control.open_count(), 2, "only what has succeeded");
+
+        control.fail_read_on(2);
+        let read = || file.read_at(&mut [0; 4], 0).is_ok();
+        assert_eq!([read(), read(), read()], [true, false, true]);
+        control.fail_read_on(1);
+        control.disarm_transient_faults();
+        assert!(read());
     }
 
     #[test]

@@ -12864,7 +12864,12 @@ fn map_offline_err(data_dir: &Path, e: &StorageError) -> CliError {
             CliError::NotFound(format!("no data directory at {at}"))
         }
         // A segment that a newer version has written is not damaged, but it cannot be read either.
-        e if e.is_damage() || matches!(e, StorageError::Segment(_)) => {
+        e if e.is_damage()
+            || matches!(
+                e,
+                StorageError::Segment(_) | StorageError::SegmentHeader { .. }
+            ) =>
+        {
             CliError::Corrupt(format!("corrupt data directory at {at}: {e}"))
         }
         StorageError::Io(io) => CliError::Internal(format!("reading {at}: {io}")),
@@ -13305,7 +13310,7 @@ fn cmd_repair(
             continue;
         }
         let cut_at_damage = is_cut_at_damage(&log);
-        let mut footers = 0;
+        let (mut headers, mut footers) = (0, 0);
         let mut refused = Vec::new();
         match OfflineReader::open_as(fs.clone(), cut_at_damage) {
             // The other logs are only opened if there is something to repair.
@@ -13315,6 +13320,7 @@ fn cmd_repair(
             }
             Ok(reader) => {
                 footers = reader.damaged_footers().count();
+                headers = reader.damaged_headers().count();
                 let damaged = reader.damaged().filter(|(_, refused)| *refused);
                 refused.extend(damaged.map(|(range, _)| *range));
             }
@@ -13339,6 +13345,7 @@ fn cmd_repair(
                     recovered.loss_report(),
                     damaged.map(|range| (range, refused.contains(&range))),
                 );
+                plan.damaged_headers += headers;
                 plan.damaged_footers += footers;
             }
             Err(e) => plan.add_unreadable(data_dir, &log, &e)?,
@@ -13348,10 +13355,12 @@ fn cmd_repair(
     plan.check("repair", true)
 }
 
-/// Whether opening the log would drop something or write a footer again.
+/// Whether opening the log would drop something or write a header or footer again.
 #[cfg(unix)]
 fn needs_repair<F: Filesystem>(reader: &OfflineReader<F>) -> bool {
-    !reader.loss_report().is_empty() || reader.damaged_footers().next().is_some()
+    !reader.loss_report().is_empty()
+        || reader.damaged_headers().next().is_some()
+        || reader.damaged_footers().next().is_some()
 }
 
 /// Whether the log at the path `log` is one of those in which no record can be given up, so that the broker
@@ -13390,6 +13399,8 @@ struct ScrubPlan {
     events: Vec<ScrubEvent>,
     /// How many damaged records were given up earlier. There is nothing left to do about them.
     given_up: u64,
+    /// How many segments have a damaged header that follows from the rest of the log.
+    damaged_headers: usize,
     /// How many segments have a damaged footer, but only intact records.
     damaged_footers: usize,
     /// The logs that could not be read.
@@ -13459,6 +13470,7 @@ impl ScrubPlan {
             reader.loss_report(),
             damaged.map(|(range, is_refused)| (*range, is_refused)),
         );
+        self.damaged_headers += reader.damaged_headers().count();
         self.damaged_footers += reader.damaged_footers().count();
     }
 
@@ -13648,17 +13660,21 @@ impl ScrubPlan {
                 self.given_up,
             )?;
         }
-        if self.damaged_footers > 0 {
-            let what_next = if applied {
-                "they have been written again"
-            } else {
-                "the next start writes them again"
-            };
-            writeln!(
-                out,
-                "  note: {} segment footer(s) are damaged, which costs no record; {what_next}",
-                self.damaged_footers,
-            )?;
+        let what_next = if applied {
+            "they have been written again"
+        } else {
+            "the next start writes them again"
+        };
+        for (what, count) in [
+            ("header", self.damaged_headers),
+            ("footer", self.damaged_footers),
+        ] {
+            if count > 0 {
+                writeln!(
+                    out,
+                    "  note: {count} segment {what}(s) are damaged, which costs no record; {what_next}"
+                )?;
+            }
         }
         for log in self.unreadable.iter().filter(|log| !log.is_corrupt) {
             writeln!(out, "  note: {}", log.message)?;
@@ -13760,8 +13776,9 @@ impl ScrubPlan {
             .collect();
         write!(
             out,
-            "],\"given_up_records\":{},\"damaged_footers\":{},\"start_refused\":{},\"unavailable_streams\":[{}]",
+            "],\"given_up_records\":{},\"damaged_headers\":{},\"damaged_footers\":{},\"start_refused\":{},\"unavailable_streams\":[{}]",
             self.given_up,
+            self.damaged_headers,
             self.damaged_footers,
             self.is_start_refused(),
             unavailable.join(","),

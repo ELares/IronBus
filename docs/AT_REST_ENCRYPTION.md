@@ -169,6 +169,11 @@ retention, and offset lookups work without the key:
 | Segment header and footer | No | they carry the AEAD suite, key-id, and segment id the reader needs to even attempt a decrypt |
 | Cursor / counters checkpoints, DLQ metadata, quarantine blobs | No (v1) | deferred; the DLQ preserves the original record verbatim, so a DLQ'd ciphertext body stays ciphertext, but the DLQ metadata is plaintext |
 
+If the header of an encrypted segment is damaged, the broker cannot restore it, as it
+can for a plaintext one ([RECOVERY.md](RECOVERY.md) section 3.4), because nothing else
+says which suite and key the segment needs. Then a backup of the segment is the only way
+back to its records.
+
 Encrypting the body but not the lengths is a deliberate, disclosed trade. An
 offline attacker still learns the per-record body length, the record count, the
 sequence numbers, and the timing (`created_unix_ms`) of a sealed segment. v1
