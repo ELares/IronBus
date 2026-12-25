@@ -80,6 +80,32 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
       - run: cargo test --workspace ${{ matrix.featureflags }} --locked
 
+  iceberg-sink:
+    # The Iceberg sink is a workspace of its own, because its Arrow and Parquet dependencies must stay
+    # out of the broker's lock file. The `test` job therefore does not see it, although it is built on
+    # ironbus-client from this tree and can break with it.
+    name: iceberg sink (build + test against a real broker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: iceberg-sink
+          workspaces: |
+            .
+            tools/iceberg-sink
+      - name: build the broker
+        run: cargo build --locked -p ironbus-cli
+      - name: test the sink
+        env:
+          # Without this the end-to-end tests skip themselves.
+          IRONBUS_BIN: ${{ github.workspace }}/target/debug/ironbus
+        run: cargo test --manifest-path tools/iceberg-sink/Cargo.toml --locked
+
   acceptance:
     name: golden-path acceptance gate (#133)
     runs-on: ubuntu-latest
