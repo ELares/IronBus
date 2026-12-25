@@ -32,6 +32,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 
 ### Fixed
 
+- Rust clients (sync and async): a request that times out, is cancelled, or gets a reply the client cannot read now closes that client, so its late reply can no longer be taken for the reply to the next request. Before, a produce could report the previous message as stored while its own message was lost. Further calls return `ClientError::Closed` and the new `is_closed()` tells without a call; connect again to continue. `produce_confirmed`, `run_transaction_listener`, and a streaming consumer dropped without `finish` no longer leave a reply unread either (refs #497, #550, #640, #819).
 - The build and every CI lane compile again on current Rust: a renamed standard-library method is allowed where the 1.78 MSRV lacks the replacement, and new lints are resolved.
 - `cargo deny check` passes again: the client crates' path-only dev-dependencies are an allowed exception to the wildcard ban, which had been failing since they were introduced (refs #1201, #1202).
 - The mTLS client-certificate verifier uses the broker's own crypto provider instead of the process-wide default (refs #766).

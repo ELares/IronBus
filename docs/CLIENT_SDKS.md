@@ -270,6 +270,15 @@ pattern is: on `Io`/`Closed`/`NotLeader`, build a **fresh** client and resume fr
 your last known-durable offset (produces are at-least-once; make consumers
 idempotent).
 
+Every client enforces this. Replies carry no request id, so after a request that did
+not get its whole reply the next one could read the late reply as its own. A timeout
+counts: a Rust read or write timeout, or the deadline of a Go context. So does a Rust
+async call that is cancelled, its future dropped by `tokio::time::timeout` or
+`select!`. The client then refuses every further call: Rust returns
+`ClientError::Closed` (check with `client.is_closed()`), and Go returns the same error
+again. In Go, cancelling a context does not end a call that is already waiting, so give
+every context a deadline.
+
 ## Capability matrix
 
 What each client supports today. The Rust blocking client is the reference

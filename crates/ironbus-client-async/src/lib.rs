@@ -25,6 +25,9 @@
 //! caller another's reply. A multiplexer (a background reader task plus per-request oneshot channels)
 //! is possible FUTURE WORK; for now, drive concurrency by using one [`AsyncClient`] per task.
 //!
+//! For the same reason a call that is cancelled part-way (its future dropped by [`tokio::time::timeout`]
+//! or `tokio::select!`) closes the client: its reply may still arrive. See [`AsyncClient`].
+//!
 //! # Example
 //!
 //! ```no_run
@@ -150,7 +153,7 @@ fn not_leader_error(body: &[u8]) -> ClientError {
 
 /// One produce reply, classified by [`classify_pub_reply`]: the single decode point the pipelined
 /// [`AsyncClient::produce_window`] drain shares, mirroring the sync client's `PubReply`. The decode is
-/// IO-free; only the surrounding `read_frame` awaits.
+/// IO-free; only the surrounding `read_reply` awaits.
 #[derive(Debug)]
 enum PubReply {
     Acked(u64),
@@ -164,7 +167,7 @@ enum PubReply {
 
 /// Classifies one produce reply frame into a [`PubReply`]. A verbatim port of the sync client's
 /// `classify_pub_reply` — the decode/match logic is IO-free and identical; only the caller's
-/// `read_frame` awaits.
+/// `read_reply` awaits.
 fn classify_pub_reply(ty: FrameType, body: &[u8]) -> Result<PubReply, ClientError> {
     match ty {
         FrameType::PubAck => {
@@ -266,6 +269,13 @@ fn ingest_delivery(
         headers: d.headers.to_vec(),
         payload,
     });
+}
+
+/// Whether the broker sent this frame on its own initiative: a Level-2 `ProduceConfirm` (#497), which it
+/// writes after a reply on whichever request happens to come next. It answers nothing and must never be
+/// counted as a reply. This client has no call that waits for one, so it is skipped.
+fn is_notice(ty: FrameType) -> bool {
+    ty == FrameType::ProduceConfirm
 }
 
 /// Reads one whole frame from `stream`, buffering partial bytes in `buf`. The async port of the sync
@@ -435,11 +445,42 @@ impl AsyncWrite for Wire {
     }
 }
 
+/// What the broker still owes this connection, which decides whether another request may be sent on it.
+/// The same rule as the sync client's: replies carry no request id, so one that was not read whole would
+/// be taken for the reply to the next request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owed {
+    /// Nothing: every request so far has had its whole reply read.
+    Nothing,
+    /// The reply to an [`AsyncStreamingConsumer`] read-ahead, and the frame limit that reading it must
+    /// honor. The caller never made this request, so if the consumer is dropped the next one discards
+    /// the reply.
+    ReadAhead(usize),
+    /// The reply to a request in progress. Seen when another request STARTS, it means the earlier one
+    /// was interrupted.
+    Reply,
+}
+
 /// A connected async IronBus client over one [`tokio::net::TcpStream`].
 ///
 /// The async twin of [`ironbus_client::Client`]: it carries the same negotiated-capability state and
 /// exposes the same method surface, but every IO call `await`s. One in-flight request-response at a
 /// time (the FIFO wire contract); see the crate docs for the concurrency model.
+///
+/// # After an error, or a cancelled call
+///
+/// Replies carry no request id: the broker answers in order, one reply per request. A request that does
+/// not get its whole reply therefore CLOSES the client. Its reply may still be on the way, and the next
+/// request would take it for its own: a produce could report the previous message as stored. That
+/// includes a call whose future was dropped before it finished, as [`tokio::time::timeout`] and
+/// `tokio::select!` do, besides a lost connection and a reply this client cannot read. Every later call
+/// returns [`ClientError::Closed`], and [`AsyncClient::is_closed`] tells without making one. Connect
+/// again to continue. The interrupted request itself may or may not have taken effect on the broker.
+///
+/// Everything else leaves the client usable: a complete reply that says no ([`ClientError::Server`],
+/// [`ClientError::NotLeader`]), a delivery that arrived whole but would not decompress
+/// ([`ClientError::Decompress`]), and an error raised before anything was sent (an over-large field, a
+/// capability that was not negotiated).
 // Each bool records a DISTINCT server-CONFIRMED wire capability for this connection (gap-marker /
 // streaming / deliver-batch / streams), each set from its `Info` echo bit — protocol negotiation
 // state, not internal flags a bitfield could replace. Mirrors the sync `Client` struct.
@@ -448,6 +489,8 @@ impl AsyncWrite for Wire {
 pub struct AsyncClient {
     stream: Wire,
     buf: Vec<u8>,
+    /// What the broker still owes this connection. See [`AsyncClient::begin_request`].
+    owed: Owed,
     /// The per-consumer MESSAGE credit NEGOTIATED for this connection, learned from the server's
     /// `Info` at handshake. `None` if the server did not advertise (an old/empty `Info`).
     negotiated_credit: Option<u32>,
@@ -493,7 +536,8 @@ impl AsyncClient {
     ///
     /// Note: the connect/read/write TIMEOUTS in [`ClientConfig`] are a blocking-socket concept and do
     /// NOT apply here — an async caller bounds a slow broker with [`tokio::time::timeout`] around the
-    /// call instead. The credit / capability fields of `config` ARE honored (they shape the `Connect`
+    /// call instead. A call that runs into it closes the client (see [`AsyncClient`]), so connect again
+    /// before retrying. The credit / capability fields of `config` ARE honored (they shape the `Connect`
     /// body identically to the sync client), including the connection-scoped
     /// [`ClientConfig::credential`] (#884): when set, the auth section the broker verifies is appended
     /// to the `Connect` body exactly as the sync client does. TLS remains a follow-up (this stays plain
@@ -526,6 +570,7 @@ impl AsyncClient {
         let mut client = AsyncClient {
             stream,
             buf: Vec::new(),
+            owed: Owed::Nothing,
             negotiated_credit: None,
             negotiated_credit_bytes: None,
             gap_marker_enabled: false,
@@ -584,25 +629,33 @@ impl AsyncClient {
             }
             append_connect_auth(&mut connect_body, cred).map_err(ClientError::Body)?;
         }
-        client.send(FrameType::Connect, &connect_body).await?;
-        match client.read_frame().await? {
-            (FrameType::Info, body) => {
-                // An EMPTY/old-server Info decodes to no advertisement, leaving the negotiated state at
-                // its defaults (backward-compat); a malformed Info body is a typed error, never a panic.
-                let info = decode_info(&body).map_err(ClientError::Body)?;
-                client.negotiated_credit = info.credit.map(|c| c.negotiated);
-                client.negotiated_credit_bytes = info.credit_bytes.map(|c| c.negotiated);
-                client.gap_marker_enabled = info.gap_marker;
-                client.streaming_enabled = info.streaming;
-                client.negotiated_default_tier = info.default_tier.map(ConsumeTier::from_u8);
-                client.deliver_batch_enabled = info.deliver_batch;
-                client.streams_enabled = info.streams;
-                client.ephemeral_groups_enabled = info.ephemeral_groups;
-                Ok(client)
-            }
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        // An EMPTY/old-server Info decodes to no advertisement, leaving the negotiated state at its
+        // defaults (backward-compat); a malformed Info body is a typed error, never a panic.
+        let info = client
+            .call(FrameType::Connect, &connect_body, |ty, body| match ty {
+                FrameType::Info => decode_info(body).map_err(ClientError::Body),
+                other => Err(ClientError::Unexpected(other)),
+            })
+            .await?;
+        client.negotiated_credit = info.credit.map(|c| c.negotiated);
+        client.negotiated_credit_bytes = info.credit_bytes.map(|c| c.negotiated);
+        client.gap_marker_enabled = info.gap_marker;
+        client.streaming_enabled = info.streaming;
+        client.negotiated_default_tier = info.default_tier.map(ConsumeTier::from_u8);
+        client.deliver_batch_enabled = info.deliver_batch;
+        client.streams_enabled = info.streams;
+        client.ephemeral_groups_enabled = info.ephemeral_groups;
+        Ok(client)
+    }
+
+    /// Whether this client is closed, because a request on it was interrupted: every further call returns
+    /// [`ClientError::Closed`], so connect again. See "After an error" on [`AsyncClient`].
+    ///
+    /// This reads the client's own state and does not probe the socket: a broker that has gone away is
+    /// noticed by the next request, not here.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.owed == Owed::Reply
     }
 
     /// The local socket address of this connection, if the OS reports it.
@@ -699,10 +752,9 @@ impl AsyncClient {
         };
         let mut body = Vec::new();
         encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-        self.send(FrameType::Pub, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::PubAck, body) => {
-                let ack = decode_pub_ack(&body).map_err(|_| {
+        self.call(FrameType::Pub, &body, |ty, body| match ty {
+            FrameType::PubAck => {
+                let ack = decode_pub_ack(body).map_err(|_| {
                     ClientError::BadResponse("produce reply was not an eight-byte offset")
                 })?;
                 Ok(ProduceAck {
@@ -710,8 +762,8 @@ impl AsyncClient {
                     duplicate: false,
                 })
             }
-            (FrameType::PubAckDuplicate, body) => {
-                let ack = decode_pub_ack(&body).map_err(|_| {
+            FrameType::PubAckDuplicate => {
+                let ack = decode_pub_ack(body).map_err(|_| {
                     ClientError::BadResponse("dedup-hit reply was not an eight-byte offset")
                 })?;
                 Ok(ProduceAck {
@@ -719,12 +771,12 @@ impl AsyncClient {
                     duplicate: true,
                 })
             }
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
             // A cluster NotLeader redirect: this node is not the leader, so the produce did NOT land
             // here. Surface the typed `NotLeader` error; the connection stays usable.
-            (FrameType::NotLeader, body) => Err(not_leader_error(&body)),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+            FrameType::NotLeader => Err(not_leader_error(body)),
+            other => Err(ClientError::Unexpected(other)),
+        })
+        .await
     }
 
     /// Produces a message FIRE-AND-FORGET (QoS-0): writes the `Pub` frame with the canonical
@@ -746,6 +798,8 @@ impl AsyncClient {
         let mut body = Vec::new();
         encode_pub(&faf, &mut body).map_err(ClientError::Body)?;
         self.send(FrameType::Pub, &body).await?;
+        // The broker sends no PubAck for a fire-and-forget produce, so there is no reply to wait for.
+        self.owed = Owed::Nothing;
         Ok(())
     }
 
@@ -767,8 +821,8 @@ impl AsyncClient {
     /// On a server `Err` reply mid-window, the REMAINING replies are still drained (one reply per message
     /// is the contract, so the connection stays usable for the next call) and the FIRST error returns; a
     /// `NotLeader` redirect is surfaced the same way (the produces did NOT land). An IO error or an
-    /// unexpected frame type aborts immediately: the stream itself is broken and the connection should be
-    /// dropped. An empty window returns an empty vec without touching the wire.
+    /// unexpected frame type aborts immediately and closes the client. An empty window returns an empty
+    /// vec without touching the wire.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, an over-large field, an unexpected frame, or the first
@@ -794,13 +848,14 @@ impl AsyncClient {
             encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
             encode_frame(FrameType::Pub, &body, &mut wire).map_err(ClientError::Frame)?;
         }
+        self.begin_request().await?;
         self.stream.write_all(&wire).await?;
         // Phase 2: drain exactly one reply per message, FIFO. A server Err (or NotLeader redirect)
         // consumes its slot and is remembered; the drain continues so the connection is not desynchronized.
         let mut acks = Vec::with_capacity(messages.len());
         let mut first_err: Option<ClientError> = None;
         for _ in 0..messages.len() {
-            let (ty, body) = self.read_frame().await?;
+            let (ty, body) = self.read_reply().await?;
             match classify_pub_reply(ty, &body)? {
                 PubReply::Acked(offset) => acks.push(ProduceAck {
                     offset,
@@ -823,6 +878,7 @@ impl AsyncClient {
                 PubReply::Pong => return Err(ClientError::Unexpected(FrameType::Pong)),
             }
         }
+        self.owed = Owed::Nothing;
         match first_err {
             Some(e) => Err(e),
             None => Ok(acks),
@@ -887,7 +943,7 @@ impl AsyncClient {
         let mut decompressed_bytes = 0usize;
         loop {
             // Buffer one complete frame, then decode its body by BORROWING it out of `self.buf`
-            // (#818) rather than copying it into a throwaway owned `Vec` as `read_frame` does. Every
+            // (#818) rather than copying it into a throwaway owned `Vec` as `read_frame_from` does. Every
             // byte that survives into a `Message` is copied exactly once, while the borrow is live;
             // the frame is drained only after all surviving copies are made (`self.buf.drain` at the
             // loop bottom / before each terminal return), so the borrow-then-drain ordering holds.
@@ -904,6 +960,10 @@ impl AsyncClient {
             };
             let frame_type =
                 FrameType::from_u8(type_tag).ok_or(ClientError::UnknownFrameType(type_tag))?;
+            if is_notice(frame_type) {
+                self.buf.drain(..consumed);
+                continue;
+            }
             if !matches!(frame_type, FrameType::FlowEnd | FrameType::Err) {
                 if frames >= limit {
                     return Err(ClientError::BadResponse(
@@ -996,6 +1056,7 @@ impl AsyncClient {
                     // Drain the terminating FlowEnd before returning so the connection is left framed
                     // for the next request, exactly as the old `read_frame` (drain-then-return) did.
                     self.buf.drain(..consumed);
+                    self.owed = Owed::Nothing;
                     return match poison {
                         Some(e) => Err(e),
                         None => Ok(Fetch {
@@ -1014,6 +1075,7 @@ impl AsyncClient {
                     // since `body` borrows `self.buf`, which the drain then mutates.
                     let err = ServerError::from_wire(body);
                     self.buf.drain(..consumed);
+                    self.owed = Owed::Nothing;
                     return Err(ClientError::Server(err));
                 }
                 other => return Err(ClientError::Unexpected(other)),
@@ -1031,27 +1093,16 @@ impl AsyncClient {
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or a wrong-shape reply.
     pub async fn ack(&mut self, offset: u64, generation: u64) -> Result<bool, ClientError> {
-        let mut body = Vec::new();
-        encode_ack(
-            &AckBody {
-                op: AckOp::Ack,
-                offset,
-                generation,
-                delay_ms: 0,
-            },
-            &mut body,
-        );
-        self.send(FrameType::Ack, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::AckStatus, body) => match body.as_slice() {
-                [status] => Ok(*status == 1),
-                _ => Err(ClientError::BadResponse(
-                    "ack reply was not a one-byte status",
-                )),
-            },
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        let ack = AckBody {
+            op: AckOp::Ack,
+            offset,
+            generation,
+            delay_ms: 0,
+        };
+        self.call_settle(&ack, "ack reply was not a one-byte status", |status| {
+            Some(status == 1)
+        })
+        .await
     }
 
     /// Acks MANY fetched messages in ONE pipelined round-trip: encode every `(offset, generation)` ack
@@ -1084,13 +1135,14 @@ impl AsyncClient {
             );
             encode_frame(FrameType::Ack, &body, &mut wire).map_err(ClientError::Frame)?;
         }
+        self.begin_request().await?;
         self.stream.write_all(&wire).await?;
         // Phase 2: drain exactly one reply per ack, FIFO. A server Err consumes its slot and is
         // remembered; the drain continues so the connection is not desynchronized.
         let mut statuses = Vec::with_capacity(acks.len());
         let mut first_err: Option<ClientError> = None;
         for _ in 0..acks.len() {
-            match self.read_frame().await? {
+            match self.read_reply().await? {
                 (FrameType::AckStatus, body) => match body.as_slice() {
                     [status] => statuses.push(*status == 1),
                     _ => {
@@ -1107,6 +1159,7 @@ impl AsyncClient {
                 (other, _) => return Err(ClientError::Unexpected(other)),
             }
         }
+        self.owed = Owed::Nothing;
         match first_err {
             Some(e) => Err(e),
             None => Ok(statuses),
@@ -1127,28 +1180,17 @@ impl AsyncClient {
         generation: u64,
         delay_ms: Option<u64>,
     ) -> Result<bool, ClientError> {
-        let mut body = Vec::new();
-        encode_ack(
-            &AckBody {
-                op: AckOp::Nack,
-                offset,
-                generation,
-                // u64::MAX is the wire sentinel for "no explicit delay, use the server schedule".
-                delay_ms: delay_ms.unwrap_or(u64::MAX),
-            },
-            &mut body,
-        );
-        self.send(FrameType::Ack, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::AckStatus, body) => match body.as_slice() {
-                [status] => Ok(*status == 1),
-                _ => Err(ClientError::BadResponse(
-                    "nack reply was not a one-byte status",
-                )),
-            },
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        let nack = AckBody {
+            op: AckOp::Nack,
+            offset,
+            generation,
+            // u64::MAX is the wire sentinel for "no explicit delay, use the server schedule".
+            delay_ms: delay_ms.unwrap_or(u64::MAX),
+        };
+        self.call_settle(&nack, "nack reply was not a one-byte status", |status| {
+            Some(status == 1)
+        })
+        .await
     }
 
     /// Terminates delivery of a fetched message: an intentional drop. The broker commits past it so
@@ -1159,27 +1201,16 @@ impl AsyncClient {
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or a wrong-shape reply.
     pub async fn term(&mut self, offset: u64, generation: u64) -> Result<bool, ClientError> {
-        let mut body = Vec::new();
-        encode_ack(
-            &AckBody {
-                op: AckOp::Term,
-                offset,
-                generation,
-                delay_ms: 0,
-            },
-            &mut body,
-        );
-        self.send(FrameType::Ack, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::AckStatus, body) => match body.as_slice() {
-                [status] => Ok(*status == 1),
-                _ => Err(ClientError::BadResponse(
-                    "term reply was not a one-byte status",
-                )),
-            },
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        let term = AckBody {
+            op: AckOp::Term,
+            offset,
+            generation,
+            delay_ms: 0,
+        };
+        self.call_settle(&term, "term reply was not a one-byte status", |status| {
+            Some(status == 1)
+        })
+        .await
     }
 
     /// Reports that work on a fetched message is still in progress, extending its lease by one
@@ -1193,29 +1224,23 @@ impl AsyncClient {
         offset: u64,
         generation: u64,
     ) -> Result<ProgressOutcome, ClientError> {
-        let mut body = Vec::new();
-        encode_ack(
-            &AckBody {
-                op: AckOp::Progress,
-                offset,
-                generation,
-                delay_ms: 0,
+        let progress = AckBody {
+            op: AckOp::Progress,
+            offset,
+            generation,
+            delay_ms: 0,
+        };
+        self.call_settle(
+            &progress,
+            "progress reply was not a known one-byte status",
+            |status| match status {
+                1 => Some(ProgressOutcome::Extended),
+                2 => Some(ProgressOutcome::CapReached),
+                0 => Some(ProgressOutcome::Fenced),
+                _ => None,
             },
-            &mut body,
-        );
-        self.send(FrameType::Ack, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::AckStatus, body) => match body.as_slice() {
-                [1] => Ok(ProgressOutcome::Extended),
-                [2] => Ok(ProgressOutcome::CapReached),
-                [0] => Ok(ProgressOutcome::Fenced),
-                _ => Err(ClientError::BadResponse(
-                    "progress reply was not a known one-byte status",
-                )),
-            },
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        )
+        .await
     }
 
     /// Sends a keepalive ping and awaits the pong. The async port of [`ironbus_client::Client::ping`].
@@ -1223,12 +1248,11 @@ impl AsyncClient {
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or an unexpected reply.
     pub async fn ping(&mut self) -> Result<(), ClientError> {
-        self.send(FrameType::Ping, &[]).await?;
-        match self.read_frame().await? {
-            (FrameType::Pong, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call(FrameType::Ping, &[], |ty, _| match ty {
+            FrameType::Pong => Ok(()),
+            other => Err(ClientError::Unexpected(other)),
+        })
+        .await
     }
 
     /// Subscribes this connection to a named work-group: subsequent fetches and acks route to that
@@ -1245,12 +1269,7 @@ impl AsyncClient {
             },
             &mut body,
         );
-        self.send(FrameType::Sub, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::Sub, &body).await
     }
 
     /// Reverts this connection to the default work-group. The async port of
@@ -1259,12 +1278,7 @@ impl AsyncClient {
     /// # Errors
     /// Returns [`ClientError::Server`] on a server error, or a connection error.
     pub async fn unsubscribe(&mut self) -> Result<(), ClientError> {
-        self.send(FrameType::Unsub, &[]).await?;
-        match self.read_frame().await? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::Unsub, &[]).await
     }
 
     /// Sends a BROADCAST cumulative ack: commits the named broadcast group's single cursor up to the
@@ -1283,12 +1297,7 @@ impl AsyncClient {
             },
             &mut body,
         );
-        self.send(FrameType::CumulativeAck, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::CumulativeAck, &body).await
     }
 
     /// Batch-pull FETCH: drains up to `max_records` records (and at most `max_bytes` total payload
@@ -1379,12 +1388,7 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::StreamDeclare, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::StreamDeclare, &body).await
     }
 
     /// PAUSES delivery for the named work-group `group` of `stream` for `pause_ms` milliseconds
@@ -1416,12 +1420,7 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::PauseGroup, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::PauseGroup, &body).await
     }
 
     /// RESUMES delivery for a paused work-group immediately (#771): sugar for
@@ -1453,16 +1452,15 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::StreamInfo, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::StreamInfo, body) => {
-                let resp = decode_stream_info_response(&body)
+        self.call(FrameType::StreamInfo, &body, |ty, body| match ty {
+            FrameType::StreamInfo => {
+                let resp = decode_stream_info_response(body)
                     .map_err(|_| ClientError::BadResponse("malformed stream-info response"))?;
                 Ok((resp.exists, resp.head))
             }
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+            other => Err(ClientError::Unexpected(other)),
+        })
+        .await
     }
 
     /// Publishes a message to a NAMED stream by id (#588): the `PubTo` verb, the stream-addressed twin
@@ -1517,16 +1515,12 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::PubTo, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::PubAck, body) => {
-                let ack = decode_pub_ack(&body)
-                    .map_err(|_| ClientError::BadResponse("publish-to reply was not an offset"))?;
-                Ok(ack.offset)
-            }
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_offset(
+            FrameType::PubTo,
+            &body,
+            "publish-to reply was not an offset",
+        )
+        .await
     }
 
     /// Subscribes this connection's consume path to a NAMED stream's work-group (#588): the `SubTo`
@@ -1553,12 +1547,7 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::SubTo, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::SubTo, &body).await
     }
 
     /// Subscribes this connection's consume path to an EPHEMERAL work-group (#771, V2-M1), the
@@ -1596,12 +1585,7 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::SubTo, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::SubTo, &body).await
     }
 
     // ---- durable Tier-S streaming consume (#544 / #550) ----
@@ -1649,6 +1633,8 @@ impl AsyncClient {
     /// [`AsyncClient::read_fetch_response`] verbatim (including the transparent deliver-path
     /// decompression). The async port of the sync client's `read_stream_fetch_response`.
     async fn read_stream_fetch_response(&mut self, limit: usize) -> Result<Fetch, ClientError> {
+        // From here on, a read-ahead's response can be interrupted like any other reply.
+        self.owed = Owed::Reply;
         self.read_fetch_response(limit).await
     }
 
@@ -1738,12 +1724,7 @@ impl AsyncClient {
             },
             &mut body,
         );
-        self.send(FrameType::StreamCommit, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::StreamCommit, &body).await
     }
 
     /// Opens the ERGONOMIC batched-default streaming consumer (Tier-S, #550): the high-throughput
@@ -1830,12 +1811,7 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::TxnPrepare, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::TxnPrepare, &body).await
     }
 
     /// COMMITs the prepared half message named by `txn`: the broker appends the buffered payload to the
@@ -1854,16 +1830,12 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::TxnCommit, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::PubAck, body) => {
-                let ack = decode_pub_ack(&body)
-                    .map_err(|_| ClientError::BadResponse("txn-commit reply was not an offset"))?;
-                Ok(ack.offset)
-            }
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_offset(
+            FrameType::TxnCommit,
+            &body,
+            "txn-commit reply was not an offset",
+        )
+        .await
     }
 
     /// ROLLs BACK the prepared half message named by `txn`: the broker discards the buffered payload (it
@@ -1882,12 +1854,7 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::TxnRollback, &body).await?;
-        match self.read_frame().await? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::TxnRollback, &body).await
     }
 
     /// Opens a COALESCING fire-and-forget producer over this client: a handle that BUFFERS `Pub` frames
@@ -1916,27 +1883,129 @@ impl AsyncClient {
         TxnId::new(format!("{seed}#{seq}").into_bytes())
     }
 
-    /// Sends one framed request (length prefix, type, body). The async port of the sync client's `send`:
-    /// `encode_frame` then `write_all(...).await`.
+    /// Claims the connection for one request. Every request does this before its first byte is sent, and
+    /// the claim is released (`owed = Owed::Nothing`) only once its whole reply has been read and
+    /// understood. So a request that stops anywhere in between keeps the claim, and the next one is
+    /// refused here instead of reading a reply that is not its own. A dropped future needs no handling of
+    /// its own: it never reaches the release. The async port of the sync client's `begin_request`.
+    async fn begin_request(&mut self) -> Result<(), ClientError> {
+        if let Owed::ReadAhead(limit) = self.owed {
+            // A streaming consumer was dropped with a read-ahead still in flight. Its records were never
+            // handed out and nothing past them was committed, so discarding them loses nothing.
+            if let Err(e) = self.read_stream_fetch_response(limit).await {
+                if self.is_closed() {
+                    return Err(e);
+                }
+            }
+        }
+        if self.is_closed() {
+            return Err(ClientError::Closed);
+        }
+        self.owed = Owed::Reply;
+        Ok(())
+    }
+
+    /// Sends one request and interprets its one-frame reply: the path every request/reply verb shares.
+    /// `parse` handles the replies the verb expects, and the broker's `Err` reply is handled here. The
+    /// claim is released only for a reply that made sense, a refusal included: a reply of the wrong type
+    /// or shape means the two sides no longer agree on what is being answered, so it closes the client.
+    /// The async port of the sync client's `call`.
+    async fn call<T>(
+        &mut self,
+        request: FrameType,
+        body: &[u8],
+        parse: impl FnOnce(FrameType, &[u8]) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        self.send(request, body).await?;
+        let (ty, body) = self.read_reply().await?;
+        let reply = match ty {
+            FrameType::Err => Err(ClientError::Server(ServerError::from_wire(&body))),
+            _ => parse(ty, &body),
+        };
+        if matches!(
+            reply,
+            Ok(_) | Err(ClientError::Server(_) | ClientError::NotLeader { .. })
+        ) {
+            self.owed = Owed::Nothing;
+        }
+        reply
+    }
+
+    /// [`AsyncClient::call`] for a verb whose reply is a body-less `Ok`.
+    async fn call_ok(&mut self, request: FrameType, body: &[u8]) -> Result<(), ClientError> {
+        self.call(request, body, |ty, _| match ty {
+            FrameType::Ok => Ok(()),
+            other => Err(ClientError::Unexpected(other)),
+        })
+        .await
+    }
+
+    /// [`AsyncClient::call`] for a verb that is answered like a produce, with an offset.
+    async fn call_offset(
+        &mut self,
+        request: FrameType,
+        body: &[u8],
+        malformed: &'static str,
+    ) -> Result<u64, ClientError> {
+        self.call(request, body, |ty, body| match ty {
+            // A duplicate is stored already, at the offset in the reply.
+            FrameType::PubAck | FrameType::PubAckDuplicate => decode_pub_ack(body)
+                .map(|ack| ack.offset)
+                .map_err(|_| ClientError::BadResponse(malformed)),
+            FrameType::NotLeader => Err(not_leader_error(body)),
+            other => Err(ClientError::Unexpected(other)),
+        })
+        .await
+    }
+
+    /// [`AsyncClient::call`] for a settlement (ack / nack / term / progress), whose reply is an
+    /// `AckStatus` (#179) carrying exactly one status byte. `status` interprets it, or returns `None` for
+    /// a value the verb does not know.
+    async fn call_settle<T>(
+        &mut self,
+        settlement: &AckBody,
+        malformed: &'static str,
+        status: impl FnOnce(u8) -> Option<T>,
+    ) -> Result<T, ClientError> {
+        let mut body = Vec::new();
+        encode_ack(settlement, &mut body);
+        self.call(FrameType::Ack, &body, |ty, body| match (ty, body) {
+            (FrameType::AckStatus, &[byte]) => {
+                status(byte).ok_or(ClientError::BadResponse(malformed))
+            }
+            (FrameType::AckStatus, _) => Err(ClientError::BadResponse(malformed)),
+            (other, _) => Err(ClientError::Unexpected(other)),
+        })
+        .await
+    }
+
+    /// Writes one request frame. The caller reads the reply and releases the claim. The async port of the
+    /// sync client's `send`.
     async fn send(&mut self, frame_type: FrameType, body: &[u8]) -> Result<(), ClientError> {
         let mut frame = Vec::new();
         encode_frame(frame_type, body, &mut frame).map_err(ClientError::Frame)?;
+        self.begin_request().await?;
         self.stream.write_all(&frame).await?;
         Ok(())
     }
 
-    /// Reads one complete frame, buffering leftover bytes for the next call. The async port of the sync
-    /// client's `read_frame`.
-    async fn read_frame(&mut self) -> Result<(FrameType, Vec<u8>), ClientError> {
-        read_frame_from(&mut self.stream, &mut self.buf).await
+    /// Reads the next reply, skipping any [`is_notice`] frame, and buffers leftover bytes for the next
+    /// call. The async port of the sync client's `read_reply`.
+    async fn read_reply(&mut self) -> Result<(FrameType, Vec<u8>), ClientError> {
+        loop {
+            let (ty, body) = read_frame_from(&mut self.stream, &mut self.buf).await?;
+            if !is_notice(ty) {
+                return Ok((ty, body));
+            }
+        }
     }
 
     /// Buffers bytes from the socket until at least one complete frame sits at the front of
-    /// `self.buf`, WITHOUT consuming it. The borrowing counterpart to [`AsyncClient::read_frame`]
+    /// `self.buf`, WITHOUT consuming it. The borrowing counterpart to [`read_frame_from`]
     /// (#818): the delivery fan-in ([`AsyncClient::read_fetch_response`]) decodes each
     /// `Deliver` / `DeliverBatch` body directly out of `self.buf` and copies each surviving payload
     /// exactly once into its `Message`, then drains — avoiding the throwaway owned `Vec` (a heap alloc
-    /// plus a full-body memcpy, a whole-batch copy for `DeliverBatch`) that `read_frame` materializes
+    /// plus a full-body memcpy, a whole-batch copy for `DeliverBatch`) that `read_frame_from` materializes
     /// per frame. The decoded `Message`s handed to the caller are byte-for-byte identical either way.
     /// The async port of the sync client's `fill_frame`, with the read awaited.
     ///
@@ -2017,7 +2086,10 @@ impl AsyncFireForgetProducer<'_> {
         if self.wire.is_empty() {
             return Ok(());
         }
+        self.client.begin_request().await?;
         self.client.stream.write_all(&self.wire).await?;
+        // No reply is owed for a fire-and-forget publish.
+        self.client.owed = Owed::Nothing;
         self.wire.clear();
         Ok(())
     }
@@ -2045,8 +2117,10 @@ impl AsyncFireForgetProducer<'_> {
 ///
 /// # Errors and connection state
 ///
-/// An IO error, a server error (e.g. the group is not streaming), or an unexpected frame leaves the
-/// connection state undefined: drop the underlying [`AsyncClient`]. A verbatim port of the sync
+/// An error affects the underlying [`AsyncClient`] exactly as it does for [`AsyncClient::fetch_batch`]: a
+/// server error (e.g. the group is not streaming) leaves it usable, an interrupted or cancelled call
+/// closes it. Dropping the handle without [`AsyncStreamingConsumer::finish`] is safe too: the next
+/// request on the [`AsyncClient`] discards a read-ahead that is still in flight. A verbatim port of the sync
 /// `StreamingConsumer`'s FIFO discipline — the single-connection commit-on-a-clean-wire rule (drain any
 /// outstanding prefetch into the stash before a `StreamCommit`) holds identically, since the wire
 /// contract is unchanged and only the IO awaits.
@@ -2101,8 +2175,8 @@ impl AsyncStreamingConsumer<'_> {
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error (the group is not streaming, or Tier-S
-    /// was not negotiated), or a malformed/over-cap response. On error the connection state is undefined;
-    /// drop the [`AsyncClient`].
+    /// was not negotiated), or a malformed/over-cap response. An interrupted or cancelled call closes the
+    /// [`AsyncClient`].
     pub async fn next_batch(&mut self) -> Result<StreamBatch, ClientError> {
         let start = self.next_offset;
         // Read this window, in priority order: (1) a window a precise `commit_now` already drained and
@@ -2123,7 +2197,7 @@ impl AsyncStreamingConsumer<'_> {
 
         // Periodic cumulative commit FIRST, before any read-ahead is in flight. A `StreamCommit` is a
         // request/REPLY round-trip on this single FIFO connection: committing while a pipelined prefetch
-        // response sat unread would make the commit's `read_frame` consume the prefetch's delivery instead
+        // response sat unread would make the commit consume the prefetch's delivery instead
         // of the commit's `Ok`. Doing the commit on a CLEAN wire (no prefetch outstanding — the slot was
         // `take`n above) keeps the FIFO unambiguous. An empty window does not tick the cadence (no new
         // ground) but still flushes any pending progress so a drained stream durably checkpoints.
@@ -2150,6 +2224,7 @@ impl AsyncStreamingConsumer<'_> {
                     None,
                 )
                 .await?;
+            self.client.owed = Owed::ReadAhead(limit);
             self.prefetch = Some(limit);
         }
 
@@ -2171,7 +2246,7 @@ impl AsyncStreamingConsumer<'_> {
     /// the offset is outside the retained window), or a frame or connection error.
     pub async fn commit_now(&mut self) -> Result<(), ClientError> {
         // A `StreamCommit` is a request/reply round-trip on this single FIFO connection, so it cannot run
-        // with a read-ahead response unread (the commit's `read_frame` would consume the prefetched
+        // with a read-ahead response unread (the commit would consume the prefetched
         // delivery). DRAIN any outstanding prefetch into the stash first, clearing the wire WITHOUT losing
         // the records: the next `next_batch` returns the stash. The prefetched window is NOT part of
         // `[committed, next_offset)` (the caller has not been handed it), so committing up to `next_offset`
@@ -2191,9 +2266,8 @@ impl AsyncStreamingConsumer<'_> {
     }
 
     /// Drains any outstanding read-ahead response and COMMITS the consumer's cursor, returning the final
-    /// committed offset (exclusive). Call this before dropping the handle so a pending periodic commit is
-    /// flushed and a pipelined prefetch is not left half-read on the wire. The async port of the sync
-    /// `StreamingConsumer::finish`. After this the connection is clean for the next request.
+    /// committed offset (exclusive). Call this instead of dropping the handle, so that a pending periodic
+    /// commit is not lost. The async port of the sync `StreamingConsumer::finish`.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or a malformed response while draining

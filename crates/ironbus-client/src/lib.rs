@@ -98,6 +98,7 @@ pub mod tls;
 #[cfg(feature = "tls")]
 pub use tls::{TlsClientConfig, TlsClientError};
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -156,7 +157,8 @@ pub enum ClientError {
     /// carried here. The broker side is consistent (the half message is gone); this surfaces the local
     /// failure to the caller after the clean rollback.
     LocalTransaction(String),
-    /// The connection closed before a complete response arrived.
+    /// This client is closed: the broker closed the connection before a complete response arrived, or an
+    /// EARLIER request on it was interrupted (see [`Client`], "After an error"). Connect again.
     Closed,
     /// A [`Client::request`] / [`Client::request_many`] (#764, V2-M4-I5) reached its deadline before
     /// the first reply (or, for scatter-gather, the requested count) arrived. Carries how many
@@ -249,7 +251,9 @@ impl core::fmt::Display for ClientError {
                     "local transaction failed (half message rolled back): {m}"
                 )
             }
-            ClientError::Closed => write!(f, "connection closed mid-response"),
+            ClientError::Closed => {
+                write!(f, "connection closed, or an earlier request on it was interrupted")
+            }
             ClientError::RequestTimeout { received } => write!(
                 f,
                 "request/reply timed out ({received} correlated repl{} received before the deadline)",
@@ -819,8 +823,8 @@ pub enum ConfirmOutcome {
     DeadLettered,
     /// The CLIENT-side wait elapsed before any terminal `ProduceConfirm` arrived (distinct from the
     /// BROKER-side `TimedOut`: this is the local deadline the caller passed expiring). The record is
-    /// durable; the caller may keep using the connection and a later confirmation, if any, will arrive
-    /// on a subsequent pass. Carries the durable offset so the caller can correlate or re-await.
+    /// durable. The client stays usable, unless the broker had stopped answering altogether: then it is
+    /// closed (see [`Client::is_closed`]).
     LocalTimeout,
     /// The broker sent a confirmation `status` byte this client build does not recognize (a forward-
     /// compatible future status). The record is durable; the specific consumer-side outcome is unknown
@@ -920,11 +924,12 @@ struct StreamFlow {
 fn drain_stream_replies(
     stream: &mut impl Read,
     buf: &mut Vec<u8>,
+    notices: &mut Notices,
     flow: &std::sync::Mutex<StreamFlow>,
     room: &std::sync::Condvar,
 ) -> Result<(), ClientError> {
     let outcome: Result<(), ClientError> = loop {
-        let (ty, body) = match read_frame_from(stream, buf) {
+        let (ty, body) = match read_reply_from(stream, buf, notices) {
             Ok(f) => f,
             Err(e) => break Err(e),
         };
@@ -1147,9 +1152,30 @@ fn classify_pub_reply(ty: FrameType, body: &[u8]) -> Result<PubReply, ClientErro
     }
 }
 
-/// Reads one whole frame from `stream`, buffering partial bytes in `buf`. The free-function
-/// form of [`Client::read_frame`] so [`Client::produce_stream`]'s reader thread can drain a
-/// cloned read half with its own buffer (#458).
+/// Accepts the reply to a `Ping`.
+fn expect_pong(ty: FrameType, _body: &[u8]) -> Result<(), ClientError> {
+    match ty {
+        FrameType::Pong => Ok(()),
+        other => Err(ClientError::Unexpected(other)),
+    }
+}
+
+/// Reads frames from `stream` until one is a reply, setting [`Notices`] aside. A free function so that
+/// [`Client::produce_stream`]'s reader thread can drain a cloned read half with its own buffer (#458).
+fn read_reply_from(
+    stream: &mut impl Read,
+    buf: &mut Vec<u8>,
+    notices: &mut Notices,
+) -> Result<(FrameType, Vec<u8>), ClientError> {
+    loop {
+        let (ty, body) = read_frame_from(stream, buf)?;
+        if !notices.set_aside(ty, &body)? {
+            return Ok((ty, body));
+        }
+    }
+}
+
+/// Reads one whole frame from `stream`, buffering partial bytes in `buf`.
 fn read_frame_from(
     stream: &mut impl Read,
     buf: &mut Vec<u8>,
@@ -1264,10 +1290,89 @@ impl TxnDecision {
     }
 }
 
-/// A connected IronBus client over one TCP connection.
-// Each bool records a DISTINCT server-CONFIRMED wire capability for this connection (gap-marker /
-// streaming / deliver-batch / streams), each set from its `Info` echo bit — protocol negotiation
-// state, not internal flags a bitfield could replace.
+/// The most entries [`Notices`] keeps of each kind, so a caller that never asks for them cannot make the
+/// client grow without bound.
+const MAX_NOTICES: usize = 1024;
+
+/// How long answers to transaction checks are held back to go out together. The broker hangs up on a client
+/// it has not heard from for 30 seconds, so a slow callback must not hold back the answers before it.
+const TXN_ANSWER_DELAY: Duration = Duration::from_millis(100);
+
+/// What the broker still owes this connection, which decides whether another request may be sent on it.
+///
+/// Replies carry no request id: the broker answers in order, so the next reply belongs to the oldest
+/// unanswered request. If a request stops before its whole reply has been read (a timeout, a reply that
+/// makes no sense), that reply is still on its way, and the next request would take it for its own: a
+/// produce would report the PREVIOUS message as stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owed {
+    /// Nothing: every request so far has had its whole reply read.
+    Nothing,
+    /// The reply to a [`StreamingConsumer`] read-ahead, and the frame limit that reading it must honor.
+    /// The caller never made this request, so if the consumer is dropped the next one discards the reply.
+    ReadAhead(usize),
+    /// The reply to a request in progress. Seen when another request STARTS, it means the earlier one
+    /// was interrupted.
+    Reply,
+}
+
+/// The frames the broker sends on its own initiative, set aside until the caller asks for them.
+///
+/// The broker writes them after a reply, on whichever request happens to come next, so any request can
+/// meet one. They answer nothing, and must never be counted as a reply.
+#[derive(Debug, Default)]
+struct Notices {
+    /// Level-2 `ProduceConfirm`s (#497), oldest first, for a later [`Client::produce_confirmed`] whose
+    /// produce resolves to the same offset.
+    confirms: VecDeque<(u64, ConfirmOutcome)>,
+    /// The ids of the transactions the broker asked about (`TxnCheck`, #640), oldest first and without
+    /// repeats, for the next [`Client::run_transaction_listener`].
+    txn_checks: VecDeque<Vec<u8>>,
+}
+
+impl Notices {
+    /// Sets the frame aside if it is a notice, and says whether it was one.
+    fn set_aside(&mut self, ty: FrameType, body: &[u8]) -> Result<bool, ClientError> {
+        match ty {
+            FrameType::ProduceConfirm => {
+                let confirm = decode_produce_confirm(body).map_err(|_| {
+                    ClientError::BadResponse("produce-confirm body was not nine bytes")
+                })?;
+                if self.confirms.len() == MAX_NOTICES {
+                    self.confirms.pop_front();
+                }
+                self.confirms
+                    .push_back((confirm.offset, confirm_outcome(confirm.status)));
+                Ok(true)
+            }
+            FrameType::TxnCheck => {
+                let check = decode_txn_resolve(body)
+                    .map_err(|_| ClientError::BadResponse("malformed txn-check body"))?;
+                // The broker asks again about one that does not fit, but only a few times before it rolls the
+                // transaction back.
+                if self.txn_checks.len() < MAX_NOTICES
+                    && !self.txn_checks.iter().any(|id| id == check.txn_id)
+                {
+                    self.txn_checks.push_back(check.txn_id.to_vec());
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Drops a set-aside question about a transaction the producer has since resolved itself.
+    fn forget_txn(&mut self, txn_id: &[u8]) {
+        self.txn_checks.retain(|id| id != txn_id);
+    }
+
+    /// Removes and returns the confirmation for `offset`, if it has arrived.
+    fn take_confirm(&mut self, offset: u64) -> Option<ConfirmOutcome> {
+        let at = self.confirms.iter().position(|&(o, _)| o == offset)?;
+        self.confirms.remove(at).map(|(_, outcome)| outcome)
+    }
+}
+
 /// The client's per-connection byte stream: plaintext TCP, or — behind `--features tls` (#957) — a
 /// rustls-terminated TCP carrying a completed TLS 1.3 session. `Read`/`Write` flow through the
 /// (possibly TLS) layer; the lifecycle shims (`try_clone`, `shutdown`) reach the underlying socket.
@@ -1381,11 +1486,33 @@ impl Write for Wire {
     }
 }
 
+/// A connected IronBus client over one connection: plaintext TCP, or TLS 1.3 with the `tls` feature.
+///
+/// # After an error
+///
+/// Replies carry no request id: the broker answers in order, one reply per request. A request that does
+/// not get its whole reply (a timeout, a lost connection, a reply this client cannot read) therefore
+/// CLOSES the client. Its reply may still be on the way, and the next request would take it for its own:
+/// a produce could report the previous message as stored. Every later call returns
+/// [`ClientError::Closed`], and [`Client::is_closed`] tells without making one. Connect again to
+/// continue. The interrupted request itself may or may not have taken effect on the broker.
+///
+/// Everything else leaves the client usable: a complete reply that says no ([`ClientError::Server`],
+/// [`ClientError::NotLeader`]), a delivery that arrived whole but would not decompress
+/// ([`ClientError::Decompress`]), and an error raised before anything was sent (an over-large field, a
+/// capability that was not negotiated).
+// Each bool records a DISTINCT server-CONFIRMED wire capability for this connection (gap-marker /
+// streaming / deliver-batch / streams), each set from its `Info` echo bit: protocol negotiation
+// state, not internal flags a bitfield could replace.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 pub struct Client {
     stream: Wire,
     buf: Vec<u8>,
+    /// What the broker still owes this connection. See [`Client::begin_request`].
+    owed: Owed,
+    /// Frames the broker sent on its own initiative, set aside until asked for.
+    notices: Notices,
     /// The per-consumer MESSAGE credit NEGOTIATED for this connection (#292), learned from the
     /// server's `Info` body at handshake: the server has already clamped this client's `Connect`
     /// request to its cap (or substituted its default). `None` if the server did not advertise (an
@@ -1428,13 +1555,6 @@ pub struct Client {
     /// echoed in `Info`, or `None` if the server did not echo one (an old server, or it defaulted to
     /// Tier-W). A subscription that does not pick its own tier consumes at this default server-side.
     negotiated_default_tier: Option<ConsumeTier>,
-    /// Level-2 `ProduceConfirm`s (#497) that arrived for an offset OTHER than the one a
-    /// [`Client::produce_confirmed`] call was awaiting, cached so a later call for that offset returns
-    /// without re-waiting. Bounded in practice by the number of in-flight L2 produces a single
-    /// half-duplex producer can have outstanding (it awaits each before issuing the next), so this
-    /// stays tiny; entries are removed on the matching call. Empty for any connection that never uses
-    /// `produce_confirmed`.
-    confirm_cache: Vec<(u64, ConfirmOutcome)>,
     /// A per-connection monotonic counter used to mint a UNIQUE [`TxnId`] for each [`Client::prepare`]
     /// (#640, V2-M8). Combined with the connection's local socket address (a per-connection seed) it
     /// yields a transaction id unique across this producer's transactions; the producer may also supply
@@ -1486,6 +1606,8 @@ impl Client {
         let mut client = Client {
             stream,
             buf: Vec::new(),
+            owed: Owed::Nothing,
+            notices: Notices::default(),
             negotiated_credit: None,
             negotiated_credit_bytes: None,
             gap_marker_enabled: false,
@@ -1494,7 +1616,6 @@ impl Client {
             streams_enabled: false,
             ephemeral_groups_enabled: false,
             negotiated_default_tier: None,
-            confirm_cache: Vec::new(),
             next_txn_seq: 0,
             inbox_bound: false,
         };
@@ -1566,39 +1687,44 @@ impl Client {
             }
             append_connect_auth(&mut connect_body, cred).map_err(ClientError::Body)?;
         }
-        client.send(FrameType::Connect, &connect_body)?;
-        match client.read_frame()? {
-            (FrameType::Info, body) => {
-                // Parse the (possibly empty) Info body. An EMPTY/old-server Info decodes to no
-                // advertisement, leaving the negotiated credit `None`, so the client keeps its local
-                // credit (backward-compat in the server->client direction). A malformed Info body is a
-                // typed error, never a panic.
-                let info = decode_info(&body).map_err(ClientError::Body)?;
-                client.negotiated_credit = info.credit.map(|c| c.negotiated);
-                client.negotiated_credit_bytes = info.credit_bytes.map(|c| c.negotiated);
-                // The gap-marker capability is active only when the server CONFIRMED it (it does so
-                // only when the client advertised it), so an old server's empty Info leaves it off.
-                client.gap_marker_enabled = info.gap_marker;
-                // The streaming tier is active only when the server CONFIRMED it (it does so only when
-                // the client advertised it understands streaming), so an old server's empty Info leaves
-                // it off and the connection stays Tier-W (#543). The echoed default tier is adopted as
-                // the connection default a tier-less subscription consumes at.
-                client.streaming_enabled = info.streaming;
-                client.negotiated_default_tier = info.default_tier.map(ConsumeTier::from_u8);
-                // The DeliverBatch frame is active only when the server CONFIRMED it (it does so only
-                // when the client advertised it understands the frame), so an old server's empty Info
-                // leaves it off and every delivery is a per-record `Deliver` (#541).
-                client.deliver_batch_enabled = info.deliver_batch;
-                // The stream-addressed verbs are active only when the server CONFIRMED them (it does so
-                // only when the client advertised it understands them), so an old server's empty Info
-                // leaves it off and the client uses only the default-stream verbs (#588).
-                client.streams_enabled = info.streams;
-                client.ephemeral_groups_enabled = info.ephemeral_groups;
-                Ok(client)
-            }
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        // Parse the (possibly empty) Info body. An EMPTY/old-server Info decodes to no advertisement,
+        // leaving the negotiated credit `None`, so the client keeps its local credit (backward-compat in
+        // the server->client direction). A malformed Info body is a typed error, never a panic.
+        let info = client.call(FrameType::Connect, &connect_body, |ty, body| match ty {
+            FrameType::Info => decode_info(body).map_err(ClientError::Body),
+            other => Err(ClientError::Unexpected(other)),
+        })?;
+        client.negotiated_credit = info.credit.map(|c| c.negotiated);
+        client.negotiated_credit_bytes = info.credit_bytes.map(|c| c.negotiated);
+        // The gap-marker capability is active only when the server CONFIRMED it (it does so only when the
+        // client advertised it), so an old server's empty Info leaves it off.
+        client.gap_marker_enabled = info.gap_marker;
+        // The streaming tier is active only when the server CONFIRMED it (it does so only when the client
+        // advertised it understands streaming), so an old server's empty Info leaves it off and the
+        // connection stays Tier-W (#543). The echoed default tier is adopted as the connection default a
+        // tier-less subscription consumes at.
+        client.streaming_enabled = info.streaming;
+        client.negotiated_default_tier = info.default_tier.map(ConsumeTier::from_u8);
+        // The DeliverBatch frame is active only when the server CONFIRMED it (it does so only when the
+        // client advertised it understands the frame), so an old server's empty Info leaves it off and
+        // every delivery is a per-record `Deliver` (#541).
+        client.deliver_batch_enabled = info.deliver_batch;
+        // The stream-addressed verbs are active only when the server CONFIRMED them (it does so only when
+        // the client advertised it understands them), so an old server's empty Info leaves it off and the
+        // client uses only the default-stream verbs (#588).
+        client.streams_enabled = info.streams;
+        client.ephemeral_groups_enabled = info.ephemeral_groups;
+        Ok(client)
+    }
+
+    /// Whether this client is closed, because a request on it was interrupted: every further call returns
+    /// [`ClientError::Closed`], so connect again. See "After an error" on [`Client`].
+    ///
+    /// This reads the client's own state and does not probe the socket: a broker that has gone away is
+    /// noticed by the next request, not here.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.owed == Owed::Reply
     }
 
     /// The per-consumer MESSAGE credit NEGOTIATED for this connection (#292), or `None` if the server
@@ -1808,11 +1934,10 @@ impl Client {
             ..*message
         };
         encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-        self.send(FrameType::Pub, &body)?;
-        match self.read_frame()? {
+        self.call(FrameType::Pub, &body, |ty, body| match ty {
             // A fresh produce: a PubAck whose body is the 8-byte assigned offset.
-            (FrameType::PubAck, body) => {
-                let ack = decode_pub_ack(&body).map_err(|_| {
+            FrameType::PubAck => {
+                let ack = decode_pub_ack(body).map_err(|_| {
                     ClientError::BadResponse("produce reply was not an eight-byte offset")
                 })?;
                 Ok(ProduceAck {
@@ -1822,8 +1947,8 @@ impl Client {
             }
             // A dedup hit (#33): a PubAckDuplicate whose body is the 8-byte ORIGINAL offset. The
             // frame type ALONE signals duplicate = true; the frozen PubAck body is untouched.
-            (FrameType::PubAckDuplicate, body) => {
-                let ack = decode_pub_ack(&body).map_err(|_| {
+            FrameType::PubAckDuplicate => {
+                let ack = decode_pub_ack(body).map_err(|_| {
                     ClientError::BadResponse("dedup-hit reply was not an eight-byte offset")
                 })?;
                 Ok(ProduceAck {
@@ -1831,13 +1956,12 @@ impl Client {
                     duplicate: true,
                 })
             }
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
             // A cluster NotLeader redirect (#735): this node is not the leader, so the produce did NOT
             // land here. Surface the typed `NotLeader` error (with the leader hint) so the caller can
             // reconnect/retry to the leader; the connection stays usable. `produce_to_leader` automates it.
-            (FrameType::NotLeader, body) => Err(not_leader_error(&body)),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+            FrameType::NotLeader => Err(not_leader_error(body)),
+            other => Err(ClientError::Unexpected(other)),
+        })
     }
 
     /// Produces a message at an EXPLICIT per-publish produce ACK LEVEL (#494, #496, part of the
@@ -1930,14 +2054,14 @@ impl Client {
     /// `Ping`s while it waits: each round sends a `Ping` and reads the frames the broker returns
     /// (`Pong` plus any ready `ProduceConfirm`s for this connection), until the matching confirm
     /// arrives or `timeout` elapses. A confirm for a DIFFERENT offset (an earlier L2 publish on the
-    /// same connection) is matched and CACHED so a later `produce_confirmed` for that offset returns it
+    /// same connection) is SET ASIDE so a later `produce_confirmed` for that offset returns it
     /// without re-waiting. The poll keeps the await fully within the existing wire/threading contract:
     /// no out-of-band push, no second socket, no new race.
     ///
     /// Returns a [`ProduceConfirmation`] carrying the durable `offset` and the terminal
     /// [`ConfirmOutcome`] (`Consumed` / `TimedOut` / `DeadLettered` / `LocalTimeout` / `Unknown`). A
     /// `LocalTimeout` means the local deadline elapsed first; the record is durable regardless, and the
-    /// connection stays usable.
+    /// client stays usable unless the broker had also stopped answering (see [`Client::is_closed`]).
     ///
     /// This is ADDITIVE and SEPARATE from [`Client::produce_with_ack_level`]: that method records the
     /// Level-2 intent on the wire but returns at the durability ack (it does NOT await the consumer-ack
@@ -1959,91 +2083,91 @@ impl Client {
             ..*message
         };
         let offset = self.produce(&leveled)?;
-        // A confirm for THIS offset may already be cached from an earlier round (a prior
-        // `produce_confirmed` drained it while waiting on a different offset). Serve it without waiting.
-        if let Some(outcome) = self.take_cached_confirm(offset) {
-            return Ok(ProduceConfirmation { offset, outcome });
-        }
-        // Step 2 — the consumed ack. Poll for the matching `ProduceConfirm` within the deadline,
-        // driving broker passes with Pings.
+        // Step 2, the consumed ack: poll for the matching `ProduceConfirm` within the deadline, driving
+        // broker passes with Pings.
         let outcome = self.await_produce_confirm(offset, timeout)?;
         Ok(ProduceConfirmation { offset, outcome })
     }
 
     /// Awaits the `ProduceConfirm` for `offset` up to `timeout` (#497), driving broker passes with
     /// `Ping`s (see [`Client::produce_confirmed`]). Returns the terminal [`ConfirmOutcome`], or
-    /// `LocalTimeout` if the deadline elapses first. A `ProduceConfirm` for a DIFFERENT offset is
-    /// cached for a later `produce_confirmed`. A read that times out (the connection read timeout) is
-    /// treated as "no confirm this round" while the deadline has not passed.
+    /// `LocalTimeout` if the deadline elapses first.
     fn await_produce_confirm(
         &mut self,
         offset: u64,
         timeout: Duration,
     ) -> Result<ConfirmOutcome, ClientError> {
         let deadline = std::time::Instant::now() + timeout;
+        let mut time_left = true;
         loop {
-            // Drive a broker pass: a Ping makes the connection do a `process` pass, which flushes any
-            // ready ProduceConfirms for this connection alongside the Pong.
-            self.send(FrameType::Ping, &[])?;
-            // Read frames until this round yields the Pong boundary (every ready confirm precedes or
-            // accompanies it in the same flush), the matching confirm arrives, or the read times out.
-            loop {
-                match self.read_frame_or_timeout()? {
-                    Some((FrameType::ProduceConfirm, body)) => {
-                        let confirm = decode_produce_confirm(&body).map_err(|_| {
-                            ClientError::BadResponse("produce-confirm body was not nine bytes")
-                        })?;
-                        let outcome = confirm_outcome(confirm.status);
-                        if confirm.offset == offset {
-                            return Ok(outcome);
-                        }
-                        // A confirm for an earlier L2 publish on this connection: cache it so a later
-                        // `produce_confirmed` for that offset returns without re-waiting.
-                        self.confirm_cache.push((confirm.offset, outcome));
-                    }
-                    // Two round-ending cases, same action (stop reading, re-check the deadline,
-                    // re-Ping): `None` is a read timeout with no frame, and `Pong` is this round's
-                    // flush boundary (every ready confirm precedes or accompanies it in the same flush).
-                    None | Some((FrameType::Pong, _)) => break,
-                    // An Err for a Ping is not expected; surface it. Any other frame (e.g. a stray
-                    // Deliver on a mixed producer/consumer connection) is not what this wait is for.
-                    Some((FrameType::Err, body)) => {
-                        return Err(ClientError::Server(ServerError::from_wire(&body)))
-                    }
-                    Some((other, _)) => return Err(ClientError::Unexpected(other)),
-                }
+            // It may be here before the first round: an earlier request can have met it.
+            if let Some(outcome) = self.notices.take_confirm(offset) {
+                return Ok(outcome);
             }
-            if std::time::Instant::now() >= deadline {
+            if !time_left {
                 return Ok(ConfirmOutcome::LocalTimeout);
             }
+            time_left = self.collect_notices(deadline)? && std::time::Instant::now() < deadline;
         }
     }
 
-    /// Reads one frame, returning `Ok(None)` if the connection read TIMED OUT (the OS read timeout
-    /// elapsed) rather than propagating it as an error (#497): the confirm-await poll treats a timed-out
-    /// read as "no confirm yet this round". A genuine close or malformed frame still errors.
-    fn read_frame_or_timeout(&mut self) -> Result<Option<(FrameType, Vec<u8>)>, ClientError> {
-        match self.read_frame() {
-            Ok(frame) => Ok(Some(frame)),
-            // A read timeout surfaces as a `WouldBlock`/`TimedOut` IO error on a blocking socket with a
-            // read timeout set; that is "no data yet", not a fatal error, during the bounded poll.
-            Err(ClientError::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                Ok(None)
+    /// Gives the broker one chance to send this connection its [`Notices`]: it writes them only while it
+    /// is answering the connection, right after the reply, so this is a `Ping` that also sets aside what
+    /// came with the `Pong`.
+    ///
+    /// Returns `false` if the `Pong` is still missing at `deadline`; the client is then closed, since that
+    /// `Pong` could still arrive.
+    fn collect_notices(&mut self, deadline: std::time::Instant) -> Result<bool, ClientError> {
+        self.send(FrameType::Ping, &[])?;
+        let Some((ty, body)) = self.read_reply_by(deadline)? else {
+            return Ok(false);
+        };
+        self.set_aside_buffered()?;
+        self.finish_call(ty, &body, expect_pong)?;
+        Ok(true)
+    }
+
+    /// [`Client::read_reply`], except that a read timeout is not an error before `deadline`: the broker may
+    /// only be busy, so this keeps waiting for the SAME reply. `None` if it is still missing at `deadline`.
+    fn read_reply_by(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Result<Option<(FrameType, Vec<u8>)>, ClientError> {
+        loop {
+            match self.read_reply() {
+                Ok(reply) => return Ok(Some(reply)),
+                Err(ClientError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
         }
     }
 
-    /// Removes and returns a cached `ProduceConfirm` outcome for `offset` if one arrived on an earlier
-    /// round (#497), else `None`.
-    fn take_cached_confirm(&mut self, offset: u64) -> Option<ConfirmOutcome> {
-        let pos = self.confirm_cache.iter().position(|&(o, _)| o == offset)?;
-        Some(self.confirm_cache.swap_remove(pos).1)
+    /// Sets aside the notices that came with the last reply. The broker flushes them together with it, so
+    /// they are usually buffered already. Any that are not are met by the next read.
+    fn set_aside_buffered(&mut self) -> Result<(), ClientError> {
+        while let Ok(FrameDecode::Frame {
+            type_tag,
+            body,
+            consumed,
+        }) = decode_frame(&self.buf)
+        {
+            match FrameType::from_u8(type_tag) {
+                Some(ty) if self.notices.set_aside(ty, body)? => {
+                    self.buf.drain(..consumed);
+                }
+                _ => break,
+            }
+        }
+        Ok(())
     }
 
     /// Produces a WINDOW of messages PIPELINED (#450): every `Pub` frame is written before any
@@ -2063,8 +2187,7 @@ impl Client {
     /// per message is the contract, so the connection stays usable for the next call, the same
     /// discipline as the decompress drain) and the FIRST error returns; offsets acked before or
     /// after the failing slot in the same window are durable on the broker but not returned. An
-    /// IO error or an unexpected frame type aborts immediately: the stream itself is broken and
-    /// the connection should be dropped.
+    /// IO error or an unexpected frame type aborts immediately and closes the client.
     ///
     /// An empty window returns an empty vec without touching the wire.
     ///
@@ -2075,6 +2198,9 @@ impl Client {
         &mut self,
         messages: &[PubBody<'_>],
     ) -> Result<Vec<ProduceAck>, ClientError> {
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
         // Phase 1: encode the WHOLE window into ONE buffer and write it with ONE syscall. This
         // is what puts all N produces in front of the actor's drain loop as one group-commit
         // batch (#450), and the coalesced write keeps the per-message client overhead flat (a
@@ -2091,13 +2217,14 @@ impl Client {
             encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
             encode_frame(FrameType::Pub, &body, &mut wire).map_err(ClientError::Frame)?;
         }
+        self.begin_request()?;
         self.stream.write_all(&wire)?;
         // Phase 2: drain exactly one reply per message, FIFO. A server Err consumes its slot and
         // is remembered; the drain continues so the connection is not desynchronized.
         let mut acks = Vec::with_capacity(messages.len());
         let mut first_err: Option<ClientError> = None;
         for _ in 0..messages.len() {
-            let (ty, body) = self.read_frame()?;
+            let (ty, body) = self.read_reply()?;
             match classify_pub_reply(ty, &body)? {
                 PubReply::Acked(offset) => acks.push(ProduceAck {
                     offset,
@@ -2123,6 +2250,7 @@ impl Client {
                 PubReply::Pong => return Err(ClientError::Unexpected(FrameType::Pong)),
             }
         }
+        self.owed = Owed::Nothing;
         match first_err {
             Some(e) => Err(e),
             None => Ok(acks),
@@ -2147,8 +2275,7 @@ impl Client {
     /// and no protocol change.
     ///
     /// On success the connection is fully reusable (the reader's leftover bytes are restored
-    /// to this client's buffer). On any error the connection state is undefined, exactly like
-    /// an errored `produce_window`: drop the client.
+    /// to this client's buffer). Any error closes the client.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO/encode error, an unexpected frame, or a reply-count
@@ -2163,13 +2290,16 @@ impl Client {
     {
         let window = window.max(1) as u64;
         let mut reader_stream = self.stream.try_clone()?;
+        self.begin_request()?;
         let mut reader_buf = std::mem::take(&mut self.buf);
+        let notices = &mut self.notices;
         let flow = std::sync::Mutex::new(StreamFlow::default());
         let room = std::sync::Condvar::new();
 
         let (writer_result, reader_outcome) = std::thread::scope(|s| {
-            let reader =
-                s.spawn(|| drain_stream_replies(&mut reader_stream, &mut reader_buf, &flow, &room));
+            let reader = s.spawn(|| {
+                drain_stream_replies(&mut reader_stream, &mut reader_buf, notices, &flow, &room)
+            });
 
             let mut body = Vec::new();
             let mut wire: Vec<u8> = Vec::with_capacity(STREAM_FLUSH_BYTES + 1024);
@@ -2219,8 +2349,8 @@ impl Client {
                 Ok(sent)
             })();
             if writer_result.is_err() {
-                // The writer failed mid-stream (encode or write): the connection is undefined,
-                // so unblock a reader parked in read() by shutting the socket's read half.
+                // The writer failed mid-stream (encode or write), which closes the client, so
+                // unblock a reader parked in read() by shutting the socket's read half.
                 let _ = self.stream.shutdown(std::net::Shutdown::Both);
             }
             (writer_result, reader.join())
@@ -2243,6 +2373,7 @@ impl Client {
                 "the produce stream's reply count did not match the messages sent",
             ));
         }
+        self.owed = Owed::Nothing;
         Ok(StreamSummary {
             acked: f.acked,
             duplicates: f.duplicates,
@@ -2279,6 +2410,7 @@ impl Client {
         self.send(FrameType::Pub, &body)?;
         // Fire and forget: do NOT read a reply. The broker sends no PubAck for a fire-and-forget
         // produce (whether it appended it or dropped it under load), so awaiting one would hang.
+        self.owed = Owed::Nothing;
         Ok(())
     }
 
@@ -2414,7 +2546,7 @@ impl Client {
         let mut decompressed_bytes = 0usize;
         loop {
             // Buffer one complete frame, then decode its body by BORROWING it out of `self.buf`
-            // (#818) rather than copying it into a throwaway owned `Vec` as `read_frame` does. Every
+            // (#818) rather than copying it into a throwaway owned `Vec` as `read_frame_from` does. Every
             // byte that survives into a `Message` is copied exactly once, while the borrow is live;
             // the frame is drained only after all surviving copies are made (`self.buf.drain` at the
             // loop bottom / before each terminal return), so the borrow-then-drain ordering holds.
@@ -2433,6 +2565,10 @@ impl Client {
             // rather than pretending it was some known frame.
             let frame_type =
                 FrameType::from_u8(type_tag).ok_or(ClientError::UnknownFrameType(type_tag))?;
+            if self.notices.set_aside(frame_type, body)? {
+                self.buf.drain(..consumed);
+                continue;
+            }
             // The credit check binds every batch frame uniformly (deliveries, advisories, and
             // the post-poison drain); FlowEnd and Err terminate the batch and are exempt.
             if !matches!(frame_type, FrameType::FlowEnd | FrameType::Err) {
@@ -2564,6 +2700,7 @@ impl Client {
                     // Drain the terminating FlowEnd before returning so the connection is left framed
                     // for the next request, exactly as the old `read_frame` (drain-then-return) did.
                     self.buf.drain(..consumed);
+                    self.owed = Owed::Nothing;
                     return match poison {
                         Some(e) => Err(e),
                         None => Ok(Fetch {
@@ -2582,6 +2719,7 @@ impl Client {
                     // since `body` borrows `self.buf`, which the drain then mutates.
                     let err = ServerError::from_wire(body);
                     self.buf.drain(..consumed);
+                    self.owed = Owed::Nothing;
                     return Err(ClientError::Server(err));
                 }
                 other => return Err(ClientError::Unexpected(other)),
@@ -2690,6 +2828,8 @@ impl Client {
     /// [`Client::read_fetch_response`] verbatim. `limit` is the value [`Client::send_stream_fetch`]
     /// returned for the matching request, bounding the frames the server may stream before `FlowEnd`.
     fn read_stream_fetch_response(&mut self, limit: usize) -> Result<Fetch, ClientError> {
+        // From here on, a read-ahead's response can be interrupted like any other reply.
+        self.owed = Owed::Reply;
         self.read_fetch_response(limit)
     }
 
@@ -2790,12 +2930,7 @@ impl Client {
             },
             &mut body,
         );
-        self.send(FrameType::StreamCommit, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::StreamCommit, &body)
     }
 
     /// Opens the ERGONOMIC batched-default streaming consumer (Tier-S, #550): the high-throughput
@@ -2854,32 +2989,15 @@ impl Client {
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or a wrong-shape reply.
     pub fn ack(&mut self, offset: u64, generation: u64) -> Result<bool, ClientError> {
-        let mut body = Vec::new();
-        encode_ack(
-            &AckBody {
-                op: AckOp::Ack,
-                offset,
-                generation,
-                delay_ms: 0,
-            },
-            &mut body,
-        );
-        self.send(FrameType::Ack, &body)?;
-        match self.read_frame()? {
-            // The ack reply is a distinct AckStatus frame (#179) carrying exactly one status
-            // byte (1 = committed, 0 = fenced). The frame TYPE now disambiguates the reply, so a
-            // pub offset arrives as a PubAck (handled as Unexpected below), never as a same-tagged
-            // eight-byte body that could be misread as a commit; the length check still rejects a
-            // malformed AckStatus.
-            (FrameType::AckStatus, body) => match body.as_slice() {
-                [status] => Ok(*status == 1),
-                _ => Err(ClientError::BadResponse(
-                    "ack reply was not a one-byte status",
-                )),
-            },
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        let ack = AckBody {
+            op: AckOp::Ack,
+            offset,
+            generation,
+            delay_ms: 0,
+        };
+        self.call_settle(&ack, "ack reply was not a one-byte status", |status| {
+            Some(status == 1)
+        })
     }
 
     /// Acks MANY fetched messages in ONE pipelined round-trip: the consume-side counterpart to
@@ -2925,13 +3043,14 @@ impl Client {
             );
             encode_frame(FrameType::Ack, &body, &mut wire).map_err(ClientError::Frame)?;
         }
+        self.begin_request()?;
         self.stream.write_all(&wire)?;
         // Phase 2: drain exactly one reply per ack, FIFO. A server Err consumes its slot and is
         // remembered; the drain continues so the connection is not desynchronized.
         let mut statuses = Vec::with_capacity(acks.len());
         let mut first_err: Option<ClientError> = None;
         for _ in 0..acks.len() {
-            match self.read_frame()? {
+            match self.read_reply()? {
                 (FrameType::AckStatus, body) => match body.as_slice() {
                     [status] => statuses.push(*status == 1),
                     _ => {
@@ -2948,6 +3067,7 @@ impl Client {
                 (other, _) => return Err(ClientError::Unexpected(other)),
             }
         }
+        self.owed = Owed::Nothing;
         match first_err {
             Some(e) => Err(e),
             None => Ok(statuses),
@@ -2968,28 +3088,16 @@ impl Client {
         generation: u64,
         delay_ms: Option<u64>,
     ) -> Result<bool, ClientError> {
-        let mut body = Vec::new();
-        encode_ack(
-            &AckBody {
-                op: AckOp::Nack,
-                offset,
-                generation,
-                // u64::MAX is the wire sentinel for "no explicit delay, use the server schedule".
-                delay_ms: delay_ms.unwrap_or(u64::MAX),
-            },
-            &mut body,
-        );
-        self.send(FrameType::Ack, &body)?;
-        match self.read_frame()? {
-            (FrameType::AckStatus, body) => match body.as_slice() {
-                [status] => Ok(*status == 1),
-                _ => Err(ClientError::BadResponse(
-                    "nack reply was not a one-byte status",
-                )),
-            },
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        let nack = AckBody {
+            op: AckOp::Nack,
+            offset,
+            generation,
+            // u64::MAX is the wire sentinel for "no explicit delay, use the server schedule".
+            delay_ms: delay_ms.unwrap_or(u64::MAX),
+        };
+        self.call_settle(&nack, "nack reply was not a one-byte status", |status| {
+            Some(status == 1)
+        })
     }
 
     /// Terminates delivery of a fetched message: an intentional drop. The broker commits past
@@ -2999,27 +3107,15 @@ impl Client {
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or a wrong-shape reply.
     pub fn term(&mut self, offset: u64, generation: u64) -> Result<bool, ClientError> {
-        let mut body = Vec::new();
-        encode_ack(
-            &AckBody {
-                op: AckOp::Term,
-                offset,
-                generation,
-                delay_ms: 0,
-            },
-            &mut body,
-        );
-        self.send(FrameType::Ack, &body)?;
-        match self.read_frame()? {
-            (FrameType::AckStatus, body) => match body.as_slice() {
-                [status] => Ok(*status == 1),
-                _ => Err(ClientError::BadResponse(
-                    "term reply was not a one-byte status",
-                )),
-            },
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        let term = AckBody {
+            op: AckOp::Term,
+            offset,
+            generation,
+            delay_ms: 0,
+        };
+        self.call_settle(&term, "term reply was not a one-byte status", |status| {
+            Some(status == 1)
+        })
     }
 
     /// Reports that work on a fetched message is still in progress, extending its lease by one
@@ -3032,29 +3128,22 @@ impl Client {
         offset: u64,
         generation: u64,
     ) -> Result<ProgressOutcome, ClientError> {
-        let mut body = Vec::new();
-        encode_ack(
-            &AckBody {
-                op: AckOp::Progress,
-                offset,
-                generation,
-                delay_ms: 0,
+        let progress = AckBody {
+            op: AckOp::Progress,
+            offset,
+            generation,
+            delay_ms: 0,
+        };
+        self.call_settle(
+            &progress,
+            "progress reply was not a known one-byte status",
+            |status| match status {
+                1 => Some(ProgressOutcome::Extended),
+                2 => Some(ProgressOutcome::CapReached),
+                0 => Some(ProgressOutcome::Fenced),
+                _ => None,
             },
-            &mut body,
-        );
-        self.send(FrameType::Ack, &body)?;
-        match self.read_frame()? {
-            (FrameType::AckStatus, body) => match body.as_slice() {
-                [1] => Ok(ProgressOutcome::Extended),
-                [2] => Ok(ProgressOutcome::CapReached),
-                [0] => Ok(ProgressOutcome::Fenced),
-                _ => Err(ClientError::BadResponse(
-                    "progress reply was not a known one-byte status",
-                )),
-            },
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        )
     }
 
     /// Sends a keepalive ping and waits for the pong.
@@ -3062,12 +3151,7 @@ impl Client {
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or an unexpected reply.
     pub fn ping(&mut self) -> Result<(), ClientError> {
-        self.send(FrameType::Ping, &[])?;
-        match self.read_frame()? {
-            (FrameType::Pong, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call(FrameType::Ping, &[], expect_pong)
     }
 
     /// Subscribes this connection to a named work-group (#9): subsequent [`Client::fetch`]
@@ -3091,12 +3175,7 @@ impl Client {
             },
             &mut body,
         );
-        self.send(FrameType::Sub, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::Sub, &body)
     }
 
     /// Reverts this connection to the default work-group (#9), abandoning any leases it
@@ -3105,12 +3184,7 @@ impl Client {
     /// # Errors
     /// Returns [`ClientError::Server`] on a server error, or a connection error.
     pub fn unsubscribe(&mut self) -> Result<(), ClientError> {
-        self.send(FrameType::Unsub, &[])?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::Unsub, &[])
     }
 
     /// Sends a BROADCAST cumulative ack (the tag-19 `CumulativeAck` verb, #288): commits the named
@@ -3132,12 +3206,7 @@ impl Client {
             },
             &mut body,
         );
-        self.send(FrameType::CumulativeAck, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::CumulativeAck, &body)
     }
 
     /// CREATE-OR-ENSURE a NAMED stream by id (#588, M2-I10): the `StreamDeclare` verb. Idempotent —
@@ -3195,12 +3264,7 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::StreamDeclare, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::StreamDeclare, &body)
     }
 
     /// PAUSES delivery for the named work-group `group` of `stream` (the empty name addresses the
@@ -3235,12 +3299,7 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::PauseGroup, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::PauseGroup, &body)
     }
 
     /// RESUMES delivery for a paused work-group immediately (#771): sugar for
@@ -3271,16 +3330,14 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::StreamInfo, &body)?;
-        match self.read_frame()? {
-            (FrameType::StreamInfo, body) => {
-                let resp = decode_stream_info_response(&body)
+        self.call(FrameType::StreamInfo, &body, |ty, body| match ty {
+            FrameType::StreamInfo => {
+                let resp = decode_stream_info_response(body)
                     .map_err(|_| ClientError::BadResponse("malformed stream-info response"))?;
                 Ok((resp.exists, resp.head))
             }
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+            other => Err(ClientError::Unexpected(other)),
+        })
     }
 
     /// Publishes a message to a NAMED stream by id (#588, M2-I10): the `PubTo` verb, the stream-
@@ -3334,16 +3391,11 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::PubTo, &body)?;
-        match self.read_frame()? {
-            (FrameType::PubAck, body) => {
-                let ack = decode_pub_ack(&body)
-                    .map_err(|_| ClientError::BadResponse("publish-to reply was not an offset"))?;
-                Ok(ack.offset)
-            }
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_offset(
+            FrameType::PubTo,
+            &body,
+            "publish-to reply was not an offset",
+        )
     }
 
     // ---- transactional half-message 2PC (#640, V2-M8) ----
@@ -3397,12 +3449,7 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::TxnPrepare, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::TxnPrepare, &body)
     }
 
     /// COMMITs the prepared half message named by `txn` (#640): the broker appends the buffered payload
@@ -3424,16 +3471,13 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::TxnCommit, &body)?;
-        match self.read_frame()? {
-            (FrameType::PubAck, body) => {
-                let ack = decode_pub_ack(&body)
-                    .map_err(|_| ClientError::BadResponse("txn-commit reply was not an offset"))?;
-                Ok(ack.offset)
-            }
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        let offset = self.call_offset(
+            FrameType::TxnCommit,
+            &body,
+            "txn-commit reply was not an offset",
+        )?;
+        self.notices.forget_txn(txn.as_bytes());
+        Ok(offset)
     }
 
     /// ROLLs BACK the prepared half message named by `txn` (#640): the broker discards the buffered
@@ -3453,12 +3497,9 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::TxnRollback, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::TxnRollback, &body)?;
+        self.notices.forget_txn(txn.as_bytes());
+        Ok(())
     }
 
     /// Mints a UNIQUE transaction id for this connection (#640): the local socket address (a
@@ -3502,37 +3543,76 @@ impl Client {
     pub fn register_transaction_listener(&mut self, group: &[u8]) -> Result<(), ClientError> {
         let mut body = Vec::new();
         encode_txn_listen(&TxnListenBody { group }, &mut body).map_err(ClientError::Body)?;
-        self.send(FrameType::TxnListen, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::TxnListen, &body)
     }
 
-    /// Answers one inbound `TxnCheck` (#640 part 2): decode the txn id, run the producer's
-    /// `check_transaction` callback to decide the resolution, and reply a `TxnCheckResult`. The broker
-    /// then resolves the in-doubt half message through the part-1 idempotent path (a `Commit` commits it
-    /// exactly once, a `Rollback` discards it, an `Unknown` reschedules). Used by the listener loop.
-    fn answer_txn_check<L: FnMut(&[u8]) -> TxnDecision>(
+    /// One round of [`Client::run_transaction_listener`]: a `Ping`, which makes the broker look for
+    /// transactions in doubt and send its `TxnCheck`s, and an answer to every one that arrives.
+    ///
+    /// All checks that have arrived are answered together, without waiting for the replies to earlier answers.
+    /// The broker gives up on a transaction after asking a few times, and it asks about more of them whenever
+    /// it hears from this client. Taking the checks one by one would use up the tries of those that still wait
+    /// for their turn.
+    ///
+    /// Returns `false` if a reply is still missing at `deadline`; the client is then closed, since that reply
+    /// could still arrive.
+    fn txn_check_round<L: FnMut(&[u8]) -> TxnDecision>(
         &mut self,
-        check_body: &[u8],
-        listener: &mut L,
-    ) -> Result<(), ClientError> {
-        let decoded = decode_txn_resolve(check_body)
-            .map_err(|_| ClientError::BadResponse("malformed txn-check body"))?;
-        let decision = listener(decoded.txn_id).to_wire();
-        let mut body = Vec::new();
-        encode_txn_check_result(
-            &TxnCheckResultBody {
-                txn_id: decoded.txn_id,
-                decision,
-            },
-            &mut body,
-        )
-        .map_err(ClientError::Body)?;
-        self.send(FrameType::TxnCheckResult, &body)?;
-        Ok(())
+        check_transaction: &mut L,
+        deadline: std::time::Instant,
+        answered: &mut usize,
+    ) -> Result<bool, ClientError> {
+        self.send(FrameType::Ping, &[])?;
+        // The replies still to come: the Pong, then one for each answer.
+        let mut to_come = 1usize;
+        let mut got_pong = false;
+        let mut refusal = None;
+        // The first checks are answered even if the time is up, so that a zero timeout gets somewhere too.
+        let mut go_on = true;
+        while to_come > 0 {
+            let Some((ty, body)) = self.read_reply_by(deadline)? else {
+                return Ok(false);
+            };
+            to_come -= 1;
+            match ty {
+                FrameType::Pong if !got_pong => {}
+                FrameType::Ok if got_pong => *answered += 1,
+                FrameType::Err => {
+                    refusal.get_or_insert_with(|| ServerError::from_wire(&body));
+                }
+                other => return Err(ClientError::Unexpected(other)),
+            }
+            got_pong = true;
+            self.set_aside_buffered()?;
+            if go_on && refusal.is_none() {
+                let mut wire = Vec::new();
+                let mut last_write = std::time::Instant::now();
+                for txn_id in std::mem::take(&mut self.notices.txn_checks) {
+                    let decision = check_transaction(&txn_id).to_wire();
+                    let answer = TxnCheckResultBody {
+                        txn_id: &txn_id,
+                        decision,
+                    };
+                    let mut body = Vec::new();
+                    encode_txn_check_result(&answer, &mut body).map_err(ClientError::Body)?;
+                    encode_frame(FrameType::TxnCheckResult, &body, &mut wire)
+                        .map_err(ClientError::Frame)?;
+                    to_come += 1;
+                    if last_write.elapsed() >= TXN_ANSWER_DELAY {
+                        self.stream.write_all(&wire)?;
+                        wire.clear();
+                        last_write = std::time::Instant::now();
+                    }
+                }
+                self.stream.write_all(&wire)?;
+                go_on = std::time::Instant::now() < deadline;
+            }
+        }
+        self.owed = Owed::Nothing;
+        match refusal {
+            Some(e) => Err(ClientError::Server(e)),
+            None => Ok(true),
+        }
     }
 
     /// Runs the producer's transaction-state listener for up to `timeout` (#640 part 2): it DRIVES
@@ -3548,7 +3628,14 @@ impl Client {
     /// [`TxnDecision::Unknown`] if it cannot yet decide (the broker retries, then safely rolls back).
     ///
     /// # Errors
-    /// A frame/connection error, or [`ClientError::Server`] if a `Ping` is answered with an `Err`.
+    /// A frame/connection error, or [`ClientError::Server`] if the broker refuses a `Ping` or an answer
+    /// (the transaction was already settled the other way). Checks not yet answered are kept for the
+    /// next call. So are those that arrive after `timeout`; the call then returns once the broker has
+    /// replied to the answers it already has.
+    ///
+    /// If one of those replies takes longer than the client's read timeout, the call still returns the
+    /// number of checks answered, but the client is closed ([`Client::is_closed`]): connect again before
+    /// the next call.
     pub fn run_transaction_listener<L: FnMut(&[u8]) -> TxnDecision>(
         &mut self,
         mut check_transaction: L,
@@ -3557,28 +3644,8 @@ impl Client {
         let deadline = std::time::Instant::now() + timeout;
         let mut answered = 0;
         loop {
-            // Drive a broker pass: a Ping makes the connection do a `process` pass, which runs the
-            // back-check scan and flushes any TxnChecks routed to this connection alongside the Pong.
-            self.send(FrameType::Ping, &[])?;
-            loop {
-                match self.read_frame_or_timeout()? {
-                    Some((FrameType::TxnCheck, body)) => {
-                        self.answer_txn_check(&body, &mut check_transaction)?;
-                        answered += 1;
-                    }
-                    // Round-ending cases (stop reading, re-check the deadline, re-Ping): a read timeout
-                    // with no frame, or the Pong flush boundary (every routed check precedes or
-                    // accompanies it in the same flush).
-                    None | Some((FrameType::Pong, _)) => break,
-                    Some((FrameType::Err, body)) => {
-                        return Err(ClientError::Server(ServerError::from_wire(&body)))
-                    }
-                    // A stray frame (e.g. an Ok reply to a TxnCheckResult, or another frame on a mixed
-                    // connection) is not what this loop is for: ignore it and keep draining the round.
-                    Some(_) => {}
-                }
-            }
-            if std::time::Instant::now() >= deadline {
+            let in_step = self.txn_check_round(&mut check_transaction, deadline, &mut answered)?;
+            if !in_step || std::time::Instant::now() >= deadline {
                 return Ok(answered);
             }
         }
@@ -3649,12 +3716,7 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::SubTo, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::SubTo, &body)
     }
 
     /// Subscribes this connection's consume path to an EPHEMERAL work-group (#771, V2-M1): a
@@ -3698,12 +3760,7 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::SubTo, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::SubTo, &body)
     }
 
     // ---- subject-addressed routing (#585, M2-I9) ----
@@ -3739,12 +3796,7 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::BindSubject, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::BindSubject, &body)
     }
 
     /// Publishes a message BY SUBJECT (#585, M2-I9): the `PubSubject` verb, the subject-addressed
@@ -3785,17 +3837,11 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::PubSubject, &body)?;
-        match self.read_frame()? {
-            (FrameType::PubAck, body) => {
-                let ack = decode_pub_ack(&body).map_err(|_| {
-                    ClientError::BadResponse("publish-subject reply was not an offset")
-                })?;
-                Ok(ack.offset)
-            }
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_offset(
+            FrameType::PubSubject,
+            &body,
+            "publish-subject reply was not an offset",
+        )
     }
 
     /// Subscribes this connection's consume path BY SUBJECT (#585, M2-I9): the `SubSubject` verb,
@@ -3863,12 +3909,7 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.send(FrameType::SubSubject, &body)?;
-        match self.read_frame()? {
-            (FrameType::Ok, _) => Ok(()),
-            (FrameType::Err, body) => Err(ClientError::Server(ServerError::from_wire(&body))),
-            (other, _) => Err(ClientError::Unexpected(other)),
-        }
+        self.call_ok(FrameType::SubSubject, &body)
     }
 
     // ---- request/reply (RPC) over subjects (#764, V2-M4-I5) ----
@@ -4027,10 +4068,14 @@ impl Client {
                 std::thread::sleep(REQUEST_REPLY_POLL_INTERVAL);
                 continue;
             }
+            let mut failed_ack = None;
             for m in &batch.messages {
                 // Ack every delivered inbox record to advance this ephemeral group's cursor; the ack
-                // is per-group, so it never affects another requester's independent inbox group.
-                let _ = self.ack(m.offset, m.generation);
+                // is per-group, so it never affects another requester's independent inbox group. The
+                // replies in hand count even if an ack fails, or the caller would ask again.
+                if failed_ack.is_none() {
+                    failed_ack = self.ack_if_possible(m).err();
+                }
                 if request_reply::correlation_id_from_headers(&m.headers) == Some(corr) {
                     replies.push(Reply {
                         payload: m.payload.clone(),
@@ -4042,6 +4087,9 @@ impl Client {
                 }
                 // A record for a DIFFERENT correlation id (another request's reply, or junk) is
                 // ignored — the correlation-id match is the demultiplexer.
+            }
+            if let Some(e) = failed_ack {
+                return Err(e);
             }
         }
 
@@ -4130,7 +4178,7 @@ impl Client {
                     self.publish_subject(&reply_to, &reply_body)?;
                     served += 1;
                 }
-                let _ = self.ack(m.offset, m.generation);
+                self.ack_if_possible(m)?;
                 idle_deadline = std::time::Instant::now() + idle_budget;
                 if served >= max {
                     break;
@@ -4140,24 +4188,137 @@ impl Client {
         Ok(served)
     }
 
+    /// Acks a delivery whose ack may be refused without harm (it is only redelivered), but still reports
+    /// an error that closed the client.
+    fn ack_if_possible(&mut self, message: &Message) -> Result<(), ClientError> {
+        match self.ack(message.offset, message.generation) {
+            Err(e) if self.is_closed() => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Claims the connection for one request. Every request does this before its first byte is sent, and
+    /// the claim is released (`owed = Owed::Nothing`) only once its whole reply has been read and
+    /// understood. So a request that stops anywhere in between, for whatever reason, keeps the claim,
+    /// and the next one is refused here instead of reading a reply that is not its own.
+    fn begin_request(&mut self) -> Result<(), ClientError> {
+        if let Owed::ReadAhead(limit) = self.owed {
+            // A streaming consumer was dropped with a read-ahead still in flight. Its records were never
+            // handed out and nothing past them was committed, so discarding them loses nothing.
+            if let Err(e) = self.read_stream_fetch_response(limit) {
+                if self.is_closed() {
+                    return Err(e);
+                }
+            }
+        }
+        if self.is_closed() {
+            return Err(ClientError::Closed);
+        }
+        self.owed = Owed::Reply;
+        Ok(())
+    }
+
+    /// Sends one request and interprets its one-frame reply: the path every request/reply verb shares.
+    /// See [`Client::finish_call`] for `parse`.
+    fn call<T>(
+        &mut self,
+        request: FrameType,
+        body: &[u8],
+        parse: impl FnOnce(FrameType, &[u8]) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        self.send(request, body)?;
+        let (ty, body) = self.read_reply()?;
+        self.finish_call(ty, &body, parse)
+    }
+
+    /// Interprets the frame that answers the request in progress. `parse` handles the replies the verb
+    /// expects, and the broker's `Err` reply is handled here. The claim is released only for a reply that
+    /// made sense, a refusal included: a reply of the wrong type or shape means the two sides no longer
+    /// agree on what is being answered, so it closes the client.
+    fn finish_call<T>(
+        &mut self,
+        ty: FrameType,
+        body: &[u8],
+        parse: impl FnOnce(FrameType, &[u8]) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        let reply = match ty {
+            FrameType::Err => Err(ClientError::Server(ServerError::from_wire(body))),
+            _ => parse(ty, body),
+        };
+        if matches!(
+            reply,
+            Ok(_) | Err(ClientError::Server(_) | ClientError::NotLeader { .. })
+        ) {
+            self.owed = Owed::Nothing;
+        }
+        reply
+    }
+
+    /// [`Client::call`] for a verb whose reply is a body-less `Ok`.
+    fn call_ok(&mut self, request: FrameType, body: &[u8]) -> Result<(), ClientError> {
+        self.call(request, body, |ty, _| match ty {
+            FrameType::Ok => Ok(()),
+            other => Err(ClientError::Unexpected(other)),
+        })
+    }
+
+    /// [`Client::call`] for a verb that is answered like a produce, with an offset.
+    fn call_offset(
+        &mut self,
+        request: FrameType,
+        body: &[u8],
+        malformed: &'static str,
+    ) -> Result<u64, ClientError> {
+        self.call(request, body, |ty, body| match ty {
+            // A duplicate is stored already, at the offset in the reply.
+            FrameType::PubAck | FrameType::PubAckDuplicate => decode_pub_ack(body)
+                .map(|ack| ack.offset)
+                .map_err(|_| ClientError::BadResponse(malformed)),
+            FrameType::NotLeader => Err(not_leader_error(body)),
+            other => Err(ClientError::Unexpected(other)),
+        })
+    }
+
+    /// [`Client::call`] for a settlement (ack / nack / term / progress), whose reply is an `AckStatus`
+    /// (#179) carrying exactly one status byte. `status` interprets it, or returns `None` for a value
+    /// the verb does not know.
+    fn call_settle<T>(
+        &mut self,
+        settlement: &AckBody,
+        malformed: &'static str,
+        status: impl FnOnce(u8) -> Option<T>,
+    ) -> Result<T, ClientError> {
+        let mut body = Vec::new();
+        encode_ack(settlement, &mut body);
+        self.call(FrameType::Ack, &body, |ty, body| match (ty, body) {
+            (FrameType::AckStatus, &[byte]) => {
+                status(byte).ok_or(ClientError::BadResponse(malformed))
+            }
+            (FrameType::AckStatus, _) => Err(ClientError::BadResponse(malformed)),
+            (other, _) => Err(ClientError::Unexpected(other)),
+        })
+    }
+
+    /// Writes one request frame. The caller reads the reply and releases the claim.
     fn send(&mut self, frame_type: FrameType, body: &[u8]) -> Result<(), ClientError> {
         let mut frame = Vec::new();
         encode_frame(frame_type, body, &mut frame).map_err(ClientError::Frame)?;
+        self.begin_request()?;
         self.stream.write_all(&frame)?;
         Ok(())
     }
 
-    /// Reads one complete frame, buffering leftover bytes for the next call.
-    fn read_frame(&mut self) -> Result<(FrameType, Vec<u8>), ClientError> {
-        read_frame_from(&mut self.stream, &mut self.buf)
+    /// Reads the next reply, setting [`Notices`] aside, and buffers leftover bytes for the next call.
+    fn read_reply(&mut self) -> Result<(FrameType, Vec<u8>), ClientError> {
+        read_reply_from(&mut self.stream, &mut self.buf, &mut self.notices)
     }
 
     /// Buffers bytes from the socket until at least one complete frame sits at the front of
-    /// `self.buf`, WITHOUT consuming it. The borrowing counterpart to [`Client::read_frame`] (#818):
+    /// `self.buf`, WITHOUT consuming it. The borrowing counterpart to [`read_frame_from`] (#818):
     /// the delivery fan-in ([`Client::read_fetch_response`]) decodes each `Deliver` / `DeliverBatch`
     /// body directly out of `self.buf` and copies each surviving payload exactly once into its
     /// `Message`, then drains — avoiding the throwaway owned `Vec` (a heap alloc plus a full-body
-    /// memcpy, a whole-batch copy for `DeliverBatch`) that `read_frame` materializes per frame. The
+    /// memcpy, a whole-batch copy for `DeliverBatch`) that `read_frame_from` materializes per frame. The
     /// decoded `Message`s handed to the caller are byte-for-byte identical either way.
     ///
     /// On return, `decode_frame(&self.buf)` is guaranteed to yield [`FrameDecode::Frame`] (the buffer
@@ -4292,10 +4453,10 @@ impl StreamBatch {
 ///
 /// # Errors and connection state
 ///
-/// An IO error, a server error (e.g. the group is not streaming), or an unexpected frame leaves the
-/// connection state undefined: drop the underlying [`Client`], exactly like an errored
-/// [`Client::fetch_batch`]. A pending read-ahead request whose response is never drained is harmless
-/// to the dropped connection.
+/// An error affects the underlying [`Client`] exactly as it does for [`Client::fetch_batch`]: a server
+/// error (e.g. the group is not streaming) leaves it usable, an interrupted request closes it. Dropping
+/// the handle without [`StreamingConsumer::finish`] is safe too: the next request on the [`Client`]
+/// discards a read-ahead that is still in flight.
 #[derive(Debug)]
 pub struct StreamingConsumer<'a> {
     client: &'a mut Client,
@@ -4351,8 +4512,8 @@ impl StreamingConsumer<'_> {
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error (the group is not streaming, or Tier-S
-    /// was not negotiated), or a malformed/over-cap response. On error the connection state is
-    /// undefined; drop the [`Client`].
+    /// was not negotiated), or a malformed/over-cap response. An interrupted request closes the
+    /// [`Client`].
     pub fn next_batch(&mut self) -> Result<StreamBatch, ClientError> {
         let start = self.next_offset;
         // Read this window, in priority order: (1) a window a precise `commit_now` already drained and
@@ -4372,7 +4533,7 @@ impl StreamingConsumer<'_> {
 
         // Periodic cumulative commit FIRST, before any read-ahead is in flight. A `StreamCommit` is a
         // request/REPLY round-trip, and this is a single FIFO connection: committing while a pipelined
-        // prefetch response sat unread would make the commit's `read_frame` consume the prefetch's
+        // prefetch response sat unread would make the commit consume the prefetch's
         // delivery instead of the commit's `Ok`. Doing the commit on a CLEAN wire (no prefetch
         // outstanding — the slot was `take`n above) keeps the FIFO unambiguous. Count this window, and
         // when the cadence is reached commit up to the consumer's cursor (exclusive) so retention
@@ -4402,6 +4563,7 @@ impl StreamingConsumer<'_> {
                 None,
                 None,
             )?;
+            self.client.owed = Owed::ReadAhead(limit);
             self.prefetch = Some(limit);
         }
 
@@ -4424,7 +4586,7 @@ impl StreamingConsumer<'_> {
     /// the offset is outside the retained window), or a frame or connection error.
     pub fn commit_now(&mut self) -> Result<(), ClientError> {
         // A `StreamCommit` is a request/reply round-trip on this single FIFO connection, so it cannot
-        // run with a read-ahead response unread (the commit's `read_frame` would consume the prefetched
+        // run with a read-ahead response unread (the commit would consume the prefetched
         // delivery). DRAIN any outstanding prefetch into the stash first, clearing the wire WITHOUT
         // losing the records: the next `next_batch` returns the stash. The prefetched window is NOT part
         // of `[committed, next_offset)` (the caller has not been handed it), so committing up to
@@ -4442,9 +4604,8 @@ impl StreamingConsumer<'_> {
     }
 
     /// Drains any outstanding read-ahead response and COMMITS the consumer's cursor, returning the
-    /// final committed offset (exclusive). Call this before dropping the handle so a pending periodic
-    /// commit is flushed and a pipelined prefetch is not left half-read on the wire. After this the
-    /// connection is clean for the next request.
+    /// final committed offset (exclusive). Call this instead of dropping the handle, so that a pending
+    /// periodic commit is not lost.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or a malformed response while draining
@@ -4512,9 +4673,8 @@ impl StreamingConsumer<'_> {
 /// A flush drains exactly one reply per buffered publish, FIFO, the per-connection wire contract,
 /// so the Nth ack belongs to the Nth publish. A server `Err` reply mid-window is drained (the
 /// connection stays framed) and the FIRST one is returned by the flush; offsets acked before or
-/// after it in the same window are durable on the broker. An IO error, an over-large field, or an
-/// unexpected frame leaves the connection state undefined: drop the underlying [`Client`], exactly
-/// like an errored [`Client::produce_window`].
+/// after it in the same window are durable on the broker. An IO error or an unexpected frame closes the
+/// underlying [`Client`], exactly like an errored [`Client::produce_window`].
 #[derive(Debug)]
 pub struct PipelinedProducer<'a> {
     client: &'a mut Client,
@@ -4564,8 +4724,7 @@ impl FireForgetProducer<'_> {
     ///
     /// # Errors
     /// [`ClientError::Body`] / [`ClientError::Frame`] on an encode failure, or an IO error on the
-    /// triggered flush `write_all`. On an IO error the connection state is undefined (drop the
-    /// [`Client`]).
+    /// triggered flush `write_all`, which closes the [`Client`].
     pub fn send(&mut self, message: &PubBody<'_>) -> Result<(), ClientError> {
         self.body.clear();
         let faf = PubBody {
@@ -4585,10 +4744,13 @@ impl FireForgetProducer<'_> {
     /// batch reaches the broker.
     ///
     /// # Errors
-    /// An IO error on the `write_all` (the connection state is then undefined).
+    /// An IO error on the `write_all`, which closes the [`Client`].
     pub fn flush(&mut self) -> Result<(), ClientError> {
         if !self.wire.is_empty() {
+            self.client.begin_request()?;
             self.client.stream.write_all(&self.wire)?;
+            // No reply is owed for a fire-and-forget publish.
+            self.client.owed = Owed::Nothing;
             self.wire.clear();
         }
         Ok(())
@@ -4653,7 +4815,7 @@ impl PipelinedProducer<'_> {
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, an unexpected frame, or the first server error in
-    /// the flushed window. On any error the connection state is undefined: drop the [`Client`].
+    /// the flushed window. Anything but a server error closes the [`Client`].
     pub fn flush(&mut self) -> Result<FlushSummary, ClientError> {
         let count = self.buffered;
         if count == 0 {
@@ -4661,6 +4823,7 @@ impl PipelinedProducer<'_> {
         }
         // Phase 1: one coalesced write of the whole buffered window. This is what puts all N
         // produces in front of the actor's drain loop as one group-commit batch.
+        self.client.begin_request()?;
         self.client.stream.write_all(&self.wire)?;
         self.wire.clear();
         // Phase 2: drain exactly one reply per buffered publish, FIFO. A server `Err` consumes its
@@ -4669,7 +4832,7 @@ impl PipelinedProducer<'_> {
         let mut summary = FlushSummary::default();
         let mut first_err: Option<ClientError> = None;
         for _ in 0..count {
-            let (ty, body) = self.client.read_frame()?;
+            let (ty, body) = self.client.read_reply()?;
             match classify_pub_reply(ty, &body)? {
                 PubReply::Acked(offset) => {
                     summary.acked += 1;
@@ -4696,6 +4859,7 @@ impl PipelinedProducer<'_> {
                 PubReply::Pong => return Err(ClientError::Unexpected(FrameType::Pong)),
             }
         }
+        self.client.owed = Owed::Nothing;
         self.buffered = 0;
         match first_err {
             Some(e) => Err(e),
@@ -4848,8 +5012,9 @@ mod tests {
     use ironbus_core::lease::LeaseConfig;
     use ironbus_proto::message::{
         decode_connect, decode_pub, encode_dead_letter, encode_deliver, encode_info,
-        encode_pub_ack, pub_ack_level, DeadLetterBody, DeliverBody, InfoBody, PubAckBody, PubDedup,
-        DEAD_LETTER_MAX_DELIVER, PUB_FLAG_FIRE_AND_FORGET,
+        encode_produce_confirm, encode_pub_ack, pub_ack_level, DeadLetterBody, DeliverBody,
+        InfoBody, ProduceConfirmBody, PubAckBody, PubDedup, DEAD_LETTER_MAX_DELIVER,
+        PUB_FLAG_FIRE_AND_FORGET,
     };
     use ironbus_server::actor::{spawn_actor, DEFAULT_CHANNEL_BOUND};
     use ironbus_server::clock::SystemClock;
@@ -5344,6 +5509,40 @@ toYtkjmdU2eQ2pK/3gM=
     }
 
     #[test]
+    fn notices_nobody_asks_for_stay_bounded() {
+        let mut notices = Notices::default();
+        for n in 0..=MAX_NOTICES as u64 {
+            let mut confirm = Vec::new();
+            encode_produce_confirm(
+                &ProduceConfirmBody {
+                    offset: n,
+                    status: produce_confirm_status::CONSUMED,
+                },
+                &mut confirm,
+            );
+            let mut check = Vec::new();
+            let id = n.to_le_bytes();
+            encode_txn_resolve(&TxnResolveBody { txn_id: &id }, &mut check).unwrap();
+            // The broker repeats a question until it is answered.
+            for (ty, body) in [
+                (FrameType::ProduceConfirm, &confirm),
+                (FrameType::TxnCheck, &check),
+                (FrameType::TxnCheck, &check),
+            ] {
+                assert!(notices.set_aside(ty, body).unwrap());
+            }
+        }
+        // The oldest confirmation makes room for the newest. A question that does not fit is dropped,
+        // since the broker asks again.
+        let newest = MAX_NOTICES as u64;
+        assert_eq!(notices.take_confirm(0), None);
+        assert_eq!(notices.take_confirm(newest), Some(ConfirmOutcome::Consumed));
+        assert_eq!(notices.confirms.len(), MAX_NOTICES - 1);
+        let kept: Vec<_> = (0..newest).map(|n| n.to_le_bytes().to_vec()).collect();
+        assert_eq!(notices.txn_checks, kept);
+    }
+
+    #[test]
     fn a_read_timeout_mid_frame_leaves_the_buffer_uncorrupted_and_a_retry_completes() {
         // #819 THE cancellation-/error-safety guarantee (sync): `buf` grows ONLY by
         // `extend_from_slice` AFTER a read returns bytes — never pre-grown with placeholder zeros. So
@@ -5677,6 +5876,12 @@ toYtkjmdU2eQ2pK/3gM=
             confirmation.outcome,
             ConfirmOutcome::Consumed,
             "a consumer ack confirms the L2 produce as consumed"
+        );
+        // The wait left nothing unread: the next produce reads its own ack.
+        assert_eq!(
+            producer.produce(&body).unwrap(),
+            confirmation.offset + 1,
+            "the next produce reports its own offset"
         );
 
         shutdown.store(true, Ordering::Release);
@@ -9823,6 +10028,8 @@ toYtkjmdU2eQ2pK/3gM=
             vec![b"order-42".to_vec()],
             "the crashed producer's half is committed exactly once by the back-check"
         );
+        // The listener left nothing unread: the next produce reads its own ack, after the committed half.
+        assert_eq!(b.produce(&txn_pub(b"after")).unwrap(), 1);
         drop(b);
         drop(consumer);
         shutdown.store(true, Ordering::Release);

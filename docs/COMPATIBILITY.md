@@ -93,8 +93,9 @@ envelope; `from_u8` is `None`).
 What each peer does with an unknown KNOWN-envelope frame:
 
 - **The client** surfaces it as a typed `ClientError::UnknownFrameType(tag)` rather than
-  guessing a known frame (`crates/ironbus-client/src/lib.rs`, `read_frame`; named-tag error
-  test asserting `UnknownFrameType(200)`).
+  guessing a known frame (`crates/ironbus-client/src/lib.rs`, `read_frame_from`; named-tag error
+  test asserting `UnknownFrameType(200)`). It then refuses further requests, because it cannot tell
+  whether that frame was the reply it was waiting for; the caller connects again.
 - **The server** replies with a generic `Err` ("unknown frame type") for an unrecognized tag,
   and "verb not supported on this connection" for a known-but-response-only verb
   (`crates/ironbus-server/src/session.rs`, `dispatch`). It does not drop the connection on an
