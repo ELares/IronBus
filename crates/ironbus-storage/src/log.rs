@@ -6954,10 +6954,24 @@ mod tests {
 
     /// Runs `f` and returns the warnings and errors it logged.
     fn logged(f: impl FnOnce()) -> Vec<String> {
+        // While a process has only one subscriber, a log call that a thread without it reaches first is
+        // switched off for every thread. This one stays, so there are always two.
+        static ANOTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        ANOTHER.get_or_init(|| tracing::Dispatch::new(WarnCapture(std::sync::Arc::default())));
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         tracing::subscriber::with_default(WarnCapture(std::sync::Arc::clone(&events)), f);
         let events = events.lock().unwrap();
         events.clone()
+    }
+
+    #[test]
+    fn a_log_call_that_another_thread_reaches_first_is_captured() {
+        let log = || tracing::warn!("from both threads");
+        let events = logged(|| {
+            std::thread::spawn(log).join().unwrap();
+            log();
+        });
+        assert_eq!(events.len(), 1, "{events:?}");
     }
 
     // A small segment cap so rolling happens after a handful of records. This deliberately
@@ -14180,23 +14194,19 @@ mod tests {
 
             // Attach the store under a warn-capturing subscriber: the object sweep must REFUSE,
             // loudly.
-            let warnings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            tracing::subscriber::with_default(
-                WarnCapture(std::sync::Arc::clone(&warnings)),
-                || {
-                    log.set_cold_store(
-                        Arc::new(FsColdStore::new(cold_fs.clone())),
-                        ColdStorageConfig::enabled(1),
-                    );
-                },
-            );
+            let warnings = logged(|| {
+                log.set_cold_store(
+                    Arc::new(FsColdStore::new(cold_fs.clone())),
+                    ColdStorageConfig::enabled(1),
+                );
+            });
             for key in &objects {
                 assert!(
                     cold_fs.exists(key).unwrap(),
                     "sole copy {key} must SURVIVE the damaged-manifest attach"
                 );
             }
-            let joined = warnings.lock().unwrap().join("\n");
+            let joined = warnings.join("\n");
             assert!(
                 joined.contains("sweep REFUSED") && joined.contains("cold-manifest.damaged"),
                 "the refusal must warn the operator what happened and how to recover, got: {joined}"
@@ -14337,17 +14347,13 @@ mod tests {
                 "the sentinel must survive the power cut: the AlreadyExists boot must have \
                  re-fsynced its directory entry"
             );
-            let warnings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            tracing::subscriber::with_default(
-                WarnCapture(std::sync::Arc::clone(&warnings)),
-                || {
-                    log.set_cold_store(
-                        Arc::new(FsColdStore::new(cold_fs.clone())),
-                        ColdStorageConfig::enabled(1),
-                    );
-                },
-            );
-            let joined = warnings.lock().unwrap().join("\n");
+            let warnings = logged(|| {
+                log.set_cold_store(
+                    Arc::new(FsColdStore::new(cold_fs.clone())),
+                    ColdStorageConfig::enabled(1),
+                );
+            });
+            let joined = warnings.join("\n");
             assert!(
                 joined.contains("sweep REFUSED"),
                 "the attach sweep must still REFUSE on the surviving sentinel, got: {joined}"
