@@ -34,7 +34,7 @@
 //! directory, never a corrupt log. The CLI maps the typed [`AdminError`] onto the frozen exit-code
 //! scheme.
 
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::{Checkpoint, RecoveredCheckpoint};
 use crate::compaction::directory_has_compacted_segment;
 use crate::dlq::{dead_letters_in, open_dead_letters, read_dlq_entries, DlqEntry, DLQ_SUBDIR};
 use crate::fs::Filesystem;
@@ -213,34 +213,55 @@ fn resolve_target(
 }
 
 /// Reads a group's CURRENT durable committed offset from its cursor checkpoint, or `None` if the
-/// group has no durable cursor yet. Reuses the broker's exact decode path (the dual-slot
-/// [`Checkpoint`] plus the [`AckCursor`] snapshot), so the "before" value the reset reports is the
-/// one the broker would itself recover.
+/// group has no durable cursor yet or if it cannot be read ([`unreadable_cursors`]). Reuses the broker's
+/// exact decode path (the dual-slot [`Checkpoint`] plus the [`AckCursor`] snapshot), so the "before" value
+/// the reset reports is the one the broker would itself recover.
 fn read_committed<F: Filesystem>(fs: &F, group: &str) -> Result<Option<u64>, StorageError> {
     let name = cursor_checkpoint_name(group);
     if !fs.exists(&name)? {
         return Ok(None);
     }
-    // An offline admin read (not the broker's live open), so it stays behavior-preserving: a
-    // `Damaged` classification (#1142) recovers as empty here, exactly like a torn slot, and the
-    // broker-open path is where damage is surfaced (warn + metric).
     let (_, recovered) = Checkpoint::open(fs.open(&name)?)?;
-    let Some(payload) = recovered.into_option() else {
-        return Ok(None);
-    };
-    // The current format is the full snapshot; a payload too short to be a snapshot is the legacy
-    // committed-only format (its leading 8 little-endian bytes the committed offset), matching the
-    // broker's `resume_cursor_from_snapshot`. Either way we only need the committed watermark.
-    if payload.len() >= AckCursor::SNAPSHOT_MIN_LEN {
-        if let Ok(cursor) = AckCursor::decode_snapshot(&payload) {
-            return Ok(Some(cursor.committed().get()));
+    let payload = recovered.into_option();
+    let cursor = payload.and_then(|payload| AckCursor::from_checkpoint(&payload));
+    Ok(cursor.map(|cursor| cursor.committed().get()))
+}
+
+/// A cursor checkpoint that has something in it, but no offset that can be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableCursor {
+    /// The work-group name (the empty string is the default group).
+    pub group: String,
+    /// Whether an offset is lost, because of damage or because a newer version has written it. The broker then
+    /// gives the group all messages again. If not, a crash has torn the first write to the checkpoint, so that
+    /// there was never an offset in it.
+    pub is_damaged: bool,
+}
+
+/// The cursors in the directory of a log that [`cursors_of`] leaves out because they cannot be read (#1206).
+/// An empty file is not one of them: the broker creates the file before it has something to write.
+///
+/// # Errors
+/// [`StorageError`] for an IO fault.
+pub fn unreadable_cursors<F: Filesystem>(fs: &F) -> Result<Vec<UnreadableCursor>, StorageError> {
+    let mut found = Vec::new();
+    for (group, name) in cursor_checkpoint_names(fs)? {
+        let file = fs.open(&name)?;
+        if file.len()? == 0 {
+            continue;
         }
+        let is_damaged = match Checkpoint::open(file)?.1 {
+            RecoveredCheckpoint::Valid(payload)
+                if AckCursor::from_checkpoint(&payload).is_some() =>
+            {
+                continue;
+            }
+            RecoveredCheckpoint::Valid(_) | RecoveredCheckpoint::Damaged => true,
+            RecoveredCheckpoint::Empty => false,
+        };
+        found.push(UnreadableCursor { group, is_damaged });
     }
-    let committed = payload
-        .get(..8)
-        .and_then(|s| <[u8; 8]>::try_from(s).ok())
-        .map_or(0, u64::from_le_bytes);
-    Ok(Some(committed))
+    Ok(found)
 }
 
 /// One work-group's cursor as the read-only `ironbus verify` fsck sees it (#601): the group name, its
@@ -266,9 +287,8 @@ pub struct CursorStatus {
 /// [`reset_consumer`] reports the "before" value with). It NEVER writes — it is the detect-and-report
 /// twin of `reset_consumer`, so an `ironbus verify` run leaves every cursor byte-for-byte unchanged.
 ///
-/// A cursor whose checkpoint is present but undecodable (both slots torn) is skipped, not reported as
-/// a mismatch: a torn cursor reverts to its prior durable slot on the broker's next open exactly as
-/// the checkpoint contract guarantees, so it is not a log inconsistency. Returns the statuses sorted
+/// A cursor whose checkpoint is present but undecodable is left out: [`unreadable_cursors`] has those. If a
+/// crash has torn a write, the offset before it is still there and counts. Returns the statuses sorted
 /// by cursor file name (matching `cursor_checkpoint_names`). Takes the filesystem BY VALUE (mirroring
 /// [`OfflineReader::open`] and [`reset_consumer`]) and returns it, so the caller can reuse the handle.
 ///
@@ -296,9 +316,7 @@ pub fn cursors_of<F: Filesystem>(
 
     let mut statuses = Vec::new();
     for (group, _file) in cursor_checkpoint_names(fs)? {
-        // Decode the committed watermark with the broker's exact codec. A cursor whose both slots are
-        // torn (no recovered payload) is skipped: the checkpoint reverts it cleanly on next open, so
-        // it is not a log inconsistency to flag.
+        // Decode the committed watermark with the broker's exact codec.
         if let Some(committed) = read_committed(fs, &group)? {
             let in_range = committed >= earliest && committed <= head;
             statuses.push(CursorStatus {
@@ -1659,6 +1677,79 @@ mod tests {
             good_bytes_before
         );
         assert_eq!(read_all(&fs.open(&name).unwrap()), bad_bytes_before);
+    }
+
+    /// A damaged checkpoint must not look like a group that never existed (#1206).
+    #[test]
+    fn an_unreadable_cursor_is_not_just_left_out() {
+        const SLOT: u64 = 78;
+        let fs = log_with(5);
+        let write = |group: &str, payloads: &[&[u8]]| {
+            let file = fs.create_new(&cursor_checkpoint_name(group)).unwrap();
+            let (mut checkpoint, _) = Checkpoint::open(file).unwrap();
+            for payload in payloads {
+                checkpoint.write(payload).unwrap();
+            }
+        };
+        let flip = |group: &str, slot: u64| {
+            let file = fs.open(&cursor_checkpoint_name(group)).unwrap();
+            assert_eq!(file.len().unwrap(), 2 * SLOT);
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, slot * SLOT + 10).unwrap();
+            file.write_all_at(&[byte[0] ^ 1], slot * SLOT + 10).unwrap();
+        };
+        let snapshot = |offset| {
+            let mut payload = Vec::new();
+            AckCursor::resume(Offset::new(offset)).encode_snapshot(&mut payload);
+            payload
+        };
+        // The first write goes to the second slot.
+        let two = [&snapshot(2)[..], &snapshot(3)[..]];
+        for group in ["", "damaged"] {
+            write(group, &two);
+            flip(group, 0);
+            flip(group, 1);
+        }
+        write("newest-damaged", &two);
+        flip("newest-damaged", 0);
+        write("oldest-damaged", &two);
+        flip("oldest-damaged", 1);
+        write("first-write-torn", &two[..1]);
+        flip("first-write-torn", 1);
+        write("never-written", &[]);
+        let mut newer = snapshot(2);
+        newer[0] += 1;
+        write("newer-version", &[&newer]);
+        write("oldest-version", &[&4u64.to_le_bytes()]);
+        write("too-short", &[b"short"]);
+
+        let found = unreadable_cursors(&fs).unwrap();
+        let mut found: Vec<_> = found
+            .iter()
+            .map(|cursor| (cursor.group.as_str(), cursor.is_damaged))
+            .collect();
+        found.sort_unstable();
+        let expected = [
+            ("", true),
+            ("damaged", true),
+            ("first-write-torn", false),
+            ("newer-version", true),
+            ("too-short", true),
+        ];
+        assert_eq!(found, expected);
+        let expected = [
+            ("newest-damaged".to_string(), 2),
+            ("oldest-damaged".to_string(), 3),
+            ("oldest-version".to_string(), 4),
+        ];
+        assert_eq!(cursor_map(&fs), expected);
+
+        // An operator who knows where the group was can put it there again.
+        let (reset, fs) = reset_consumer(fs, "damaged", ResetTarget::Offset(3)).unwrap();
+        assert_eq!((reset.previous_committed, reset.committed), (None, 3));
+        let found = unreadable_cursors(&fs).unwrap();
+        assert!(found.iter().all(|cursor| cursor.group != "damaged"));
+        assert!(cursor_map(&fs).contains(&("damaged".to_string(), 3)));
     }
 
     /// Reads a whole file's bytes (a test helper for the read-only assertions above).

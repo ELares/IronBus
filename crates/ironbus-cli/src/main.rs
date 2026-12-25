@@ -162,7 +162,7 @@ use ironbus_server::engine::{DiskFullPolicy, DurabilityLevel, Engine, EngineConf
 #[cfg(unix)]
 use ironbus_server::health::serve_health_connz_draining;
 #[cfg(unix)]
-use ironbus_storage::admin::{cursors_of, CursorStatus};
+use ironbus_storage::admin::{cursors_of, unreadable_cursors, CursorStatus, UnreadableCursor};
 #[cfg(unix)]
 use ironbus_storage::damage::DamagedRange;
 #[cfg(all(unix, feature = "zstd"))]
@@ -12903,6 +12903,8 @@ struct VerifyReport {
     /// The number of cursors that are out of range (a cursor-vs-log mismatch): a data-integrity
     /// finding that trips the non-zero exit even when the log itself is clean.
     cursor_mismatches: usize,
+    /// The cursors that cannot be read, with their logs. A damaged one trips the non-zero exit too (#1206).
+    unreadable_cursors: Vec<(String, UnreadableCursor)>,
     /// The count of durable DLQ records the read-only DLQ scan decoded (an integrity signal: the DLQ
     /// opened and decoded cleanly; a corrupt DLQ surfaces as a structural error before this).
     dlq_records: usize,
@@ -12915,20 +12917,27 @@ struct VerifyReport {
 #[cfg(unix)]
 impl VerifyReport {
     /// `true` when verify found nothing wrong: the log is clean (or torn-tail-only, NOT data loss)
-    /// AND no cursor is out of range. A present quarantine store is NOT itself an issue (it is the
-    /// expected forensic residue of a prior repair), so it does not flip this.
+    /// AND no cursor is out of range or damaged. A present quarantine store is NOT itself an issue (it is
+    /// the expected forensic residue of a prior repair), so it does not flip this.
     fn is_clean(&self) -> bool {
-        self.plan.exit_code() == 0 && self.cursor_mismatches == 0
+        self.exit_code() == 0
+    }
+
+    /// The cursors that are lost, with their logs.
+    fn damaged_cursors(&self) -> impl Iterator<Item = &(String, UnreadableCursor)> {
+        let unreadable = self.unreadable_cursors.iter();
+        unreadable.filter(|(_, cursor)| cursor.is_damaged)
     }
 
     /// The frozen exit code this verify run returns: 4 ([`EXIT_CORRUPT`]) if a log could not be read, else
-    /// 3 ([`EXIT_HANDLED_CORRUPTION`]) when it found
-    /// real data-loss corruption or a cursor-vs-log mismatch (the fsck found a problem), else 0. A
-    /// torn-tail-only result stays 0 (recovery's data-loss boundary). A missing dir (2) and a future
+    /// 3 ([`EXIT_HANDLED_CORRUPTION`]) when it found real data-loss corruption, a cursor-vs-log mismatch
+    /// or a damaged cursor (the fsck found a problem), else 0. A torn-tail-only result stays 0 (recovery's data-loss boundary). A missing dir (2) and a future
     /// layout (4) are mapped before the report is built.
     fn exit_code(&self) -> u8 {
         match self.plan.exit_code() {
-            0 if self.cursor_mismatches > 0 => EXIT_HANDLED_CORRUPTION,
+            0 if self.cursor_mismatches + self.damaged_cursors().count() > 0 => {
+                EXIT_HANDLED_CORRUPTION
+            }
             code => code,
         }
     }
@@ -12945,24 +12954,29 @@ impl VerifyReport {
 ///    `open_or_upgrade`) NEVER writes the v1 marker on an absent dir; a fully-valid FUTURE marker is
 ///    a structural block (exit 4), exactly as the broker would refuse to open it.
 /// 3. Validate every consumer cursor against the durable range of its log via [`cursors_of`] (read-only),
-///    flagging a cursor below `earliest_retained` or above `durable_head` as a mismatch.
+///    flagging a cursor below `earliest_retained` or above `durable_head` as a mismatch, and list those
+///    that cannot be read ([`unreadable_cursors`]).
 /// 4. Count the DLQ via [`read_dlq_entries`] (read-only) and report the forensic
 ///    [`quarantine`](ironbus_storage::quarantine) footprint
 ///    via [`ironbus_storage::quarantine::persisted_bytes`] (read-only).
 ///
 /// It writes the structured result (human, or `--json` `ironbus.cli.verify.v1`) and returns the exit
-/// code: 0 clean (or torn-tail-only), 3 it found and reported data-loss corruption or a cursor
-/// mismatch, 2 the data dir is missing, 4 the chain is structurally unreadable or a future layout
-/// marker blocks the open. It is the read-only twin of `repair`: it detects + reports, never repairs.
+/// code: 0 clean (or torn-tail-only), 3 it found and reported data-loss corruption, a cursor
+/// mismatch or a damaged cursor, 2 the data dir is missing, 4 the chain is structurally unreadable or a
+/// future layout marker blocks the open. It is the read-only twin of `repair`: it detects + reports, never
+/// repairs.
 #[cfg(unix)]
 fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), CliError> {
     // 1) The segment integrity scan: read-only, the same plan `scrub` computes (so the two agree). And
     // 3) every consumer cursor, validated against the durable range of its log. A cursor out of
     //    range is a cursor-vs-log mismatch the broker would clamp on next start; verify reports it.
     let mut cursors = Vec::new();
+    let mut unreadable = Vec::new();
     let plan = ScrubPlan::scan(data_dir, |log, reader| {
         let found = cursors_of(reader)?.into_iter();
         cursors.extend(found.map(|cursor| (log.to_string(), cursor)));
+        let found = unreadable_cursors(reader.filesystem())?.into_iter();
+        unreadable.extend(found.map(|cursor| (log.to_string(), cursor)));
         Ok(())
     })?;
     let cursor_mismatches = cursors.iter().filter(|(_, c)| !c.in_range).count();
@@ -12997,6 +13011,7 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
         layout_version,
         cursors,
         cursor_mismatches,
+        unreadable_cursors: unreadable,
         dlq_records,
         quarantine_bytes,
     };
@@ -13005,8 +13020,11 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
     if report.exit_code() == EXIT_HANDLED_CORRUPTION {
         // The structured result is already on stdout; the non-zero return only carries the exit code.
         return Err(CliError::HandledCorruption(format!(
-            "verify found {} data-loss corruption span(s) ({} byte(s)) and {} cursor mismatch(es)",
-            report.plan.data_loss_spans, report.plan.data_loss_bytes, report.cursor_mismatches,
+            "verify found {} data-loss corruption span(s) ({} byte(s)), {} cursor mismatch(es) and {} damaged cursor(s)",
+            report.plan.data_loss_spans,
+            report.plan.data_loss_bytes,
+            report.cursor_mismatches,
+            report.damaged_cursors().count(),
         )));
     }
     Ok(())
@@ -13071,12 +13089,13 @@ fn write_verify_human(
     }
     writeln!(
         out,
-        "verify: {} has issues: {} segment(s) scanned, {} byte(s) of data loss, {} torn-tail byte(s) (not data loss), {} cursor mismatch(es)",
+        "verify: {} has issues: {} segment(s) scanned, {} byte(s) of data loss, {} torn-tail byte(s) (not data loss), {} cursor mismatch(es), {} damaged cursor(s)",
         data_dir.display(),
         report.plan.segments,
         report.plan.data_loss_bytes,
         report.plan.torn_tail_bytes,
         report.cursor_mismatches,
+        report.damaged_cursors().count(),
     )?;
     report.plan.write_events(out)?;
     for (log, c) in report.cursors.iter().filter(|(_, c)| !c.in_range) {
@@ -13092,10 +13111,23 @@ fn write_verify_human(
             c.committed,
         )?;
     }
+    for (log, cursor) in report.damaged_cursors() {
+        let group = if cursor.group.is_empty() {
+            "(default)"
+        } else {
+            &cursor.group
+        };
+        writeln!(
+            out,
+            "  {}cursor group={group} {}",
+            log_label(log),
+            lost_position(log)
+        )?;
+    }
     report.plan.write_notes(false, out)?;
     report.plan.write_refusal(out)?;
-    // For damaged records in a finished segment, the lines above say what to do.
-    let what_next = if report.plan.is_refused() {
+    // For damaged records in a finished segment, the lines above say what to do. No repair changes a cursor.
+    let what_next = if report.plan.is_refused() || report.plan.events.is_empty() {
         ""
     } else {
         "; run `ironbus repair --apply --force` to quarantine + truncate"
@@ -13109,8 +13141,9 @@ fn write_verify_human(
 
 /// Renders the `verify` result as the single versioned `--json` object (`ironbus.cli.verify.v1`): the
 /// segment tallies + per-span `events` (the same field names the loss report and `scrub` use), the
-/// `cursors` array (group / committed / `in_range`), the `dlq_records` count, the `quarantine_bytes`
-/// footprint, the `layout_version`, the `exit_code` it is about to return, and `ok` (clean exit-0).
+/// `cursors` array (group / committed / `in_range`), the `unreadable_cursors`, the `dlq_records` count,
+/// the `quarantine_bytes` footprint, the `layout_version`, the `exit_code` it is about to return, and
+/// `ok` (clean exit-0).
 #[cfg(unix)]
 fn write_verify_json(
     data_dir: &Path,
@@ -13145,6 +13178,17 @@ fn write_verify_json(
         )?;
     }
     write!(out, "],\"cursor_mismatches\":{},", report.cursor_mismatches)?;
+    write!(out, "\"unreadable_cursors\":[")?;
+    for (n, (log, cursor)) in report.unreadable_cursors.iter().enumerate() {
+        let comma = if n > 0 { "," } else { "" };
+        write!(
+            out,
+            "{comma}{{{}{}}}",
+            log_json(log),
+            unreadable_json(cursor)
+        )?;
+    }
+    write!(out, "],")?;
     write!(out, "\"dlq_records\":{},", report.dlq_records)?;
     write!(out, "\"quarantine_bytes\":{},", report.quarantine_bytes)?;
     match report.layout_version {
@@ -13720,6 +13764,28 @@ fn log_json(log: &str) -> String {
         ),
         None => format!("\"log\":\"{}\",", escape_json(log)),
     }
+}
+
+/// What a damaged cursor checkpoint of the log `log` means, for people. Only a position in the default stream
+/// can be set by hand.
+#[cfg(unix)]
+fn lost_position(log: &str) -> &'static str {
+    if log.is_empty() {
+        "is damaged: its position is lost, and it gets all messages again unless \
+         `ironbus admin consumer-reset` sets one"
+    } else {
+        "is damaged: its position is lost, and it gets all messages again"
+    }
+}
+
+/// The members of the JSON object for a cursor that cannot be read.
+#[cfg(unix)]
+fn unreadable_json(cursor: &UnreadableCursor) -> String {
+    format!(
+        "\"group\":\"{}\",\"damaged\":{}",
+        escape_json(&cursor.group),
+        cursor.is_damaged
+    )
 }
 
 /// Writes the `scrub` result: the human plan (or the `ironbus.cli.scrub.v1` `--json` object). The
@@ -14452,11 +14518,21 @@ fn map_mgmt_admin_err(data_dir: &Path, e: ironbus_storage::admin::AdminError) ->
 
 /// Runs `group ls` (#586): lists every work-group's committed offset, lag, and in-range bit READ-ONLY
 /// over a STOPPED broker's data dir, via [`ironbus_storage::admin::list_group_lag`]. No lock is taken
-/// (it never mutates), matching the read-only offline verbs (`verify`/`dump`).
+/// (it never mutates), matching the read-only offline verbs (`verify`/`dump`). A group whose position is
+/// damaged is listed too, and makes this exit 3, as in `verify` (#1206).
 #[cfg(unix)]
 fn cmd_group_ls(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), CliError> {
-    let (lags, _fs) = ironbus_storage::admin::list_group_lag(StdFs::new(data_dir.to_path_buf()))
+    let (lags, fs) = ironbus_storage::admin::list_group_lag(StdFs::new(data_dir.to_path_buf()))
         .map_err(|e| map_mgmt_storage_err(data_dir, &e))?;
+    let unreadable = unreadable_cursors(&fs).map_err(|e| map_mgmt_storage_err(data_dir, &e))?;
+    let damaged = unreadable.iter().filter(|cursor| cursor.is_damaged).count();
+    let result = if damaged > 0 {
+        Err(CliError::HandledCorruption(format!(
+            "the saved position of {damaged} work-group(s) is damaged"
+        )))
+    } else {
+        Ok(())
+    };
     if json {
         write!(
             out,
@@ -14475,12 +14551,15 @@ fn cmd_group_ls(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(),
                 g.in_range,
             )?;
         }
-        writeln!(
-            out,
-            "],\"count\":{},\"ok\":true,\"exit_code\":0}}",
-            lags.len()
-        )?;
-    } else if lags.is_empty() {
+        write!(out, "],\"count\":{},\"unreadable\":[", lags.len())?;
+        for (i, cursor) in unreadable.iter().enumerate() {
+            let comma = if i > 0 { "," } else { "" };
+            write!(out, "{comma}{{{}}}", unreadable_json(cursor))?;
+        }
+        let exit_code = result.as_ref().map_or_else(CliError::exit_code, |()| 0);
+        let ok = result.is_ok();
+        writeln!(out, "],\"ok\":{ok},\"exit_code\":{exit_code}}}")?;
+    } else if lags.is_empty() && damaged == 0 {
         writeln!(out, "no work-groups (no durable cursor checkpoints)")?;
     } else {
         for g in &lags {
@@ -14500,8 +14579,16 @@ fn cmd_group_ls(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(),
                 g.committed, g.lag,
             )?;
         }
+        for cursor in unreadable.iter().filter(|cursor| cursor.is_damaged) {
+            let label = if cursor.group.is_empty() {
+                "(default)".to_string()
+            } else {
+                format!("{:?}", cursor.group)
+            };
+            writeln!(out, "group {label} {}", lost_position(""))?;
+        }
     }
-    Ok(())
+    result
 }
 
 /// Runs `group info <name>` (#586): one work-group's committed offset, lag, and in-range bit. A group
@@ -14513,14 +14600,20 @@ fn cmd_group_info(
     json: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let (lags, _fs) = ironbus_storage::admin::list_group_lag(StdFs::new(data_dir.to_path_buf()))
+    let (lags, fs) = ironbus_storage::admin::list_group_lag(StdFs::new(data_dir.to_path_buf()))
         .map_err(|e| map_mgmt_storage_err(data_dir, &e))?;
+    let unreadable = unreadable_cursors(&fs).map_err(|e| map_mgmt_storage_err(data_dir, &e))?;
     let g = lags.iter().find(|g| g.group == group).ok_or_else(|| {
         let label = if group.is_empty() {
             "(default)".to_string()
         } else {
             format!("{group:?}")
         };
+        let mut damaged = unreadable.iter().filter(|cursor| cursor.is_damaged);
+        if damaged.any(|cursor| cursor.group == group) {
+            let what = lost_position("");
+            return CliError::HandledCorruption(format!("work-group {label} {what}"));
+        }
         CliError::NotFound(format!(
             "no work-group {label} (no durable cursor checkpoint)"
         ))

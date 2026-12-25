@@ -244,6 +244,142 @@ fn what_a_broker_leaves_behind_is_clean() {
     }
 }
 
+/// Leaves the data directory of a broker behind in which the group `workers` has acked three of the four
+/// messages in the default stream, and as many in `orders`.
+fn save_positions(data: &Path) {
+    let broker = Broker::start(data, &["--checkpoint-interval", "1"]);
+    let config = ClientConfig {
+        understands_streams: true,
+        ..ClientConfig::default()
+    };
+    let mut client = broker.connect_with(config);
+    client.declare_stream("orders").unwrap();
+    for n in 0..4 {
+        client.produce(&message(&[n])).unwrap();
+        client.publish_to("orders", &message(&[n])).unwrap();
+    }
+    for stream in ["", "orders"] {
+        if stream.is_empty() {
+            client.subscribe("workers").unwrap();
+        } else {
+            client.subscribe_to(stream, "workers").unwrap();
+        }
+        let messages = client.fetch(4).unwrap().messages;
+        assert_eq!(messages.len(), 4);
+        for message in &messages[..3] {
+            client.ack(message.offset, message.generation).unwrap();
+        }
+    }
+    broker.stop();
+}
+
+/// Without a consumer there is no position. Nothing is lost either if a crash has torn the very first write of
+/// one.
+#[test]
+fn a_position_that_was_never_saved_is_not_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    save_positions(data);
+    let unused = data.join("cursor.ckpt");
+    assert_eq!(std::fs::read(&unused).unwrap(), []);
+    for (written, listed) in [(0, "[]"), (20, "[{\"group\":\"\",\"damaged\":false}]")] {
+        std::fs::write(&unused, vec![1; written]).unwrap();
+        for (command, list) in [
+            ("verify --json", "unreadable_cursors"),
+            ("group ls --json", "unreadable"),
+        ] {
+            let (code, json, _) = ironbus(command, data);
+            assert_eq!(code, 0, "{json}");
+            assert_all_in(&json, &[&format!("\"{list}\":{listed},")]);
+        }
+    }
+}
+
+/// A consumer whose position is damaged is not the same as no consumer (#1206).
+#[test]
+fn a_damaged_position_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    save_positions(data);
+    let position = "cursor-776f726b657273.ckpt";
+    let positions = [data.join(position), data.join(ORDERS).join(position)];
+    let flip = |slot: usize| {
+        for file in &positions {
+            let mut bytes = std::fs::read(file).unwrap();
+            let at = bytes.len() / 2 * slot + 10;
+            bytes[at] ^= 1;
+            std::fs::write(file, bytes).unwrap();
+        }
+    };
+    let (code, json, _) = ironbus("verify --json", data);
+    assert_eq!(code, 0, "{json}");
+    let intact = "\"group\":\"workers\",\"committed\":3,\"in_range\":true}";
+    assert_eq!(json.matches(intact).count(), 2, "{json}");
+
+    // One slot is enough: a crash can tear the other one.
+    flip(0);
+    let (code, json, _) = ironbus("verify --json", data);
+    assert_eq!(code, 0, "{json}");
+    assert_eq!(json.matches("\"in_range\":true}").count(), 2, "{json}");
+    assert_all_in(
+        &json,
+        &["\"cursor_mismatches\":0,\"unreadable_cursors\":[],"],
+    );
+
+    flip(1);
+    let before = files(data);
+    let lost = "is damaged: its position is lost, and it gets all messages again";
+    let (code, human, error) = ironbus("verify", data);
+    assert_eq!(code, 3, "{human}");
+    assert_all_in(
+        &human,
+        &[
+            "0 cursor mismatch(es), 2 damaged cursor(s)\n",
+            &format!(
+                "\n  cursor group=workers {lost} unless `ironbus admin consumer-reset` sets one\n"
+            ),
+            &format!("\n  stream \"orders\" in {ORDERS}: cursor group=workers {lost}\n"),
+        ],
+    );
+    assert!(!human.contains("ironbus repair"), "{human}");
+    assert_all_in(&error, &["2 damaged cursor(s)"]);
+    let (code, json, _) = ironbus("verify --json", data);
+    assert_eq!(code, 3, "{json}");
+    assert_all_in(
+        &json,
+        &[
+            "\"cursors\":[],\"cursor_mismatches\":0,\"unreadable_cursors\":[\
+             {\"group\":\"workers\",\"damaged\":true},{\"log\":\"streams/6f7264657273\",\
+             \"stream\":\"orders\",\"group\":\"workers\",\"damaged\":true}],",
+            "\"ok\":false,\"exit_code\":3}",
+        ],
+    );
+    let (code, human, _) = ironbus("group ls", data);
+    assert_eq!(code, 3, "{human}");
+    assert_all_in(&human, &[&format!("group \"workers\" {lost}")]);
+    let (code, json, _) = ironbus("group ls --json", data);
+    assert_eq!(code, 3, "{json}");
+    assert_all_in(
+        &json,
+        &[
+            "\"groups\":[],\"count\":0,\"unreadable\":[{\"group\":\"workers\",\"damaged\":true}],\
+           \"ok\":false,\"exit_code\":3}",
+        ],
+    );
+    let (code, _, error) = ironbus("group info workers", data);
+    assert_eq!(code, 3, "{error}");
+    assert_all_in(&error, &[&format!("work-group \"workers\" {lost}")]);
+    let (code, _, error) = ironbus("group info others", data);
+    assert_eq!(code, 2, "{error}");
+    assert_eq!(files(data), before);
+
+    // The broker does what these commands say.
+    let broker = Broker::start(data, &[]);
+    let mut client = broker.connect();
+    client.subscribe("workers").unwrap();
+    assert_eq!(client.fetch(4).unwrap().messages.len(), 4);
+}
+
 #[test]
 fn every_log_is_checked_and_repaired() {
     let dir = tempfile::tempdir().unwrap();

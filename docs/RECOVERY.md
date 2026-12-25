@@ -704,7 +704,11 @@ every byte.
   replicas and so on (#1076). Then it ALSO validates
   the layout marker (section 1.1 / #670) and every consumer cursor against the durable
   range `[earliest_retained, durable_head]` of its log, and reports the forensic
-  `quarantine/` footprint. A log in a subdirectory that has compacted segments cannot be
+  `quarantine/` footprint. A cursor is damaged if neither of its two slots can be read, or if
+  this version does not understand what is in them (#1206): the group's position is lost, and
+  the broker gives it all messages again, unless `ironbus admin consumer-reset` sets a
+  position first, which it can for the default stream. One damaged slot alone is no finding,
+  because the other one counts. A log in a subdirectory that has compacted segments cannot be
   read yet; the report says so. It **MUTATES NOTHING**: a torn tail or corruption is
   DETECTED and REPORTED — never truncated, never quarantined, never a cursor
   rewritten. It is built entirely from the read-only `OfflineReader`,
@@ -712,7 +716,7 @@ every byte.
   v1 marker), `cursors_of`, `read_dlq_entries`, and `quarantine::persisted_bytes`.
   Exit codes (the frozen scheme): **0** clean (a torn-tail-only result stays 0, the
   data-loss boundary of section 1.3), **3** it found and reported real data-loss
-  corruption OR a cursor-vs-log mismatch, **2** the data dir is missing, **4** the
+  corruption, a cursor-vs-log mismatch OR a damaged cursor, **2** the data dir is missing, **4** the
   chain of a log is structurally unreadable (or a future layout marker blocks the open,
   section 1.1). The report covers all other logs then too. Damaged records that were given
   up earlier are only a note, and so is a damaged footer that costs nothing.
@@ -720,7 +724,9 @@ every byte.
   segment `events` (log + segment id + byte span + reason + `data_loss`, and the offsets,
   except for a tail that is cut off), the logs that are `unreadable`, `given_up_records`,
   `damaged_footers`, `start_refused`, the `cursors`
-  array, `dlq_records`, `quarantine_bytes`, `layout_version`, and the `exit_code`.
+  array, the `unreadable_cursors` (with `damaged: false` for one whose very first write a crash
+  has torn, so that there was no position to lose), `dlq_records`, `quarantine_bytes`,
+  `layout_version`, and the `exit_code`.
 
 - **`ironbus repair --data-dir <dir> [--apply --force] [--json]`** — the MUTATING
   command, recovery made explicit and offline. With NO flags it is the read-only
@@ -799,7 +805,8 @@ starting (section 3.6).
    broker blocks `repair --apply` with exit 5).
 2. **`ironbus verify --data-dir <dir> --json`** — see WHAT is wrong, WHERE (segment +
    byte offset), and HOW MUCH is lost (bounded by the I3 caps). Exit 3 means a
-   data-loss corruption or a cursor mismatch; exit 0 means clean or torn-tail-only.
+   data-loss corruption, a cursor mismatch or a damaged cursor; exit 0 means clean or
+   torn-tail-only.
    This mutates nothing, so it is always safe to run. If there is an intact copy of the
    segment in a backup, restore it now.
 3. **`ironbus repair --data-dir <dir>`** (no flags) — review the read-only PLAN: what
