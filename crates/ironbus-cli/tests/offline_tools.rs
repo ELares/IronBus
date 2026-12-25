@@ -335,14 +335,14 @@ fn a_damaged_position_is_reported() {
     };
     let (code, json, _) = ironbus("verify --json", data);
     assert_eq!(code, 0, "{json}");
-    let intact = "\"group\":\"workers\",\"committed\":3,\"in_range\":true}";
+    let intact = "\"group\":\"workers\",\"committed\":3,\"in_range\":true,\"past_end\":false}";
     assert_eq!(json.matches(intact).count(), 2, "{json}");
 
     // One slot is enough: a crash can tear the other one.
     flip(0);
     let (code, json, _) = ironbus("verify --json", data);
     assert_eq!(code, 0, "{json}");
-    assert_eq!(json.matches("\"in_range\":true}").count(), 2, "{json}");
+    assert_eq!(json.matches("\"in_range\":true").count(), 2, "{json}");
     assert_all_in(
         &json,
         &["\"cursor_mismatches\":0,\"unreadable_cursors\":[],"],

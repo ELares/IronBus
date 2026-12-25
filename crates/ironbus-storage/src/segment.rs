@@ -2070,6 +2070,12 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         &self.header
     }
 
+    /// The ids of the cipher suite and the key that the records are encrypted with, if they are.
+    #[cfg(feature = "encryption")]
+    pub(crate) fn encrypted_with(&self) -> Option<(u8, u64)> {
+        self.aead
+    }
+
     /// Opens a segment WITH a loaded key ring so [`SegmentReader::scan_decrypted`] can decrypt an
     /// at-rest-encrypted segment (#780). A plaintext segment ignores the ring. Behind the `encryption`
     /// feature.

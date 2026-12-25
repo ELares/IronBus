@@ -46,11 +46,12 @@ flag and code does.
 | `admin dlq-redrive` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Re-inject the dead-lettered records from the durable DLQ sink back onto the main log, crash-safely and idempotently, under the exclusive lock (broker stopped). (#299) |
 | `group ls` / `group info <name>` | OFFLINE read-only (reads `--data-dir`) | Unix only in v1 | List every work-group's committed offset, lag, and in-range bit / one group's. A missing group is not-found (exit 2), and one whose saved position is damaged is exit 3. No lock (read-only). (#586) |
 | `group reset <name> --to <…>` | OFFLINE MUTATING | Unix only in v1 | Convenience alias for `admin consumer-reset` (the identical cursor rewrite). (#586) |
-| `group purge <name>` / `group rm <name>` | OFFLINE MUTATING | Unix only in v1 | DROP a work-group's durable cursor. DESTRUCTIVE: requires `--force` (or `--yes`); a missing group is not-found (exit 2). Under the exclusive lock. (#586) |
+| `group purge <name>` / `group rm <name>` | OFFLINE MUTATING | Unix only in v1 | DROP a work-group: its position and its delivery counts. Retention no longer keeps messages for it, and if somebody uses it again, it starts with the oldest message. DESTRUCTIVE: requires `--force` (or `--yes`); a missing group is not-found (exit 2). Under the exclusive lock. (#586) |
 | `stream ls` / `stream info <name>` | OFFLINE read-only | Unix only in v1 | List every stream's durable range, record count, and recovery loss bit / one stream's (the default stream is the root log). A missing named stream is not-found (exit 2). No lock. (#586) |
 | `stream create <name>` | OFFLINE MUTATING | Unix only in v1 | Declare a named stream's durable log (idempotent). Under the exclusive lock. (#586) |
 | `stream bind <subject> <stream>` | OFFLINE MUTATING (declares the target) | Unix only in v1 | Declare the binding's target stream offline; the subject→stream ROUTE itself is applied at broker runtime over the wire (`BindSubject`, admin scope) and is NOT persisted in the data directory. (#586) |
-| `stream purge <name>` / `stream rm <name>` | OFFLINE MUTATING | Unix only in v1 | DROP a named stream's records. DESTRUCTIVE: requires `--force`; the default stream cannot be purged here; a missing stream is not-found (exit 2). Under the exclusive lock. (#586) |
+| `stream purge <name>` | OFFLINE MUTATING | Unix only in v1 | DROP a named stream's records. The next one gets the offset that it would have got anyway, so the positions of consumers stay right. Dead letters stay. DESTRUCTIVE: requires `--force`; a missing stream is not-found (exit 2). Not for the default stream, nor with `--storage-mode shared-wal`, where all streams share one log. Under the exclusive lock. (#586) |
+| `stream rm <name>` | OFFLINE MUTATING | Unix only in v1 | REMOVE a named stream with its records, its dead letters, and the positions of its groups. This also works if the stream is so damaged that the broker cannot open it. Subjects stay bound to it, so a message with such a subject creates the stream again. The rest is as with `stream purge`. (#586) |
 | `dlq ls` | OFFLINE read-only | Unix only in v1 | Count the durable dead-letter records and summarize by group. No lock. (#595) |
 | `dlq peek [--limit n]` | OFFLINE read-only | Unix only in v1 | Read-only dead-letter view (the same reader as `dump --dlq`). No lock. (#595) |
 | `dlq redrive` | OFFLINE MUTATING | Unix only in v1 | Re-inject the dead-letter records onto the main log (the same crash-safe, idempotent op as `admin dlq-redrive`; a feature NATS lacks). Under the exclusive lock. (#595) |
@@ -814,7 +815,9 @@ to the range ends; an explicit `--to <offset>` OUTSIDE the range is REJECTED wit
 than silently snapped), so an operator who names an offset that does not exist sees the mistake. The
 rewritten cursor is the `AckCursor::resume(target)` snapshot (the committed watermark, no
 acked-ahead set) written through the same crash-safe dual-slot CRC checkpoint the broker writes, to
-`cursor.ckpt` (the default group) or `cursor-<hex(name)>.ckpt` (a named group).
+`cursor.ckpt` (the default group) or `cursor-<hex(name)>.ckpt` (a named group). The group's delivery
+counts (`attempts.ckpt` or `attempts-<hex(name)>.ckpt`) are removed, so a message that it gets again
+counts as new and is not dead-lettered early.
 
 Exit codes: `0` success, `1` usage (bad flag, missing `--data-dir`/`--group`/`--to`, or an
 out-of-range explicit offset), `2` data dir not found, `4` structurally corrupt/blocked, `5` a

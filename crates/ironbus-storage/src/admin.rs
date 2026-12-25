@@ -39,11 +39,12 @@ use crate::compaction::directory_has_compacted_segment;
 use crate::dlq::{dead_letters_in, open_dead_letters, read_dlq_entries, DlqEntry, DLQ_SUBDIR};
 use crate::fs::Filesystem;
 use crate::io::{last_nonzero_end, RandomAccessFile};
-use crate::layout::STREAMS_SUBDIR;
+use crate::layout::{SHARED_WAL_SUBDIR, STREAMS_SUBDIR};
 use crate::log::{Append, AtRestCrypto, Log, LogConfig};
 use crate::naming::{
-    cursor_checkpoint_name, cursor_checkpoint_names, is_valid_stream_name,
-    parse_stream_subdir_name, stream_subdir_name,
+    attempts_checkpoint_name, cursor_checkpoint_name, cursor_checkpoint_names,
+    is_valid_stream_name, parse_segment_file_name, parse_stream_subdir_name, segment_file_name,
+    segment_ids, stream_subdir_name,
 };
 use crate::offline::{find_logs, OfflineReader};
 use crate::segment::StorageError;
@@ -266,18 +267,22 @@ pub fn unreadable_cursors<F: Filesystem>(fs: &F) -> Result<Vec<UnreadableCursor>
 }
 
 /// One work-group's cursor as the read-only `ironbus verify` fsck sees it (#601): the group name, its
-/// durable committed offset (decoded with the broker's exact codec), and whether that offset is valid
-/// against the durable range `[earliest_retained, durable_head]`. A cursor below `earliest_retained`
-/// (its records were reaped out from under it) or above `durable_head` (it points past the end of the
-/// log) is a cursor-vs-log MISMATCH the broker would clamp on next start; verify only REPORTS it.
+/// durable committed offset (decoded with the broker's exact codec), and where that offset is against the
+/// durable range `[earliest_retained, durable_head]`. Below `earliest_retained` is not an error: a purge or
+/// `drop-oldest` has deleted records that the group had not confirmed, or retention did not wait for a group that
+/// had unsubscribed. The group is told so when it comes back. Above `durable_head` is a cursor-vs-log MISMATCH,
+/// because the log has lost records that the group had confirmed. The broker would clamp it on next start; verify
+/// only REPORTS it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CursorStatus {
     /// The work-group name (the empty string is the default group).
     pub group: String,
     /// The durable committed offset the cursor decoded to.
     pub committed: u64,
-    /// `true` when `committed` is within `[earliest_retained, durable_head]`; `false` is a mismatch.
+    /// `true` when `committed` is within `[earliest_retained, durable_head]`.
     pub in_range: bool,
+    /// `true` when `committed` is above `durable_head`, which is a mismatch.
+    pub is_past_end: bool,
 }
 
 /// Inspects every durable consumer cursor in a STOPPED broker's data directory READ-ONLY (#601, the
@@ -319,11 +324,11 @@ pub fn cursors_of<F: Filesystem>(
     for (group, _file) in cursor_checkpoint_names(fs)? {
         // Decode the committed watermark with the broker's exact codec.
         if let Some(committed) = read_committed(fs, &group)? {
-            let in_range = committed >= earliest && committed <= head;
             statuses.push(CursorStatus {
                 group,
                 committed,
-                in_range,
+                in_range: (earliest..=head).contains(&committed),
+                is_past_end: committed > head,
             });
         }
     }
@@ -376,6 +381,8 @@ pub fn reset_consumer<F: Filesystem>(
     let mut payload = Vec::new();
     cursor.encode_snapshot(&mut payload);
 
+    // What the group gets from here on counts as new, also if it was delivered before.
+    remove_if_exists(&fs, &attempts_checkpoint_name(group))?;
     // Open (creating + dir-syncing on first use) the cursor checkpoint and write through the
     // dual-slot CRC checkpoint, exactly as `Engine::write_group_checkpoint` does.
     write_cursor_checkpoint(&fs, group, &payload)?;
@@ -544,48 +551,49 @@ fn write_redrive_watermark<F: Filesystem>(fs: &F, watermark: u64) -> Result<(), 
 // ---------------------------------------------------------------------------
 
 /// The outcome of dropping a work-group's durable state offline (#586, `group purge`/`group rm`):
-/// whether a cursor checkpoint was actually removed, so the CLI reports "removed" vs "no such
-/// group" (the not-found path is the caller's, mapped to exit 2). `purge` and `rm` perform the SAME
-/// durable mutation today — a work-group's only durable footprint is its cursor checkpoint — so they
-/// share this outcome; they differ only in the CLI's wording/intent (`purge` = drop progress, `rm` =
-/// forget the group), and a future per-group durable attribute would extend `rm` without changing
-/// `purge`.
+/// whether there was such a group, so the CLI reports "removed" vs "no such group" (the not-found path is
+/// the caller's, mapped to exit 2). `purge` and `rm` do the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupDropOutcome {
-    /// `true` when a durable cursor checkpoint existed and was removed; `false` when the group had no
+    /// `true` when the group had a position or delivery counts on the disk; `false` when the group had no
     /// durable footprint (the caller surfaces this as not-found so a typo is never a silent success).
     pub existed: bool,
 }
 
-/// Removes a work-group's durable cursor checkpoint from a STOPPED broker's data directory (#586,
-/// `group purge`/`group rm`). The broker must be STOPPED and the caller holds the exclusive data-dir
-/// lock, exactly as [`reset_consumer`]. The group name is validated against the broker's rule FIRST
-/// (an invalid name is refused before any IO), so this never deletes a foreign file.
+/// Removes a work-group from a STOPPED broker's data directory (#586, `group purge`/`group rm`): its cursor
+/// checkpoint, and the one with its delivery counts. The broker must be STOPPED and the caller holds the
+/// exclusive data-dir lock, exactly as [`reset_consumer`]. The group name is validated against the broker's rule
+/// FIRST (an invalid name is refused before any IO), so this never deletes a foreign file.
 ///
-/// The cursor checkpoint (`cursor.ckpt` for the default group, `cursor-<hex(name)>.ckpt` for a named
-/// one) is a work-group's ONLY durable footprint today, so removing it is the complete drop: the
-/// broker's next start sees no cursor for the group and treats it as fresh (it resumes from the
-/// log's earliest retained offset on first poll, exactly as a never-seen group). The removal is
-/// directory-fsynced so it is crash-durable (a power loss after this returns never resurrects the
-/// cursor). `existed == false` means there was nothing to remove (the group had no durable cursor);
-/// the caller decides whether that is not-found.
+/// The broker's next start sees nothing of the group then and treats it as fresh: it starts at the log's earliest
+/// retained offset on its first poll, exactly as a never-seen group, and until then retention does not keep
+/// anything for it. `existed == false` means there was nothing to remove; the caller decides whether that is
+/// not-found.
 ///
 /// # Errors
 /// [`AdminError::InvalidGroup`] for a name the broker would never resume; [`AdminError::Storage`]
-/// for an IO fault removing the checkpoint or fsyncing the directory.
+/// for an IO fault removing a checkpoint or fsyncing the directory.
 pub fn drop_group<F: Filesystem>(fs: &F, group: &str) -> Result<GroupDropOutcome, AdminError> {
     // Reject a name the broker would never resume BEFORE any IO, so a drop never targets a foreign
     // file (the empty default group is always valid). This mirrors `reset_consumer`'s ordering.
     validate_group(group)?;
-    let name = cursor_checkpoint_name(group);
-    if !fs.exists(&name).map_err(StorageError::Io)? {
-        return Ok(GroupDropOutcome { existed: false });
+    // The position goes last. With delivery counts alone, the broker takes a group for one that has not confirmed
+    // anything yet, and retention keeps all messages for it.
+    let had_attempts = remove_if_exists(fs, &attempts_checkpoint_name(group))?;
+    let had_cursor = remove_if_exists(fs, &cursor_checkpoint_name(group))?;
+    Ok(GroupDropOutcome {
+        existed: had_attempts || had_cursor,
+    })
+}
+
+/// Removes a file for good, and returns whether there was one.
+fn remove_if_exists<F: Filesystem>(fs: &F, name: &str) -> Result<bool, StorageError> {
+    let exists = fs.exists(name)?;
+    if exists {
+        fs.remove(name)?;
+        fs.sync_dir()?;
     }
-    fs.remove(&name).map_err(StorageError::Io)?;
-    // Make the removal crash-durable: a power loss after this returns must not resurrect the cursor
-    // (the same fsync-the-directory discipline a create uses, applied to a remove).
-    fs.sync_dir().map_err(StorageError::Io)?;
-    Ok(GroupDropOutcome { existed: true })
+    Ok(exists)
 }
 
 /// One named work-group's lag against the durable log (#586, `group info`/`group ls`): its committed
@@ -797,77 +805,109 @@ pub fn create_stream<F: Filesystem + Clone, C: Clock + Clone>(
     set.declare(&id)
 }
 
-/// The outcome of a DESTRUCTIVE offline stream op (#586, `stream purge`/`stream rm`): how many
-/// durable records were dropped and how many segment files were removed, so the CLI reports exactly
-/// what was destroyed. `purge` empties the stream (drops its records, keeping the stream's directory
-/// so it stays a declared, ready stream); `rm` does the same removal of records (a named stream's
-/// only durable content is its segments), and the CLI's `rm` wording reflects forgetting the stream.
+/// What [`purge_stream`] has deleted, so that the CLI can say it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamPurgeOutcome {
-    /// The number of durable records the stream held before the purge (`durable_head -
-    /// earliest_retained`), i.e. how many records this op dropped.
+    /// The number of records that the stream had.
     pub records: u64,
-    /// The number of segment files removed from the stream's log.
+    /// The number of segment files that were removed from the stream's log.
     pub segments_removed: u64,
 }
 
-/// Drops every durable record of a NAMED stream by removing its segment files (#586, `stream
-/// purge`/`stream rm`), under the exclusive data-dir lock on a STOPPED broker. DESTRUCTIVE: the
-/// records are gone after this (the caller gates it behind an explicit `--force`/`--yes` and a
-/// count-of-what-will-be-deleted message). Returns the record + segment counts so the CLI reports
-/// exactly what was destroyed.
-///
-/// The op opens the stream's log read-only FIRST (via [`open_stream_reader`]) to learn the record
-/// count and the segment ids — this also VALIDATES the chain, so a corrupt stream surfaces the same
-/// typed error the read-only verbs return BEFORE any deletion (fail-closed: a stream that does not
-/// open cleanly is never half-deleted). Then each segment file is removed and the directory is
-/// fsynced ONCE, so the empty stream is crash-durable. The stream's `streams/<hex>/` directory is
-/// PRESERVED (an empty directory), so the stream stays declared and ready to receive again — exactly
-/// the `purge` semantics (empty, not forgotten). The DEFAULT stream `""` cannot be purged here (it is
-/// the root log shared with the default group's durable state); the caller refuses it up front.
+/// What [`remove_stream`] has deleted, so that the CLI can say it.
+#[derive(Debug)]
+pub struct StreamRemoval {
+    /// The number of records that the stream had, or why its log could not be read.
+    pub records: Result<u64, StorageError>,
+    /// The number of segment files that were removed.
+    pub segments_removed: u64,
+}
+
+/// The directory of a NAMED stream whose log is there and can be deleted.
 ///
 /// # Errors
-/// [`StorageError`] for an invalid name, a missing/corrupt stream log (fail-closed: refused before
-/// any deletion), or an IO fault removing a segment or fsyncing.
-pub fn purge_stream<F: Filesystem + Clone>(
-    fs: &F,
-    stream: &str,
-) -> Result<StreamPurgeOutcome, StorageError> {
-    // Refuse an invalid name and the default stream BEFORE any IO (the default stream is not a
-    // `streams/` child and shares the root log; purging it is out of scope for this op).
+/// [`StorageError::Io`] of the kind `InvalidInput` for an invalid name or the default stream, which has the root
+/// log, `NotFound` if there is no such stream, and `Unsupported` if all streams share one log (#597).
+fn own_log_of<F: Filesystem + Clone>(fs: &F, stream: &str) -> Result<F, StorageError> {
     if !is_valid_stream_name(stream) {
         return Err(StorageError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("invalid stream name {stream:?}"),
         )));
     }
-    // Probe + open the stream subdir WITHOUT creating it: a missing stream is a not-found
-    // (fail-closed), never a phantom empty stream materialized as a side effect of a destructive op.
-    // Then open the stream's log read-only FIRST: this validates the chain (a corrupt stream is
-    // refused here, before any deletion — fail-closed) and yields the record count + segment ids.
-    let dir_fs = open_named_stream_subdir(fs, stream)?;
-    let reader = OfflineReader::open(dir_fs)?;
-    let records = reader
-        .durable_head()
-        .get()
-        .saturating_sub(reader.earliest_retained().get());
-    let segment_ids: Vec<u64> = reader.segment_ids().to_vec();
-    let dir_fs = reader.into_filesystem();
+    let dir = open_named_stream_subdir(fs, stream)?;
+    if fs.subdir_exists(SHARED_WAL_SUBDIR)? {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "all streams share one log here (--storage-mode shared-wal), so the records of a single stream \
+             cannot be deleted",
+        )));
+    }
+    Ok(dir)
+}
 
-    // Remove each segment file, then fsync the directory ONCE so the now-empty stream is crash-durable.
-    let mut segments_removed = 0u64;
-    for id in &segment_ids {
-        dir_fs
-            .remove(&crate::naming::segment_file_name(*id))
-            .map_err(StorageError::Io)?;
-        segments_removed += 1;
-    }
-    if segments_removed > 0 {
-        dir_fs.sync_dir().map_err(StorageError::Io)?;
-    }
+/// Deletes all records of a NAMED stream (#586, `stream purge`), under the exclusive data-dir lock on a STOPPED
+/// broker. DESTRUCTIVE: the caller gates it behind an explicit `--force`/`--yes` and a message that says how much
+/// will be deleted.
+///
+/// The stream goes on where it was: the next record gets the same offset as without this. So the positions of
+/// consumers stay right, whether the broker keeps them or they do so themselves, and offsets are not used twice
+/// (I5). Its dead letters and what was quarantined of it stay as well.
+///
+/// This works without the encryption key, and also if records are damaged. If the damage is so bad that the broker
+/// would not open the log with [`DamagedSegments::Accept`](crate::log::DamagedSegments::Accept) either, there is
+/// still [`remove_stream`].
+///
+/// # Errors
+/// [`StorageError::Io`] of the kind `InvalidInput` for an invalid name or the default stream, `NotFound` for a
+/// missing stream, and `Unsupported` if all streams share one log. As [`Log::open`] if the log cannot be opened,
+/// before anything is deleted. If a segment cannot be deleted, or if there is no space for the next one, the
+/// stream still has the records that were not deleted before that.
+pub fn purge_stream<F: Filesystem + Clone, C: Clock>(
+    fs: &F,
+    clock: C,
+    stream: &str,
+) -> Result<StreamPurgeOutcome, StorageError> {
+    let dir = own_log_of(fs, stream)?;
+    let summary = stream_summary(fs, stream);
+    let mut log = Log::open_to_purge(dir, clock)?;
+    // The log also counts damaged records, but it can read a compacted log.
+    let records = summary.map_or_else(|_| log.durable_record_count(), |summary| summary.records);
+    let segments_removed = log.purge()?.segments_reaped;
     Ok(StreamPurgeOutcome {
         records,
         segments_removed,
+    })
+}
+
+/// Deletes a NAMED stream with everything that belongs to it (#586, `stream rm`): its records, the positions of its
+/// consumer groups, its dead letters, and what was quarantined of it. Under the exclusive data-dir lock on a
+/// STOPPED broker, and gated like [`purge_stream`].
+///
+/// It does not have to read the log, so it can delete a stream that the broker cannot open any more. If it is
+/// interrupted, the stream still exists with some of its records, and doing it again finishes it.
+///
+/// # Errors
+/// [`StorageError::Io`] of the kind `InvalidInput` for an invalid name or the default stream, `NotFound` for a
+/// missing stream, `Unsupported` if all streams share one log, or an IO fault.
+pub fn remove_stream<F: Filesystem + Clone>(
+    fs: &F,
+    stream: &str,
+) -> Result<StreamRemoval, StorageError> {
+    let dir = own_log_of(fs, stream)?;
+    let records = stream_summary(fs, stream).map(|summary| summary.records);
+    let segments = segment_ids(&dir)?;
+    // The positions of consumers go first. Without its segments, a log starts anew, and they would be wrong.
+    clear_dir(&dir, &|name| parse_segment_file_name(name).is_some())?;
+    for &id in &segments {
+        dir.remove(&segment_file_name(id))?;
+    }
+    let streams = fs.subdir(STREAMS_SUBDIR)?;
+    streams.remove_subdir(&stream_subdir_name(stream))?;
+    streams.sync_dir()?;
+    Ok(StreamRemoval {
+        records,
+        segments_removed: segments.len() as u64,
     })
 }
 
@@ -1474,7 +1514,7 @@ where
         if !force {
             return Err(BackupError::TargetNotEmpty(existing.len()));
         }
-        clear_dir(dst)?;
+        clear_dir(dst, &|name| name == LOCK_FILE_NAME).map_err(io_err)?;
     }
 
     // 4) Materialize the validated bytes into the target. Every file is fsynced and its directory
@@ -1510,23 +1550,20 @@ fn non_lock_entries<F: Filesystem>(fs: &F) -> Result<Vec<String>, BackupError> {
     Ok(out)
 }
 
-/// Recursively removes every file and subtree under `fs`, EXCEPT the root `LOCK` file (the CLI's own
-/// restore lock, which must stay held). Used by `--force` to clear a non-empty target so the restored
-/// tree is exactly the backup's, never a merge of old and new. Subdir contents are removed first, then
-/// the (now-empty) subdir's files; the directory entry is dir-synced so the clear is crash-durable.
-fn clear_dir<F: Filesystem + Clone>(fs: &F) -> Result<(), BackupError> {
-    for dir in fs.list_subdirs().map_err(io_err)? {
-        let child = fs.subdir(&dir).map_err(io_err)?;
-        clear_dir(&child)?;
+/// Deletes everything in the directory `fs`, except the files in it that `stays` returns `true` for, and makes that
+/// durable. A subdirectory only stays if there is something in it that is neither a file nor a directory.
+fn clear_dir<F: Filesystem>(fs: &F, stays: &dyn Fn(&str) -> bool) -> std::io::Result<()> {
+    for dir in fs.list_subdirs()? {
+        clear_dir(&fs.subdir(&dir)?, &|_| false)?;
+        // The broker takes an empty directory for a stream without records.
+        let _ = fs.remove_subdir(&dir);
     }
-    for name in fs.list().map_err(io_err)? {
-        if name == LOCK_FILE_NAME {
-            continue;
+    for name in fs.list()? {
+        if !stays(&name) {
+            fs.remove(&name)?;
         }
-        fs.remove(&name).map_err(io_err)?;
     }
-    fs.sync_dir().map_err(io_err)?;
-    Ok(())
+    fs.sync_dir()
 }
 
 #[cfg(test)]
@@ -1671,10 +1708,13 @@ mod tests {
         let (statuses, fs) = inspect_cursors(fs).unwrap();
         let good = statuses.iter().find(|c| c.group == "good").unwrap();
         let bad = statuses.iter().find(|c| c.group == "bad").unwrap();
-        assert_eq!((good.committed, good.in_range), (3, true));
         assert_eq!(
-            (bad.committed, bad.in_range),
-            (99, false),
+            (good.committed, good.in_range, good.is_past_end),
+            (3, true, false)
+        );
+        assert_eq!(
+            (bad.committed, bad.in_range, bad.is_past_end),
+            (99, false, true),
             "a cursor past the head is an out-of-range mismatch"
         );
 
@@ -2193,7 +2233,7 @@ mod tests {
         // Before: the stream holds 5 records.
         assert_eq!(stream_summary(&fs, "orders").unwrap().records, 5);
 
-        let outcome = purge_stream(&fs, "orders").unwrap();
+        let outcome = purge_stream(&fs, ManualClock::new(), "orders").unwrap();
         assert_eq!(outcome.records, 5, "5 records were dropped");
         assert!(
             outcome.segments_removed >= 1,
@@ -2218,9 +2258,9 @@ mod tests {
     fn purge_stream_refuses_the_default_and_invalid_names() {
         let fs = log_with(4);
         // The default stream cannot be purged here (it is the root log).
-        assert!(purge_stream(&fs, "").is_err());
+        assert!(purge_stream(&fs, ManualClock::new(), "").is_err());
         // An invalid name is refused before any IO.
-        assert!(purge_stream(&fs, "bad name").is_err());
+        assert!(purge_stream(&fs, ManualClock::new(), "bad name").is_err());
         // The root log is untouched after the refusals.
         assert_eq!(stream_summary(&fs, "").unwrap().records, 4);
     }

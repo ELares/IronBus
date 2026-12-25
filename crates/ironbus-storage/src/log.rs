@@ -964,6 +964,26 @@ impl AtRestCrypto {
         AtRestCrypto { crypto, keyring }
     }
 
+    /// What it takes to open the log in `fs` without its key, only to delete all messages. The next segment gets the
+    /// name of the key that the newest one has, but nothing is ever encrypted with this one.
+    #[cfg(feature = "encryption")]
+    fn to_purge<F: Filesystem>(fs: &F) -> Result<AtRestCrypto, StorageError> {
+        use crate::crypto::{AeadKey, AeadSuite, SegmentCrypto, KEY_LEN};
+
+        for id in segment_ids(fs)?.into_iter().rev() {
+            // A crash can have left the newest one without a header.
+            let Ok(segment) = SegmentReader::open(fs.open(&segment_file_name(id))?) else {
+                continue;
+            };
+            let crypto = segment.encrypted_with().and_then(|(suite, key_id)| {
+                let key = AeadKey::from_bytes([0; KEY_LEN]);
+                Some(SegmentCrypto::new(AeadSuite::from_id(suite)?, key_id, key))
+            });
+            return Ok(AtRestCrypto::new(crypto.map(Arc::new), None));
+        }
+        Ok(AtRestCrypto::default())
+    }
+
     /// Whether an at-rest WRITE key is configured, so new segments are created encrypted and appends
     /// encrypt. Always `false` in a build without the `encryption` feature.
     #[must_use]
@@ -1606,6 +1626,25 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         config: LogConfig,
         at_rest: AtRestCrypto,
     ) -> Result<Log<F, C>, StorageError> {
+        Self::open_inner(fs, clock, config, at_rest)
+    }
+
+    /// Opens the log in `fs` only to delete all of its messages ([`Log::purge`]). This needs no key, even if the log
+    /// is encrypted, so nothing must be written to it.
+    ///
+    /// # Errors
+    /// As [`Log::open`].
+    pub(crate) fn open_to_purge(fs: F, clock: C) -> Result<Log<F, C>, StorageError> {
+        let config = LogConfig {
+            damaged_segments: DamagedSegments::Accept,
+            // Too little for a record, so that nothing is copied. `0` would mean that there is no limit.
+            max_quarantine_bytes: 1,
+            ..LogConfig::default()
+        };
+        #[cfg(feature = "encryption")]
+        let at_rest = AtRestCrypto::to_purge(&fs)?;
+        #[cfg(not(feature = "encryption"))]
+        let at_rest = AtRestCrypto::default();
         Self::open_inner(fs, clock, config, at_rest)
     }
 
@@ -5789,6 +5828,33 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let mut outcome = ReapOutcome::default();
         self.reap_into(&mut outcome, bounds, protect_below_offset)?;
         Ok(outcome)
+    }
+
+    /// Deletes all messages. The log goes on where it was: the next message gets the same offset as without this, so
+    /// the positions of consumers stay right.
+    ///
+    /// # Errors
+    /// [`StorageError`] if a segment cannot be deleted, or if there is no space for the next one. The log still has
+    /// the messages that were not deleted before that.
+    pub(crate) fn purge(&mut self) -> Result<ReapOutcome, StorageError> {
+        let mut outcome = ReapOutcome::default();
+        // The first round makes room for the next segment.
+        self.retire_all_but_newest(&mut outcome)?;
+        self.ensure_writable()?;
+        if self.active_record_bytes() > 0 {
+            self.roll()?;
+        }
+        self.retire_all_but_newest(&mut outcome)?;
+        Ok(outcome)
+    }
+
+    /// Deletes all segments except the newest one, and adds them to `outcome`.
+    fn retire_all_but_newest(&mut self, outcome: &mut ReapOutcome) -> Result<(), StorageError> {
+        while let Some(freed) = self.reap_oldest_forced()? {
+            outcome.segments_reaped += freed.segments_reaped;
+            outcome.bytes_reaped += freed.bytes_reaped;
+        }
+        self.sync_deletions()
     }
 
     /// Does what [`Log::reap`] does, and adds to `outcome` what has been deleted, also if it fails after that.

@@ -774,7 +774,10 @@ every byte.
   replicas and so on (#1076). Then it ALSO validates
   the layout marker (section 1.1 / #670) and every consumer cursor against the durable
   range `[earliest_retained, durable_head]` of its log, and reports the forensic
-  `quarantine/` footprint. A cursor is damaged if neither of its two slots can be read, or if
+  `quarantine/` footprint. A cursor above that range is a mismatch: the log has lost records
+  that the group had confirmed. One below it is not: `stream purge` and a full disk with
+  `drop-oldest` delete records that a group has not confirmed, and retention does not wait for a
+  group that has unsubscribed. Such a group is told so when it comes back. A cursor is damaged if neither of its two slots can be read, or if
   this version does not understand what is in them (#1206): the group's position is lost, and
   the broker gives it all messages again, unless `ironbus admin consumer-reset` sets a
   position first, which it can for the default stream. One damaged slot alone is no finding,
@@ -794,7 +797,7 @@ every byte.
   segment `events` (log + segment id + byte span + reason + `data_loss`, and the offsets,
   except for a tail that is cut off), the logs that are `unreadable`, `given_up_records`,
   `damaged_headers`, `damaged_footers`, `start_refused`, `unavailable_streams`, the `cursors`
-  array, the `unreadable_cursors` (with `damaged: false` for one whose very first write a crash
+  array (a mismatch has `past_end: true`), the `unreadable_cursors` (with `damaged: false` for one whose very first write a crash
   has torn, so that there was no position to lose), `dlq_records`, `quarantine_bytes`,
   `layout_version`, and the `exit_code`.
 

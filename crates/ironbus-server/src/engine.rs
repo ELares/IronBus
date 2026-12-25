@@ -2686,14 +2686,6 @@ const GROUP_CKPT_SUFFIX: &str = ".ckpt";
 /// `cursor`, so the attempt files never collide with, nor are mistaken for, a cursor checkpoint.
 const GROUP_ATTEMPTS_PREFIX: &str = "attempts-";
 
-/// Lowercase-hex-encodes bytes, for embedding a graphic-ASCII work-group name in a safe,
-/// reversible filename (a name may contain `/`, `:`, etc., which are unsafe in a path). Delegates
-/// to the storage layer's encoder so the engine and the offline admin verbs (#299) share one
-/// implementation and cannot drift on the on-disk checkpoint names.
-fn hex_encode(bytes: &[u8]) -> String {
-    ironbus_storage::naming::hex_encode(bytes)
-}
-
 /// Decodes lowercase or uppercase hex back to bytes, or `None` if the input is not even-length
 /// valid hex.
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
@@ -2724,16 +2716,9 @@ fn group_checkpoint_name(group: &str) -> String {
 /// The durable per-message attempt-count checkpoint filename for a work-group (#358): the default
 /// group is `attempts.ckpt`, a named group is `attempts-<hex(name)>.ckpt` (the companion to its
 /// `cursor-<hex>.ckpt`). Kept beside the cursor checkpoint so the attempt counts ride the same
-/// crash-safe dual-slot discipline.
+/// crash-safe dual-slot discipline. The offline commands that remove a group use the same name.
 fn group_attempts_name(group: &str) -> String {
-    if group == DEFAULT_GROUP {
-        ATTEMPTS_CHECKPOINT.to_string()
-    } else {
-        format!(
-            "{GROUP_ATTEMPTS_PREFIX}{}{GROUP_CKPT_SUFFIX}",
-            hex_encode(group.as_bytes())
-        )
-    }
+    ironbus_storage::naming::attempts_checkpoint_name(group)
 }
 
 /// Recovers the work-group name from a checkpoint filename, or `None` if it is not a named-group
