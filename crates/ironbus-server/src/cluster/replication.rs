@@ -760,7 +760,7 @@ pub struct ApplyOutcome {
     /// The follower's next offset to fetch FROM after this apply (its log's `next_offset`).
     pub next_offset: u64,
     /// The follower's high-watermark after this apply: the committed-and-replicated prefix visible to
-    /// reads, = `min(self.next_offset, leader_high_watermark)`.
+    /// reads, see [`Follower::high_watermark`].
     pub high_watermark: u64,
 }
 
@@ -801,6 +801,13 @@ impl<F: Filesystem, C: Clock> Follower<F, C> {
         self.log.next_offset()
     }
 
+    /// The end of what this follower has safely on its own disk, which is all that it may confirm to the
+    /// leader. If its disk fails, the log has records beyond that. They are not safe, and never will be.
+    #[must_use]
+    pub fn durable_offset(&self) -> Offset {
+        self.log.synced_offset()
+    }
+
     /// Build the fetch request the follower should send next, asking for up to `max_records` /
     /// `max_bytes` from its current position.
     #[must_use]
@@ -813,12 +820,12 @@ impl<F: Filesystem, C: Clock> Follower<F, C> {
     }
 
     /// The follower's HIGH-WATERMARK: the committed-and-replicated prefix visible to reads. It is the
-    /// MIN of the follower's own durably-appended prefix (`next_offset`) and the last leader HW it
+    /// MIN of what the follower has on its disk ([`Follower::durable_offset`]) and the last leader HW it
     /// observed — only data that is BOTH committed on the leader AND durably replicated here is
     /// visible.
     #[must_use]
     pub fn high_watermark(&self) -> Offset {
-        Offset::new(self.log.next_offset().get().min(self.leader_high_watermark))
+        Offset::new(self.durable_offset().get().min(self.leader_high_watermark))
     }
 
     /// Borrow the follower's underlying log (e.g. to read its replicated, validated records, or to
