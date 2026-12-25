@@ -1254,7 +1254,8 @@ tables below are the in-catalog summary.
 | `events`         | list[LossEvent] | loss spans in the order recovery encountered them; empty = clean recovery |
 
 Caps (constants, enforced at recovery): `PER_EVENT_BYTE_CAP` = 64 MiB; the global cap is
-1% of durable bytes (`GLOBAL_LOSS_CAP_NUMERATOR` = 1 over `GLOBAL_LOSS_CAP_DENOMINATOR` = 100).
+1% of durable bytes (`GLOBAL_LOSS_CAP_NUMERATOR` = 1 over `GLOBAL_LOSS_CAP_DENOMINATOR` = 100),
+or the per-event cap if that is more. Events with the reason `TornTail` do not count.
 
 ### LossEvent
 

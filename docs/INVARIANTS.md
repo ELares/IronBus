@@ -137,18 +137,18 @@ own documented bound instead of I2. See [DURABILITY.md](DURABILITY.md) section 3
 
 **Statement.** A corruption skip loses at most one bounded region per event, the
 loss is always reported (never silent, never partial within a record), and it is
-capped: at most one segment or 64 MiB per event, and at most 1% of durable bytes
-per recovery. Exceeding either cap freezes the log read-only.
+capped: at most 64 MiB per event, and at most 1% of durable bytes per recovery, or
+64 MiB if that is more. A log that exceeds either cap is not opened.
 
 **Why it holds.** Every dropped byte span is recorded as a structured
 `LossEvent` (segment id, start and end byte offsets, bytes skipped, a
 lower-bound record-loss estimate, and a `ReasonCode`) in a versioned
-`LossReport`. Recovery computes the per-event cap as the smaller of the runtime
-segment size and 64 MiB, and the global cap as 1% of durable bytes floored to the
-per-event cap (so a normal torn tail on a tiny log is always in bounds), then
-calls `LossReport::check_caps`, before it changes a segment file. A violation returns
-`StorageError::ExcessiveRecoveryLoss`, which fails the open rather than accepting
-unbounded silent loss. The loss is never partial within a record because of the
+`LossReport`. Recovery checks it with `LossReport::check_recovery`, before it changes a
+segment file. A violation returns `StorageError::ExcessiveRecoveryLoss`, which fails the
+open rather than accepting unbounded silent loss. All events together may lose at least
+as much as one, because otherwise a small log could not lose a single message. A torn
+tail does not count, however long it is: it was never synced, so I2 says nothing about it.
+The loss is never partial within a record because of the
 record CRC32C: a frame either passes its checksums whole or is given up. That costs
 the damaged records only, wherever they are. The exception is a place in the newest
 segment behind which nothing is certain: then everything from there to the end of that
@@ -164,19 +164,18 @@ damaged messages. An intact message is only skipped, and reported in the same wa
 if the damage around it hides where it starts (see
 [RECOVERY.md section 3.5](RECOVERY.md)).
 
-**Where.** The schema, the caps, and `check_caps`:
+**Where.** The schema, the caps, and `check_recovery`:
 `crates/ironbus-storage/src/loss.rs` (`LossEvent`, `LossReport`, `ReasonCode`,
 `CapViolation`, `PER_EVENT_BYTE_CAP`, `GLOBAL_LOSS_CAP_NUMERATOR` over
 `GLOBAL_LOSS_CAP_DENOMINATOR`). The enforcement at recovery (push the event,
-compute the caps, fail closed): `Log::settle_losses` in
+check the caps, fail closed): `Log::settle_losses` in
 `crates/ironbus-storage/src/log.rs`. The reusable assertion:
 `check_bounded_loss` (the checker labeled I3) in
 `crates/ironbus-storage/src/invariants.rs`. Tests:
-`check_caps_rejects_a_single_oversized_event`,
-`check_caps_rejects_a_cascade_over_the_global_cap`, and
-`global_loss_cap_is_one_percent_rounding_down` in `loss.rs`. The README records
-the same cap: "at most one segment or 64 MiB per event, at most 1 percent of
-durable bytes per recovery". Damage that is found while reading or at the start:
+`a_recovery_may_lose_one_event_or_one_percent` and
+`a_torn_tail_does_not_count_towards_the_caps` in `loss.rs`, and
+`recovery_fails_closed_when_loss_exceeds_the_per_event_cap` in `log.rs`. The README
+records the same caps. Damage that is found while reading or at the start:
 `crates/ironbus-storage/src/damage.rs`, with the tests
 `damaged_reads.rs` in
 `crates/ironbus-storage/tests` and `damaged_messages.rs` in
@@ -635,7 +634,7 @@ defined as the code uses it.
 | Clock seam (wall vs monotonic) | `ironbus-core/src/clock.rs` |
 | Single durable log, append, sync, recovery, caps | `ironbus-storage/src/log.rs` |
 | Per-segment scan, torn-tail and sequence-gap stops | `ironbus-storage/src/segment.rs` |
-| Loss report schema, caps, `check_caps` | `ironbus-storage/src/loss.rs` |
+| Loss report schema, caps, `check_recovery` | `ironbus-storage/src/loss.rs` |
 | Resilience checkers I1 to I4 (pure) | `ironbus-storage/src/invariants.rs` |
 | Durable checkpoint (two-slot, CRC'd) | `ironbus-storage/src/checkpoint.rs` |
 | DLQ sink and exactly-once move | `ironbus-storage/src/dlq.rs` |

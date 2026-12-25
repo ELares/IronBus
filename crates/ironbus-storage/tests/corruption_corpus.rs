@@ -214,8 +214,7 @@ fn assert_valid_prefix(rec: &Recovered, expected_len: u64) {
 }
 
 /// I3: the loss recovery reported is within the per-event and global caps. These are the same caps
-/// recovery itself enforces (one segment or 64 MiB, floored so a single torn-tail event on a
-/// tiny log is always in bounds), so a case that slipped past the caps would fail here too.
+/// recovery itself enforces, so a case that slipped past the caps would fail here too.
 fn assert_loss_within_caps(rec: &Recovered) {
     let durable_bytes: u64 = rec.records.len() as u64 * FRAME_LEN as u64;
     let per_event_cap = big_config()

@@ -671,7 +671,6 @@ mod restart {
         files
     }
 
-    /// Opens the log in `fs` with limits on the loss that no test here gets to.
     fn open(
         fs: &InMemoryFs,
         damaged_segments: DamagedSegments,
@@ -1056,27 +1055,82 @@ mod restart {
         check_every_read(&fixture, &mut SplitMix64::new(1), &[]);
     }
 
+    /// A large message makes its segment longer than configured. It can be lost like any other, whether a crash cuts
+    /// it off or the disk damages it, and that must not keep the log from starting.
+    #[test]
+    fn a_large_message_can_be_lost_from_a_small_segment() {
+        let open = |fs: &InMemoryFs, damaged_segments| {
+            let mut config = LogConfig::default().with_damaged_segments(damaged_segments);
+            config.max_segment_bytes = 400;
+            Log::open(fs.clone(), ManualClock::new(), config)
+        };
+        let written = |sizes: &[usize]| {
+            let mut fixture = Fixture::new(InMemoryFs::new(), 400);
+            for &len in sizes {
+                fixture.append(len);
+            }
+            fixture.log.sync().unwrap();
+            let fs = fixture.log.filesystem().clone();
+            let large = fixture.frames().swap_remove(2);
+            (fixture, fs, large)
+        };
+        let rng = &mut SplitMix64::new(1);
+
+        for len in (1..5_000).step_by(70) {
+            let (mut fixture, fs, large) = written(&[20, 20, 5_000]);
+            let file = fs.open(&large.file).unwrap();
+            file.set_len(large.bytes.start + len).unwrap();
+            file.set_len(large.bytes.end + 1_000).unwrap();
+            fixture.log = open(&fs, DamagedSegments::Refuse).unwrap();
+            fixture.written.truncate(2);
+            fixture.append(5_000);
+            fixture.append(20);
+            fixture.log.sync().unwrap();
+            check_every_read(&fixture, rng, &[]);
+        }
+
+        let (mut fixture, fs, large) = written(&[20, 20, 5_000]);
+        fixture.flip(&large, 100, 0);
+        fixture.log = open(&fs, DamagedSegments::Refuse).unwrap();
+        fixture.append(20);
+        fixture.log.sync().unwrap();
+        check_every_read(&fixture, rng, &[2]);
+
+        let (mut fixture, fs, large) = written(&[20, 20, 5_000, 20]);
+        fixture.flip(&large, 100, 0);
+        let error = open(&fs, DamagedSegments::Refuse).unwrap_err();
+        assert!(matches!(error, StorageError::Damaged(_)), "{error}");
+        fixture.log = open(&fs, DamagedSegments::Accept).unwrap();
+        check_every_read(&fixture, rng, &[2]);
+    }
+
     /// The caps are there to stop at an amount of loss that nobody can have meant to accept.
     #[test]
     fn a_loss_above_the_caps_is_refused_all_the_same() {
         let mut fixture = Fixture::new(InMemoryFs::new(), 400);
-        for _ in 0..40 {
-            fixture.append(20);
+        for _ in 0..6 {
+            fixture.append(15 << 20);
         }
         fixture.log.sync().unwrap();
-        for frame in &fixture.frames()[..20] {
-            fixture.flip(frame, 5, 0);
+        let frames = fixture.frames();
+        for frame in &frames[..5] {
+            fixture.flip(frame, 50, 0);
         }
         let fs = fixture.log.filesystem().clone();
         let before = segments(&fs);
-        let mut config = LogConfig::default().with_damaged_segments(DamagedSegments::Accept);
-        config.max_segment_bytes = 400;
-        let error = Log::open(fs.clone(), ManualClock::new(), config).unwrap_err();
+        let Err(error) = open(&fs, DamagedSegments::Accept) else {
+            panic!("the loss must be refused");
+        };
         assert!(
             matches!(error, StorageError::ExcessiveRecoveryLoss(_)),
             "{error}"
         );
-        assert_eq!(segments(&fs), before);
+        assert!(
+            segments(&fs) == before,
+            "a refusal must not change anything"
+        );
+
+        fixture.flip(&frames[0], 50, 0);
         open(&fs, DamagedSegments::Accept).unwrap();
     }
 

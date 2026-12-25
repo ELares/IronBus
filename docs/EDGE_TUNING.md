@@ -121,9 +121,9 @@ around. Startup truncates a torn tail and skips damaged records in the newest
 segment. Damage in an older segment keeps the broker from starting until it is
 accepted (`--damaged-segments`, [RECOVERY.md](RECOVERY.md)). In a named stream, it
 only makes that stream unavailable. Corruption
-loss is bounded (at most one segment or 64 MiB per event, at most 1 percent of
-durable bytes per recovery) and reported as a number; exceeding either cap
-freezes the log read-only and alerts. See README and
+loss is bounded (at most 64 MiB per event, and at most 1 percent of durable bytes
+per recovery, or 64 MiB if that is more) and reported as a number; a log that exceeds
+either cap is not opened. See README and
 [INVARIANTS.md](INVARIANTS.md).
 
 ## When memory mode is the right call (#443, #444)
