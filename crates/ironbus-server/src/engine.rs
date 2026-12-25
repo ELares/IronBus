@@ -423,11 +423,11 @@ pub struct EngineConfig {
     /// (#565, M2-I4). A broker with many named streams cannot keep every per-stream log open (each pins
     /// a file descriptor + its active-segment write buffers); this bounds the OPEN working set. When
     /// opening (or reopening) a named stream would exceed this cap, the engine EVICTS the
-    /// least-recently-used open stream — flushing its durable state (its committed cursor #681, its DLQ
-    /// #1110, its in-flight attempt counts) and CLOSING its `Log` (releasing the fd + buffers) — while
-    /// leaving its on-disk `streams/<hex>/` subtree fully intact, then LAZILY REOPENS + per-stream
-    /// recovers it on its next access. An evict/reopen cycle is behaviorally identical to a per-stream
-    /// restart: no committed record is lost, re-delivered, or double-dead-lettered.
+    /// least-recently-used open stream, flushing its durable state (its committed cursor #681, its DLQ
+    /// #1110, its in-flight attempt counts) and CLOSING its `Log` (releasing the fd + buffers), while
+    /// leaving its on-disk `streams/<hex>/` subtree fully intact, then LAZILY REOPENS it on its next access.
+    /// Its consumers do not notice: whatever is not on the disk, like the leases and the mode of a group,
+    /// stays in memory.
     ///
     /// ORTHOGONAL to [`EngineConfig::max_streams`]: `max_streams` bounds how many distinct streams may
     /// EXIST (inodes/dirs — a fail-closed REJECT of a NEW stream), while `max_open_streams` bounds how
@@ -2762,6 +2762,10 @@ fn parse_group_attempts_name(name: &str) -> Option<String> {
     String::from_utf8(hex_decode(mid)?).ok()
 }
 
+/// How many acked-ahead runs a checkpoint slot holds: it has `MAX_PAYLOAD` bytes for the fixed snapshot header and crc,
+/// and 16 for each run.
+const MAX_SAVED_RUNS: usize = (MAX_PAYLOAD - AckCursor::SNAPSHOT_MIN_LEN) / 16;
+
 /// Builds the checkpoint payload for a cursor: the full [`AckCursor`] snapshot (committed
 /// watermark plus the acked-ahead set) when it fits a checkpoint slot, else the watermark plus
 /// the leading acked-ahead runs that fit. Dropping the overflow runs only redelivers those
@@ -2773,13 +2777,11 @@ fn snapshot_payload(cursor: &AckCursor) -> Vec<u8> {
     if buf.len() <= MAX_PAYLOAD {
         return buf;
     }
-    // A slot holds MAX_PAYLOAD bytes: the fixed snapshot header and crc, plus 16 per run.
-    let max_runs = MAX_PAYLOAD.saturating_sub(AckCursor::SNAPSHOT_MIN_LEN) / 16;
     let kept: Vec<(u64, u64)> = cursor
         .ahead_ranges()
         .iter()
         .copied()
-        .take(max_runs)
+        .take(MAX_SAVED_RUNS)
         .collect();
     let capped = AckCursor::resume_with_ahead(cursor.committed(), kept)
         .unwrap_or_else(|_| AckCursor::resume(cursor.committed()));
@@ -2822,17 +2824,18 @@ fn resume_cursor<F: Filesystem>(
         recovered_committed <= flushed,
         "checkpoint committed {recovered_committed} exceeds the durable head {flushed}"
     );
-    let committed = recovered_committed.min(flushed);
-    let ahead: Vec<(u64, u64)> = recovered_cursor
-        .as_ref()
-        .map(|c| {
-            c.ahead_ranges()
-                .iter()
-                .copied()
-                .filter(|&(start, end)| start > committed && end <= flushed)
-                .collect()
-        })
-        .unwrap_or_default();
+    recovered_cursor.map_or_else(AckCursor::new, |cursor| limited_to(&cursor, flushed))
+}
+
+/// The position without what is behind the end of the log, `flushed`. At worst, messages are delivered again.
+fn limited_to(cursor: &AckCursor, flushed: u64) -> AckCursor {
+    let committed = cursor.committed().get().min(flushed);
+    let ahead: Vec<(u64, u64)> = cursor
+        .ahead_ranges()
+        .iter()
+        .copied()
+        .filter(|&(start, end)| start > committed && end <= flushed)
+        .collect();
     // Filtering a valid ahead set keeps it valid, so `resume_with_ahead` succeeds; fall back to
     // a bare resume rather than panic if a future change ever violates that.
     AckCursor::resume_with_ahead(Offset::new(committed), ahead)
@@ -3602,11 +3605,9 @@ struct WorkGroup {
     /// departure), never clock-driven. While a subscriber is CONNECTED the group pins the retention
     /// floor exactly like any live reader (`touched` + a live cursor in
     /// [`Engine::min_committed_offset`]); once reaped it pins NOTHING (no ghost, no checkpoint, no
-    /// live entry), so an ephemeral consumer can never wedge retention after it is gone. The flag
-    /// mirrors the authoritative membership registry (`Engine::ephemeral_subs`); it is kept on the
-    /// group so hot paths (the sweep predicate, the checkpoint writers) read it without a map
-    /// lookup. Established at subscribe time (the `SubTo` ephemeral flag), in-memory only by
-    /// construction.
+    /// live entry), so an ephemeral consumer can never wedge retention after it is gone. Established
+    /// at subscribe time (the `SubTo` ephemeral flag), in-memory only by construction. Such a group stays
+    /// in memory while its stream is closed (#565): nothing else knows that it exists.
     ephemeral: bool,
 }
 
@@ -3673,6 +3674,49 @@ impl WorkGroup {
             // group, byte-for-byte unchanged. Only the ephemeral subscribe paths (and the
             // intent-aware re-creation sites) flip this on.
             ephemeral: false,
+        }
+    }
+
+    /// Whether the checkpoints of this group say everything about it, if they have just been written. Then the group
+    /// need not stay in memory while its stream is closed.
+    fn is_all_in_checkpoints(&self) -> bool {
+        // With all fields, so that nobody forgets a new one here.
+        let WorkGroup {
+            cursor,
+            leases,
+            router,
+            broadcast,
+            subscribers,
+            last_activity: _,
+            touched: _,
+            streaming,
+            filter,
+            pending_match,
+            paused,
+            ephemeral,
+        } = self;
+        let is_plain =
+            router.is_none() && !broadcast && !streaming && filter.is_none() && !ephemeral;
+        let is_idle = leases.in_flight() == 0 && subscribers.is_empty() && pending_match.is_none();
+        let fits = cursor.ahead_ranges().len() <= MAX_SAVED_RUNS;
+        is_plain && is_idle && paused.is_none() && fits
+    }
+
+    /// Forgets what the group knows about messages from the end of the log on, `head`. If the log has become shorter,
+    /// there will be others in their place.
+    fn forget_from(&mut self, head: u64) {
+        self.cursor = limited_to(&self.cursor, head);
+        for (offset, _) in self.leases.all_attempt_counts() {
+            if offset >= head {
+                self.leases.forget(Offset::new(offset), u64::MAX);
+            }
+        }
+        let is_gone = |next: &Delivery| next.offset.get() >= head;
+        if self.pending_match.as_ref().is_some_and(is_gone) {
+            self.pending_match = None;
+        }
+        if let Some(router) = self.router.as_mut() {
+            router.clear_range(Offset::new(head), Offset::new(u64::MAX));
         }
     }
 
@@ -4119,27 +4163,11 @@ impl NamedStream {
             group_last_checkpointed: BTreeMap::new(),
         }
     }
-}
 
-/// The live state of one EPHEMERAL subscription intent (#771, V2-M1): the member set, plus — when
-/// a #565 open-set LRU eviction has dropped the group's in-memory state WHILE the intent is live —
-/// the PARKED committed offset, the in-memory "ephemeral ghost". The park is what closes the
-/// eviction x retention window: the group's checkpoint writes are deliberately suppressed (zero
-/// durable artifacts), so when `evict_named_stream` drops the stream's consumer state wholesale,
-/// NOTHING durable records the connected consumer's position — the parked offset stands in,
-/// pinning [`Engine::min_committed_offset_named`] exactly where the live cursor did, so a reap
-/// (produce / reopen / reload triggered) can never unlink records the still-connected subscriber
-/// has not seen. It also seeds the re-created group's cursor on the next poll (position survives a
-/// stream eviction within the subscription's lifetime — no spurious redelivery, no spurious
-/// `Truncated`). `None` while the group is live (the live cursor pins); taken (cleared) at
-/// re-creation; the whole entry — park included — is released by the last-member reap.
-#[derive(Debug, Default)]
-struct EphemeralSub {
-    /// The members (connections) currently holding this ephemeral subscription.
-    members: std::collections::BTreeSet<MemberId>,
-    /// The committed offset parked by a #565 stream eviction while the intent is live, or `None`
-    /// while the group is resident. Never durable, by definition.
-    parked_committed: Option<u64>,
+    /// Whether the checkpoints of the groups say everything about them, if they have just been written.
+    fn is_all_in_checkpoints(&self) -> bool {
+        self.groups.values().all(WorkGroup::is_all_in_checkpoints)
+    }
 }
 
 pub struct Engine<F: Filesystem, C: Clock> {
@@ -4296,22 +4324,6 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// interval gate. The default group uses `last_checkpointed`; named groups checkpoint to
     /// their own `cursor-<hex>.ckpt` files.
     group_last_checkpointed: BTreeMap<String, u64>,
-    /// The AUTHORITATIVE live-membership registry of every EPHEMERAL consumer group (#771, V2-M1),
-    /// keyed by `(stream, group)` (the default stream is [`StreamId::default_stream`]): which
-    /// members (connections) currently hold an ephemeral subscription to that group. It exists —
-    /// rather than relying on the [`WorkGroup::subscribers`] set alone — because it must OUTLIVE
-    /// the in-memory group state: a NAMED stream's whole consumer state can be dropped by the #565
-    /// open-set LRU eviction while its ephemeral subscribers stay connected, and the next poll then
-    /// re-creates the group; this registry is what makes that re-creation EPHEMERAL again (see
-    /// [`Engine::resolve_named_poll`] and the named mode-setter creation sites) instead of silently
-    /// durable — the one seam that would otherwise leak checkpoints. Entries are inserted by the
-    /// ephemeral subscribe verbs, and the REAP fires the moment a set empties
-    /// ([`Engine::unsubscribe_in`] / [`Engine::unsubscribe_in_stream`]): the group's in-memory
-    /// state is removed, its retention-floor entry released, and any stray durable files deleted
-    /// (belt-and-suspenders — the suppressed writers mean none should exist). Bounded by the
-    /// `max_groups` cap times the live streams (each entry required a successful capped subscribe).
-    /// In-memory only, by definition: an ephemeral group never survives a restart.
-    ephemeral_subs: BTreeMap<(StreamId, String), EphemeralSub>,
     counters: Counters,
     /// The count of durable SHARED-WAL records whose stored stream tag was absent or invalid at the
     /// LAST open's demux scan (#1130): deep corruption (or a foreign writer) that passed the frame
@@ -5309,9 +5321,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             bindings,
             groups,
             group_last_checkpointed,
-            // No ephemeral group can exist at open (#771): an ephemeral group leaves nothing on
-            // disk, so recovery never resurrects one — the registry always starts empty.
-            ephemeral_subs: BTreeMap::new(),
             lease_config: config.lease,
             delivery: config.delivery,
             max_in_flight: config.max_in_flight,
@@ -6609,14 +6618,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Writes a NAMED stream's work-group cursor snapshot to `streams/<hex(name)>/cursor-<hex(group)>.ckpt`
     /// (#681), the per-stream twin of [`Engine::write_group_checkpoint`]. The checkpoint lives in the
-    /// STREAM's OWN subdirectory (resolved via that stream's log filesystem), so a named stream's
-    /// consumer cursors are co-located with — and recover beside — its own log, mirroring the
-    /// DLQ-subdir pattern. Same `AckCursor` snapshot payload and same dual-slot [`Checkpoint`] as the
+    /// STREAM's OWN subdirectory ([`Engine::named_stream_dir`]), so a named stream's consumer cursors are
+    /// co-located with its own log and recover beside it, mirroring the DLQ-subdir pattern. Same `AckCursor` snapshot payload and same dual-slot [`Checkpoint`] as the
     /// default stream: no parallel format, only a different location. Creates the file (and syncs the
     /// directory) on first use, and reopens it per write so the crash-safe two-slot sequence continues.
     ///
-    /// A no-op (`Ok(())`) if the stream or group is not resident, or if the stream's log is not open
-    /// (a produce must have declared it first), so a stray checkpoint call never allocates or panics.
+    /// A no-op (`Ok(())`) if the group is not in memory. The stream itself may be closed.
     fn write_named_group_checkpoint(
         &mut self,
         id: &StreamId,
@@ -6633,23 +6640,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             Some(g) => snapshot_payload(&g.cursor),
             None => return Ok(()),
         };
-        let name = group_checkpoint_name(group);
-        // Resolve the file on THIS stream's own subdir filesystem (disjoint field from
-        // `named_streams`), creating + dir-syncing it on first use exactly as the default path does.
-        // In SHARED-WAL mode (#597) that subdir is the stream's consumer-METADATA dir — the SAME
-        // path and format, resolved without a per-stream log.
-        let file = if self.shared_wal.is_some() {
-            if !self.known_named_streams.contains(id) {
-                return Ok(());
-            }
-            let fs = self.named_stream_meta_fs(id)?;
-            open_or_create_checkpoint_file(&fs, &name)?
-        } else {
-            let Some(log) = self.streams.get(id) else {
-                return Ok(());
-            };
-            open_or_create_checkpoint_file(log.filesystem(), &name)?
+        let Some(dir) = self.named_stream_dir(id)? else {
+            return Ok(());
         };
+        let file = open_or_create_checkpoint_file(&dir, &group_checkpoint_name(group))?;
         let (mut cp, _) = Checkpoint::open(file)?;
         cp.write(&payload)?;
         if let Some(s) = self.named_streams.get_mut(id) {
@@ -6662,9 +6656,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Durably writes a NAMED stream's work-group in-flight attempt-count snapshot to
     /// `streams/<hex(name)>/attempts-<hex(group)>.ckpt` (#681 DLQ follow-up), the per-stream twin of
     /// [`Engine::write_group_attempts`] and the companion to [`Engine::write_named_group_checkpoint`].
-    /// The file lives in the STREAM's OWN subdirectory (resolved via that stream's log filesystem), so
-    /// a named-stream consumer's poison-cap state is co-located with — and recovers beside — its own
-    /// log and cursor, the `dlq/` subdir pattern generalized. Same [`AttemptsCheckpoint`] snapshot as
+    /// The file lives in the STREAM's OWN subdirectory ([`Engine::named_stream_dir`]), so a named-stream
+    /// consumer's poison-cap state is co-located with its own log and cursor and recovers beside them,
+    /// the `dlq/` subdir pattern generalized. Same [`AttemptsCheckpoint`] snapshot as
     /// the default stream: no parallel format, only a different location. Like every attempt-snapshot
     /// writer it persists the FULL attempt state (live leases UNION carried,
     /// [`LeaseTable::all_attempt_counts`], #565/#547), so a write in ANY recovery state — including
@@ -6704,8 +6698,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// `streams/<hex(name)>/attempts-<hex(group)>.ckpt` — the shared file-write behind
     /// [`write_named_group_attempts`](Self::write_named_group_attempts) (leases ∪ carried, every
     /// cadence: periodic, disconnect, eviction, and the #547 redelivery-driven trigger). Reopened
-    /// per write so the crash-safe two-slot sequence continues. A no-op if the stream's log is not
-    /// open.
+    /// per write so the crash-safe two-slot sequence continues. The stream itself may be closed.
     ///
     /// # Errors
     /// Propagates a storage error from opening or writing the checkpoint file.
@@ -6716,21 +6709,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         pairs: &[(u64, u32)],
     ) -> Result<(), EngineError> {
         let payload = attempts_snapshot_payload(pairs);
-        let name = group_attempts_name(group);
-        // The same mode-aware file resolution as `write_named_group_checkpoint`: the stream's own
-        // log filesystem, or its SHARED-WAL consumer-METADATA subdir (#597) — same path, same format.
-        let file = if self.shared_wal.is_some() {
-            if !self.known_named_streams.contains(id) {
-                return Ok(());
-            }
-            let fs = self.named_stream_meta_fs(id)?;
-            open_or_create_checkpoint_file(&fs, &name)?
-        } else {
-            let Some(log) = self.streams.get(id) else {
-                return Ok(());
-            };
-            open_or_create_checkpoint_file(log.filesystem(), &name)?
+        let Some(dir) = self.named_stream_dir(id)? else {
+            return Ok(());
         };
+        let file = open_or_create_checkpoint_file(&dir, &group_attempts_name(group))?;
         let (mut cp, _) = AttemptsCheckpoint::open(file)?;
         cp.write(&payload)?;
         Ok(())
@@ -6878,19 +6860,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Propagates a storage error from opening or reading the group's checkpoint file.
     fn ensure_group(&mut self, group: &str, now: u64) -> Result<(), EngineError> {
         if self.groups.contains_key(group) {
-            return Ok(());
-        }
-        // EPHEMERAL intent (#771): a name with live ephemeral subscribers is (re-)created as a
-        // FRESH ephemeral group — never resumed from disk (the ephemeral subscribe already proved
-        // no durable state exists under the name) and never seeded into the checkpoint
-        // bookkeeping (no ghost, no interval gate entry). Belt-and-suspenders: on the default
-        // stream a live ephemeral group is never dropped while its intent exists (the sweep
-        // refuses it), so this arm is unreachable in practice, but it pins the invariant that a
-        // creation under live intent can never come back durable.
-        if self.ephemeral_intent(&StreamId::default_stream(), group) {
-            let mut g = WorkGroup::new(self.lease_config, now);
-            g.ephemeral = true;
-            self.groups.insert(group.to_string(), g);
             return Ok(());
         }
         let flushed = self.log.flushed_offset().get();
@@ -7392,21 +7361,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         floor.unwrap_or_else(|| wal.synced_offset().get())
     }
 
-    /// Resolves a NAMED stream's consumer-METADATA filesystem in SHARED-WAL mode (#597 wiring): the
-    /// `streams/<hex(name)>/` subdir that holds its durable cursor + attempts checkpoints (#681) and
-    /// its `dlq/` sink (#1110) — the SAME location, files, and formats as the per-stream mode, only
-    /// without a per-stream log beside them. Creates the dir on first use (it doubles as the
-    /// stream's durable existence marker).
+    /// The directory of the NAMED stream `id`, `streams/<hex(name)>/`, or `None` if there is no such stream.
+    ///
+    /// It holds the checkpoints of the stream's groups and its dead letters, whether the stream is open or not. With a
+    /// shared WAL (#597), only the log itself is elsewhere.
     ///
     /// # Errors
-    /// Propagates an IO error from resolving/creating the subdirs.
-    fn named_stream_meta_fs(&self, id: &StreamId) -> Result<F, EngineError> {
-        let fs = self
-            .log
-            .filesystem()
-            .subdir(STREAMS_SUBDIR)?
-            .subdir(&stream_subdir_name(id.name()))?;
-        Ok(fs)
+    /// Propagates an IO error from resolving the directory.
+    fn named_stream_dir(&self, id: &StreamId) -> Result<Option<F>, EngineError> {
+        if !self.known_named_streams.contains(id) {
+            return Ok(None);
+        }
+        let streams = self.log.filesystem().subdir(STREAMS_SUBDIR)?;
+        Ok(Some(streams.subdir(&stream_subdir_name(id.name()))?))
     }
 
     // ===================================================================================
@@ -9320,14 +9287,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         now: u64,
     ) -> Result<(StreamId, u64), EngineError> {
         let id = StreamId::named(stream)?;
-        // Reopen a KNOWN stream the hot-set LRU evicted (resuming its durable cursors/attempts from
-        // disk), or reject a never-declared one (#565). A consume never CREATES a stream (only a
-        // produce/declare/bind does), so an unknown stream is a typed reject, never a silent empty read.
-        if !self.ensure_named_stream_resident(&id)? {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        }
+        self.named_group(&id, group, now)?;
         // The stream's durable head in ITS consumer-visible offset space: the per-stream log's
         // flushed offset, or — in SHARED-WAL mode (#597) — its durable stream-relative POSITION
         // length in the one shared log (the same dense per-stream shape, so the window math below
@@ -9344,45 +9304,45 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 }
             }
         };
+        Ok((id, flushed))
+    }
+
+    /// The group `group` of the NAMED stream `id`, for a request about this group. The stream is opened again if it was
+    /// closed (#565), and the group is created if there is none. The stream itself is never created here: only a
+    /// produce, a declaration, or a bind does that.
+    ///
+    /// # Errors
+    /// [`EngineError::UnknownStream`] if there is no such stream, [`EngineError::InvalidGroupName`],
+    /// [`EngineError::TooManyGroups`] if the stream already has as many groups as it may have, or a storage error from
+    /// opening the stream.
+    fn named_group(
+        &mut self,
+        id: &StreamId,
+        group: &str,
+        now: u64,
+    ) -> Result<&mut WorkGroup, EngineError> {
+        if !self.ensure_named_stream_resident(id)? {
+            return Err(EngineError::UnknownStream {
+                name: id.name().to_string(),
+            });
+        }
         validate_group_name(group)?;
-        let lease_config = self.lease_config;
-        let max_groups = self.max_groups;
-        // #771: read the ephemeral intent BEFORE the `named_streams` entry borrow. A name with
-        // live ephemeral subscribers must (re-)create as EPHEMERAL — the group can be absent here
-        // after a #565 open-set LRU eviction dropped this stream's consumer state wholesale while
-        // its subscribers stayed connected — or the creation below would silently produce a
-        // DURABLE group whose checkpoint writers are live (the one seam that would leak files).
-        let ephemeral_intent = self.ephemeral_intent(&id, group);
-        let named = self
+        let stream = self
             .named_streams
             .entry(id.clone())
             .or_insert_with(NamedStream::new);
-        if !named.groups.contains_key(group) {
-            if max_groups != 0 && named.groups.len() >= max_groups {
-                return Err(EngineError::TooManyGroups { max: max_groups });
+        if !stream.groups.contains_key(group) {
+            if self.max_groups != 0 && stream.groups.len() >= self.max_groups {
+                return Err(EngineError::TooManyGroups {
+                    max: self.max_groups,
+                });
             }
-            // #771: honor a live ephemeral intent on (re-)creation (see the intent read above),
-            // RESUMING from any offset a #565 stream eviction PARKED for it
-            // (`EphemeralSub::parked_committed`): the subscription's position — and its retention
-            // pin, which the live cursor takes over from the park the moment the group is resident
-            // — survive the eviction. The take happens HERE, only when the group is actually
-            // created (the cap-reject path above must never clear the park and lose the pin);
-            // `ephemeral_subs` is a disjoint field from the `named` borrow. A durable creation
-            // (no intent) has no entry and takes nothing.
-            let parked = self
-                .ephemeral_subs
-                .get_mut(&(id.clone(), group.to_string()))
-                .and_then(|sub| sub.parked_committed.take());
-            let mut fresh = match parked {
-                Some(committed) => {
-                    WorkGroup::resume(AckCursor::resume(Offset::new(committed)), lease_config, now)
-                }
-                None => WorkGroup::new(lease_config, now),
-            };
-            fresh.ephemeral = ephemeral_intent;
-            named.groups.insert(group.to_string(), fresh);
+            let new = WorkGroup::new(self.lease_config, now);
+            stream.groups.insert(group.to_string(), new);
         }
-        Ok((id, flushed))
+        // It is there now, so this is never an error.
+        let group = stream.groups.get_mut(group);
+        group.ok_or(EngineError::InvalidGroupName)
     }
 
     /// The competing claim/deliver loop for a NAMED stream (#676), factored out of
@@ -9921,25 +9881,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .is_some_and(|slots| slots.get(slot).is_some_and(Option::is_some));
         if !open {
             // Each target sink roots at the stream's own `streams/<hex(name)>/<target>/` in BOTH
-            // modes (#1110 layout, target-generalized by #551): via its log's filesystem in the
-            // default mode, or via its consumer-METADATA subdir in SHARED-WAL mode (#597) — the
-            // same on-disk location and format either way.
-            let subdir = self.dead_letter_targets[slot].clone();
-            let sink = if self.shared_wal.is_some() {
-                let meta = self.named_stream_meta_fs(id)?;
-                DlqSink::open_at(&meta, &subdir, self.log.clock_clone(), self.dlq_config)?
-            } else {
-                let Some(log) = self.streams.get(id) else {
-                    // Unreachable: the poll captured the poison from a record just read off this log.
-                    return Err(EngineError::MissingRecord { offset: 0 });
-                };
-                DlqSink::open_at(
-                    log.filesystem(),
-                    &subdir,
-                    log.clock_clone(),
-                    self.dlq_config,
-                )?
+            // modes (#1110 layout, target-generalized by #551): the same on-disk location and format.
+            let Some(dir) = self.named_stream_dir(id)? else {
+                // Unreachable: the poll captured the poison from a record just read off this stream.
+                return Err(EngineError::MissingRecord { offset: 0 });
             };
+            let target = &self.dead_letter_targets[slot];
+            let sink = DlqSink::open_at(&dir, target, self.log.clock_clone(), self.dlq_config)?;
             if let Some(slots) = self.named_dlq.get_mut(id) {
                 slots[slot] = Some(sink);
             }
@@ -10060,20 +10008,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Ok(id) = StreamId::named(stream) else {
             return AckResult::Fenced;
         };
-        // An ack IS an access: keep an actively-acked OPEN stream hot in the hot-set LRU (#565). We do
-        // NOT reopen on ack — an ack of an EVICTED stream is Fenced below because its in-flight lease was
-        // dropped on eviction (exactly as a restart drops in-flight leases), so the message simply
-        // redelivers on the stream's next poll rather than committing against a stale token.
+        // An ack IS an access: keep an actively-acked OPEN stream hot in the hot-set LRU (#565). A closed one stays
+        // closed, because the ack does not need its log. Its groups are in memory as long as one has a lease.
         if self.streams.is_open(&id) {
             self.streams.touch(&id);
         }
-        // SHARED-WAL mode (#597): there is no per-stream log to source the clock from (and no LRU
-        // to keep hot) — read the seam off the root log; it is the same engine clock.
-        let now = if self.shared_wal.is_some() {
-            self.log.now_monotonic()
-        } else {
-            self.streams.get(&id).map_or(0, Log::now_monotonic)
-        };
+        let now = self.log.now_monotonic();
         // Read the acked-ahead range cap (#543) before the mutable stream/group borrows.
         let cap = self.max_acked_ahead_runs;
         let Some(named) = self.named_streams.get_mut(&id) else {
@@ -10258,17 +10198,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     //
     // A broker with many named streams cannot keep every per-stream log open (each pins an fd + its
     // active-segment write buffers). `max_open_streams` bounds the OPEN working set: opening one more
-    // stream than the cap allows EVICTS the least-recently-used open stream — flushing its durable
-    // state (cursor #681, DLQ #1110, attempt counts #358) and closing its `Log` — then that stream
-    // REOPENS from disk on its next access. An evict/reopen cycle is behaviorally a per-stream restart:
-    // no committed record is lost, redelivered, or double-dead-lettered. The DEFAULT stream `""` is
-    // served by `self.log` and is NEVER evicted. `max_open_streams == 0` disables eviction entirely
-    // (every declared stream stays resident, the pre-#565 behavior).
+    // stream than the cap allows EVICTS the least-recently-used open stream, flushing its durable
+    // state (cursor #681, DLQ #1110, attempt counts #358) and closing its `Log`. That stream REOPENS from
+    // disk on its next access. Its consumers do not notice an evict/reopen cycle: groups with leases, a
+    // mode, or anything else that is not on the disk stay in memory (`evict_named_stream`). The DEFAULT
+    // stream `""` is served by `self.log` and is NEVER evicted. `max_open_streams == 0` disables eviction
+    // entirely (every declared stream stays resident, the pre-#565 behavior).
     // ===================================================================================
 
-    /// Ensures NAMED stream `id` is OPEN and marks it MOST-recently-used (#565), OPENING it if needed —
-    /// which for a KNOWN (previously-declared) stream the LRU evicted is a lazy REOPEN + per-stream
-    /// recovery from disk, and for a genuinely-new stream is a first open. When opening would exceed
+    /// Ensures NAMED stream `id` is OPEN and marks it MOST-recently-used (#565), OPENING it if needed,
+    /// which for a KNOWN (previously-declared) stream the LRU evicted is a lazy REOPEN of its log on
+    /// disk, and for a genuinely-new stream is a first open. When opening would exceed
     /// `max_open_streams`, the least-recently-used open stream is EVICTED first (durable state flushed,
     /// log closed) to make room. Returns whether the stream was NEWLY created (its first-ever open) vs
     /// already-existing (already open, or a reopen of an evicted stream).
@@ -10279,8 +10219,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// ([`check_stream_cap`](Self::check_stream_cap)) for a new stream.
     ///
     /// # Errors
-    /// Propagates a storage error from evicting a victim, opening the stream's log, or re-recovering
-    /// its durable groups.
+    /// Propagates a storage error from opening the stream's log or re-recovering its durable groups.
     fn ensure_named_stream_open(&mut self, id: &StreamId) -> Result<bool, EngineError> {
         debug_assert!(
             !id.is_default(),
@@ -10298,17 +10237,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.streams.touch(id);
             return Ok(false);
         }
-        // A KNOWN stream that is not open was EVICTED; its durable consumer state must be re-recovered
-        // from disk on reopen (else its committed cursor would reset to 0 and mass-redeliver — the exact
-        // bug this feature must not introduce). A genuinely-new stream has no such state.
         let known = self.known_named_streams.contains(id);
         // Make room BEFORE opening: evict the LRU until opening one more stays within the cap.
-        self.evict_to_open_cap()?;
-        let opened = self.open_named_stream(id, known);
+        self.evict_to_open_cap();
+        let opened = self.open_named_stream(id);
         let Some(ns) = without_damaged(id, opened, &mut self.unavailable)? else {
             // It is not tried again before the next start: every request would read the whole log again,
             // and all other streams would have to wait for that.
             self.known_named_streams.remove(id);
+            self.named_streams.remove(id);
             return self.check_available(id.name()).map(|()| known);
         };
         self.named_streams.insert(id.clone(), ns);
@@ -10329,17 +10266,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(!known)
     }
 
-    /// Opens (first open) or REOPENS (recovering the durable log from disk) the `Log` of the stream `id`, and
-    /// rebuilds the per-stream consumer state: the durable cursors/attempts of a reopened `known` stream
-    /// (resume exactly where it left off), or a fresh empty `NamedStream` for a new one. After an error the
-    /// stream is closed.
-    fn open_named_stream(
-        &mut self,
-        id: &StreamId,
-        known: bool,
-    ) -> Result<NamedStream, EngineError> {
+    /// Opens the log of the stream `id`, or creates it, and returns the stream's groups. They are still in memory if
+    /// something about them was not in their checkpoints when the stream was closed. Otherwise, they come from the
+    /// checkpoints. After an error the stream is closed.
+    fn open_named_stream(&mut self, id: &StreamId) -> Result<NamedStream, EngineError> {
         self.streams.declare(id).map_err(EngineError::Storage)?;
-        if !known {
+        if !self.known_named_streams.contains(id) {
             return Ok(NamedStream::new());
         }
         let now = self.log.now_monotonic();
@@ -10347,6 +10279,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .streams
             .get(id)
             .ok_or(EngineError::MissingRecord { offset: 0 })?;
+        if let Some(mut kept) = self.named_streams.remove(id) {
+            // Damage in the meantime can have made the log shorter.
+            let head = log.flushed_offset().get();
+            for group in kept.groups.values_mut() {
+                group.forget_from(head);
+            }
+            return Ok(kept);
+        }
         let recovered = recover_one_named_stream(log, self.lease_config, now);
         if recovered.is_err() {
             // An open stream without the positions of its consumers would deliver everything again.
@@ -10408,7 +10348,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// materialize a brand-new stream.
     ///
     /// # Errors
-    /// Propagates a storage error from a reopen (eviction of a victim, log open, or group recovery).
+    /// Propagates a storage error from a reopen (log open, or group recovery).
     fn ensure_named_stream_resident(&mut self, id: &StreamId) -> Result<bool, EngineError> {
         self.check_available(id.name())?;
         if !self.streams.is_open(id) && !self.known_named_streams.contains(id) {
@@ -10424,53 +10364,48 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// `max_open_streams` (#565): a no-op when the cap is unlimited (`0`) or the open set is already
     /// below it. Called before opening/reopening a named stream.
     ///
-    /// # Errors
-    /// Propagates a storage error from flushing an evicted stream's durable state or closing its log.
-    fn evict_to_open_cap(&mut self) -> Result<(), EngineError> {
-        // SHARED-WAL mode (#597): there are no per-stream fds to bound — ONE log serves every
-        // stream — so the hot-set LRU is inert (documented; `max_streams` still bounds existence).
+    /// A stream that cannot be closed stays open in addition to those that the cap allows. Its writes have stopped, and
+    /// it needs a restart, but the request is about another stream.
+    fn evict_to_open_cap(&mut self) {
+        // SHARED-WAL mode (#597): there are no per-stream fds to bound, because ONE log serves every
+        // stream, so the hot-set LRU is inert (documented; `max_streams` still bounds existence).
         if self.shared_wal.is_some() || self.max_open_streams == 0 {
-            return Ok(());
+            return;
         }
         // At/over the cap means adding one more would exceed it: evict down to `cap - 1` so the imminent
         // open lands the open count at exactly the cap.
-        while self.streams.open_named_count() >= self.max_open_streams {
+        let mut max = self.max_open_streams;
+        while self.streams.open_named_count() >= max {
             let Some(victim) = self.streams.lru_victim() else {
                 break; // no named stream open to evict (only possible when the cap is 0-ish)
             };
-            self.evict_named_stream(&victim)?;
+            if self.evict_named_stream(&victim).is_err() {
+                self.streams.touch(&victim);
+                max += 1;
+            }
         }
-        Ok(())
     }
 
     /// Evicts one NAMED stream from the OPEN set (#565): the flush-before-close eviction step. In order:
     ///   1. SYNC the stream's log so every appended record is durable on disk (dropping the `Log`
     ///      discards its unflushed `pending` buffer, so an un-synced tail would be lost);
-    ///   2. persist EVERY group's committed cursor (#681) AND FULL attempt counts (#358) at the current
-    ///      watermark, unconditionally, BEFORE dropping the in-memory consumer state — else the
-    ///      committed position / poison-cap would be lost and reopen would redeliver / re-poison. The
-    ///      cursor write is unconditional so the LATEST committed position is durable even if no interval
-    ///      checkpoint fired since the last ack. The attempts write is
-    ///      [`write_named_group_attempts`](Self::write_named_group_attempts), which persists live
-    ///      leases UNION CARRIED counts (post-#547 EVERY attempt writer does): a stream RECOVERED from
-    ///      disk but not yet re-polled holds its poison counts in `carried` with `leases` EMPTY, so a
-    ///      live-leases-only snapshot would be empty and would OVERWRITE the durable `attempts.ckpt`
-    ///      to zero — resetting the poison's delivery count and letting it escape its `MaxDeliver`
-    ///      cap. The union guarantees the persisted count NEVER drops below what is already on disk.
-    ///      (This is unlike the idle-group eviction #277, which writes only the cursor and only for
-    ///      caught-up, lease-free groups.)
-    ///   3. DROP the in-memory consumer state and the DLQ sink handle (the DLQ's records are already
-    ///      durable — `append_poison` fsyncs in-band — and its per-group idempotency set rebuilds
-    ///      lazily from those records on the next reopen, so a poison is never double-dead-lettered);
+    ///   2. write the checkpoints of EVERY group: the committed cursor (#681), whether or not an interval
+    ///      checkpoint is due, and the attempt counts (#358). The latter are those of the live leases UNION
+    ///      the CARRIED ones (#547): a stream RECOVERED from disk but not yet re-polled has its poison counts
+    ///      only in `carried`, and without them the poison would escape its `MaxDeliver` cap;
+    ///   3. DROP the in-memory consumer state if the checkpoints hold all of it
+    ///      ([`WorkGroup::is_all_in_checkpoints`]). Otherwise it stays, so that no consumer notices that the
+    ///      stream is closed: its leases and its mode are not on the disk. A closed stream has all of its groups
+    ///      in memory or none. The DLQ sink handle goes in any case: the DLQ's records are already durable
+    ///      (`append_poison` fsyncs in-band), and its per-group idempotency set rebuilds lazily from those
+    ///      records, so a poison is never double-dead-lettered;
     ///   4. CLOSE the log, releasing the fd + segment buffers, leaving `streams/<hex>/` intact on disk.
     ///
-    /// The stream stays in `known_named_streams` (it still EXISTS), so a later access reopens + recovers
-    /// it. The default stream is never a victim (it is not in the LRU). A sync/checkpoint error
-    /// propagates WITHOUT dropping the stream, so a disk fault never costs a committed position — the
-    /// stream stays open and a later eviction retries.
+    /// The stream stays in `known_named_streams` (it still EXISTS), so a later access opens it again. The default
+    /// stream is never a victim (it is not in the LRU).
     ///
     /// # Errors
-    /// Propagates a storage error from the log sync or a checkpoint write.
+    /// Propagates a storage error from the log sync. The stream stays open then, and a later eviction retries.
     fn evict_named_stream(&mut self, id: &StreamId) -> Result<(), EngineError> {
         debug_assert!(!id.is_default(), "the default stream is never evicted");
         if !self.streams.is_open(id) {
@@ -10480,57 +10415,29 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.streams.sync_stream(id).map_err(EngineError::Storage)?;
         // 1.5) #566: reap this stream down to its retention bound BEFORE evicting it, so a stream that
         //      goes cold does not sit on disk holding fully-consumed segments past its policy. The
-        //      protect floor is this stream's own min-committed offset across its STILL-RESIDENT groups
-        //      (computed inside `reap_named_for_retention` before the in-memory state is dropped in
-        //      step 3), so the reap never deletes a segment any group still needs. The cursors persisted
-        //      in step 2 are all at or above the new `earliest` (the floor bounds the reap), so a reopen
-        //      resumes at a valid offset; the DLQ (a separate `dlq/` subtree) is untouched. A no-op when
-        //      retention/compaction is off, so an unconfigured broker's eviction is byte-for-byte the
-        //      #565 path. It runs AFTER the sync above so the reap acts on the fully-durable log.
+        //      protect floor is this stream's own min-committed offset across its groups, so the reap never
+        //      deletes a segment any group still needs, and the cursors persisted in step 2 are all at or
+        //      above the new `earliest`. The DLQ (a separate `dlq/` subtree) is untouched. It runs AFTER the
+        //      sync above so the reap acts on the fully-durable log.
         self.reap_named_for_retention(id);
-        // 2) Persist each group's committed cursor + FULL attempt counts at the current watermark, before
-        //    the in-memory state is dropped. The cursor write is unconditional so the LATEST committed
-        //    position is durable even if no interval checkpoint fired since the last ack; the attempts
-        //    write persists leases UNION carried (`write_named_group_attempts`, the union writer) so a
-        //    recovered-not-yet-repolled poison's durable count is never clobbered to zero (its count sits
-        //    in `carried` with `leases` empty — a live-leases-only snapshot would erase it).
-        let groups: Vec<String> = self
-            .named_streams
-            .get(id)
-            .map(|s| s.groups.keys().cloned().collect())
-            .unwrap_or_default();
-        for group in &groups {
-            let committed = self
-                .named_streams
-                .get(id)
-                .and_then(|s| s.groups.get(group))
-                .map_or(0, |g| g.cursor.committed().get());
-            self.write_named_group_checkpoint(id, group, committed)?;
-            self.write_named_group_attempts(id, group)?;
+        // 2) The checkpoints. If they cannot be written, for example because the disk is full, the groups stay in
+        //    memory and nothing is lost. The request that needs the room is about another stream, and must not fail.
+        let positions: Vec<(String, u64)> = self.named_streams.get(id).map_or_else(Vec::new, |s| {
+            let positions = s.groups.iter();
+            let positions = positions.map(|(name, g)| (name.clone(), g.cursor.committed().get()));
+            positions.collect()
+        });
+        let mut is_saved = true;
+        for (group, committed) in &positions {
+            let written = self.write_named_group_checkpoint(id, group, *committed);
+            let written = written.and_then(|()| self.write_named_group_attempts(id, group));
+            is_saved &= written.is_ok();
         }
-        // 2.5) PARK each live EPHEMERAL group's committed offset in the intent registry (#771)
-        //    before the in-memory state is dropped — the in-memory "ephemeral ghost". The step-2
-        //    checkpoint writes above are deliberately SUPPRESSED for an ephemeral group (zero
-        //    durable artifacts), so without this nothing would record the CONNECTED consumer's
-        //    position: the next retention pass (a produce, a reopen, a config reload) would compute
-        //    `min_committed_offset_named` WITHOUT it and could unlink records the live subscriber
-        //    has not seen — silent loss for a live reader. The parked offset keeps pinning the
-        //    floor exactly where the live cursor did, until the group is re-created (the next poll
-        //    RESUMES from it and the live cursor takes over) or the last member departs (the reap
-        //    releases the whole entry). In-memory only, so the zero-durable-artifact contract is
-        //    untouched; a group with no live intent (already reaped mid-eviction) parks nothing.
-        if let Some(ns) = self.named_streams.get(id) {
-            for (name, g) in &ns.groups {
-                if !g.ephemeral {
-                    continue;
-                }
-                if let Some(sub) = self.ephemeral_subs.get_mut(&(id.clone(), name.clone())) {
-                    sub.parked_committed = Some(g.cursor.committed().get());
-                }
-            }
+        // 3) What the disk holds can go.
+        let stream = self.named_streams.get(id);
+        if is_saved && stream.is_some_and(NamedStream::is_all_in_checkpoints) {
+            self.named_streams.remove(id);
         }
-        // 3) Drop the in-memory consumer state + DLQ handle (both are reconstructable from disk).
-        self.named_streams.remove(id);
         self.named_dlq.remove(id);
         // 4) Close the log (release fd + buffers); the on-disk subtree is untouched, so a reopen recovers.
         self.streams.close(id);
@@ -12296,37 +12203,22 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// entry whose group is NOT currently live ALSO pins (an idle-checkpointed group's durable
     /// position), so retention never deletes data a checkpointed-but-not-live group still needs.
     ///
-    /// With NO group at all — a produce-only stream no consumer ever bound — the floor is that
-    /// stream's durable head, so every sealed record is reapable once a bound trips (matching the
-    /// default's "no touched group ⇒ floor is the head"). This covers BOTH the in-memory produce-only
-    /// stream (a `named_streams` entry with an empty `groups` map) AND a produce-only stream RECOVERED
-    /// at boot / on reopen, which has NO `named_streams` entry at all (`recover_one_named_stream`
-    /// returns an empty `NamedStream` that is dropped, so the map stays absent) — both must floor at
-    /// the head, NOT at 0. Flooring the recovered case at 0 was the subtle bug: it would silently
-    /// disable retention for a producer-only stream after a restart, protecting everything forever.
-    /// The head read returns `0` only when the stream is not resident (the reaper's `get_mut` is then
-    /// also `None`, so it is a harmless guard, never the live path).
+    /// With NO group at all, on a produce-only stream no consumer ever bound, the floor is that stream's
+    /// durable head, so every sealed record is reapable once a bound trips (matching the default's "no touched
+    /// group means the floor is the head"). Such a stream has an entry in `named_streams` with an empty `groups`
+    /// map, or no entry at all after a start (`recover_named_stream_groups` leaves it out). Both must floor at the
+    /// head, NOT at 0: that would silently disable retention for a producer-only stream after a restart. The head
+    /// read returns `0` only when the stream is not resident (the reaper's `get_mut` is then also `None`, so it is a
+    /// harmless guard, never the live path).
     fn min_committed_offset_named(&self, id: &StreamId) -> u64 {
         let head = self
             .streams
             .get(id)
             .map_or(0, |log| log.flushed_offset().get());
-        // PARKED ephemeral offsets also pin (#771), the in-memory twin of the durable ghost below:
-        // a #565 LRU eviction dropped a live ephemeral subscription's group state (its checkpoint
-        // writes are suppressed by design), so its position survives ONLY here. `parked_committed`
-        // is `Some` exactly while the group is intent-live but not resident (taken at re-creation,
-        // released with the entry at the last-member reap), so a reaped-forever ephemeral consumer
-        // can never wedge this floor. It MUST be read BEFORE the absent-`named_streams` early
-        // return: the eviction removes the whole `NamedStream` entry, and a stream reopened by a
-        // produce (no durable groups) stays absent from the map — exactly the states in which the
-        // park is the ONLY thing standing between the reap and the connected consumer's unread
-        // records. The default stream needs no twin: its groups are never dropped while their
-        // intent is live (the #277 sweep refuses ephemeral groups and the default stream is never
-        // LRU-evicted), so a parked default-stream offset cannot exist.
         // #1170 (ITEM 1): a FOREIGN cross-tenant importer's guest cursor (`<importer>/…` on this
-        // `<exporter>/…` stream) is EXCLUDED from the exporter's reap floor at every source below —
-        // live groups, durable ghosts, AND parked ephemeral offsets — so a dead/lagging importer can
-        // never pin the exporter's retention reclamation (see `is_foreign_importer_group`).
+        // `<exporter>/…` stream) is EXCLUDED from the exporter's reap floor at both sources below, live
+        // groups and durable ghosts, so a dead/lagging importer can never pin the exporter's retention
+        // reclamation (see `is_foreign_importer_group`).
         //
         // GATED on `cross_tenant_sharing_active`: the `<importer>/…`-vs-`<exporter>/…` name test is
         // ONLY consulted when cross-tenant sharing is configured, i.e. when the server-scoping
@@ -12338,18 +12230,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let stream_name = id.name();
         let sharing = self.cross_tenant_sharing_active;
         let is_guest = |group: &str| sharing && is_foreign_importer_group(stream_name, group);
-        let parked = self
-            .ephemeral_subs
-            .iter()
-            .filter(|((sid, _), _)| sid == id)
-            .filter(|((_, group), _)| !is_guest(group.as_str()))
-            .filter_map(|(_, sub)| sub.parked_committed);
         let Some(ns) = self.named_streams.get(id) else {
-            // No resident consumer state: only a parked ephemeral position (if any) can pin; with
-            // none, the floor is the head (a produce-only stream reaps freely, the #566 contract).
-            // A parked offset is never above the head it was parked under (and the head only
-            // grows), so the min stays a valid floor.
-            return parked.min().unwrap_or(head);
+            return head;
         };
         let live = ns
             .groups
@@ -12363,7 +12245,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .filter(|(name, _)| !ns.groups.contains_key(name.as_str()))
             .filter(|(name, _)| !is_guest(name.as_str()))
             .map(|(_, &committed)| committed);
-        live.chain(ghosts).chain(parked).min().unwrap_or(head)
+        live.chain(ghosts).min().unwrap_or(head)
     }
 
     /// Evicts (reclaims the in-memory state of) every NAMED work-group that has been IDLE past the
@@ -13457,12 +13339,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Idempotent and a no-op for an unknown group or a member that was never registered, so it is
     /// safe to call on every subscription switch, UNSUB, and connection close.
     pub fn unsubscribe_in(&mut self, group: &str, member: MemberId) {
-        if let Some(g) = self.groups.get_mut(group) {
-            g.subscribers.remove(&member);
+        let Some(g) = self.groups.get_mut(group) else {
+            return;
+        };
+        g.subscribers.remove(&member);
+        // #771: if this was an EPHEMERAL subscription and `member` was its last holder, reap the group in full.
+        if g.ephemeral && g.subscribers.is_empty() {
+            self.reap_ephemeral_group(group);
         }
-        // #771: if this was an EPHEMERAL subscription and `member` was its last holder, reap the
-        // group in full (a no-op for a durable group or a non-final departure).
-        self.ephemeral_unsubscribe(&StreamId::default_stream(), group, member);
     }
 
     /// Removes `member` from a NAMED stream's work-group subscriber set (#771), the per-stream twin
@@ -13472,7 +13356,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// removal is written generically so a future registered durable named subscribe composes. An
     /// empty `stream` routes to the default stream's [`Engine::unsubscribe_in`]. Idempotent and a
     /// no-op for an unknown stream/group/member. If `member` was the LAST holder of an ephemeral
-    /// subscription, the group is REAPED in full ([`Engine::ephemeral_unsubscribe`]).
+    /// subscription, the group is REAPED in full ([`Engine::reap_ephemeral_group_named`]), also if the stream is
+    /// closed at the moment (#565).
     pub fn unsubscribe_in_stream(&mut self, stream: &str, group: &str, member: MemberId) {
         if stream.is_empty() {
             return self.unsubscribe_in(group, member);
@@ -13480,26 +13365,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Ok(id) = StreamId::named(stream) else {
             return;
         };
-        if let Some(g) = self
-            .named_streams
-            .get_mut(&id)
-            .and_then(|s| s.groups.get_mut(group))
-        {
-            g.subscribers.remove(&member);
+        let Some(g) = self.named_group_mut(&id, group) else {
+            return;
+        };
+        g.subscribers.remove(&member);
+        if g.ephemeral && g.subscribers.is_empty() {
+            self.reap_ephemeral_group_named(&id, group);
         }
-        self.ephemeral_unsubscribe(&id, group, member);
-    }
-
-    /// Whether `(stream id, group)` currently has LIVE ephemeral subscribers (#771): the
-    /// authoritative intent read the (re-)creation sites use, so a group created while an
-    /// ephemeral subscription is in force is ephemeral by construction — even when the in-memory
-    /// group state was dropped out from under the subscription by a #565 stream LRU eviction.
-    fn ephemeral_intent(&self, id: &StreamId, group: &str) -> bool {
-        if self.ephemeral_subs.is_empty() {
-            return false;
-        }
-        self.ephemeral_subs
-            .contains_key(&(id.clone(), group.to_string()))
     }
 
     /// Whether the DEFAULT stream's work-group `group` is currently live as EPHEMERAL (#771).
@@ -13509,11 +13381,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.groups.get(group).is_some_and(|g| g.ephemeral)
     }
 
-    /// Whether NAMED stream `stream`'s work-group `group` is currently live as EPHEMERAL (#771),
-    /// the per-stream twin of [`Engine::is_ephemeral_in`]. Reads the intent registry (not just the
-    /// resident group state) so the answer survives a #565 stream eviction; `false` for an unknown
-    /// or malformed stream, or a group with no live ephemeral subscription. The session's durable
-    /// `SubTo` path calls this to FAIL-CLOSED reject a durable subscribe onto an ephemeral group.
+    /// Whether NAMED stream `stream`'s work-group `group` is currently live as EPHEMERAL (#771), the per-stream twin
+    /// of [`Engine::is_ephemeral_in`], also while the stream is closed (#565). `false` for an unknown or malformed
+    /// stream, or a group with no live ephemeral subscription. The session's durable `SubTo` path calls this to
+    /// FAIL-CLOSED reject a durable subscribe onto an ephemeral group.
     #[must_use]
     pub fn is_ephemeral_in_stream(&self, stream: &str, group: &str) -> bool {
         if stream.is_empty() {
@@ -13522,12 +13393,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Ok(id) = StreamId::named(stream) else {
             return false;
         };
-        self.ephemeral_intent(&id, group)
-            || self
-                .named_streams
-                .get(&id)
-                .and_then(|s| s.groups.get(group))
-                .is_some_and(|g| g.ephemeral)
+        self.named_streams
+            .get(&id)
+            .and_then(|s| s.groups.get(group))
+            .is_some_and(|g| g.ephemeral)
     }
 
     /// Binds `member` to the DEFAULT stream's work-group `group` as an EPHEMERAL subscription
@@ -13579,11 +13448,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             g.touched = true;
             g.last_activity = now;
             g.subscribers.insert(member);
-            self.ephemeral_subs
-                .entry((StreamId::default_stream(), group.to_string()))
-                .or_default()
-                .members
-                .insert(member);
             return Ok(());
         }
         // A ghost floor entry is durable state by proxy (#432): the name belongs to an idle-evicted
@@ -13619,11 +13483,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.groups.insert(group.to_string(), g);
         // Deliberately NO `group_last_checkpointed` seed: an ephemeral group never participates in
         // the checkpoint-interval bookkeeping and never leaves a ghost.
-        self.ephemeral_subs
-            .entry((StreamId::default_stream(), group.to_string()))
-            .or_default()
-            .members
-            .insert(member);
         Ok(())
     }
 
@@ -13669,11 +13528,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             g.touched = true;
             g.last_activity = now;
             g.subscribers.insert(member);
-            self.ephemeral_subs
-                .entry((id, group.to_string()))
-                .or_default()
-                .members
-                .insert(member);
             return Ok(());
         }
         // Ghost floor entry (#432) on this stream: durable state by proxy, refuse.
@@ -13694,79 +13548,26 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 group: group.to_string(),
             });
         }
-        let lease_config = self.lease_config;
-        let max_groups = self.max_groups;
-        let named = self
-            .named_streams
-            .entry(id.clone())
-            .or_insert_with(NamedStream::new);
-        if max_groups != 0 && named.groups.len() >= max_groups {
-            return Err(EngineError::TooManyGroups { max: max_groups });
-        }
-        let mut g = WorkGroup::new(lease_config, now);
+        let g = self.named_group(&id, group, now)?;
         g.ephemeral = true;
         g.subscribers.insert(member);
-        named.groups.insert(group.to_string(), g);
-        self.ephemeral_subs
-            .entry((id, group.to_string()))
-            .or_default()
-            .members
-            .insert(member);
         Ok(())
     }
 
-    /// Whether NAMED stream `id` has a durable `cursor-<hex>.ckpt` or `attempts-<hex>.ckpt` for
-    /// `group` on disk (#771), resolved on the SAME mode-aware filesystem the checkpoint writers
-    /// use (the stream's own subdir, or its shared-WAL consumer-metadata dir, #597). `false` when
-    /// the stream's storage is not resolvable (nothing can exist there).
+    /// Whether NAMED stream `id` has a durable `cursor-<hex>.ckpt` or `attempts-<hex>.ckpt` for `group` on disk
+    /// (#771).
     fn named_group_durable_state_exists(
-        &mut self,
+        &self,
         id: &StreamId,
         group: &str,
     ) -> Result<bool, EngineError> {
-        let cursor_name = group_checkpoint_name(group);
-        let attempts_name = group_attempts_name(group);
-        if self.shared_wal.is_some() {
-            if !self.known_named_streams.contains(id) {
-                return Ok(false);
-            }
-            let fs = self.named_stream_meta_fs(id)?;
-            return Ok(fs.exists(&cursor_name)? || fs.exists(&attempts_name)?);
-        }
-        let Some(log) = self.streams.get(id) else {
+        let Some(dir) = self.named_stream_dir(id)? else {
             return Ok(false);
         };
-        let fs = log.filesystem();
-        Ok(fs.exists(&cursor_name)? || fs.exists(&attempts_name)?)
-    }
-
-    /// The EPHEMERAL half of an unsubscribe (#771): removes `member` from the intent registry and,
-    /// when it was the LAST holder, REAPS the group — the in-memory state, its retention-floor
-    /// entries, its DLQ dedup slots, and (belt-and-suspenders) any stray durable files. A no-op for
-    /// a durable group (no registry entry) or a non-final departure. Runs synchronously on the
-    /// engine actor, so a reap can never race a concurrent re-subscribe: a re-subscribe ordered
-    /// BEFORE the last departure keeps the group alive (two members briefly), one ordered AFTER
-    /// finds it gone and creates a fresh ephemeral group.
-    fn ephemeral_unsubscribe(&mut self, id: &StreamId, group: &str, member: MemberId) {
-        if self.ephemeral_subs.is_empty() {
-            return;
-        }
-        let key = (id.clone(), group.to_string());
-        let Some(sub) = self.ephemeral_subs.get_mut(&key) else {
-            return;
-        };
-        sub.members.remove(&member);
-        if !sub.members.is_empty() {
-            return;
-        }
-        // The last member left: the whole entry — any parked eviction-ghost offset included — is
-        // released, so the retention floor frees the moment the reap runs.
-        self.ephemeral_subs.remove(&key);
-        if id.is_default() {
-            self.reap_ephemeral_group(group);
-        } else {
-            self.reap_ephemeral_group_named(id, group);
-        }
+        Ok(
+            dir.exists(&group_checkpoint_name(group))?
+                || dir.exists(&group_attempts_name(group))?,
+        )
     }
 
     /// REAPS a DEFAULT-stream ephemeral group whose last subscriber left (#771): drops the
@@ -13799,9 +13600,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// REAPS a NAMED stream's ephemeral group whose last subscriber left (#771), the per-stream
     /// twin of [`Engine::reap_ephemeral_group`]: in-memory group + floor entry + per-stream DLQ
-    /// dedup slots, then the best-effort stray-file delete on the stream's own (mode-aware)
-    /// filesystem. Tolerant of a stream whose consumer state or log is no longer resident (#565):
-    /// there is then nothing in memory to drop and nothing durable can have been written.
+    /// dedup slots, then the best-effort stray-file delete in the stream's own directory.
     fn reap_ephemeral_group_named(&mut self, id: &StreamId, group: &str) {
         if let Some(ns) = self.named_streams.get_mut(id) {
             ns.groups.remove(group);
@@ -13812,31 +13611,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 sink.forget_group(group);
             }
         }
-        let cursor_name = group_checkpoint_name(group);
-        let attempts_name = group_attempts_name(group);
-        // Resolve the stream's mode-aware filesystem as a borrow: the shared-WAL meta fs is owned
-        // (parked in `meta_fs` so the borrow below outlives the match), the per-stream log's is
-        // borrowed directly.
-        let meta_fs;
-        let fs: &F = if self.shared_wal.is_some() {
-            if !self.known_named_streams.contains(id) {
-                return;
-            }
-            match self.named_stream_meta_fs(id) {
-                Ok(owned) => {
-                    meta_fs = owned;
-                    &meta_fs
-                }
-                Err(_) => return,
-            }
-        } else {
-            match self.streams.get(id) {
-                Some(log) => log.filesystem(),
-                None => return,
-            }
+        let Ok(Some(fs)) = self.named_stream_dir(id) else {
+            return;
         };
         let mut removed = false;
-        for name in [cursor_name, attempts_name] {
+        for name in [group_checkpoint_name(group), group_attempts_name(group)] {
             if fs.exists(&name).unwrap_or(false) && fs.remove(&name).is_ok() {
                 removed = true;
             }
@@ -14732,59 +14511,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return self.pause_group_in(group, pause_ms);
         }
         let id = StreamId::named(stream)?;
-        // Reopen a KNOWN stream the hot-set LRU evicted, else reject a never-declared one: a pause
-        // is a consumer-state op, so it resumes an evicted stream but never creates a new one
-        // (matching the named poll/fetch entry points).
-        if !self.ensure_named_stream_resident(&id)? {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        }
-        validate_group_name(group)?;
-        let now = self.streams.get(&id).map_or(0, Log::now_monotonic);
-        let lease_config = self.lease_config;
-        let max_groups = self.max_groups;
-        // #771: read the ephemeral intent BEFORE the `named_streams` entry borrow. A name with
-        // live ephemeral subscribers must (re-)create as EPHEMERAL — the group can be absent here
-        // after a #565 open-set LRU eviction dropped this stream's consumer state wholesale while
-        // its subscribers stayed connected — or the creation below would silently produce a
-        // DURABLE group whose checkpoint writers are live (the one seam that would leak files).
-        let ephemeral_intent = self.ephemeral_intent(&id, group);
-        let named = self
-            .named_streams
-            // `id` stays alive past the entry borrow (#771): the intent-aware creation below reads
-            // (and clears) the parked eviction-ghost offset keyed by it.
-            .entry(id.clone())
-            .or_insert_with(NamedStream::new);
-        if !named.groups.contains_key(group) {
-            if max_groups != 0 && named.groups.len() >= max_groups {
-                return Err(EngineError::TooManyGroups { max: max_groups });
-            }
-            // #771: honor a live ephemeral intent on (re-)creation (see the intent read above),
-            // RESUMING from any offset a #565 stream eviction PARKED for it
-            // (`EphemeralSub::parked_committed`): the subscription's position — and its retention
-            // pin, which the live cursor takes over from the park the moment the group is resident
-            // — survive the eviction. The take happens HERE, only when the group is actually
-            // created (the cap-reject path above must never clear the park and lose the pin);
-            // `ephemeral_subs` is a disjoint field from the `named` borrow. A durable creation
-            // (no intent) has no entry and takes nothing.
-            let parked = self
-                .ephemeral_subs
-                .get_mut(&(id.clone(), group.to_string()))
-                .and_then(|sub| sub.parked_committed.take());
-            let mut fresh = match parked {
-                Some(committed) => {
-                    WorkGroup::resume(AckCursor::resume(Offset::new(committed)), lease_config, now)
-                }
-                None => WorkGroup::new(lease_config, now),
-            };
-            fresh.ephemeral = ephemeral_intent;
-            named.groups.insert(group.to_string(), fresh);
-        }
-        let Some(g) = named.groups.get_mut(group) else {
-            // Unreachable: just inserted. Typed, never a panic.
-            return Err(EngineError::InvalidGroupName);
-        };
+        let now = self.log.now_monotonic();
+        let g = self.named_group(&id, group, now)?;
         g.last_activity = now;
         Ok(g.apply_pause(now, pause_ms))
     }
@@ -14827,57 +14555,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 "the Tier-S streaming consume mode on a named stream (#544)",
             ));
         }
-        // A Tier-S mark on an unknown stream is a typed reject, never a silent bind to a stream that does
-        // not exist. One that is only closed at the moment (#565) is opened again.
-        if !self.ensure_named_stream_resident(&id)? {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        }
-        validate_group_name(group)?;
-        let now = self.streams.get(&id).map_or(0, Log::now_monotonic);
-        let lease_config = self.lease_config;
-        let max_groups = self.max_groups;
-        // #771: read the ephemeral intent BEFORE the `named_streams` entry borrow. A name with
-        // live ephemeral subscribers must (re-)create as EPHEMERAL — the group can be absent here
-        // after a #565 open-set LRU eviction dropped this stream's consumer state wholesale while
-        // its subscribers stayed connected — or the creation below would silently produce a
-        // DURABLE group whose checkpoint writers are live (the one seam that would leak files).
-        let ephemeral_intent = self.ephemeral_intent(&id, group);
-        let named = self
-            .named_streams
-            // `id` stays alive past the entry borrow (#771): the intent-aware creation below reads
-            // (and clears) the parked eviction-ghost offset keyed by it.
-            .entry(id.clone())
-            .or_insert_with(NamedStream::new);
-        if !named.groups.contains_key(group) {
-            if max_groups != 0 && named.groups.len() >= max_groups {
-                return Err(EngineError::TooManyGroups { max: max_groups });
-            }
-            // #771: honor a live ephemeral intent on (re-)creation (see the intent read above),
-            // RESUMING from any offset a #565 stream eviction PARKED for it
-            // (`EphemeralSub::parked_committed`): the subscription's position — and its retention
-            // pin, which the live cursor takes over from the park the moment the group is resident
-            // — survive the eviction. The take happens HERE, only when the group is actually
-            // created (the cap-reject path above must never clear the park and lose the pin);
-            // `ephemeral_subs` is a disjoint field from the `named` borrow. A durable creation
-            // (no intent) has no entry and takes nothing.
-            let parked = self
-                .ephemeral_subs
-                .get_mut(&(id.clone(), group.to_string()))
-                .and_then(|sub| sub.parked_committed.take());
-            let mut fresh = match parked {
-                Some(committed) => {
-                    WorkGroup::resume(AckCursor::resume(Offset::new(committed)), lease_config, now)
-                }
-                None => WorkGroup::new(lease_config, now),
-            };
-            fresh.ephemeral = ephemeral_intent;
-            named.groups.insert(group.to_string(), fresh);
-        }
-        if let Some(g) = named.groups.get_mut(group) {
-            g.streaming = streaming;
-        }
+        let now = self.log.now_monotonic();
+        self.named_group(&id, group, now)?.streaming = streaming;
         Ok(())
     }
 
@@ -14991,57 +14670,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 "a per-subject filtered subscription on a named stream (#594)",
             ));
         }
-        // A filter on an unknown stream is a typed reject, never a silent bind to a stream that does not
-        // exist. One that is only closed at the moment (#565) is opened again.
-        if !self.ensure_named_stream_resident(&id)? {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        }
-        validate_group_name(group)?;
-        let now = self.streams.get(&id).map_or(0, Log::now_monotonic);
-        let lease_config = self.lease_config;
-        let max_groups = self.max_groups;
-        // #771: read the ephemeral intent BEFORE the `named_streams` entry borrow. A name with
-        // live ephemeral subscribers must (re-)create as EPHEMERAL — the group can be absent here
-        // after a #565 open-set LRU eviction dropped this stream's consumer state wholesale while
-        // its subscribers stayed connected — or the creation below would silently produce a
-        // DURABLE group whose checkpoint writers are live (the one seam that would leak files).
-        let ephemeral_intent = self.ephemeral_intent(&id, group);
-        let named = self
-            .named_streams
-            // `id` stays alive past the entry borrow (#771): the intent-aware creation below reads
-            // (and clears) the parked eviction-ghost offset keyed by it.
-            .entry(id.clone())
-            .or_insert_with(NamedStream::new);
-        if !named.groups.contains_key(group) {
-            if max_groups != 0 && named.groups.len() >= max_groups {
-                return Err(EngineError::TooManyGroups { max: max_groups });
-            }
-            // #771: honor a live ephemeral intent on (re-)creation (see the intent read above),
-            // RESUMING from any offset a #565 stream eviction PARKED for it
-            // (`EphemeralSub::parked_committed`): the subscription's position — and its retention
-            // pin, which the live cursor takes over from the park the moment the group is resident
-            // — survive the eviction. The take happens HERE, only when the group is actually
-            // created (the cap-reject path above must never clear the park and lose the pin);
-            // `ephemeral_subs` is a disjoint field from the `named` borrow. A durable creation
-            // (no intent) has no entry and takes nothing.
-            let parked = self
-                .ephemeral_subs
-                .get_mut(&(id.clone(), group.to_string()))
-                .and_then(|sub| sub.parked_committed.take());
-            let mut fresh = match parked {
-                Some(committed) => {
-                    WorkGroup::resume(AckCursor::resume(Offset::new(committed)), lease_config, now)
-                }
-                None => WorkGroup::new(lease_config, now),
-            };
-            fresh.ephemeral = ephemeral_intent;
-            named.groups.insert(group.to_string(), fresh);
-        }
-        if let Some(g) = named.groups.get_mut(group) {
-            g.filter = pattern.map(str::to_string);
-        }
+        let now = self.log.now_monotonic();
+        self.named_group(&id, group, now)?.filter = pattern.map(str::to_string);
         Ok(())
     }
 
@@ -15086,71 +14716,21 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return self.set_key_ordering_in(group, ordering);
         }
         let id = StreamId::named(stream)?;
-        // As for a filter. `key_shared` also works with the shared WAL (#597): routing needs only the
-        // record's key, which the demux read carries.
-        if !self.ensure_named_stream_resident(&id)? {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        }
-        validate_group_name(group)?;
-        let now = if self.shared_wal.is_some() {
-            self.log.now_monotonic()
-        } else {
-            self.streams.get(&id).map_or(0, Log::now_monotonic)
-        };
-        let lease_config = self.lease_config;
-        let max_groups = self.max_groups;
-        // #771: read the ephemeral intent BEFORE the `named_streams` entry borrow. A name with
-        // live ephemeral subscribers must (re-)create as EPHEMERAL — the group can be absent here
-        // after a #565 open-set LRU eviction dropped this stream's consumer state wholesale while
-        // its subscribers stayed connected — or the creation below would silently produce a
-        // DURABLE group whose checkpoint writers are live (the one seam that would leak files).
-        let ephemeral_intent = self.ephemeral_intent(&id, group);
-        let named = self
-            .named_streams
-            // `id` stays alive past the entry borrow (#771): the intent-aware creation below reads
-            // (and clears) the parked eviction-ghost offset keyed by it.
-            .entry(id.clone())
-            .or_insert_with(NamedStream::new);
-        if !named.groups.contains_key(group) {
-            if max_groups != 0 && named.groups.len() >= max_groups {
-                return Err(EngineError::TooManyGroups { max: max_groups });
-            }
-            // #771: honor a live ephemeral intent on (re-)creation (see the intent read above),
-            // RESUMING from any offset a #565 stream eviction PARKED for it
-            // (`EphemeralSub::parked_committed`): the subscription's position — and its retention
-            // pin, which the live cursor takes over from the park the moment the group is resident
-            // — survive the eviction. The take happens HERE, only when the group is actually
-            // created (the cap-reject path above must never clear the park and lose the pin);
-            // `ephemeral_subs` is a disjoint field from the `named` borrow. A durable creation
-            // (no intent) has no entry and takes nothing.
-            let parked = self
-                .ephemeral_subs
-                .get_mut(&(id.clone(), group.to_string()))
-                .and_then(|sub| sub.parked_committed.take());
-            let mut fresh = match parked {
-                Some(committed) => {
-                    WorkGroup::resume(AckCursor::resume(Offset::new(committed)), lease_config, now)
+        // `key_shared` also works with the shared WAL (#597): routing needs only the record's key, which the
+        // demux read carries.
+        let now = self.log.now_monotonic();
+        let g = self.named_group(&id, group, now)?;
+        match ordering {
+            KeyOrdering::KeyShared => {
+                // Attach a router only if not already key_shared, so re-applying the mode never
+                // wipes the live-member set or the in-flight key map.
+                if g.router.is_none() {
+                    g.router = Some(KeyRouter::new());
                 }
-                None => WorkGroup::new(lease_config, now),
-            };
-            fresh.ephemeral = ephemeral_intent;
-            named.groups.insert(group.to_string(), fresh);
-        }
-        if let Some(g) = named.groups.get_mut(group) {
-            match ordering {
-                KeyOrdering::KeyShared => {
-                    // Attach a router only if not already key_shared, so re-applying the mode never
-                    // wipes the live-member set or the in-flight key map.
-                    if g.router.is_none() {
-                        g.router = Some(KeyRouter::new());
-                    }
-                    // key_shared and broadcast are mutually exclusive (#288): clear the broadcast flag.
-                    g.broadcast = false;
-                }
-                KeyOrdering::None => g.router = None,
+                // key_shared and broadcast are mutually exclusive (#288): clear the broadcast flag.
+                g.broadcast = false;
             }
+            KeyOrdering::None => g.router = None,
         }
         Ok(())
     }
@@ -31095,6 +30675,355 @@ mod tests {
         assert_eq!(e.named_stream_count(), 2);
     }
 
+    /// An engine that keeps one named stream open, and what makes its disk fail or its clock move.
+    fn one_open_stream() -> (FaultyEngine, FaultControl, Arc<ManualClock>) {
+        open_faulty(EngineConfig {
+            max_open_streams: 1,
+            ..config(25, 5)
+        })
+    }
+
+    /// Uses another stream, so that the stream `a` is closed.
+    fn close_a<F: Filesystem + Clone>(e: &mut TestEngine<F>) {
+        publish_to(e, "b", b"");
+        assert!(!e.is_named_stream_resident("a"));
+    }
+
+    fn poll_a<F: Filesystem + Clone>(e: &mut TestEngine<F>) -> Poll {
+        e.poll_in_stream("a", "g", e.now_monotonic()).unwrap()
+    }
+
+    /// A consumer has as much time as its lease gives it, also if its stream is closed in the meantime.
+    #[test]
+    fn a_lease_goes_on_while_its_stream_is_closed() {
+        let (mut e, _, clock) = one_open_stream();
+        for _ in 0..3 {
+            publish_to(&mut e, "a", b"");
+        }
+        let first = message(poll_a(&mut e));
+        let second = message(poll_a(&mut e));
+        close_a(&mut e);
+        // This does not need the log.
+        assert_eq!(e.ack_in_stream("a", "g", &second.token), AckResult::Acked);
+        assert!(!e.is_named_stream_resident("a"));
+        // Another consumer gets only the message that nobody has.
+        let third = message(poll_a(&mut e));
+        assert_eq!(third.offset.get(), 2);
+        assert!(matches!(poll_a(&mut e), Poll::Idle));
+        close_a(&mut e);
+        assert_eq!(e.ack_in_stream("a", "g", &first.token), AckResult::Acked);
+
+        // The time is up as usual.
+        close_a(&mut e);
+        clock.advance_monotonic_nanos(31);
+        let again = message(poll_a(&mut e));
+        assert_eq!((again.offset, again.deliveries), (third.offset, 2));
+        assert_eq!(e.ack_in_stream("a", "g", &third.token), AckResult::Fenced);
+        assert_eq!(e.ack_in_stream("a", "g", &again.token), AckResult::Acked);
+        assert_eq!(e.committed_offset_in_stream("a", "g").get(), 3);
+        assert!(matches!(poll_a(&mut e), Poll::Idle));
+    }
+
+    /// A connection sets all of this once, when it subscribes, and it is not on the disk. Each setting has an engine of
+    /// its own, because one that keeps a stream's groups in memory keeps all of them.
+    #[test]
+    fn what_consumers_have_set_outlives_the_closing_of_their_stream() {
+        let closed_after = |set: &dyn Fn(&mut FaultyEngine)| {
+            let (mut e, _, clock) = one_open_stream();
+            for _ in 0..2 {
+                publish_to(&mut e, "a", b"key");
+            }
+            set(&mut e);
+            close_a(&mut e);
+            (e, clock)
+        };
+        let members = [1, 2].map(MemberId::new);
+
+        let (mut e, _) = closed_after(&|e| {
+            e.set_streaming_in_stream("a", "g", true).unwrap();
+        });
+        for _ in 0..2 {
+            let start = Offset::ZERO;
+            let batch = e.stream_fetch_in_stream("a", "g", members[0], start, 10, None);
+            assert_eq!(batch.unwrap().records.len(), 2);
+            close_a(&mut e);
+        }
+
+        let (mut e, _) = closed_after(&|e| {
+            e.set_subject_filter_in_stream("a", "g", Some("no.*"))
+                .unwrap();
+        });
+        let filtered = poll_a(&mut e);
+        assert!(matches!(filtered, Poll::Filtered { .. }), "{filtered:?}");
+
+        let (mut e, _) = closed_after(&|e| {
+            let ordering = KeyOrdering::KeyShared;
+            e.set_key_ordering_in_stream("a", "g", ordering).unwrap();
+            for member in members {
+                assert!(e.join_member_in_stream("a", "g", member));
+            }
+        });
+        let got = members.map(|member| {
+            let poll = e.poll_in_stream_member("a", "g", member, 0).unwrap();
+            matches!(poll, Poll::Message(_))
+        });
+        assert!(
+            got[0] != got[1],
+            "one of them gets all messages with this key: {got:?}"
+        );
+
+        let (mut e, clock) = closed_after(&|e| {
+            e.pause_group_in_stream("a", "g", 1).unwrap();
+        });
+        assert!(matches!(poll_a(&mut e), Poll::Idle));
+        clock.advance_millis(1);
+        message(poll_a(&mut e));
+    }
+
+    /// A checkpoint has room for three stretches of messages that were acked ahead of others.
+    #[test]
+    fn a_group_with_many_gaps_outlives_the_closing_of_its_stream() {
+        let (mut e, _, _) = open_faulty(EngineConfig {
+            max_open_streams: 1,
+            max_acked_ahead_runs: 5,
+            ..config(25, 5)
+        });
+        for _ in 0..21 {
+            publish_to(&mut e, "a", b"");
+        }
+        let tokens: Vec<_> = (0..21).map(|_| message(poll_a(&mut e)).token).collect();
+        // The first five begin a stretch each. After that, the group forgets an ack that would begin another one.
+        let stretches = [4, 8, 12, 16, 20];
+        let others = [2, 6, 10, 14, 18, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 0];
+        for i in stretches.into_iter().chain(others) {
+            let acked = e.ack_in_stream("a", "g", &tokens[i]);
+            assert_eq!(acked, AckResult::Acked);
+        }
+        close_a(&mut e);
+        let left = std::iter::from_fn(|| match poll_a(&mut e) {
+            Poll::Message(delivery) => Some(delivery.offset.get()),
+            _ => None,
+        });
+        assert_eq!(left.collect::<Vec<_>>(), [1, 2, 6, 10, 14, 18]);
+    }
+
+    /// There can be many streams that nobody uses at the moment.
+    #[test]
+    fn a_group_that_is_on_the_disk_does_not_stay_in_memory() {
+        let (mut e, _, _) = one_open_stream();
+        let is_kept = |e: &FaultyEngine| e.named_streams.contains_key(&sid("a"));
+        for _ in 0..2 {
+            publish_to(&mut e, "a", b"");
+        }
+        let first = message(poll_a(&mut e));
+        assert_eq!(e.ack_in_stream("a", "g", &first.token), AckResult::Acked);
+        close_a(&mut e);
+        assert!(!is_kept(&e));
+
+        let second = message(poll_a(&mut e));
+        assert_eq!(second.offset.get(), 1);
+        close_a(&mut e);
+        assert!(is_kept(&e));
+        assert_eq!(e.ack_in_stream("a", "g", &second.token), AckResult::Acked);
+        assert!(matches!(poll_a(&mut e), Poll::Idle));
+        close_a(&mut e);
+        assert!(!is_kept(&e));
+        assert!(matches!(poll_a(&mut e), Poll::Idle));
+    }
+
+    #[test]
+    fn an_ack_to_a_closed_stream_is_saved_when_the_broker_stops() {
+        let fs = InMemoryFs::new();
+        let open = || {
+            let config = EngineConfig {
+                max_open_streams: 1,
+                ..config(25, 5)
+            };
+            Engine::open(fs.clone(), Arc::new(ManualClock::new()), config).unwrap()
+        };
+        let mut e = open();
+        publish_to(&mut e, "a", b"");
+        let delivery = message(poll_a(&mut e));
+        close_a(&mut e);
+        assert_eq!(e.ack_in_stream("a", "g", &delivery.token), AckResult::Acked);
+        e.checkpoint_all_groups().unwrap();
+        drop(e);
+        assert!(matches!(poll_a(&mut open()), Poll::Idle));
+    }
+
+    /// The request that needs the room is about another stream. It is enough to save the positions later.
+    #[test]
+    fn a_full_disk_does_not_keep_a_stream_open() {
+        let config = EngineConfig {
+            max_open_streams: 1,
+            ..config(25, 5)
+        };
+        let (disk, open) = limited_disk(InMemoryFs::new(), config);
+        let mut e = open();
+        publish_to(&mut e, "b", b"");
+        for _ in 0..3 {
+            publish_to(&mut e, "a", b"");
+        }
+        let first = message(poll_a(&mut e));
+        assert_eq!(e.ack_in_stream("a", "g", &first.token), AckResult::Acked);
+        disk.set_free(0);
+        let other = message(e.poll_in_stream("b", "g", 0).unwrap());
+        assert_eq!(other.offset.get(), 0);
+        assert!(!e.is_named_stream_resident("a"));
+        let second = message(poll_a(&mut e));
+        assert_eq!(second.offset.get(), 1);
+        assert_eq!(e.ack_in_stream("a", "g", &second.token), AckResult::Acked);
+
+        disk.set_free(PLENTY);
+        e.checkpoint_all_groups().unwrap();
+        drop(e);
+        assert_eq!(message(poll_a(&mut open())).offset.get(), 2);
+    }
+
+    /// A log cannot be closed if its writes have stopped.
+    #[test]
+    fn a_broken_stream_does_not_keep_others_from_being_opened() {
+        let (mut e, control, _) = one_open_stream();
+        publish_to(&mut e, "a", b"");
+        control.set_fail_sync(true);
+        assert!(try_publish_to(&mut e, "a", b"", b"").is_err());
+        control.set_fail_sync(false);
+        for stream in ["b", "c", "b"] {
+            publish_to(&mut e, stream, b"");
+            assert!(e.is_named_stream_resident(stream));
+            assert_eq!(e.named_stream_count(), 2, "with the broken one");
+        }
+        let error = try_publish_to(&mut e, "a", b"", b"").unwrap_err();
+        assert!(error.is_fatal(), "{error}");
+    }
+
+    /// Damage can take the end of a log, and other messages come in the place of those that are gone.
+    #[test]
+    fn a_group_forgets_what_is_behind_the_end_of_its_reopened_log() {
+        use ironbus_storage::segment::SegmentReader;
+        let (mut e, _, _) = one_open_stream();
+        let segment = |e: &FaultyEngine| {
+            let dir = e.named_stream_dir(&sid("a")).unwrap().unwrap();
+            dir.open(&segment_file_name(0)).unwrap()
+        };
+        for key in [b"0", b"1"] {
+            publish_to(&mut e, "a", key);
+        }
+        let intact = SegmentReader::open(segment(&e)).unwrap().scan_recovery();
+        let intact = intact.unwrap().valid_end;
+        for key in [b"2", b"3", b"4"] {
+            let message = Append {
+                timestamp_ms: 0,
+                flags: RecordFlags::EMPTY,
+                key,
+                headers: b"",
+                payload: b"",
+            };
+            e.produce_in_stream_with_subject("a", &message, b"yes")
+                .unwrap();
+        }
+        // One consumer takes all messages, one has all keys, and one waits for messages with a subject.
+        let tokens: Vec<_> = (0..5).map(|_| message(poll_a(&mut e)).token).collect();
+        for i in [1, 4] {
+            let acked = e.ack_in_stream("a", "g", &tokens[i]);
+            assert_eq!(acked, AckResult::Acked);
+        }
+        let member = MemberId::new(1);
+        let ordering = KeyOrdering::KeyShared;
+        e.set_key_ordering_in_stream("a", "keys", ordering).unwrap();
+        assert!(e.join_member_in_stream("a", "keys", member));
+        for _ in 0..5 {
+            message(e.poll_in_stream_member("a", "keys", member, 0).unwrap());
+        }
+        e.set_subject_filter_in_stream("a", "filter", Some("yes"))
+            .unwrap();
+        let filtered = e.poll_in_stream("a", "filter", 0).unwrap();
+        assert!(matches!(filtered, Poll::Filtered { .. }), "{filtered:?}");
+
+        close_a(&mut e);
+        segment(&e).set_len(intact).unwrap();
+        for key in [b"4", b"3", b"2"] {
+            publish_to(&mut e, "a", key);
+        }
+        for expected in 2..5 {
+            let new = message(poll_a(&mut e));
+            assert_eq!((new.offset.get(), new.deliveries), (expected, 1));
+            let new = message(e.poll_in_stream_member("a", "keys", member, 0).unwrap());
+            assert_eq!((new.offset.get(), new.deliveries), (expected, 1));
+        }
+        assert!(matches!(poll_a(&mut e), Poll::Idle));
+        let filtered = e.poll_in_stream("a", "filter", 0).unwrap();
+        assert!(matches!(filtered, Poll::Filtered { .. }), "{filtered:?}");
+        assert_eq!(e.ack_in_stream("a", "g", &tokens[0]), AckResult::Acked);
+        assert_eq!(e.ack_in_stream("a", "g", &tokens[2]), AckResult::Fenced);
+        assert_eq!(e.committed_offset_in_stream("a", "g").get(), 2);
+    }
+
+    /// The groups of a closed stream can still be in memory when its log turns out to be damaged.
+    #[test]
+    fn a_stream_found_damaged_when_it_is_opened_again_has_no_groups() {
+        let (mut e, _, _) = one_open_stream();
+        publish_to(&mut e, "a", b"");
+        let delivery = message(poll_a(&mut e));
+        close_a(&mut e);
+        let dir = e.named_stream_dir(&sid("a")).unwrap().unwrap();
+        let segment = dir.open(&segment_file_name(0)).unwrap();
+        // The header and the start of the only message.
+        segment.write_all_at(&[b'?'; 80], 0).unwrap();
+        let error = e.poll_in_stream("a", "g", 0).unwrap_err();
+        assert!(
+            matches!(error, EngineError::StreamUnavailable { .. }),
+            "{error}"
+        );
+        let acked = e.ack_in_stream("a", "g", &delivery.token);
+        assert_eq!(acked, AckResult::Fenced);
+        assert!(!e.named_streams.contains_key(&sid("a")));
+        publish_to(&mut e, "b", b"");
+        e.checkpoint_all_groups().unwrap();
+    }
+
+    /// Nothing else would ever remove such a group.
+    #[test]
+    fn the_last_member_of_a_temporary_group_can_leave_while_the_stream_is_closed() {
+        let (mut e, _, _) = one_open_stream();
+        publish_to(&mut e, "a", b"");
+        let members = [1, 2].map(MemberId::new);
+        for member in members {
+            e.subscribe_ephemeral_in_stream("a", "g", member).unwrap();
+        }
+        close_a(&mut e);
+        e.unsubscribe_in_stream("a", "g", members[0]);
+        assert!(e.is_ephemeral_in_stream("a", "g"));
+        e.unsubscribe_in_stream("a", "g", members[1]);
+        assert!(!e.is_ephemeral_in_stream("a", "g"));
+        assert!(!e.is_named_stream_resident("a"));
+        // Now it can be a group that stays.
+        let delivery = message(poll_a(&mut e));
+        assert_eq!(e.ack_in_stream("a", "g", &delivery.token), AckResult::Acked);
+        e.checkpoint_in_stream("a", "g").unwrap();
+        let position = group_checkpoint_name("g");
+        let dir = e.named_stream_dir(&sid("a")).unwrap().unwrap();
+        assert!(dir.exists(&position).unwrap());
+    }
+
+    /// The pause begins when it is asked for, and not when the broker was started.
+    #[test]
+    fn a_group_of_any_stream_is_paused_from_now_on() {
+        for storage_mode in [StorageMode::PerStreamLogs, StorageMode::SharedWal] {
+            let (mut e, _, clock) = open_faulty(EngineConfig {
+                storage_mode,
+                ..config(25, 5)
+            });
+            clock.advance_millis(5_000);
+            publish_to(&mut e, "a", b"");
+            e.pause_group_in_stream("a", "g", 1_000).unwrap();
+            clock.advance_millis(999);
+            assert!(matches!(poll_a(&mut e), Poll::Idle), "{storage_mode:?}");
+            clock.advance_millis(1);
+            message(poll_a(&mut e));
+        }
+    }
+
     /// A poison already dead-lettered + committed-past on a stream is NEVER re-dead-lettered or
     /// redelivered across an evict/reopen: the DLQ's durable records + the per-group idempotency set are
     /// reconstructed from disk on reopen exactly as a restart reconstructs them (the DLQ/attempts half
@@ -34101,7 +34030,6 @@ mod tests {
             !e.group_last_checkpointed.contains_key("eph"),
             "no ghost floor entry survives"
         );
-        assert!(e.ephemeral_subs.is_empty(), "membership registry reaped");
         assert_eq!(root_files(&e), before, "the reap touches no file");
     }
 
@@ -34279,7 +34207,6 @@ mod tests {
         assert!(!e.is_ephemeral_in_stream("orders", "eph"));
         let id = StreamId::named("orders").unwrap();
         assert!(!e.named_streams.get(&id).unwrap().groups.contains_key("eph"));
-        assert!(e.ephemeral_subs.is_empty());
         assert!(!stream_files(&e, "orders")
             .iter()
             .any(|f| *f == group_checkpoint_name("eph")));
@@ -34297,45 +34224,40 @@ mod tests {
 
     #[test]
     fn a_stream_lru_eviction_cannot_turn_a_live_ephemeral_subscription_durable() {
-        // The one seam that could leak a checkpoint: a #565 open-set LRU eviction drops a named
-        // stream's WHOLE consumer state while its ephemeral subscriber stays connected; the next
-        // poll re-creates the group — and must re-create it EPHEMERAL (the intent registry), or
-        // its checkpoint writers would be live.
+        // A #565 open-set LRU eviction closes a stream while its ephemeral subscriber stays connected. If the
+        // group were created anew by the next poll, it would be a durable one, with checkpoints.
         let mut cfg = config(10, 5);
         cfg.max_open_streams = 1;
         let mut e = open(cfg);
         produce_named_on(&mut e, "alpha", b"a1");
         let m = MemberId::new(9);
         e.subscribe_ephemeral_in_stream("alpha", "eph", m).unwrap();
-        // Opening a SECOND stream evicts "alpha" from the open set (cap 1), dropping its
-        // in-memory consumer state (the ephemeral group included) — writers are gated, so the
-        // eviction flush writes nothing for it.
+        // Opening a SECOND stream evicts "alpha" from the open set (cap 1). The checkpoint writers are gated,
+        // so the eviction flush writes nothing for the group.
         produce_named_on(&mut e, "beta", b"b1");
         let before = stream_files(&e, "alpha");
         assert!(
             !before.iter().any(|f| *f == group_checkpoint_name("eph")),
             "the eviction flush wrote nothing for the ephemeral group"
         );
-        // The next poll reopens the stream and re-creates the group: it MUST come back ephemeral,
-        // RESUMED from the parked eviction-ghost offset (0 here — nothing was consumed yet).
+        // The next poll reopens the stream, and the group is still the ephemeral one.
         let d = message(e.poll_in_stream("alpha", "eph", 0).unwrap());
-        assert_eq!(d.offset.get(), 0, "resumed at the parked position");
+        assert_eq!(d.offset.get(), 0);
         assert_eq!(e.ack_in_stream("alpha", "eph", &d.token), AckResult::Acked);
         assert!(
             e.is_ephemeral_in_stream("alpha", "eph"),
-            "re-created under live intent = ephemeral again"
+            "the group is still ephemeral"
         );
         e.checkpoint_in_stream("alpha", "eph").unwrap();
         e.checkpoint_all_groups().unwrap();
         assert_eq!(
             stream_files(&e, "alpha"),
             before,
-            "still zero durable artifacts after the re-creation"
+            "still zero durable artifacts after the reopen"
         );
         // And the reap still fires on the last departure.
         e.unsubscribe_in_stream("alpha", "eph", m);
         assert!(!e.is_ephemeral_in_stream("alpha", "eph"));
-        assert!(e.ephemeral_subs.is_empty());
     }
 
     #[test]
@@ -34361,14 +34283,11 @@ mod tests {
     fn a_live_ephemeral_consumer_keeps_pinning_retention_across_a_stream_lru_eviction() {
         // [B1] The #565 x #566 x #771 window: a live ephemeral consumer BEHIND the head pins the
         // retention floor through its LIVE cursor only (its checkpoint writes are suppressed by
-        // design — zero durable artifacts). A #565 LRU eviction drops that cursor with the
-        // stream's whole consumer state, so WITHOUT the parked eviction-ghost
-        // (`EphemeralSub::parked_committed`) the next retention pass — a produce, the reopen
-        // reap, or a config reload — would compute `min_committed_offset_named` without it and
-        // unlink records the still-CONNECTED subscriber has never seen: silent loss for a live
-        // reader, contradicting the documented "a connected ephemeral group pins the floor
-        // exactly like any live reader". (Mutation-verified: disabling the park fails the
-        // floor assertion below with the floor at the head.)
+        // design: zero durable artifacts). So the group must stay in memory when a #565 LRU eviction
+        // closes the stream. Otherwise the next retention pass (a produce, the reopen reap, or a config
+        // reload) would compute `min_committed_offset_named` without it and unlink records the
+        // still-CONNECTED subscriber has never seen: silent loss for a live reader, contradicting the
+        // documented "a connected ephemeral group pins the floor exactly like any live reader".
         let mut probe = open(config_with_retention(0));
         produce_named(&mut probe, "A", &[0xab; 16]);
         let one = probe.streams.get(&sid("A")).unwrap().durable_record_bytes();
@@ -34393,8 +34312,7 @@ mod tests {
             now += 1;
         }
         // Force A's eviction: opening B exceeds max_open_streams = 1. The eviction flush writes
-        // NOTHING for the ephemeral group (zero artifacts) but PARKS its committed offset in the
-        // intent registry.
+        // NOTHING for the ephemeral group (zero artifacts).
         produce_named(&mut e, "B", &[0xcd; 16]);
         assert!(
             !e.is_named_stream_resident("A"),
@@ -34409,25 +34327,24 @@ mod tests {
         assert_eq!(
             e.min_committed_offset_named(&sid("A")),
             3,
-            "the parked eviction-ghost pins the floor at the evicted cursor"
+            "the group of the closed stream still pins the floor at its cursor"
         );
         // Trigger retention passes with A's bound (4 records) tripped hard: producing to A
-        // reopens it (the reopen reap) and each produce runs the per-stream reap. The parked
-        // offset must floor them all.
+        // reopens it (the reopen reap) and each produce runs the per-stream reap. The position of
+        // the group must floor them all.
         for _ in 0..6 {
             produce_named(&mut e, "A", &[0xab; 16]);
         }
         let earliest = e.streams.get(&sid("A")).unwrap().earliest_offset().get();
         assert!(
             earliest <= 3,
-            "records k..head survived every reap while the intent is live (earliest = \
+            "records k..head survived every reap while the consumer is connected (earliest = \
              {earliest}, k = 3)"
         );
-        // The consumer's next poll RESUMES at k: the stream is already resident, the group is
-        // re-created from the parked offset — no spurious redelivery of 0..3, and no Truncated
+        // The consumer's next poll RESUMES at k: no spurious redelivery of 0..3, and no Truncated
         // (nothing it needs was reaped).
         let d = message(e.poll_in_stream("A", "eph", now).unwrap());
-        assert_eq!(d.offset.get(), 3, "resumed exactly at the parked position");
+        assert_eq!(d.offset.get(), 3, "resumed exactly where it was");
         assert!(e.is_ephemeral_in_stream("A", "eph"), "still ephemeral");
         assert_eq!(
             e.counters().truncations,
@@ -34435,17 +34352,17 @@ mod tests {
             "a pinned live consumer is never truncated by the eviction window"
         );
         assert_eq!(e.ack_in_stream("A", "eph", &d.token), AckResult::Acked);
-        // The last member departs: the reap releases the intent (parked offset included), the
-        // floor frees, and the next retention pass reclaims the backlog.
+        // The last member departs: the group is reaped, the floor frees, and the next retention
+        // pass reclaims the backlog.
         e.unsubscribe_in_stream("A", "eph", m);
-        assert!(e.ephemeral_subs.is_empty(), "intent + park released");
+        assert!(!e.is_ephemeral_in_stream("A", "eph"), "the group is gone");
         for _ in 0..2 {
             produce_named(&mut e, "A", &[0xab; 16]);
         }
         let earliest = e.streams.get(&sid("A")).unwrap().earliest_offset().get();
         assert!(
             earliest > 3,
-            "with the intent gone the floor released and reaping proceeded (earliest = \
+            "with the group gone the floor released and reaping proceeded (earliest = \
              {earliest})"
         );
     }
