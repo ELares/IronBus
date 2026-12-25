@@ -8,7 +8,10 @@
 //! the foundation of recovery.
 
 use crate::damage::DamagedRange;
-use crate::io::{cut_off, is_no_space, last_nonzero_end, no_space, RandomAccessFile, Reservation};
+use crate::io::{
+    cut_off, is_no_space, is_too_many_files, last_nonzero_end, no_space, RandomAccessFile,
+    Reservation,
+};
 use crate::loss::{CapViolation, LossEvent, ReasonCode};
 use bytes::{Bytes, BytesMut};
 use ironbus_core::codec::{self, BodyChecksums, DecodeError, RecordView};
@@ -324,11 +327,21 @@ impl StorageError {
     }
 }
 
+impl StorageError {
+    /// Whether this process has too many open files. That says nothing about the disk, and it passes.
+    pub(crate) fn is_too_many_files(&self) -> bool {
+        matches!(self, StorageError::Io(e) if is_too_many_files(e))
+    }
+}
+
 impl core::fmt::Display for StorageError {
     // A cohesive one-arm-per-variant dispatch; splitting it would only scatter the messages.
     #[allow(clippy::too_many_lines)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            StorageError::Io(e) if is_too_many_files(e) => {
+                write!(f, "io error: {e}; see \"Open files\" in docs/CONFIG.md")
+            }
             StorageError::Io(e) => write!(f, "io error: {e}"),
             StorageError::Record(e) => write!(f, "record decode error: {e}"),
             StorageError::Damaged(range) => write!(

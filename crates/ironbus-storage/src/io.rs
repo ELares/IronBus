@@ -23,6 +23,19 @@ pub fn is_no_space(error: &io::Error) -> bool {
         .is_some_and(|code| codes.contains(&code))
 }
 
+/// Whether `error` says that this process, or the whole system, has too many open files.
+#[must_use]
+pub fn is_too_many_files(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EMFILE, libc::ENFILE];
+    // ERROR_TOO_MANY_OPEN_FILES.
+    #[cfg(not(unix))]
+    let codes = [4];
+    error
+        .raw_os_error()
+        .is_some_and(|code| codes.contains(&code))
+}
+
 /// What a file has got when it asked for space ([`RandomAccessFile::preallocate`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reservation {
@@ -42,6 +55,16 @@ pub(crate) fn no_space() -> io::Error {
     // ERROR_DISK_FULL.
     #[cfg(not(unix))]
     let code = 112;
+    io::Error::from_raw_os_error(code)
+}
+
+/// The error of a process that has too many open files.
+pub(crate) fn too_many_files() -> io::Error {
+    #[cfg(unix)]
+    let code = libc::EMFILE;
+    // ERROR_TOO_MANY_OPEN_FILES.
+    #[cfg(not(unix))]
+    let code = 4;
     io::Error::from_raw_os_error(code)
 }
 
@@ -658,6 +681,16 @@ mod tests {
         assert!(is_full(libc::ENOSPC) && is_full(libc::EDQUOT));
         assert!(!is_full(libc::EIO) && !is_full(libc::EROFS));
         assert!(!is_no_space(&io::Error::other("no space")));
+    }
+
+    /// One of a process, and one of the whole system.
+    #[cfg(unix)]
+    #[test]
+    fn both_limits_of_open_files_are_known() {
+        let is_limit = |code| is_too_many_files(&io::Error::from_raw_os_error(code));
+        assert!(is_limit(libc::EMFILE) && is_limit(libc::ENFILE));
+        assert!(!is_limit(libc::ENOSPC) && !is_limit(libc::EAGAIN));
+        assert!(!is_too_many_files(&io::Error::other("too many files")));
     }
 
     #[test]

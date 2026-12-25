@@ -20,6 +20,10 @@
 #[cfg(unix)]
 mod dirlock;
 
+/// How many files the broker can have open, and what for. Unix-only, like `serve` itself.
+#[cfg(unix)]
+mod open_files;
+
 /// The `bench` load generator's platform-neutral surface (#94): arg parsing, the production-safety
 /// and flash-endurance guards, the versioned `--json` schema, payload generation, and percentiles.
 /// Cross-platform (and unit-tested on every target) so the guards are exercised everywhere.
@@ -1174,12 +1178,13 @@ Notes:
     endless streams. A new named stream past the cap is rejected; the default stream is never counted.
     Each partition or priority lane of a stream has a log of its own and counts as a stream, and one
     stream has at most 4096 of them, whatever the cap is.
-    --max-open-streams (default 1024, 0 = unlimited) caps the number of OPEN (fd-resident) NAMED
-    streams — the hot-set LRU. When opening one more would exceed it, the least-recently-used stream's
-    log is CLOSED (freeing its fd + buffers) and reopened from disk on demand, so a broker can serve a
-    large stream catalog on modest hardware. Orthogonal to --max-streams (which bounds how many streams
-    may EXIST): an evicted stream still exists and still counts against --max-streams. Never evicts the
-    default stream.
+    --max-open-streams (default 1024, 0 = as many as the broker can open files for) caps the number of
+    OPEN (fd-resident) NAMED streams: the hot-set LRU. When opening one more would exceed it, the
+    least-recently-used stream's log is CLOSED (freeing its fd + buffers) and reopened from disk on
+    demand, so a broker can serve a large stream catalog on modest hardware. Orthogonal to --max-streams
+    (which bounds how many streams may EXIST): an evicted stream still exists and still counts against
+    --max-streams. Never evicts the default stream. The broker lowers this, and says so at the start, if
+    it cannot open enough files (see Open files in docs/CONFIG.md).
     --group-idle-evict-ms (default 0 = disabled) evicts an idle NAMED work-group from memory after
     it has been idle this many milliseconds, reclaiming its slot against --max-groups. Only a
     fully-caught-up (committed at the head, no acked-ahead set), lease-free, non-key-shared named
@@ -8040,6 +8045,9 @@ fn cmd_serve(
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let out = &mut BestEffort(out);
+    let mut config = config.clone();
+    open_files::prepare(&mut config);
+    let config = &config;
     // Install the structured-tracing subscriber with the JSON log layer (#16, #99) before any broker
     // work, so startup events are structured too. OTLP span export (#352) stays OFF by runtime default
     // and, on this default build, is COMPILED OUT entirely (the `otlp` feature is off), so the only

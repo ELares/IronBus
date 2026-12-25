@@ -18,6 +18,7 @@ use crate::fs::Filesystem;
 use crate::io::{cut_off, RandomAccessFile};
 use crate::loss::{LossEvent, LossReport, ReasonCode};
 use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
+use crate::open_segments::Permit;
 use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
     add_anchor, write_footer, OwnedRecord, Position, RawByteRun, RecoveryScan, Reserving,
@@ -854,13 +855,16 @@ const DEFAULT_SEALED_READER_CACHE_CAP: usize = 256;
 /// evicted at segment retirement via [`Log::evict_segment_index`]; segment ids are never recycled
 /// (ADR 0002), so a cached fd can never alias a different physical segment.
 struct SealedReaderCache<F: Filesystem> {
-    readers:
-        std::cell::RefCell<std::collections::HashMap<u64, std::sync::Arc<SegmentReader<F::File>>>>,
+    readers: std::cell::RefCell<std::collections::HashMap<u64, KeptReader<F::File>>>,
     /// Insertion order of the resident ids, so the cache sheds the OLDEST opened reader when it hits its
-    /// cap — a bound on resident fds, not a correctness device (any victim is safe to re-open).
+    /// cap, or when all logs together keep too many ([`crate::open_segments`]). This is a bound on resident
+    /// fds, not a correctness device (any victim is safe to re-open).
     fifo: std::cell::RefCell<std::collections::VecDeque<u64>>,
     cap: usize,
 }
+
+/// A reader that stays open, and the permission for that. The only one of a log needs none.
+type KeptReader<File> = (std::sync::Arc<SegmentReader<File>>, Option<Permit>);
 
 impl<F: Filesystem> SealedReaderCache<F> {
     fn new(cap: usize) -> SealedReaderCache<F> {
@@ -872,24 +876,33 @@ impl<F: Filesystem> SealedReaderCache<F> {
     }
 
     fn get(&self, id: u64) -> Option<std::sync::Arc<SegmentReader<F::File>>> {
-        self.readers.borrow().get(&id).cloned()
+        let readers = self.readers.borrow();
+        readers.get(&id).map(|(reader, _)| reader.clone())
     }
 
+    /// Keeps `reader` open, and closes the oldest ones if there are too many. If the other logs keep a lot open, this
+    /// can be the only one, but there is always that one: a consumer reads the same segment many times.
     fn insert(&self, id: u64, reader: std::sync::Arc<SegmentReader<F::File>>) {
         let mut readers = self.readers.borrow_mut();
-        if !readers.contains_key(&id) {
-            let mut fifo = self.fifo.borrow_mut();
-            while fifo.len() >= self.cap {
-                match fifo.pop_front() {
-                    Some(evicted) => {
-                        readers.remove(&evicted);
-                    }
-                    None => break,
+        if readers.contains_key(&id) {
+            return;
+        }
+        let mut fifo = self.fifo.borrow_mut();
+        let permit = loop {
+            if fifo.is_empty() {
+                break Permit::take();
+            }
+            if fifo.len() < self.cap {
+                if let Some(permit) = Permit::take() {
+                    break Some(permit);
                 }
             }
-            fifo.push_back(id);
-        }
-        readers.insert(id, reader);
+            if let Some(oldest) = fifo.pop_front() {
+                readers.remove(&oldest);
+            }
+        };
+        fifo.push_back(id);
+        readers.insert(id, (reader, permit));
     }
 
     fn evict(&self, id: u64) {
@@ -3301,8 +3314,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// - **Durability-barrier phase** ([`Log::make_durable`]): a failure means the disk cannot make
     ///   even the 64-byte header durable, which is a genuine durability fault, so FREEZE
     ///   ([`StorageError::WriterFrozen`]), exactly as a failed sync on the append path does, so a dead
-    ///   disk is surfaced fail-stop to health rather than retried forever. Only a full disk is as harmless
-    ///   as above: some file systems notice it here, and the file has no record yet that could be lost.
+    ///   disk is surfaced fail-stop to health rather than retried forever. Two errors are as harmless as above,
+    ///   because the file has no record yet that could be lost: a full disk, which some file systems notice only
+    ///   here, and too many open files, because it takes one more to sync the directory.
     ///
     /// Any partial orphan from a prior failed attempt is removed first so the retry's `create_new`
     /// cannot collide on the id; the orphan holds nothing durable (the predecessor is already sealed),
@@ -3333,7 +3347,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // resume it via `ensure_writable`). The orphan new segment is recovered at boot (#868).
         match self.make_durable(&mut writer) {
             Ok(()) => {}
-            Err(e @ StorageError::DiskFull(_)) => {
+            Err(e) if matches!(e, StorageError::DiskFull(_)) || e.is_too_many_files() => {
                 self.put_off_roll(roll, &e);
                 return Err(e);
             }
@@ -7458,6 +7472,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 mod tests {
     use super::*;
     use crate::fs::InMemoryFs;
+    use crate::limited::LimitedFs;
     use crate::segment::OwnedRecord;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::format::segment_header_offsets;
@@ -9508,6 +9523,42 @@ mod tests {
         assert_eq!(reopened.next_offset(), Offset::new(durable + 1));
     }
 
+    /// The new segment takes the place of the old one, and it takes another file for a moment to sync the directory.
+    #[test]
+    fn a_roll_without_a_free_file_is_put_off() {
+        for free in 0..2 {
+            let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 20);
+            let mut log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+            disk.set_max_open_files(disk.open_files() + free);
+            let mut stored = 0u8;
+            let mut refused = 0;
+            for _ in 0..10 {
+                match log.append(&rec(&[stored; 20])) {
+                    Ok(offset) => {
+                        assert_eq!(offset.get(), u64::from(stored));
+                        log.sync().unwrap();
+                        stored += 1;
+                    }
+                    Err(e) => {
+                        assert!(e.is_too_many_files(), "{e}");
+                        refused += 1;
+                    }
+                }
+            }
+            assert_eq!(refused > 0, free == 0, "{refused} records were refused");
+            assert!(stored > 0);
+
+            disk.set_max_open_files(usize::MAX);
+            log.append(&rec(&[stored; 20])).unwrap();
+            log.sync().unwrap();
+            assert!(log.active_segment_id() > 0);
+            let log = Log::open(log.into_filesystem(), ManualClock::new(), small_config()).unwrap();
+            let records = log.read_range(Offset::ZERO, 100, None).unwrap();
+            let payloads = records.iter().map(|record| record.payload[0]);
+            assert!(payloads.eq(0..=stored));
+        }
+    }
+
     #[test]
     fn a_durability_barrier_fault_at_a_roll_freezes_the_writer() {
         use crate::fault::FaultFs;
@@ -10671,6 +10722,24 @@ mod tests {
             log.has_sealed_reader(oldest.id),
             "the sealed reader is cached"
         );
+    }
+
+    #[test]
+    fn a_log_keeps_only_so_many_segments_open() {
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 20);
+        let mut log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+        for number in 0..30 {
+            log.append(&rec(&[number])).unwrap();
+        }
+        log.sync().unwrap();
+        assert!(log.active_segment_id() > 5);
+        log.sealed_readers = SealedReaderCache::new(3);
+        let written = disk.open_files();
+        for number in 0..30 {
+            let records = log.read_range(Offset::new(number.into()), 1, None).unwrap();
+            assert_eq!(records[0].payload[..], [number]);
+        }
+        assert_eq!(disk.open_files() - written, 3);
     }
 
     #[test]

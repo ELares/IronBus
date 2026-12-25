@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! A disk that can be full, for tests.
+//! A disk that can be full, and that can run out of files a program may have open, for tests.
 //!
 //! [`LimitedFs`] wraps another [`Filesystem`] and counts the space that its files take. What does not fit
 //! fails as it does on a real disk: a write puts as much into the file as there is space for before it fails,
 //! and the space of a deleted file is free once nobody has it open any more. Without any space, nothing new can be
 //! created, although a file or directory itself takes none. A [`Disk`] shows how much is free, and changes it, as
 //! other programs do that use the same disk.
+//!
+//! It also knows how many files are open, and can set a limit for that. As on a real system, listing or syncing a
+//! directory takes one for a moment.
 
 use crate::fs::Filesystem;
-use crate::io::{no_space, DiskSpace, RandomAccessFile, Reservation};
+use crate::io::{no_space, too_many_files, DiskSpace, RandomAccessFile, Reservation};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -21,6 +24,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Debug)]
 pub struct Disk {
     space: Arc<Mutex<Space>>,
+    open: Arc<Mutex<OpenFiles>>,
+}
+
+#[derive(Debug)]
+struct OpenFiles {
+    now: usize,
+    most: usize,
+    max: usize,
+}
+
+/// One of the files that can be open at the same time.
+#[derive(Debug)]
+struct Handle(Disk);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        lock(&self.0.open).now -= 1;
+    }
 }
 
 #[derive(Debug)]
@@ -50,6 +71,35 @@ impl Space {
 }
 
 impl Disk {
+    /// How many files are open.
+    #[must_use]
+    pub fn open_files(&self) -> usize {
+        lock(&self.open).now
+    }
+
+    /// How many files have been open at the same time since the last [`Disk::set_max_open_files`].
+    #[must_use]
+    pub fn most_open_files(&self) -> usize {
+        lock(&self.open).most
+    }
+
+    /// Sets how many files can be open at the same time. At the start, there is no limit.
+    pub fn set_max_open_files(&self, max: usize) {
+        let mut open = lock(&self.open);
+        open.max = max;
+        open.most = open.now;
+    }
+
+    fn handle(&self) -> io::Result<Handle> {
+        let mut open = lock(&self.open);
+        if open.now >= open.max {
+            return Err(too_many_files());
+        }
+        open.now += 1;
+        open.most = open.most.max(open.now);
+        Ok(Handle(self.clone()))
+    }
+
     /// How many bytes are free.
     #[must_use]
     pub fn free(&self) -> u64 {
@@ -237,6 +287,11 @@ impl<F: Filesystem> LimitedFs<F> {
                 counted: None,
                 claimed: None,
             })),
+            open: Arc::new(Mutex::new(OpenFiles {
+                now: 0,
+                most: 0,
+                max: usize::MAX,
+            })),
         };
         let fs = LimitedFs {
             inner,
@@ -255,40 +310,55 @@ impl<F: Filesystem> LimitedFs<F> {
             owed: Mutex::new(0),
         })
     }
+
+    /// The space of the file `name`, which is `inner`.
+    fn extent_of(&self, name: &str, inner: &F::File) -> io::Result<Arc<Extent>> {
+        let len = inner.len()?;
+        let mut files = lock(&self.files);
+        let extent = files.entry(self.path.clone() + name);
+        Ok(Arc::clone(extent.or_insert_with(|| self.extent(len))))
+    }
 }
 
 impl<F: Filesystem> Filesystem for LimitedFs<F> {
     type File = LimitedFile<F::File>;
 
     fn open(&self, name: &str) -> io::Result<Self::File> {
+        let handle = self.disk.handle()?;
         let inner = self.inner.open(name)?;
-        let len = inner.len()?;
-        let mut files = lock(&self.files);
-        let extent = files.entry(self.path.clone() + name);
-        let extent = Arc::clone(extent.or_insert_with(|| self.extent(len)));
-        Ok(LimitedFile { inner, extent })
+        Ok(LimitedFile {
+            extent: self.extent_of(name, &inner)?,
+            inner,
+            _handle: handle,
+        })
     }
 
     fn create_new(&self, name: &str) -> io::Result<Self::File> {
+        let handle = self.disk.handle()?;
         if self.disk.free() == 0 && !self.inner.exists(name)? {
             return Err(no_space());
         }
         let inner = self.inner.create_new(name)?;
         let extent = self.extent(0);
         lock(&self.files).insert(self.path.clone() + name, Arc::clone(&extent));
-        Ok(LimitedFile { inner, extent })
+        Ok(LimitedFile {
+            inner,
+            extent,
+            _handle: handle,
+        })
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
-        // Opening it first makes sure that its space is known.
-        let file = self.open(name)?;
+        // Its space must be known.
+        let extent = self.extent_of(name, &self.inner.open(name)?)?;
         self.inner.remove(name)?;
         lock(&self.files).remove(&(self.path.clone() + name));
-        drop(file);
+        drop(extent);
         Ok(())
     }
 
     fn list(&self) -> io::Result<Vec<String>> {
+        let _handle = self.disk.handle()?;
         self.inner.list()
     }
 
@@ -297,6 +367,7 @@ impl<F: Filesystem> Filesystem for LimitedFs<F> {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
+        let _handle = self.disk.handle()?;
         self.inner.sync_dir()
     }
 
@@ -308,6 +379,10 @@ impl<F: Filesystem> Filesystem for LimitedFs<F> {
         }
         let inner = self.inner.subdir(name)?;
         lock(&self.dirs).insert(path.clone());
+        if !exists {
+            // It syncs this directory.
+            let _handle = self.disk.handle()?;
+        }
         Ok(LimitedFs {
             inner,
             disk: self.disk.clone(),
@@ -322,6 +397,7 @@ impl<F: Filesystem> Filesystem for LimitedFs<F> {
     }
 
     fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        let _handle = self.disk.handle()?;
         self.inner.list_subdirs()
     }
 
@@ -357,6 +433,7 @@ impl<F: Filesystem> Filesystem for LimitedFs<F> {
 pub struct LimitedFile<F> {
     inner: F,
     extent: Arc<Extent>,
+    _handle: Handle,
 }
 
 impl<F: RandomAccessFile> RandomAccessFile for LimitedFile<F> {

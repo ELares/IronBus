@@ -371,7 +371,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         // the layout marker (#670).
         let log = Log::open_with_at_rest(fs.clone(), clock.clone(), config, at_rest.clone())?;
         let ((mut set, mut recoveries), damaged) =
-            Self::open_named(fs, clock, config, at_rest, |_| true)?;
+            Self::open_named(fs, clock, config, at_rest, 0, |_| true)?;
         if let Some(error) = damaged.into_values().next() {
             return Err(error);
         }
@@ -449,6 +449,11 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
     /// Unlike the other functions, this one goes on without the streams whose own files are damaged, and
     /// returns them with the reason. The others are not affected, so they can be served.
     ///
+    /// ## Many streams
+    /// Every stream is recovered, but at most `max_open` of them stay open, so that a start gets along with as many
+    /// open files as the running broker. `0` means all. The others are only in the recoveries, and
+    /// [`StreamSet::declare`] opens them again.
+    ///
     /// # Errors
     /// A [`StorageError`] from enumerating `streams/`, or from a stream in this shard's subset if it is not
     /// [damage](StorageError::is_damage).
@@ -457,6 +462,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         clock: C,
         config: LogConfig,
         at_rest: AtRestCrypto,
+        max_open: usize,
         should_open: P,
     ) -> Result<(OpenedStreamSet<F, C>, DamagedStreams), StorageError> {
         let mut streams = BTreeMap::new();
@@ -486,13 +492,19 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
                 .filter_map(|dir| parse_stream_subdir_name(&dir).map(|name| (StreamId(name), dir)))
                 .filter(|(id, _)| should_open(id.name()))
                 .collect();
+            // If there are too many, the first ones do not stay open.
+            let first_open = match max_open {
+                0 => 0,
+                _ => named.len().saturating_sub(max_open),
+            };
+            let first_open = named.get(first_open).map(|(id, _)| id);
             // Open every named stream's INDEPENDENT log at streams/<dir>/ in PARALLEL across a
             // bounded worker set (#822). Each open recovers over its own durable bytes alone: a torn
             // segment here cannot touch the root log or a sibling. Results are index-aligned to
             // `named`; the fold below inserts them into the BTreeMap in key order, so the recovered
             // map + summaries are byte-for-byte the serial-open result.
             let at_rest_ref = &at_rest;
-            let opened = par_recover_open(&named, RECOVERY_OPEN_MAX_WORKERS, |(_, dir)| {
+            let opened = par_recover_open(&named, RECOVERY_OPEN_MAX_WORKERS, |(id, dir)| {
                 // A named stream is opened with the SAME at-rest crypto as the default stream (#780).
                 let log = Log::open_with_at_rest(
                     streams_fs.subdir(dir).map_err(StorageError::Io)?,
@@ -501,7 +513,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
                     at_rest_ref.clone(),
                 )?;
                 let recovery = recovery_of(&log);
-                Ok::<_, StorageError>((recovery, log))
+                let stays_open = Some(id) >= first_open;
+                Ok::<_, StorageError>((recovery, stays_open.then_some(log)))
             });
             // Fold in `named` order: the FIRST failing stream's error is surfaced exactly as the serial
             // loop did (which stopped at the first failing dir in the same order).
@@ -509,7 +522,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
                 match result {
                     Ok((recovery, log)) => {
                         recoveries.insert(id.clone(), recovery);
-                        streams.insert(id.clone(), log);
+                        streams.extend(log.map(|log| (id.clone(), log)));
                     }
                     Err(e) if e.is_damage() => {
                         damaged.insert(id.clone(), e);
@@ -519,11 +532,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
             }
         }
 
-        // Seed the hot-set LRU (#565) from the recovered NAMED streams in deterministic (BTreeMap key)
+        // Seed the hot-set LRU (#565) from the open NAMED streams in deterministic (BTreeMap key)
         // order. A freshly recovered stream has no runtime access history, so key order is the
-        // arbitrary-but-reproducible initial LRU
-        // order; the engine's boot-time evict-to-cap (if the recovered named count exceeds the cap)
-        // therefore evicts the lowest-keyed streams first, deterministically.
+        // arbitrary-but-reproducible initial LRU order.
         let lru: Vec<StreamId> = streams.keys().cloned().collect();
 
         let set = StreamSet {
@@ -1219,6 +1230,29 @@ mod tests {
         panic!("creating a stream takes too many steps");
     }
 
+    /// There may not even be a file for looking into the directory.
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn a_stream_without_files_leaves_no_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = crate::fs::StdFs::new(dir.path().to_path_buf());
+        let (limited, disk) = crate::limited::LimitedFs::new(fs.clone(), 1 << 20);
+        let (mut set, _) = StreamSet::open(&limited, ManualClock::new(), cfg()).unwrap();
+        let id = StreamId::named("orders").unwrap();
+        for free in 0..10 {
+            disk.set_max_open_files(disk.open_files() + free);
+            let created = set.declare(&id);
+            disk.set_max_open_files(usize::MAX);
+            let streams = fs.subdir(STREAMS_SUBDIR).unwrap().list_subdirs().unwrap();
+            assert_eq!(streams.len(), usize::from(created.is_ok()), "{free} files");
+            if created.is_ok() {
+                assert!(free > 0);
+                return;
+            }
+        }
+        panic!("creating a stream takes too many files");
+    }
+
     /// What there is of a new stream that cannot be opened is removed. One that exists must stay, whatever keeps it
     /// from being opened.
     #[test]
@@ -1272,7 +1306,7 @@ mod tests {
         let open_all = || StreamSet::open(&fs, ManualClock::new(), cfg()).err();
         let open_shard = || {
             let at_rest = AtRestCrypto::default();
-            StreamSet::open_named(&fs, ManualClock::new(), cfg(), at_rest, |_| true)
+            StreamSet::open_named(&fs, ManualClock::new(), cfg(), at_rest, 0, |_| true)
         };
 
         // The record behind the header is damaged as well, or the header would be restored.
@@ -1978,6 +2012,7 @@ mod tests {
                     ManualClock::new(),
                     cfg(),
                     AtRestCrypto::default(),
+                    0,
                     |name| shard_of_name(name, k) == idx,
                 )
                 .unwrap();
@@ -2036,7 +2071,8 @@ mod tests {
         let orders = StreamId::named("orders").unwrap();
         let open_named = || {
             let at_rest = AtRestCrypto::default();
-            let opened = StreamSet::open_named(&fs, ManualClock::new(), cfg(), at_rest, |_| true);
+            let opened =
+                StreamSet::open_named(&fs, ManualClock::new(), cfg(), at_rest, 0, |_| true);
             opened.unwrap().0 .0
         };
         let mut set = open_named();

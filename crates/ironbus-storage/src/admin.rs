@@ -790,7 +790,7 @@ pub fn create_stream<F: Filesystem + Clone, C: Clock + Clone>(
     // directory persists.
     drop(Log::open(fs.clone(), clock.clone(), config)?);
     let ((mut set, _recoveries), _damaged) =
-        StreamSet::open_named(fs, clock, config, AtRestCrypto::default(), |name| {
+        StreamSet::open_named(fs, clock, config, AtRestCrypto::default(), 0, |name| {
             name == stream
         })?;
     // If the target itself is damaged, it is not open yet, and this returns the reason.

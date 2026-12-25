@@ -51,14 +51,14 @@ fn with_arguments(mut command: Command, data_dir: &Path, extra: &[&str]) -> Comm
     command
 }
 
-/// The same with at most `files` open files.
-fn serve_with_files(files: u32, data_dir: &Path) -> Command {
+/// The same with at most `files` open files. That is what the shell's `ulimit` gets.
+fn serve_with_files(files: &str, data_dir: &Path, extra: &[&str]) -> Command {
     let mut command = Command::new("sh");
     command
         .arg("-c")
-        .arg(format!("ulimit -n {files} && exec \"$0\" \"$@\""))
+        .arg(format!("ulimit {files} && exec \"$0\" \"$@\""))
         .arg(env!("CARGO_BIN_EXE_ironbus"));
-    with_arguments(command, data_dir, &[])
+    with_arguments(command, data_dir, extra)
 }
 
 /// Starts a broker that must give up at once, and returns what it says on standard error.
@@ -66,9 +66,9 @@ pub fn refused(data_dir: &Path, extra: &[&str]) -> String {
     gives_up(serve(data_dir, extra))
 }
 
-/// The same with at most `files` open files.
-pub fn refused_with_files(files: u32, data_dir: &Path) -> String {
-    gives_up(serve_with_files(files, data_dir))
+/// The same with at most `files` open files, as in [`Broker::start_with_files`].
+pub fn refused_with_files(files: &str, data_dir: &Path) -> String {
+    gives_up(serve_with_files(files, data_dir, &[]))
 }
 
 fn gives_up(mut command: Command) -> String {
@@ -95,7 +95,11 @@ impl Broker {
     /// Starts a broker that also answers what a monitoring system asks, and returns the address for that too.
     pub fn start_with_health(data_dir: &Path, extra: &[&str]) -> (Broker, String) {
         let extra = [&["--health-addr", "127.0.0.1:0"], extra].concat();
-        let command = serve(data_dir, &extra);
+        Broker::with_health(serve(data_dir, &extra))
+    }
+
+    /// `command` must set an address for the health requests.
+    fn with_health(command: Command) -> (Broker, String) {
         let (broker, stdout) = Broker::launch(Stdio::piped(), Stdio::piped(), command);
         let mut line = String::new();
         stdout.unwrap().read_line(&mut line).unwrap();
@@ -103,10 +107,17 @@ impl Broker {
         (broker, addr)
     }
 
-    /// Starts a broker that can have at most `files` open files.
-    pub fn start_with_files(files: u32, data_dir: &Path) -> Broker {
-        let command = serve_with_files(files, data_dir);
+    /// Starts a broker that can have at most `files` open files, for example `-n 100`. With `-S -n 100`, it can raise
+    /// that itself.
+    pub fn start_with_files(files: &str, data_dir: &Path, extra: &[&str]) -> Broker {
+        let command = serve_with_files(files, data_dir, extra);
         Broker::launch(Stdio::piped(), Stdio::piped(), command).0
+    }
+
+    /// The same as [`Broker::start_with_health`].
+    pub fn start_with_files_and_health(files: &str, data_dir: &Path) -> (Broker, String) {
+        let extra = ["--health-addr", "127.0.0.1:0"];
+        Broker::with_health(serve_with_files(files, data_dir, &extra))
     }
 
     /// Reads the first line of the output and then closes it, as a supervisor may.
@@ -142,6 +153,10 @@ impl Broker {
             after(&log.recv_timeout(PATIENCE).unwrap(), " addr=").to_string()
         };
         (Broker { process, addr, log }, stdout)
+    }
+
+    pub fn addr(&self) -> &str {
+        &self.addr
     }
 
     pub fn connect(&self) -> Client {
@@ -194,6 +209,18 @@ impl Drop for Broker {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
+}
+
+/// 96 kB that no compression makes smaller, neither in the broker nor in the file system.
+pub fn random(number: u64) -> Vec<u8> {
+    let mut state = number.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let words = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    });
+    words.take(12_000).flatten().collect()
 }
 
 pub fn message(payload: &[u8]) -> PubBody<'_> {

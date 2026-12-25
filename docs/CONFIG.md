@@ -429,6 +429,8 @@ bounded only by the free space of the disk. What happens at that limit, or at
 | `max_in_flight` | `--max-in-flight` / `IRONBUS_MAX_IN_FLIGHT` | u32 | `1024` (`DEFAULT_MAX_IN_FLIGHT`) | messages | `>= 1` (`0` rejected: `ZeroMaxInFlight`) | COLD |
 | `max_connections` | `--max-connections` / `IRONBUS_MAX_CONNECTIONS` | usize | `256` (`DEFAULT_MAX_CONNECTIONS`) | count | `>= 1` | COLD |
 | `max_groups` | `--max-groups` / `IRONBUS_MAX_GROUPS` | usize | `1024` (`DEFAULT_MAX_GROUPS`) | count | `0` = unlimited or any usize | COLD |
+| (no file key: flag/env ONLY) | `--max-streams` / `IRONBUS_MAX_STREAMS` | usize | `1024` (`DEFAULT_MAX_STREAMS`) | count | `0` = unlimited or any usize | COLD |
+| (no file key: flag/env ONLY) | `--max-open-streams` / `IRONBUS_MAX_OPEN_STREAMS` | usize | `1024` (`DEFAULT_MAX_OPEN_STREAMS`) | count | `0` = as many as there are files for, or any usize ([Open files](#open-files)) | COLD |
 | `group_idle_evict_ms` | `--group-idle-evict-ms` / `IRONBUS_GROUP_IDLE_EVICT_MS` | u64 | `0` = disabled (`DEFAULT_GROUP_IDLE_EVICT_MS`) | ms | `0` (off) or any u64 | HOT |
 | `ram_ceiling_bytes` | `--ram-ceiling-bytes` / `IRONBUS_RAM_CEILING_BYTES` | u64 | `0` = unset (`DEFAULT_RAM_CEILING_BYTES`; `edge-tiny` sets `67108864` = 64 MiB) | bytes | `0` (off) or `>=` the worst-case bounded-buffer footprint | COLD |
 | `codel_target_ms` | SPECIFIED-NOT-YET-A-FIELD | u64 | `5` (CoDel TARGET) | ms | `[1 ms, 1 s]` (clamped) | HOT |
@@ -439,6 +441,34 @@ its stream is at `max_total_bytes` or the disk is full. `drop-new` refuses it.
 `drop-oldest` deletes the oldest messages of the same stream or partition, a segment at a time,
 whether or not they have been read. With `--storage-mode shared-wal`, those are the oldest of all
 named streams. A consumer that still needed them is told how many it has missed.
+
+`--max-streams` limits how many named streams there can be; each partition or priority lane
+counts as one. `--max-open-streams` limits how many streams without partitions are open at the
+same time. When another one is needed, the stream that was not used for the longest time is
+closed, and it is opened again when somebody uses it. Retention does not delete anything from a
+stream while it is closed.
+
+#### Open files
+
+A process can only have a certain number of files open. The broker needs one for each connection,
+one for each open stream (two if it has dead letters), and one for each partition or priority
+lane, which always stay open. After a finished segment was read, it stays open for a while as
+well, because it will most likely be read again.
+
+At the start, the broker raises its limit as far as the system allows (`ulimit -Hn` shows how far
+that is), and shares the files out:
+
+- A quarter is for finished segments.
+- `max_connections` are for connections, and 64 for everything else.
+- The rest is for open streams, three files for each. This is at least another quarter.
+
+If that is not enough for `max_connections` or `--max-open-streams`, the broker says so on standard
+error (`WARN: open files: ...`), and fewer streams stay open. A connection for which there is no
+file waits until another one ends, but macOS closes it. The declaration of a stream whose partitions
+need too many files is refused.
+
+The packaged systemd unit sets the limit to 524288. Elsewhere, set `LimitNOFILE=` in the unit, or
+`ulimit -n` in the shell that starts the broker, or `--ulimit nofile=` for a container.
 
 The shipped overflow control is `disk_full_policy` plus the two per-consumer
 credits; the CoDel sojourn-shedding TARGET/INTERVAL keys are SPECIFIED in
@@ -814,6 +844,7 @@ column is cross-referenced byte-for-byte against the `tiny` profile table in
 | `consumer_credit_bytes` (`--consumer-credit-bytes`) | `262144` (256 KiB) | `8388608` (8 MiB) | `67108864` (64 MiB) |
 | `max_connections` (`--max-connections`) | `32` | `256` | `1024` |
 | `max_groups` (`--max-groups`) | `64` | `1024` | `4096` |
+| `--max-streams`, and `--max-open-streams` | `64` | `1024` | `4096` |
 | `max_in_flight` (`--max-in-flight`) | `256` | `1024` | `8192` |
 | `ram_ceiling_bytes` (`--ram-ceiling-bytes`) | `67108864` (64 MiB) | `0` (off) | `0` (off) |
 | `disk_full_policy` (`--disk-full-policy`) | `drop-new` | `drop-new` | `drop-oldest` |
