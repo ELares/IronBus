@@ -70,7 +70,7 @@ These are built, wired end-to-end (engine → wire frames → CLI) and covered b
 | Capability | Status | What ships, and the scope edge |
 | --- | --- | --- |
 | Multi-stream + subjects + wildcards | **SHIPPED, wired** | N named streams + subject routing + `*` / `>` wildcards are wired end-to-end (`streamset.rs` → engine → `StreamDeclare` / `PubTo` / `SubTo` / `BindSubject` / `PubSubject` frames → the `ironbus stream` CLI); an unbound subject is a typed fail-closed reject. Scope edge: **partitions** are built in storage but not yet wired through the engine ([V2-M2](#v2-roadmap-the-single-node-milestones), #693), and named-stream consume parity (DLQ / key-shared / Tier-S / metrics) is in progress (#681). |
-| Multi-node clustering + replication | **SHIPPED, wired** | A real cluster runs behind `ironbus serve --cluster-id / --cluster-peer`: a KRaft-style metadata Raft group (tikv/raft-rs), per-partition leader-serve + ISR follower-fetch on a data-plane port, the `C2-fsync` quorum-`fdatasync` ack default (the wire `PubAck` is withheld until quorum-fsync), leader-epoch fencing, footer/CRC divergence self-heal, follower reads, and async geo / leaf / federation. [V2-C1 through V2-C7](#v2-roadmap-the-clustering-milestones) are merged. Scope edge: replication today covers the single default log (partition 0); **multi-partition** replication awaits the M2 partition wiring (#693), and the cluster benchmarks are not yet CI-gated (#636, [V2-C8](#v2-roadmap-the-clustering-milestones)). |
+| Multi-node clustering + replication | **SHIPPED, wired** | A real cluster runs behind `ironbus serve --cluster-id / --cluster-peer`: a KRaft-style metadata Raft group (tikv/raft-rs), per-partition leader-serve + ISR follower-fetch on a data-plane port, the `C2-fsync` quorum-`fdatasync` ack default (the wire `PubAck` is withheld until quorum-fsync), leader-epoch fencing, footer/CRC divergence self-heal, and follower reads. [V2-C1 through V2-C6](#v2-roadmap-the-clustering-milestones) are merged. Scope edge: replication today covers the single default log (partition 0); **multi-partition** replication awaits the M2 partition wiring (#693), and the cluster benchmarks are not yet CI-gated (#636, [V2-C8](#v2-roadmap-the-clustering-milestones)). |
 | Reliability: idempotent producer + transactional messaging | **SHIPPED, wired** | Idempotent producer (PID + epoch + sequence; Fresh / Duplicate / Fenced / OutOfOrder), effectively-once proven across restart AND a long offline gap; RocketMQ-style transactional half-messages (`TxnPrepare` through `TxnListen` frames, crash-safe commit + broker back-check) with over-the-wire frame-level tests ([V2-M8](#v2-roadmap-the-single-node-milestones)). |
 | Observability + recovery-as-feature | **SHIPPED, wired** | `ironbus verify` (offline fsck), `repair` (`--apply` under a data-dir lock), `backup` / `restore`, latency histograms (`ironbus_*_seconds_bucket`), and recovery-event counters from the live loss report ([V2-M6](#v2-roadmap-the-single-node-milestones)). Scope edge: OpenTelemetry tracing is the one M6 piece not built (#770). |
 | Security: auth + pre-auth DoS + graceful drain | **SHIPPED, wired** | Three auth mechanisms (bearer token, Argon2id password, mTLS) × three independent scopes, pre-auth DoS defenses (per-IP rate limit, half-open cap, failed-auth lockout), graceful drain + SIGTERM readiness-flip, and a secret-free audit stream, wired into the accept loop ([V2-M7](#v2-roadmap-the-single-node-milestones)). Scope edge: the **mTLS** mechanism is inert (fails closed) until the TLS transport lands — see §2c. |
@@ -84,6 +84,7 @@ Genuinely not shipped, marked as such everywhere they appear:
 | Partitions through the engine + multi-partition replication | **TARGET** | The partition math is built in storage but not wired to the engine / wire / CLI; cluster replication covers the default log until it lands. [V2-M2](#v2-roadmap-the-single-node-milestones), #693. |
 | Routing richness — priorities / delayed / request-reply | **TARGET** | Per-message TTL enforcement exists in the engine (operator surface open, #710) and reason-tagged dead-lettering ships; optional priorities (#553), scheduled / delayed messages (#555), and request-reply RPC (#764) are not built. [V2-M4](#v2-roadmap-the-single-node-milestones). |
 | TLS 1.3 + mTLS transport | **TARGET — the wire is plaintext today** | No TLS stack is linked; `--tls-*` material is reserved and **refused at startup** (#766). Until it lands, run on loopback or use `--insecure-plaintext-wire` with auth on a trusted network. [V2-M7](#v2-roadmap-the-single-node-milestones). |
+| Links between clusters: mirrors, sources, leaf nodes, federation | **TARGET** | The links and their saved positions are built and tested, and messages are copied. But the copies go into logs that no stream of the broker knows of, so clients cannot read them. A leaf node does not forward what clients publish, and a federated stream is always the origin's default stream. `serve` warns about that. [V2-C7](#v2-roadmap-the-clustering-milestones), #1075. |
 | Tiered storage | **TARGET (post-1.0)** | Offload cold sealed segments to an object-storage backend behind the cursor abstraction. [V2-M10](#v2-roadmap-the-single-node-milestones), #643. Distinct from an object store (a non-goal). |
 | Clustering benchmarks, CI-gated | **TARGET** | The cluster code ships; the head-to-head-vs-NATS cluster benchmarks are not yet CI-gated, and the t4g 3-node edge-fit run is open (#636). [V2-C8](#v2-roadmap-the-clustering-milestones). |
 
@@ -108,7 +109,7 @@ issues. This is a competitive map, not a claim that the gaps are closed.
 ### Shipped and wired (feature parity reached; scope edges in §2b)
 
 - **Multi-stream + subjects + wildcards** — wired end-to-end; partitions are the remaining M2 gap (#693).
-- **Multi-node clustering** — metadata Raft + per-partition ISR replication + `C2-fsync` quorum acks + follower reads + divergence self-heal + geo, behind `--cluster-id / --cluster-peer`; default-log replication today, multi-partition (#693) and CI-gated benches (#636) pending.
+- **Multi-node clustering**: metadata Raft + per-partition ISR replication + `C2-fsync` quorum acks + follower reads + divergence self-heal, behind `--cluster-id / --cluster-peer`; default-log replication today, multi-partition (#693) and CI-gated benches (#636) pending.
 - **Reliability** — idempotent producer + transactional messaging (M8), effectively-once across restart + offline gap.
 - **Observability** — verify / repair / backup / restore + latency histograms + recovery counters (M6).
 - **Security** — 3-mechanism auth × 3 scopes + pre-auth DoS + graceful drain (M7); the TLS transport is the gap.
@@ -118,6 +119,7 @@ issues. This is a competitive map, not a claim that the gaps are closed.
 - Partitions through the engine + multi-partition replication → V2-M2 (#693).
 - Routing priorities / delayed / request-reply → V2-M4 (#553 / #555 / #764).
 - TLS 1.3 + mTLS transport — the wire is plaintext today → V2-M7 (#766).
+- Links between clusters that clients can use → V2-C7 (#1075).
 - Tiered storage → V2-M10 (#643).
 - CI-gated cluster benchmarks → V2-C8 (#636).
 
@@ -228,9 +230,10 @@ that it is unbuilt.
 
 ### V2 roadmap the clustering milestones
 
-Clustering is first-class. Each milestone below is one line. **V2-C1 through V2-C7 have shipped and are
-wired** (see §2b, behind `--cluster-id / --cluster-peer`); the remaining cluster milestone is V2-C8
-(CI-gating the head-to-head-vs-NATS cluster benchmarks, #636). The default-log scope edge in §2b applies.
+Clustering is first-class. Each milestone below is one line. **V2-C1 through V2-C6 have shipped and are
+wired** (see §2b, behind `--cluster-id / --cluster-peer`). V2-C7 is built in parts that clients cannot use yet
+(see §2c, #1075), and V2-C8 remains (CI-gating the head-to-head-vs-NATS cluster benchmarks, #636). The
+default-log scope edge in §2b applies.
 
 - **V2-C1 — Metadata consensus (the one Raft group).** An embedded metadata-Raft (1/3/5 voters) over an
   IronBus log holding membership/placement/leadership-epoch/config; joint-consensus membership + learners

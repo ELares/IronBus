@@ -635,13 +635,13 @@ ironbus serve --data-dir /var/lib/ironbus --cluster-id 1 \
   --cluster-peer 1=10.0.0.1:7900 --cluster-peer 2=10.0.0.2:7900 --cluster-peer 3=10.0.0.3:7900
 ```
 
-What runs behind those flags (V2-C1 through V2-C7, all merged — see [docs/MISSION.md](docs/MISSION.md) §2b):
+What runs behind those flags (V2-C1 through V2-C6, all merged; see [docs/MISSION.md](docs/MISSION.md) §2b):
 
 - **One KRaft-style metadata Raft group** (tikv/raft-rs) owns membership, placement, leadership epochs, and config — and nothing on the hot data path. This is explicitly **not** Raft-per-asset: no per-stream heartbeat storm, no ~2000-asset ceiling, no meta single point of failure.
 - **Kafka-ISR-style per-partition pull replication** of the existing CRC-framed log: followers fetch the leader's already-framed segment byte ranges and re-validate every frame.
 - **The default cluster ack is `C2-fsync`**: the wire `PubAck` is withheld until the record is `fdatasync`'d on a **quorum** — strictly stronger than NATS R3 (quorum page-cache) and Kafka `acks=all` (which trades fsync for replication), affordable because IronBus group-commits one `fdatasync` per batch on leader and followers alike. A produce that too few replicas confirm within ten seconds gets a retryable error instead.
 - **Leader-epoch fencing + footer/CRC divergence self-heal**: silent replica drift and minority-corruption faults become bounded, reported, automatically repaired events (the cluster recovery invariants CI1–CI4 extend the single-node I1–I3 discipline). A produce to a non-leader returns a typed `NotLeader` redirect with a leader hint; the clients follow it.
-- **Follower reads** (consume scales with replicas) and **async geo**: mirror/source links, leaf-spoke edge links, gateway federation.
+- **Follower reads** (consume scales with replicas).
 
 Scope edges, stated plainly: replication covers the single default log today (multi-partition replication awaits the #693 partition wiring), and the cluster benchmarks are not yet CI-gated ([#636](https://github.com/ELares/IronBus/issues/636)) — the [benchmark table](#benchmarks) above is single-node only.
 
@@ -781,6 +781,7 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 | OpenTelemetry tracing | [#770](https://github.com/ELares/IronBus/issues/770) | The one observability gap — metrics, health, histograms, and recovery counters did ship. |
 | Named-stream consume parity | [#681](https://github.com/ELares/IronBus/issues/681) | DLQ / key-shared / Tier-S / metrics on **named** streams — in progress; the default log has it all. |
 | Tiered storage (post-1.0) | [#643](https://github.com/ELares/IronBus/issues/643) | Offloading cold sealed segments to object storage — core log infrastructure, distinct from an object store. |
+| Links between clusters | [#1075](https://github.com/ELares/IronBus/issues/1075) | Mirrors and sources, leaf nodes and federation copy messages from broker to broker, but into logs of their own: no client can read the copies, and a leaf node does not forward what clients publish to it. `serve` warns about it when such a link is configured. |
 | CI-gated cluster benchmarks | [#636](https://github.com/ELares/IronBus/issues/636) | The cluster code ships; the head-to-head cluster benches and the 3-node edge-fit run are open. |
 
 And the **permanent non-goals**, deliberately never built: exactly-once (at-least-once is the contract; effectively-once via the idempotent producer), a KV store, an object store, a Kafka wire-protocol clone, and Windows in v1. zstd stays an opt-in build feature, never the default codec.
