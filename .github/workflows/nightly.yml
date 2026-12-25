@@ -24,6 +24,7 @@ jobs:
   deep-sweep:
     name: deep crash-gate and codec sweep
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -36,7 +37,8 @@ jobs:
           # determinism meta-test, the corruption corpus's single-bit-flip sweep (#123), and the
           # codec round-trips each explore far more inputs.
           PROPTEST_CASES: "50000"
-        run: cargo test --workspace --all-features --locked
+        # One failure must not hide what the tests after it would have found.
+        run: cargo test --workspace --all-features --locked --no-fail-fast
 
   fuzz:
     # Soak the untrusted-byte parsers under libFuzzer + AddressSanitizer (#21, #123). The crates'
@@ -125,22 +127,26 @@ jobs:
     # native test run cannot see: out-of-bounds reads, use-after-free, invalid pointer arithmetic,
     # and data races in the codecs and the in-memory simulation (#21). Miri interprets the program,
     # so it cannot execute tests that spawn a process, touch a real file, or do real networking.
-    # The lane is therefore scoped to the IO-free and in-memory-simulation paths only:
-    #   - ironbus-core is fully IO-free (a CI gate forbids fs/net/process there), so its whole lib
-    #     test set runs under Miri.
-    #   - ironbus-storage's lib tests are split: the InMemoryFile / InMemoryFs simulation tests do
-    #     no real IO and run under Miri, while the StdFs / real-directory tests (the `std_file_tests`
-    #     and `std_tests` modules and the three `*_on_a_real_directory` / `stdfs_*` cases in log.rs)
-    #     open real files through foreign functions Miri cannot interpret, so they are skipped by
-    #     name below. The integration tests (which boot the real `ironbus` binary) are out of scope
-    #     because we run only `--lib`.
-    name: miri (IO-free and in-memory paths)
+    # The lane therefore runs the lib tests of two crates only:
+    #   - ironbus-core is fully IO-free (a CI gate forbids fs/net/process there).
+    #   - Most tests of ironbus-storage keep their files in memory. Those that open real ones are marked
+    #     where they are written, with `cfg_attr(miri, ignore = "opens real files")` or `not(miri)`.
+    # The slowest ones are left out in the same way: Miri did not finish one of them in 90 minutes.
+    name: miri (${{ matrix.crate }})
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [ironbus-core, ironbus-storage]
     env:
+      # A new nightly compiler brings new warnings. They must not keep Miri from running.
+      RUSTFLAGS: ""
+      # Miri is thousands of times slower than the machine, so four inputs for each property have to do.
+      PROPTEST_CASES: "4"
       # proptest's default failure-persistence calls getcwd to locate the source file, which Miri
       # rejects under its default isolation, aborting the test binary. Disable isolation so the
-      # in-memory proptests run. Safe here: the job runs only `--lib` over the IO-free core and the
-      # in-memory storage simulation (the real-IO tests are skipped), so no test does real host IO.
+      # in-memory proptests run. Safe here: none of these tests does real host IO.
       MIRIFLAGS: -Zmiri-disable-isolation
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -150,21 +156,9 @@ jobs:
           components: miri
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          key: miri
-      - name: miri-test ironbus-core (fully IO-free)
-        run: cargo +nightly miri test -p ironbus-core --lib
-      - name: miri-test ironbus-storage in-memory simulation lib tests
-        # Skip the real-IO lib tests by name: the `std_file_tests` (io.rs) and `std_tests`
-        # (fs.rs, naming.rs) modules and the three real-directory cases in log.rs open real
-        # files through foreign functions Miri cannot interpret. Everything else is the
-        # InMemoryFile / InMemoryFs simulation, which Miri runs cleanly with isolation ON.
-        run: |
-          cargo +nightly miri test -p ironbus-storage --lib -- \
-            --skip std_file_tests:: \
-            --skip std_tests:: \
-            --skip stdfs_read_across_segments \
-            --skip rolling_and_recovery_on_a_real_directory \
-            --skip reap_and_recovery_on_a_real_directory
+          key: miri-${{ matrix.crate }}
+      - name: run the lib tests under Miri
+        run: cargo +nightly miri test -p ${{ matrix.crate }} --lib
 
   loom:
     # Scoped loom concurrency models (#122): exhaustively permute the interleavings of the three
@@ -179,6 +173,7 @@ jobs:
     # inside the budget. Non-blocking by virtue of living in the nightly lane.
     name: loom scoped concurrency models
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       # Build the loom tests (and pull the cfg-gated loom dev-dependency) only here. Bound the
       # thread-preemption exploration so the factorial state space stays tractable (#122).
@@ -201,24 +196,12 @@ jobs:
         run: cargo test --manifest-path tools/loom-tests/Cargo.toml --locked --test loom_concurrency -- --nocapture --test-threads=1
 
   coverage:
-    # Produce an informational LCOV coverage report for the workspace with cargo-llvm-cov and
-    # upload it as a build artifact (#21). This lane is informational only: it has no threshold
-    # gate and adds no external coverage service or token. It succeeds as long as coverage is
-    # collected, so a drop in coverage is visible in the artifact without ever blocking a merge.
-    #
-    # COVERAGE-REGRESSION GATE (#385, WIRED at v0.1.0 per #1068): the "coverage-below-last-release"
-    # gate compares this run's line coverage against the coverage baseline archived for the last
-    # released tag (docs/benchmarks/baselines/v0.1.0/coverage-baseline.json) and FAILS on an
-    # un-tolerated drop (`current < line_coverage_pct - tolerance_pct`), mirroring the #114 perf
-    # gate's baseline/enforce shape. The comparison step below is now wired. ONE value remains for
-    # the maintainer to arm the block: the baseline's `line_coverage_pct` is null at cut time because
-    # the authoritative number is what THIS lane computes with `cargo llvm-cov --workspace
-    # --all-features` on the CI runner (the runner with the cmake/cc toolchain the all-features
-    # instrumented build needs), which is not faithfully reproducible off it. While null, the step
-    # logs a documented PENDING no-op; recording the first post-tag nightly percentage in that file
-    # flips it to blocking. This job also still emits the percentage and retains lcov.info for 90 days.
-    name: coverage (informational + regression gate #385)
+    # Measures the line coverage of the workspace with cargo-llvm-cov, keeps lcov.info for 90 days
+    # (#21), and fails if the coverage fell too far below that of the last release (#385, #1068), which
+    # is recorded in docs/benchmarks/baselines/v0.1.0/coverage-baseline.json.
+    name: coverage (regression gate #385)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -237,11 +220,8 @@ jobs:
         env:
           RUSTFLAGS: ""
         run: cargo llvm-cov --workspace --all-features --locked --lcov --output-path lcov.info
-      - name: summarize line coverage (the number a future below-last-release gate would compare)
-        # Deterministic, dependency-free: derive the overall line-coverage percentage straight from
-        # the LCOV LF/LH counters and print it to the log and the step summary. This is the single
-        # value the documented coverage-regression gate (#385) would check against the last release's
-        # archived baseline; emitting it now makes the baseline trivially recoverable later.
+      - name: summarize line coverage
+        # Derived from the LCOV LF/LH counters, for the log and the step summary.
         run: |
           set -euo pipefail
           total_lf=$(awk -F: '/^LF:/ {s+=$2} END {print s+0}' lcov.info)
@@ -255,13 +235,8 @@ jobs:
           echo "line coverage: ${pct}% (${total_lh}/${total_lf} lines)"
           echo "line coverage: ${pct}% (${total_lh}/${total_lf} lines)" >> "$GITHUB_STEP_SUMMARY"
       - name: coverage-regression gate against the archived v0.1.0 baseline (#385, #1068)
-        # ARMED at v0.1.0 (#1068): compare this run's line coverage against the coverage baseline
-        # archived at the release and FAIL on an un-tolerated drop, mirroring the perf gate's
-        # baseline/enforce shape. The baseline's `line_coverage_pct` is null until the maintainer
-        # records the first post-tag nightly's number (see the baseline README + the file's note);
-        # while null this step logs a documented PENDING no-op rather than failing, so the mechanism
-        # is fully wired and one recorded value away from blocking. Dependency-free: reads the flat,
-        # machine-written baseline JSON with grep and does the compare in awk.
+        # Fails if the coverage is more than `tolerance_pct` below the recorded `line_coverage_pct`.
+        # After a release that number is null until somebody records it, and this step only says so.
         run: |
           set -euo pipefail
           baseline_file="docs/benchmarks/baselines/v0.1.0/coverage-baseline.json"
@@ -298,3 +273,23 @@ jobs:
           path: lcov.info
           if-no-files-found: error
           retention-days: 90
+
+  report:
+    # Nobody looks at a scheduled run by itself, so a job that does not pass opens an issue.
+    name: report failed jobs
+    needs: [deep-sweep, fuzz, miri, loom, coverage]
+    if: ${{ always() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: open an issue for each job that did not pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: sh scripts/ci/nightly-report.sh

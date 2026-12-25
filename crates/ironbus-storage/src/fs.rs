@@ -1059,7 +1059,7 @@ mod ephemeral_fs_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, not(miri), unix))]
 mod std_tests {
     use super::*;
 

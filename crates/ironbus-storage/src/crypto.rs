@@ -753,6 +753,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn key_file_loader_is_fail_closed_on_permissions_and_length() {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;

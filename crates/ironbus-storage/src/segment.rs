@@ -4198,6 +4198,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn raw_fd_range_names_the_same_bytes_as_raw_byte_range() {
         // #1034 / #658: `raw_fd_range` (the fd/sendfile sibling) names EXACTLY the byte range
         // `raw_byte_range` returns, over a REAL StdFile (the only backend with a splice fd). Same
@@ -4305,6 +4306,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn fd_run_assembly_reads_o_few_not_o_records() {
         // #1198 MECHANISM PIN: assembling an N-record fd run (`raw_fd_range_with_plan` + the
         // `trim_fd_run` re-bound) must cost O(few) positioned reads — ONE bulk window read — NOT the
@@ -4724,6 +4726,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn scan_recovery_walks_records_across_read_windows() {
         // #816: the streaming walk decodes frames out of a bounded reused read window instead of
         // two preads per record. This body deliberately spans several `RECOVERY_WINDOW_BYTES`

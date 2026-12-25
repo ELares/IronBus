@@ -592,7 +592,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, not(miri), unix))]
 mod std_tests {
     use super::*;
     use crate::fs::StdFs;

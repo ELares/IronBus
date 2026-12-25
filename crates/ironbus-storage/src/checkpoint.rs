@@ -967,6 +967,7 @@ mod tests {
     // macOS CI too) and asserts the dual-slot crash-safety still recovers the latest durable value.
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn checkpoint_over_directfile_round_trips_and_stays_torn_safe() {
         use crate::io::DirectFile;
         let dir = tempfile::tempdir().unwrap();

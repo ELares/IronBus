@@ -65,12 +65,8 @@ jobs:
           - os: windows-latest
             featureflags: "--features zstd,otlp,ironbus-storage/encryption"
     runs-on: ${{ matrix.os }}
-    # Bound the known LOAD-DEPENDENT hang (an intermittent raft_cluster deadlock that only
-    # reproduces under the full parallel workspace run; passes in isolation) to a 30-minute
-    # failure instead of the runner's 6-hour default. The job normally finishes in ~6 min
-    # (ubuntu) / ~4 min (windows), so 30 min is ~5x headroom: a timeout here is a REAL hang
-    # signal, never ordinary-slowness noise. Root-causing the deadlock is tracked separately;
-    # this line is the containment.
+    # Bounds a hang to a 30-minute failure instead of the runner's 6-hour default. The job normally
+    # finishes in ~7 min (ubuntu) / ~5 min (windows), so a timeout here is a REAL hang.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4

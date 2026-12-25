@@ -499,6 +499,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn unbounded_distinct_subjects_cannot_grow_the_cache() {
         // A firehose of distinct subjects can never push the cache past its capacity.
         let snap = SublistSnapshot::new(build(&[(">", 1)]));

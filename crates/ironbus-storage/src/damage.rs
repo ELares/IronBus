@@ -943,6 +943,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_flipped_bit_costs_one_record_wherever_it_is() {
         let intact = Image::new(&[5, 0, 30, 12, 1, 70, 3, 40]);
         for record in 0..intact.records() {
@@ -977,6 +978,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn several_flipped_bits_cost_no_more_than_they_must() {
         let intact = Image::new(&(0..30).map(|i| i * 11 % 90).collect::<Vec<_>>());
         let from = intact.starts[0];
@@ -994,6 +996,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_walk_over_many_windows_finds_the_same() {
         // 3 MB in records of up to 90 KiB, a few of which are larger than the window.
         let mut rng = SplitMix64::new(0);
@@ -1033,6 +1036,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_file_that_lost_its_end_ends_with_damage() {
         let intact = Image::new(&[60; 20]);
         for len in SEGMENT_HEADER_LEN..intact.bytes.len() {
@@ -1076,6 +1080,16 @@ mod tests {
     /// A message can contain what looks like the next record. The walk must never take it for one.
     #[test]
     fn a_record_inside_a_message_is_never_taken_for_the_next_one() {
+        fn record(seq: u64, payload: &[u8]) -> RecordView<'_> {
+            RecordView {
+                seq: Seq::new(seq),
+                timestamp_ms: seq,
+                flags: RecordFlags::EMPTY,
+                key: b"",
+                headers: b"",
+                payload,
+            }
+        }
         let file = Arc::new(InMemoryFile::new());
         let header = SegmentHeader {
             segment_id: 7,
@@ -1084,22 +1098,14 @@ mod tests {
             created_unix_ms: 0,
             flags: 0,
         };
-        let record = |seq: u64, payload: &'static [u8]| RecordView {
-            seq: Seq::new(seq),
-            timestamp_ms: seq,
-            flags: RecordFlags::EMPTY,
-            key: b"",
-            headers: b"",
-            payload,
-        };
         let mut planted = Vec::new();
         for seq in 2..4 {
             codec::encode(&record(seq, b"planted"), &mut planted).unwrap();
         }
-        let planted: &'static [u8] = planted.leak();
         let mut writer = SegmentWriter::create(Arc::clone(&file), header).unwrap();
         let mut starts = Vec::new();
-        for (seq, payload) in (0..).zip([b"first", planted, b"third", b"fourth", b"fifth"]) {
+        let payloads = [b"first", planted.as_slice(), b"third", b"fourth", b"fifth"];
+        for (seq, payload) in (0..).zip(payloads) {
             starts.push(writer.write_pos());
             writer.append(&record(seq, payload)).unwrap();
         }
@@ -1225,6 +1231,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_flipped_bit_in_the_newest_segment_costs_one_record_wherever_it_is() {
         let intact = Image::new(&[5, 0, 30, 12, 1, 70, 3, 40]);
         for room in [0, 5_000] {
@@ -1260,6 +1267,7 @@ mod tests {
     /// than in a finished one if the last record can be found from the end, and nothing passes for a record that
     /// is none.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn several_damaged_records_in_the_newest_segment_cost_no_more_than_they_must() {
         let intact = Image::new(&(0..30).map(|i| i * 11 % 90).collect::<Vec<_>>());
         let from = intact.starts[0];
@@ -1334,6 +1342,7 @@ mod tests {
 
     /// A record that is cut off is no loss, whether there is room for more records behind it or not.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_record_that_is_cut_off_is_no_damage() {
         let intact = Image::new(&[60, 5, 60]);
         let last = intact.frame(2);

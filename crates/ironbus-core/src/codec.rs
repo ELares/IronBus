@@ -1982,6 +1982,7 @@ mod proptests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "takes too long")]
         fn arbitrary_bytes_near_threshold_never_panic(
             data in proptest::collection::vec(any::<u8>(), 0..(XXH3_PAYLOAD_THRESHOLD as usize + 64)),
         ) {

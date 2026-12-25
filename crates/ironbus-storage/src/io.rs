@@ -1368,7 +1368,7 @@ pub fn sync_dir(path: &std::path::Path) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, not(miri), unix))]
 mod std_file_tests {
     use super::*;
 
@@ -2238,7 +2238,7 @@ impl<F: RandomAccessFile + ?Sized> RandomAccessFile for std::sync::Arc<F> {
 // ordinary (no O_DIRECT), which is a faithful model of the exact byte path; the Linux-only property
 // (O_DIRECT truly bypasses the page cache) plus the physical-device durability are validated by the
 // separate real-fs / t4g step.
-#[cfg(all(test, unix))]
+#[cfg(all(test, not(miri), unix))]
 mod direct_file_tests {
     use super::*;
 

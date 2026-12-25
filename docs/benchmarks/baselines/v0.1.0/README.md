@@ -32,11 +32,11 @@ Format: `{ "tag", "line_coverage_pct", "tolerance_pct", "note" }`. The nightly
 `coverage-regression-gate` step (`.github/workflows/nightly.yml`) reads it and
 enforces `current >= line_coverage_pct - tolerance_pct`.
 
-`line_coverage_pct` is `null` at cut time on purpose: the authoritative number is
-what the nightly `coverage` lane computes with `cargo llvm-cov --workspace
---all-features` on the CI runner (which carries the cmake/cc toolchain the
-all-features instrumented build needs — aws-lc-sys/zstd-sys). It is not faithfully
-reproducible off that runner, so it is deliberately left for the maintainer to
-fill from the first post-tag nightly run (which prints the percentage and retains
-`lcov.info`). While `null`, the gate step logs a documented PENDING no-op and does
-not fail. Setting the number arms it. See the file's own `note`.
+The number is the line coverage that the nightly run of 2026-12-14 measured on
+commit `75799b0`. The log of the first nightly after the tag had expired by the
+time it was recorded. Measure it with that job only: its runner has the C
+toolchain that the instrumented build with all features needs, and builds the
+same way every time.
+
+`scripts/prepare-release.sh` sets the number to `null` in the baseline of a new
+release. While it is `null`, the step prints the coverage and does not fail.

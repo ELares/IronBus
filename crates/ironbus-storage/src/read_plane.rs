@@ -1114,6 +1114,7 @@ mod tests {
     /// (start, window). Before #664 the off-actor read buffered the whole sealed segment per fetch
     /// (O(distance-to-segment-end)); the window bound must not change WHICH records are served.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn window_bounded_sealed_read_is_byte_identical_across_starts_and_windows() {
         // A tiny cap seals many segments, so a window read lands mid-sealed-segment (where the window
         // bound and the whole-segment bound differ the most).
@@ -1446,6 +1447,7 @@ mod tests {
     /// `read_from`, the existing materialize path. This is the core correctness proof: a contiguous
     /// stored run shipped raw == the records re-encoded one at a time.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn raw_run_is_byte_identical_to_the_materialize_path() {
         let mut log = small_log();
         for i in 0..200u32 {

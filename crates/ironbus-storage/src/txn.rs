@@ -891,13 +891,13 @@ mod tests {
         .unwrap()
     }
 
-    fn half(payload: &[u8]) -> Append<'static> {
+    fn half(payload: &[u8]) -> Append<'_> {
         Append {
             timestamp_ms: 1234,
             flags: RecordFlags::EMPTY,
             key: b"k",
             headers: b"orig-hdr",
-            payload: Box::leak(payload.to_vec().into_boxed_slice()),
+            payload,
         }
     }
 
