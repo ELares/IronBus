@@ -324,15 +324,18 @@ a fresh group at offset 0 keeps the floor at 0 (reaping nothing) until it consum
 something.
 
 Crash-safety and accounting (the same for `reap`, `reap_to_size`, and
-`reap_oldest_forced`): the segment file is unlinked and the directory fsynced (so the
-removal is durable) *before* the slot leaves memory and the running
-byte/count totals are decremented by exactly that segment's record region and count. A
-crash before the in-memory update leaves the slot and totals untouched (memory never
-claims a segment is gone while it survives on disk); a crash after leaves a shorter
-contiguous chain with a non-zero start, which recovery already accepts and recomputes
-the totals from. So after any reap the running totals still equal a fresh reopen's
-recomputed values. Because ADR 0002 forbids recycling, a reaped segment leaves a hole at
-the bottom of the id space; the id is gone for good.
+`reap_oldest_forced`): a segment file is only unlinked once the removal of the one before
+it is durable, and a pass ends by making the last one durable. So a crash always leaves a
+contiguous chain, whose non-zero start recovery accepts. The running byte/count totals are
+decremented by exactly that segment's record region and count, so after any reap they
+still equal a fresh reopen's recomputed values. Because ADR 0002 forbids recycling, a
+reaped segment leaves a hole at the bottom of the id space; the id is gone for good.
+
+Reaping comes after the commit, when the messages are durable, so a failure of it affects
+neither them nor the producers. `Log::housekeep`, which the engine calls after each commit
+to reap and to compact, returns the failure as part of its result. The broker logs it,
+counts it in `ironbus_housekeeping_failures_total`, and goes on where it stopped after 10
+seconds at the earliest.
 
 ### The disk-full drop-oldest primitive
 

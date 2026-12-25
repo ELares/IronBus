@@ -88,6 +88,8 @@ pub struct FaultControl {
     open_failure: SingleFailure,
     /// Lets one `read_at` fail.
     read_failure: SingleFailure,
+    /// Lets one operation fail that changes the disk.
+    change_failure: SingleFailure,
     /// A condvar gate the READ path waits on while closed — the read analogue of `sync_gate` (#809).
     /// Lets a test park a fetch-serve mid-read (in a positioned `read_at`) and then prove the server lock
     /// is NOT held during the serve (off-lock fetch-serve), without a wall-clock sleep.
@@ -114,6 +116,8 @@ pub struct FaultControl {
     /// removal, so a test can prove `truncate_to` unlinks its divergent tail HIGHEST-id-first — the
     /// order that leaves a contiguous, always-openable prefix at every crash point (#873).
     fail_remove_on: Arc<AtomicU64>,
+    /// The name of a file that cannot be deleted, in whatever directory it is.
+    undeletable: Arc<Mutex<Option<String>>>,
     /// How many operations that change the disk have been tried.
     change_count: Arc<AtomicU64>,
     /// While non-zero, every such operation whose 1-based ordinal is at or above this threshold fails.
@@ -204,12 +208,21 @@ impl FaultControl {
         self.stop_at.store(changes + 1, Ordering::SeqCst);
     }
 
-    /// Fails if the process has been stopped ([`FaultControl::stop_after`]).
+    /// How many operations that change the disk have been tried so far.
+    #[must_use]
+    pub fn change_count(&self) -> u64 {
+        self.change_count.load(Ordering::SeqCst)
+    }
+
+    /// Counts an operation that changes the disk, and fails if that is to be prevented.
     fn change(&self) -> io::Result<()> {
         let ordinal = self.change_count.fetch_add(1, Ordering::SeqCst) + 1;
         let stop_at = self.stop_at.load(Ordering::SeqCst);
         if stop_at != 0 && ordinal >= stop_at {
             return Err(io::Error::other("injected fault: the process has stopped"));
+        }
+        if self.change_failure.is_now() {
+            return Err(io::Error::other("injected fault: a change failed"));
         }
         Ok(())
     }
@@ -291,6 +304,23 @@ impl FaultControl {
         self.remove_count.load(Ordering::SeqCst)
     }
 
+    /// Lets every `remove` of a file called `name` fail, as if another program held it. `None` ends that.
+    pub fn set_undeletable(&self, name: Option<&str>) {
+        let mut undeletable = self
+            .undeletable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *undeletable = name.map(str::to_string);
+    }
+
+    fn is_undeletable(&self, name: &str) -> bool {
+        let undeletable = self
+            .undeletable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        undeletable.as_deref() == Some(name)
+    }
+
     fn remove_should_fail(&self) -> bool {
         let target = self.fail_remove_on.load(Ordering::SeqCst);
         // `remove_count` is bumped BEFORE this check (see the `remove` impl), so equality fires on
@@ -350,11 +380,20 @@ impl FaultControl {
         self.read_failure.arm(ordinal);
     }
 
-    /// Whether the failure that [`fail_open_on`](FaultControl::fail_open_on) or
-    /// [`fail_read_on`](FaultControl::fail_read_on) has asked for is still to come.
+    /// Lets the `ordinal`-th operation from now on fail once, without any effect, out of those that change the
+    /// disk. `0` disables it.
+    pub fn fail_change_on(&self, ordinal: u64) {
+        self.change_failure.arm(ordinal);
+    }
+
+    /// Whether the failure that [`fail_open_on`](FaultControl::fail_open_on),
+    /// [`fail_read_on`](FaultControl::fail_read_on) or [`fail_change_on`](FaultControl::fail_change_on) has
+    /// asked for is still to come.
     #[must_use]
     pub fn is_failure_pending(&self) -> bool {
-        self.open_failure.is_armed() || self.read_failure.is_armed()
+        self.open_failure.is_armed()
+            || self.read_failure.is_armed()
+            || self.change_failure.is_armed()
     }
 
     /// Arms (or disarms) short reads: while `limit` is non-zero, every `read_at` returns at most
@@ -799,7 +838,7 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
         // then, if that ordinal is armed, fail WITHOUT unlinking — the mid-loop crash point a
         // multi-segment `truncate_to`/`reap` unlink must degrade to a contiguous prefix across (#873).
         self.control.remove_count.fetch_add(1, Ordering::SeqCst);
-        if self.control.remove_should_fail() {
+        if self.control.remove_should_fail() || self.control.is_undeletable(name) {
             return Err(io::Error::other(
                 "injected fault: remove (segment unlink) failed",
             ));

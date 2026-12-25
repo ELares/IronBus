@@ -59,8 +59,8 @@ use crate::actor::EngineAccess;
 use crate::cluster::ack_level::{ClusterAckLevel, ClusterAckLevelMetrics};
 use crate::connz::{ConnectionMetrics, ConnectionMetricsSnapshot};
 use crate::engine::{
-    BackpressureSnapshot, Counters, EngineConfigSnapshot, GroupConsumerStat, RecoveryArtifact,
-    RecoveryCounters, RecoveryOutcome,
+    BackpressureSnapshot, Counters, EngineConfigSnapshot, GroupConsumerStat, HousekeepingFailures,
+    RecoveryArtifact, RecoveryCounters, RecoveryOutcome,
 };
 use crate::liveness::LivenessBeacon;
 use crate::metrics::{LatencyHistogram, FSYNC_BUCKET_LE_SECONDS};
@@ -744,6 +744,7 @@ where
             recovery_loss_records: loss.records_lost,
             recovery_data_loss: loss.data_loss_bytes,
             unavailable_streams: g.unavailable_streams(),
+            housekeeping_failures: g.housekeeping_failures(),
             // -1 is the unambiguous "none yet" sentinel (offsets are never negative).
             last_dead_lettered: g
                 .last_dead_lettered_offset()
@@ -962,6 +963,8 @@ struct MetricsSnapshot {
     recovery_data_loss: u64,
     /// How many named streams are not available because their files are damaged.
     unavailable_streams: usize,
+    /// How often a step that follows a commit has failed.
+    housekeeping_failures: HousekeepingFailures,
     /// The most recent dead-letter offset, or -1 if none (the exposition sentinel).
     last_dead_lettered: i64,
     /// The number of records durably written to the DLQ sink (the dead-letter depth, #63).
@@ -1159,6 +1162,7 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
         recovery_loss_records,
         recovery_data_loss,
         unavailable_streams,
+        housekeeping_failures,
         last_dead_lettered,
         dlq_records,
         counters,
@@ -1194,6 +1198,7 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
     body.push_str(&recovery_event_lines(&counters.recovery));
     body.push_str(&checkpoint_damage_lines());
     body.push_str(&cold_offload_error_lines());
+    body.push_str(&housekeeping_failure_lines(housekeeping_failures));
     body.push_str(&fsync_histogram_lines(&fsync));
     body.push_str(&edge_metric_lines(&edge, rss, disk_free));
     body.push_str(&connz_metric_lines(connz));
@@ -2224,6 +2229,23 @@ fn cold_offload_error_lines() -> String {
         );
     }
     s
+}
+
+/// Renders the counter `ironbus_housekeeping_failures_total{step}`. It has a label, so it belongs in
+/// `FROZEN_METRIC_TYPES` only, like `ironbus_cold_offload_errors_total{reason}`.
+fn housekeeping_failure_lines(failures: HousekeepingFailures) -> String {
+    let HousekeepingFailures {
+        retention,
+        compaction,
+        idle_groups,
+    } = failures;
+    format!(
+        "# HELP ironbus_housekeeping_failures_total Failed steps of the work that follows a commit, by step. No message is affected, and each is tried again after a pause.\n\
+         # TYPE ironbus_housekeeping_failures_total counter\n\
+         ironbus_housekeeping_failures_total{{step=\"retention\"}} {retention}\n\
+         ironbus_housekeeping_failures_total{{step=\"compaction\"}} {compaction}\n\
+         ironbus_housekeeping_failures_total{{step=\"idle_groups\"}} {idle_groups}\n"
+    )
 }
 
 /// Renders the `ironbus_fsync_seconds` Prometheus histogram (cumulative `le` buckets in
@@ -5980,6 +6002,7 @@ mod tests {
         // so it is pinned ONLY here and excluded from the unlabeled-`_total` resilience-taxonomy set by
         // construction.
         ("ironbus_cold_offload_errors_total", "counter"),
+        ("ironbus_housekeeping_failures_total", "counter"),
         // Reconciled skip/loss gauges (the resilience watermarks; NOT `_total`).
         ("ironbus_records_skipped", "gauge"),
         ("ironbus_bytes_skipped", "gauge"),
@@ -6116,8 +6139,8 @@ mod tests {
         // per-stream / per-group throughput (#571). NOT a free-form per-message value.
         "consumer", "group", "stream",
         // Fixed ENUMS: the cluster/produce ack level, the retry side, the connz state, the recovery
-        // artifact/outcome, the recovery-loss reason. All closed, small value sets.
-        "level", "side", "state", "artifact", "outcome", "reason",
+        // artifact/outcome, the recovery-loss reason, the housekeeping step. All closed, small value sets.
+        "level", "side", "state", "artifact", "outcome", "reason", "step",
         // The fixed histogram bucket bound, and the single build-version of `ironbus_build_info`.
         "le", "version",
     ];
@@ -6180,6 +6203,19 @@ mod tests {
             }
         }
         violations
+    }
+
+    #[test]
+    fn every_step_of_the_housekeeping_has_its_own_counter() {
+        let lines = housekeeping_failure_lines(HousekeepingFailures {
+            retention: 1,
+            compaction: 2,
+            idle_groups: 3,
+        });
+        for (step, count) in [("retention", 1), ("compaction", 2), ("idle_groups", 3)] {
+            let line = format!(r#"ironbus_housekeeping_failures_total{{step="{step}"}} {count}"#);
+            assert!(lines.lines().any(|l| l == line), "{line}: {lines}");
+        }
     }
 
     #[test]

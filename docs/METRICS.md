@@ -143,9 +143,11 @@ observed across all the paths.
 | `ironbus_corruption_repairs_total{artifact="dlq"}` | A **DLQ** corruption was repaired (reserved, same shape as `cursor`). | Reserved + offline-`repair`-driven, frozen up front. |
 | `ironbus_checkpoint_damaged_total{artifact}` | A dual-slot checkpoint opened with **both** slots carrying a nonzero sequence yet **both** failing their CRC, which is impossible from any crash (each write touches one slot, so a crash tears at most one), so provable **external** damage (bit rot / a lost extent), NOT the never-written `None` the pre-#1142 open collapsed it into (#1142). For `cursor`, a payload that is intact but that this version cannot read counts too. One increment per damaged open, by on-disk `artifact` (`cursor`, `attempts`, `counters`, `producer_seq`, `metadata_snapshot`, `shared_wal_reap`, `bindings`, `geo_cursor`, `cold_manifest`). The broker warns and recovers as **empty**. The load-bearing checkpoints (`bindings`, `shared_wal_reap`, `cold_manifest`) keep their own downstream fail-closed guards (a loud NoStream; the physical-earliest cross-check; the manifest fail-closes an undecodable payload), so empty-recovery is never a silent correctness loss. | **External-damage detection, observable + non-fatal**: turns a formerly SILENT empty-recovery into a LOUD, alertable data-availability event without making it a broker-won't-start regression. NATS has no analogue. |
 | `ironbus_cold_offload_errors_total{reason}` | A best-effort tiered-storage (#643) offload FAILED on the retention tick, by `reason` (`cold_store` = a `put`/`get` transport error or no backend configured; `other` = the manifest at its slot cap, a local IO error, etc.). Offload runs AFTER a produce's commit, so a cold-store outage must never fail the produce: the broker `warn!`s, increments this counter, and CONTINUES — the segment stays local and the next tick retries. | **Degraded-tiering detection, non-fatal**: a non-zero value means cold data is not being tiered out (a backend outage or a full manifest), without ever taking writes down. NATS has no tiered-storage analogue. |
+| `ironbus_housekeeping_failures_total{step}` | One of the steps that follow a commit FAILED, by `step`: `retention` (deleting old segments), `compaction`, or `idle_groups` (dropping idle consumer groups from memory, for which their positions are written to disk). The messages are already durable by then, so the broker logs a warning and goes on. It tries again after 10 seconds, in the log that is affected. Counted since the broker started. | **Clean-up that lags behind**: a single failure is harmless. If it goes on, old messages keep their disk space, and `error` in the log says what is wrong. |
 
 `ironbus_recovery_runs_total`, `ironbus_corruption_repairs_total`,
-`ironbus_checkpoint_damaged_total`, and `ironbus_cold_offload_errors_total` are **labeled**
+`ironbus_checkpoint_damaged_total`, `ironbus_cold_offload_errors_total`, and
+`ironbus_housekeeping_failures_total` are **labeled**
 `_total` counters, so (exactly like `ironbus_cluster_ack_total{level}` and
 `ironbus_retry_shed_total{side}`) their sample lines are excluded from the
 unlabeled-`_total` frozen **resilience-counter** set by construction and are pinned
@@ -722,7 +724,7 @@ hard-coding the box's byte ceiling. They use the same `-1` unavailable sentinel.
 A CI lint (`the_cardinality_firewall_passes_on_the_real_metrics_surface`) scrapes
 `/metrics` and **fails the build** if any series carries a label key outside the
 frozen bounded-dimension allowlist (`consumer`, `group`, `stream`, `level`, `side`,
-`state`, `artifact`, `outcome`, `reason`, `le`, `version`) or if any family emits a
+`state`, `artifact`, `outcome`, `reason`, `step`, `le`, `version`) or if any family emits a
 runaway number of distinct series. A companion test
 (`the_cardinality_firewall_bites_a_synthetic_unbounded_metric`) proves it bites:
 a synthetic `msg_id` / `connection_id` / `offset` label and a runaway family are all

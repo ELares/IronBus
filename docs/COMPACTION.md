@@ -222,8 +222,8 @@ file, which is the existing design philosophy, not a new structure.
 
 The clean is a write-new-then-retire-originals sequence whose SINGLE commit point is the
 durable appearance of the new compacted segment. The originals stay authoritative until that
-instant; afterwards they are redundant and removed with the existing rename-then-unlink reaper
-discipline so an open reader drains rather than reading freed bytes.
+instant; afterwards they are redundant and are deleted. A reader that has one of them open can go
+on reading, because the file stays on disk until its handle closes.
 
 The compactor's new segment id is a FRESH id strictly greater than any id ever used (ADR 0002:
 ids are never recycled, the at-rest AEAD nonce depends on it). So a compacted segment that
@@ -253,14 +253,16 @@ deliberately broken), which the recovery resolution below accounts for explicitl
    footer and the trailing block are one contiguous final write, so they become durable
    together; a crash that leaves a torn block (failing `block_crc`) is indistinguishable from a
    crash before the commit, and recovery treats it as such.
-4. **Retire the originals.** For each covered source segment, `rename` it out of the way (to a
-   transient name a reader will not pick up, e.g. a `.compacting` suffix that
-   `parse_segment_file_name` rejects, so it instantly leaves the recoverable set) then
-   `unlink` it, then `fsync` the parent directory. Rename-then-unlink, not a bare unlink, so a
-   reader still holding an open handle to an original drains its bytes (the file stays on disk
-   until the handle closes) and never reads freed data. A reader that has not yet opened the
-   original simply will not find it (the rename removed it from the namespace), and falls
-   through to the compacted segment.
+4. **Retire the originals.** The log first switches to the compacted segment in memory, so that
+   no new read goes to an original. Then it `unlink`s the covered source segments and `fsync`s the
+   parent directory. A reader still holding an open handle to an original drains its bytes and never
+   reads freed data.
+
+If a step fails, the log goes on: before the commit point with the originals, after it with the
+compacted segment. The files of the other side are then left over. The next pass, at least 10
+seconds later, begins by deleting them. So does everything else that takes a segment out of the
+log, because a restart in between must be able to tell which files count. The failure is logged
+and counted in `ironbus_housekeeping_failures_total{step="compaction"}`, and affects no message.
 
 A produce can interleave at every step: the cleaner yields to the append actor (below), and
 because the cleaner only ever touches SEALED segments and writes a NEW file, an append to the
@@ -282,13 +284,15 @@ two small, generic resolution rules:
   (header not even fully written), it never parsed as a segment at all. Either way: no special
   repair, the originals win.
 - **Crash AFTER the commit point but during retire (step 4 partway).** The compacted segment
-  is durably present; SOME originals are gone, some remain (renamed-aside or not yet
-  unlinked). Recovery: the compacted segment is authoritative for its covered range. Any
-  original still present whose offset range is FULLY covered by a durable compacted segment is
-  UNREFERENCED and recovery unlinks it (the generic "an original superseded by a durable
-  compacted segment is removed" rule), and any leftover `.compacting`-suffixed transient is
-  removed (it parses as no segment, so it is foreign and skipped, then garbage-collected). The
-  compacted segment plus any not-yet-covered originals form the chain.
+  is durably present; SOME originals are gone, some remain. Recovery: the compacted segment is
+  authoritative for its covered range. Any original still present whose offset range is FULLY
+  covered by a durable compacted segment is UNREFERENCED and recovery unlinks it (the generic "an
+  original superseded by a durable compacted segment is removed" rule). The compacted segment
+  plus any not-yet-covered originals form the chain.
+
+A broker that was killed may have written the compacted segment completely without having made it
+durable, so recovery does that before it unlinks an original. If a file cannot be unlinked, the
+start goes on without it, and it is deleted later like the ones above.
 
 Both rules are generic file-set reconciliations driven entirely by the segment's
 self-describing metadata (the COMPACTED flag in the header and the covered range in the v2

@@ -102,7 +102,7 @@ impl CompactionConfig {
 pub struct CompactionOutcome {
     /// The fresh id of the compacted segment this pass wrote (`None` if no pass ran).
     pub compacted_segment_id: Option<u64>,
-    /// How many source (original) sealed segments this pass covered and retired.
+    /// How many source (original) sealed segments this pass covered.
     pub source_segments: u64,
     /// How many SURVIVOR records the compacted segment kept (the sparse set).
     pub survivors: u64,
@@ -254,15 +254,14 @@ fn select_survivors(sources: &[SourceSegment], now_ms: u64, tombstone_ttl_ms: u6
 }
 
 /// Writes the survivors into a fresh `version` = 2 COMPACTED segment, fsyncs it, then dir-fsyncs
-/// the parent directory (THE ATOMIC COMMIT POINT), then retires the source segments
-/// (unlink-then-dir-fsync). After this returns Ok the compacted segment is durably authoritative
-/// for its covered range and every covered original is gone; a crash at any step leaves a
-/// recoverable log.
+/// the parent directory (THE ATOMIC COMMIT POINT). After this returns Ok the compacted segment is
+/// durably authoritative for its covered range, and the caller deletes the sources; a crash at any
+/// step leaves a recoverable log.
 ///
 /// `fresh_id` MUST be strictly greater than any segment id ever used (ADR 0002: ids are never
 /// recycled). The caller guarantees the `sources` are adjacent, sealed, and in ascending id order,
 /// and that `fresh_id` does not collide with a live segment.
-fn write_and_swap<F, C>(
+fn write_survivors<F, C>(
     fs: &F,
     clock: &C,
     fresh_id: u64,
@@ -336,30 +335,9 @@ where
     // THE COMMIT POINT: make the new file's directory entry durable.
     fs.sync_dir()?;
 
-    // Retire the source segments now that the compacted segment is durable. Unlink each, then
-    // dir-fsync, the SAME discipline the reaper uses (`Log::reap`): a reader still holding an open
-    // handle to an original drains its bytes (the inode stays until the handle closes), and a
-    // reader that has not opened it simply will not find it and falls through to the compacted
-    // segment. A crash partway leaves SOME originals; recovery drops any original fully covered by
-    // the now-durable compacted segment, so the end state is deterministic. We unlink in DESCENDING
-    // id order so that if a crash interrupts the loop, the survivors-on-disk are always a PREFIX of
-    // the original chain (lower ids first), which recovery's contiguous-chain check already
-    // accepts.
-    let mut retired = 0u64;
-    let mut ids: Vec<u64> = sources.iter().map(|s| s.id).collect();
-    ids.sort_unstable_by(|a, b| b.cmp(a));
-    for id in ids {
-        let src_name = segment_file_name(id);
-        if fs.exists(&src_name)? {
-            fs.remove(&src_name)?;
-            fs.sync_dir()?;
-            retired = retired.saturating_add(1);
-        }
-    }
-
     Ok(CompactionOutcome {
         compacted_segment_id: Some(fresh_id),
-        source_segments: retired,
+        source_segments: sources.len() as u64,
         survivors: u64::try_from(survivors.keep.len()).unwrap_or(u64::MAX),
         dropped: survivors.dropped,
         covered_base_offset: survivors.covered_base_offset,
@@ -368,10 +346,11 @@ where
 }
 
 /// Runs ONE rate-limited compaction pass over the given adjacent SEALED source segment ids,
-/// writing the survivors into a fresh `version` = 2 compacted segment and atomically swapping it in
-/// for the originals (#337). This is the off-hot-path entry point: it only ever reads sealed
-/// segments and writes a NEW file, never the active segment, so it never races an append for the
-/// same bytes and is safe to run outside the append actor's critical section.
+/// writing the survivors into a fresh `version` = 2 compacted segment, which atomically takes the
+/// place of the originals (#337). The caller deletes those afterwards. This is the off-hot-path
+/// entry point: it only ever reads sealed segments and writes a NEW file, never the active segment,
+/// so it never races an append for the same bytes and is safe to run outside the append actor's
+/// critical section.
 ///
 /// `source_ids` must be a non-empty, ascending, contiguous run of SEALED segment ids (never the
 /// active segment). `fresh_id` must be strictly greater than any id ever used (ADR 0002), so it
@@ -379,9 +358,8 @@ where
 ///
 /// # Errors
 /// Propagates an IO error, a segment decode error, or [`StorageError::SegmentFull`] if a count or
-/// id would overflow. On an error during retire the compacted segment may already be durable and
-/// some originals removed; recovery reconciles the partial state deterministically, so a caller may
-/// surface the error and let the next open recover.
+/// id would overflow. The originals are all still there then, and the caller must delete the new file
+/// if there is one: it may be complete, and a restart would take it for the originals' replacement.
 pub fn compact_run<F, C>(
     fs: &F,
     clock: &C,
@@ -402,7 +380,7 @@ where
     }
     let now_ms = clock.now_unix_millis();
     let survivors = select_survivors(&sources, now_ms, config.tombstone_ttl_ms);
-    write_and_swap(fs, clock, fresh_id, &sources, &survivors)
+    write_survivors(fs, clock, fresh_id, &sources, &survivors)
 }
 
 /// Whether a contiguous run of sealed source segments is DIRTY enough to be worth compacting: its

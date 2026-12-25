@@ -58,7 +58,7 @@
 //!   whichever streams had records in the torn region (bounded/reported over the shared bytes),
 //!   whereas per-stream logs contain a torn segment's blast radius to one stream. This is the I2
 //!   tradeoff the issue names explicitly.
-//! - **Retention (#566) is a GLOBAL commit-log reap, not per-stream** ([`SharedWal::reap`]). The
+//! - **Retention (#566) is a GLOBAL commit-log reap, not per-stream** ([`SharedWal::housekeep`]). The
 //!   interleaved records cannot be reaped for one stream independently; RocketMQ reaps the whole
 //!   CommitLog by time/size and trims the derived indexes. The reap is FLOORED by the caller at the
 //!   minimum committed offset across EVERY stream's consumer groups (mapped to a shared-log offset),
@@ -95,10 +95,13 @@
 //! untouched.
 
 use crate::checkpoint::SharedWalReapCheckpoint;
+use crate::compaction::CompactionConfig;
 use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
 use crate::layout::SHARED_WAL_SUBDIR;
-use crate::log::{Append, DamagedSegments, Log, LogConfig, ReapOutcome, RetentionBounds};
+use crate::log::{
+    Append, DamagedSegments, Housekeeping, HousekeepingStep, Log, LogConfig, RetentionBounds,
+};
 use crate::loss::LossReport;
 use crate::segment::{OwnedRecord, StorageError};
 use crate::streamset::{StreamError, StreamId};
@@ -170,7 +173,7 @@ pub struct SharedWal<F: Filesystem, C: Clock> {
     /// offsets of its SURVIVING records (ascending, since shared-log offsets are monotonic and a
     /// stream's records are appended in order). Stream-relative position `base + i` maps to
     /// `offsets[i]`. Rebuilt from the log + the reap checkpoint on [`SharedWal::open`],
-    /// append-maintained on write, trimmed by [`SharedWal::reap`]. A `BTreeMap` keeps iteration
+    /// append-maintained on write, trimmed by [`SharedWal::housekeep`]. A `BTreeMap` keeps iteration
     /// deterministic and the per-stream lookup O(log streams).
     index: BTreeMap<StreamId, StreamSlot>,
     /// The `shared-wal/` subdirectory handle, held so the reap checkpoint file can be created and
@@ -470,7 +473,7 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         let offset = self
             .log
             .append_with_stream_tag(record, id.name().as_bytes())?;
-        // `id` was confirmed present above and `declare`/`reap` (the only index mutators) do not run
+        // `id` was confirmed present above and `declare`/`housekeep` (the only index mutators) do not run
         // during this call, so the entry is still present; map the impossible `None` to a typed error
         // rather than an unwrap, so this method carries no panic path.
         let entry = self.index.get_mut(id).ok_or_else(|| {
@@ -667,39 +670,51 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     /// A checkpoint snapshot that would not fit its payload cap is NOT written and the reap simply
     /// does not advance (bounded, documented, never a torn snapshot).
     ///
-    /// # Errors
-    /// Propagates a storage error from the checkpoint write or the underlying [`Log::reap`]. On a
-    /// checkpoint-write error nothing was trimmed or unlinked, so the WAL is unchanged.
-    pub fn reap(
+    /// This is part of the housekeeping after a commit, so it treats failures like [`Log::housekeep`]. If the
+    /// checkpoint cannot be written, nothing is trimmed or unlinked.
+    pub fn housekeep(&mut self, bounds: RetentionBounds, protect_below: Offset) -> Housekeeping {
+        if !self.log.is_housekeeping_due() {
+            return Housekeeping::default();
+        }
+        if let Err(e) = self.raise_logical_earliest(bounds, protect_below) {
+            self.log.pause_housekeeping();
+            return Housekeeping {
+                failed: Some((HousekeepingStep::Retention, e)),
+                ..Housekeeping::default()
+            };
+        }
+        self.log
+            .housekeep(bounds, self.logical_earliest, &CompactionConfig::default())
+    }
+
+    /// Advances the demux floor, but only when that can actually unlock a physical reap: a retention bound is
+    /// tripped, and some sealed prefix ends at or below the consumer-safe floor, beyond the current logical
+    /// earliest. This keeps the checkpoint fsync OFF the produce path except when a segment is actually about
+    /// to be retired.
+    fn raise_logical_earliest(
         &mut self,
         bounds: RetentionBounds,
         protect_below: Offset,
-    ) -> Result<ReapOutcome, StorageError> {
-        if bounds == RetentionBounds::default() {
-            return Ok(ReapOutcome::default());
+    ) -> Result<(), StorageError> {
+        if !self.log.retention_tripped(bounds) {
+            return Ok(());
         }
-        // Advance the demux floor only when it can actually unlock a physical reap: some sealed
-        // prefix ends at or below the consumer-safe floor, beyond the current logical earliest, and
-        // a retention bound is tripped (the same trip test `Log::reap`'s loop head applies). This
-        // keeps the checkpoint fsync OFF the produce path except when a segment is actually about to
-        // be retired.
-        if let Some(end) = self.log.sealed_prefix_end_at_or_below(protect_below.get()) {
-            if end > self.logical_earliest
-                && self.log.retention_tripped(bounds)
-                && self.write_reap_checkpoint(end)?
-            {
-                // The checkpoint is durable: retiring everything below `end` from the indexes is
-                // now crash-safe (recovery scans from `end` and numbers from the bases just
-                // checkpointed, whether or not the unlink below completes).
-                for slot in self.index.values_mut() {
-                    let k = slot.surviving_below(end);
-                    slot.offsets.drain(..k);
-                    slot.base += k as u64;
-                }
-                self.logical_earliest = end;
+        let end = self.log.sealed_prefix_end_at_or_below(protect_below.get());
+        let Some(end) = end.filter(|&end| end > self.logical_earliest) else {
+            return Ok(());
+        };
+        if self.write_reap_checkpoint(end)? {
+            // The checkpoint is durable: retiring everything below `end` from the indexes is now
+            // crash-safe (recovery scans from `end` and numbers from the bases just checkpointed,
+            // whether or not the unlink after this completes).
+            for slot in self.index.values_mut() {
+                let k = slot.surviving_below(end);
+                slot.offsets.drain(..k);
+                slot.base += k as u64;
             }
+            self.logical_earliest = end;
         }
-        self.log.reap(bounds, self.logical_earliest)
+        Ok(())
     }
 
     /// Writes (and fsyncs) the demux-floor checkpoint for a reap advancing the logical earliest to
@@ -719,13 +734,13 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             return Ok(false);
         }
         if self.reap_checkpoint.is_none() {
+            // It exists already if an earlier attempt has failed after creating it.
             let file = if self.shared_fs.exists(REAP_CHECKPOINT)? {
                 self.shared_fs.open(REAP_CHECKPOINT)?
             } else {
-                let f = self.shared_fs.create_new(REAP_CHECKPOINT)?;
-                self.shared_fs.sync_dir()?; // the new file's directory entry must be durable
-                f
+                self.shared_fs.create_new(REAP_CHECKPOINT)?
             };
+            self.shared_fs.sync_dir()?; // the new file's directory entry must be durable
             let (cp, _) = SharedWalReapCheckpoint::open(file)?;
             self.reap_checkpoint = Some(cp);
         }
@@ -890,10 +905,12 @@ mod tests {
     use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
     use crate::io::RandomAccessFile;
+    use crate::log::HOUSEKEEPING_PAUSE_NANOS;
     use crate::naming::{segment_file_name, stream_subdir_name};
     use crate::streamset::StreamSet;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::RecordFlags;
+    use std::sync::Arc;
 
     fn cfg() -> LogConfig {
         LogConfig::default()
@@ -1322,7 +1339,7 @@ mod tests {
         // NOTHING is reapable even though the count bound is tripped.
         let floor = wal.first_offset_at_or_after(&slow, 0).unwrap();
         assert_eq!(floor.get(), 0, "slow0 is the first shared record");
-        let outcome = wal.reap(bounds, floor).unwrap();
+        let outcome = wal.housekeep(bounds, floor).reaped;
         assert_eq!(outcome.segments_reaped, 0, "the floor protects everything");
         assert_eq!(wal.segment_count(), before);
         assert_eq!(wal.stream_earliest(&slow), 0);
@@ -1334,7 +1351,7 @@ mod tests {
         // The slow consumer commits past its record: the floor advances to the durable head, and the
         // same bound now physically reclaims the sealed prefix.
         let head = wal.synced_offset();
-        let outcome = wal.reap(bounds, head).unwrap();
+        let outcome = wal.housekeep(bounds, head).reaped;
         assert!(
             outcome.segments_reaped > 0,
             "the sealed prefix is reclaimed"
@@ -1374,7 +1391,7 @@ mod tests {
                 max_messages: 4,
                 ..RetentionBounds::default()
             };
-            let outcome = wal.reap(bounds, wal.synced_offset()).unwrap();
+            let outcome = wal.housekeep(bounds, wal.synced_offset()).reaped;
             assert!(outcome.segments_reaped > 0, "the reap physically reclaimed");
             assert!(wal.stream_earliest(&a) > 0, "alpha's early records retired");
         }
@@ -1432,8 +1449,11 @@ mod tests {
                 max_messages: 4,
                 ..RetentionBounds::default()
             };
-            let err = wal.reap(bounds, wal.synced_offset());
-            assert!(err.is_err(), "the injected unlink failure surfaces");
+            let done = wal.housekeep(bounds, wal.synced_offset());
+            assert!(
+                done.failed.is_some(),
+                "the injected unlink failure surfaces"
+            );
             assert!(
                 wal.logical_earliest() > 0,
                 "the floor advanced before the unlink"
@@ -1455,6 +1475,55 @@ mod tests {
             assert_eq!(got.payload.as_ref(), payload.as_slice(), "position {pos}");
         }
         assert!(wal.read_at(&a, 0).is_err(), "below-earliest fails closed");
+    }
+
+    /// Messages may only be given up once it is durable where every stream starts from then on.
+    #[test]
+    fn a_checkpoint_that_fails_is_made_up_for_before_anything_is_deleted() {
+        let config = LogConfig::new(256).unwrap();
+        let bounds = RetentionBounds {
+            max_messages: 4,
+            ..RetentionBounds::default()
+        };
+        let a = named("alpha");
+        for ordinal in 1..20 {
+            let disk = InMemoryFs::new();
+            let (fs, control) = FaultFs::new(disk.clone());
+            let clock = Arc::new(ManualClock::new());
+            let (mut wal, _) = SharedWal::open(&fs, Arc::clone(&clock), config).unwrap();
+            wal.declare(&a).unwrap();
+            for i in 0..30 {
+                wal.append_to(&a, &rec(&[i])).unwrap();
+            }
+            wal.sync().unwrap();
+            let head = wal.synced_offset();
+            let segments = wal.segment_count();
+
+            control.fail_change_on(ordinal);
+            let done = wal.housekeep(bounds, head);
+            assert!(done.failed.is_some(), "{ordinal}");
+            if wal.stream_earliest(&a) > 0 {
+                // It was written, and the first deletion has failed.
+                assert!(ordinal > 4, "{ordinal}");
+                return;
+            }
+            assert_eq!(wal.segment_count(), segments, "{ordinal}");
+            assert!(wal.read_at(&a, 0).unwrap().is_some(), "{ordinal}");
+
+            let changes = control.change_count();
+            assert!(wal.housekeep(bounds, head).failed.is_none(), "{ordinal}");
+            assert_eq!(control.change_count(), changes, "{ordinal}: no pause");
+
+            clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS);
+            control.fail_remove_on(1);
+            assert!(wal.housekeep(bounds, head).failed.is_some(), "{ordinal}");
+            let earliest = wal.stream_earliest(&a);
+            assert!(earliest > 0, "{ordinal}");
+            disk.simulate_power_loss();
+            let (wal, _) = SharedWal::open(&disk, ManualClock::new(), config).unwrap();
+            assert_eq!(wal.stream_earliest(&a), earliest, "{ordinal}");
+        }
+        panic!("writing a checkpoint takes too many steps");
     }
 
     /// The demuxed record CLEARS the storage-internal `HAS_STREAM_TAG` bit and carries the stored
