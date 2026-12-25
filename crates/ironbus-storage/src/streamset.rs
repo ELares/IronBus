@@ -222,6 +222,10 @@ impl From<StorageError> for StreamError {
 /// `type_complexity` lint and reads as one value at the call site.
 pub type OpenedStreamSet<F, C> = (StreamSet<F, C>, BTreeMap<StreamId, StreamRecovery>);
 
+/// The named streams that could not be opened because of damage in their own files
+/// ([`StorageError::is_damage`]), and what is wrong with them.
+pub type DamagedStreams = BTreeMap<StreamId, StorageError>;
+
 /// A per-stream recovery summary: how the stream recovered (its bounded, reported loss), produced by
 /// [`StreamSet::open`] for every stream it opened. Because each stream recovers independently, every
 /// stream has its OWN summary; a torn stream's non-empty loss never appears under a sibling's id.
@@ -350,7 +354,18 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
     ) -> Result<OpenedStreamSet<F, C>, StorageError> {
         // The unfiltered open = every named stream on disk (`|_| true`), which is exactly the
         // single-shard broker's set. Byte-for-byte the historical single-log/StreamSet open.
-        Self::open_inner(fs, clock, config, AtRestCrypto::default(), |_| true)
+        Self::open_all(fs, clock, config, AtRestCrypto::default())
+    }
+
+    /// Opens every named stream, or fails with the error of the first one that cannot be opened.
+    fn open_all(
+        fs: &F,
+        clock: C,
+        config: LogConfig,
+        at_rest: AtRestCrypto,
+    ) -> Result<OpenedStreamSet<F, C>, StorageError> {
+        let (opened, damaged) = Self::open_inner(fs, clock, config, at_rest, |_| true)?;
+        damaged.into_values().next().map_or(Ok(opened), Err)
     }
 
     /// Opens (recovering, or creating fresh) the whole stream set with LIVE at-rest AEAD encryption
@@ -369,13 +384,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         crypto: Option<std::sync::Arc<crate::crypto::SegmentCrypto>>,
         keyring: Option<std::sync::Arc<crate::crypto::KeyRing>>,
     ) -> Result<OpenedStreamSet<F, C>, StorageError> {
-        Self::open_inner(
-            fs,
-            clock,
-            config,
-            AtRestCrypto::new(crypto, keyring),
-            |_| true,
-        )
+        Self::open_all(fs, clock, config, AtRestCrypto::new(crypto, keyring))
     }
 
     /// Opens the whole stream set with a pre-built [`AtRestCrypto`] context (#780 phase 3, the serve
@@ -394,7 +403,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         config: LogConfig,
         at_rest: AtRestCrypto,
     ) -> Result<OpenedStreamSet<F, C>, StorageError> {
-        Self::open_inner(fs, clock, config, at_rest, |_| true)
+        Self::open_all(fs, clock, config, at_rest)
     }
 
     /// Opens ONE APPEND SHARD's slice of the stream set (#811, C7 — the recovery partition): the
@@ -424,17 +433,21 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
     /// the global checkpoints (producer-seq / counters / bindings / txn) — leaving those to the
     /// coordinator so they open ONCE — is the owner-gated C6/C8 flip and is NOT done here.
     ///
+    /// ## Damaged streams
+    /// Unlike the other functions, this one goes on without the streams whose own files are damaged, and
+    /// returns them with the reason. The others are not affected, so they can be served.
+    ///
     /// # Errors
-    /// As [`StreamSet::open_with_at_rest`]: a [`StorageError`] from opening/recovering any stream in
-    /// this shard's subset (including the fail-closed layout-version check on the root) or from
-    /// enumerating `streams/`.
+    /// A [`StorageError`] from opening/recovering the root (including the fail-closed layout-version check),
+    /// from enumerating `streams/`, or from a stream in this shard's subset if it is not
+    /// [damage](StorageError::is_damage).
     pub fn open_with_at_rest_for_shard<P: Fn(&str) -> bool>(
         fs: &F,
         clock: C,
         config: LogConfig,
         at_rest: AtRestCrypto,
         should_open: P,
-    ) -> Result<OpenedStreamSet<F, C>, StorageError> {
+    ) -> Result<(OpenedStreamSet<F, C>, DamagedStreams), StorageError> {
         Self::open_inner(fs, clock, config, at_rest, should_open)
     }
 
@@ -448,9 +461,10 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         config: LogConfig,
         at_rest: AtRestCrypto,
         should_open: P,
-    ) -> Result<OpenedStreamSet<F, C>, StorageError> {
+    ) -> Result<(OpenedStreamSet<F, C>, DamagedStreams), StorageError> {
         let mut streams = BTreeMap::new();
         let mut recoveries = BTreeMap::new();
+        let mut damaged = BTreeMap::new();
 
         // 1) The DEFAULT stream "" = today's ROOT log, opened at the data-dir root. This is the
         //    EXISTING single-log open: it performs the #670 layout-marker check and the
@@ -502,12 +516,19 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
                 let recovery = recovery_of(&log);
                 Ok::<_, StorageError>((recovery, log))
             });
-            // Fold in `named` order: `?` surfaces the FIRST failing stream's error exactly as the
-            // serial loop did (which stopped at the first failing dir in the same order).
+            // Fold in `named` order: the FIRST failing stream's error is surfaced exactly as the serial
+            // loop did (which stopped at the first failing dir in the same order).
             for (result, (id, _dir)) in opened.into_iter().zip(named.iter()) {
-                let (recovery, log) = result?;
-                recoveries.insert(id.clone(), recovery);
-                streams.insert(id.clone(), log);
+                match result {
+                    Ok((recovery, log)) => {
+                        recoveries.insert(id.clone(), recovery);
+                        streams.insert(id.clone(), log);
+                    }
+                    Err(e) if e.is_damage() => {
+                        damaged.insert(id.clone(), e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
 
@@ -522,16 +543,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
             .cloned()
             .collect();
 
-        Ok((
-            StreamSet {
-                streams,
-                clock,
-                config,
-                at_rest,
-                lru,
-            },
-            recoveries,
-        ))
+        let set = StreamSet {
+            streams,
+            clock,
+            config,
+            at_rest,
+            lru,
+        };
+        Ok(((set, recoveries), damaged))
     }
 }
 
@@ -1016,7 +1035,8 @@ mod tests {
     use crate::io::RandomAccessFile;
     use crate::naming::{segment_file_name, segment_ids, stream_subdir_name};
     use ironbus_core::clock::ManualClock;
-    use ironbus_core::types::RecordFlags;
+    use ironbus_core::segment::SegmentHeader;
+    use ironbus_core::types::{RecordFlags, Seq};
 
     fn cfg() -> LogConfig {
         LogConfig::default()
@@ -1198,6 +1218,56 @@ mod tests {
             set.read_range(&b, Offset::ZERO, 100, None).unwrap().len(),
             1
         );
+    }
+
+    /// The broker serves the streams that are left, so it wants to know which ones are damaged. Whoever opens all
+    /// streams at once gets the error, and the broker gets it too if it is not about damage.
+    #[test]
+    fn a_damaged_stream_is_left_out_or_refused() {
+        let fs = InMemoryFs::new();
+        let ids = ["a", "b", "c"].map(|name| StreamId::named(name).unwrap());
+        let (mut set, _) = open(&fs);
+        for id in &ids {
+            set.declare(id).unwrap();
+            set.append_to(id, &rec(b"record")).unwrap();
+        }
+        set.sync_all().unwrap();
+        drop(set);
+        let set_header = |stream: &str, header: &[u8]| {
+            let dir = fs.subdir(STREAMS_SUBDIR).unwrap();
+            let dir = dir.subdir(&stream_subdir_name(stream)).unwrap();
+            let file = dir.open(&segment_file_name(0)).unwrap();
+            file.write_all_at(header, 0).unwrap();
+        };
+        let open_all = || StreamSet::open(&fs, ManualClock::new(), cfg()).err();
+        let open_shard = || {
+            let at_rest = AtRestCrypto::default();
+            StreamSet::open_with_at_rest_for_shard(&fs, ManualClock::new(), cfg(), at_rest, |_| {
+                true
+            })
+        };
+
+        set_header("b", &[1; 64]);
+        let ((set, recoveries), damaged) = open_shard().unwrap();
+        let others = [StreamId::default_stream(), ids[0].clone(), ids[2].clone()];
+        assert_eq!(set.stream_ids(), others);
+        assert!(recoveries.keys().eq(&others));
+        assert!(damaged.keys().eq([&ids[1]]));
+        assert!(matches!(damaged[&ids[1]], StorageError::Segment(_)));
+        assert!(matches!(open_all(), Some(StorageError::Segment(_))));
+
+        // Nobody knows what is in this one without the key.
+        let header = SegmentHeader {
+            segment_id: 0,
+            base_seq: Seq::new(0),
+            base_offset: Offset::ZERO,
+            created_unix_ms: 0,
+            flags: 0,
+        };
+        set_header("c", &header.encode_encrypted(1, 7));
+        let error = open_shard().err();
+        let needs_key = matches!(error, Some(StorageError::EncryptedSegmentNoKey { .. }));
+        assert!(needs_key, "{error:?}");
     }
 
     /// THE HEADLINE TEST — resilience isolation: corrupting a named stream's segment recovers THAT
@@ -1876,7 +1946,7 @@ mod tests {
             let mut recovered_named_records = 0usize;
 
             for idx in 0..k {
-                let (shard, recoveries) = StreamSet::open_with_at_rest_for_shard(
+                let ((shard, recoveries), _) = StreamSet::open_with_at_rest_for_shard(
                     &fs,
                     ManualClock::new(),
                     cfg(),
@@ -1941,7 +2011,7 @@ mod tests {
         }
 
         // (e) BYTE-FOR-BYTE at K = 1: the single shard's set equals the unsharded open exactly.
-        let (single_shard, _) = StreamSet::open_with_at_rest_for_shard(
+        let ((single_shard, _), _) = StreamSet::open_with_at_rest_for_shard(
             &fs,
             ManualClock::new(),
             cfg(),

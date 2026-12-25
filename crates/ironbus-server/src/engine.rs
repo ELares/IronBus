@@ -748,6 +748,14 @@ pub enum EngineError {
         /// The cap that was reached.
         max: usize,
     },
+    /// A named stream is not available because its own files, or those of one of its partitions, are damaged.
+    /// The other streams are. It stays like this until the files are repaired and the broker starts again.
+    StreamUnavailable {
+        /// The name of the stream.
+        name: String,
+        /// What is wrong with its files.
+        reason: String,
+    },
     /// A stream was declared that exists already, but with another number of partitions, or with partitions
     /// instead of priority lanes. That never changes, because the messages of a key would move to another
     /// partition.
@@ -984,6 +992,10 @@ impl core::fmt::Display for EngineError {
             EngineError::TooManyStreams { max } => {
                 write!(f, "named-stream limit {max} reached")
             }
+            EngineError::StreamUnavailable { name, reason } => write!(
+                f,
+                "stream {name:?} is not available, because its files are damaged: {reason}"
+            ),
             EngineError::StreamExists {
                 name,
                 partitions,
@@ -2946,12 +2958,15 @@ fn recover_named_groups<F: Filesystem>(
 /// never a phantom offset past the head. A group with an attempts file but no cursor file (a poison in
 /// flight but never committed) is still discovered so its rising attempt count is not lost.
 ///
+/// A stream whose files turn out to be damaged here is closed and goes to `unavailable`.
+///
 /// # Errors
 /// Propagates a storage error from listing a stream's subdir or opening/reading a cursor checkpoint.
 fn recover_named_stream_groups<F: Filesystem, C: Clock>(
-    streams: &StreamSet<F, C>,
+    streams: &mut StreamSet<F, C>,
     lease: LeaseConfig,
     opened_at: u64,
+    unavailable: &mut UnavailableStreams,
 ) -> Result<BTreeMap<StreamId, NamedStream>, EngineError> {
     let mut out = BTreeMap::new();
     for id in streams.stream_ids() {
@@ -2961,7 +2976,11 @@ fn recover_named_stream_groups<F: Filesystem, C: Clock>(
         let Some(log) = streams.get(&id) else {
             continue;
         };
-        let ns = recover_one_named_stream(log, lease, opened_at)?;
+        let recovered = recover_one_named_stream(log, lease, opened_at);
+        let Some(ns) = without_damaged(&id, recovered, unavailable)? else {
+            streams.close(&id);
+            continue;
+        };
         // A stream only ever produced-to (no cursor/attempts files) recovers an EMPTY `NamedStream`; it
         // stays absent from the map (lazy-on-first-consume) exactly as before.
         if !ns.groups.is_empty() {
@@ -2969,6 +2988,33 @@ fn recover_named_stream_groups<F: Filesystem, C: Clock>(
         }
     }
     Ok(out)
+}
+
+/// The named streams that are not available ([`EngineError::StreamUnavailable`]), and what is wrong with each.
+type UnavailableStreams = BTreeMap<String, String>;
+
+/// Leaves out the stream `id` if its own files are damaged, so that the others can be served. Every other error
+/// stays one.
+fn without_damaged<T>(
+    id: &StreamId,
+    recovered: Result<T, EngineError>,
+    unavailable: &mut UnavailableStreams,
+) -> Result<Option<T>, EngineError> {
+    match recovered {
+        Ok(value) => Ok(Some(value)),
+        Err(EngineError::Storage(e)) if e.is_damage() => {
+            let reason = e.to_string();
+            tracing::error!(
+                stream = id.name(),
+                reason,
+                "a stream is not available, because its files are damaged; stop the broker and run \
+                 `ironbus verify` to see what can be done"
+            );
+            unavailable.insert(id.name().to_string(), reason);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Recovers ONE named stream's durable per-group consumer state (committed cursor #681 + in-flight
@@ -3117,26 +3163,27 @@ type PartitionedRecovery<F, C> = (
     Vec<PartitionRecovery>,
 );
 
-/// Reopens every PARTITIONED stream (#693) under `pstreams/<hex(name)>/`, and resumes each partition's
-/// per-group consumer cursor from its own sub-log subdir — the partitioned twin of
-/// [`recover_named_stream_groups`]. For each `pstreams/` child whose name is a canonical hex-encoded
-/// stream name, the partition count `P` is DERIVED from the names of the materialized `p-<08x>/` subdirs
-/// ([`partition_count_in`]), and the [`PartitionedStream`] is reopened with that `P` so its
-/// `P` sub-logs each recover independently over their own durable bytes. Each partition's cursor is
-/// resumed via [`recover_one_named_stream`] on that partition's [`Log`], so a partition-addressed
-/// consumer resumes at its committed offset after a restart instead of redelivering the partition.
+/// Reopens every PARTITIONED stream (#693) under `pstreams/<hex(name)>/`, or every PRIORITY-LANE stream
+/// (#553) under `prstreams/<hex(name)>/`, whichever `subdir` names: a lane is a partition, only the
+/// delivery order differs, and the directory tells the two kinds apart. It resumes each partition's
+/// per-group consumer cursor from its own sub-log subdir, so a consumer resumes at its committed offset
+/// after a restart instead of redelivering the partition. This is the partitioned twin of
+/// [`recover_named_stream_groups`].
 ///
-/// A foreign/non-canonical child directory is skipped; a data dir with no `pstreams/` subtree returns
-/// two empty maps (and no recovery summaries) and never materializes it (the non-partitioned image is
-/// unchanged).
+/// A foreign/non-canonical child directory is skipped; a data dir without `subdir` returns empty maps (and
+/// no recovery summaries) and never materializes it (the non-partitioned image is unchanged). A stream with
+/// a damaged partition goes to `unavailable` as a whole: which partition a message is in depends on its key,
+/// so without one of them the stream has holes that nobody would notice.
 ///
 /// # Errors
-/// Propagates a storage error from enumerating `pstreams/`, opening/recovering a partition's log, or
+/// Propagates a storage error from enumerating `subdir`, opening/recovering a partition's log, or
 /// reading a partition's checkpoint files.
 fn recover_partitioned_streams<F, C>(
     root_log: &Log<F, C>,
+    subdir: &str,
     lease: LeaseConfig,
     opened_at: u64,
+    unavailable: &mut UnavailableStreams,
 ) -> Result<PartitionedRecovery<F, C>, EngineError>
 where
     F: Filesystem + Clone,
@@ -3146,11 +3193,10 @@ where
     let mut consumers = BTreeMap::new();
     let mut recoveries = Vec::new();
     let root = root_log.filesystem();
-    if !root.subdir_exists(PARTITIONED_STREAMS_SUBDIR)? {
+    if !root.subdir_exists(subdir)? {
         return Ok((partitioned, consumers, recoveries));
     }
-    let pfs = root.subdir(PARTITIONED_STREAMS_SUBDIR)?;
-    let config = root_log.config();
+    let pfs = root.subdir(subdir)?;
     for dir in pfs.list_subdirs()? {
         let Some(name) = parse_stream_subdir_name(&dir) else {
             continue;
@@ -3158,108 +3204,57 @@ where
         let Ok(id) = StreamId::named(&name) else {
             continue;
         };
-        let stream_root = pfs.subdir(&dir)?;
-        let Some(pc) = partition_count_in(&stream_root)? else {
+        let recovered = recover_partitions(&pfs.subdir(&dir)?, root_log, lease, opened_at);
+        let Some(Some((stream, groups, partition_recoveries))) =
+            without_damaged(&id, recovered, unavailable)?
+        else {
             continue;
         };
         // The per-partition recovery summaries are COLLECTED (not discarded, #575/#1130) so `open`
         // can fold every partition sub-log's torn-tail / corruption loss events into the
         // recovery-event counters — a partition's crash damage must be as visible as the root log's.
-        let (ps, partition_recoveries) =
-            PartitionedStream::open(&stream_root, root_log.clock_clone(), config, pc)
-                .map_err(EngineError::Storage)?;
         recoveries.extend(partition_recoveries);
-        // Resume each partition's per-group consumer cursor from its own sub-log subdir.
-        for i in 0..pc.get() {
-            let idx = PartitionIndex::new(i);
-            if let Some(plog) = ps.partition(idx) {
-                let ns = recover_one_named_stream(plog, lease, opened_at)?;
-                if !ns.groups.is_empty() || !ns.group_last_checkpointed.is_empty() {
-                    consumers.insert((id.clone(), i), ns);
-                }
-            }
-        }
-        partitioned.insert(id, ps);
+        consumers.extend(groups.into_iter().map(|(i, ns)| ((id.clone(), i), ns)));
+        partitioned.insert(id, stream);
     }
     Ok((partitioned, consumers, recoveries))
 }
 
-/// The recovered PRIORITY-LANE stream state (#553): the reopened priority-mode [`PartitionedStream`]s
-/// (keyed by [`StreamId`], to be merged into [`Engine::partitioned`]), each lane's resumed per-group
-/// consumer state (keyed `(stream, lane index)`, merged into [`Engine::partition_consumers`]), the SET
-/// of priority-mode stream names ([`Engine::priority_streams`]), and every lane sub-log's INDEPENDENT
-/// recovery summary. Named so the tuple does not trip `type_complexity`.
-type PriorityRecovery<F, C> = (
-    BTreeMap<StreamId, PartitionedStream<F, C>>,
-    BTreeMap<(StreamId, u32), NamedStream>,
-    std::collections::BTreeSet<StreamId>,
+/// One stream with its partitions, the consumers of each partition by its index, and what the recovery of each
+/// partition did.
+type RecoveredPartitions<F, C> = (
+    PartitionedStream<F, C>,
+    Vec<(u32, NamedStream)>,
     Vec<PartitionRecovery>,
 );
 
-/// Reopens every PRIORITY-LANE stream (#553) under `prstreams/<hex(name)>/`, the priority-mode twin of
-/// [`recover_partitioned_streams`]. It is byte-for-byte the same machinery — reopen the `P` lane
-/// sub-logs (with `P` derived from the names of the materialized `p-<08x>/` lane subdirs) as a
-/// [`PartitionedStream`], and resume each lane's per-group consumer cursor from its own lane subdir —
-/// except that it reads the SEPARATE `prstreams/` subtree, so a stream found here is KNOWN to be
-/// priority-mode (the mode is encoded in the path, needing no marker file), and it collects the set of
-/// recovered names so the engine can re-mark them in [`Engine::priority_streams`]. The recovered maps
-/// are MERGED into the same `partitioned` / `partition_consumers` the partitioned recovery populates
-/// (the two modes share the storage/consumer machinery but live in disjoint subtrees, so their keys
-/// never collide). A data dir with no `prstreams/` subtree returns empty state and never materializes
-/// it (the non-priority image is unchanged).
-///
-/// # Errors
-/// Propagates a storage error from enumerating `prstreams/`, opening/recovering a lane's log, or
-/// reading a lane's checkpoint files.
-fn recover_priority_streams<F, C>(
+/// Opens the stream in the directory `dir` with as many partitions as it has ([`partition_count_in`]), or
+/// returns `None` if it has none yet.
+fn recover_partitions<F, C>(
+    dir: &F,
     root_log: &Log<F, C>,
     lease: LeaseConfig,
     opened_at: u64,
-) -> Result<PriorityRecovery<F, C>, EngineError>
+) -> Result<Option<RecoveredPartitions<F, C>>, EngineError>
 where
     F: Filesystem + Clone,
     C: Clock + Clone,
 {
-    let mut partitioned = BTreeMap::new();
-    let mut consumers = BTreeMap::new();
-    let mut priority = std::collections::BTreeSet::new();
-    let mut recoveries = Vec::new();
-    let root = root_log.filesystem();
-    if !root.subdir_exists(PRIORITY_STREAMS_SUBDIR)? {
-        return Ok((partitioned, consumers, priority, recoveries));
-    }
-    let pfs = root.subdir(PRIORITY_STREAMS_SUBDIR)?;
-    let config = root_log.config();
-    for dir in pfs.list_subdirs()? {
-        let Some(name) = parse_stream_subdir_name(&dir) else {
-            continue;
-        };
-        let Ok(id) = StreamId::named(&name) else {
-            continue;
-        };
-        let stream_root = pfs.subdir(&dir)?;
-        let Some(pc) = partition_count_in(&stream_root)? else {
-            continue;
-        };
-        let (ps, lane_recoveries) =
-            PartitionedStream::open(&stream_root, root_log.clock_clone(), config, pc)
-                .map_err(EngineError::Storage)?;
-        recoveries.extend(lane_recoveries);
-        // Resume each lane's per-group consumer cursor from its own lane subdir (identical to a
-        // partition's cursor resume — a lane IS a partition sub-log, only the delivery order differs).
-        for i in 0..pc.get() {
-            let idx = PartitionIndex::new(i);
-            if let Some(plog) = ps.partition(idx) {
-                let ns = recover_one_named_stream(plog, lease, opened_at)?;
-                if !ns.groups.is_empty() || !ns.group_last_checkpointed.is_empty() {
-                    consumers.insert((id.clone(), i), ns);
-                }
+    let Some(count) = partition_count_in(dir)? else {
+        return Ok(None);
+    };
+    let (stream, recoveries) =
+        PartitionedStream::open(dir, root_log.clock_clone(), root_log.config(), count)?;
+    let mut consumers = Vec::new();
+    for i in 0..count.get() {
+        if let Some(log) = stream.partition(PartitionIndex::new(i)) {
+            let ns = recover_one_named_stream(log, lease, opened_at)?;
+            if !ns.groups.is_empty() || !ns.group_last_checkpointed.is_empty() {
+                consumers.push((i, ns));
             }
         }
-        priority.insert(id.clone());
-        partitioned.insert(id, ps);
     }
-    Ok((partitioned, consumers, priority, recoveries))
+    Ok(Some((stream, consumers, recoveries)))
 }
 
 /// The bit shift separating the LANE (top 8 bits) from the lane OFFSET (low 56 bits) in a composite
@@ -4267,6 +4262,9 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// recognized as KNOWN (reopen it) rather than UNKNOWN (reject it). Seeded at open from every
     /// recovered named stream and bounded by `max_streams`. The default stream `""` is never a member.
     known_named_streams: std::collections::BTreeSet<StreamId>,
+    /// The streams that exist, but cannot be used because their own files are damaged. None of them is in
+    /// [`Engine::known_named_streams`] or [`Engine::partitioned`].
+    unavailable: UnavailableStreams,
     /// The idle window in NANOSECONDS after which a fully-caught-up, lease-free NAMED group is
     /// evicted from memory (#277): the configured `group_idle_evict_ms` converted to nanoseconds at
     /// open (the clock seam is in nanoseconds). `0` means DISABLED (never evict). The sweep
@@ -4833,7 +4831,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // summaries in the default mode (empty in shared mode, where no named per-stream log
         // exists), the shared WAL's single summary in shared mode. Both feed the recovery-event
         // counter accumulation below, so NO recovery path's loss is invisible to the metrics.
-        let (log, streams, mut shared_wal, stream_recoveries, shared_recovery) =
+        //
+        // A named stream whose own files are damaged does not keep the others from being served: it goes
+        // to `unavailable`, here and in every step below. Damage in the root log, which holds the default
+        // stream and the settings of the broker, still ends the start.
+        let mut unavailable = UnavailableStreams::new();
+        let (log, mut streams, mut shared_wal, stream_recoveries, shared_recovery) =
             if config.storage_mode == StorageMode::SharedWal {
                 let (log, streams, wal, recovery) =
                     Self::open_log_and_shared_wal(fs, clock, config.log)?;
@@ -4843,7 +4846,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 // branch above never uses it, and encryption + shared-WAL was already refused, so this
                 // branch owns it outright.
                 let (log, streams, recoveries) =
-                    Self::open_log_and_streams(fs, clock, config.log, at_rest)?;
+                    Self::open_log_and_streams(fs, clock, config.log, at_rest, &mut unavailable)?;
                 (log, streams, None, recoveries, None)
             };
 
@@ -4946,14 +4949,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // set (wal-scanned streams ∪ `streams/<hex>/` metadata dirs) and declares every known
         // stream into the wal, so a declared-but-never-produced or fully-reaped stream still exists
         // after a restart.
-        let (named_streams, shared_known) = match shared_wal.as_mut() {
+        let (mut named_streams, shared_known) = match shared_wal.as_mut() {
             Some(wal) => {
                 let (map, known) =
                     recover_shared_stream_groups(log.filesystem(), wal, config.lease, opened_at)?;
                 (map, Some(known))
             }
             None => (
-                recover_named_stream_groups(&streams, config.lease, opened_at)?,
+                recover_named_stream_groups(
+                    &mut streams,
+                    config.lease,
+                    opened_at,
+                    &mut unavailable,
+                )?,
                 None,
             ),
         };
@@ -5016,66 +5024,27 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // sink, and its record must be reopened so the depth metric and the idempotency set are
         // correct. A stream that never dead-lettered has no sink subdirs and its slots stay unopened
         // (lazy), so a no-poison deployment never materializes one.
+        // The sinks are in the stream's own `streams/<hex(name)>/` directory in both storage modes, also if
+        // its LOG is in the shared WAL (#597).
         let mut named_dlq: BTreeMap<StreamId, Vec<Option<DlqSink<F, C>>>> = BTreeMap::new();
-        if let Some(known) = &shared_known {
-            // SHARED-WAL mode (#597): a named stream's DLQ sinks still live in its OWN
-            // `streams/<hex(name)>/` metadata subdir (the #1110 layout, unchanged) even though
-            // its LOG is shared — resolve them there instead of via a per-stream log.
-            for id in known {
-                let meta = log
-                    .filesystem()
-                    .subdir(STREAMS_SUBDIR)?
-                    .subdir(&stream_subdir_name(id.name()))?;
-                let mut slots: Vec<Option<DlqSink<F, C>>> = Vec::new();
-                let mut any = false;
-                for subdir in &dead_letter_targets {
-                    if meta.subdir_exists(subdir).unwrap_or(false) {
-                        slots.push(Some(DlqSink::open_at(
-                            &meta,
-                            subdir,
-                            log.clock_clone(),
-                            dlq_config,
-                        )?));
-                        any = true;
-                    } else {
-                        slots.push(None);
-                    }
+        let named_ids: Vec<StreamId> = match &shared_known {
+            Some(known) => known.iter().cloned().collect(),
+            None => streams.stream_ids(),
+        };
+        for id in named_ids.into_iter().filter(|id| !id.is_default()) {
+            let dir = log.filesystem().subdir(STREAMS_SUBDIR)?;
+            let dir = dir.subdir(&stream_subdir_name(id.name()))?;
+            let sinks = Self::open_named_dlq(&dir, &log, &dead_letter_targets, dlq_config);
+            if let Some(sinks) = without_damaged(&id, sinks, &mut unavailable)? {
+                if sinks.iter().any(Option::is_some) {
+                    named_dlq.insert(id, sinks);
                 }
-                if any {
-                    named_dlq.insert(id.clone(), slots);
-                }
+            } else if shared_known.is_none() {
+                streams.close(&id);
+                named_streams.remove(&id);
             }
-        } else {
-            for id in streams.stream_ids() {
-                if id.is_default() {
-                    continue;
-                }
-                let Some(stream_log) = streams.get(&id) else {
-                    continue;
-                };
-                let mut slots: Vec<Option<DlqSink<F, C>>> = Vec::new();
-                let mut any = false;
-                for subdir in &dead_letter_targets {
-                    if stream_log
-                        .filesystem()
-                        .subdir_exists(subdir)
-                        .unwrap_or(false)
-                    {
-                        slots.push(Some(DlqSink::open_at(
-                            stream_log.filesystem(),
-                            subdir,
-                            stream_log.clock_clone(),
-                            dlq_config,
-                        )?));
-                        any = true;
-                    } else {
-                        slots.push(None);
-                    }
-                }
-                if any {
-                    named_dlq.insert(id, slots);
-                }
-            }
+            // In the shared WAL the consumers of the stream stay, because the retention deletes what no
+            // consumer still needs, and they go on reading once the stream is available again.
         }
 
         // Recover each PARTITIONED stream (#693) from its `pstreams/<hex(name)>/` subtree: reopen its
@@ -5100,15 +5069,28 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
         }
         let (mut partitioned, mut partition_consumers, mut partition_recoveries) =
-            recover_partitioned_streams(&log, config.lease, opened_at)?;
+            recover_partitioned_streams(
+                &log,
+                PARTITIONED_STREAMS_SUBDIR,
+                config.lease,
+                opened_at,
+                &mut unavailable,
+            )?;
         // Recover each PRIORITY-LANE stream (#553) from its SEPARATE `prstreams/<hex(name)>/` subtree,
         // marking the recovered names as priority-mode and MERGING its lanes into the SAME `partitioned`
         // / `partition_consumers` maps (the two modes share the storage/consumer machinery but live in
         // disjoint subtrees, so keys never collide). The lane sub-log loss reports fold into the same
         // recovery-event accounting below. A deployment that never used priorities has no `prstreams/`
         // subtree, so this is a no-op and the on-disk image is byte-for-byte unchanged.
-        let (priority_partitioned, priority_consumers, priority_streams, priority_recoveries) =
-            recover_priority_streams(&log, config.lease, opened_at)?;
+        let (priority_partitioned, priority_consumers, priority_recoveries) =
+            recover_partitioned_streams(
+                &log,
+                PRIORITY_STREAMS_SUBDIR,
+                config.lease,
+                opened_at,
+                &mut unavailable,
+            )?;
+        let priority_streams = priority_partitioned.keys().cloned().collect();
         partitioned.extend(priority_partitioned);
         partition_consumers.extend(priority_consumers);
         partition_recoveries.extend(priority_recoveries);
@@ -5198,7 +5180,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let known_named_streams: std::collections::BTreeSet<StreamId> = match shared_known {
             // Shared mode (#597): existence is the wal-scanned ∪ metadata-dir union recovered above
             // (a shared stream has no per-stream log for `stream_ids` to report).
-            Some(known) => known,
+            Some(known) => known
+                .into_iter()
+                .filter(|id| !unavailable.contains_key(id.name()))
+                .collect(),
             None => streams
                 .stream_ids()
                 .into_iter()
@@ -5306,6 +5291,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // the least-recently-used ones down to it (their state is already durable on disk).
             max_open_streams: config.max_open_streams,
             known_named_streams,
+            unavailable,
             // The idle-eviction window (#277), converted from milliseconds to the clock seam's
             // nanoseconds and saturated rather than overflowed. `0` (disabled) stays 0, so the
             // sweep is a no-op unless an operator opts in.
@@ -5485,6 +5471,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// turns out NOT to be inert — the second `Log::open` also trims the root active segment's
     /// preallocated tail — so the removal needs its own PR that preserves that on-disk shape, #681.)
     ///
+    /// A named stream whose own files are damaged goes to `unavailable`.
+    ///
     /// # Errors
     /// Propagates a storage error from either open (including the fail-closed layout-version check).
     fn open_log_and_streams(
@@ -5492,6 +5480,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         clock: C,
         config: LogConfig,
         at_rest: AtRestCrypto,
+        unavailable: &mut UnavailableStreams,
     ) -> Result<LogAndStreams<F, C>, EngineError>
     where
         F: Clone,
@@ -5515,7 +5504,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // The K > 1 flip that gives each shard a real `shard_of`-derived predicate (and has the LEAN
         // shards skip the root log + the global producer-seq/counters/bindings/txn checkpoints so the
         // coordinator opens them ONCE) is C6/C8 and is NOT done here.
-        let (streams, stream_recoveries) = StreamSet::open_with_at_rest_for_shard(
+        let ((streams, stream_recoveries), damaged) = StreamSet::open_with_at_rest_for_shard(
             &fs_for_streams,
             clock,
             config,
@@ -5523,6 +5512,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             |_name| true,
         )
         .map_err(EngineError::Storage)?;
+        for (id, e) in damaged {
+            without_damaged(&id, Err::<(), _>(e.into()), unavailable)?;
+        }
         Ok((log, streams, stream_recoveries))
     }
 
@@ -5762,6 +5754,27 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// data directory never materializes the sink subdirectory.
     fn dlq_dir_exists(log: &Log<F, C>, subdir: &str) -> bool {
         log.filesystem().subdir_exists(subdir).unwrap_or(false)
+    }
+
+    /// Opens the dead-letter sinks that a prior run has created in the directory `dir` of a named stream, one
+    /// slot for each of the `targets`.
+    fn open_named_dlq(
+        dir: &F,
+        root_log: &Log<F, C>,
+        targets: &[String],
+        config: LogConfig,
+    ) -> Result<Vec<Option<DlqSink<F, C>>>, EngineError> {
+        let mut sinks = Vec::new();
+        for subdir in targets {
+            let is_there = dir.subdir_exists(subdir).unwrap_or(false);
+            sinks.push(if is_there {
+                let clock = root_log.clock_clone();
+                Some(DlqSink::open_at(dir, subdir, clock, config)?)
+            } else {
+                None
+            });
+        }
+        Ok(sinks)
     }
 
     /// Whether the transactional half-message store's `txn/` subdirectory already exists, so a prior
@@ -7115,6 +7128,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
         };
         let id = StreamId::named(stream)?;
+        self.check_available(stream)?;
         // #553: a PRIORITY-mode stream routes the produce to the LANE of its priority (higher =
         // delivered first), NOT by key hash. Checked BEFORE the key-partition branch because a priority
         // stream lives in the SAME `partitioned` map (so the next branch would otherwise key-route it),
@@ -7438,13 +7452,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Whether the stream `id` exists already with `count` partitions, or priority lanes if `is_priority`.
     ///
     /// # Errors
-    /// [`EngineError::StreamExists`] if it exists, but not like that.
+    /// [`EngineError::StreamExists`] if it exists, but not like that, and [`EngineError::StreamUnavailable`] if
+    /// nobody can tell, because its files are damaged.
     fn is_declared(
         &self,
         id: &StreamId,
         count: PartitionCount,
         is_priority: bool,
     ) -> Result<bool, EngineError> {
+        self.check_available(id.name())?;
         let existing = self.partitioned.get(id).map(PartitionedStream::count);
         let has_lanes = self.priority_streams.contains(id);
         if existing == Some(count) && has_lanes == is_priority {
@@ -7644,6 +7660,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         now: u64,
     ) -> Result<Poll, EngineError> {
         let id = StreamId::named(stream)?;
+        self.check_available(stream)?;
         let idx = PartitionIndex::new(partition);
         // Resolve the partition's durable head, rejecting an unknown stream or out-of-range partition.
         let flushed = match self.partitioned.get(&id) {
@@ -8253,6 +8270,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         now: u64,
     ) -> Result<Poll, EngineError> {
         let id = StreamId::named(stream)?;
+        self.check_available(stream)?;
         // Resolve the lane count, rejecting a stream that is not priority-mode (a key-partitioned or
         // single stream is consumed through its own path, never here).
         let count = match self.partitioned.get(&id) {
@@ -8456,6 +8474,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         message: &Append<'_>,
         listener_group: &[u8],
     ) -> Result<(), EngineError> {
+        // The commit could not deliver the message.
+        self.check_available(stream)?;
         let now = self.log.now_monotonic();
         // The optional exact byte budget (#958), read before the store borrow so the gate below is a
         // plain local compare.
@@ -9105,6 +9125,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(false);
         }
         let id = StreamId::named(stream)?;
+        self.check_available(stream)?;
         // It exists, only not in a single log. It must not get a second one that nobody writes to.
         if self.partitioned.contains_key(&id) {
             return Ok(false);
@@ -9142,7 +9163,30 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // OR a declared PRIORITY-lane stream (#553, which also lives in `partitioned`): the namespaces
         // are disjoint, but all are client-reachable and must report existence (e.g. a `SubTo` /
         // `StreamInfo` on a partitioned or priority stream).
-        self.known_named_streams.contains(&id) || self.partitioned.contains_key(&id)
+        self.known_named_streams.contains(&id)
+            || self.partitioned.contains_key(&id)
+            || self.unavailable.contains_key(stream)
+    }
+
+    /// The number of streams that are not available because their own files are damaged.
+    #[must_use]
+    pub fn unavailable_streams(&self) -> usize {
+        self.unavailable.len()
+    }
+
+    /// Refuses a stream that is not available because its own files are damaged. Each way to use a named stream
+    /// has to come past here, or it would find no such stream and create an empty one in its place.
+    ///
+    /// # Errors
+    /// [`EngineError::StreamUnavailable`] for such a stream.
+    pub fn check_available(&self, stream: &str) -> Result<(), EngineError> {
+        let Some(reason) = self.unavailable.get(stream) else {
+            return Ok(());
+        };
+        Err(EngineError::StreamUnavailable {
+            name: stream.to_string(),
+            reason: reason.clone(),
+        })
     }
 
     /// Whether the named stream `stream`'s log is currently OPEN (fd-resident) rather than evicted by
@@ -10170,7 +10214,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         let partitions = self.partitioned.values().map(|s| s.count().get() as usize);
         let used = self.known_named_streams.len() + partitions.sum::<usize>();
-        self.max_streams.saturating_sub(used)
+        self.max_streams
+            .saturating_sub(used + self.unavailable.len())
     }
 
     // ===================================================================================
@@ -10206,6 +10251,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             !id.is_default(),
             "the default stream is never routed through the LRU"
         );
+        self.check_available(id.name())?;
         // SHARED-WAL mode (#597): a named stream is an index slot + a metadata dir, never an fd, so
         // the hot-set LRU does not apply and "open" reduces to "declared".
         if self.shared_wal.is_some() {
@@ -10223,19 +10269,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let known = self.known_named_streams.contains(id);
         // Make room BEFORE opening: evict the LRU until opening one more stays within the cap.
         self.evict_to_open_cap()?;
-        // Open (first open) or REOPEN (recovering the durable log from disk) the stream's `Log`.
-        self.streams.declare(id).map_err(EngineError::Storage)?;
-        // Rebuild the per-stream consumer state: recover the durable cursors/attempts for a reopened
-        // KNOWN stream (resume exactly where it left off), or a fresh empty `NamedStream` for a new one.
-        let ns = if known {
-            let now = self.log.now_monotonic();
-            let log = self
-                .streams
-                .get(id)
-                .ok_or(EngineError::MissingRecord { offset: 0 })?;
-            recover_one_named_stream(log, self.lease_config, now)?
-        } else {
-            NamedStream::new()
+        let opened = self.open_named_stream(id, known);
+        let Some(ns) = without_damaged(id, opened, &mut self.unavailable)? else {
+            // It is not tried again before the next start: every request would read the whole log again,
+            // and all other streams would have to wait for that.
+            self.known_named_streams.remove(id);
+            return self.check_available(id.name()).map(|()| known);
         };
         self.named_streams.insert(id.clone(), ns);
         self.known_named_streams.insert(id.clone());
@@ -10253,6 +10292,32 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.reap_named_for_retention(id)?;
         }
         Ok(!known)
+    }
+
+    /// Opens (first open) or REOPENS (recovering the durable log from disk) the `Log` of the stream `id`, and
+    /// rebuilds the per-stream consumer state: the durable cursors/attempts of a reopened `known` stream
+    /// (resume exactly where it left off), or a fresh empty `NamedStream` for a new one. After an error the
+    /// stream is closed.
+    fn open_named_stream(
+        &mut self,
+        id: &StreamId,
+        known: bool,
+    ) -> Result<NamedStream, EngineError> {
+        self.streams.declare(id).map_err(EngineError::Storage)?;
+        if !known {
+            return Ok(NamedStream::new());
+        }
+        let now = self.log.now_monotonic();
+        let log = self
+            .streams
+            .get(id)
+            .ok_or(EngineError::MissingRecord { offset: 0 })?;
+        let recovered = recover_one_named_stream(log, self.lease_config, now);
+        if recovered.is_err() {
+            // An open stream without the positions of its consumers would deliver everything again.
+            self.streams.close(id);
+        }
+        recovered
     }
 
     /// The SHARED-WAL-mode body of [`Engine::ensure_named_stream_open`] (#597 wiring): ensures `id`
@@ -10306,6 +10371,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// # Errors
     /// Propagates a storage error from a reopen (eviction of a victim, log open, or group recovery).
     fn ensure_named_stream_resident(&mut self, id: &StreamId) -> Result<bool, EngineError> {
+        self.check_available(id.name())?;
         if !self.streams.is_open(id) && !self.known_named_streams.contains(id) {
             return Ok(false); // never declared -> UnknownStream at the call site
         }
@@ -14715,10 +14781,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 "the Tier-S streaming consume mode on a named stream (#544)",
             ));
         }
-        // The stream must be resident (its log open) before a streaming group can bind to it — a Tier-S
-        // mark on an unknown stream is a typed reject, never a silent bind to a stream that does not exist
-        // (matching the named filter / key-shared setters).
-        if self.streams.get(&id).is_none() {
+        // A Tier-S mark on an unknown stream is a typed reject, never a silent bind to a stream that does
+        // not exist. One that is only closed at the moment (#565) is opened again.
+        if !self.ensure_named_stream_resident(&id)? {
             return Err(EngineError::UnknownStream {
                 name: stream.to_string(),
             });
@@ -14880,9 +14945,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 "a per-subject filtered subscription on a named stream (#594)",
             ));
         }
-        // The stream must be resident (its log open) before a filtered group can bind to it — a filter
-        // on an unknown stream is a typed reject, never a silent bind to a stream that does not exist.
-        if self.streams.get(&id).is_none() {
+        // A filter on an unknown stream is a typed reject, never a silent bind to a stream that does not
+        // exist. One that is only closed at the moment (#565) is opened again.
+        if !self.ensure_named_stream_resident(&id)? {
             return Err(EngineError::UnknownStream {
                 name: stream.to_string(),
             });
@@ -14975,16 +15040,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return self.set_key_ordering_in(group, ordering);
         }
         let id = StreamId::named(stream)?;
-        // Mode-aware existence: a shared-mode stream (#597) has no per-stream log, but `key_shared`
-        // COMPOSES in shared mode (routing needs only the record's key, which the demux read
-        // carries), so the gate is the known-stream set there; the default mode keeps its
-        // log-resident gate byte-for-byte.
-        let resident = if self.shared_wal.is_some() {
-            self.known_named_streams.contains(&id)
-        } else {
-            self.streams.get(&id).is_some()
-        };
-        if !resident {
+        // As for a filter. `key_shared` also works with the shared WAL (#597): routing needs only the
+        // record's key, which the demux read carries.
+        if !self.ensure_named_stream_resident(&id)? {
             return Err(EngineError::UnknownStream {
                 name: stream.to_string(),
             });
@@ -17260,7 +17318,7 @@ mod tests {
             let mut seen: std::collections::BTreeSet<StreamId> = std::collections::BTreeSet::new();
             let mut recovered = 0usize;
             for idx in 0..k {
-                let (shard, recoveries) = StreamSet::open_with_at_rest_for_shard(
+                let ((shard, recoveries), _) = StreamSet::open_with_at_rest_for_shard(
                     &fs,
                     ManualClock::new(),
                     cfg,
@@ -17527,6 +17585,55 @@ mod tests {
             Poll::Truncated { .. } | Poll::Message(_) => {}
             other => panic!("expected Truncated or a surviving message, got {other:?}"),
         }
+    }
+
+    /// The shared WAL deletes messages that no consumer still needs. The consumers of a stream that is not
+    /// available need theirs, because they go on once it is repaired.
+    #[test]
+    fn shared_mode_keeps_the_unread_messages_of_an_unavailable_stream() {
+        let fs = InMemoryFs::new();
+        let open = || {
+            let mut cfg = shared_config(10, 1);
+            cfg.log = LogConfig::new(256).unwrap(); // small segments, so that there are some to delete
+            cfg.max_messages = 4;
+            cfg.max_streams = 3;
+            Engine::open(fs.clone(), ManualClock::new(), cfg).unwrap()
+        };
+        let mut e = open();
+        for payload in [b"poison", b"unread"] {
+            produce_named(&mut e, "orders", payload);
+        }
+        message(e.poll_in_stream("orders", "g", 0).unwrap());
+        let parked = e.poll_in_stream("orders", "g", 40).unwrap();
+        assert!(matches!(parked, Poll::Parked { .. }), "{parked:?}");
+        e.checkpoint_all_groups().unwrap();
+        drop(e);
+
+        let stream = stream_subdir_name("orders");
+        let dead_letters = [STREAMS_SUBDIR, &stream, DLQ_SUBDIR]
+            .iter()
+            .fold(fs.clone(), |dir, name| dir.subdir(name).unwrap());
+        let first = ironbus_storage::naming::segment_file_name(0);
+        let header = dead_letters.open(&first).unwrap();
+        let mut magic = [0; 4];
+        header.read_exact_at(&mut magic, 0).unwrap();
+        header.write_all_at(b"????", 0).unwrap();
+
+        let mut e = open();
+        assert_eq!(e.unavailable_streams(), 1);
+        for i in 0..40 {
+            produce_named(&mut e, "others", &[i]);
+        }
+        assert_eq!(e.counters().segments_reaped, 0);
+        e.declare_stream("third").unwrap();
+        assert!(e.declare_stream("fourth").is_err());
+        e.checkpoint_all_groups().unwrap();
+        drop(e);
+
+        header.write_all_at(&magic, 0).unwrap();
+        let mut e = open();
+        let unread = message(e.poll_in_stream("orders", "g", 0).unwrap());
+        assert_eq!(unread.record.payload.as_ref(), b"unread");
     }
 
     #[test]
@@ -24715,6 +24822,32 @@ mod tests {
             0,
             "a caught-up consumer is never truncated across evict/reopen"
         );
+    }
+
+    /// A stream that is closed to stay within the limit exists (#565), so its groups can be set up like all others.
+    #[test]
+    fn a_group_of_a_closed_stream_can_be_set_up() {
+        type SetUp = fn(&mut Engine<InMemoryFs, ManualClock>, &str) -> Result<(), EngineError>;
+        let mut cfg = config(64, 5);
+        cfg.max_open_streams = 1;
+        let mut e = open(cfg);
+        produce_named(&mut e, "A", b"1");
+        let ways: [SetUp; 3] = [
+            |e, stream| e.set_streaming_in_stream(stream, "streaming", true),
+            |e, stream| e.set_subject_filter_in_stream(stream, "filtered", Some("a.*")),
+            |e, stream| e.set_key_ordering_in_stream(stream, "by-key", KeyOrdering::KeyShared),
+        ];
+        for set_up in ways {
+            produce_named(&mut e, "B", b"1");
+            assert!(!e.is_named_stream_resident("A"));
+            set_up(&mut e, "A").unwrap();
+            assert!(e.is_named_stream_resident("A"));
+            let error = set_up(&mut e, "C").unwrap_err();
+            assert!(
+                matches!(error, EngineError::UnknownStream { .. }),
+                "{error}"
+            );
+        }
     }
 
     #[test]

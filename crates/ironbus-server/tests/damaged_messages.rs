@@ -11,6 +11,7 @@ use ironbus_core::delivery::DeliveryConfig;
 use ironbus_core::keyshared::{KeyOrdering, MemberId};
 use ironbus_core::lease::{LeaseConfig, LeaseToken};
 use ironbus_core::partition::{partition_for_key, PartitionCount};
+use ironbus_core::segment::SegmentHeader;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_server::engine::{
     AckResult, DamageGap, DiskFullPolicy, DurabilityLevel, Engine, EngineConfig, EngineError, Poll,
@@ -236,10 +237,10 @@ impl<F: Filesystem + Clone> Broker<F> {
                 engine.set_subject_filter_in(GROUP, Some("keep.*")).unwrap();
             }
             Route::Named | Route::Shared => {
-                engine.declare_stream(STREAM).unwrap();
+                engine.declare_stream(STREAM)?;
             }
             Route::NamedByKey | Route::SharedByKey => {
-                engine.declare_stream(STREAM).unwrap();
+                engine.declare_stream(STREAM)?;
                 engine
                     .set_key_ordering_in_stream(STREAM, GROUP, by_key)
                     .unwrap();
@@ -248,16 +249,16 @@ impl<F: Filesystem + Clone> Broker<F> {
                 }
             }
             Route::NamedFiltered => {
-                engine.declare_stream(STREAM).unwrap();
+                engine.declare_stream(STREAM)?;
                 engine
                     .set_subject_filter_in_stream(STREAM, GROUP, Some("keep.*"))
                     .unwrap();
             }
             Route::Partition => {
-                engine.declare_partitioned_stream(STREAM, 2).unwrap();
+                engine.declare_partitioned_stream(STREAM, 2)?;
             }
             Route::Priority => {
-                engine.declare_priority_stream(STREAM, 2).unwrap();
+                engine.declare_priority_stream(STREAM, 2)?;
             }
         }
         Ok(Broker {
@@ -491,14 +492,18 @@ fn every_message_arrives_or_is_reported_as_lost() {
     }
 }
 
-/// The broker does not start with new damage in a finished file unless it is told to give it up. In the file that
-/// it was writing to when it stopped, it always gives it up. Then it goes on where it stopped, as if the messages
-/// had gone bad while it was running.
+/// The broker does not start with new damage in a finished file unless it is told to give it up, or it starts
+/// without the stream if only that has the file. In the file that it was writing to when it stopped, it always gives
+/// it up. Then it goes on where it stopped, as if the messages had gone bad while it was running.
 #[test]
 fn a_restart_gives_up_nothing_but_the_damaged_messages() {
     let mut damaged_in = BTreeMap::new();
     for route in ROUTES {
         let is_shared = matches!(route, Route::Shared | Route::SharedByKey);
+        let is_default = matches!(
+            route,
+            Route::Default | Route::DefaultByKey | Route::DefaultFiltered
+        );
         for seed in 0..20 {
             let mut random = SplitMix64::new(seed);
             let mut broker = Broker::new(route);
@@ -546,9 +551,16 @@ fn a_restart_gives_up_nothing_but_the_damaged_messages() {
                 for setting in [refuse, accept] {
                     if setting == refuse || is_shared {
                         let error = open(setting).err();
-                        let is_damaged =
-                            matches!(error, Some(EngineError::Storage(StorageError::Damaged(_))));
-                        assert!(is_damaged, "{route:?}, seed {seed}: {error:?}");
+                        let is_right = match &error {
+                            Some(EngineError::Storage(StorageError::Damaged(_))) => {
+                                is_default || is_shared
+                            }
+                            Some(EngineError::StreamUnavailable { name, .. }) => {
+                                name == STREAM && !is_default && !is_shared
+                            }
+                            _ => false,
+                        };
+                        assert!(is_right, "{route:?}, seed {seed}: {error:?}");
                     }
                 }
                 if is_shared {
@@ -649,6 +661,205 @@ fn a_damaged_dead_letter_or_transaction_costs_nothing_but_itself() {
     }
 }
 
+/// The files with messages in `dir`, and what is in them.
+fn contents(dir: &InMemoryFs) -> Vec<Vec<u8>> {
+    let files = segments(dir);
+    files.iter().map(|(file, _)| file.snapshot()).collect()
+}
+
+/// Everything that anybody can do with a stream.
+fn use_stream(engine: &mut Engine<InMemoryFs, ManualClock>) -> Vec<(&str, Option<EngineError>)> {
+    let message = message(1, b"key", b"payload");
+    let member = MemberId::new(1);
+    let window = Offset::new(1);
+    vec![
+        ("declare", engine.declare_stream(STREAM).err()),
+        (
+            "declare partitions",
+            engine.declare_partitioned_stream(STREAM, 2).err(),
+        ),
+        (
+            "declare lanes",
+            engine.declare_priority_stream(STREAM, 2).err(),
+        ),
+        ("bind", engine.bind_subject(STREAM, "keep.*").err()),
+        ("produce", engine.produce_in_stream(STREAM, &message).err()),
+        (
+            "produce with a subject",
+            engine
+                .produce_in_stream_with_subject(STREAM, &message, b"keep.it")
+                .err(),
+        ),
+        (
+            "produce to a lane",
+            engine
+                .produce_in_stream_prioritized(STREAM, &message, 1)
+                .err(),
+        ),
+        (
+            "prepare",
+            engine.txn_prepare(b"id", STREAM, &message, b"").err(),
+        ),
+        ("poll", engine.poll_in_stream(STREAM, GROUP, 0).err()),
+        (
+            "poll by key",
+            engine.poll_in_stream_member(STREAM, GROUP, member, 0).err(),
+        ),
+        (
+            "poll a partition",
+            engine.poll_partition(STREAM, 0, GROUP, 0).err(),
+        ),
+        ("poll lanes", engine.poll_priority(STREAM, GROUP, 0).err()),
+        (
+            "read",
+            engine
+                .stream_fetch_in_stream(STREAM, GROUP, member, window, 1, None)
+                .err(),
+        ),
+        (
+            "commit",
+            engine.stream_commit_in_stream(STREAM, GROUP, window).err(),
+        ),
+        (
+            "look for a time",
+            engine
+                .stream_resolve_time_in_stream(STREAM, GROUP, Some(1), None)
+                .err(),
+        ),
+        (
+            "pause",
+            engine.pause_group_in_stream(STREAM, GROUP, 5).err(),
+        ),
+        (
+            "stream",
+            engine.set_streaming_in_stream(STREAM, GROUP, true).err(),
+        ),
+        (
+            "filter",
+            engine
+                .set_subject_filter_in_stream(STREAM, GROUP, Some("keep.*"))
+                .err(),
+        ),
+        (
+            "order by key",
+            engine
+                .set_key_ordering_in_stream(STREAM, GROUP, KeyOrdering::KeyShared)
+                .err(),
+        ),
+        (
+            "subscribe for a while",
+            engine
+                .subscribe_ephemeral_in_stream(STREAM, GROUP, member)
+                .err(),
+        ),
+    ]
+}
+
+/// Damage in the files of a named stream only concerns that stream. Whoever uses it is told why it is not there, and
+/// above all nobody creates an empty one in its place.
+#[test]
+fn a_broker_starts_without_a_stream_that_is_damaged() {
+    for (parent, log) in [
+        ("streams", ""),
+        ("streams", "dlq"),
+        ("pstreams", ""),
+        ("prstreams", ""),
+    ] {
+        let disk = InMemoryFs::new();
+        let mut config = config(StorageMode::PerStreamLogs);
+        config.delivery = DeliveryConfig::new(1, false, vec![]).unwrap();
+        let mut engine = Engine::open(disk.clone(), ManualClock::new(), config.clone()).unwrap();
+        match parent {
+            "pstreams" => engine.declare_partitioned_stream(STREAM, 2).unwrap(),
+            "prstreams" => engine.declare_priority_stream(STREAM, 2).unwrap(),
+            _ => engine.declare_stream(STREAM).unwrap(),
+        };
+        let produce = |engine: &mut Engine<_, _>, stream: &str, number| {
+            let (key, payload) = (key(number), payload(number));
+            engine.produce_in_stream(stream, &message(number, &key, &payload))
+        };
+        let in_transaction = message(40, b"key", b"in a transaction");
+        let prepared = engine.txn_prepare(b"transaction", STREAM, &in_transaction, b"");
+        prepared.unwrap();
+        for number in 0..40 {
+            produce(&mut engine, STREAM, number).unwrap();
+            produce(&mut engine, "other", 100 + number).unwrap();
+            if log == "dlq" {
+                // Nobody acks it, so instead of being delivered again it becomes a dead letter.
+                let now = 2 * number * VISIBILITY_NANOS;
+                for now in [now, now + VISIBILITY_NANOS] {
+                    engine.poll_in_stream(STREAM, GROUP, now).unwrap();
+                }
+            }
+        }
+        drop(engine);
+        let dir = disk.subdir(parent).unwrap();
+        let dir = dir.subdir("6f7264657273").unwrap();
+        let log = if log.is_empty() {
+            dir.clone()
+        } else {
+            dir.subdir(log).unwrap()
+        };
+        // Nothing is wrong with files that need a key, so the broker does not go on without them.
+        let (newest, _) = segments(&log).pop().unwrap();
+        let mut header = [0; 64];
+        newest.read_exact_at(&mut header, 0).unwrap();
+        let encrypted = SegmentHeader::decode(&header).unwrap();
+        let encrypted = encrypted.encode_encrypted(1, 7);
+        newest.write_all_at(&encrypted, 0).unwrap();
+        let error = Engine::open(disk.clone(), ManualClock::new(), config.clone()).err();
+        let needs_key = matches!(
+            error,
+            Some(EngineError::Storage(
+                StorageError::EncryptedSegmentNoKey { .. }
+            ))
+        );
+        assert!(needs_key, "{parent}: {error:?}");
+        newest.write_all_at(&header, 0).unwrap();
+
+        assert!(find(&log, &payload(4)).2, "{parent}: not finished");
+        flip(&log, &payload(4), 3, 0);
+
+        let before = contents(&dir);
+        config.max_streams = 3;
+        let mut engine = Engine::open(disk.clone(), ManualClock::new(), config.clone()).unwrap();
+        assert_eq!(engine.unavailable_streams(), 1, "{parent}");
+        assert!(engine.stream_exists(STREAM));
+        // It counts as one stream for the limit. That the limit is reached is not why it cannot be used.
+        assert_eq!(engine.named_stream_count(), 1, "{parent}");
+        engine.declare_stream("third").unwrap();
+        let error = engine.declare_stream("fourth").unwrap_err();
+        assert!(matches!(error, EngineError::TooManyStreams { max: 3 }));
+        for (what, error) in use_stream(&mut engine) {
+            let Some(EngineError::StreamUnavailable { name, reason }) = &error else {
+                panic!("{parent}, {what}: {error:?}");
+            };
+            assert_eq!(name, STREAM);
+            let is_damage = reason.starts_with("damaged records at offsets ");
+            assert!(is_damage, "{parent}, {what}: {reason}");
+        }
+        let error = engine.txn_commit(b"transaction").unwrap_err();
+        assert!(matches!(error, EngineError::StreamUnavailable { .. }));
+        assert_eq!(contents(&dir), before, "{parent}");
+        for other in ["streams", "pstreams", "prstreams"] {
+            let streams = disk.subdir(other).unwrap().list_subdirs().unwrap();
+            let is_there = streams.iter().any(|name| name == "6f7264657273");
+            assert_eq!(is_there, other == parent, "{parent}: {other}");
+        }
+        assert_eq!(produce(&mut engine, "other", 140).unwrap().get(), 40);
+        let polled = engine.poll_in_stream("other", GROUP, 0).unwrap();
+        assert!(matches!(polled, Poll::Message(_)), "{polled:?}");
+        drop(engine);
+
+        // Once the damaged message is given up, the stream is back with all others.
+        config.log.damaged_segments = DamagedSegments::Accept;
+        let mut engine = Engine::open(disk, ManualClock::new(), config).unwrap();
+        assert_eq!(engine.unavailable_streams(), 0, "{parent}");
+        engine.txn_commit(b"transaction").unwrap();
+        find(&dir, b"in a transaction");
+    }
+}
+
 /// A broker that may only keep one named stream open closes the others, and opens them again when they are used.
 /// If that is refused, the other streams go on.
 #[test]
@@ -657,6 +868,7 @@ fn a_closed_stream_with_damage_is_refused_by_itself() {
         let disk = InMemoryFs::new();
         let mut config = config(StorageMode::PerStreamLogs);
         config.max_open_streams = 1;
+        config.max_streams = 3;
         config.log.damaged_segments = setting;
         let mut engine = Engine::open(disk.clone(), ManualClock::new(), config).unwrap();
         let produce = |engine: &mut Engine<_, _>, stream: &str, number| {
@@ -677,13 +889,20 @@ fn a_closed_stream_with_damage_is_refused_by_itself() {
                 }
                 Ok(Poll::Damaged(gap)) => lost.push((gap.from.get(), gap.to.get())),
                 Ok(Poll::Idle) => {}
-                Err(EngineError::Storage(StorageError::Damaged(range))) => {
-                    assert_eq!((range.from, range.to), (8, 9));
+                Err(EngineError::StreamUnavailable { name, reason }) => {
+                    assert_eq!(name, STREAM);
+                    let what = "damaged records at offsets 8 to 8 ";
+                    assert!(reason.starts_with(what), "{reason}");
                 }
                 other => panic!("unexpected: {other:?}"),
             }
         }
-        if setting == DamagedSegments::Refuse {
+        let is_refused = setting == DamagedSegments::Refuse;
+        assert_eq!(engine.unavailable_streams(), usize::from(is_refused));
+        assert_eq!(engine.named_stream_count(), usize::from(!is_refused));
+        engine.declare_stream("third").unwrap();
+        assert!(engine.declare_stream("fourth").is_err());
+        if is_refused {
             assert_eq!((arrived, lost), (vec![], vec![]));
             assert!(produce(&mut engine, STREAM, 40).is_err());
         } else {
@@ -697,6 +916,61 @@ fn a_closed_stream_with_damage_is_refused_by_itself() {
         let polled = engine.poll_in_stream("other", GROUP, 0).unwrap();
         assert!(matches!(polled, Poll::Message(_)), "{polled:?}");
     }
+}
+
+/// Opens a closed stream again while opening the `failing`-th of its files fails. Its consumer has to go on where
+/// it was. Returns how many files were opened, and whether the stream was not.
+fn reopen_with_failure(failing: u64) -> (u64, bool) {
+    let (fs, faults) = FaultFs::new(InMemoryFs::new());
+    let mut config = config(StorageMode::PerStreamLogs);
+    config.max_open_streams = 1;
+    let mut engine = Engine::open(fs, ManualClock::new(), config).unwrap();
+    for number in 0..3 {
+        let payload = payload(number);
+        let message = message(number, b"", &payload);
+        engine.produce_in_stream(STREAM, &message).unwrap();
+    }
+    let polled = engine.poll_in_stream(STREAM, GROUP, 0).unwrap();
+    let Poll::Message(first) = polled else {
+        panic!("no message: {polled:?}");
+    };
+    engine.ack_in_stream(STREAM, GROUP, &first.token);
+    engine.declare_stream("other").unwrap();
+    assert!(!engine.is_named_stream_resident(STREAM));
+
+    let before = faults.open_count();
+    faults.fail_open_on(failing);
+    let opened = engine.declare_stream(STREAM);
+    let files = faults.open_count() - before;
+    faults.fail_open_on(0);
+    assert!(
+        matches!(
+            opened,
+            Ok(false) | Err(EngineError::Storage(StorageError::Io(_)))
+        ),
+        "{opened:?}"
+    );
+    let polled = engine.poll_in_stream(STREAM, GROUP, 0).unwrap();
+    let Poll::Message(second) = polled else {
+        panic!("no message after failure {failing}: {polled:?}");
+    };
+    assert_eq!(second.offset.get(), 1, "after failure {failing}");
+    assert_eq!(engine.unavailable_streams(), 0);
+    (files, opened.is_err())
+}
+
+/// If a closed stream cannot be opened again, for example because too many files are open, nothing is wrong with
+/// its files. The next request tries it again.
+#[test]
+fn a_closed_stream_that_fails_to_open_is_tried_again() {
+    let (files, has_failed) = reopen_with_failure(0);
+    assert!(!has_failed);
+    let failed = (1..=files).filter(|&file| reopen_with_failure(file).1);
+    let failed: Vec<u64> = failed.collect();
+    assert!(
+        failed.len() > 1,
+        "the messages and the position are in two files, but of {files} files only {failed:?} matter"
+    );
 }
 
 #[test]

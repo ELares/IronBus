@@ -118,7 +118,8 @@ not yet ratified). The knobs that hold it down on the edge:
 These are not knobs, but they bound the blast radius an operator is sizing
 around. Startup truncates a torn tail and skips damaged records in the newest
 segment. Damage in an older segment keeps the broker from starting until it is
-accepted (`--damaged-segments`, [RECOVERY.md](RECOVERY.md)). Corruption
+accepted (`--damaged-segments`, [RECOVERY.md](RECOVERY.md)). In a named stream, it
+only makes that stream unavailable. Corruption
 loss is bounded (at most one segment or 64 MiB per event, at most 1 percent of
 durable bytes per recovery) and reported as a number; exceeding either cap
 freezes the log read-only and alerts. See README and

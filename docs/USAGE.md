@@ -462,7 +462,7 @@ ironbus serve --data-dir /var/lib/ironbus --health-addr 127.0.0.1:9090
 | Endpoint | Meaning |
 |----------|---------|
 | `GET /healthz` | Liveness: `200 ok` whenever the process is up. |
-| `GET /readyz` | Readiness: `200 ready`, or `503` if the durable log writer has frozen. |
+| `GET /readyz` | Readiness: `200 ready`, or `503` if the durable log writer has frozen. It goes on with `but` if a stream is missing, because its files are damaged. |
 | `GET /metrics` | Prometheus text exposition format. |
 
 `/metrics` exposes the headline gauges and counters:

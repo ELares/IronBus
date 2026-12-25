@@ -1494,6 +1494,11 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
         None
     }
 
+    /// How many streams are not available because their files are damaged, published and read the same way.
+    fn unavailable_streams(&self) -> usize {
+        0
+    }
+
     /// Whether the append actor is still RUNNING (#922): a cheap LOCAL, non-blocking atomic read of the
     /// shared `actor_alive` flag (#949) — `true` while [`run_actor`] runs, flipped `false` by its drop
     /// guard on return OR unwind (a PANIC also clears it). The DEFAULT impl returns `true` (no actor /
@@ -1695,6 +1700,10 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
 
     fn writer_freeze_reason(&self) -> Option<String> {
         self.actor_watchdog.freeze_reason().map(str::to_string)
+    }
+
+    fn unavailable_streams(&self) -> usize {
+        self.actor_watchdog.unavailable_streams()
     }
 
     fn actor_alive(&self) -> bool {
@@ -1928,6 +1937,14 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
         self.primary().writer_freeze_reason()
     }
 
+    fn unavailable_streams(&self) -> usize {
+        // Each shard has its own streams.
+        self.shards
+            .iter()
+            .map(EngineAccess::unavailable_streams)
+            .sum()
+    }
+
     fn actor_alive(&self) -> bool {
         self.primary().actor_alive()
     }
@@ -2100,6 +2117,12 @@ impl<F: Filesystem, C: Clock + Clone> EngineAccess<F, C> for SharedEngine<F, C> 
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .freeze_reason()
             .map(str::to_string)
+    }
+
+    fn unavailable_streams(&self) -> usize {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unavailable_streams()
     }
 
     fn writer_appears_healthy(&self) -> bool {
@@ -2331,6 +2354,7 @@ where
     // arms it via `EngineHandle::set_actor_watchdog_bound`, so existing callers/tests are inert by
     // default. The actor's clock is read for the stamp; the health server reads the SAME clock seam.
     let actor_watchdog = Arc::new(ActorWatchdog::new(0));
+    actor_watchdog.publish_unavailable_streams(engine.unavailable_streams());
     let actor_watchdog_thread = Arc::clone(&actor_watchdog);
     let actor_clock = clock.clone();
     // The shared actor-liveness flag (#949): `true` now, flipped `false` by the drop guard below when
@@ -2793,6 +2817,7 @@ where
         // an error) — and a `/readyz` probe reads this flag instead of round-tripping through the actor,
         // so it can never hang behind the writer. A cheap local read + one relaxed store, per batch.
         watchdog.publish_writer(engine.is_healthy(), engine.freeze_reason());
+        watchdog.publish_unavailable_streams(engine.unavailable_streams());
         // The batch committed (its fsync returned) and the queue drained: the actor returns to IDLE
         // (it blocks in `rx.recv()` next), so clear the watchdog — an idle actor is never wedged (#862).
         // ORDER IS LOAD-BEARING: `mark_idle` is a RELEASE store that publishes the `publish_writer`
@@ -3005,6 +3030,7 @@ where
         // wedge visibility while idle-with-flight comes from the sync-inflight stamp (INV-8), not
         // the busy stamp.
         watchdog.publish_writer(engine.is_healthy(), engine.freeze_reason());
+        watchdog.publish_unavailable_streams(engine.unavailable_streams());
         watchdog.mark_idle();
     }
 }
@@ -4320,6 +4346,58 @@ mod tests {
         let _ = handle.shutdown();
         drop(handle);
         let _ = actor.join();
+    }
+
+    /// `/readyz` tells how many streams are missing, also those that turn out to be damaged while the broker runs.
+    #[test]
+    fn the_actor_publishes_how_many_streams_are_not_available() {
+        use ironbus_storage::io::RandomAccessFile as _;
+        let on_commit = [
+            crate::engine::DurabilityLevel::Sync,
+            crate::engine::DurabilityLevel::Interval,
+        ];
+        for durability_level in on_commit {
+            let fs = InMemoryFs::new();
+            let start = || {
+                let config = EngineConfig {
+                    max_open_streams: 1,
+                    durability_level,
+                    ..config()
+                };
+                let engine = Engine::open(fs.clone(), ManualClock::new(), config).unwrap();
+                spawn_actor(engine, DEFAULT_CHANNEL_BOUND)
+            };
+            let (handle, actor) = start();
+            assert_eq!(handle.unavailable_streams(), 0);
+            let publish = |e: &mut Engine<InMemoryFs, ManualClock>, stream: &str| {
+                let message = Append {
+                    timestamp_ms: 0,
+                    flags: ironbus_core::types::RecordFlags::EMPTY,
+                    key: b"",
+                    headers: b"",
+                    payload: b"payload",
+                };
+                e.produce_in_stream(stream, &message).is_ok()
+            };
+            assert!(handle.with(move |e| publish(e, "closed")).unwrap());
+            assert!(handle.with(move |e| publish(e, "open")).unwrap());
+            let dir = fs.subdir(ironbus_storage::layout::STREAMS_SUBDIR).unwrap();
+            let name = ironbus_storage::naming::stream_subdir_name("closed");
+            let dir = dir.subdir(&name).unwrap();
+            let segment = ironbus_storage::naming::segment_file_name(0);
+            let file = dir.open(&segment).unwrap();
+            file.write_all_at(b"????", 0).unwrap();
+            assert!(!handle.with(move |e| publish(e, "closed")).unwrap());
+            handle.with(|_| ()).unwrap(); // the batch before this one is finished now
+            assert_eq!(handle.unavailable_streams(), 1, "{durability_level:?}");
+            let _ = handle.shutdown();
+            actor.join().unwrap();
+
+            let (handle, actor) = start();
+            assert_eq!(handle.unavailable_streams(), 1, "{durability_level:?}");
+            let _ = handle.shutdown();
+            actor.join().unwrap();
+        }
     }
 
     #[test]

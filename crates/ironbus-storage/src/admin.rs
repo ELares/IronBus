@@ -40,7 +40,7 @@ use crate::dlq::{dead_letters_in, open_dead_letters, read_dlq_entries, DlqEntry,
 use crate::fs::Filesystem;
 use crate::io::RandomAccessFile;
 use crate::layout::STREAMS_SUBDIR;
-use crate::log::{Append, Log, LogConfig};
+use crate::log::{Append, AtRestCrypto, Log, LogConfig};
 use crate::naming::{
     cursor_checkpoint_name, cursor_checkpoint_names, is_valid_stream_name,
     parse_stream_subdir_name, stream_subdir_name,
@@ -783,10 +783,17 @@ pub fn create_stream<F: Filesystem + Clone, C: Clock + Clone>(
             format!("invalid stream name {stream:?}"),
         ))
     })?;
-    // Open the whole stream set (recovering the default + any existing named streams), then declare
-    // the target. `declare` is idempotent and materializes `streams/<hex>/` on first use, exactly as
-    // the broker does. The set is dropped after; only the durable directory persists.
-    let (mut set, _recoveries) = StreamSet::open(fs, clock, config)?;
+    // Open the default stream and, if it exists, the target, then declare the target: damage in any
+    // other stream does not matter here. `declare` is idempotent and materializes `streams/<hex>/` on
+    // first use, exactly as the broker does. The set is dropped after; only the durable directory persists.
+    let ((mut set, _recoveries), _damaged) = StreamSet::open_with_at_rest_for_shard(
+        fs,
+        clock,
+        config,
+        AtRestCrypto::default(),
+        |name| name == stream,
+    )?;
+    // If the target itself is damaged, it is not open yet, and this returns the reason.
     set.declare(&id)
 }
 
@@ -2148,6 +2155,18 @@ mod tests {
         // A re-create is idempotent (returns false, no error).
         let again = create_stream(&fs, ManualClock::new(), cfg(), "events").unwrap();
         assert!(!again, "a re-create is idempotent");
+    }
+
+    /// Damage in another stream is no reason to refuse a new one.
+    #[test]
+    fn create_stream_only_minds_damage_in_the_stream_itself() {
+        let fs = fs_with_named_stream(log_with(1), "orders", 3);
+        let dir = open_named_stream_subdir(&fs, "orders").unwrap();
+        let segment = dir.open(&segment_file_name(0)).unwrap();
+        segment.write_all_at(b"????", 0).unwrap();
+        assert!(create_stream(&fs, ManualClock::new(), cfg(), "events").unwrap());
+        let error = create_stream(&fs, ManualClock::new(), cfg(), "orders").unwrap_err();
+        assert!(error.is_damage(), "{error}");
     }
 
     #[test]

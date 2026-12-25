@@ -280,7 +280,7 @@ impl ErrorCode {
             EngineError::DelayTooLong { .. } => Self::ERR_DELAY_TOO_LONG,
             EngineError::DueTimeInjected { .. } => Self::ERR_INVALID_DELAY_HEADER,
             EngineError::Storage(_) if error.is_at_capacity() => Self::ERR_AT_CAPACITY,
-            EngineError::Storage(_) => Self::ERR_STORAGE,
+            EngineError::Storage(_) | EngineError::StreamUnavailable { .. } => Self::ERR_STORAGE,
             // At-rest encryption fail-closed refusals (#780 phase 3) for the deferred paths
             // (shared-WAL, dead-letter, txn). These are storage-layer refusals with their own
             // human-readable Display text, but they DELIBERATELY reuse the FROZEN generic `ERR_STORAGE`
@@ -473,6 +473,13 @@ mod tests {
                     is_priority: false,
                 },
                 ErrorCode::ERR_INVALID_STREAM_NAME,
+            ),
+            (
+                EngineError::StreamUnavailable {
+                    name: "orders".to_string(),
+                    reason: "damaged".to_string(),
+                },
+                ErrorCode::ERR_STORAGE,
             ),
             (
                 EngineError::TooManyPartitions { count: 9, left: 8 },
