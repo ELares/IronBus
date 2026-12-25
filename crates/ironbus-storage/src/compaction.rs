@@ -873,6 +873,35 @@ mod tests {
         assert_eq!(outcome.source_segments, sources.len() as u64 - 2);
     }
 
+    /// The newest segment of a compacted log is one like any other: a restart gives up only what is damaged.
+    #[test]
+    fn damage_in_the_newest_segment_costs_only_itself() {
+        let (mut log, _) = keyed_log();
+        log.maybe_compact(&CompactionConfig::enabled()).unwrap();
+        log.seal_active_segment().unwrap();
+        for i in 0..3 {
+            put(&mut log, b"newest", &[i]);
+        }
+        log.sync().unwrap();
+        let expected = all_records(&log);
+        let (newest, next) = (log.active_segment_id(), log.next_offset());
+        let fs = log.into_filesystem();
+        let file = fs.open(&segment_file_name(newest)).unwrap();
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, 64 + 45).unwrap();
+        file.write_all_at(&[byte[0] ^ 1], 64 + 45).unwrap();
+
+        let log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+        assert_eq!(log.next_offset(), next);
+        assert_eq!(log.loss_report().total_records_lost_estimate(), 1);
+        // A read ends at the damage, and the next one can go on behind it.
+        let damaged = expected.len() - 3;
+        assert_eq!(all_records(&log), expected[..damaged]);
+        let behind = expected[damaged].offset.get() + 1;
+        let behind = log.read_from(Offset::new(behind), 10).unwrap();
+        assert_eq!(behind, expected[damaged + 1..]);
+    }
+
     #[test]
     fn recovery_round_trips_a_compacted_log() {
         let (mut log, _) = keyed_log();

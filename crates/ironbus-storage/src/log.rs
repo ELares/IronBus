@@ -11046,10 +11046,10 @@ mod tests {
             log.sync().unwrap();
             fs
         };
-        let reopen = |fs| {
+        let reopen = |fs, losses| {
             logged(|| {
                 let log = Log::open(fs, ManualClock::new(), LogConfig::default()).unwrap();
-                assert_eq!(log.loss_report().events.len(), 1);
+                assert_eq!(log.loss_report().events.len(), losses);
             })
         };
         // Where the last record's bytes end; the file itself is longer.
@@ -11057,23 +11057,34 @@ mod tests {
             crate::io::last_nonzero_end(file, 0, file.len().unwrap()).unwrap()
         };
 
-        let damaged = written();
-        let file = damaged.open(&segment_file_name(0)).unwrap();
-        let mut payload_byte = [0];
-        let at = end_of(&file) - 12;
-        file.read_exact_at(&mut payload_byte, at).unwrap();
-        file.write_all_at(&[payload_byte[0] ^ 1], at).unwrap();
-        let events = reopen(damaged);
-        let expected = ["found damaged records", "recovery dropped damaged records"];
-        assert_eq!(events.len(), expected.len(), "{events:?}");
-        for (event, message) in events.iter().zip(expected) {
-            assert!(event.contains(message), "{events:?}");
+        let frame = 44 + 5;
+        for is_torn in [false, true] {
+            let damaged = written();
+            let file = damaged.open(&segment_file_name(0)).unwrap();
+            // The upper three bytes of the length at its end are zero, and the checksum before that takes four.
+            let mut at = end_of(&file) - 6;
+            if is_torn {
+                file.set_len(end_of(&file) - 3).unwrap();
+                at -= frame;
+            }
+            let mut payload_byte = [0];
+            file.read_exact_at(&mut payload_byte, at).unwrap();
+            assert_eq!(payload_byte, if is_torn { *b"t" } else { *b"r" });
+            file.write_all_at(&[payload_byte[0] ^ 1], at).unwrap();
+            let events = reopen(damaged, 1 + usize::from(is_torn));
+            let expected = ["found damaged records", "recovery dropped damaged records"];
+            assert_eq!(events.len(), expected.len(), "{events:?}");
+            for (event, message) in events.iter().zip(expected) {
+                assert!(event.contains(message), "{events:?}");
+            }
+            let bytes = format!("bytes={frame} ");
+            assert!(events[1].contains(&bytes), "{events:?}");
         }
 
         let torn = written();
         let file = torn.open(&segment_file_name(0)).unwrap();
         file.set_len(end_of(&file) - 3).unwrap();
-        assert_eq!(reopen(torn), Vec::<String>::new());
+        assert_eq!(reopen(torn, 1), Vec::<String>::new());
 
         // A crash right after a new segment was created leaves it empty: nothing was in it.
         let empty = written();
@@ -11081,7 +11092,7 @@ mod tests {
         log.seal_active_segment().unwrap();
         let file = empty.open(&segment_file_name(1)).unwrap();
         file.set_len(0).unwrap();
-        assert_eq!(reopen(empty), Vec::<String>::new());
+        assert_eq!(reopen(empty, 1), Vec::<String>::new());
     }
 
     /// Neither thousands of damaged places nor many starts may bury the rest of the log.

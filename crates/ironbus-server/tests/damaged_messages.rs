@@ -596,9 +596,9 @@ fn a_restart_gives_up_nothing_but_the_damaged_messages() {
 #[test]
 fn a_damaged_dead_letter_or_transaction_costs_nothing_but_itself() {
     let (refuse, accept) = (DamagedSegments::Refuse, DamagedSegments::Accept);
-    let in_newest = (&[19][..], [(refuse, true), (accept, true), (refuse, true)]);
+    let in_newest = (&[18][..], [(refuse, true), (accept, true), (refuse, true)]);
     let in_both = (
-        &[4, 19][..],
+        &[4, 18][..],
         [(refuse, false), (accept, true), (refuse, true)],
     );
     for (log, (damaged, starts)) in [

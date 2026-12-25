@@ -990,21 +990,43 @@ mod restart {
     /// The segment with the damage is finished before the next one is there. A crash in between loses nothing.
     #[test]
     fn a_start_that_fails_behind_the_damage_can_be_repeated() {
-        let mut fixture = Fixture::new(InMemoryFs::new(), 1 << 20);
-        for _ in 0..30 {
-            fixture.append(20);
+        // The 13th byte of the footer is not zero. Zeros at the end would not be counted as written.
+        for footer_bytes in [None, Some(0), Some(13)] {
+            let mut fixture = Fixture::new(InMemoryFs::new(), 1 << 20);
+            for _ in 0..30 {
+                fixture.append(20);
+            }
+            fixture.log.sync().unwrap();
+            let damaged = &fixture.frames()[12];
+            fixture.flip(damaged, 50, 0);
+            let damaged_bytes = damaged.bytes.end - damaged.bytes.start;
+            let fs = fixture.log.filesystem().clone();
+            let (faulty, control) = FaultFs::new(fs.clone());
+            // The first new file is the copy of the damaged record, which is not needed for the start.
+            if let Some(bytes) = footer_bytes {
+                control.fail_create_new(1);
+                control.arm_torn_write(bytes);
+            } else {
+                control.fail_create_new(2);
+            }
+            let config = LogConfig::default();
+            Log::open(faulty, ManualClock::new(), config).unwrap_err();
+            // Only a complete footer says that the record was given up already.
+            let expected = match footer_bytes {
+                None => {
+                    fs.simulate_power_loss();
+                    vec![]
+                }
+                Some(0) => vec![damaged_bytes],
+                Some(bytes) => vec![damaged_bytes, bytes],
+            };
+            let log = open(&fs, DamagedSegments::Refuse).unwrap();
+            let losses = log.loss_report().events.iter();
+            let losses: Vec<_> = losses.map(|loss| loss.bytes_skipped).collect();
+            assert_eq!(losses, expected, "{footer_bytes:?}");
+            check_restart(&mut fixture, &mut SplitMix64::new(1), &[12], &[], false);
+            assert_eq!(fixture.log.segment_count(), 2);
         }
-        fixture.log.sync().unwrap();
-        fixture.flip(&fixture.frames()[12], 50, 0);
-        let fs = fixture.log.filesystem().clone();
-        let (faulty, control) = FaultFs::new(fs.clone());
-        // The first one is the copy of the damaged record, which is not needed for the start.
-        control.fail_create_new(2);
-        let config = LogConfig::default();
-        Log::open(faulty, ManualClock::new(), config).unwrap_err();
-        fs.simulate_power_loss();
-        check_restart(&mut fixture, &mut SplitMix64::new(1), &[12], &[], false);
-        assert_eq!(fixture.log.segment_count(), 2);
     }
 
     /// A footer holds nothing that cannot be told from the records before it and the segment behind it.

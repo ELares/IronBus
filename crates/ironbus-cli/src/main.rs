@@ -16236,6 +16236,29 @@ mod tests {
         dir
     }
 
+    /// A follower only asks its leader for what is behind the end of its log. So the log must end at the damage.
+    #[cfg(unix)]
+    #[test]
+    fn the_log_of_a_replica_ends_at_its_first_damaged_record() {
+        let data_dir = make_data_dir("replica-damage", 10);
+        let segment = ironbus_storage::naming::segment_file_name(0);
+        let mut bytes = std::fs::read(data_dir.join(&segment)).unwrap();
+        let at = bytes.windows(5).position(|text| text == b"msg-6").unwrap();
+        bytes[at] ^= 1;
+        let replica = data_dir.join(REPLICAS_SUBDIR).join("4");
+        std::fs::create_dir_all(&replica).unwrap();
+        std::fs::write(replica.join(&segment), bytes).unwrap();
+
+        let logs = DiskReplicaLogs {
+            data_dir: data_dir.clone(),
+            log_config: LogConfig::default(),
+        };
+        let log = logs.open_replica_log(4).unwrap();
+        assert_eq!(log.next_offset().get(), 6);
+        assert_eq!(log.damaged(), []);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     /// #780 phase 3 (the SERVE hookup): a broker started with an `[encryption]` config actually writes
     /// ENCRYPTED-on-disk segments through the CLI → engine → storage seam, and a DEFAULT (no-key) reader
     /// REFUSES them fail-closed. This is the end-to-end proof the phase-2 crypto is no longer inert at

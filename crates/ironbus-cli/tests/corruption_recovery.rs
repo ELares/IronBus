@@ -413,14 +413,13 @@ fn bit_flip_in_active_segment_is_bounded_reported_quarantined_and_served() {
     );
 
     // NO SILENT MISREAD + SERVED: all other records are delivered byte-exact, at their old offsets.
-    // The flipped one is NEVER delivered (neither corrupt nor "repaired").
-    let mut out = String::new();
-    for _ in 0..2 {
-        // A fetch that comes to the damage ends there and says so. The next one goes on behind it.
-        let (part, _e, code) = run(&["sub", "--addr", &addr2, "--max", "100", "--ack"]);
-        assert_eq!(code, 0, "consume after recovery succeeds");
-        out.push_str(&part);
-    }
+    // The flipped one is NEVER delivered (neither corrupt nor "repaired"), and the consumer is told.
+    let (out, _e, code) = run(&["sub", "--addr", &addr2, "--max", "100", "--ack"]);
+    assert_eq!(code, 0, "consume after recovery succeeds");
+    assert!(
+        out.contains("resumed at offset 11, skipped 1 record(s)"),
+        "the consumer is told what is missing: {out}"
+    );
     let intact: Vec<u64> = (0..20).filter(|&i| i != 10).collect();
     assert_eq!(
         delivered_offsets(&out),

@@ -1359,19 +1359,28 @@ mod tests {
     /// A message that a crash has cut off right behind a record inside it does not end there.
     #[test]
     fn a_record_inside_a_message_does_not_end_the_newest_segment() {
-        for planted_seq in 0..6 {
-            let mut planted = Vec::new();
-            let record = |seq: u64, payload| RecordView {
+        fn record(seq: u64, payload: &[u8]) -> RecordView<'_> {
+            RecordView {
                 seq: Seq::new(seq),
                 timestamp_ms: seq,
                 flags: RecordFlags::EMPTY,
                 key: b"",
                 headers: b"",
                 payload,
-            };
-            codec::encode(&record(planted_seq, b"planted"), &mut planted).unwrap();
-            let planted_len = planted.len();
-            planted.extend([1; 90]);
+            }
+        }
+        let scan = |bytes: &[u8]| {
+            let reader = SegmentReader::open(InMemoryFile::from_bytes(bytes.to_vec())).unwrap();
+            reader.scan_newest(reader.scan_recovery(), false).unwrap()
+        };
+        for (before, planted_seq) in [0, 60, 200]
+            .into_iter()
+            .flat_map(|n| (0..12).map(move |seq| (n, seq)))
+        {
+            let mut message = vec![1; before];
+            codec::encode(&record(planted_seq, b"planted"), &mut message).unwrap();
+            let cut = message.len();
+            message.extend([1; 90]);
             let file = Arc::new(InMemoryFile::new());
             let header = SegmentHeader {
                 segment_id: 7,
@@ -1384,15 +1393,27 @@ mod tests {
             writer.append(&record(0, b"first")).unwrap();
             writer.append(&record(1, b"second")).unwrap();
             let start = writer.write_pos();
-            writer.append(&record(2, &planted)).unwrap();
+            writer.append(&record(2, &message)).unwrap();
             writer.sync().unwrap();
             let mut bytes = file.snapshot();
-            bytes.truncate(usize::try_from(start).unwrap() + RECORD_HEADER_LEN + planted_len);
-            let reader = SegmentReader::open(InMemoryFile::from_bytes(bytes)).unwrap();
-            let scan = reader.scan_newest(reader.scan_recovery(), false).unwrap();
-            assert_eq!((scan.record_count, scan.valid_end), (2, start));
-            assert!(scan.damaged.is_empty());
-            assert_eq!(scan.tail_loss().unwrap().reason_code, ReasonCode::TornTail);
+            let header = usize::try_from(start).unwrap();
+            bytes.truncate(header + RECORD_HEADER_LEN + cut);
+            let found = scan(&bytes);
+            assert_eq!((found.record_count, found.valid_end), (2, start));
+            assert!(found.damaged.is_empty());
+            let loss = found.tail_loss().unwrap();
+            assert_eq!(loss.reason_code, ReasonCode::TornTail);
+
+            // If the header is damaged too, nothing says how long the message is. Then the number of the record
+            // inside it must at least go with the space before it.
+            bytes[header + 10] ^= 1;
+            let space = (RECORD_HEADER_LEN + before) as u64;
+            let records = if (3..=2 + space / MIN_RECORD_BYTES).contains(&planted_seq) {
+                planted_seq + 1
+            } else {
+                2
+            };
+            assert_eq!(scan(&bytes).record_count, records);
         }
     }
 
@@ -1439,6 +1460,12 @@ mod tests {
             assert_eq!(runs(&scan.damaged), lost);
             assert_eq!((scan.has_new_damage(), scan.is_flawed()), (false, true));
         }
+        // The records in the footer have been reported as lost, even if one of them can be read again.
+        let at = image.frame(3).start + 50;
+        image.flip(at, 0);
+        let scan = image.scan_newest();
+        assert_eq!(runs(&scan.damaged), lost[1..]);
+        assert_eq!(scan.footer.unwrap().damaged_records, 3);
     }
 
     /// A record in the place of another one is damage like any other, if it is certain what comes behind it.
@@ -1457,6 +1484,15 @@ mod tests {
         let scan = at_the_end.scan_newest(at_the_end.scan_recovery(), false);
         let is_refused = matches!(scan, Err(StorageError::RecoveredSequenceMismatch { .. }));
         assert!(is_refused, "{scan:?}");
+
+        // It is no proof that the damaged record before it ends there.
+        let mut image = copy(8, 4);
+        let at = image.frame(3).start + 50;
+        image.flip(at, 0);
+        let end = image.frame(4).end;
+        image.bytes.truncate(end);
+        let scan = image.scan_newest();
+        assert_eq!((scan.record_count, scan.damaged.len()), (3, 0));
     }
 
     /// Damaged records count for the offsets of the anchors, but not for their timestamps.
