@@ -263,10 +263,13 @@ fn write_v1_marker<F: Filesystem>(fs: &F) -> Result<(), StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin::create_stream;
     use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
     use crate::io::RandomAccessFile;
+    use crate::log::LogConfig;
     use crate::naming::{parse_segment_file_name, segment_file_name, segment_ids};
+    use ironbus_core::clock::ManualClock;
 
     /// A fresh data dir gains a durable v1 marker on first open.
     #[test]
@@ -335,6 +338,23 @@ mod tests {
             open_or_upgrade(&fs).unwrap_err(),
             StorageError::IncompatibleLayoutVersion { found: 9999, .. }
         ));
+    }
+
+    /// `ironbus stream create` changes nothing in a data directory that it does not understand.
+    #[test]
+    fn no_stream_is_created_in_a_newer_layout() {
+        let fs = InMemoryFs::new();
+        let file = fs.create_new(LAYOUT_MARKER_FILE).unwrap();
+        let (mut cp, _) = Checkpoint::open(file).unwrap();
+        cp.write(&encode_marker(LAYOUT_VERSION + 1)).unwrap();
+
+        let created = create_stream(&fs, ManualClock::new(), LogConfig::default(), "orders");
+        assert!(matches!(
+            created,
+            Err(StorageError::IncompatibleLayoutVersion { .. })
+        ));
+        assert_eq!(fs.list().unwrap(), [LAYOUT_MARKER_FILE]);
+        assert!(!fs.subdir_exists(STREAMS_SUBDIR).unwrap());
     }
 
     /// A corrupted marker (its single durable slot's CRC fails) does NOT brick the dir: it recovers
