@@ -647,7 +647,7 @@ mod imp {
 
         // DETECTION: re-open the corrupted replica via the storage recovery path (the same path the
         // broker runs on open), which CRC-validates every segment, quarantines (copies to
-        // `quarantine/`, never deletes) any corrupt span, and recovers the longest valid prefix.
+        // `quarantine/`, never deletes) any corrupt span, and recovers all other records.
         let reopened = Log::open(
             StdFs::new(replica_path.clone()),
             ManualClock::new(),

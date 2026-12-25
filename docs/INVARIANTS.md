@@ -42,23 +42,27 @@ code is in the "Specified, enforcement pending" section, not here.
 **Statement.** At every write boundary, recovery yields a contiguous prefix of
 the accepted-offset sequence: offsets `0, 1, ... n-1` with matching per-segment
 sequences, no reordering, and no hole below the durable head. Recovery never
-reads past a torn or partially written tail.
+reads past a torn or partially written tail. A record that the disk has damaged
+later is missing, but keeps its offset.
 
 **Why it holds.** Each segment is scanned one record at a time, validating each
 frame (magic, version, header CRC32C, body CRC32C) and the sequence run. The
-scan stops at the first torn or corrupt frame, so the valid prefix ends exactly
-at the last intact record. A frame whose declared length runs past the region, or
-whose header or body fails its checksum, ends the prefix rather than being
-half-read. Across the chain, each segment's `base_offset` and `base_seq` must
+newest segment ends where writing stopped: a frame that was not written to its end
+is cut off rather than half-read, and nothing behind it counts. Across the chain,
+each segment's `base_offset` and `base_seq` must
 continue from its predecessor, and every non-final segment must be sealed, so the
-recovered run is a single contiguous sequence. If records in a non-final segment are
-damaged, recovery fails, or gives them up if the operator allows it. Even then they
-keep their offsets, and a consumer that gets to them is told that they are lost (I3).
+recovered run is a single contiguous sequence. A record that was written to its end
+and fails a checksum is damaged. In the newest segment, recovery gives it up, and goes
+on behind it if it is certain where the next record starts; if not, the log ends there
+([RECOVERY.md section 3.1](RECOVERY.md)). In any other segment, recovery fails, or
+gives the record up if the operator allows it. A record that is given up keeps its
+offset, and a consumer that gets to it is told that it is lost (I3).
 
 **Where.** Per-segment scan: `SegmentReader::scan_recovery` and
-`scan_body_streaming` in `crates/ironbus-storage/src/segment.rs` (the torn-tail
-and corrupt-frame stops set `tail_reason` to `TornTail`,
-`CorruptRecordHeader`, or `CorruptRecordBody`). Chain validation and the
+`scan_body_streaming` in `crates/ironbus-storage/src/segment.rs`, which stop at the
+first frame that is not intact, and `SegmentReader::scan_newest` in
+`crates/ironbus-storage/src/damage.rs`, which tells an unfinished one from a damaged
+one. Chain validation and the
 roll-forward of a crash that left the highest segment sealed:
 `Log::scan_recover_chain` and `Log::recover` in
 `crates/ironbus-storage/src/log.rs` (`SegmentChainBroken`,
@@ -67,7 +71,8 @@ roll-forward of a crash that left the highest segment sealed:
 `crates/ironbus-storage/src/invariants.rs`, with negative fixtures
 `i2_negative_fixture_a_gap_in_offsets` and
 `i2_negative_fixture_a_broken_sequence`, and by the crash-recovery and
-determinism sweeps in `crates/ironbus-storage/tests/`.
+determinism sweeps in `crates/ironbus-storage/tests/`. If there is damage, those
+use `check_only_damage_is_missing` instead.
 
 ### I2: ack implies durable (conditioned on `durability_level=sync`)
 
@@ -143,11 +148,13 @@ segment size and 64 MiB, and the global cap as 1% of durable bytes floored to th
 per-event cap (so a normal torn tail on a tiny log is always in bounds), then
 calls `LossReport::check_caps`, before it changes a segment file. A violation returns
 `StorageError::ExcessiveRecoveryLoss`, which fails the open rather than accepting
-unbounded silent loss. The loss is never partial within a record because the
-record CRC32C gates resync: a frame either passes its checksums whole or ends the
-valid prefix. In a finished segment it does not end the prefix: the broker refuses to
-start or, with `serve --damaged-segments accept`, gives up the damaged records only,
-under the same caps (see [RECOVERY.md section 3.6](RECOVERY.md)).
+unbounded silent loss. The loss is never partial within a record because of the
+record CRC32C: a frame either passes its checksums whole or is given up. That costs
+the damaged records only, wherever they are. The exception is a place in the newest
+segment behind which nothing is certain: then everything from there to the end of that
+segment is one loss event. If the damage is in a finished segment, the broker refuses to
+start, unless `serve --damaged-segments accept` allows it to give the records up. The
+caps are always the same (see [RECOVERY.md sections 3.1 and 3.6](RECOVERY.md)).
 
 A record can also go bad later, while the broker runs. That is noticed when the
 record is read. The broker logs where the damage is, counts it
@@ -168,8 +175,8 @@ compute the caps, fail closed): `Log::settle_losses` in
 `check_caps_rejects_a_cascade_over_the_global_cap`, and
 `global_loss_cap_is_one_percent_rounding_down` in `loss.rs`. The README records
 the same cap: "at most one segment or 64 MiB per event, at most 1 percent of
-durable bytes per recovery". Damage that is found while reading, or in a finished
-segment at the start: `crates/ironbus-storage/src/damage.rs`, with the tests
+durable bytes per recovery". Damage that is found while reading or at the start:
+`crates/ironbus-storage/src/damage.rs`, with the tests
 `damaged_reads.rs` in
 `crates/ironbus-storage/tests` and `damaged_messages.rs` in
 `crates/ironbus-server/tests` and `crates/ironbus-cli/tests`.
@@ -212,7 +219,11 @@ a crash, a recycle, or a restart. The same holds for the per-segment sequence.
 before the write returns, so a record is never durably written under an id the
 log cannot advance past. On recovery, the next offset and next sequence are
 recomputed as the sum of every segment's `base + record_count`, so they continue
-from the recovered head, never below it. The id newtypes are exhaustion-loud:
+from the recovered head, never below it. Damaged records count too, so their offsets
+are not given out again. Only what recovery cuts off at the end of the newest segment
+has no offsets any more: an unfinished record, which nobody was told about, or a
+damaged end of which nobody knows how many records it had
+([RECOVERY.md section 1.3](RECOVERY.md)). The id newtypes are exhaustion-loud:
 `Offset::checked_next` and `Seq::checked_next` return `None` (a hard failure)
 rather than wrapping, and the offset space treats `u64::MAX` as exhausted rather
 than reusing 0.
@@ -403,7 +414,7 @@ its tests so a checker that always passes is itself caught.
 | Code checker | Statement | Maps to shared invariant |
 | --- | --- | --- |
 | I1 `check_no_acked_loss` | every acked-durable offset is present in the recovered log | I2 (ack implies durable) |
-| I2 `check_longest_valid_prefix` | recovered records are a contiguous prefix `0..n` with matching sequences | I1 (durable prefix) |
+| I2 `check_longest_valid_prefix` | recovered records are a contiguous prefix `0..n` with matching sequences. `check_only_damage_is_missing` is the same for a log with damage: only the records that recovery reports are missing | I1 (durable prefix) |
 | I3 `check_bounded_loss` | the loss report is within the per-event and global caps | I3 (bounded, reported loss) |
 | I4 `check_pure_recovery` | two recoveries from the same durable image are identical | I4 (pure recovery) |
 

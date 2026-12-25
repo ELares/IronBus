@@ -45,7 +45,7 @@ reproducible from the generator), so it is still a byte-exact gate.
 | `segment_active_no_footer.bin` | An active (unsealed) segment: a 64-byte header and three records, no footer (the live write-ahead-log shape). | Intact segment, no footer. |
 | `segment_torn_tail_mid_body.bin` | A torn-tail segment: the last record's header landed but its body is truncated mid-write. | Torn-truncate; recovery `TornTail` over the partial frame. |
 | `segment_torn_tail_mid_trailer.bin` | A torn-tail segment: the last record's trailer is partially written. | Torn-truncate; recovery `TornTail` to the prior record boundary. |
-| `segment_mid_log_bit_flip.bin` | A single-bit-flip mid-log corruption: a body byte of the second record is flipped. | Skip-and-report `CorruptRecordBody` from the second frame to EOF; the first record survives. |
+| `segment_mid_log_bit_flip.bin` | A single-bit-flip mid-log corruption: a body byte of the second record is flipped. | Skip-and-report `CorruptRecordBody` over the second frame; the first and the third record survive. |
 | `segment_zero_window_tail.bin` | A zero-window (preallocated / zero-filled) record region after a valid header. | Skip-and-report `CorruptRecordHeader` over the zeroed span; zero records recovered. |
 | `record_newer_version_reject.bin` | A structurally valid frame with version byte = 2 and a recomputed header CRC. | Fail-closed reject: `UnsupportedVersion(2)`. |
 | `segment_header.bin` | A standalone 64-byte segment header with fixed ids and a fixed creation timestamp. | Intact segment header. |

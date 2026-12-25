@@ -541,8 +541,8 @@ agreement, plus the dangling-citation gate.
   group-commit append actor, and the opt-in not-power-loss-safe async level.
 - [PREALLOCATION.md](PREALLOCATION.md) and [RAM_BUDGET.md](RAM_BUDGET.md): the
   no-mmap-in-storage decision the mmap-hazards note grounds.
-- [RECOVERY.md](RECOVERY.md): longest-valid-prefix, stop-at-first-bad-frame, and
-  torn-tail truncation.
+- [RECOVERY.md](RECOVERY.md): torn-tail truncation, and what a damaged record
+  costs.
 - [BACKPRESSURE.md](BACKPRESSURE.md) and [WAL.md](WAL.md): the durable-log
   overflow policy and the segment lifecycle the retention "leaves" reference.
 - [BASELINE_RIG.md](BASELINE_RIG.md): why cluster-class Kafka/Redpanda are

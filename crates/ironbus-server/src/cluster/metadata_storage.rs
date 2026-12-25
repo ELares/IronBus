@@ -338,9 +338,10 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
         let meta_fs = parent_fs
             .subdir(METADATA_SUBDIR)
             .map_err(StorageError::Io)?;
-        // The state is what all records together make of it, so none of them can be given up.
+        // The state is what all records together make of it, so a single one cannot be given up.
         let config = LogConfig {
             damaged_segments: DamagedSegments::Refuse,
+            cut_at_damage: true,
             ..config
         };
         let log = Log::open(meta_fs, clock, config)?;
@@ -1336,6 +1337,33 @@ mod tests {
             "{error}"
         );
         assert_eq!(file.snapshot(), raw);
+    }
+
+    /// The entries behind one that is gone mean nothing without it. The leader sends them again.
+    #[test]
+    fn damage_in_the_newest_segment_cuts_the_log_off() {
+        let fs = InMemoryFs::new();
+        let entries: Vec<Entry> = (1..=9).map(|i| entry(i, 1, b"payload-bytes")).collect();
+        let mut storage = open(&fs, &[1]);
+        storage.append(&entries).expect("append");
+        storage.sync().expect("sync");
+        drop(storage);
+        let meta_fs = fs.subdir(METADATA_SUBDIR).unwrap();
+        let file = meta_fs.open(&segment_file_name(0)).unwrap();
+        let mut raw = file.snapshot();
+        let written = raw.iter().rposition(|&byte| byte != 0).unwrap();
+        raw[written / 2] ^= 1;
+        file.write_all_at(&raw, 0).unwrap();
+
+        let storage = open(&fs, &[1]);
+        let kept = storage.last_index().unwrap();
+        assert!((1..9).contains(&kept), "{kept}");
+        assert_eq!(
+            storage.entries(1, kept + 1, None, ctx()).unwrap(),
+            entries[..usize::try_from(kept).unwrap()]
+        );
+        let lost = storage.loss_report().total_records_lost_estimate();
+        assert!(lost >= 9 - kept, "{lost} of 9 lost, {kept} kept");
     }
 
     /// Append many entries, snapshot + compact at an index, and confirm the durable log is

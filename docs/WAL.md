@@ -370,9 +370,11 @@ full design, the survivor rules, and the crash-recovery argument are in
 ### Torn-tail truncation on recovery
 
 `Log::open` recovers the highest segment. If it is unsealed, recovery scans it
-(`scan_recovery`, one record at a time so peak memory is one record), takes the longest
-valid prefix, and truncates any torn or unsynced tail back to the last intact record
-(`set_len` to `valid_end`, then `sync_all`). The dropped span is recorded as
+(`scan_recovery`, one record at a time so peak memory is one record)
+and truncates a torn or unsynced tail back to the last record
+(`set_len` to `valid_end`, then `sync_all`). Damaged records before that are given up one
+by one, and then the segment is sealed instead
+([RECOVERY.md section 1.3](RECOVERY.md)). The dropped span is recorded as
 `recovered_truncated_bytes` and as a structured `LossReport` event carrying the byte
 span and a reason. If the highest segment is sealed (a crash after sealing but before the
 next segment was created), recovery rolls forward and creates the next segment.

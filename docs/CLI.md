@@ -547,10 +547,10 @@ read-only. `--data-dir` is REQUIRED. Takes no positional arguments.
 Note: `dump` has NO `--from-offset`; it always starts at offset 0. Only `peek` accepts
 `--from-offset`/`--offset`.
 
-Records of a finished segment that are damaged are left out of the output, and all others are
+Damaged records are left out of the output, and all others are
 shown. A note at the end says which ones, or a `{"loss":...}` object in `--json` mode, as it
 does for a torn or corrupt tail. `dump` and `peek` then exit with `3`, also after the records
-were given up (`serve --damaged-segments accept`, `repair`). Only a torn tail, which is what a
+were given up (by a start of the broker or `repair`). Only a torn tail, which is what a
 power loss leaves behind, is exit `0`.
 
 `--raw` and `--require-dict` are the committed #136 surface, LIVE since the write path was
@@ -599,10 +599,11 @@ Exit codes (the exit-code-3 gate, see [`CLI_CONTRACT.md`](CLI_CONTRACT.md)):
   an undecodable header). This is the BLOCKED case, distinct from `3` (FINISHED-and-reported).
   The report still covers all other logs.
 
-Damaged records in a finished segment keep the broker from starting until they are given up
-(`serve --damaged-segments`), and count as data loss here until then. Afterwards they are only
-a note, and the exit code is `0`. So is a damaged footer of a segment whose records are all
-intact: the next start writes it again.
+Damaged records count as data loss here until they are given up. Afterwards they are only
+a note, and the exit code is `0`. In the newest segment of a log, the broker gives them up at
+the next start. In a finished one, they keep it from starting until it is told to give them up
+(`serve --damaged-segments`). A damaged footer of a segment whose records are all
+intact is only a note too: the next start writes it again.
 
 ### `scrub` output shapes
 
@@ -618,13 +619,14 @@ Human form, a damaged directory (one indented line per skip span):
 scrub: <n> segment(s) scanned, <k> skip span(s): <d> byte(s) of data loss, <t> torn-tail byte(s) (not data loss)
   segment <id> bytes [<start>, <end>) reason=<reason> data-loss
   segment <id> bytes [<start>, <end>) reason=<reason> data-loss offsets <first> to <last>
+  segment <id> bytes [<start>, <end>) reason=<reason> data-loss offsets <first> to <last> (in a finished segment)
   stream "<name>" in streams/<hex>: segment <id> bytes [<start>, <end>) reason=<reason> data-loss
   log in <directory>: segment <id> bytes [<start>, <end>) reason=torn_tail torn-tail (no data loss)
   cannot be read: <why>
 ```
 
 A line without a stream or a directory is about the log of the default stream. The lines with
-offsets are the damaged records in finished segments.
+offsets are damaged records. The others are the end of a log, which the next start cuts off.
 
 `--json` form (the single versioned result object, `ironbus.cli.scrub.v1`):
 
@@ -633,9 +635,10 @@ offsets are the damaged records in finished segments.
 ```
 
 `log` is missing for the log of the default stream, and `stream` if the log is not that of a
-named stream. Only damaged records in finished segments have `first_offset` and `last_offset`.
-`start_refused` says whether there are any, so that the broker does not start with its default
-settings.
+named stream. Only damaged records have `first_offset` and `last_offset`, and the end of a log
+that the next start cuts off does not.
+`start_refused` says whether there are damaged records in a finished segment, so that the broker
+does not start with its default settings.
 
 The result object is emitted on EVERY exit path (a clean `exit_code:0` AND the `exit_code:3`
 data-loss path), carrying `ok` (true only on a clean run) and the `exit_code` it returns. The
@@ -651,7 +654,7 @@ REQUIRED. Takes no positional arguments.
 | Flag | Value type | Default | Unit | Meaning |
 |------|-----------|---------|------|---------|
 | `--data-dir <dir>` | path | required | path | The data directory to repair. |
-| `--apply` | flag (no value) | off (read-only plan) | n/a | Perform the repair: take the exclusive lock, quarantine the corrupt span(s), truncate to the longest valid prefix. Omitted, nothing is written. |
+| `--apply` | flag (no value) | off (read-only plan) | n/a | Perform the repair: take the exclusive lock, quarantine the corrupt span(s), truncate a torn or corrupt end, give up the damaged records. Omitted, nothing is written. |
 | `--json` | flag (no value) | off (human text) | n/a | Emit the versioned `ironbus.cli.repair.v1` result object instead of the human report. |
 
 Without `--apply`, `repair` is `scrub` re-labeled: it opens the directory read-only, computes
@@ -663,19 +666,20 @@ With `--apply`, `repair`:
    lock `serve` holds) FIRST. If a broker holds it, `repair --apply` FAILS FAST with exit `5`
    and changes nothing, so it can never race a live writer and corrupt the data.
 2. Runs recovery (`Log::open`) on every log that needs it: it QUARANTINES (copies to
-   `quarantine/`, never deletes) any corrupt span BEFORE truncating it, truncates the active
-   segment to the longest valid prefix, and uses the atomic write-then-fsync-then-rename +
+   `quarantine/`, never deletes) any corrupt span BEFORE it changes a segment, truncates a torn
+   or corrupt end of the newest one, and uses the atomic write-then-fsync-then-rename +
    directory-fsync discipline for any file it rewrites. It NEVER makes the data less
    recoverable than recovery already would (it IS recovery). The data directory's
    uid/gid/mode are preserved because recovery only truncates existing files in place; it
    never recreates the directory.
-3. Gives up the damaged records in finished segments, like a start with
+3. Gives up the damaged records, those in finished segments like a start with
    `serve --damaged-segments accept`, and says which ones. They stay where they are, and only
-   the footer of their segment is written again, with the number of damaged records. Then the
+   the footer of their segment is written, with the number of damaged records. Then the
    broker starts with its default settings, and consumers get all other records. Restoring the
    segment from a backup is better, if there is one. The metadata log of a cluster node
-   (`metaraft/`) and the shared WAL (`shared-wal/`) need every record, so there it changes
-   nothing and exits with `4`.
+   (`metaraft/`) and the shared WAL (`shared-wal/`) need every record. If one is damaged in a
+   finished segment there, it changes nothing in that log and exits with `4`. The newest segment
+   of these logs, and of the replicas in `replicas/`, is truncated at its first damaged record.
 
 Exit codes match `scrub` (`0` clean / torn-tail-only, `3` handled data loss, `2` not found,
 `4` structurally corrupt/blocked), plus: `--apply` against a broker that holds the lock is
@@ -686,13 +690,14 @@ exit `5`, and an IO fault during apply is exit `70`.
 Human form mirrors `scrub`, with a trailing line stating whether `--apply` acted:
 
 ```
-  read-only plan: --apply would quarantine the corrupt span(s) to quarantine/ and truncate to the longest valid prefix (nothing changed)
+  read-only plan: --apply would quarantine the corrupt span(s) to quarantine/, truncate a torn or corrupt end and give up the damaged records (nothing changed)
 ```
 
 or, with `--apply`:
 
 ```
-  applied: quarantined the corrupt span(s) to quarantine/ and truncated to the longest valid prefix
+  applied: quarantined the corrupt span(s) to quarantine/ and truncated a torn or corrupt end
+  gave up the damaged records: the broker starts without them
 ```
 
 `--json` form (the single versioned result object, `ironbus.cli.repair.v1`) is the `scrub`
@@ -728,7 +733,7 @@ consistency self-check) and a `data/` subtree that is a faithful, recursively-en
 data dir. The CLI `LOCK` file is excluded. The manifest is written LAST, so a crash mid-backup leaves
 a backup a restore rejects (no manifest), never one promising files not on disk.
 
-If one of the logs has damaged records that nobody has given up yet, or cannot be read,
+If one of the logs has damaged records that keep the broker from starting, or cannot be read,
 `backup` exits with `4` and writes nothing, so that a damaged backup does not take the place of
 an intact one. After `repair --apply --force` it goes through.
 
@@ -833,7 +838,7 @@ again (at-least-once); the main log and the DLQ sink are intact and recoverable 
 DLQ sink is PRESERVED (redrive copies forward; it does not delete the sink). An absent or empty DLQ
 redrives zero records and is not an error.
 
-Damaged DLQ records cannot be re-injected. If nobody has given them up yet, the command exits
+Damaged DLQ records cannot be re-injected. If they keep the broker from starting, the command exits
 with `4` and changes nothing. Otherwise it skips them, and `damaged_records` says how many there are.
 
 Exit codes: `0` success (including the idempotent zero-redriven re-run), `2` data dir not found, `4`

@@ -33,7 +33,7 @@ use conformance::{
     corpus, decode_segment_records, digest_line, has_clean_footer, Fixture, Freeze, ReasonCode,
     Verdict,
 };
-use ironbus_core::codec::{decode, encode, DecodeError, RecordView};
+use ironbus_core::codec::{decode, decoded_len, encode, DecodeError, RecordView};
 use ironbus_core::format::{
     header_offsets, segment_header_offsets, RECORD_HEADER_CRC_RANGE, RECORD_HEADER_LEN,
     SEGMENT_HEADER_LEN,
@@ -343,10 +343,11 @@ fn assert_skip_and_report(f: &Fixture, loss: &conformance::LossTuple) {
         }
         ReasonCode::TornTail => panic!("{}: TornTail is a torn-truncate, not a skip", f.name),
     }
+    // An intact header tells where the corrupt frame ends. Nothing behind it is lost.
+    let end = decoded_len(&f.bytes[at..]).map_or(f.bytes.len(), |len| at + len);
     assert_eq!(
-        loss.end,
-        f.bytes.len() as u64,
-        "{}: loss span ends at EOF",
+        loss.end, end as u64,
+        "{}: loss span ends where the frame does",
         f.name
     );
     // The valid prefix before the corruption decodes; its length is the loss start.

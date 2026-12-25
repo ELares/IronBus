@@ -163,8 +163,8 @@ the defending mechanism and a test cited to the source.
   (`crates/ironbus-storage/tests/corruption_corpus.rs`) drives the real recovery
   path over one precise mutation per case and an exhaustive single-bit-flip sweep
   (`single_bit_flip_sweep_over_every_offset_never_panics`), asserting a concrete
-  typed outcome and a valid prefix every time, never a panic and never a read past
-  the torn tail; no real recovery bug was found, so the corpus is a permanent
+  typed outcome every time, and that nothing but the damaged record is lost, never a
+  panic and never a read past the torn tail; the corpus is a permanent
   regression net (#123). Damage found while the broker runs is reported too: it
   is logged, counted in `ironbus_damage_skips_total`, and announced to every
   consumer that is moved past it (#1074).

@@ -325,12 +325,11 @@ fn incompressible_payload(len: usize) -> Vec<u8> {
 // from the MIDDLE of the log ("Stream state outdated, last block has additional entries, will
 // rebuild"), with the node starting and serving as if nothing happened.
 //
-// IronBus measured behavior: recovery's fail-closed CRC stops at the flipped record; the loss is
-// the contiguous span from that record to the end of the written bytes — BOUNDED, REPORTED as a
-// structured `corrupt_record_body` event (offline dump/verify AND the online metrics agree on
-// the byte count), the poisoned span is QUARANTINED for forensics, the intact prefix is SERVED
-// byte-exact, and the log continues accepting appends. The flipped record itself is NEVER
-// delivered.
+// IronBus measured behavior: the CRC catches the flipped record, and the loss is this record and
+// nothing else: BOUNDED, REPORTED as a structured `corrupt_record_body` event (offline dump/verify
+// AND the online metrics agree on the byte count), the damaged record is QUARANTINED for
+// forensics, all others are SERVED byte-exact, and the log continues accepting appends. The
+// flipped record itself is NEVER delivered, and the consumer is told that it is missing.
 // =================================================================================================
 #[test]
 fn bit_flip_in_active_segment_is_bounded_reported_quarantined_and_served() {
@@ -357,7 +356,6 @@ fn bit_flip_in_active_segment_is_bounded_reported_quarantined_and_served() {
         1,
         "the small corpus lives in one active segment"
     );
-    let seg_len = std::fs::metadata(&segs[0]).expect("segment metadata").len();
     let flip_off = flip_one_bit_at(&segs[0], b"bitflip-rec-10");
 
     // REPORTED (offline, pre-recovery): `verify` is a read-only fsck that finds the exact span
@@ -379,8 +377,7 @@ fn bit_flip_in_active_segment_is_bounded_reported_quarantined_and_served() {
     let loss_bytes = json_u64(&loss, "bytes");
     let span_start = json_u64(&loss, "start");
     let span_end = json_u64(&loss, "end");
-    // BOUNDED: one contiguous span, from the flipped record's frame (at or before the flipped
-    // payload byte) to the end of the written bytes — never the whole stream, never unbounded.
+    // BOUNDED: the frame of the flipped record, and nothing else.
     assert_eq!(
         span_end - span_start,
         loss_bytes,
@@ -390,12 +387,11 @@ fn bit_flip_in_active_segment_is_bounded_reported_quarantined_and_served() {
         span_start <= flip_off && flip_off < span_end,
         "the loss span covers the flipped byte at {flip_off}: {loss}"
     );
-    assert!(
-        loss_bytes < seg_len,
-        "the loss is a bounded tail span of the {seg_len}-byte segment, not the whole log: {loss}"
-    );
+    assert_eq!(json_u64(&loss, "first_offset"), 10, "{loss}");
+    assert_eq!(json_u64(&loss, "last_offset"), 10, "{loss}");
+    assert!(loss_bytes < 100, "the loss is one small record: {loss}");
 
-    // RECOVER: reopen and let recovery truncate + quarantine the poisoned span.
+    // RECOVER: reopen and let recovery quarantine the record and give it up.
     let (broker2, addr2, health2) = start_broker(dir, &[]);
     // REPORTED (online): the metrics loss series agrees with the offline report BYTE FOR BYTE.
     let metrics = http_get(&health2, "/metrics");
@@ -407,35 +403,43 @@ fn bit_flip_in_active_segment_is_bounded_reported_quarantined_and_served() {
         Some(loss_bytes),
         "the online recovery counter agrees with the offline loss report"
     );
-    assert!(
+    assert_eq!(
         metric_value(
             &metrics,
             "ironbus_recovery_loss_records{reason=\"corrupt_record_body\"}"
-        )
-        .is_some_and(|r| r >= 1),
-        "the per-reason lost-records series is present: {metrics}"
+        ),
+        Some(1),
+        "one record is lost: {metrics}"
     );
 
-    // NO SILENT MISREAD + SERVED: the surviving prefix (records 0..=9) is delivered byte-exact;
-    // the flipped record is NEVER delivered (neither corrupt nor "repaired"), and nothing past it
-    // is invented.
-    let (out, _e, code) = run(&["sub", "--addr", &addr2, "--max", "100", "--ack"]);
-    assert_eq!(code, 0, "consume after recovery succeeds");
+    // NO SILENT MISREAD + SERVED: all other records are delivered byte-exact, at their old offsets.
+    // The flipped one is NEVER delivered (neither corrupt nor "repaired").
+    let mut out = String::new();
+    for _ in 0..2 {
+        // A fetch that comes to the damage ends there and says so. The next one goes on behind it.
+        let (part, _e, code) = run(&["sub", "--addr", &addr2, "--max", "100", "--ack"]);
+        assert_eq!(code, 0, "consume after recovery succeeds");
+        out.push_str(&part);
+    }
+    let intact: Vec<u64> = (0..20).filter(|&i| i != 10).collect();
     assert_eq!(
         delivered_offsets(&out),
-        (0..10).collect::<Vec<u64>>(),
-        "exactly the intact prefix survives, in order: {out}"
+        intact,
+        "every intact record survives, in order: {out}"
     );
     let got = payloads(&out);
-    let want: Vec<String> = (0..10).map(|i| format!("bitflip-rec-{i:02}")).collect();
+    let want: Vec<String> = intact
+        .iter()
+        .map(|i| format!("bitflip-rec-{i:02}"))
+        .collect();
     assert_eq!(got, want, "the surviving records are byte-exact: {out}");
 
-    // SERVED (continues): the log accepts new appends at the truncated head.
+    // SERVED (continues): the log accepts new appends, and no offset is used twice.
     let (out, _e, code) = run(&["pub", "--addr", &addr2, "after-flip"]);
     assert_eq!(code, 0, "the log continues accepting appends");
-    assert_eq!(out.trim(), "10", "the append lands at the truncated head");
+    assert_eq!(out.trim(), "20", "the append lands behind the old records");
 
-    // The poisoned span was QUARANTINED (a forensic copy, not a silent unlink).
+    // The damaged record was QUARANTINED (a forensic copy, not a silent unlink).
     drop(broker2);
     let quarantined: Vec<String> = std::fs::read_dir(scratch.join("data").join("quarantine"))
         .expect("the quarantine dir exists after a corruption skip")

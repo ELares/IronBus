@@ -59,8 +59,8 @@ can weaken I2.
 No ack is observable for a record that is not already covered by a returned
 `fdatasync` on the active segment. The active segment IS the write-ahead log
 (ADR 0001); there is no separate WAL file, so "covered by a returned `fdatasync`"
-is the whole durability condition. On a power loss, recovery yields the longest
-valid prefix of acked records and truncates any unsynced, never-acked tail; an
+is the whole durability condition. On a power loss, recovery keeps every
+acked record and truncates the unsynced, never-acked tail where it is torn; an
 acknowledged record is never in that truncated tail, so ACKNOWLEDGED loss on
 power loss is ZERO.
 
@@ -190,8 +190,8 @@ The precise ack timing and bound, per level:
 
 - **`sync`**: the ack is released only AFTER `Log::sync` (the covering
   `fdatasync`) returns `Ok`, so the record is durable when the producer sees the
-  `PubAck`. Worst-case loss is ZERO: on a power cut recovery yields the longest
-  valid prefix and truncates the unsynced tail, which was never acked.
+  `PubAck`. Worst-case loss is ZERO: on a power cut recovery only truncates
+  the unsynced tail, which was never acked.
 - **`interval`**: the ack is released after the record's bytes are in the OS page
   cache (the visible head advances via `Log::flush_no_sync`), which happens
   BEFORE the windowed `fdatasync`. A background window forces a covering
@@ -285,7 +285,7 @@ the relaxed levels or on-device hardware.
 | fsyncgate fault injection: no false-success on a retried failed sync, and a writer freeze | PROVEN | `fatal_fsync_freeze_loses_no_acked_record`, `fatal_fsync_freeze_during_a_roll_loses_no_acked_record`, `a_sync_fault_at_any_point_loses_no_acked_record` (`crash_recovery.rs`); the freeze itself is `Log::sync` returning `WriterFrozen` (`log.rs`). |
 | Crash-after-create: segments never vanish | PROVEN | the parent-directory fsync in `Log::start_segment` (`log.rs`) plus `recovery_fails_closed_when_a_fault_strikes_the_roll_forward` (`crash_recovery.rs`). |
 | Group commit shows syncs-per-record < 1 under concurrent load | PROVEN | `a_batch_of_concurrent_produces_issues_one_fdatasync_not_n` (`actor.rs`): N produces, one `fdatasync`. |
-| Torn mid-batch write exercises the #5 checksum and #7 stop-at-first-bad-frame path (not just clean truncation) | PROVEN | `last_record_corruption_drops_only_that_record`, `mid_log_header_corruption_stops_at_the_first_bad_record`, `mid_log_body_corruption_stops_at_the_first_bad_record`, `arbitrary_byte_corruption_yields_a_valid_prefix_or_clean_error` (`crash_recovery.rs`); the #45 conformance corpus driven through real recovery in `crates/ironbus-storage/tests/conformance_recovery.rs` and the per-frame corruption cases (including the over-threshold xxh3-field flip) in `crates/ironbus-storage/tests/corruption_corpus.rs`. Recovery stops at the FIRST bad frame and reports a typed `ReasonCode` (I1, I3). |
+| Torn mid-batch write exercises the #5 checksum and the #7 recovery path (not just clean truncation) | PROVEN | `last_record_corruption_drops_only_that_record`, `mid_log_header_corruption_costs_only_that_record`, `mid_log_body_corruption_costs_only_that_record`, `arbitrary_byte_corruption_loses_one_record_or_is_a_clean_error` (`crash_recovery.rs`); the #45 conformance corpus driven through real recovery in `crates/ironbus-storage/tests/conformance_recovery.rs` and the per-frame corruption cases (including the over-threshold xxh3-field flip) in `crates/ironbus-storage/tests/corruption_corpus.rs`. Recovery gives up what is damaged and nothing else, and reports a typed `ReasonCode` (I1, I3). |
 | Per-level loss guarantee asserted under crash-at-every-step (zero for `sync`, bounded-and-reported for `interval`, declared window for `async`) | PROVEN | the `sync` row (zero acked loss) is proven by the crash-recovery sweeps; the `interval` (loses at most the flush window), `async`, and `none` rows are proven by the engine durability suite (`engine.rs`): `the_default_level_is_sync_and_acks_only_post_fsync_zero_acked_loss`, `async_loses_the_unsynced_tail_on_a_power_cut_but_sync_loses_nothing_same_harness`, `interval_acks_within_the_window_and_a_crash_loses_at_most_the_window`, and the roll/shutdown barrier tests. |
 | Throughput / latency / bytes-at-risk curve across all levels on real ARM SD/eMMC, feeding #19 | RESIDUAL (device) | not host-side reproducible; see section 5. |
 

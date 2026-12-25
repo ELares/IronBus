@@ -491,11 +491,14 @@ fn every_message_arrives_or_is_reported_as_lost() {
     }
 }
 
-/// The broker does not start with new damage in a finished file unless it is told to give it up. Then it goes on
-/// where it stopped, as if the messages had gone bad while it was running.
+/// The broker does not start with new damage in a finished file unless it is told to give it up. In the file that
+/// it was writing to when it stopped, it always gives it up. Then it goes on where it stopped, as if the messages
+/// had gone bad while it was running.
 #[test]
 fn a_restart_gives_up_nothing_but_the_damaged_messages() {
+    let mut damaged_in = BTreeMap::new();
     for route in ROUTES {
+        let is_shared = matches!(route, Route::Shared | Route::SharedByKey);
         for seed in 0..20 {
             let mut random = SplitMix64::new(seed);
             let mut broker = Broker::new(route);
@@ -513,12 +516,20 @@ fn a_restart_gives_up_nothing_but_the_damaged_messages() {
             }
             broker.engine.checkpoint_all_groups().unwrap();
             let offsets: Vec<u64> = broker.messages.keys().copied().collect();
+            let mut is_refused = false;
             for _ in 0..=random.below(4) {
-                let offset = offsets[usize::try_from(random.below(60)).unwrap()];
-                let message = payload(broker.messages[&offset].0);
-                // What a restart does about damage in the file that is written to is another matter.
-                if find(&broker.disk, &message).2 {
+                // One of any, or one of the last, which are in the file that is still written to.
+                let last = if random.below(2) == 0 { 5 } else { 60 };
+                let offset = offsets[usize::try_from(59 - random.below(last)).unwrap()];
+                if broker.damaged.contains(&offset) {
+                    continue;
+                }
+                let (_, _, finished) = find(&broker.disk, &payload(broker.messages[&offset].0));
+                // The streams that share one log lose all that is behind such damage.
+                if finished || !is_shared {
                     broker.damage(offset, 2);
+                    is_refused |= finished;
+                    *damaged_in.entry(finished).or_insert(0) += 1;
                 }
             }
 
@@ -529,43 +540,73 @@ fn a_restart_gives_up_nothing_but_the_damaged_messages() {
                 message.1 = Fate::Waiting;
             }
             let disk = broker.disk;
-            let refused = |setting| {
-                let opened = Broker::open(disk.clone(), disk.clone(), route, setting);
-                matches!(
-                    opened.err(),
-                    Some(EngineError::Storage(StorageError::Damaged(_)))
-                )
-            };
-            assert_eq!(refused(DamagedSegments::Refuse), !damaged.is_empty());
-            if matches!(route, Route::Shared | Route::SharedByKey) {
-                assert_eq!(refused(DamagedSegments::Accept), !damaged.is_empty());
-                continue;
+            let open = |setting| Broker::open(disk.clone(), disk.clone(), route, setting);
+            let (refuse, accept) = (DamagedSegments::Refuse, DamagedSegments::Accept);
+            if is_refused {
+                for setting in [refuse, accept] {
+                    if setting == refuse || is_shared {
+                        let error = open(setting).err();
+                        let is_damaged =
+                            matches!(error, Some(EngineError::Storage(StorageError::Damaged(_))));
+                        assert!(is_damaged, "{route:?}, seed {seed}: {error:?}");
+                    }
+                }
+                if is_shared {
+                    continue;
+                }
             }
-            for setting in [DamagedSegments::Accept, DamagedSegments::Refuse] {
-                let mut broker = Broker::open(disk.clone(), disk.clone(), route, setting).unwrap();
+            // The second start finds no new damage, and the messages that came after the first one.
+            for setting in [if is_refused { accept } else { refuse }, refuse] {
+                let mut broker = open(setting).unwrap();
                 broker.messages.clone_from(&messages);
                 broker.damaged.clone_from(&damaged);
-                if (route, setting) == (Route::Default, DamagedSegments::Accept) {
+                if route == Route::Default && messages.len() == 60 {
                     let counters = broker.engine.counters();
                     assert_eq!(counters.records_skipped, damaged.len() as u64);
                     let end = damaged.last().map_or(0, |last| last + 1);
                     assert_eq!(counters.last_skip_offset, end);
                 }
+                for _ in 0..4 {
+                    broker.produce();
+                }
+                for (&offset, &(number, _)) in &broker.messages {
+                    messages.insert(offset, (number, Fate::Waiting));
+                }
+                let new = messages.iter().filter(|(_, message)| message.0 >= 60);
+                let new = new.map(|(offset, _)| offset);
                 broker.drain();
                 let left = broker.with_fate(Fate::Waiting);
                 assert!(
-                    waiting.iter().all(|offset| !left.contains(offset)),
+                    waiting
+                        .iter()
+                        .chain(new)
+                        .all(|offset| !left.contains(offset)),
                     "{route:?}, seed {seed}: {left:?} of {waiting:?}"
                 );
             }
         }
     }
+    assert!(
+        damaged_in[&true] > 100 && damaged_in[&false] > 100,
+        "{damaged_in:?}"
+    );
 }
 
 /// Dead letters and prepared transactions are in logs of their own, which follow the same setting.
 #[test]
 fn a_damaged_dead_letter_or_transaction_costs_nothing_but_itself() {
-    for log in ["dlq", "txn"] {
+    let (refuse, accept) = (DamagedSegments::Refuse, DamagedSegments::Accept);
+    let in_newest = (&[19][..], [(refuse, true), (accept, true), (refuse, true)]);
+    let in_both = (
+        &[4, 19][..],
+        [(refuse, false), (accept, true), (refuse, true)],
+    );
+    for (log, (damaged, starts)) in [
+        ("dlq", in_newest),
+        ("dlq", in_both),
+        ("txn", in_newest),
+        ("txn", in_both),
+    ] {
         let disk = InMemoryFs::new();
         let mut config = config(StorageMode::PerStreamLogs);
         config.delivery = DeliveryConfig::new(1, false, vec![]).unwrap();
@@ -587,16 +628,19 @@ fn a_damaged_dead_letter_or_transaction_costs_nothing_but_itself() {
             assert!(matches!(polled, Poll::Parked { .. }), "{polled:?}");
         }
         drop(engine);
-        flip(&disk.subdir(log).unwrap(), &payload(4), 3, 0);
+        for &number in damaged {
+            let dir = disk.subdir(log).unwrap();
+            assert_eq!(find(&dir, &payload(number)).2, number == 4);
+            flip(&dir, &payload(number), 3, 0);
+        }
 
-        let (refuse, accept) = (DamagedSegments::Refuse, DamagedSegments::Accept);
-        for (setting, starts) in [(refuse, false), (accept, true), (refuse, true)] {
+        for (setting, starts) in starts {
             config.log.damaged_segments = setting;
             match Engine::open(disk.clone(), ManualClock::new(), config.clone()) {
                 Ok(engine) => {
                     assert!(starts, "{log}");
-                    let transactions = engine.txn_prepared_count() as u64;
-                    assert_eq!(engine.dlq_records() + transactions, 19, "{log}");
+                    let left = engine.dlq_records() + engine.txn_prepared_count() as u64;
+                    assert_eq!(left, 20 - damaged.len() as u64, "{log}");
                 }
                 Err(EngineError::Storage(StorageError::Damaged(_))) => assert!(!starts, "{log}"),
                 Err(e) => panic!("{log}: {e}"),

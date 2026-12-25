@@ -10,12 +10,15 @@
 //! (`docs/RECOVERY.md`). So if the headers are lost in two places, the records between them cannot be told
 //! from the damage and count as damaged too. The seek index keeps such stretches short: it holds a known
 //! place every few KiB.
+//!
+//! In the newest segment, a record that cannot be read may also be one that a crash has cut off. What tells
+//! the two apart is what comes behind it, see [`SegmentReader::scan_newest`].
 
 use bytes::Bytes;
 use ironbus_core::codec;
 use ironbus_core::format::{
-    header_offsets, RECORD_HEADER_LEN, RECORD_SUBJECT_LEN_PREFIX, SEGMENT_FOOTER_LEN,
-    SEGMENT_HEADER_LEN,
+    header_offsets, RECORD_HEADER_LEN, RECORD_SUBJECT_LEN_PREFIX, RECORD_TRAILER_LEN,
+    SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN,
 };
 use ironbus_core::segment::SegmentFooter;
 use ironbus_core::types::{Offset, Seq};
@@ -23,7 +26,8 @@ use ironbus_core::types::{Offset, Seq};
 use crate::io::RandomAccessFile;
 use crate::loss::{LossEvent, ReasonCode};
 use crate::segment::{
-    add_anchor, OwnedRecord, Position, RecoveryScan, SegmentReader, StorageError,
+    add_anchor, has_post_header_prefix_field, OwnedRecord, Position, RecoveryScan, SegmentReader,
+    StorageError,
 };
 
 /// A run of records that can no longer be read.
@@ -88,6 +92,9 @@ const HEAD_BYTES: u64 = (RECORD_HEADER_LEN + RECORD_SUBJECT_LEN_PREFIX) as u64;
 /// The last field of a record: its total length.
 const TOTAL_LEN_BYTES: u64 = 4;
 
+/// The length of a record without any content.
+const MIN_RECORD_BYTES: u64 = (RECORD_HEADER_LEN + RECORD_TRAILER_LEN) as u64;
+
 /// The part of the segment file a walk holds in memory.
 struct Window {
     bytes: Bytes,
@@ -146,6 +153,84 @@ pub(crate) struct Survey {
     pub(crate) max_timestamp_ms: u64,
     /// Where the last record ends.
     pub(crate) end_byte: u64,
+    /// The offset after the last intact record.
+    next: u64,
+}
+
+impl Survey {
+    /// A survey that has got to the record at `at` and found no damage before it. `anchors` and
+    /// `max_timestamp_ms` are those of the records that it has seen.
+    fn up_to(at: Position, anchors: Vec<Position>, max_timestamp_ms: u64) -> Survey {
+        Survey {
+            anchors,
+            damaged: Vec::new(),
+            max_timestamp_ms,
+            end_byte: at.1,
+            next: at.0,
+        }
+    }
+
+    /// Takes in the intact record at `at`.
+    fn add_intact(&mut self, at: Position, len: u64, timestamp_ms: u64) {
+        if at.0 == self.next {
+            add_anchor(&mut self.anchors, at);
+        } else {
+            self.anchors.push(at);
+        }
+        self.next = at.0 + 1;
+        self.max_timestamp_ms = self.max_timestamp_ms.max(timestamp_ms);
+        self.end_byte = at.1 + len;
+    }
+
+    /// Takes in damaged records, which must come after all others.
+    fn add_damaged(&mut self, damaged: Vec<DamagedRange>) {
+        for range in damaged {
+            self.end_byte = self.end_byte.max(range.end_byte);
+            range.add_to(&mut self.damaged);
+        }
+    }
+
+    /// How many records are damaged.
+    fn damaged_records(&self) -> u64 {
+        self.damaged.iter().map(DamagedRange::records).sum()
+    }
+}
+
+/// What an intact header says about its record.
+struct Header {
+    len: u64,
+    /// The length without that of the subject or stream tag, which the checksum of the header does not cover.
+    /// The record cannot be shorter than this.
+    min_len: u64,
+    /// The offset that belongs to its sequence.
+    offset: Option<u64>,
+}
+
+/// A place where the last record of a segment may end, because the length in front of it leads back to a place
+/// in the segment.
+struct PossibleEnd {
+    end: u64,
+    /// Where the record would start.
+    start: u64,
+    /// The offset of the record, if there really is the header of one with this length.
+    offset: Option<u64>,
+}
+
+/// What is certain about the place behind a record that cannot be read.
+enum Behind {
+    /// Another record starts there.
+    Record(Position),
+    /// The last record ends there.
+    End(Position),
+    Nothing,
+}
+
+/// Where the last record can end if the last byte that is not zero ends at `written`: it is one of the four of
+/// the length at the end of a record, whose upper ones can be zero, or belongs to a footer or a record that a
+/// crash has cut off.
+fn end_range(written: u64) -> std::ops::RangeInclusive<u64> {
+    let behind = SEGMENT_FOOTER_LEN as u64;
+    written.saturating_sub(behind)..=written.saturating_add(TOTAL_LEN_BYTES - 1)
 }
 
 /// What a walk finds where a record should start.
@@ -289,27 +374,35 @@ impl<F: RandomAccessFile> SegmentReader<F> {
 
     /// Walks the records from `from` to `to` and notes down what it finds.
     pub(crate) fn survey(&self, from: Position, to: Position) -> Result<Survey, StorageError> {
-        let mut survey = Survey {
-            anchors: Vec::new(),
-            damaged: Vec::new(),
-            max_timestamp_ms: 0,
-            end_byte: from.1,
-        };
-        let mut expected = from.0;
-        survey.damaged = self.walk_records(from, to, |at, len, timestamp_ms| {
-            if at.0 == expected {
-                add_anchor(&mut survey.anchors, at);
-            } else {
-                survey.anchors.push(at);
-            }
-            expected = at.0 + 1;
-            survey.max_timestamp_ms = survey.max_timestamp_ms.max(timestamp_ms);
-            survey.end_byte = at.1 + len;
-        })?;
-        if let Some(last) = survey.damaged.last() {
-            survey.end_byte = survey.end_byte.max(last.end_byte);
-        }
+        let mut survey = Survey::up_to(from, Vec::new(), 0);
+        self.survey_into(&mut survey, from, to)?;
         Ok(survey)
+    }
+
+    /// Walks the records from `from` to `to`, which come after those that `survey` has seen.
+    fn survey_into(
+        &self,
+        survey: &mut Survey,
+        from: Position,
+        to: Position,
+    ) -> Result<(), StorageError> {
+        let damaged = self.walk_records(from, to, |at, len, timestamp_ms| {
+            survey.add_intact(at, len, timestamp_ms);
+        })?;
+        survey.add_damaged(damaged);
+        Ok(())
+    }
+
+    /// The footer of this segment if it has `record_count` records, none of them damaged.
+    fn footer_for(&self, record_count: u32) -> SegmentFooter {
+        let header = self.header();
+        let last = u64::from(record_count.saturating_sub(1));
+        SegmentFooter {
+            segment_id: header.segment_id,
+            last_seq: Seq::new(header.base_seq.get().saturating_add(last)),
+            record_count,
+            damaged_records: 0,
+        }
     }
 
     /// Scans a segment that has damaged records or a damaged footer. It must be finished, which is certain once
@@ -325,21 +418,9 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         &self,
         next_base: Option<u64>,
     ) -> Result<Option<RecoveryScan>, StorageError> {
-        let header = *self.header();
         let from = self.first_position();
-        let footer_for = |record_count: u32| SegmentFooter {
-            segment_id: header.segment_id,
-            last_seq: Seq::new(
-                header
-                    .base_seq
-                    .get()
-                    .saturating_add(u64::from(record_count.saturating_sub(1))),
-            ),
-            record_count,
-            damaged_records: 0,
-        };
         let stored = self.stored_footer()?.filter(|footer| {
-            let expected = footer_for(footer.record_count);
+            let expected = self.footer_for(footer.record_count);
             (footer.segment_id, footer.last_seq) == (expected.segment_id, expected.last_seq)
         });
         let mut footer = if let Some(footer) = stored {
@@ -349,7 +430,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             let Some(count) = count.and_then(|count| u32::try_from(count).ok()) else {
                 return Ok(None);
             };
-            footer_for(count)
+            self.footer_for(count)
         };
 
         let last = from.0.saturating_add(u64::from(footer.record_count));
@@ -371,12 +452,11 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             return Ok(None);
         }
 
-        let damaged_records = survey.damaged.iter().map(DamagedRange::records);
-        footer.damaged_records = u32::try_from(damaged_records.sum::<u64>())
+        footer.damaged_records = u32::try_from(survey.damaged_records())
             .unwrap_or(footer.record_count)
             .max(footer.damaged_records);
         Ok(Some(RecoveryScan {
-            header,
+            header: *self.header(),
             footer: Some(footer),
             record_count: u64::from(footer.record_count),
             max_timestamp_ms: survey.max_timestamp_ms,
@@ -384,9 +464,208 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             clean: survey.damaged.is_empty(),
             tail_reason: None,
             valid_end: survey.end_byte,
+            written_end: survey.end_byte,
+            records_behind: 0,
             anchors: survey.anchors,
             damaged: survey.damaged,
             stale_footer: stored != Some(footer),
+        }))
+    }
+
+    /// Scans the newest segment of a log, the one that was written to last. `prefix` is what
+    /// [`SegmentReader::scan_recovery`] has found in it.
+    ///
+    /// It ends where writing stopped, which can be in the middle of a record. Such a record is no loss, because
+    /// nobody has been told that it is safe. But a record that was written to its end and cannot be read is
+    /// damaged, and the ones behind it are not lost. It was written to its end for certain if another one
+    /// follows, or if its length leads to the end of what was written. Then the scan goes on behind it, and has
+    /// the footer that the segment should get, because nothing more belongs into a segment with damage.
+    ///
+    /// If `cut_at_damage`, the scan stays that of the intact records before the damage, and counts the ones
+    /// behind it as lost.
+    pub(crate) fn scan_newest(
+        &self,
+        prefix: Result<RecoveryScan, StorageError>,
+        cut_at_damage: bool,
+    ) -> Result<RecoveryScan, StorageError> {
+        let first = self.first_position();
+        let (mut survey, mut at) = match &prefix {
+            Ok(scan) if !scan.clean => {
+                let at = (first.0 + scan.record_count, scan.valid_end);
+                let anchors = scan.anchors.clone();
+                (Survey::up_to(at, anchors, scan.max_timestamp_ms), at)
+            }
+            Err(StorageError::RecoveredSequenceMismatch { .. }) => {
+                (Survey::up_to(first, Vec::new(), 0), first)
+            }
+            _ => return prefix,
+        };
+        let written = self.written_end(at.1)?;
+        let ends = self.possible_ends(written)?;
+        let mut window = Window::new((at.1, self.file_len()), false);
+        let tail_reason = loop {
+            let reason = match self.look_at(&mut window, at, self.file_len())? {
+                Found::Intact { len, timestamp_ms } => {
+                    survey.add_intact(at, len, timestamp_ms);
+                    at = (at.0 + 1, at.1 + len);
+                    continue;
+                }
+                Found::BadBody { .. } => ReasonCode::CorruptRecordBody,
+                Found::Nothing(reason) => reason,
+            };
+            let header = self.header_at(&mut window, at.1)?;
+            match self.look_behind(&mut window, at, header.as_ref(), written, &ends)? {
+                Behind::Record(next) => {
+                    self.survey_into(&mut survey, at, next)?;
+                    at = next;
+                }
+                Behind::End(end) => {
+                    self.survey_into(&mut survey, at, end)?;
+                    at = end;
+                    break ReasonCode::TornTail;
+                }
+                Behind::Nothing => {
+                    let len = header.map_or(MIN_RECORD_BYTES, |header| header.len);
+                    let last_end = self.file_len().min(*end_range(written).end());
+                    let is_cut_off = at.1 + len > last_end;
+                    break if is_cut_off {
+                        ReasonCode::TornTail
+                    } else {
+                        reason
+                    };
+                }
+            }
+        };
+
+        let record_count = at.0 - first.0;
+        if cut_at_damage || survey.damaged.is_empty() {
+            let mut scan = prefix?;
+            if survey.damaged.is_empty() {
+                scan.tail_reason = Some(tail_reason);
+            }
+            scan.written_end = written;
+            scan.records_behind = (record_count - scan.record_count).max(1);
+            return Ok(scan);
+        }
+        let count = |n: u64| u32::try_from(n).map_err(|_| StorageError::SegmentFull);
+        let mut footer = self.footer_for(count(record_count)?);
+        // It has one already if the crash came between the end of this segment and the start of the next one.
+        let stored = self.stored_footer()?.filter(|stored| {
+            self.records_end() == at.1 && stored.record_count == footer.record_count
+        });
+        let given_up = stored.map_or(0, |stored| stored.damaged_records);
+        footer.damaged_records = count(survey.damaged_records())?.max(given_up);
+        Ok(RecoveryScan {
+            header: *self.header(),
+            footer: Some(footer),
+            record_count,
+            max_timestamp_ms: survey.max_timestamp_ms,
+            last_seq: footer.last_seq,
+            clean: false,
+            tail_reason: Some(tail_reason),
+            valid_end: at.1,
+            written_end: stored.map_or(written.max(at.1), |_| at.1),
+            records_behind: 1,
+            anchors: survey.anchors,
+            damaged: survey.damaged,
+            stale_footer: stored != Some(footer),
+        })
+    }
+
+    /// Looks for a place behind the record at `at` that is certain, although that record cannot be read.
+    /// `header` is its header, if that is intact. `written` is where the last byte of the segment ends that is
+    /// not zero, and `ends` are the [`SegmentReader::possible_ends`] there.
+    ///
+    /// A message can contain anything, also a whole record. So nothing counts that may lie inside the record
+    /// at `at`, or that leaves too little space for the records before it.
+    fn look_behind(
+        &self,
+        window: &mut Window,
+        at: Position,
+        header: Option<&Header>,
+        written: u64,
+        ends: &[PossibleEnd],
+    ) -> Result<Behind, StorageError> {
+        // A record in the place of another one says nothing about where that one ends.
+        let is_own = header.map_or(true, |header| header.offset == Some(at.0));
+        let min_len = header.map_or(MIN_RECORD_BYTES, |header| header.min_len);
+        for last in ends {
+            let Some(before) = last.start.checked_sub(at.1) else {
+                continue;
+            };
+            if before == 0 && is_own && last.end - last.start >= min_len {
+                return Ok(Behind::End((at.0 + 1, last.end)));
+            }
+            // If the header of the last record is damaged too, it can still be the next one.
+            let is_next = || is_own && header.is_some_and(|header| header.len == before);
+            let records = match last.offset {
+                Some(offset) => offset.saturating_sub(at.0),
+                None => u64::from(is_next()),
+            };
+            if records > 0 && before >= min_len.max(records.saturating_mul(MIN_RECORD_BYTES)) {
+                return Ok(Behind::End((at.0 + records + 1, last.end)));
+            }
+        }
+        let Some(header) = header else {
+            return Ok(Behind::Nothing);
+        };
+        let next = (at.0 + 1, at.1 + header.len);
+        if is_own && end_range(written).contains(&next.1) && next.1 <= self.file_len() {
+            return Ok(Behind::End(next));
+        }
+        let follower = self.header_at(window, next.1)?;
+        Ok(match follower.and_then(|header| header.offset) {
+            Some(offset) if offset == next.0 => Behind::Record(next),
+            _ => Behind::Nothing,
+        })
+    }
+
+    /// The places where the last record may end, if the last byte that is not zero ends at `written`.
+    fn possible_ends(&self, written: u64) -> Result<Vec<PossibleEnd>, StorageError> {
+        let first = self.first_position().1;
+        let mut window = Window::new((first, self.file_len()), true);
+        let mut ends = Vec::new();
+        for end in end_range(written).rev() {
+            if end > self.file_len() || end < first + MIN_RECORD_BYTES {
+                continue;
+            }
+            let len = window.get(self, end - TOTAL_LEN_BYTES, end)?;
+            let len = u64::from(u32::from_le_bytes([len[0], len[1], len[2], len[3]]));
+            if (MIN_RECORD_BYTES..=end - first).contains(&len) {
+                let start = end - len;
+                let header = self.header_at(&mut window, start)?;
+                ends.push(PossibleEnd {
+                    end,
+                    start,
+                    offset: header.filter(|h| h.len == len).and_then(|h| h.offset),
+                });
+            }
+        }
+        Ok(ends)
+    }
+
+    /// The header at `start`, if there is an intact one.
+    fn header_at(&self, window: &mut Window, start: u64) -> Result<Option<Header>, StorageError> {
+        let end = self.file_len().min(start.saturating_add(HEAD_BYTES));
+        if start >= end {
+            return Ok(None);
+        }
+        let head = window.get(self, start, end)?;
+        let Ok(len) = codec::decoded_len(head) else {
+            return Ok(None);
+        };
+        let tag = if has_post_header_prefix_field(head[header_offsets::FLAGS]) {
+            u16::from_le_bytes([head[RECORD_HEADER_LEN], head[RECORD_HEADER_LEN + 1]])
+        } else {
+            0
+        };
+        let mut seq = [0; 8];
+        seq.copy_from_slice(&head[header_offsets::SEQ..header_offsets::SEQ + 8]);
+        let index = u64::from_le_bytes(seq).checked_sub(self.header().base_seq.get());
+        Ok(Some(Header {
+            len: len as u64,
+            min_len: len as u64 - u64::from(tag),
+            offset: index.and_then(|index| self.header().base_offset.get().checked_add(index)),
         }))
     }
 
@@ -548,6 +827,39 @@ mod tests {
 
         fn flip(&mut self, byte: usize, bit: u64) {
             self.bytes[byte] ^= 1 << bit;
+        }
+
+        /// The segment before it is finished: without its footer, but with room for more records.
+        fn unfinished(&self, room: usize) -> Image {
+            let mut image = self.clone();
+            let end = self.frame(self.records() - 1).end;
+            image.bytes.truncate(end);
+            image.bytes.resize(end + room, 0);
+            image
+        }
+
+        /// What recovery finds if this is the newest segment of the log.
+        fn scan_newest(&self) -> RecoveryScan {
+            let reader = self.reader();
+            let scan = reader.scan_newest(reader.scan_recovery(), false);
+            scan.unwrap()
+        }
+
+        /// Checks that recovery finds all records but the ones in `lost`, and nothing behind them.
+        fn check_newest(&self, lost: &[(usize, usize)]) {
+            let scan = self.scan_newest();
+            assert_eq!(runs(&scan.damaged), lost);
+            let end = (scan.record_count, scan.valid_end);
+            assert_eq!(end, (self.records() as u64, self.starts[self.records()]));
+            assert_eq!(scan.tail_loss(), None);
+            assert_eq!(scan.has_new_damage(), !lost.is_empty());
+            let damaged = lost.iter().map(|(from, to)| to - from).sum::<usize>();
+            let footer = scan.footer.map(|footer| {
+                assert_eq!(footer.last_seq.get(), BASE_SEQ + scan.record_count - 1);
+                (u64::from(footer.record_count), footer.damaged_records)
+            });
+            let expected = (scan.record_count, u32::try_from(damaged).unwrap());
+            assert_eq!(footer, (damaged > 0).then_some(expected));
         }
     }
 
@@ -908,6 +1220,243 @@ mod tests {
                 bytes[end..].fill(0);
             }
         }
+    }
+
+    #[test]
+    fn a_flipped_bit_in_the_newest_segment_costs_one_record_wherever_it_is() {
+        let intact = Image::new(&[5, 0, 30, 12, 1, 70, 3, 40]);
+        for room in [0, 5_000] {
+            let intact = intact.unfinished(room);
+            intact.check_newest(&[]);
+            for record in 0..intact.records() {
+                for byte in intact.frame(record) {
+                    for bit in 0..8 {
+                        let mut image = intact.clone();
+                        image.flip(byte, bit);
+                        image.check_newest(&[(record, record + 1)]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A sector that has gone bad rarely ends where a record does.
+    #[test]
+    fn damage_across_two_records_of_the_newest_segment_costs_these_two() {
+        let intact = Image::new(&[60; 9]).unfinished(100);
+        for record in 0..8 {
+            let border = intact.frame(record).end;
+            for (before, after) in [(1, 1), (5, 3), (40, 40), (60, 90)] {
+                let mut image = intact.clone();
+                image.bytes[border - before..border + after].fill(0xff);
+                image.check_newest(&[(record, record + 2)]);
+            }
+        }
+    }
+
+    /// Nothing says how many records the newest segment has. Whatever is damaged in it, though, it costs no more
+    /// than in a finished one if the last record can be found from the end, and nothing passes for a record that
+    /// is none.
+    #[test]
+    fn several_damaged_records_in_the_newest_segment_cost_no_more_than_they_must() {
+        let intact = Image::new(&(0..30).map(|i| i * 11 % 90).collect::<Vec<_>>());
+        let from = intact.starts[0];
+        let len = intact.starts[30] - from;
+        let mut cut_off = 0;
+        for seed in 0..4_000u64 {
+            let mut image = intact.clone();
+            let mut rng = SplitMix64::new(seed);
+            for _ in 0..2 + seed % 4 {
+                let random = rng.next_u64();
+                let byte = usize::try_from(from + random % len).unwrap();
+                image.flip(byte, random >> 61);
+            }
+            let (_, mut lost) = image.survey();
+            let image = image.unfinished(usize::try_from(seed % 3 * 70).unwrap());
+            let scan = image.scan_newest();
+            let end = BASE_OFFSET + scan.record_count;
+            if scan.record_count == 30 {
+                assert_eq!(scan.tail_loss(), None);
+            } else {
+                let frame = image.frame(29);
+                assert_ne!(image.bytes[frame.clone()], intact.bytes[frame]);
+                // Everything from the first record on that nothing certain comes behind.
+                assert_eq!(scan.tail_loss().unwrap().byte_offset_start, scan.valid_end);
+                let mut damaged = lost.iter_mut();
+                let tail = damaged.find(|range| (range.from..range.to).contains(&end));
+                let tail = tail.unwrap();
+                (tail.to, tail.end_byte) = (end, scan.valid_end);
+                lost.retain(|range| range.from < end);
+                cut_off += 1;
+            }
+            assert_eq!(scan.damaged, lost, "seed {seed}");
+        }
+        assert!((1..200).contains(&cut_off), "{cut_off} of 4000");
+    }
+
+    /// The last record may be cut off by a crash. Damage before it is still told apart from that if its header
+    /// says where to go on. If the header is damaged too, the end of the records can only be found if not more
+    /// than a few bytes were written behind it.
+    #[test]
+    fn a_record_that_is_cut_off_behind_damage_costs_nothing_else() {
+        let intact = Image::new(&[60; 7]);
+        let last = intact.frame(6);
+        for byte in [10, 50] {
+            let mut image = intact.clone();
+            let at = image.frame(2).start + byte;
+            image.flip(at, 0);
+            // The last bytes of a record can be zeros, so that nobody misses them.
+            for end in last.start + 1..last.end - 3 {
+                for room in [0, 200] {
+                    let mut image = image.clone();
+                    image.bytes.truncate(end);
+                    image.bytes.resize(end + room, 0);
+                    let scan = image.scan_newest();
+                    let loss = scan.tail_loss().unwrap();
+                    let few = loss.byte_offset_end <= (last.start + SEGMENT_FOOTER_LEN) as u64;
+                    let expected: (_, &[_]) = if byte == 50 || few {
+                        (6, &[(2, 3)])
+                    } else {
+                        (2, &[])
+                    };
+                    let found = (scan.record_count, &runs(&scan.damaged)[..]);
+                    assert_eq!(found, expected, "cut off at {end}");
+                    let count = usize::try_from(scan.record_count).unwrap();
+                    assert_eq!(loss.byte_offset_start, image.starts[count]);
+                    assert!(loss.byte_offset_end <= end as u64);
+                    assert_eq!(loss.is_data_loss(), count < 6);
+                }
+            }
+        }
+    }
+
+    /// A record that is cut off is no loss, whether there is room for more records behind it or not.
+    #[test]
+    fn a_record_that_is_cut_off_is_no_damage() {
+        let intact = Image::new(&[60, 5, 60]);
+        let last = intact.frame(2);
+        for room in [0, 5_000] {
+            for end in last.start + 1..last.end - 3 {
+                let mut image = intact.clone();
+                image.bytes.truncate(end);
+                image.bytes.resize(end + room, 0);
+                let scan = image.scan_newest();
+                assert_eq!((scan.record_count, scan.valid_end), (2, intact.starts[2]));
+                assert!(scan.damaged.is_empty() && !scan.has_new_damage());
+                let loss = scan.tail_loss().unwrap();
+                assert_eq!(loss.reason_code, ReasonCode::TornTail, "cut off at {end}");
+                assert!(loss.byte_offset_end <= end as u64);
+            }
+            // If its header is damaged too, there may have been a whole one.
+            let mut image = intact.unfinished(room);
+            image.flip(last.start + 10, 0);
+            image.bytes[last.end - 20..last.end].fill(0);
+            let loss = image.scan_newest().tail_loss().unwrap();
+            assert_eq!(loss.reason_code, ReasonCode::CorruptRecordHeader);
+        }
+    }
+
+    /// A message that a crash has cut off right behind a record inside it does not end there.
+    #[test]
+    fn a_record_inside_a_message_does_not_end_the_newest_segment() {
+        for planted_seq in 0..6 {
+            let mut planted = Vec::new();
+            let record = |seq: u64, payload| RecordView {
+                seq: Seq::new(seq),
+                timestamp_ms: seq,
+                flags: RecordFlags::EMPTY,
+                key: b"",
+                headers: b"",
+                payload,
+            };
+            codec::encode(&record(planted_seq, b"planted"), &mut planted).unwrap();
+            let planted_len = planted.len();
+            planted.extend([1; 90]);
+            let file = Arc::new(InMemoryFile::new());
+            let header = SegmentHeader {
+                segment_id: 7,
+                base_seq: Seq::new(0),
+                base_offset: Offset::new(0),
+                created_unix_ms: 0,
+                flags: 0,
+            };
+            let mut writer = SegmentWriter::create(Arc::clone(&file), header).unwrap();
+            writer.append(&record(0, b"first")).unwrap();
+            writer.append(&record(1, b"second")).unwrap();
+            let start = writer.write_pos();
+            writer.append(&record(2, &planted)).unwrap();
+            writer.sync().unwrap();
+            let mut bytes = file.snapshot();
+            bytes.truncate(usize::try_from(start).unwrap() + RECORD_HEADER_LEN + planted_len);
+            let reader = SegmentReader::open(InMemoryFile::from_bytes(bytes)).unwrap();
+            let scan = reader.scan_newest(reader.scan_recovery(), false).unwrap();
+            assert_eq!((scan.record_count, scan.valid_end), (2, start));
+            assert!(scan.damaged.is_empty());
+            assert_eq!(scan.tail_loss().unwrap().reason_code, ReasonCode::TornTail);
+        }
+    }
+
+    /// A log that cannot do without a record ends at the damage. All that is behind it counts as lost.
+    #[test]
+    fn a_log_that_is_cut_at_damage_counts_what_is_behind_it() {
+        let intact = Image::new(&[60; 9]).unfinished(500);
+        for record in 0..9 {
+            for byte in [10, 70] {
+                let mut image = intact.clone();
+                let at = image.frame(record).start + byte;
+                image.flip(at, 0);
+                let reader = image.reader();
+                let scan = reader.scan_newest(reader.scan_recovery(), true).unwrap();
+                assert_eq!(scan.record_count, record as u64);
+                assert_eq!((scan.damaged.len(), scan.footer), (0, None));
+                let loss = scan.tail_loss().unwrap();
+                assert_eq!(loss.byte_offset_start, image.starts[record]);
+                assert!(loss.byte_offset_end > image.starts[9] - 4);
+                assert_eq!(loss.records_lost_estimate, 9 - record as u64);
+                assert!(loss.is_data_loss());
+            }
+        }
+    }
+
+    /// Recovery finishes a segment with damage. If a crash comes before the next segment is there, that one is
+    /// still the newest at the next start, and its damage is nothing new.
+    #[test]
+    fn the_newest_segment_can_be_finished_already() {
+        let mut image = Image::new(&[60; 9]).unfinished(0);
+        let mut lost = Vec::new();
+        for (record, byte) in [(3, 50), (6, 50), (8, 10)] {
+            let at = image.frame(record).start + byte;
+            image.flip(at, 0);
+            lost.push((record, record + 1));
+            image.check_newest(&lost);
+            let footer = image.scan_newest().footer.unwrap();
+            let end = image.frame(8).end;
+            image.bytes.truncate(end);
+            image.bytes.extend(footer.encode());
+
+            let scan = image.scan_newest();
+            assert_eq!((scan.footer, scan.tail_loss()), (Some(footer), None));
+            assert_eq!(runs(&scan.damaged), lost);
+            assert_eq!((scan.has_new_damage(), scan.is_flawed()), (false, true));
+        }
+    }
+
+    /// A record in the place of another one is damage like any other, if it is certain what comes behind it.
+    #[test]
+    fn a_wrong_record_in_the_newest_segment_costs_only_itself() {
+        let intact = Image::new(&[60; 9]).unfinished(100);
+        let copy = |from: usize, to: usize| {
+            let mut image = intact.clone();
+            let start = image.frame(to).start;
+            image.bytes.copy_within(intact.frame(from), start);
+            image
+        };
+        copy(7, 3).check_newest(&[(3, 4)]);
+        copy(3, 7).check_newest(&[(7, 8)]);
+        let at_the_end = copy(4, 8).reader();
+        let scan = at_the_end.scan_newest(at_the_end.scan_recovery(), false);
+        let is_refused = matches!(scan, Err(StorageError::RecoveredSequenceMismatch { .. }));
+        assert!(is_refused, "{scan:?}");
     }
 
     /// Damaged records count for the offsets of the anchors, but not for their timestamps.
