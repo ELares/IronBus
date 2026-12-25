@@ -194,24 +194,30 @@ it as lost (`LogConfig::cut_at_damage`):
 
 ### 1.4 The I3 bounded-loss caps (fail closed)
 
-Recovery refuses to accept UNBOUNDED silent loss. Before returning, it checks the
-loss report against the I3 caps:
+Recovery refuses to accept UNBOUNDED silent loss. Before it changes a segment, it
+checks the loss report against the I3 caps:
 
-- **Per-event cap:** one segment or 64 MiB (`PER_EVENT_BYTE_CAP`), whichever is
-  smaller. No single dropped span may exceed it.
-- **Global cap:** 1% of durable bytes, FLOORED at the per-event cap so a normal
-  torn tail on a tiny log is always in bounds.
+- **Per-event cap:** 64 MiB (`PER_EVENT_BYTE_CAP`). No single dropped span may exceed
+  it. `--max-segment-bytes` makes no difference, because a segment can be longer than
+  that: it takes at least one message, however large, and an older one may come from a
+  time with another setting.
+- **Global cap:** 1% of durable bytes, or the per-event cap if that is more.
+  Otherwise, a small log could not lose a single message.
+
+A torn tail does not count (section 1.3). It is as long as what was being written when
+the crash came: a large message, or with a relaxed durability level a whole segment.
 
 If either cap is exceeded, `Log::open` returns
 `StorageError::ExcessiveRecoveryLoss(CapViolation)` and FAILS the open rather than
-silently dropping more than the caps allow. The torn-tail span counts toward the
-total-skip cap but is excluded from the DATA-loss accounting. See the I3 block of
-`Log::recover`, `LossReport::check_caps` in `loss.rs`, the I3 checker
+silently dropping more than the caps allow. See `Log::settle_losses`,
+`LossReport::check_recovery` in `loss.rs`, the I3 checker
 `check_bounded_loss` in `crates/ironbus-storage/src/invariants.rs`, and I3 in
 [INVARIANTS.md](INVARIANTS.md). Tests:
+`a_recovery_may_lose_one_event_or_one_percent`,
+`a_torn_tail_does_not_count_towards_the_caps`,
 `recovery_fails_closed_when_loss_exceeds_the_per_event_cap`,
-`check_caps_rejects_a_single_oversized_event`,
-`check_caps_rejects_a_cascade_over_the_global_cap`.
+`a_loss_above_the_caps_is_refused_all_the_same`,
+`a_large_message_can_be_lost_from_a_small_segment`.
 
 ### 1.5 The fault schedule is SEEDED and replayable (#384)
 
@@ -845,8 +851,8 @@ are pinned in the frozen-taxonomy test, so they can never silently drift.
 
 The whole point: an operator can state the loss envelope BEFORE running anything,
 because recovery is capped (the I3 caps, section 1.4). A single dropped span can
-never exceed one segment or 64 MiB (`PER_EVENT_BYTE_CAP`), and the total can never
-exceed 1% of durable bytes (floored at the per-event cap). If recovery WOULD exceed
+never exceed 64 MiB (`PER_EVENT_BYTE_CAP`), and the total can never exceed 1% of
+durable bytes, or 64 MiB if that is more. If recovery WOULD exceed
 the caps it FAILS CLOSED (`ExcessiveRecoveryLoss`) rather than silently dropping
 more — so the loss is either within the published bound or the open is refused. The
 `quarantine/` store is likewise capped (oldest blobs evicted first), so the forensic

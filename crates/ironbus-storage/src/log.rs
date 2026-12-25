@@ -2489,7 +2489,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             self.quarantined_bytes = crate::quarantine::persisted_bytes(&self.fs);
         }
         self.loss_report.events.append(&mut losses);
-        self.enforce_loss_caps(durable_bytes)?;
+        // This comes before a segment is changed, so that the next start and the offline tools still see the damage.
+        self.loss_report
+            .check_recovery(durable_bytes)
+            .map_err(StorageError::ExcessiveRecoveryLoss)?;
 
         for scan in flawed {
             if let Err(e) = self.settle_segment(scan) {
@@ -2557,26 +2560,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             );
         }
         Ok(())
-    }
-
-    /// I3: fail closed if recovery would drop more than the bounded-loss caps allow (#120),
-    /// rather than accept unbounded silent loss. The per-event cap is one segment or 64 MiB,
-    /// whichever is smaller. The global cap is 1% of the durable bytes, FLOORED at the
-    /// per-event cap so a single in-cap event (the normal torn tail, even on a tiny log whose
-    /// 1% is under one byte) is always within bounds; without that floor the literal 1% would
-    /// freeze a normal small-log recovery.
-    ///
-    /// [`Log::settle_losses`] calls this BEFORE it changes a file, because fail-closed must leave the
-    /// evidence on disk for the next boot and the offline inspector.
-    fn enforce_loss_caps(&self, durable_bytes: u64) -> Result<(), StorageError> {
-        let per_event_cap = self
-            .config
-            .max_segment_bytes
-            .min(LossReport::PER_EVENT_BYTE_CAP);
-        let global_cap = LossReport::global_loss_cap_bytes(durable_bytes).max(per_event_cap);
-        self.loss_report
-            .check_caps(per_event_cap, global_cap)
-            .map_err(StorageError::ExcessiveRecoveryLoss)
     }
 
     /// Recovers a data directory that contains at least one COMPACTED (v2) segment (#337),
@@ -8551,120 +8534,44 @@ mod tests {
         }
     }
 
+    /// Reserved space behind the damaged end of a log is no part of the loss. Here it is more than a single loss
+    /// may be, so the log could not be opened any more.
     #[test]
     #[cfg_attr(miri, ignore = "takes too long")]
-    fn one_torn_byte_under_a_roll_size_beyond_the_per_event_cap_still_boots() {
-        // THE AVAILABILITY REGRESSION (perf/r5 review): with `max_segment_bytes` ABOVE the I3
-        // per-event cap (64 MiB), an UNBOUNDED torn-tail span [valid_end, file_len) on an
-        // extended active segment would be ~the roll size, exceed the cap, and fail Log::open
-        // with ExcessiveRecoveryLoss after a routine crash — one torn byte would take the broker
-        // down unrecoverably. Bounded at the last non-zero byte, the same boot succeeds and
-        // reports a ONE-BYTE loss event; the next boot is clean and consistent with it.
-        let cfg = LogConfig {
-            max_segment_bytes: 128 * 1024 * 1024, // 2x the 64 MiB per-event cap
-            ..LogConfig::default()
-        };
-        let mut log = open_mem(cfg);
-        log.append(&rec(b"durable")).unwrap();
-        log.sync().unwrap();
-        let file = log.filesystem().open(&segment_file_name(0)).unwrap();
-        let valid_end = file.len().unwrap();
-        // One non-zero torn byte at valid_end, then the roll-size logical extension (written out
-        // for real, as the production preallocate leaves it).
-        file.write_all_at(&[0xAB], valid_end).unwrap();
-        file.set_len(cfg.max_segment_bytes).unwrap();
-        file.sync_all().unwrap();
-        let fs = log.into_filesystem();
-
-        // Boot 1 SUCCEEDS: the reported span is one byte, far under the 64 MiB per-event cap.
-        let log = Log::open(fs, ManualClock::new(), cfg).unwrap();
-        let events = &log.loss_report().events;
-        assert_eq!(events.len(), 1);
-        let e = events[0];
-        assert_eq!(e.byte_offset_start, valid_end);
-        assert_eq!(e.byte_offset_end, valid_end + 1, "one byte, not ~128 MiB");
-        assert_eq!(e.bytes_skipped, 1);
-        assert_eq!(log.recovered_truncated_bytes(), 1);
-        assert_eq!(e.reason_code, ReasonCode::TornTail);
-        assert_eq!(log.quarantined_bytes(), 0, "nothing was lost");
-        assert_eq!(log.next_offset(), Offset::new(1));
-
-        // Boot 2 is CLEAN and consistent with boot 1's report: the file was truncated to the
-        // valid prefix, so nothing is left to report (and the recovered records are unchanged).
-        let fs = log.into_filesystem();
-        let log = Log::open(fs, ManualClock::new(), cfg).unwrap();
-        assert!(
-            log.loss_report().events.is_empty(),
-            "boot 2 reports nothing new"
-        );
-        assert_eq!(log.recovered_truncated_bytes(), 0);
-        assert_eq!(log.next_offset(), Offset::new(1));
-        assert_eq!(read_back(log.filesystem(), 0).len(), 1);
-    }
-
-    #[test]
-    fn a_cap_exceeding_corrupt_tail_fails_closed_without_destroying_the_evidence() {
-        // THE EVIDENCE-DESTRUCTION REGRESSION (perf/r5 review; the ordering predates the branch):
-        // recovery used to run its set_len(valid_end) + sync_all BEFORE the I3 cap check, so a
-        // cap-failing boot TRUNCATED the over-cap corrupt bytes and the NEXT boot opened clean
-        // with an empty loss report — the fail-closed refusal scrubbed the very state the
-        // operator is told to inspect. The cap check now runs BEFORE the destructive truncate:
-        // every cap-failing boot leaves the file byte-identical, so boot 2 (and an offline
-        // inspector) still see the full evidence and fail the same way.
+    fn reserved_space_does_not_count_as_lost() {
+        let max_segment_bytes = 2 * LossReport::PER_EVENT_BYTE_CAP;
         let config = LogConfig {
-            max_segment_bytes: 4096, // the per-event cap: min(4096, 64 MiB) = 4096
-            max_total_bytes: 0,
+            max_segment_bytes,
             ..LogConfig::default()
         };
-        let mut log = open_mem(config);
-        for i in 0..3u8 {
-            log.append(&rec(&[i; 8])).unwrap();
+        let cases: [(&[u8], _); 2] = [
+            (&[0xab], ReasonCode::TornTail),
+            (&[0xff; 100], ReasonCode::CorruptRecordHeader),
+        ];
+        for (tail, reason) in cases {
+            let mut log = open_mem(config);
+            log.append(&rec(b"durable")).unwrap();
+            log.sync().unwrap();
+            let fs = log.into_filesystem();
+            let file = fs.open(&segment_file_name(0)).unwrap();
+            let start = file.len().unwrap();
+            file.write_all_at(tail, start).unwrap();
+            file.set_len(max_segment_bytes).unwrap();
+
+            let log = Log::open(fs.clone(), ManualClock::new(), config).unwrap();
+            let len = tail.len() as u64;
+            let events = &log.loss_report().events;
+            assert_eq!(
+                events[..],
+                [LossEvent::span(0, start, start + len, 1, reason)]
+            );
+            assert_eq!(log.recovered_truncated_bytes(), len);
+            assert_eq!(log.quarantined_bytes() > 0, reason.is_data_loss());
+            assert_eq!(read_back(&fs, 0).len(), 1);
+            drop(log);
+            let log = Log::open(fs, ManualClock::new(), config).unwrap();
+            assert!(log.loss_report().is_empty());
         }
-        log.sync().unwrap();
-        let active = log.active_segment_id();
-        let fs = log.into_filesystem();
-
-        // 5000 bytes of 0xff garbage past the durable tail: GENUINE over-cap corruption (every
-        // byte non-zero, so the last-non-zero bound does not shrink it below the 4096 cap).
-        let file = fs.open(&segment_file_name(active)).unwrap();
-        let len_before = file.len().unwrap();
-        file.write_all_at(&[0xffu8; 5000], len_before).unwrap();
-        file.sync_data().unwrap();
-        let expected_len = len_before + 5000;
-
-        // Boot 1 fails closed...
-        let err = Log::open(fs.clone(), ManualClock::new(), config).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                StorageError::ExcessiveRecoveryLoss(crate::loss::CapViolation::PerEvent {
-                    cap: 4096,
-                    ..
-                })
-            ),
-            "expected a per-event cap violation, got {err:?}"
-        );
-        // ...WITHOUT truncating: the evidence is byte-for-byte on disk.
-        assert_eq!(
-            fs.open(&segment_file_name(active)).unwrap().len().unwrap(),
-            expected_len,
-            "a cap-failing boot must not destroy its own evidence"
-        );
-
-        // Boot 2 sees the SAME evidence and fails the SAME way (no silent clean open).
-        let err2 = Log::open(fs.clone(), ManualClock::new(), config).unwrap_err();
-        assert!(
-            matches!(
-                err2,
-                StorageError::ExcessiveRecoveryLoss(crate::loss::CapViolation::PerEvent { .. })
-            ),
-            "boot 2 must fail closed on the surviving evidence, got {err2:?}"
-        );
-        assert_eq!(
-            fs.open(&segment_file_name(active)).unwrap().len().unwrap(),
-            expected_len,
-            "the evidence survives every refused boot"
-        );
     }
 
     #[test]
@@ -12260,49 +12167,48 @@ mod tests {
         assert_eq!(recovered.recovered_truncated_bytes(), 0);
     }
 
+    /// The file stays as it is, so that the next start and the offline tools still see what has happened.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn recovery_fails_closed_when_loss_exceeds_the_per_event_cap() {
-        // A single torn span larger than the per-event cap (here one segment, 4096) must fail
-        // recovery closed, not be accepted as silent loss (#120, I3).
-        let config = LogConfig {
-            max_segment_bytes: 4096,
-            max_total_bytes: 0,
-            ..LogConfig::default()
-        };
-        let mut log = open_mem(config);
+        let cap = LossReport::PER_EVENT_BYTE_CAP;
+        let mut log = open_mem(LogConfig::default());
         for i in 0..3u8 {
             log.append(&rec(&[i; 8])).unwrap();
         }
         log.sync().unwrap();
-        let active = log.active_segment_id();
+        let end = log.active.as_ref().unwrap().write_pos();
         let fs = log.into_filesystem();
+        let file = fs.open(&segment_file_name(0)).unwrap();
+        let open = || Log::open(fs.clone(), ManualClock::new(), LogConfig::default());
 
-        // Append a 5000-byte run of 0xff past the durable tail: a corrupt tail bigger than the
-        // 4096 per-event cap. (0xffff is not the record magic, so it is a corrupt header.)
-        let file = fs.open(&segment_file_name(active)).unwrap();
-        let len = file.len().unwrap();
-        file.write_all_at(&[0xffu8; 5000], len).unwrap();
-        file.sync_data().unwrap();
+        // No record begins like that, so nobody can say that a crash has left it there.
+        let garbage = vec![0xff; usize::try_from(cap).unwrap() + 1];
+        file.write_all_at(&garbage, end).unwrap();
+        for _ in 0..2 {
+            let Err(error) = open() else {
+                panic!("the loss must be refused");
+            };
+            assert!(
+                matches!(
+                    error,
+                    StorageError::ExcessiveRecoveryLoss(crate::loss::CapViolation::PerEvent {
+                        bytes_skipped,
+                        cap: over,
+                    }) if (bytes_skipped, over) == (cap + 1, cap)
+                ),
+                "{error:?}"
+            );
+            assert_eq!(file.len().unwrap(), end + cap + 1);
+        }
 
-        let err = Log::open(fs, ManualClock::new(), config).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                StorageError::ExcessiveRecoveryLoss(crate::loss::CapViolation::PerEvent {
-                    cap: 4096,
-                    ..
-                })
-            ),
-            "expected a per-event cap violation, got {err:?}"
-        );
+        file.set_len(end + cap).unwrap();
+        assert_eq!(open().unwrap().next_offset(), Offset::new(3));
     }
 
+    /// One percent of a small log is less than a single message.
     #[test]
-    fn a_normal_small_log_torn_tail_recovers_despite_exceeding_one_percent() {
-        // The small-log-safe floor: a tiny log (4 records, a few dozen durable bytes) whose
-        // torn tail is far more than 1% of its durable bytes still recovers, because the global
-        // cap is floored at the per-event cap. Without the floor, the literal 1% would freeze
-        // this normal recovery.
+    fn a_small_log_can_lose_a_message() {
         let mut log = open_mem(LogConfig::default());
         for i in 0..4u8 {
             log.append(&rec(&[i; 8])).unwrap();
@@ -12310,18 +12216,13 @@ mod tests {
         log.sync().unwrap();
         let fs = log.into_filesystem();
         let file = fs.open(&segment_file_name(0)).unwrap();
-        let len = file.len().unwrap();
-        file.set_len(len - 3).unwrap();
-        file.sync_data().unwrap();
+        let last_payload = file.len().unwrap() - (RECORD_TRAILER_LEN + 8) as u64;
+        file.write_all_at(&[0xff], last_payload).unwrap();
 
-        // Recovery SUCCEEDS (does not freeze) and reports the loss. The durable record region
-        // here is only a few dozen bytes, so its 1% is under a single byte and the three torn
-        // bytes exceed it; without the per-event-cap floor on the global cap this recovery
-        // would have failed closed.
-        let recovered = Log::open(fs, ManualClock::new(), LogConfig::default()).unwrap();
-        assert_eq!(recovered.flushed_offset(), Offset::new(3));
-        assert!(recovered.recovered_truncated_bytes() > 0);
-        assert_eq!(recovered.loss_report().events.len(), 1);
+        let log = Log::open(fs, ManualClock::new(), LogConfig::default()).unwrap();
+        assert!(log.loss_report().data_loss_bytes() > 0);
+        assert_eq!(log.next_offset(), Offset::new(4));
+        assert_eq!(log.read_from(Offset::new(0), 10).unwrap().len(), 3);
     }
 
     #[test]

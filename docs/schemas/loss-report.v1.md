@@ -71,10 +71,11 @@ Bounded-loss caps (constants in `LossReport`, enforced at recovery, see I3):
 
 | constant                        | value      | meaning |
 |---------------------------------|------------|---------|
-| `PER_EVENT_BYTE_CAP`            | `64 MiB`   | the ceiling on a SINGLE event's `bytes_skipped`; the effective per-event cap is the smaller of this and one segment |
+| `PER_EVENT_BYTE_CAP`            | `64 MiB`   | the ceiling on a SINGLE event's `bytes_skipped` |
 | `GLOBAL_LOSS_CAP_NUMERATOR`    | `1`        | numerator of the global cap fraction |
-| `GLOBAL_LOSS_CAP_DENOMINATOR`  | `100`      | denominator of the global cap fraction; the global cap is `1%` of durable bytes |
+| `GLOBAL_LOSS_CAP_DENOMINATOR`  | `100`      | denominator of the global cap fraction; the global cap is `1%` of durable bytes, or `PER_EVENT_BYTE_CAP` if that is more |
 
+Events with the reason `TornTail` do not count towards either cap, because they are no data loss.
 Exceeding either cap turns bounded reported loss into unbounded silent loss, so recovery must
 fail closed (freeze read-only, exit non-zero) rather than accept it. The caps are documented as
 safe defaults and are intended to be configurable per #14.

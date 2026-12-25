@@ -211,8 +211,8 @@ pub fn read_intact<F: Filesystem, C: Clock>(
 }
 
 /// I3: skip loss is bounded and reported. The structured loss report must be within the
-/// per-event and global caps (the caller computes the caps from the runtime config and the
-/// durable byte count, as recovery does).
+/// per-event and global caps. Those of a recovery are in [`LossReport::check_recovery`]. A caller that knows how
+/// much can be lost at most gives lower ones.
 ///
 /// # Errors
 /// Returns [`InvariantViolation::LossCapExceeded`] if the report exceeds either cap.
@@ -385,7 +385,7 @@ mod tests {
     #[test]
     fn i3_passes_within_caps_and_rejects_over_cap() {
         let mut report = LossReport::new();
-        report.push(LossEvent::span(0, 0, 100, 1, ReasonCode::TornTail));
+        report.push(LossEvent::span(0, 0, 100, 1, ReasonCode::CorruptRecordBody));
         check_bounded_loss(&report, 200, 1000).unwrap();
 
         // A single event over the per-event cap is an I3 violation.

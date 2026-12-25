@@ -456,11 +456,11 @@ tail is dropped.
 
 ### Bounded loss caps
 
-Recovery fails closed rather than accept unbounded silent loss (#120, I3). `Log::recover`
-computes a per-event cap (the runtime segment size or 64 MiB, whichever is smaller) and a
-global cap (1% of durable bytes, floored at the per-event cap so a normal small-log torn
-tail is always within bounds) and runs `LossReport::check_caps`; exceeding either is
-`StorageError::ExcessiveRecoveryLoss`, a recovery failure.
+Recovery fails closed rather than accept unbounded silent loss (#120, I3).
+`LossReport::check_recovery` allows at most 64 MiB for a single loss, and for all of them
+together 1% of the durable bytes, or 64 MiB if that is more. A torn tail does not count.
+Exceeding either is `StorageError::ExcessiveRecoveryLoss`, a recovery failure. See
+[RECOVERY.md section 1.4](RECOVERY.md).
 
 ### The truncation signal to a lagging consumer
 

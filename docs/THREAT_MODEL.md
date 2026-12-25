@@ -163,10 +163,10 @@ when deciding where to deploy the broker.
   (`crates/ironbus-storage/src/checkpoint.rs`). Recovery scans the longest valid
   prefix and truncates a torn tail. Crucially, recovery is **bounded-loss
   fail-closed**: if recovery would drop more than the bounded-loss caps allow
-  (per-event cap = one segment or 64 MiB, whichever is smaller; global cap = 1% of
+  (per-event cap = 64 MiB; global cap = 1% of
   durable bytes, floored at the per-event cap), it returns
   `StorageError::ExcessiveRecoveryLoss` instead of silently accepting unbounded
-  loss (`crates/ironbus-storage/src/log.rs`, the `check_caps` gate, I3 / #120).
+  loss (`crates/ironbus-storage/src/loss.rs`, `check_recovery`, I3 / #120).
   A CRC is *not* a cryptographic integrity check: an attacker with write access to
   the data directory can craft a record that passes CRC. The CRC defends against
   bit-rot and torn writes, not a malicious file author.
@@ -201,7 +201,7 @@ contains controls that actually run.
 | Per-consumer credit (message count auto-tunes 64 floor -> 2048 ceiling, RAM-bounded by the firm 8 MiB byte budget) bounds one connection's in-flight set | `Session` credit / `leased`, `session.rs` | T7 (one consumer starving peers, #65, #552) |
 | Durable-log byte cap + drop-new shed; consumer-safe retention reaper | `Log` byte cap / `Log::reap`, `engine.rs` | T7 (disk exhaustion, #10 / #13) |
 | Record body CRC32C (+ xxh3-64 for large records); CRC'd dual-slot checkpoint | `codec` / `checkpoint.rs` | T-file (bit-rot / torn write integrity) |
-| Bounded-loss fail-closed recovery (refuse to exceed the loss cap) | `check_caps`, `log.rs` | T-file (unbounded silent loss, I3 / #120) |
+| Bounded-loss fail-closed recovery (refuse to exceed the loss cap) | `check_recovery`, `loss.rs` | T-file (unbounded silent loss, I3 / #120) |
 | Health request line bounded at 8 KiB, 5s per-connection timeout, one response then close | `health.rs` | T7 (health-endpoint slowloris) |
 | Release provenance (Sigstore attestation + SHA256), SHA-pinned CI actions, `cargo-deny` gate | SECURITY.md / `deny.toml` / CI | T9 (supply chain) |
 

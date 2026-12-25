@@ -283,11 +283,10 @@ impl LossReport {
     /// unknown reason's meaning but still read the numeric span).
     pub const SCHEMA_VERSION: u16 = 1;
 
-    /// The maximum bytes a SINGLE loss event may report before recovery must fail closed: one
-    /// segment or 64 MiB, whichever is smaller. The per-event ceiling is 64 MiB here; the
-    /// "one segment" half is applied with the runtime segment size where this is enforced.
-    /// Defining it here keeps the bounded-loss policy in one place (#120, I3). Enforcement
-    /// (freeze read-only and exit non-zero on exceed) is a follow-up.
+    /// The maximum bytes a SINGLE loss event may report before recovery must fail closed (#120, I3).
+    ///
+    /// This does not depend on the configured size of a segment. An event is never longer than its segment, but
+    /// that can be longer than configured: because of one large message, or because the setting has changed.
     pub const PER_EVENT_BYTE_CAP: u64 = 64 * 1024 * 1024;
 
     /// The global loss cap as a fraction of durable bytes, expressed as a numerator over
@@ -416,27 +415,39 @@ impl LossReport {
             * LossReport::GLOBAL_LOSS_CAP_NUMERATOR
     }
 
-    /// Checks this report against the I3 bounded-loss caps (#120): no single event may drop
-    /// more than `per_event_cap`, and the total dropped may not exceed `global_cap`. Returns
-    /// the first violation, or `Ok(())` if the loss is within bounds.
+    /// Checks what a recovery of a log with `durable_bytes` has lost against the I3 bounded-loss caps (#120):
+    /// [`LossReport::PER_EVENT_BYTE_CAP`] for one event, and [`LossReport::global_loss_cap_bytes`] for all of
+    /// them together, but at least as much as for one. Otherwise, a small log could not lose a single message.
     ///
-    /// The caller computes the caps from the runtime config (the per-event cap is one segment
-    /// or 64 MiB whichever is smaller; the global cap is derived from the durable byte count).
+    /// # Errors
+    /// As for [`LossReport::check_caps`].
+    pub fn check_recovery(&self, durable_bytes: u64) -> Result<(), CapViolation> {
+        let per_event_cap = LossReport::PER_EVENT_BYTE_CAP;
+        let global_cap = LossReport::global_loss_cap_bytes(durable_bytes).max(per_event_cap);
+        self.check_caps(per_event_cap, global_cap)
+    }
+
+    /// Checks this report against caps: no single event may drop more than `per_event_cap`, and the total
+    /// dropped may not exceed `global_cap`. Returns the first violation, or `Ok(())` if the loss is within
+    /// bounds.
+    ///
+    /// A torn tail does not count ([`ReasonCode::is_data_loss`]). It was never synced, and it is as long as what
+    /// was being written when the crash came.
+    ///
     /// This is a pure function so the recovery path, the sim, and corpus or property fixtures
     /// can all assert the same bound.
     ///
     /// # Errors
     /// Returns the first [`CapViolation`] found.
     pub fn check_caps(&self, per_event_cap: u64, global_cap: u64) -> Result<(), CapViolation> {
-        for e in &self.events {
-            if e.bytes_skipped > per_event_cap {
-                return Err(CapViolation::PerEvent {
-                    bytes_skipped: e.bytes_skipped,
-                    cap: per_event_cap,
-                });
-            }
+        let mut lost = self.events.iter().filter(|e| e.reason_code.is_data_loss());
+        if let Some(e) = lost.find(|e| e.bytes_skipped > per_event_cap) {
+            return Err(CapViolation::PerEvent {
+                bytes_skipped: e.bytes_skipped,
+                cap: per_event_cap,
+            });
         }
-        let total = self.total_bytes_skipped();
+        let total = self.data_loss_bytes();
         if total > global_cap {
             return Err(CapViolation::Global {
                 total_bytes_skipped: total,
@@ -455,12 +466,12 @@ pub enum CapViolation {
     PerEvent {
         /// The offending event's dropped bytes.
         bytes_skipped: u64,
-        /// The per-event cap (one segment or 64 MiB, whichever is smaller).
+        /// The per-event cap.
         cap: u64,
     },
     /// The total dropped across all events exceeded the global cap.
     Global {
-        /// The total dropped across the report.
+        /// The total dropped across the report, without torn tails.
         total_bytes_skipped: u64,
         /// The global cap (derived from the durable byte count).
         cap: u64,
@@ -727,8 +738,8 @@ mod tests {
     #[test]
     fn check_caps_rejects_a_single_oversized_event() {
         let mut r = LossReport::new();
-        r.push(LossEvent::span(0, 0, 50, 1, ReasonCode::TornTail));
-        r.push(LossEvent::span(1, 0, 300, 1, ReasonCode::TornTail));
+        r.push(LossEvent::span(0, 0, 50, 1, ReasonCode::CorruptRecordBody));
+        r.push(LossEvent::span(1, 0, 300, 1, ReasonCode::CorruptRecordBody));
         // The second event (300) exceeds the per-event cap (200), even though the global cap
         // is generous. The per-event check fires first and names the offending event.
         assert_eq!(
@@ -952,6 +963,60 @@ mod tests {
             assert_eq!(bagg.bytes_skipped[i], big.bytes_skipped_for(rc));
             assert_eq!(bagg.records_lost[i], big.records_lost_for(rc));
         }
+    }
+
+    #[test]
+    fn a_torn_tail_does_not_count_towards_the_caps() {
+        let mut r = LossReport::new();
+        r.push(LossEvent::span(0, 0, 1_000, 1, ReasonCode::TornTail));
+        assert_eq!(r.check_caps(0, 0), Ok(()));
+        r.push(LossEvent::span(1, 0, 100, 1, ReasonCode::CorruptRecordBody));
+        assert_eq!(r.check_caps(100, 100), Ok(()));
+        assert_eq!(
+            r.check_caps(100, 99),
+            Err(CapViolation::Global {
+                total_bytes_skipped: 100,
+                cap: 99,
+            })
+        );
+    }
+
+    #[test]
+    fn a_recovery_may_lose_one_event_or_one_percent() {
+        const MIB: u64 = 1 << 20;
+        let lost = |events: &[u64]| {
+            let mut r = LossReport::new();
+            for &bytes in events {
+                r.push(LossEvent::span(
+                    0,
+                    0,
+                    bytes,
+                    1,
+                    ReasonCode::CorruptRecordBody,
+                ));
+            }
+            r
+        };
+        for durable_bytes in [0, MIB, 6_400 * MIB] {
+            assert_eq!(lost(&[64 * MIB]).check_recovery(durable_bytes), Ok(()));
+            assert_eq!(
+                lost(&[64 * MIB + 1]).check_recovery(durable_bytes),
+                Err(CapViolation::PerEvent {
+                    bytes_skipped: 64 * MIB + 1,
+                    cap: 64 * MIB,
+                })
+            );
+            assert_eq!(
+                lost(&[64 * MIB, 1]).check_recovery(durable_bytes),
+                Err(CapViolation::Global {
+                    total_bytes_skipped: 64 * MIB + 1,
+                    cap: 64 * MIB,
+                })
+            );
+        }
+        let large = 10_000 * MIB;
+        assert_eq!(lost(&[50 * MIB, 50 * MIB]).check_recovery(large), Ok(()));
+        assert!(lost(&[50 * MIB, 51 * MIB]).check_recovery(large).is_err());
     }
 
     #[test]

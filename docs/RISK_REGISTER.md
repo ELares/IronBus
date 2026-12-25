@@ -163,10 +163,10 @@ the defending mechanism and a test cited to the source.
   corruption is reported as `BadBodyCrc`, plus an independent xxh3-64 over the same
   body byte range for records whose stored body reaches 64 KiB
   (`RecordFlags::HAS_XXH3`, a mismatch is the distinct typed `DecodeError::BadXxh3`)
-  (#146). Recovery fails closed on the I3 bounded-loss caps: `Log::open` computes
-  the per-event cap (one segment or 64 MiB) and the global cap (1% of durable
-  bytes, floored at the per-event cap) and refuses to open if the loss report
-  exceeds them (`log.rs` `check_caps`), rather than accept unbounded silent loss
+  (#146). Recovery fails closed on the I3 bounded-loss caps: `Log::open` refuses to
+  open if the loss report exceeds the per-event cap (64 MiB) or the global cap (1%
+  of durable bytes, floored at the per-event cap; `loss.rs` `check_recovery`),
+  rather than accept unbounded silent loss
   (#120). The deterministic corruption corpus
   (`crates/ironbus-storage/tests/corruption_corpus.rs`) drives the real recovery
   path over one precise mutation per case and an exhaustive single-bit-flip sweep

@@ -209,11 +209,11 @@ does this with ONE bounded window read, never walking the zero span frame by fra
 the logical extension the tail can be a whole roll size, so recovery additionally BOUNDS
 what it REPORTS at one past the tail's LAST NON-ZERO byte (a bounded backward chunk
 scan): a provably all-zero tail is truncated silently (no loss event, no quarantine, no
-`recovered_truncated_bytes` — the bytes were never written, and a roll-size loss event
-on every boot would trip the I3 caps), and a tail with any non-zero byte is reported
+`recovered_truncated_bytes`: the bytes were never written, and a loss event on every
+boot would be a false alarm), and a tail with any non-zero byte is reported
 over ONLY the span up to that bound, and copied to quarantine if it is corrupt rather
-than just unfinished (one torn byte is a one-byte event, never a roll-size one: an
-unbounded span would fail the boot on the I3 per-event 64 MiB cap whenever
+than just unfinished (one torn byte is a one-byte event, never a roll-size one: for a
+corrupt tail, an unbounded span would fail the boot on the I3 per-event 64 MiB cap whenever
 `max_segment_bytes` exceeds it, and would flood the quarantine store with near-all-zero
 blobs). The I3 cap check runs BEFORE recovery's truncate, so a cap-exceeding boot fails
 closed with the evidence still on disk. The file truncation itself still cuts at
@@ -253,8 +253,8 @@ costs the keep-size form was avoiding are handled head-on instead:
 - **Recovery** stops its torn-tail scan at the first zero word as always (a zero word is
   never a valid frame magic), then BOUNDS its report at one past the tail's last non-zero
   byte: a provably ALL-ZERO tail is the unwritten remainder of the extension —
-  never-written, never-acked space — and is truncated SILENTLY (no loss event, no
-  quarantine; reporting up to a roll size of zeros would trip the I3 bounded-loss caps on
+  never-written, never-acked space, and is truncated SILENTLY (no loss event, no
+  quarantine; reporting it would be a false alarm on
   every boot). Any non-zero byte in the tail means real written bytes are being
   discarded, and they are reported over the span up to that
   bound only: one torn byte reports one byte, never the roll-size

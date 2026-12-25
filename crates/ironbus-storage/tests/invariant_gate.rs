@@ -209,9 +209,8 @@ fn assert_all_invariants(
     let acked: Vec<u64> = (0..shape.acked_durable()).collect();
     check_no_acked_loss(recovered, &acked)?;
 
-    // I3: the reported loss is within the bounded-loss caps recovery itself enforces (one segment
-    // or 64 MiB per event, floored so a single torn-tail event on a tiny log is always in bounds;
-    // 1% of durable bytes globally, floored to at least the per-event cap for the same reason).
+    // I3: the reported loss is bounded. A segment holds more than one record here, so no loss is longer than the
+    // configured size of a segment. (Recovery itself allows more, see `LossReport::check_recovery`.)
     let frame_len = (RECORD_HEADER_LEN + 8 + RECORD_TRAILER_LEN) as u64;
     let durable_bytes: u64 = loss
         .total_bytes_skipped()

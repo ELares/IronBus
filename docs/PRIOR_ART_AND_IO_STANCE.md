@@ -180,7 +180,8 @@ specific delta IronBus adds; where IronBus is genuinely novel it says so.
   BOUNDED with HARD CAPS that FAIL CLOSED: a single event cannot exceed
   `PER_EVENT_BYTE_CAP` (`64 MiB`, effectively one segment) and total loss cannot
   exceed `1%` of durable bytes (`GLOBAL_LOSS_CAP_NUMERATOR` over
-  `GLOBAL_LOSS_CAP_DENOMINATOR`); exceeding either cap turns bounded reported
+  `GLOBAL_LOSS_CAP_DENOMINATOR`), or one event's cap if that is more; exceeding either
+  cap turns bounded reported
   loss into unbounded silent loss, so recovery FREEZES read-only and exits
   non-zero rather than accept it (see the loss-report schema, "Bounded-loss
   caps", and invariant I3). This is the genuinely NOVEL part: per-event typed
