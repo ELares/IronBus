@@ -29,6 +29,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 ### Changed
 - Partition-addressed ack checkpoints are now interval-gated (#545, V2-M3): `ack_partition` no longer reopens + fsyncs the partition cursor checkpoint on EVERY ack; it writes on the same `checkpoint_interval` cadence as the default stream's and named streams' cursors (plus the unchanged clean-shutdown flush), so per-message ack stays O(1) with no per-ack fsync. At-least-once contract unchanged: a hard crash redelivers at most ~`checkpoint_interval` already-acked messages per partition group (previously 0 for partitions; the default/named cursors already had exactly this contract).
 - Rolling-release calendar version format changed from `YYYY.MMDD.N` to `YYMM.1DD.1{Build}` (e.g. `2607.108.13` for 2026-07-08 build 3). The `1` prefixes on the day and build keep every component leading-zero-free, so the version is now valid SemVer and monotonically increasing, while still reading as a calendar version. Only the rolling (continuous) channel is affected; the formal `v*` semver channel and the internal crate version are unchanged.
+- CI and release builds use one exact Rust release, named by `RUST_STABLE` in every workflow, instead of whatever stable is newest that day. A new Rust release had turned every CI lane red with no change in this repository (refs #142).
 
 ### Fixed
 

@@ -277,8 +277,11 @@ unless those paths are remapped. The reproducible release build pins every deter
 - `SOURCE_DATE_EPOCH`, set to the release tag's commit date, so any embedded build timestamp is
   the commit's, not the wall clock of the runner.
 - `--locked`, so the build uses the committed `Cargo.lock` and not a freshly resolved graph.
-- A fixed toolchain. The CI/release jobs pin `dtolnay/rust-toolchain` to a commit SHA (#142); a
-  manual rebuild must use the same `rustc` version (printed in the release notes) to match bytes.
+- A fixed toolchain. Every workflow installs the exact Rust release named by its `RUST_STABLE`, and
+  `scripts/ci/toolchain-pin-check.sh` keeps them all on the same one. A manual rebuild must use the
+  `RUST_STABLE` of the tag it rebuilds to match bytes. (Pinning the `dtolnay/rust-toolchain` action
+  to a commit SHA, #142, fixes the installer but not the Rust version it installs.) To move to a newer
+  release, change `RUST_STABLE` in every workflow in one pull request, with whatever its new lints need.
 - Embed the `cargo-auditable` SBOM BEFORE `strip` runs, so the embedded dependency manifest is
   present and the strip pass is the last mutation. With `strip = true` in the profile, build the
   binary with `cargo auditable build` so the SBOM is embedded during the same codegen.
