@@ -371,6 +371,91 @@ the TLS transport (#766) lands.
 No configuration key carries a credential expiry time, by design (see
 [Additive credential-set rotation](#additive-credential-set-rotation)).
 
+### The identity table
+
+`--auth-config <path>` names a TOML file that only the user of the broker may read
+(`chmod 0600`). The broker reads it when it starts. `ironbus passwd` changes the
+identities with a password in it; everything else is edited by hand. An example with
+everything that can be in it:
+
+```toml
+# A service that logs in with a token. It belongs to the tenant `acme`.
+[[identity]]
+name = "acme-shop"
+tenant = "acme"
+scopes = ["publish", "subscribe"]
+token_hashes = ["2894ac93c678b9f2ed0c89580d75eb06282995ebba63b7cec51fcc4bf20fa43c"]
+
+# Somebody with a password. `ironbus passwd` writes identities like this one.
+[[identity]]
+name = "alice"
+tenant = "globex"
+scopes = ["subscribe"]
+username = "alice"
+password_hashes = ["$argon2id$v=19$m=19456,t=2,p=1$FG6O1RRBZ3mGDw244ecFXA$oc7+f0lsrzV2TkneJbyOX3ybKuK+C/VjfK+73ePj+CY"]
+
+# An operator with a certificate. This identity has no tenant.
+[[identity]]
+name = "ops"
+scopes = ["publish", "subscribe", "admin"]
+mtls_san = ["spiffe://example.com/ops"]
+
+# What the connections of `acme` can use together.
+[[tenant]]
+name = "acme"
+max_streams = 20
+max_storage_bytes = 1_000_000_000
+max_connections = 50
+
+# `acme` lets `globex` read its stream `orders` ...
+[[tenant.export]]
+stream = "orders"
+to = ["globex"]
+access = ["subscribe"]
+
+[[tenant]]
+name = "globex"
+
+# ... and `globex` calls it `acme-orders`.
+[[tenant.import]]
+from = "acme"
+stream = "orders"
+as = "acme-orders"
+```
+
+| Key of `[[identity]]` | Meaning |
+| --- | --- |
+| `name` | Required. The name in the audit log. |
+| `scopes` | Required. Any of `publish`, `subscribe` and `admin`, or an empty list. |
+| `tenant` | The tenant that the identity belongs to. Its connections can only name streams, subjects and groups of this tenant. **Without a tenant, an identity can use the streams of all tenants**, under their full names, for example `acme/orders`. |
+| `token_hashes` | The SHA-256 digests of its tokens (`printf %s "$TOKEN" \| sha256sum`). |
+| `username`, `password_hashes` | The name for the login, and the Argon2id hashes of its passwords. |
+| `mtls_san` | The names in its certificates. |
+
+An identity has exactly one of the three kinds of credentials. No two identities can
+have the same token, username or certificate name.
+
+| Key of `[[tenant]]` | Meaning |
+| --- | --- |
+| `name` | Required. Letters, digits, `_` and `-`, at most 64. |
+| `max_streams` | How many streams it can have. Its default stream is one of them, and each partition or priority level of a stream counts as one. |
+| `max_storage_bytes` | How many bytes it can publish until the next start of the broker (keys, headers and payloads). What retention has deleted still counts. |
+| `max_connections` | How many connections it can have at the same time. |
+| `[[tenant.export]]` | What others can use: a `stream`, or a `subject` that can have the wildcards `*` and `>`. `to` is a list of tenants, or `"public"` for all of them. `access` is a list with `subscribe`, `publish` or both. |
+| `[[tenant.import]]` | What it uses of another tenant: `from` is that tenant, `stream` or `subject` the name there, and `as` the name here. Without a matching export, a request with this name is refused. |
+
+A tenant needs a table only if it has limits, exports or imports. A limit that is
+missing does not limit anything, and 0 allows nothing.
+
+**The broker does not start with a file that it does not understand.** An unknown key,
+a value of the wrong type, a hash that cannot be read, a login that two identities
+have, or a second table for the same tenant is an error that names the place.
+`ironbus serve --check-only` finds the same errors without starting anything.
+
+Two things are allowed, but the broker warns about them when it starts: an identity
+without a tenant in a file that has tenants, and a table of a tenant that no identity
+belongs to and that exports nothing. In both cases, a name may be missing or misspelled.
+
 ---
 
 ## Authentication status (implemented vs still-specified)
@@ -402,7 +487,7 @@ permissions for the credential table):
 
 ```
 ironbus passwd --auth-config <path> --user <name> [--scopes publish,subscribe,admin]
-               [--password-file <path>] [--remove]
+               [--tenant <name> | --no-tenant] [--password-file <path>] [--remove]
 ```
 
 - The password is read by **reference** — from `--password-file <path>` (a secret
@@ -412,10 +497,18 @@ ironbus passwd --auth-config <path> --user <name> [--scopes publish,subscribe,ad
 - It writes the **Argon2id PHC hash** (the OWASP edge profile m = 19 MiB, t = 2,
   p = 1, with a per-credential 128-bit OS-CSPRNG salt) to the identity table, never
   the plaintext. The output file is written owner-only `0o600`.
-- It **upserts**: re-running `passwd` for an existing user replaces that user's
-  password + scopes; `--remove` deletes the identity. Every other identity in the
-  table (token / mTLS / other passwords) is preserved verbatim. Rotation is the
-  two-deploy additive-set flow above (add the new hash, deploy, then remove the old).
+- **It changes one identity**: the one with this username or, if there is none, with
+  this name. The new password takes the place of all others that the identity had, also
+  of its tokens or certificate names. A user that is not in the file yet is added.
+- **Scopes and tenant of an existing identity stay** unless `--scopes`, `--tenant` or
+  `--no-tenant` changes them. A new one has no scopes without `--scopes`. In a file with
+  tenants, a new one needs either `--tenant` or `--no-tenant`.
+- `--remove` deletes the identities with this username or name.
+- **Everything else in the file stays as it was written**, comments included. If the
+  broker would refuse the result, nothing is changed. A crash leaves either the old or
+  the new file.
+- For the two-deploy rotation above, add the new hash to `password_hashes` by hand:
+  `ironbus passwd` with another file as `--auth-config` creates one.
 
 ---
 

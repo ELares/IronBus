@@ -370,6 +370,24 @@ impl AuthConfig {
             || !self.mtls_by_san.is_empty()
     }
 
+    /// The name of an identity that logs in with a token, username or certificate name of `identity`, too. If both
+    /// were added, a login could find only one of them.
+    #[must_use]
+    pub fn identity_with_credential_of(&self, identity: &Identity) -> Option<&str> {
+        let other = match &identity.credential {
+            CredentialSet::Bearer { digests } => self.bearer.iter().find(|other| {
+                matches!(&other.credential, CredentialSet::Bearer { digests: theirs }
+                    if theirs.iter().any(|digest| digests.contains(digest)))
+            }),
+            CredentialSet::Password { username, .. } => self.password_by_username.get(username),
+            CredentialSet::Mtls { san_identities } => {
+                let mut names = san_identities.iter();
+                names.find_map(|name| self.mtls_by_san.get(name))
+            }
+        };
+        other.map(|other| other.name.as_str())
+    }
+
     /// Adds an identity to the table (#631). Routes it into the per-mechanism index so verification is
     /// O(1)/O(log n) and so the additive credential set composes (re-adding a name with more
     /// credentials is the operator's job via the config; this is the in-memory build step).
@@ -581,6 +599,26 @@ const ARGON2ID_EDGE_P_COST: u32 = 1;
 /// The salt length in bytes for a minted Argon2id PHC string (#631): 16 bytes (128 bits) of OS CSPRNG
 /// randomness, the `RustCrypto` / OWASP default. Per-credential, stored self-describing in the PHC string.
 const ARGON2ID_SALT_LEN: usize = 16;
+
+/// Checks that a password can be verified against `hash`. A login skips a hash that cannot be read, so that a typing
+/// error, or a password in the place of its hash, would only show as a login that always fails.
+///
+/// # Errors
+/// What is wrong, without the text itself, which can be a password.
+pub fn check_password_phc(hash: &str) -> Result<(), String> {
+    let is_usable = PasswordHash::new(hash).is_ok_and(|hash| {
+        hash.hash.is_some()
+            && argon2::Algorithm::try_from(hash.algorithm).is_ok()
+            && hash
+                .version
+                .map_or(true, |v| argon2::Version::try_from(v).is_ok())
+            && argon2::Params::try_from(&hash).is_ok()
+    });
+    if is_usable {
+        return Ok(());
+    }
+    Err("a password hash is not an Argon2 PHC string (`ironbus passwd` makes one)".to_string())
+}
 
 /// Mints a fresh Argon2id PHC string for `password` at the OWASP edge profile (#631), for the
 /// `ironbus server passwd` operator tool. The salt is 16 bytes of OS CSPRNG randomness (per
