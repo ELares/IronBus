@@ -101,7 +101,7 @@ pub use tls::{TlsClientConfig, TlsClientError};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The smallest per-read scratch size. Reading at least this many bytes even when the decoder
 /// asks for fewer preserves the small-frame batching the client has always relied on: one socket
@@ -114,6 +114,14 @@ const READ_WINDOW: usize = 4096;
 /// `DeliverBatch`) is assembled in ~64 capped reads rather than one giant allocation, while the
 /// decoder's `needed` hint still lets a single read pull as much of the frame as the socket has.
 const READ_CAP: usize = 256 * 1024;
+
+/// How long [`Client::exchange`] pauses when it can neither send nor receive: at first, and at most after
+/// doubling the pause each time.
+const STUCK_PAUSE: (Duration, Duration) = (Duration::from_micros(50), Duration::from_millis(2));
+
+/// How long a call that waits for one of the [`Notices`] pauses before it asks again: at first, and at
+/// most after doubling the pause each time. See [`Polls`].
+const POLL_PAUSE: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(32));
 
 /// How many bytes to read next while completing a frame, given the decoder's `needed` total-length
 /// hint and how many valid bytes are already buffered (`filled`). Sizes the read to the outstanding
@@ -412,7 +420,9 @@ pub struct ClientConfig {
     pub connect_timeout: Option<Duration>,
     /// Cap on each blocking read while awaiting a response. `None` blocks forever.
     pub read_timeout: Option<Duration>,
-    /// Cap on each blocking write while sending a request. `None` blocks forever.
+    /// Cap on each blocking write while sending a request. A window, a batch of acks or a batch of answers
+    /// to transaction checks may take longer, as long as bytes still move in either direction. `None`
+    /// blocks forever.
     pub write_timeout: Option<Duration>,
     /// The per-consumer MESSAGE credit this client REQUESTS in its `Connect` handshake body (#292),
     /// or `None` to defer to the server default. The server NEGOTIATES the effective credit as
@@ -918,10 +928,52 @@ pub const DEFAULT_STREAM_FETCH_RECORDS: u32 = 2048;
 /// every window. Configurable via [`StreamConsumerConfig::commit_every_batches`].
 pub const DEFAULT_STREAM_COMMIT_EVERY_BATCHES: u32 = 8;
 
+/// The moment `timeout` from now, or one too far off to matter if the clock cannot express it: a caller may
+/// pass [`Duration::MAX`] to wait without an end.
+fn deadline_after(timeout: Duration) -> Instant {
+    const A_CENTURY: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or(now + A_CENTURY)
+}
+
+/// Paces a call that can only ask the broker again and again until something has happened. Without a pause
+/// between two rounds, a long wait would keep a core busy on both sides.
+struct Polls {
+    deadline: Instant,
+    /// Zero before the first round, which starts at once.
+    pause: Duration,
+}
+
+impl Polls {
+    fn until(deadline: Instant) -> Polls {
+        Polls {
+            deadline,
+            pause: Duration::ZERO,
+        }
+    }
+
+    /// Waits until the next round is due, or returns `false` if the deadline has passed. A pause ends at the
+    /// deadline at the latest and a round follows it, so nothing that arrives during a pause is missed.
+    fn next_round(&mut self) -> bool {
+        if !self.pause.is_zero() {
+            let time_left = self.deadline.saturating_duration_since(Instant::now());
+            if time_left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(self.pause.min(time_left));
+        }
+        self.pause = (self.pause * 2).clamp(POLL_PAUSE.0, POLL_PAUSE.1);
+        true
+    }
+}
+
 /// The shared tally between [`Client::produce_stream`]'s writer (the caller thread) and its
 /// reader thread, guarded by a mutex with a condvar the reader signals as window room opens.
 #[derive(Default)]
 struct StreamFlow {
+    /// Requests written so far, each of which gets one reply: the messages and the closing `Ping`. A
+    /// request is counted before it is written, so that its reply cannot be early.
+    sent: u64,
     /// Reply slots consumed so far (acks + duplicates + server errors).
     done: u64,
     acked: u64,
@@ -929,8 +981,23 @@ struct StreamFlow {
     server_errors: u64,
     last_offset: Option<u64>,
     first_server_err: Option<ServerError>,
-    /// The reader hit a fatal error and exited; the writer must stop waiting on it.
+    /// The reader has ended, so the writer must stop waiting on it.
     reader_dead: bool,
+}
+
+/// The writer half of [`Client::produce_stream`]. If it ends early, by an error or by a panic in the caller's
+/// messages, it shuts the connection down. The reader half would otherwise go on waiting for messages.
+struct StreamWriter<'a> {
+    wire: &'a mut Wire,
+    finished: bool,
+}
+
+impl Drop for StreamWriter<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.wire.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 /// The reader half of [`Client::produce_stream`] (#458): drains produce replies into `flow`
@@ -943,18 +1010,31 @@ fn drain_stream_replies(
     flow: &std::sync::Mutex<StreamFlow>,
     room: &std::sync::Condvar,
 ) -> Result<(), ClientError> {
+    let lock = || {
+        flow.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    // Whether the broker owed nothing when the current read began. The read timeout then only says that the
+    // caller's messages come slowly.
+    let mut idle = true;
     let outcome: Result<(), ClientError> = loop {
         let (ty, body) = match read_reply_from(stream, buf, notices) {
             Ok(f) => f,
+            Err(ClientError::Io(e)) if idle && is_timeout(&e) => {
+                let f = lock();
+                idle = f.done == f.sent;
+                continue;
+            }
             Err(e) => break Err(e),
         };
         let reply = match classify_pub_reply(ty, &body) {
             Ok(r) => r,
             Err(e) => break Err(e),
         };
-        let mut f = flow
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut f = lock();
+        if f.done == f.sent {
+            break Err(MORE_REPLIES);
+        }
         match reply {
             PubReply::Acked(offset) => {
                 f.done += 1;
@@ -992,16 +1072,13 @@ fn drain_stream_replies(
             // produce's reply has already been consumed.
             PubReply::Pong => break Ok(()),
         }
+        idle = f.done == f.sent;
         room.notify_all();
         drop(f);
     };
-    if outcome.is_err() {
-        let mut f = flow
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        f.reader_dead = true;
-        room.notify_all();
-    }
+    // Without a reader no more window room opens, whether it failed or took an early `Pong` for the end.
+    lock().reader_dead = true;
+    room.notify_all();
     outcome
 }
 
@@ -1167,6 +1244,15 @@ fn classify_pub_reply(ty: FrameType, body: &[u8]) -> Result<PubReply, ClientErro
     }
 }
 
+/// Whether a read or write on a blocking socket failed because its timeout ran out. The kind depends on the
+/// platform.
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 /// Accepts the reply to a `Ping`.
 fn expect_pong(ty: FrameType, _body: &[u8]) -> Result<(), ClientError> {
     match ty {
@@ -1313,6 +1399,9 @@ const MAX_NOTICES: usize = 1024;
 /// it has not heard from for 30 seconds, so a slow callback must not hold back the answers before it.
 const TXN_ANSWER_DELAY: Duration = Duration::from_millis(100);
 
+const MORE_REPLIES: ClientError =
+    ClientError::BadResponse("the broker sent more replies than it got requests");
+
 /// What the broker still owes this connection, which decides whether another request may be sent on it.
 ///
 /// Replies carry no request id: the broker answers in order, so the next reply belongs to the oldest
@@ -1388,13 +1477,79 @@ impl Notices {
     }
 }
 
+/// The TCP connection under a [`Wire`].
+struct Socket {
+    tcp: TcpStream,
+    /// How many bytes have gone through it, in either direction. [`Client::send_while_reading`] tells a slow
+    /// connection from a stuck one by this.
+    moved: u64,
+}
+
+impl Socket {
+    fn new(tcp: TcpStream) -> Socket {
+        Socket { tcp, moved: 0 }
+    }
+
+    fn count(&mut self, bytes: usize) -> usize {
+        self.moved = self.moved.wrapping_add(bytes as u64);
+        bytes
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = uninterrupted(|| self.tcp.read_timeout(), || (&self.tcp).read(buf))?;
+        Ok(self.count(read))
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = uninterrupted(|| self.tcp.write_timeout(), || (&self.tcp).write(buf))?;
+        Ok(self.count(written))
+    }
+
+    /// A TLS session sends many records with one call.
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let written = uninterrupted(
+            || self.tcp.write_timeout(),
+            || (&self.tcp).write_vectored(bufs),
+        )?;
+        Ok(self.count(written))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// Starts `call` again when a signal cuts it short, so that the request it belongs to goes on. On Linux a
+/// read or write with a timeout is cut short by any signal that the program handles, and by Ctrl-Z followed
+/// by `fg`. Each start begins a new `timeout`, so once that much time has passed, the next signal ends it.
+fn uninterrupted(
+    timeout: impl Fn() -> io::Result<Option<Duration>>,
+    mut call: impl FnMut() -> io::Result<usize>,
+) -> io::Result<usize> {
+    let started = Instant::now();
+    loop {
+        match call() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if timeout()?.is_some_and(|limit| started.elapsed() >= limit) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+            done => return done,
+        }
+    }
+}
+
 /// The client's per-connection byte stream: plaintext TCP, or — behind `--features tls` (#957) — a
 /// rustls-terminated TCP carrying a completed TLS 1.3 session. `Read`/`Write` flow through the
 /// (possibly TLS) layer; the lifecycle shims (`try_clone`, `shutdown`) reach the underlying socket.
 enum Wire {
-    Plain(TcpStream),
+    Plain(Socket),
     #[cfg(feature = "tls")]
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, Socket>>),
 }
 
 impl std::fmt::Debug for Wire {
@@ -1408,8 +1563,7 @@ impl std::fmt::Debug for Wire {
 }
 
 impl Wire {
-    /// The underlying accepted TCP socket, for the socket-level lifecycle operations.
-    fn socket(&self) -> &TcpStream {
+    fn socket(&self) -> &Socket {
         match self {
             Wire::Plain(s) => s,
             #[cfg(feature = "tls")]
@@ -1417,45 +1571,47 @@ impl Wire {
         }
     }
 
-    /// Clone the stream so a reader thread can drain replies while the main thread writes (the
-    /// pipelined `produce_stream`/`produce_window` fan-out). A plaintext socket clones fine; a TLS
-    /// session is single-owner and CANNOT be split across threads, so this returns `Unsupported` for a
-    /// TLS wire — pipelined produce over TLS is a documented follow-up (use `produce()` over TLS, or a
-    /// plaintext connection for pipelined produce).
+    /// The underlying accepted TCP socket, for the socket-level lifecycle operations.
+    fn tcp(&self) -> &TcpStream {
+        &self.socket().tcp
+    }
+
+    /// Clone the stream so that [`Client::produce_stream`] can read replies on one thread while it writes
+    /// on another. A plaintext socket clones fine; a TLS session is single-owner and CANNOT be split
+    /// across threads, so this returns `Unsupported` for a TLS wire. Every other call uses the one stream.
     fn try_clone(&self) -> io::Result<Wire> {
         match self {
-            Wire::Plain(s) => Ok(Wire::Plain(s.try_clone()?)),
+            Wire::Plain(s) => Ok(Wire::Plain(Socket::new(s.tcp.try_clone()?))),
             #[cfg(feature = "tls")]
             Wire::Tls(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "pipelined produce (produce_stream / produce_window) is not supported over TLS: a TLS \
-                 session cannot be split across threads. Use produce() over TLS, or a plaintext \
-                 connection for pipelined produce.",
+                "produce_stream is not supported over TLS: a TLS session cannot be split across \
+                 threads. Use produce_window or a pipelined_producer instead.",
             )),
         }
     }
 
     /// Shut down the connection in `how` direction(s) on the underlying socket.
     fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
-        self.socket().shutdown(how)
+        self.tcp().shutdown(how)
     }
 
     /// The local socket address (a stable per-connection seed for transaction ids).
     fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
-        self.socket().local_addr()
+        self.tcp().local_addr()
     }
 
     /// Read back the `TCP_NODELAY` state of the underlying socket (used by a test).
     #[cfg(test)]
     fn nodelay(&self) -> io::Result<bool> {
-        self.socket().nodelay()
+        self.tcp().nodelay()
     }
 
     /// Establish a TLS 1.3 client session over an already-connected socket (#957): VERIFY the broker's
     /// certificate against the configured trust anchor (mandatory — a verification failure returns an
     /// error, never a silent fallback to plaintext), complete the handshake, and wrap.
     #[cfg(feature = "tls")]
-    fn connect_tls(mut socket: TcpStream, config: &TlsClientConfig) -> Result<Wire, ClientError> {
+    fn connect_tls(tcp: TcpStream, config: &TlsClientConfig) -> Result<Wire, ClientError> {
         let client_config = config
             .build()
             .map_err(|e| ClientError::Tls(e.to_string()))?;
@@ -1468,6 +1624,7 @@ impl Wire {
                 .map_err(|e| ClientError::Tls(e.to_string()))?;
         // Drive the TLS 1.3 handshake to completion (blocking). A certificate that does not verify, or a
         // server name mismatch, fails HERE and returns the error — before any Connect frame is sent.
+        let mut socket = Socket::new(tcp);
         conn.complete_io(&mut socket).map_err(ClientError::Io)?;
         Ok(Wire::Tls(Box::new(rustls::StreamOwned::new(conn, socket))))
     }
@@ -1614,10 +1771,10 @@ impl Client {
         #[cfg(feature = "tls")]
         let stream = match &config.tls {
             Some(tls_config) => Wire::connect_tls(stream, tls_config)?,
-            None => Wire::Plain(stream),
+            None => Wire::Plain(Socket::new(stream)),
         };
         #[cfg(not(feature = "tls"))]
-        let stream = Wire::Plain(stream);
+        let stream = Wire::Plain(Socket::new(stream));
         let mut client = Client {
             stream,
             buf: Vec::new(),
@@ -2112,17 +2269,16 @@ impl Client {
         offset: u64,
         timeout: Duration,
     ) -> Result<ConfirmOutcome, ClientError> {
-        let deadline = std::time::Instant::now() + timeout;
-        let mut time_left = true;
+        let mut polls = Polls::until(deadline_after(timeout));
         loop {
             // It may be here before the first round: an earlier request can have met it.
             if let Some(outcome) = self.notices.take_confirm(offset) {
                 return Ok(outcome);
             }
-            if !time_left {
+            if !polls.next_round() {
                 return Ok(ConfirmOutcome::LocalTimeout);
             }
-            time_left = self.collect_notices(deadline)? && std::time::Instant::now() < deadline;
+            self.collect_notices(polls.deadline)?;
         }
     }
 
@@ -2130,34 +2286,28 @@ impl Client {
     /// is answering the connection, right after the reply, so this is a `Ping` that also sets aside what
     /// came with the `Pong`.
     ///
-    /// Returns `false` if the `Pong` is still missing at `deadline`; the client is then closed, since that
-    /// `Pong` could still arrive.
-    fn collect_notices(&mut self, deadline: std::time::Instant) -> Result<bool, ClientError> {
+    /// If the `Pong` is still missing at `deadline`, this returns without one and the client is closed, since
+    /// that `Pong` could still arrive.
+    fn collect_notices(&mut self, deadline: Instant) -> Result<(), ClientError> {
         self.send(FrameType::Ping, &[])?;
         let Some((ty, body)) = self.read_reply_by(deadline)? else {
-            return Ok(false);
+            return Ok(());
         };
         self.set_aside_buffered()?;
-        self.finish_call(ty, &body, expect_pong)?;
-        Ok(true)
+        self.finish_call(ty, &body, expect_pong)
     }
 
     /// [`Client::read_reply`], except that a read timeout is not an error before `deadline`: the broker may
     /// only be busy, so this keeps waiting for the SAME reply. `None` if it is still missing at `deadline`.
     fn read_reply_by(
         &mut self,
-        deadline: std::time::Instant,
+        deadline: Instant,
     ) -> Result<Option<(FrameType, Vec<u8>)>, ClientError> {
         loop {
             match self.read_reply() {
                 Ok(reply) => return Ok(Some(reply)),
-                Err(ClientError::Io(e))
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if std::time::Instant::now() >= deadline {
+                Err(ClientError::Io(e)) if is_timeout(&e) => {
+                    if Instant::now() >= deadline {
                         return Ok(None);
                     }
                 }
@@ -2185,8 +2335,8 @@ impl Client {
         Ok(())
     }
 
-    /// Produces a WINDOW of messages PIPELINED (#450): every `Pub` frame is written before any
-    /// ack is awaited, so the broker's group commit covers the whole window with ONE `fdatasync`
+    /// Produces a WINDOW of messages PIPELINED (#450): no `Pub` frame waits for the ack of the one
+    /// before it, so the broker's group commit covers the whole window with ONE `fdatasync`
     /// instead of one per message (the session parks the pending acks and the append actor
     /// drains the window as a single batch). The replies are FIFO in frame order, the
     /// per-connection wire contract, so the Nth returned ack belongs to the Nth message. Every
@@ -2232,15 +2382,12 @@ impl Client {
             encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
             encode_frame(FrameType::Pub, &body, &mut wire).map_err(ClientError::Frame)?;
         }
-        self.begin_request()?;
-        self.stream.write_all(&wire)?;
         // Phase 2: drain exactly one reply per message, FIFO. A server Err consumes its slot and
         // is remembered; the drain continues so the connection is not desynchronized.
         let mut acks = Vec::with_capacity(messages.len());
         let mut first_err: Option<ClientError> = None;
-        for _ in 0..messages.len() {
-            let (ty, body) = self.read_reply()?;
-            match classify_pub_reply(ty, &body)? {
+        self.exchange(&wire, messages.len(), |ty, body| {
+            match classify_pub_reply(ty, body)? {
                 PubReply::Acked(offset) => acks.push(ProduceAck {
                     offset,
                     duplicate: false,
@@ -2250,22 +2397,18 @@ impl Client {
                     duplicate: true,
                 }),
                 PubReply::ServerErr(msg) => {
-                    if first_err.is_none() {
-                        first_err = Some(ClientError::Server(msg));
-                    }
+                    first_err.get_or_insert(ClientError::Server(msg));
                 }
                 // A cluster NotLeader redirect (#735): this node is not the leader, so the windowed
                 // produces did NOT land. Remember it as the first error (with the leader hint); the drain
                 // continues so the connection stays framed, then the call returns the typed redirect.
                 PubReply::NotLeader(leader_hint) => {
-                    if first_err.is_none() {
-                        first_err = Some(ClientError::NotLeader { leader_hint });
-                    }
+                    first_err.get_or_insert(ClientError::NotLeader { leader_hint });
                 }
                 PubReply::Pong => return Err(ClientError::Unexpected(FrameType::Pong)),
             }
-        }
-        self.owed = Owed::Nothing;
+            Ok(())
+        })?;
         match first_err {
             Some(e) => Err(e),
             None => Ok(acks),
@@ -2288,6 +2431,9 @@ impl Client {
     /// last produce the writer sends a `Ping`, and the `Pong` (which the server emits only
     /// after every prior reply) tells the reader the drain is complete, with no read timeout
     /// and no protocol change.
+    ///
+    /// The messages may come slowly: a pause is not taken for a broker that does not answer. But the broker
+    /// hangs up after 30 seconds without a request, which ends the call with an error.
     ///
     /// On success the connection is fully reusable (the reader's leftover bytes are restored
     /// to this client's buffer). Any error closes the client.
@@ -2316,10 +2462,35 @@ impl Client {
                 drain_stream_replies(&mut reader_stream, &mut reader_buf, notices, &flow, &room)
             });
 
+            let mut writer = StreamWriter {
+                wire: &mut self.stream,
+                finished: false,
+            };
             let mut body = Vec::new();
             let mut wire: Vec<u8> = Vec::with_capacity(STREAM_FLUSH_BYTES + 1024);
             let mut sent: u64 = 0;
             let mut buffered: u64 = 0;
+            // Waits for window room for ALL of the buffered requests, then sends them with one write.
+            // Returns `false` if the reader is gone: its own error is the root cause, surfaced after join.
+            let mut flush = |wire: &mut Vec<u8>, buffered: &mut u64| -> Result<bool, ClientError> {
+                let mut f = flow
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !f.reader_dead && f.sent + *buffered - f.done > window {
+                    f = room
+                        .wait(f)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                if f.reader_dead {
+                    return Ok(false);
+                }
+                f.sent += *buffered;
+                drop(f);
+                writer.wire.write_all(wire)?;
+                *buffered = 0;
+                wire.clear();
+                Ok(true)
+            };
             let writer_result: Result<u64, ClientError> = (|| {
                 for message in messages {
                     body.clear();
@@ -2330,44 +2501,22 @@ impl Client {
                     encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
                     encode_frame(FrameType::Pub, &body, &mut wire).map_err(ClientError::Frame)?;
                     buffered += 1;
-                    if wire.len() >= STREAM_FLUSH_BYTES || buffered >= window {
-                        // Wait for window room for the WHOLE buffered batch, then one write.
-                        let mut f = flow
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        while !f.reader_dead && sent + buffered - f.done > window {
-                            f = room
-                                .wait(f)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        }
-                        let dead = f.reader_dead;
-                        drop(f);
-                        if dead {
-                            // The reader's own error is the root cause; surface it after join.
-                            return Ok(sent);
-                        }
-                        self.stream.write_all(&wire)?;
-                        sent += buffered;
-                        buffered = 0;
-                        wire.clear();
+                    sent += 1;
+                    if (wire.len() >= STREAM_FLUSH_BYTES || buffered >= window)
+                        && !flush(&mut wire, &mut buffered)?
+                    {
+                        return Ok(sent);
                     }
-                }
-                if buffered > 0 {
-                    self.stream.write_all(&wire)?;
-                    sent += buffered;
                 }
                 // The terminal Ping: its Pong arrives after every produce reply (FIFO), which
                 // is what releases the reader without a read timeout.
-                let mut ping = Vec::new();
-                encode_frame(FrameType::Ping, &[], &mut ping).map_err(ClientError::Frame)?;
-                self.stream.write_all(&ping)?;
+                encode_frame(FrameType::Ping, &[], &mut wire).map_err(ClientError::Frame)?;
+                buffered += 1;
+                flush(&mut wire, &mut buffered)?;
                 Ok(sent)
             })();
-            if writer_result.is_err() {
-                // The writer failed mid-stream (encode or write), which closes the client, so
-                // unblock a reader parked in read() by shutting the socket's read half.
-                let _ = self.stream.shutdown(std::net::Shutdown::Both);
-            }
+            writer.finished = writer_result.is_ok();
+            drop(writer);
             (writer_result, reader.join())
         });
 
@@ -3028,10 +3177,8 @@ impl Client {
     /// competing work-group, unlike [`cumulative_ack`](Client::cumulative_ack) (broadcast-only). An
     /// empty slice is a no-op `Ok(vec![])`.
     ///
-    /// Keep the batch BOUNDED (ack at most a fetched batch, i.e. within the consumer credit): the
-    /// write-all-then-drain shape can deadlock against the socket buffers for an unbounded batch,
-    /// exactly like an oversized `produce_window`. A server `Err` reply consumes its slot (the drain
-    /// continues so the connection stays framed) and is returned as the call's error.
+    /// A server `Err` reply consumes its slot (the drain continues so the connection stays framed) and is
+    /// returned as the call's error.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO/encode error, a wrong-shape reply, an unexpected frame, or
@@ -3058,31 +3205,26 @@ impl Client {
             );
             encode_frame(FrameType::Ack, &body, &mut wire).map_err(ClientError::Frame)?;
         }
-        self.begin_request()?;
-        self.stream.write_all(&wire)?;
         // Phase 2: drain exactly one reply per ack, FIFO. A server Err consumes its slot and is
         // remembered; the drain continues so the connection is not desynchronized.
         let mut statuses = Vec::with_capacity(acks.len());
         let mut first_err: Option<ClientError> = None;
-        for _ in 0..acks.len() {
-            match self.read_reply()? {
-                (FrameType::AckStatus, body) => match body.as_slice() {
-                    [status] => statuses.push(*status == 1),
-                    _ => {
-                        return Err(ClientError::BadResponse(
-                            "ack reply was not a one-byte status",
-                        ))
-                    }
-                },
+        self.exchange(&wire, acks.len(), |ty, body| {
+            match (ty, body) {
+                (FrameType::AckStatus, &[status]) => statuses.push(status == 1),
+                (FrameType::AckStatus, _) => {
+                    return Err(ClientError::BadResponse(
+                        "ack reply was not a one-byte status",
+                    ))
+                }
                 (FrameType::Err, body) => {
-                    if first_err.is_none() {
-                        first_err = Some(ClientError::Server(ServerError::from_wire(&body)));
-                    }
+                    first_err
+                        .get_or_insert_with(|| ClientError::Server(ServerError::from_wire(body)));
                 }
                 (other, _) => return Err(ClientError::Unexpected(other)),
             }
-        }
-        self.owed = Owed::Nothing;
+            Ok(())
+        })?;
         match first_err {
             Some(e) => Err(e),
             None => Ok(statuses),
@@ -3574,7 +3716,7 @@ impl Client {
     fn txn_check_round<L: FnMut(&[u8]) -> TxnDecision>(
         &mut self,
         check_transaction: &mut L,
-        deadline: std::time::Instant,
+        deadline: Instant,
         answered: &mut usize,
     ) -> Result<bool, ClientError> {
         self.send(FrameType::Ping, &[])?;
@@ -3584,8 +3726,14 @@ impl Client {
         let mut refusal = None;
         // The first checks are answered even if the time is up, so that a zero timeout gets somewhere too.
         let mut go_on = true;
+        // Replies that were taken while answers were being sent.
+        let mut early = VecDeque::new();
         while to_come > 0 {
-            let Some((ty, body)) = self.read_reply_by(deadline)? else {
+            let reply = match early.pop_front() {
+                Some(reply) => Some(reply),
+                None => self.read_reply_by(deadline)?,
+            };
+            let Some((ty, body)) = reply else {
                 return Ok(false);
             };
             to_come -= 1;
@@ -3601,7 +3749,7 @@ impl Client {
             self.set_aside_buffered()?;
             if go_on && refusal.is_none() {
                 let mut wire = Vec::new();
-                let mut last_write = std::time::Instant::now();
+                let mut last_write = Instant::now();
                 for txn_id in std::mem::take(&mut self.notices.txn_checks) {
                     let decision = check_transaction(&txn_id).to_wire();
                     let answer = TxnCheckResultBody {
@@ -3614,13 +3762,13 @@ impl Client {
                         .map_err(ClientError::Frame)?;
                     to_come += 1;
                     if last_write.elapsed() >= TXN_ANSWER_DELAY {
-                        self.stream.write_all(&wire)?;
+                        self.send_txn_answers(&wire, to_come, &mut early)?;
                         wire.clear();
-                        last_write = std::time::Instant::now();
+                        last_write = Instant::now();
                     }
                 }
-                self.stream.write_all(&wire)?;
-                go_on = std::time::Instant::now() < deadline;
+                self.send_txn_answers(&wire, to_come, &mut early)?;
+                go_on = Instant::now() < deadline;
             }
         }
         self.owed = Owed::Nothing;
@@ -3628,6 +3776,27 @@ impl Client {
             Some(e) => Err(ClientError::Server(e)),
             None => Ok(true),
         }
+    }
+
+    /// Sends answers to transaction checks, and takes the replies that arrive while the sending is stuck:
+    /// the broker stops reading once nobody takes what it writes, and more checks may come with each reply.
+    /// It still owes `to_come` replies, those to these answers and the ones in `replies` included.
+    fn send_txn_answers(
+        &mut self,
+        wire: &[u8],
+        to_come: usize,
+        replies: &mut VecDeque<(FrameType, Vec<u8>)>,
+    ) -> Result<(), ClientError> {
+        if wire.is_empty() {
+            return Ok(());
+        }
+        self.send_while_reading(wire, |ty, body| {
+            if replies.len() == to_come {
+                return Err(MORE_REPLIES);
+            }
+            replies.push_back((ty, body.to_vec()));
+            Ok(())
+        })
     }
 
     /// Runs the producer's transaction-state listener for up to `timeout` (#640 part 2): it DRIVES
@@ -3656,14 +3825,19 @@ impl Client {
         mut check_transaction: L,
         timeout: Duration,
     ) -> Result<usize, ClientError> {
-        let deadline = std::time::Instant::now() + timeout;
+        let mut polls = Polls::until(deadline_after(timeout));
         let mut answered = 0;
-        loop {
-            let in_step = self.txn_check_round(&mut check_transaction, deadline, &mut answered)?;
-            if !in_step || std::time::Instant::now() >= deadline {
-                return Ok(answered);
+        while polls.next_round() {
+            let before = answered;
+            if !self.txn_check_round(&mut check_transaction, polls.deadline, &mut answered)? {
+                break;
+            }
+            if answered > before {
+                // More may follow, so ask again soon.
+                polls.pause = POLL_PAUSE.0;
             }
         }
+        Ok(answered)
     }
 
     /// Runs a full local transaction with the broker 2PC (#640 part 2): PREPARE a half message,
@@ -4065,10 +4239,10 @@ impl Client {
         }
 
         // Gather replies whose echoed correlation id matches, up to `want` or until the deadline.
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let mut replies: Vec<Reply> = Vec::new();
         'gather: while replies.len() < want {
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 break;
             }
             let batch = match self.fetch(REQUEST_REPLY_FETCH_BATCH) {
@@ -4165,11 +4339,11 @@ impl Client {
         mut handler: impl FnMut(&[u8]) -> Vec<u8>,
     ) -> Result<usize, ClientError> {
         let mut served = 0usize;
-        let mut idle_deadline = std::time::Instant::now() + idle_budget;
+        let mut idle_deadline = deadline_after(idle_budget);
         while served < max {
             let batch = self.fetch(REQUEST_REPLY_FETCH_BATCH)?;
             if batch.messages.is_empty() {
-                if std::time::Instant::now() >= idle_deadline {
+                if Instant::now() >= idle_deadline {
                     break;
                 }
                 std::thread::sleep(REQUEST_REPLY_POLL_INTERVAL);
@@ -4194,7 +4368,7 @@ impl Client {
                     served += 1;
                 }
                 self.ack_if_possible(m)?;
-                idle_deadline = std::time::Instant::now() + idle_budget;
+                idle_deadline = deadline_after(idle_budget);
                 if served >= max {
                     break;
                 }
@@ -4321,6 +4495,106 @@ impl Client {
         self.begin_request()?;
         self.stream.write_all(&frame)?;
         Ok(())
+    }
+
+    /// Sends `wire`, a run of whole requests, and hands each of their `replies` to `on_reply`, in order.
+    ///
+    /// The broker answers while it reads, and once its unread replies fill the socket buffers it stops
+    /// reading. A client that sent everything before it read the first reply would then wait for the
+    /// broker, which waits for the client. So whenever the sending is stuck, this takes the replies that
+    /// have arrived.
+    fn exchange(
+        &mut self,
+        wire: &[u8],
+        replies: usize,
+        mut on_reply: impl FnMut(FrameType, &[u8]) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        self.begin_request()?;
+        let mut taken = 0;
+        self.send_while_reading(wire, |ty, body| {
+            if taken == replies {
+                return Err(MORE_REPLIES);
+            }
+            taken += 1;
+            on_reply(ty, body)
+        })?;
+        for _ in taken..replies {
+            let (ty, body) = self.read_reply()?;
+            on_reply(ty, &body)?;
+        }
+        self.owed = Owed::Nothing;
+        Ok(())
+    }
+
+    /// The sending half of [`Client::exchange`]. It gives up when nothing has gone either way for as long as
+    /// the write timeout.
+    fn send_while_reading(
+        &mut self,
+        wire: &[u8],
+        on_reply: impl FnMut(FrameType, &[u8]) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        self.stream.tcp().set_nonblocking(true)?;
+        let sent = self.send_unblocked(wire, on_reply);
+        let restored = self.stream.tcp().set_nonblocking(false);
+        sent?;
+        Ok(restored?)
+    }
+
+    /// [`Client::send_while_reading`], on a socket in non-blocking mode.
+    fn send_unblocked(
+        &mut self,
+        mut wire: &[u8],
+        mut on_reply: impl FnMut(FrameType, &[u8]) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        let not_now = |e: &io::Error| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+        };
+        let mut stuck_since: Option<Instant> = None;
+        let mut pause = STUCK_PAUSE.0;
+        loop {
+            let before = self.stream.socket().moved;
+            // A TLS session may hold back bytes that it has accepted, so the last ones need a flush.
+            let written = if wire.is_empty() {
+                self.stream.flush().map(|()| 0)
+            } else {
+                self.stream.write(wire)
+            };
+            let mut moved = match written {
+                Ok(_) if wire.is_empty() => return Ok(()),
+                Ok(n) => {
+                    wire = &wire[n..];
+                    n > 0
+                }
+                Err(e) if not_now(&e) => false,
+                Err(e) => return Err(e.into()),
+            };
+            if !moved {
+                match self.read_reply() {
+                    Ok((ty, body)) => {
+                        on_reply(ty, &body)?;
+                        moved = true;
+                    }
+                    Err(ClientError::Io(e)) if not_now(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            // A part of a reply is progress too, and so is what a TLS session had held back.
+            if moved || self.stream.socket().moved != before {
+                stuck_since = None;
+                pause = STUCK_PAUSE.0;
+                continue;
+            }
+            let stuck_for = stuck_since.get_or_insert_with(Instant::now).elapsed();
+            let limit = self.stream.tcp().write_timeout()?;
+            if limit.is_some_and(|limit| stuck_for >= limit) {
+                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(STUCK_PAUSE.1);
+        }
     }
 
     /// Reads the next reply, setting [`Notices`] aside, and buffers leftover bytes for the next call.
@@ -4477,8 +4751,8 @@ impl StreamBatch {
 /// - An interrupted request closes it. Whatever was not committed is delivered again to a new consumer
 ///   that starts at [`StreamingConsumer::committed_offset`].
 ///
-/// Dropping the handle without [`StreamingConsumer::finish`] is safe too: the next request on the [`Client`] discards a
-/// read-ahead that is still in flight.
+/// Dropping the handle without [`StreamingConsumer::finish`] is safe too: the next request on the
+/// [`Client`] discards a read-ahead that is still in flight.
 #[derive(Debug)]
 pub struct StreamingConsumer<'a> {
     client: &'a mut Client,
@@ -4865,17 +5139,13 @@ impl PipelinedProducer<'_> {
         }
         // Phase 1: one coalesced write of the whole buffered window. This is what puts all N
         // produces in front of the actor's drain loop as one group-commit batch.
-        self.client.begin_request()?;
-        self.client.stream.write_all(&self.wire)?;
-        self.wire.clear();
         // Phase 2: drain exactly one reply per buffered publish, FIFO. A server `Err` consumes its
         // slot and is remembered; the drain continues so the connection is not desynchronized,
         // exactly like `produce_window`.
         let mut summary = FlushSummary::default();
         let mut first_err: Option<ClientError> = None;
-        for _ in 0..count {
-            let (ty, body) = self.client.read_reply()?;
-            match classify_pub_reply(ty, &body)? {
+        self.client.exchange(&self.wire, count, |ty, body| {
+            match classify_pub_reply(ty, body)? {
                 PubReply::Acked(offset) => {
                     summary.acked += 1;
                     summary.last_offset = Some(offset);
@@ -4886,22 +5156,19 @@ impl PipelinedProducer<'_> {
                     summary.last_offset = Some(offset);
                 }
                 PubReply::ServerErr(msg) => {
-                    if first_err.is_none() {
-                        first_err = Some(ClientError::Server(msg));
-                    }
+                    first_err.get_or_insert(ClientError::Server(msg));
                 }
                 // A cluster NotLeader redirect (#735): the pipelined produces did NOT land on this
                 // non-leader node. Remember the typed redirect (with the leader hint) as the first error;
                 // the drain continues so the connection stays framed.
                 PubReply::NotLeader(leader_hint) => {
-                    if first_err.is_none() {
-                        first_err = Some(ClientError::NotLeader { leader_hint });
-                    }
+                    first_err.get_or_insert(ClientError::NotLeader { leader_hint });
                 }
                 PubReply::Pong => return Err(ClientError::Unexpected(FrameType::Pong)),
             }
-        }
-        self.client.owed = Owed::Nothing;
+            Ok(())
+        })?;
+        self.wire.clear();
         self.buffered = 0;
         match first_err {
             Some(e) => Err(e),
@@ -5582,6 +5849,36 @@ toYtkjmdU2eQ2pK/3gM=
         assert_eq!(notices.confirms.len(), MAX_NOTICES - 1);
         let kept: Vec<_> = (0..newest).map(|n| n.to_le_bytes().to_vec()).collect();
         assert_eq!(notices.txn_checks, kept);
+    }
+
+    #[test]
+    fn a_read_that_a_signal_cuts_short_goes_on() {
+        let mut results = vec![
+            Ok(7),
+            Err(io::ErrorKind::Interrupted.into()),
+            Err(io::ErrorKind::Interrupted.into()),
+        ];
+        let no_limit = || Ok(None);
+        let read = uninterrupted(no_limit, || results.pop().unwrap());
+        assert_eq!(read.unwrap(), 7);
+        let timed_out = uninterrupted(no_limit, || Err(io::ErrorKind::WouldBlock.into()));
+        assert_eq!(timed_out.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn signals_that_keep_coming_do_not_put_off_the_timeout_for_good() {
+        let mut signals = 0;
+        let read = uninterrupted(
+            || Ok(Some(Duration::from_millis(20))),
+            || {
+                signals += 1;
+                assert!(signals < 1_000, "it goes on forever");
+                std::thread::sleep(Duration::from_millis(1));
+                Err(io::ErrorKind::Interrupted.into())
+            },
+        );
+        assert!(is_timeout(&read.unwrap_err()));
+        assert!(signals > 1);
     }
 
     #[test]

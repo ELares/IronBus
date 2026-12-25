@@ -97,8 +97,8 @@ func (c *Client) ProduceDedup(ctx context.Context, m *Message, d Dedup) (Produce
 	return c.produceBody(ctx, wire.TagPub, nil, m, &d, AckLevelServer)
 }
 
-// ProduceWindow publishes a WINDOW of messages PIPELINED (#450): every Pub frame
-// is written before any ack is awaited, so the broker's group commit covers the
+// ProduceWindow publishes a WINDOW of messages PIPELINED (#450): no Pub frame
+// waits for the ack of the one before it, so the broker's group commit covers the
 // whole window with ONE fdatasync instead of one per message. It is the
 // single-connection durable-throughput lever the awaited Produce cannot reach
 // (Produce keeps one record in flight at a time). Size the window for your
@@ -139,16 +139,20 @@ func (c *Client) ProduceWindow(ctx context.Context, messages []*Message) ([]Prod
 			return nil, err
 		}
 	}
-	restore, err := c.deadlineFromContext(ctx)
+	restore, err := deadlineFromContext(ctx, c.conn.SetWriteDeadline)
 	if err != nil {
 		return nil, err
 	}
-	_, werr := c.conn.Write(c.wbuf)
-	restore()
-	if werr != nil {
-		// A short or failed write leaves the peer mid-frame: terminal.
-		return nil, c.fail(fmt.Errorf("ironbus: write window: %w", werr))
-	}
+	defer restore()
+	// The broker answers while it reads, and once its unread replies fill the
+	// socket buffers it stops reading. So the replies are drained while the window
+	// is written: writing all of it first could leave the two sides waiting for
+	// each other.
+	written := make(chan error, 1)
+	go func() {
+		_, err := c.conn.Write(c.wbuf)
+		written <- err
+	}()
 
 	// Phase 2: drain exactly one reply per message, FIFO. A per-slot server
 	// rejection / redirect is remembered (first wins) and the drain continues so
@@ -166,9 +170,17 @@ func (c *Client) ProduceWindow(ctx context.Context, messages []*Message) ([]Prod
 				}
 				continue // leave acks[i] the zero value; keep draining
 			}
-			return nil, err // terminal: readPubReply already marked the client broken
+			// Terminal: readPubReply already marked the client broken. The write may
+			// still be stuck, so end it, and wait until it has let go of wbuf.
+			_ = c.conn.SetWriteDeadline(time.Now())
+			<-written
+			return nil, err
 		}
 		acks[i] = ack
+	}
+	if err := <-written; err != nil {
+		// A short or failed write leaves the peer mid-frame: terminal.
+		return nil, c.fail(fmt.Errorf("ironbus: write window: %w", err))
 	}
 	if firstErr != nil {
 		return nil, firstErr

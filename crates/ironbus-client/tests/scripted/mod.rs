@@ -8,11 +8,18 @@ use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
 use ironbus_proto::message::{encode_deliver, encode_info, DeliverBody, InfoBody};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::Duration;
+
+/// What a connection runs over: plain TCP, or a TLS session on top of it.
+trait Transport: Read + Write + Send {}
+impl<T: Read + Write + Send> Transport for T {}
 
 /// The broker's end of one connection.
 pub struct Peer {
-    socket: TcpStream,
+    transport: Box<dyn Transport>,
     buf: Vec<u8>,
+    /// How long to pause before each read of at most 4 KiB, to be slower than the client.
+    pub pause: Duration,
 }
 
 impl Peer {
@@ -29,11 +36,25 @@ impl Peer {
                 self.buf.drain(..consumed);
                 return Some(request);
             }
+            std::thread::sleep(self.pause);
             let mut chunk = [0u8; 4096];
-            match self.socket.read(&mut chunk) {
+            match self.transport.read(&mut chunk) {
                 Ok(n) if n > 0 => self.buf.extend_from_slice(&chunk[..n]),
                 _ => return None,
             }
+        }
+    }
+
+    /// Sends one frame in many small pieces, for about as long as `time`.
+    pub fn trickle(&mut self, frame: &(FrameType, Vec<u8>), time: Duration) {
+        let mut wire = Vec::new();
+        encode_frame(frame.0, &frame.1, &mut wire).unwrap();
+        for piece in wire.chunks(wire.len().div_ceil(32)) {
+            std::thread::sleep(time / 32);
+            let _ = self
+                .transport
+                .write_all(piece)
+                .and_then(|()| self.transport.flush());
         }
     }
 
@@ -44,7 +65,10 @@ impl Peer {
             encode_frame(*ty, body, &mut wire).unwrap();
         }
         // The client may already have given up on this connection.
-        let _ = self.socket.write_all(&wire);
+        let _ = self
+            .transport
+            .write_all(&wire)
+            .and_then(|()| self.transport.flush());
     }
 
     /// Answers every request with whatever `answer` returns, until the client hangs up.
@@ -59,13 +83,37 @@ impl Peer {
 /// Starts a broker for one connection. It completes the handshake, confirming every capability, and
 /// hands the connection to `script`.
 pub fn broker(script: impl FnOnce(Peer) + Send + 'static) -> SocketAddr {
+    accept_one(|socket| Box::new(socket), script)
+}
+
+/// [`broker`] over TLS, for a client that connects with [`tls`].
+#[cfg(feature = "tls")]
+pub fn tls_broker(script: impl FnOnce(Peer) + Send + 'static) -> SocketAddr {
+    use rustls::{ServerConnection, StreamOwned};
+
+    let config = ironbus_server::tls::server_config_from_pem(TLS_CERT, TLS_KEY).unwrap();
+    let session = ServerConnection::new(std::sync::Arc::new(config)).unwrap();
+    accept_one(|socket| Box::new(StreamOwned::new(session, socket)), script)
+}
+
+/// How a client trusts [`tls_broker`].
+#[cfg(feature = "tls")]
+pub fn tls() -> ironbus_client::TlsClientConfig {
+    ironbus_client::TlsClientConfig::new(TLS_CERT.to_vec(), "localhost")
+}
+
+fn accept_one(
+    transport: impl FnOnce(TcpStream) -> Box<dyn Transport> + Send + 'static,
+    script: impl FnOnce(Peer) + Send + 'static,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         let (socket, _) = listener.accept().unwrap();
         let mut peer = Peer {
-            socket,
+            transport: transport(socket),
             buf: Vec::new(),
+            pause: Duration::ZERO,
         };
         assert_eq!(peer.recv().unwrap().0, FrameType::Connect);
         let mut info = Vec::new();
@@ -119,3 +167,26 @@ pub fn deliver_with(
     .unwrap();
     (FrameType::Deliver, body)
 }
+
+/// A self-signed certificate for "localhost" that is valid until 2100, and its key.
+#[cfg(feature = "tls")]
+const TLS_CERT: &[u8] = b"\
+-----BEGIN CERTIFICATE-----
+MIIBVzCB/aADAgECAhMjGIxpQAwb+081fMl2nX2WEMQ8MAoGCCqGSM49BAMCMB4x
+HDAaBgNVBAMME2lyb25idXMtdGVzdC1zZXJ2ZXIwIBcNMjAwMTAxMDAwMDAwWhgP
+MjEwMDAxMDEwMDAwMDBaMB4xHDAaBgNVBAMME2lyb25idXMtdGVzdC1zZXJ2ZXIw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS4ZuCioex4thlFvAdYg6ER4GlPiFK/
+yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+AoxgwFjAU
+BgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwIDSQAwRgIhAJ+smDY9Jybx
+FoJDOjOor9Cb56IyQQ64ts0roLO5NVx9AiEAnB1pAliacK3UDfG6xKEig12h4tzf
+UrjVOalNQ4uwFJg=
+-----END CERTIFICATE-----
+";
+#[cfg(feature = "tls")]
+const TLS_KEY: &[u8] = b"\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgWd4kisc5NnK6Nv0I
+RL0rrbnn9ozoIOti7I4eisF3CHWhRANCAAS4ZuCioex4thlFvAdYg6ER4GlPiFK/
+yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
+-----END PRIVATE KEY-----
+";

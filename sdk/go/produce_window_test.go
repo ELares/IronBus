@@ -1,9 +1,14 @@
 package ironbus
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -102,5 +107,150 @@ func TestProduceWindowEmptyIsNoOp(t *testing.T) {
 	acks, err := c.ProduceWindow(context.Background(), nil)
 	if acks != nil || err != nil {
 		t.Fatalf("empty window = (%v, %v), want (nil, nil)", acks, err)
+	}
+}
+
+// startEagerBroker accepts one connection and answers the Connect handshake.
+// Then it refuses count publishes, in replies of 4 KiB each, BEFORE it reads any
+// of them, reads them, and answers every later request with a Pong. It reports
+// on the returned channel how many publishes arrived with the payload that
+// windowPayload gives them.
+func startEagerBroker(t *testing.T, count int) (string, <-chan int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	arrived := make(chan int, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if err := discardFrame(conn); err != nil { // the Connect request
+			return
+		}
+		out, _ := wire.AppendFrame(nil, wire.TagInfo, nil)
+		for range count {
+			refusal := append([]byte("no "), bytes.Repeat([]byte("x"), 4096)...)
+			out, _ = wire.AppendFrame(out, wire.TagErr, refusal)
+		}
+		if _, err := conn.Write(out); err != nil {
+			return
+		}
+		whole := 0
+		for i := range count {
+			var size [4]byte
+			if _, err := io.ReadFull(conn, size[:]); err != nil {
+				return
+			}
+			frame := make([]byte, binary.LittleEndian.Uint32(size[:]))
+			if _, err := io.ReadFull(conn, frame); err != nil {
+				return
+			}
+			if bytes.HasSuffix(frame, windowPayload(i)) {
+				whole++
+			}
+		}
+		arrived <- whole
+		for {
+			if err := discardFrame(conn); err != nil {
+				return
+			}
+			pong, _ := wire.AppendFrame(nil, wire.TagPong, nil)
+			if _, err := conn.Write(pong); err != nil {
+				return
+			}
+		}
+	}()
+	return ln.Addr().String(), arrived
+}
+
+func windowPayload(i int) []byte {
+	return bytes.Repeat([]byte(fmt.Sprintf("%08d", i)), 512)
+}
+
+// TestProduceWindowLargerThanTheSocketBuffers pins that the client reads replies
+// while it is still writing the window. The broker stops reading once its unread
+// replies fill the socket buffers, so a client that wrote the whole window first
+// would wait for the broker while the broker waits for the client. The test
+// broker takes that to the extreme and sends every reply first.
+func TestProduceWindowLargerThanTheSocketBuffers(t *testing.T) {
+	const n = 4096 // 16 MiB in each direction
+	addr, arrived := startEagerBroker(t, n)
+	c, err := Connect(context.Background(), Config{Addr: addr})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer c.Close()
+
+	msgs := make([]*Message, n)
+	for i := range msgs {
+		msgs[i] = &Message{Payload: windowPayload(i)}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err = c.ProduceWindow(ctx, msgs)
+	var refused *ServerError
+	if !errors.As(err, &refused) {
+		t.Fatalf("got %v, want the broker's refusal", err)
+	}
+	if whole := <-arrived; whole != n {
+		t.Fatalf("%d of %d messages arrived whole", whole, n)
+	}
+	// Every reply was read, so the next request gets its own.
+	if err := c.Ping(ctx); err != nil {
+		t.Fatalf("ping after the window: %v", err)
+	}
+}
+
+// TestProduceWindowGivesUpAtTheDeadline pins that a window the broker neither
+// reads nor answers ends at the context deadline, with the client broken.
+func TestProduceWindowGivesUpAtTheDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	hangUp := make(chan struct{})
+	defer close(hangUp)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if err := discardFrame(conn); err != nil { // the Connect request
+			return
+		}
+		info, _ := wire.AppendFrame(nil, wire.TagInfo, nil)
+		_, _ = conn.Write(info)
+		<-hangUp
+	}()
+	c, err := Connect(context.Background(), Config{Addr: ln.Addr().String()})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer c.Close()
+
+	msgs := make([]*Message, 4096)
+	for i := range msgs {
+		msgs[i] = &Message{Payload: windowPayload(i)}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	started := time.Now()
+	if _, err := c.ProduceWindow(ctx, msgs); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("got %v, want a deadline error", err)
+	}
+	if took := time.Since(started); took > 5*time.Second {
+		t.Fatalf("gave up after %v", took)
+	}
+	if err := c.Ping(context.Background()); err == nil {
+		t.Fatal("the client is still usable after an interrupted window")
 	}
 }
