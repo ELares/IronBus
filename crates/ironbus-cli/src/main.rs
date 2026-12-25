@@ -24,6 +24,12 @@ mod dirlock;
 #[cfg(unix)]
 mod open_files;
 
+/// The file of `--auth-config`, which `serve` reads and `passwd` changes. Unix-only, like both.
+#[cfg(unix)]
+mod auth_file;
+#[cfg(unix)]
+use auth_file::run_passwd;
+
 /// The `bench` load generator's platform-neutral surface (#94): arg parsing, the production-safety
 /// and flash-endurance guards, the versioned `--json` schema, payload generation, and percentiles.
 /// Cross-platform (and unit-tested on every target) so the guards are exercised everywhere.
@@ -1038,9 +1044,10 @@ USAGE:
                    copy-paste produce/consume snippet, and optionally seeds N messages; the temp dir
                    is removed on exit incl. Ctrl-C. Unix only)
     ironbus passwd --auth-config <path> --user <name> [--scopes <publish,subscribe,admin>]
-                  [--password-file <path>] [--remove]
-                  (sets/updates or removes a username+password identity; the password is read from
-                   --password-file or stdin and stored as an Argon2id hash, never echoed; Unix only)
+                  [--tenant <name> | --no-tenant] [--password-file <path>] [--remove]
+                  (sets/updates or removes a username+password identity; without --scopes and --tenant,
+                   those of an existing one stay; the password is read from --password-file or stdin and
+                   stored as an Argon2id hash, never echoed; Unix only)
     ironbus pub   [--addr <host:port>] [--key <key>] [<payload>]
     ironbus sub   [--addr <host:port>] [--group <name>] [--max <n>]
                   [--ack | --nack [--delay-ms <n>] | --term]
@@ -6694,17 +6701,6 @@ fn build_audit_emitter(
     Ok(AuditEmitter::new(sink, clock))
 }
 
-/// Loads + validates the auth identity table referenced by `--auth-config` (and `StrictModes`-checks
-/// every secret-bearing file the transport config names), returning the in-memory [`AuthConfig`] the
-/// accept loop pins per connection, or `None` when no auth identity is configured (the no-auth
-/// loopback-dev broker). All secret-bearing files (the auth-config table, the TLS private key) are
-/// `StrictModes`-checked BEFORE any listener opens, so a group/world-readable secret fails closed.
-///
-/// The identity-table file format is TOML (`docs/AUTHENTICATION.md` "Configuration surface"): a list of
-/// `[[identity]]` tables, each with a `name`, a `scopes` list drawn from `{publish, subscribe,
-/// admin}`, and exactly one mechanism's additive credential list (`token_hashes`, or `username` +
-/// `password_hashes` PHC strings, or `mtls_san`). Secrets are the stored HASHES, never plaintext.
-///
 /// Load the server-side TLS terminator (ADR-0004, #766) from the resolved `--tls-cert` / `--tls-key`
 /// paths, mirroring [`load_auth_config`]: it runs the fail-closed `StrictModes` owner-only permission
 /// check on the PRIVATE KEY (the cert chain is public; only the key is a secret), reads both PEM
@@ -6776,16 +6772,20 @@ fn load_tls_termination(
     }
 }
 
+/// Loads + validates the auth identity table referenced by `--auth-config` (and `StrictModes`-checks
+/// every secret-bearing file the transport config names), returning what the accept loop pins per
+/// connection, or `None` when no auth identity is configured (the no-auth loopback-dev broker). All
+/// secret-bearing files (the auth-config table, the TLS private key) are `StrictModes`-checked BEFORE
+/// any listener opens, so a group/world-readable secret fails closed.
+///
 /// # Errors
-/// [`CliError::Usage`] for a missing/unsafe secret file (`StrictModes`), a malformed table, an unknown
-/// scope, or a credential that does not parse (a fail-closed reject, never a silent skip).
+/// [`CliError::Usage`] for a missing/unsafe secret file (`StrictModes`), or for anything in the table
+/// that the broker does not understand (a fail-closed reject, never a silent skip).
 #[cfg(unix)]
-#[allow(clippy::too_many_lines)] // identity table + #765 tenant/quota table parsing, one cohesive loader
 fn load_auth_config(
     transport: &TransportSecurityFlags,
     audit: Option<&ironbus_server::audit::AuditEmitter>,
-) -> Result<Option<std::sync::Arc<ironbus_server::auth::AuthConfig>>, CliError> {
-    use ironbus_server::auth::{AuthConfig, Identity, Scope, ScopeSet};
+) -> Result<Option<auth_file::AuthFile>, CliError> {
     // StrictModes-check the TLS private key first if present (the most sensitive on-box material). On
     // the SERVE path `audit` is `Some(_)`, so a permission/owner/missing failure EMITS the
     // `secret_permission_refusal` audit event (#635) before the fail-closed error; the config-validator
@@ -6804,473 +6804,13 @@ fn load_auth_config(
     strict_mode_check_secret_file_audited(path, audit)?;
     let raw = std::fs::read_to_string(path)
         .map_err(|e| CliError::Usage(format!("cannot read --auth-config `{path}`: {e}")))?;
-    let parsed: toml::Value = raw
-        .parse()
-        .map_err(|e| CliError::Usage(format!("--auth-config `{path}` is not valid TOML: {e}")))?;
-    let identities = parsed
-        .get("identity")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            CliError::Usage(format!(
-                "--auth-config `{path}` must contain at least one `[[identity]]` table"
-            ))
-        })?;
-    let mut cfg = AuthConfig::new();
-    for (i, ident) in identities.iter().enumerate() {
-        let name = ident
-            .get("name")
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| {
-                CliError::Usage(format!(
-                    "--auth-config identity #{i} is missing a string `name`"
-                ))
-            })?
-            .to_string();
-        // Scopes: an explicit list, no implication. An unknown scope is a fail-closed reject.
-        let mut scopes = ScopeSet::empty();
-        let scope_list = ident
-            .get("scopes")
-            .and_then(toml::Value::as_array)
-            .ok_or_else(|| {
-                CliError::Usage(format!(
-                    "--auth-config identity `{name}` needs a `scopes` list (any of publish, \
-                     subscribe, admin)"
-                ))
-            })?;
-        for s in scope_list {
-            let s = s.as_str().ok_or_else(|| {
-                CliError::Usage(format!(
-                    "--auth-config identity `{name}` has a non-string scope"
-                ))
-            })?;
-            let scope = match s {
-                "publish" => Scope::Publish,
-                "subscribe" => Scope::Subscribe,
-                "admin" => Scope::Admin,
-                other => {
-                    return Err(CliError::Usage(format!(
-                        "--auth-config identity `{name}` has unknown scope `{other}` (expected \
-                         publish, subscribe, or admin)"
-                    )))
-                }
-            };
-            scopes.grant(scope);
-        }
-        // Exactly one mechanism per identity, by which credential list is present.
-        let credential = load_one_credential(&name, ident).map_err(CliError::Usage)?;
-        // #765: the optional `tenant` key binds this identity to a tenant (account). Every name this
-        // identity's connections use is then server-prefixed under that tenant — the client never
-        // supplies a tenant, so it is non-spoofable. Absent = the single-tenant (byte-identical) mode.
-        let tenant = match ident.get("tenant").and_then(toml::Value::as_str) {
-            Some(t) => Some(ironbus_server::tenant::TenantId::parse(t).map_err(|e| {
-                CliError::Usage(format!(
-                    "--auth-config identity `{name}` has an invalid `tenant`: {e}"
-                ))
-            })?),
-            None => None,
-        };
-        cfg.add_identity(Identity {
-            name,
-            scopes,
-            credential,
-            tenant,
-        });
-    }
-    // #765: the optional top-level `[[tenant]]` tables carry each tenant's per-fleet ceilings (max
-    // streams / storage bytes / connections). A tenant referenced by an identity but absent here is
-    // valid and simply unlimited. Wired onto the auth config so the session picks it up for free.
-    if let Some(tenant_tables) = parsed.get("tenant").and_then(toml::Value::as_array) {
-        use ironbus_server::tenant::{
-            Export, Import, SharingRegistry, TenantId, TenantQuotas, TenantRegistry,
-        };
-        let mut quotas = std::collections::HashMap::new();
-        // #1163: the nested `[[tenant.export]]` / `[[tenant.import]]` tables carry each tenant's
-        // cross-tenant sharing grants. Collected per tenant here and wired as a SharingRegistry.
-        let mut exports: std::collections::HashMap<TenantId, Vec<Export>> =
-            std::collections::HashMap::new();
-        let mut imports: std::collections::HashMap<TenantId, Vec<Import>> =
-            std::collections::HashMap::new();
-        for (i, t) in tenant_tables.iter().enumerate() {
-            let name = t.get("name").and_then(toml::Value::as_str).ok_or_else(|| {
-                CliError::Usage(format!(
-                    "--auth-config `[[tenant]]` #{i} is missing a string `name`"
-                ))
-            })?;
-            let id = TenantId::parse(name).map_err(|e| {
-                CliError::Usage(format!("--auth-config tenant `{name}` is invalid: {e}"))
-            })?;
-            let as_u64 = |key: &str| {
-                t.get(key)
-                    .and_then(toml::Value::as_integer)
-                    .and_then(|v| u64::try_from(v).ok())
-            };
-            quotas.insert(
-                id.clone(),
-                TenantQuotas {
-                    max_streams: as_u64("max_streams"),
-                    max_storage_bytes: as_u64("max_storage_bytes"),
-                    max_connections: as_u64("max_connections"),
-                },
-            );
-            // #1163: parse this tenant's EXPORT grants (what it shares, to whom, in which direction).
-            if let Some(export_tables) = t.get("export").and_then(toml::Value::as_array) {
-                let mut list = Vec::with_capacity(export_tables.len());
-                for ex in export_tables {
-                    list.push(parse_tenant_export(name, ex)?);
-                }
-                if !list.is_empty() {
-                    exports.insert(id.clone(), list);
-                }
-            }
-            // #1163: parse this tenant's IMPORTS (which exported resources it maps into its own space).
-            if let Some(import_tables) = t.get("import").and_then(toml::Value::as_array) {
-                let mut list = Vec::with_capacity(import_tables.len());
-                for im in import_tables {
-                    list.push(parse_tenant_import(name, im)?);
-                }
-                if !list.is_empty() {
-                    imports.insert(id.clone(), list);
-                }
-            }
-        }
-        cfg.set_tenants(std::sync::Arc::new(TenantRegistry::new(quotas)));
-        // Only wire a sharing registry when a grant is actually configured, so a broker with no
-        // import/export is byte-for-byte the phase-1 isolated broker.
-        if !exports.is_empty() || !imports.is_empty() {
-            cfg.set_sharing(std::sync::Arc::new(SharingRegistry::new(exports, imports)));
-        }
-    }
-    Ok(Some(std::sync::Arc::new(cfg)))
-}
-
-/// Parses one `[[tenant.export]]` table (#1163): exactly one of `stream` / `subject` (the exported
-/// resource, wildcards allowed on a subject), `to` (`"public"` or a list of importing tenant ids),
-/// and `access` (a non-empty subset of `["subscribe","publish"]`). Fail-closed on any malformation.
-#[cfg(unix)]
-fn parse_tenant_export(
-    tenant: &str,
-    ex: &toml::Value,
-) -> Result<ironbus_server::tenant::Export, CliError> {
-    use ironbus_server::tenant::{
-        validate_share_stream, validate_share_subject, Audience, Export, GrantDirection, ShareKind,
-        TenantId,
-    };
-    let (kind, name) = share_kind_and_name(tenant, ex, "export")?;
-    match kind {
-        ShareKind::Stream => validate_share_stream(&name),
-        ShareKind::Subject => validate_share_subject(&name, true),
-    }
-    .map_err(|e| CliError::Usage(format!("--auth-config tenant `{tenant}` export: {e}")))?;
-    // `to`: "public" (a string) or a list of tenant ids.
-    let audience = match ex.get("to") {
-        Some(toml::Value::String(s)) if s == "public" => Audience::Public,
-        Some(toml::Value::String(s)) => {
-            return Err(CliError::Usage(format!(
-            "--auth-config tenant `{tenant}` export `to` must be \"public\" or a list of tenant \
-                 ids (got {s:?})"
-        )))
-        }
-        Some(toml::Value::Array(arr)) => {
-            let mut set = std::collections::BTreeSet::new();
-            for v in arr {
-                let who = v.as_str().ok_or_else(|| {
-                    CliError::Usage(format!(
-                        "--auth-config tenant `{tenant}` export `to` has a non-string tenant id"
-                    ))
-                })?;
-                set.insert(TenantId::parse(who).map_err(|e| {
-                    CliError::Usage(format!(
-                        "--auth-config tenant `{tenant}` export `to` tenant `{who}`: {e}"
-                    ))
-                })?);
-            }
-            if set.is_empty() {
-                return Err(CliError::Usage(format!(
-                    "--auth-config tenant `{tenant}` export `to` list is empty (name a tenant or use \
-                     \"public\")"
-                )));
-            }
-            Audience::Tenants(set)
-        }
-        _ => {
-            return Err(CliError::Usage(format!(
-            "--auth-config tenant `{tenant}` export needs a `to` (\"public\" or a list of tenant \
-                 ids)"
-        )))
-        }
-    };
-    // `access`: a non-empty subset of subscribe/publish. A grant that permits neither is refused —
-    // it could never authorize anything.
-    let access = ex.get("access").and_then(toml::Value::as_array).ok_or_else(|| {
-        CliError::Usage(format!(
-            "--auth-config tenant `{tenant}` export needs an `access` list (any of subscribe, publish)"
-        ))
-    })?;
-    let mut direction = GrantDirection::default();
-    for a in access {
-        match a.as_str() {
-            Some("subscribe") => direction.subscribe = true,
-            Some("publish") => direction.publish = true,
-            other => {
-                return Err(CliError::Usage(format!(
-                    "--auth-config tenant `{tenant}` export has unknown access {other:?} (expected \
-                     subscribe or publish)"
-                )))
-            }
-        }
-    }
-    if !direction.subscribe && !direction.publish {
+    let file = auth_file::parse(&raw, path).map_err(CliError::Usage)?;
+    if !file.config.has_any_identity() {
         return Err(CliError::Usage(format!(
-            "--auth-config tenant `{tenant}` export `access` is empty (grant subscribe and/or publish)"
+            "--auth-config `{path}` must contain at least one `[[identity]]` table"
         )));
     }
-    Ok(Export {
-        kind,
-        name,
-        audience,
-        direction,
-    })
-}
-
-/// Parses one `[[tenant.import]]` table (#1163): `from` (the exporting tenant), exactly one of
-/// `stream` / `subject` (the exporter's resource, a literal — the export's pattern bounds it), and
-/// `as` (the importer's local alias). Fail-closed on any malformation.
-#[cfg(unix)]
-fn parse_tenant_import(
-    tenant: &str,
-    im: &toml::Value,
-) -> Result<ironbus_server::tenant::Import, CliError> {
-    use ironbus_server::tenant::{
-        validate_share_stream, validate_share_subject, Import, ShareKind, TenantId,
-    };
-    let from = im
-        .get("from")
-        .and_then(toml::Value::as_str)
-        .ok_or_else(|| {
-            CliError::Usage(format!(
-                "--auth-config tenant `{tenant}` import needs a `from` (the exporting tenant id)"
-            ))
-        })?;
-    let from = TenantId::parse(from).map_err(|e| {
-        CliError::Usage(format!(
-            "--auth-config tenant `{tenant}` import `from` `{from}`: {e}"
-        ))
-    })?;
-    let (kind, remote) = share_kind_and_name(tenant, im, "import")?;
-    let local = im.get("as").and_then(toml::Value::as_str).ok_or_else(|| {
-        CliError::Usage(format!(
-            "--auth-config tenant `{tenant}` import needs an `as` (the local alias)"
-        ))
-    })?;
-    // Both the remote name and the local alias are LITERAL (no wildcards): an import alias is a plain
-    // prefix; the export's pattern is what bounds the shared set.
-    let validate = |n: &str| match kind {
-        ShareKind::Stream => validate_share_stream(n),
-        ShareKind::Subject => validate_share_subject(n, false),
-    };
-    validate(&remote).map_err(|e| {
-        CliError::Usage(format!(
-            "--auth-config tenant `{tenant}` import remote: {e}"
-        ))
-    })?;
-    validate(local).map_err(|e| {
-        CliError::Usage(format!("--auth-config tenant `{tenant}` import `as`: {e}"))
-    })?;
-    Ok(Import {
-        kind,
-        from,
-        remote,
-        local: local.to_string(),
-    })
-}
-
-/// Extracts the `stream` / `subject` kind + name from an export or import table: EXACTLY one of the
-/// two must be present (never both, never neither), so a grant is unambiguously stream- or
-/// subject-typed. `role` is `"export"` / `"import"` for the error message.
-#[cfg(unix)]
-fn share_kind_and_name(
-    tenant: &str,
-    table: &toml::Value,
-    role: &str,
-) -> Result<(ironbus_server::tenant::ShareKind, String), CliError> {
-    use ironbus_server::tenant::ShareKind;
-    let stream = table.get("stream").and_then(toml::Value::as_str);
-    let subject = table.get("subject").and_then(toml::Value::as_str);
-    match (stream, subject) {
-        (Some(s), None) => Ok((ShareKind::Stream, s.to_string())),
-        (None, Some(s)) => Ok((ShareKind::Subject, s.to_string())),
-        _ => Err(CliError::Usage(format!(
-            "--auth-config tenant `{tenant}` {role} must declare EXACTLY one of `stream` or `subject`"
-        ))),
-    }
-}
-
-/// Loads exactly one identity's additive credential set from its `[[identity]]` TOML table (#631),
-/// dispatching on which mechanism's key is present (`token_hashes`, `username`+`password_hashes`, or
-/// `mtls_san`). Exactly one must be present; zero or more than one is a fail-closed reject.
-#[cfg(unix)]
-fn load_one_credential(
-    name: &str,
-    ident: &toml::Value,
-) -> Result<ironbus_server::auth::CredentialSet, String> {
-    use ironbus_server::auth::{parse_token_digest_hex, CredentialSet, Secret};
-    let has_token = ident.get("token_hashes").is_some();
-    let has_password = ident.get("password_hashes").is_some() || ident.get("username").is_some();
-    let has_mtls = ident.get("mtls_san").is_some();
-    let count = usize::from(has_token) + usize::from(has_password) + usize::from(has_mtls);
-    if count != 1 {
-        return Err(format!(
-            "identity `{name}` must declare EXACTLY one mechanism: `token_hashes`, or \
-             `username`+`password_hashes`, or `mtls_san` (found {count})"
-        ));
-    }
-    if has_token {
-        let arr = ident
-            .get("token_hashes")
-            .and_then(toml::Value::as_array)
-            .ok_or_else(|| {
-                format!("identity `{name}` `token_hashes` must be a list of hex digests")
-            })?;
-        let mut digests = Vec::with_capacity(arr.len());
-        for h in arr {
-            let hex = h
-                .as_str()
-                .ok_or_else(|| format!("identity `{name}` has a non-string token hash"))?;
-            digests
-                .push(parse_token_digest_hex(hex).map_err(|e| format!("identity `{name}`: {e}"))?);
-        }
-        if digests.is_empty() {
-            return Err(format!("identity `{name}` `token_hashes` is empty"));
-        }
-        return Ok(CredentialSet::Bearer { digests });
-    }
-    if has_password {
-        let username = ident
-            .get("username")
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| format!("identity `{name}` password mechanism needs a `username`"))?
-            .to_string();
-        let arr = ident
-            .get("password_hashes")
-            .and_then(toml::Value::as_array)
-            .ok_or_else(|| {
-                format!("identity `{name}` needs a `password_hashes` list of Argon2id PHC strings")
-            })?;
-        let mut phc_hashes = Vec::with_capacity(arr.len());
-        for h in arr {
-            let phc = h
-                .as_str()
-                .ok_or_else(|| format!("identity `{name}` has a non-string password hash"))?;
-            phc_hashes.push(Secret::new(phc.as_bytes().to_vec()));
-        }
-        if phc_hashes.is_empty() {
-            return Err(format!("identity `{name}` `password_hashes` is empty"));
-        }
-        return Ok(CredentialSet::Password {
-            username,
-            phc_hashes,
-        });
-    }
-    // mTLS SAN identities.
-    let arr = ident
-        .get("mtls_san")
-        .and_then(toml::Value::as_array)
-        .ok_or_else(|| format!("identity `{name}` `mtls_san` must be a list of SAN identities"))?;
-    let mut san_identities = Vec::with_capacity(arr.len());
-    for s in arr {
-        san_identities.push(
-            s.as_str()
-                .ok_or_else(|| format!("identity `{name}` has a non-string SAN"))?
-                .to_string(),
-        );
-    }
-    if san_identities.is_empty() {
-        return Err(format!("identity `{name}` `mtls_san` is empty"));
-    }
-    Ok(ironbus_server::auth::CredentialSet::Mtls { san_identities })
-}
-
-/// The parsed `passwd` verb arguments (#631): which identity table, which user, the action (set with
-/// scopes, or remove), and where to read the password from. The password itself is NEVER held here —
-/// it is read securely at apply time and dropped immediately.
-#[cfg(unix)]
-#[derive(Debug)]
-struct PasswdArgs {
-    /// The `--auth-config` identity-table file to edit (created `0o600` if absent).
-    auth_config: String,
-    /// The `--user` whose password+scopes to set or remove.
-    user: String,
-    /// `--remove`: delete this user's identity instead of setting it.
-    remove: bool,
-    /// The scopes to grant (set mode only); empty is allowed (an authenticated-but-unprivileged
-    /// identity). Ignored for `--remove`.
-    scopes: Vec<String>,
-    /// `--password-file`: read the password bytes from this file (a trailing newline is trimmed). When
-    /// absent, the password is read from stdin (the same secure, non-echoing source the `pub` verb
-    /// uses for the payload). A secret is NEVER taken from a CLI flag or an env var (docs/SECRETS.md).
-    password_file: Option<String>,
-}
-
-/// Runs `ironbus passwd` (#631, V2-M7): set/update or remove a username+password identity in the
-/// `--auth-config` identity table, writing the Argon2id PHC HASH (never the plaintext) at owner-only
-/// `0o600`. The password is read securely (a `--password-file` reference or stdin) and is NEVER echoed,
-/// logged, or placed on the command line. This is the operator-facing minting tool the auth spec calls
-/// "the operator mints the PHC string out of band".
-///
-/// # Errors
-/// [`CliError::Usage`] for a missing/duplicate flag, an unknown scope, an empty password, a
-/// group/world-accessible existing table (`StrictModes`, fail-closed), or a TOML parse/IO failure.
-#[cfg(unix)]
-fn run_passwd(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
-    let mut auth_config: Option<String> = None;
-    let mut user: Option<String> = None;
-    let mut remove = false;
-    let mut scopes: Vec<String> = Vec::new();
-    let mut password_file: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--auth-config" => auth_config = Some(take_value("--auth-config", args, &mut i)?),
-            "--user" => user = Some(take_value("--user", args, &mut i)?),
-            "--remove" => {
-                remove = true;
-                i += 1;
-            }
-            "--scopes" => {
-                // A comma-separated list, e.g. `--scopes publish,subscribe`. Each is validated below.
-                let raw = take_value("--scopes", args, &mut i)?;
-                for s in raw.split(',') {
-                    let s = s.trim();
-                    if !s.is_empty() {
-                        scopes.push(s.to_string());
-                    }
-                }
-            }
-            "--password-file" => {
-                password_file = Some(take_value("--password-file", args, &mut i)?);
-            }
-            flag if flag.starts_with("--") => {
-                return Err(CliError::Usage(format!("unknown flag `{flag}` for passwd")));
-            }
-            other => {
-                return Err(CliError::Usage(format!(
-                    "passwd takes no positional arguments, got `{other}`"
-                )));
-            }
-        }
-    }
-    let auth_config = auth_config
-        .ok_or_else(|| CliError::Usage("passwd requires `--auth-config <path>`".to_string()))?;
-    let user =
-        user.ok_or_else(|| CliError::Usage("passwd requires `--user <name>`".to_string()))?;
-    let args = PasswdArgs {
-        auth_config,
-        user,
-        remove,
-        scopes,
-        password_file,
-    };
-    cmd_passwd(&args, out)
+    Ok(Some(file))
 }
 
 /// The non-Unix `passwd` stub: the identity-table edit relies on POSIX `0o600` ownership/mode for the
@@ -7283,382 +6823,6 @@ fn run_passwd(_args: &[String], _out: &mut impl Write) -> Result<(), CliError> {
          the credential table); edit the identity table on a Unix host"
             .to_string(),
     ))
-}
-
-/// Applies the `passwd` action to the identity table (#631): parse the existing table (if any),
-/// set/update or remove the user's username+password identity, and write the result back at `0o600`.
-#[cfg(unix)]
-fn cmd_passwd(args: &PasswdArgs, out: &mut impl Write) -> Result<(), CliError> {
-    // Validate the scopes up front (a typed reject for an unknown scope; same vocabulary as the table
-    // loader), so a bad `--scopes` never reaches the (slow) hash or the file write.
-    for s in &args.scopes {
-        if !matches!(s.as_str(), "publish" | "subscribe" | "admin") {
-            return Err(CliError::Usage(format!(
-                "unknown scope `{s}` (expected any of publish, subscribe, admin)"
-            )));
-        }
-    }
-
-    // Read + parse the existing table, if present. A present table is StrictModes-checked fail-closed
-    // (it carries credential hashes), exactly like `serve` would, BEFORE it is read or rewritten — so
-    // `passwd` never widens a secret file's exposure and never reads a group/world-readable one.
-    let path = Path::new(&args.auth_config);
-    let mut identities: Vec<RawIdentity> = if path.exists() {
-        strict_mode_check_secret_file(&args.auth_config)?;
-        let raw = std::fs::read_to_string(path).map_err(|e| {
-            CliError::Usage(format!(
-                "cannot read --auth-config `{}`: {e}",
-                args.auth_config
-            ))
-        })?;
-        parse_identity_table(&raw)?
-    } else {
-        Vec::new()
-    };
-
-    if args.remove {
-        let before = identities.len();
-        identities.retain(|id| id.name != args.user);
-        if identities.len() == before {
-            return Err(CliError::Usage(format!(
-                "no identity named `{}` in `{}` to remove",
-                args.user, args.auth_config
-            )));
-        }
-    } else {
-        passwd_apply_set(&mut identities, args)?;
-    }
-
-    write_identity_table_0600(path, &args.auth_config, &identities)?;
-
-    // A confirmation line — naming the user and the action, NEVER the password or the hash.
-    if args.remove {
-        writeln!(
-            out,
-            "removed identity `{}` from {}",
-            args.user, args.auth_config
-        )?;
-    } else {
-        writeln!(
-            out,
-            "set password for `{}` in {} (scopes: {})",
-            args.user,
-            args.auth_config,
-            if args.scopes.is_empty() {
-                "none".to_string()
-            } else {
-                args.scopes.join(", ")
-            }
-        )?;
-    }
-    Ok(())
-}
-
-/// The SET arm of `passwd` (#631): read the password securely, mint the Argon2id PHC hash, and UPSERT
-/// the username+password identity into `identities`. The plaintext buffer is dropped immediately after
-/// minting; only the HASH is retained. A user that currently holds a DIFFERENT mechanism (token /
-/// mTLS) is converted to the password mechanism (passwd manages the password mechanism); its scopes
-/// are taken from `--scopes`.
-///
-/// # Errors
-/// [`CliError::Usage`] for an empty password or a hashing/CSPRNG failure.
-#[cfg(unix)]
-fn passwd_apply_set(identities: &mut Vec<RawIdentity>, args: &PasswdArgs) -> Result<(), CliError> {
-    let phc = {
-        let password = read_password_secret(args.password_file.as_deref())?;
-        if password.is_empty() {
-            return Err(CliError::Usage(
-                "refusing to set an empty password; provide a non-empty password on stdin or via \
-                 --password-file"
-                    .to_string(),
-            ));
-        }
-        let phc = ironbus_server::auth::mint_password_phc(&password)
-            .map_err(|e| CliError::Usage(format!("could not mint the password hash: {e}")))?;
-        // `password` (a Vec<u8>) drops here; the plaintext window is narrow and it is never logged.
-        drop(password);
-        phc
-    };
-    let mechanism = RawMechanism::Password {
-        username: args.user.clone(),
-        phc_hashes: vec![phc],
-    };
-    if let Some(existing) = identities.iter_mut().find(|id| id.name == args.user) {
-        existing.scopes.clone_from(&args.scopes);
-        existing.mechanism = mechanism;
-    } else {
-        identities.push(RawIdentity {
-            name: args.user.clone(),
-            scopes: args.scopes.clone(),
-            mechanism,
-        });
-    }
-    Ok(())
-}
-
-/// Renders + writes the identity table at OWNER-ONLY `0o600` (#631, the secret-file mode). Opens with
-/// the mode set at create time (no group/world-readable window between create and chmod), and ALSO sets
-/// the mode explicitly afterward so an EXISTING file is tightened to `0o600` too.
-///
-/// # Errors
-/// [`CliError::Usage`] if the file cannot be written or its permissions cannot be set.
-#[cfg(unix)]
-fn write_identity_table_0600(
-    path: &Path,
-    display_path: &str,
-    identities: &[RawIdentity],
-) -> Result<(), CliError> {
-    use std::io::Write as _;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let rendered = render_identity_table(identities);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| {
-            CliError::Usage(format!("cannot write --auth-config `{display_path}`: {e}"))
-        })?;
-    f.write_all(rendered.as_bytes()).map_err(|e| {
-        CliError::Usage(format!("cannot write --auth-config `{display_path}`: {e}"))
-    })?;
-    drop(f);
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
-        CliError::Usage(format!(
-            "wrote `{display_path}` but could not set owner-only 0600 permissions: {e}; chmod 600 it \
-             manually"
-        ))
-    })?;
-    Ok(())
-}
-
-/// Reads a password securely from a `--password-file` reference, or from stdin when none is given
-/// (#631, docs/SECRETS.md: a secret is sourced by REFERENCE, never a CLI flag/env var). A single
-/// trailing newline (and a trailing CR) is trimmed so a `printf 'pw\n' > file` or a piped `echo` does
-/// not embed the newline in the password. The bytes are returned owned so the caller drops them
-/// promptly; this function never logs or echoes them.
-#[cfg(unix)]
-fn read_password_secret(password_file: Option<&str>) -> Result<Vec<u8>, CliError> {
-    let mut bytes = if let Some(file) = password_file {
-        // The password file is a secret reference: StrictModes-check it fail-closed (owner-only),
-        // exactly like the identity table and the TLS key.
-        strict_mode_check_secret_file(file)?;
-        std::fs::read(file)
-            .map_err(|e| CliError::Usage(format!("cannot read --password-file `{file}`: {e}")))?
-    } else {
-        let mut buf = Vec::new();
-        io::stdin()
-            .read_to_end(&mut buf)
-            .map_err(|e| CliError::Usage(format!("cannot read the password from stdin: {e}")))?;
-        buf
-    };
-    // Trim exactly one trailing newline (and an accompanying CR), the shape a `printf`/`echo`/heredoc
-    // produces, so the stored hash is over the intended password, not "password\n".
-    if bytes.last() == Some(&b'\n') {
-        bytes.pop();
-        if bytes.last() == Some(&b'\r') {
-            bytes.pop();
-        }
-    }
-    Ok(bytes)
-}
-
-/// The mechanism + credentials of a parsed `[[identity]]`, kept verbatim so a `passwd` edit RE-RENDERS
-/// every untouched identity unchanged (#631). Only the password arm is mutated by `passwd`; the token
-/// and mTLS arms are preserved exactly as they were read.
-#[cfg(unix)]
-#[derive(Debug)]
-enum RawMechanism {
-    /// `token_hashes = [..]` bearer-token digests, preserved verbatim.
-    Bearer { token_hashes: Vec<String> },
-    /// `username` + `password_hashes = [..]` Argon2id PHC strings (the arm `passwd` writes).
-    Password {
-        username: String,
-        phc_hashes: Vec<String>,
-    },
-    /// `mtls_san = [..]` accepted SAN identities, preserved verbatim.
-    Mtls { san_identities: Vec<String> },
-}
-
-/// A parsed `[[identity]]` (#631): the name, the scope list, and exactly one mechanism. Used by
-/// `passwd` to round-trip the table (preserve every other identity, mutate only the target).
-#[cfg(unix)]
-#[derive(Debug)]
-struct RawIdentity {
-    name: String,
-    scopes: Vec<String>,
-    mechanism: RawMechanism,
-}
-
-/// Parses an identity table's TOML into [`RawIdentity`] entries (#631), reusing the SAME field rules as
-/// the broker's `load_auth_config` (exactly one mechanism per identity; a `name` and a `scopes` list).
-/// It does NOT verify the hashes (that is the broker's job at load); it only structures the table for a
-/// faithful round-trip.
-///
-/// # Errors
-/// [`CliError::Usage`] for invalid TOML, a missing `name`/`scopes`, or zero/multiple mechanisms.
-#[cfg(unix)]
-fn parse_identity_table(raw: &str) -> Result<Vec<RawIdentity>, CliError> {
-    let parsed: toml::Value = raw
-        .parse()
-        .map_err(|e| CliError::Usage(format!("identity table is not valid TOML: {e}")))?;
-    // An empty/absent `[[identity]]` array is fine for passwd (a fresh table is being built); only a
-    // present-but-malformed `identity` key is an error.
-    let Some(identities) = parsed.get("identity") else {
-        return Ok(Vec::new());
-    };
-    let identities = identities.as_array().ok_or_else(|| {
-        CliError::Usage("`identity` must be an array of `[[identity]]` tables".to_string())
-    })?;
-    let mut out = Vec::with_capacity(identities.len());
-    for (i, ident) in identities.iter().enumerate() {
-        let name = ident
-            .get("name")
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| CliError::Usage(format!("identity #{i} is missing a string `name`")))?
-            .to_string();
-        let mut scopes = Vec::new();
-        if let Some(arr) = ident.get("scopes").and_then(toml::Value::as_array) {
-            for s in arr {
-                let s = s.as_str().ok_or_else(|| {
-                    CliError::Usage(format!("identity `{name}` has a non-string scope"))
-                })?;
-                scopes.push(s.to_string());
-            }
-        }
-        let has_token = ident.get("token_hashes").is_some();
-        let has_password =
-            ident.get("password_hashes").is_some() || ident.get("username").is_some();
-        let has_mtls = ident.get("mtls_san").is_some();
-        let count = usize::from(has_token) + usize::from(has_password) + usize::from(has_mtls);
-        if count != 1 {
-            return Err(CliError::Usage(format!(
-                "identity `{name}` must declare EXACTLY one mechanism (found {count})"
-            )));
-        }
-        let mechanism = if has_token {
-            RawMechanism::Bearer {
-                token_hashes: string_array(ident, "token_hashes", &name)?,
-            }
-        } else if has_password {
-            let username = ident
-                .get("username")
-                .and_then(toml::Value::as_str)
-                .ok_or_else(|| {
-                    CliError::Usage(format!(
-                        "identity `{name}` password mechanism needs a `username`"
-                    ))
-                })?
-                .to_string();
-            RawMechanism::Password {
-                username,
-                phc_hashes: string_array(ident, "password_hashes", &name)?,
-            }
-        } else {
-            RawMechanism::Mtls {
-                san_identities: string_array(ident, "mtls_san", &name)?,
-            }
-        };
-        out.push(RawIdentity {
-            name,
-            scopes,
-            mechanism,
-        });
-    }
-    Ok(out)
-}
-
-/// Extracts a TOML string array field (`token_hashes` / `password_hashes` / `mtls_san`) for an
-/// identity, with a typed error for a non-array or non-string element (#631).
-#[cfg(unix)]
-fn string_array(ident: &toml::Value, key: &str, name: &str) -> Result<Vec<String>, CliError> {
-    let arr = ident
-        .get(key)
-        .and_then(toml::Value::as_array)
-        .ok_or_else(|| CliError::Usage(format!("identity `{name}` `{key}` must be a list")))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for v in arr {
-        out.push(
-            v.as_str()
-                .ok_or_else(|| {
-                    CliError::Usage(format!(
-                        "identity `{name}` `{key}` has a non-string element"
-                    ))
-                })?
-                .to_string(),
-        );
-    }
-    Ok(out)
-}
-
-/// Renders [`RawIdentity`] entries to canonical identity-table TOML (#631): one `[[identity]]` block
-/// per identity, deterministic field order, with TOML basic-string quoting so a hash/name containing a
-/// `\` or `"` is escaped correctly. The output round-trips through [`parse_identity_table`] and the
-/// broker's `load_auth_config`.
-#[cfg(unix)]
-fn render_identity_table(identities: &[RawIdentity]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::new();
-    let _ = writeln!(
-        s,
-        "# IronBus auth identity table (managed by `ironbus passwd`). Owner-only 0600.\n\
-         # Each [[identity]] declares a name, a scopes list, and exactly one mechanism.\n\
-         # Secrets are HASHES (Argon2id PHC / SHA-256 token digests), never plaintext."
-    );
-    for id in identities {
-        let _ = writeln!(s, "\n[[identity]]");
-        let _ = writeln!(s, "name = {}", toml_string(&id.name));
-        let scopes: Vec<String> = id.scopes.iter().map(|x| toml_string(x)).collect();
-        let _ = writeln!(s, "scopes = [{}]", scopes.join(", "));
-        match &id.mechanism {
-            RawMechanism::Bearer { token_hashes } => {
-                let _ = writeln!(s, "token_hashes = [{}]", quote_list(token_hashes));
-            }
-            RawMechanism::Password {
-                username,
-                phc_hashes,
-            } => {
-                let _ = writeln!(s, "username = {}", toml_string(username));
-                let _ = writeln!(s, "password_hashes = [{}]", quote_list(phc_hashes));
-            }
-            RawMechanism::Mtls { san_identities } => {
-                let _ = writeln!(s, "mtls_san = [{}]", quote_list(san_identities));
-            }
-        }
-    }
-    s
-}
-
-/// Quotes a list of strings as a TOML inline array body (comma-separated basic strings).
-#[cfg(unix)]
-fn quote_list(items: &[String]) -> String {
-    items
-        .iter()
-        .map(|x| toml_string(x))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Quotes a string as a TOML BASIC string, escaping `\`, `"`, and the control chars TOML requires, so
-/// a value with a quote or backslash round-trips losslessly (#631). Argon2id PHC strings and SHA-256
-/// digests are printable ASCII, but quoting defensively keeps an arbitrary name/value safe.
-#[cfg(unix)]
-fn toml_string(value: &str) -> String {
-    let mut s = String::with_capacity(value.len() + 2);
-    s.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => s.push_str("\\\""),
-            '\\' => s.push_str("\\\\"),
-            '\n' => s.push_str("\\n"),
-            '\r' => s.push_str("\\r"),
-            '\t' => s.push_str("\\t"),
-            other => s.push(other),
-        }
-    }
-    s.push('"');
-    s
 }
 
 /// The fatal usage error for a `--tls-*` flag (or `IRONBUS_TLS_*` env var) set in a build where the
@@ -8134,6 +7298,10 @@ fn cmd_serve(
     // secret file fails closed pre-listen. The audit emitter (built once in `finish_serve`) is threaded
     // in so a refusal here is audited too (a direct caller that skipped the validator still audits it).
     let auth = load_auth_config(transport, Some(&audit))?;
+    for warning in auth.iter().flat_map(|file| &file.warnings) {
+        let _ = writeln!(std::io::stderr(), "WARN: auth: {warning}");
+    }
+    let auth = auth.map(|file| file.config);
     // Build the server-side TLS terminator (ADR-0004, #766) from --tls-cert/--tls-key: behind
     // `--features tls` a complete pair loads a rustls TLS 1.3 ServerConfig (the private key
     // StrictModes-checked first), else a zero-cost plaintext terminator. Built HERE (transport in
@@ -22425,7 +21593,8 @@ mod tests {
         let transport = ts(None, None, None, Some(table.to_str().unwrap()), false);
         let cfg = load_auth_config(&transport, None)
             .unwrap()
-            .expect("an auth config");
+            .expect("an auth config")
+            .config;
         let (id, _) = cfg
             .authenticate(
                 &ironbus_proto::message::AuthCredential {
@@ -22518,7 +21687,8 @@ mod tests {
             None,
         )
         .unwrap()
-        .expect("config");
+        .expect("config")
+        .config;
         // The preserved token identity still authenticates.
         assert!(cfg
             .authenticate(
@@ -22559,7 +21729,8 @@ mod tests {
             None,
         )
         .unwrap()
-        .expect("config");
+        .expect("config")
+        .config;
         assert!(cfg2
             .authenticate(
                 &ironbus_proto::message::AuthCredential {
@@ -23533,7 +22704,8 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         let transport = ts(None, None, None, Some(path.to_str().unwrap()), false);
         let cfg = load_auth_config(&transport, None)
             .unwrap()
-            .expect("an auth config");
+            .expect("an auth config")
+            .config;
         assert!(cfg.has_any_identity());
         // Verify each mechanism authenticates with the right pinned scopes.
         let (id, _) = cfg
