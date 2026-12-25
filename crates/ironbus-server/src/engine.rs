@@ -1814,6 +1814,7 @@ struct LogThrottles {
     damaged: Throttle,
     failed_fetch: Throttle,
     housekeeping: Throttle,
+    positions: Throttle,
 }
 
 /// How often one of the steps that follow a commit has failed since the broker started. No message was
@@ -1826,6 +1827,8 @@ pub struct HousekeepingFailures {
     pub compaction: u64,
     /// Removing idle consumer groups from memory, for which their positions have to be written.
     pub idle_groups: u64,
+    /// Saving the position of a consumer group. If the broker crashes, the group gets some messages again.
+    pub positions: u64,
 }
 
 /// The durable counters-snapshot format version (#98). A future field addition bumps this only if
@@ -6519,11 +6522,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // so this is a cheap no-op fsync. It runs before the cursor checkpoints so the durable log
         // head the checkpoints clamp against is already advanced.
         done(self.force_sync());
+        let failures = self.housekeeping_failures.positions;
         // Snapshot the names first so the checkpoint calls (which take `&mut self`) do not borrow
         // the live `groups` map across the loop.
         let names: Vec<String> = self.groups.keys().cloned().collect();
         for name in names {
-            done(self.checkpoint_group(&name));
+            let saved = self.checkpoint_group(&name);
+            done(self.note_failure("", &name, saved));
         }
         // Flush every NAMED stream's per-group consumer cursor (#681), the per-stream twin of the
         // default-stream loop above: a clean operator shutdown persists every named-stream consumer's
@@ -6538,7 +6543,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
         }
         for (id, group) in stream_groups {
-            done(self.checkpoint_named_group(&id, &group));
+            let saved = self.checkpoint_named_group(&id, &group);
+            done(self.note_failure(id.name(), &group, saved));
         }
         // Flush every PARTITION's per-group consumer cursor (#693), the per-partition twin of the
         // named-stream loop above: a clean shutdown persists each partition-addressed consumer's
@@ -6554,7 +6560,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         for (id, partition, group) in partition_groups {
             let partition = PartitionIndex::new(partition);
-            done(self.checkpoint_partition_group(&id, partition, &group));
+            let saved = self.checkpoint_partition_group(&id, partition, &group);
+            done(self.note_failure(id.name(), &group, saved));
+        }
+        let unsaved = self.housekeeping_failures.positions - failures;
+        if unsaved > 0 {
+            tracing::error!(
+                groups = unsaved,
+                "consumer groups whose position could not be saved at the stop get messages again that they have \
+                 confirmed"
+            );
         }
         // Flush the idempotent-producer SEQUENCE high-waters (V2-M8) on the clean-shutdown barrier too,
         // AFTER the cursors are flushed (so the durable head the high-waters clamp against is advanced)
@@ -6796,13 +6811,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// # Errors
     /// Propagates a storage error from writing the checkpoint.
     pub fn checkpoint_in_stream(&mut self, stream: &str, group: &str) -> Result<(), EngineError> {
-        if stream.is_empty() {
-            return self.checkpoint_group(group);
-        }
-        let Ok(id) = StreamId::named(stream) else {
-            return Ok(());
+        let saved = if stream.is_empty() {
+            self.checkpoint_group(group)
+        } else {
+            let id = StreamId::named(stream);
+            id.map_or(Ok(()), |id| self.checkpoint_named_group(&id, group))
         };
-        self.checkpoint_named_group(&id, group)
+        self.note_failure(stream, group, saved)
     }
 
     /// The STREAM-AWARE interval-gated cursor flush (#681): routes the default stream (`""`) to
@@ -6819,13 +6834,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         stream: &str,
         group: &str,
     ) -> Result<bool, EngineError> {
-        if stream.is_empty() {
-            return self.maybe_checkpoint_group(group);
-        }
-        let Ok(id) = StreamId::named(stream) else {
-            return Ok(false);
+        let saved = if stream.is_empty() {
+            self.maybe_checkpoint_group(group)
+        } else {
+            let id = StreamId::named(stream);
+            id.map_or(Ok(false), |id| {
+                self.maybe_checkpoint_named_group(&id, group)
+            })
         };
-        self.maybe_checkpoint_named_group(&id, group)
+        self.note_failure(stream, group, saved)
     }
 
     /// Ensures a NAMED work-group is live in memory, RESUMING it from its durable `cursor-<hex>.ckpt`
@@ -7280,6 +7297,31 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 "cleaning up after a commit failed; no message is affected, and it is tried again later"
             );
         }
+    }
+
+    /// Counts and logs it if the position of the group `group` of `stream` could not be `saved`, and returns the same.
+    /// Such a failure affects no message, and the position is saved later.
+    fn note_failure<T>(
+        &mut self,
+        stream: &str,
+        group: &str,
+        saved: Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        if let Err(e) = &saved {
+            let now = self.log.now_monotonic();
+            self.housekeeping_failures.positions += 1;
+            if let Some(held_back) = self.log_throttles.positions.admit(now) {
+                tracing::warn!(
+                    stream,
+                    group,
+                    error = %e,
+                    held_back,
+                    "the position of a consumer group cannot be saved; if the broker ends before it can be, the \
+                     group gets messages again that it has confirmed"
+                );
+            }
+        }
+        saved
     }
 
     /// How often one of the steps that follow a commit has failed since the broker started.
@@ -7931,7 +7973,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // committed offsets, so the ack hot path never pays a per-ack fsync. Best-effort: a write
         // failure only loses a lagging optimization, never correctness.
         if g.must_save || committed.saturating_sub(last) >= self.checkpoint_interval.max(1) {
-            let _ = self.checkpoint_partition_group(&id, PartitionIndex::new(partition), group);
+            let partition = PartitionIndex::new(partition);
+            let saved = self.checkpoint_partition_group(&id, partition, group);
+            let _ = self.note_failure(stream, group, saved);
         }
         AckResult::Acked
     }
@@ -10224,7 +10268,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.streams.touch(id);
         // At once, as at the start: others get the offsets of the lost messages with the next request.
         for group in wrong {
-            let _ = self.checkpoint_named_group(id, &group);
+            let saved = self.checkpoint_named_group(id, &group);
+            let _ = self.note_failure(id.name(), &group, saved);
         }
         // #566 composes with the #565 hot-set LRU: a KNOWN stream reopened after eviction may hold
         // segments that AGED OUT (or that a consumer caught up past via `ack_in_stream`, which does not
@@ -10406,7 +10451,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         for (group, committed) in &positions {
             let written = self.write_named_group_checkpoint(id, group, *committed);
             let written = written.and_then(|()| self.write_named_group_attempts(id, group));
-            is_saved &= written.is_ok();
+            is_saved &= self.note_failure(id.name(), group, written).is_ok();
         }
         // 3) What the disk holds can go.
         let stream = self.named_streams.get(id);
@@ -30842,6 +30887,7 @@ mod tests {
         let other = message(e.poll_in_stream("b", "g", 0).unwrap());
         assert_eq!(other.offset.get(), 0);
         assert!(!e.is_named_stream_resident("a"));
+        assert_eq!(e.housekeeping_failures().positions, 1);
         let second = message(poll_a(&mut e));
         assert_eq!(second.offset.get(), 1);
         assert_eq!(e.ack_in_stream("a", "g", &second.token), AckResult::Acked);
@@ -31237,6 +31283,52 @@ mod tests {
             kind.publish(&mut e, 2).unwrap();
             give_up(&mut e);
             assert_eq!(e.dlq_records(), 2, "{}", kind.name);
+        }
+    }
+
+    /// Nobody else would notice it, because no request fails.
+    #[test]
+    fn a_position_that_cannot_be_saved_is_counted_and_logged() {
+        for (kind, group) in kinds_and_groups() {
+            let (mut e, control, _clock) = open_faulty(EngineConfig {
+                storage_mode: kind.storage_mode,
+                checkpoint_interval: 1,
+                ..config(10, 5)
+            });
+            (kind.declare)(&mut e).unwrap();
+            for number in 0..2 {
+                kind.publish(&mut e, number).unwrap();
+            }
+            control.set_fail_write(true);
+            let mut failures = 1;
+            let events = logged(|| {
+                assert_eq!(kind.read(&mut e, group), Some(0));
+                // The confirmation itself saves the position in a partition. For others, the connection does it.
+                if counts_deliveries(&kind) {
+                    let saved = e.maybe_checkpoint_in_stream(kind.stream, group);
+                    assert!(saved.is_err(), "{}", kind.name);
+                    assert_eq!(e.housekeeping_failures().positions, 1);
+                    let saved = e.checkpoint_in_stream(kind.stream, group);
+                    assert!(saved.is_err(), "{}", kind.name);
+                    failures += 1;
+                }
+                assert_eq!(e.housekeeping_failures().positions, failures);
+                assert!(e.checkpoint_all_groups().is_err(), "{}", kind.name);
+            });
+            // Whoever reads a stream with priority lanes has a position in each lane.
+            let groups = if kind.name == "priority" { 2 } else { 1 };
+            failures += groups;
+            assert_eq!(e.housekeeping_failures().positions, failures);
+            // The first one, and how many there are at the stop.
+            assert_eq!(events.len(), 2, "{events:?}");
+            let fields = format!(r#""stream":"{}","group":"{group}""#, kind.stream);
+            assert!(events[0].contains(&fields), "{events:?}");
+            let lost = format!(r#""groups":{groups}"#);
+            assert!(events[1].contains(&lost), "{events:?}");
+
+            control.set_fail_write(false);
+            e.checkpoint_all_groups().unwrap();
+            assert_eq!(e.housekeeping_failures().positions, failures);
         }
     }
 
