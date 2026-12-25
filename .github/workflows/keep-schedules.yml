@@ -1,0 +1,28 @@
+name: keep schedules on
+
+# GitHub turns the scheduled workflows of a public repository off after 60 days without a commit, and
+# leaves them off when the commits come back. A workflow that somebody turned off by hand stays off.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  actions: write
+
+jobs:
+  enable:
+    name: turn on what GitHub turned off for inactivity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ids="$(gh api "repos/${GH_REPO}/actions/workflows?per_page=100" \
+            --jq '.workflows[] | select(.state == "disabled_inactivity") | .id')"
+          for id in ${ids}; do
+            gh api --method PUT "repos/${GH_REPO}/actions/workflows/${id}/enable"
+            echo "turned on workflow ${id}"
+          done

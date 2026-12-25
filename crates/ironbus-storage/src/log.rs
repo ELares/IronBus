@@ -7584,6 +7584,7 @@ mod tests {
     #[test]
     // Test-controlled file names are always lowercase; the extension filter is exact by design.
     #[allow(clippy::case_sensitive_file_extension_comparisons)]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn seek_by_time_rebuilds_from_missing_or_torn_tindex_without_error() {
         for torn in [false, true] {
             let ts = non_monotonic_timestamps();
@@ -7721,6 +7722,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn tindex_density_config_bounds_the_sidecar_size() {
         // A LARGER stride yields FEWER anchors for the same records (a pure size/latency trade), and
         // the seek stays exact at every density.
@@ -8202,6 +8204,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_preallocated_logical_extension_zero_tail_recovers_silently_with_no_loss_event() {
         // The PRODUCTION preallocation (`StdFile`) advances the active segment's logical length to
         // the roll size, so a crash — or even a clean kill — leaves header + records + a large
@@ -8320,6 +8323,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn one_torn_byte_under_a_roll_size_beyond_the_per_event_cap_still_boots() {
         // THE AVAILABILITY REGRESSION (perf/r5 review): with `max_segment_bytes` ABOVE the I3
         // per-event cap (64 MiB), an UNBOUNDED torn-tail span [valid_end, file_len) on an
@@ -9877,6 +9881,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn read_range_fd_range_byte_range_is_identical_to_read_range_raw() {
         // #1034 / #658 HEADLINE GATE: the fd (`sendfile`) run for a window names the EXACT same bytes
         // the copy-path raw read returns — proven over a REAL on-disk (spliceable) segment. For every
@@ -9996,6 +10001,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     #[allow(clippy::too_many_lines)]
     fn fd_range_byte_range_is_identical_for_compressed_subject_and_stream_tag_frames() {
         // #1034 / #658 — the headline gate above
@@ -10876,6 +10882,7 @@ mod tests {
     /// slow/replaying consumer's resident footprint inside the tiny-profile RAM budget; a dense index
     /// would hold one entry per record here.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn the_sparse_index_holds_far_fewer_anchors_than_records() {
         // One big segment (no rolling) packed with many tiny records, so the dense count is large.
         let mut log = open_mem(LogConfig::new(8 * 1024 * 1024).unwrap());
@@ -10915,6 +10922,7 @@ mod tests {
     /// exactly the record at that offset — proving the anchor-then-bounded-forward-scan locates the
     /// right byte range across the sparse gaps.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn the_built_sparse_index_locates_every_offset_in_a_packed_segment() {
         let mut log = open_mem(LogConfig::new(8 * 1024 * 1024).unwrap());
         let n: u64 = 500;
@@ -11455,6 +11463,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn every_damaged_record_is_logged_once_however_it_is_found() {
         let config = || LogConfig {
             max_segment_bytes: 64 * 1024,
@@ -12106,6 +12115,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn stdfs_read_across_segments() {
         use crate::fs::StdFs;
         let dir = tempfile::tempdir().unwrap();
@@ -12130,6 +12140,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn rolling_and_recovery_on_a_real_directory() {
         use crate::fs::StdFs;
         let dir = tempfile::tempdir().unwrap();
@@ -12165,6 +12176,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn stdfs_preallocation_extends_the_active_segment_and_recovery_is_silent() {
         // The PRODUCTION path end to end: `StdFile::preallocate` reserves blocks and advances the
         // active segment's LOGICAL length to the roll size (so the per-commit fdatasync is a pure
@@ -12222,6 +12234,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn direct_io_mode_recovers_every_acked_record_across_rolls() {
         // The crash-consistency tooth: append+sync a record stream that ROLLS across several
         // segments in direct mode (so the written pre-format + O_DIRECT appends + seal all run), then
@@ -12272,6 +12285,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn direct_and_buffered_produce_identical_sealed_bytes_and_recovered_state() {
         // The metamorphic byte-identity proof (spec §7): the SAME record stream through a BUFFERED
         // log and a DIRECT log yields byte-identical SEALED segment images and identical recovered
@@ -12341,6 +12355,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn direct_io_mode_torn_tail_is_dropped_and_acked_records_survive() {
         // A torn/garbage tail block past the acked frontier (a crash mid-append that left partial,
         // non-frame bytes) must be caught by the frame CRC on recovery and dropped — never accepted
@@ -12631,6 +12646,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn reap_and_recovery_on_a_real_directory() {
         use crate::fs::StdFs;
         let dir = tempfile::tempdir().unwrap();
@@ -12800,6 +12816,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn forced_reap_then_power_loss_keeps_the_segment_gone() {
         // Crash-safety on a real directory: the forced reap unlink + dir-sync makes the removal
         // durable, so a power loss after it does NOT resurrect the reaped segment, and a reopen
@@ -13208,6 +13225,7 @@ mod tests {
     /// Covers BOTH `read_range` (materialized) and `read_range_raw` (zero-copy), and a non-sequential
     /// SEEK (a start that jumps backward/forward) re-locates exactly.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn window_bounded_read_is_byte_identical_to_an_unbounded_read_everywhere() {
         // Several segments (small cap) so the seek crosses segment boundaries, plus enough records
         // per segment that windows land mid-segment (where the old whole-segment read-end and the new
@@ -13310,6 +13328,7 @@ mod tests {
     /// a fixed window is ~the same near the segment start as near its end (it would GROW with
     /// distance-to-end before the fix). One large active segment holds the whole log.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn window_bounded_raw_read_span_does_not_grow_with_start() {
         let mut log = open_mem(LogConfig::default());
         let payload = [7u8; 64];
@@ -13541,6 +13560,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn truncate_to_a_segment_boundary_unseals_the_predecessor_byte_identical() {
         // When `target` lands EXACTLY on a segment base offset, the empty segment is dropped wholesale
         // and its predecessor is UNSEALED into the active writer — the same shape a fresh log has, not

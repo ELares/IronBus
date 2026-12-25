@@ -488,6 +488,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_healthy_directory_with_a_preallocated_extension_reports_zero_loss() {
         // THE `ironbus verify` REGRESSION (perf/r5 review): the production `StdFile::preallocate`
         // extends the active segment's LOGICAL length to the roll size, so EVERY healthy,
@@ -536,6 +537,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_torn_byte_inside_a_preallocated_extension_is_reported_bounded_to_its_real_span() {
         // A non-zero byte after the valid prefix of an EXTENDED active segment is real discarded
         // data and must be reported — but bounded at one past the last non-zero byte, never to

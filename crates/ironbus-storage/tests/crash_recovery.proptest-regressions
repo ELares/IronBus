@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 77ab6699d247b9fcb4fd1864ff7154ece9622105e5a27a3bd73b2865835b681c # shrinks to durable = 1, unsynced = 1, at = Index(0), hole_len = 1
+cc 3ac1d0327d18e6b1d9762d40087c19a57aae98a56b06e93ea50a744aecbed94f # shrinks to n = 1, idx = Index(17810649450478187768), xor = 52

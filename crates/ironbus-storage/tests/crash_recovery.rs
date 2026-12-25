@@ -812,11 +812,20 @@ proptest! {
         file.sync_data().unwrap();
 
         let log = Log::open(fs, ManualClock::new(), big_config()).unwrap();
-        if let Some(in_records) = pos.checked_sub(SEGMENT_HEADER_LEN) {
-            let frame = (bytes.len() - SEGMENT_HEADER_LEN) / usize::try_from(n).unwrap();
-            assert_only_lost(&log, (in_records / frame) as u64, n);
-        } else {
+        let Some(in_records) = pos.checked_sub(SEGMENT_HEADER_LEN) else {
             assert_prefix(&log, n);
+            return Ok(());
+        };
+        let frame = (bytes.len() - SEGMENT_HEADER_LEN) / usize::try_from(n).unwrap();
+        let hit = (in_records / frame) as u64;
+        if bytes.ends_with(&[0; 4]) {
+            // This was the only byte that is not zero in the length at the end of the last record. Without
+            // one, the record is no different from a write that a crash has cut off.
+            prop_assert_eq!(hit, n - 1);
+            prop_assert!(log.recovered_truncated_bytes() > 0);
+            assert_prefix(&log, hit);
+        } else {
+            assert_only_lost(&log, hit, n);
         }
     }
 

@@ -1096,6 +1096,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn worst_case_frontier_does_not_over_reject_wide_disjoint_prefixes() {
         // A WIDE table of mutually-exclusive prefixes (no two co-live) must NOT be rejected:
         // its run-time frontier is ~1 regardless of width. This guards the `max`-not-`sum`

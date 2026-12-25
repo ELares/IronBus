@@ -1084,6 +1084,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn large_but_representable_payload_compresses() {
         // A 1 MiB payload (well within the u32 descriptor field) compresses cleanly and round
         // trips. The `PayloadTooLarge` guard fires only above u32::MAX, which is unrepresentable
