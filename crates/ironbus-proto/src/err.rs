@@ -37,8 +37,8 @@ const CODED_SENTINEL: u8 = 0x00;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ServerErrorCode {
-    /// `ERR_AT_CAPACITY`: the durable log is at its byte cap (the drop-new shed) — a benign,
-    /// retryable backpressure signal, NOT a permanent reject.
+    /// `ERR_AT_CAPACITY`: the durable log is at its byte cap (the drop-new shed), or the disk is full.
+    /// Nothing was stored. This is a benign, retryable backpressure signal, NOT a permanent reject.
     AtCapacity,
     /// `ERR_NOT_ENOUGH_ISR`: a clustered `C2-fsync` produce is not quorum-committed, because not enough
     /// replicas confirmed it in time or because too many others already wait for that. This is a RETRYABLE

@@ -75,6 +75,17 @@ jobs:
           toolchain: ${{ env.RUST_STABLE }}
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
       - run: cargo test --workspace ${{ matrix.featureflags }} --locked
+      - name: fill up a small ext4 disk
+        if: runner.os == 'Linux'
+        env:
+          IRONBUS_SMALL_DISK: ${{ runner.temp }}/small-disk
+        run: |
+          truncate --size 96M "$IRONBUS_SMALL_DISK.img"
+          mkfs.ext4 -q "$IRONBUS_SMALL_DISK.img"
+          mkdir "$IRONBUS_SMALL_DISK"
+          sudo mount "$IRONBUS_SMALL_DISK.img" "$IRONBUS_SMALL_DISK"
+          sudo chown "$(id -u)" "$IRONBUS_SMALL_DISK"
+          cargo test --workspace --all-features --locked --test full_disk -- --ignored
 
   iceberg-sink:
     # The Iceberg sink is a workspace of its own, because its Arrow and Parquet dependencies must stay

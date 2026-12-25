@@ -477,11 +477,7 @@ impl TxnTable {
     /// [`ResolveDecision::AlreadyResolved`] arm and fabricating a success offset for a record that was
     /// never written.
     ///
-    /// This is the SAME spirit as `Engine::txn_prepare`'s rollback on a durable-append failure (undo
-    /// the in-memory effect of a step whose durable IO failed) but the OPPOSITE terminal state, so do
-    /// not conflate them: `txn_prepare` calls [`TxnTable::rollback`], which moves the txn to a
-    /// `Resolved(RolledBack)` tombstone — SPENT, a later commit is refused; this restores `Prepared` —
-    /// RE-DRIVABLE, so the still-buffered payload can be committed on retry.
+    /// [`TxnTable::cancel_prepared`] is the same for a failed prepare.
     ///
     /// The restored `Prepared` entry is re-aged at `now` (the original prepare instant was consumed by
     /// the resolve, which left the prepared set + age index); this only re-bases the txn's back-check
@@ -505,15 +501,13 @@ impl TxnTable {
         }
     }
 
-    /// Undoes a fresh prepare THIS call just recorded (a [`PrepareDecision::Prepared`]) whose caller then
-    /// declined to durably buffer it — the byte-budget refusal (#909 follow-up, #958). It removes the
-    /// `Prepared` entry and its age-index WITHOUT leaving a resolved tombstone, so the id is left FULLY
-    /// UNTRACKED and retryable, exactly as a [`TxnError::TooManyPrepared`] count refusal leaves it (that
-    /// refusal never records the id at all, because it rejects before the insert). This is the RIGHT
-    /// undo for a refusal taken AFTER the pure decision but BEFORE any durable effect: the opposite of
-    /// [`TxnTable::rollback`], which moves the id to a SPENT `Resolved(RolledBack)` tombstone (used when
-    /// a DURABLE half-append then fails, so the id is genuinely consumed). A no-op if `txn_id` is not
-    /// currently `Prepared`, so a double cancel is harmless.
+    /// Undoes a fresh prepare THIS call just recorded (a [`PrepareDecision::Prepared`]) whose half message
+    /// was then not stored, because it did not fit into the byte budget (#958) or the disk was full, for
+    /// example. It removes the `Prepared` entry and its age-index WITHOUT leaving a resolved tombstone, so
+    /// the id is left FULLY UNTRACKED and retryable, exactly as a [`TxnError::TooManyPrepared`] count
+    /// refusal leaves it (that refusal never records the id at all, because it rejects before the insert).
+    /// [`TxnTable::rollback`] would move the id to a SPENT `Resolved(RolledBack)` tombstone instead. A
+    /// no-op if `txn_id` is not currently `Prepared`, so a double cancel is harmless.
     pub fn cancel_prepared(&mut self, txn_id: &[u8]) {
         if let Some(entry) = self.prepared.remove(txn_id) {
             self.prepared_by_age

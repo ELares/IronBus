@@ -336,6 +336,8 @@ On `serve`, before the broker opens:
   (exit 1) naming the path.
 - The directory is **probe-write-and-fsync verified writable**; a read-only or unwritable
   mount is a fatal error (exit 70) naming the path, rather than a silent loss of durability.
+  A full disk is none: the broker starts and serves its consumers
+  ([WAL.md](WAL.md#when-the-disk-itself-is-full)).
 - `serve` then takes an **exclusive advisory lock** (`flock(LOCK_EX|LOCK_NB)`) on a `LOCK`
   file in the data dir. A second `serve` on the SAME data dir **fails fast** (exit 70,
   "another ironbus broker is already running on `<dir>`") instead of opening a second writer

@@ -1009,8 +1009,7 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
         self.control.change()?;
         // Preallocation is a best-effort optimization with no fault arm of its own: it delegates to
         // the inner file (the in-memory backend tracks the reservation without changing bytes). A
-        // test that needs a preallocate FAILURE arms `set_fail_write`, exercising start_segment's
-        // best-effort fall-back-on-error path without a dedicated injector.
+        // full disk, which has no space to reserve, is [`LimitedFs`](crate::limited::LimitedFs).
         self.inner.preallocate(len)
     }
 }

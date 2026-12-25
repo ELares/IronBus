@@ -290,7 +290,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> PartitionedStream<F, C> {
             let indices: Vec<u32> = (0..count.get()).collect();
             let opened = par_recover_open(&indices, RECOVERY_OPEN_MAX_WORKERS, |&i| {
                 let dir = partition_subdir_name(i);
-                let part_fs = root.subdir(&dir).map_err(StorageError::Io)?;
+                let part_fs = root.subdir(&dir)?;
                 let log = Log::open(part_fs, clock.clone(), config)?;
                 let recovery = recovery_of(PartitionIndex::new(i), &log);
                 Ok::<_, StorageError>((recovery, log))

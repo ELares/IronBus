@@ -117,6 +117,9 @@ the defending mechanism and a test cited to the source.
   to a consumer whose cursor fell below earliest-retained, counted as
   `ironbus_segments_force_reaped_total` (#82). Tested at the storage, engine,
   `/metrics`, and golden-path levels (including #133 step 8 over the real binary).
+  If the device fills up all the same, every log but the default stream's refuses
+  messages with the non-fatal `StorageError::DiskFull` until there is space again
+  ([WAL.md](WAL.md#when-the-disk-itself-is-full), #867).
 - **Residual risk:** the caps are per-log and opt-in (`0` = unlimited is the
   default). The DLQ sink, the cursor checkpoints, and the data log are not jointly
   budgeted against device free space by a single high-water enforcer (this was R7

@@ -566,9 +566,11 @@ start anew: move its folder out of the data directory (`verify` names the damage
 it). Its messages, its dead letters and the positions of its consumers go with it.
 
 Only damage counts here. If a stream cannot be opened for another reason, for example
-because the disk is full, a key is missing, too many files are open, or a newer version
-has written its files, the broker does not start, because that is seldom about one stream
-alone.
+because a key is missing, too many files are open, or a newer version has written its
+files, the broker does not start, because that is seldom about one stream alone. The one
+exception is a partitioned or priority stream whose creation was interrupted. The next start
+creates the partitions it lacks, and if there is no space for them, only this stream is
+unavailable.
 
 At a start there is no seek index yet. If the headers of two records in a segment are
 damaged, all records between them count as damaged. This is also true for the newest
@@ -963,8 +965,9 @@ can never become durable behind it, and the writer **cannot self-thaw**. Recover
    `/readyz` 503 `writer frozen` is the freeze. The freeze is the SYMPTOM; the cause is under
    the mount, and the reason given says where to start. Check the kernel log (`dmesg` / journal) for `EIO` / device errors, the mount
    state (a read-only remount after an fs error is common), device health (SMART), and free
-   space at the fs layer (`df` — a fatal ENOSPC differs from IronBus's own bounded disk-cap
-   shedding, which does NOT freeze the writer).
+   space at the fs layer (`df`). On most file systems, a full disk freezes the default stream only. All
+   others refuse messages until there is space ([WAL.md](WAL.md#when-the-disk-itself-is-full)), and
+   IronBus's own size limit freezes none.
 2. **Fix the underlying storage.** Remount read-write after clearing the fs error, free or
    extend the volume, or replace/repair the failing device — or move the data-dir onto a
    healthy volume (a restore, step 4b).

@@ -30,9 +30,10 @@ non-loopback `--health-addr` without `--health-allow-public` (see
   is live and accepting writes, and `503` when the writer is frozen (`writer frozen`
   and the reason, e.g. a fatal fsync or a failed segment roll) or during a shutdown drain
   (`shutting down`). The reason includes the operating system's error text. A probe that compares
-  the body should look for the prefix `writer frozen`. If the files of a stream are damaged, the
-  answer is still `200`, because all others are served, but it goes on: `ready, but 1 stream(s) are
-  not available because their files are damaged` ([RECOVERY.md section 3.6](RECOVERY.md)).
+  the body should look for the prefix `writer frozen`. If a stream is not available, for example
+  because its files are damaged, the answer is still `200`, because all others are served, but it goes
+  on: `ready, but 1 stream(s) are not available; the broker's log says why`
+  ([RECOVERY.md section 3.6](RECOVERY.md)).
 
 The distinction is the whole point of a gated rollout: **wait on `/healthz` to know the
 new process came up and its accept loop is running; check `/readyz` to know it can take

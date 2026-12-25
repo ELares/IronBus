@@ -169,8 +169,8 @@ impl ErrorCode {
     /// `ERR_OUT_OF_ORDER_SEQUENCE`.
     pub const ERR_OUT_OF_ORDER_SEQUENCE: ErrorCode = ErrorCode("ERR_OUT_OF_ORDER_SEQUENCE");
 
-    /// A produce was shed because the durable log is at its byte cap (the drop-new shed). Maps an
-    /// at-capacity [`EngineError::Storage`].
+    /// A produce was shed because the durable log is at its byte cap (the drop-new shed) or the disk is
+    /// full. Maps an at-capacity [`EngineError::Storage`].
     pub const ERR_AT_CAPACITY: ErrorCode = ErrorCode("ERR_AT_CAPACITY");
 
     /// A clustered `C2-fsync` produce is not quorum-committed: either enough replicas did not confirm it
@@ -544,6 +544,10 @@ mod tests {
                     durable_bytes: 64,
                     cap: 32,
                 }),
+                ErrorCode::ERR_AT_CAPACITY,
+            ),
+            (
+                EngineError::Storage(StorageError::DiskFull(std::io::Error::other("full"))),
                 ErrorCode::ERR_AT_CAPACITY,
             ),
             (

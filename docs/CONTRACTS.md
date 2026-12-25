@@ -1466,12 +1466,12 @@ the `AckStatus` byte, so the frozen wire is byte-for-byte unchanged. A later wir
 | `ERR_EPHEMERAL_GROUP_CONFLICT`    | an ephemeral/durable mode conflict on a work-group name (#771): an ephemeral subscribe named a group that is live as durable or carries durable state (a checkpoint on disk, or a ghost retention-floor entry), or a durable subscribe named a group that is live as ephemeral | `EngineError::EphemeralGroupConflict` |
 | `ERR_INVALID_GROUP_NAME`          | a group name was empty, too long, or non-graphic ASCII | `EngineError::InvalidGroupName` |
 | `ERR_PRODUCER_FENCED`             | a produce presented a STALE producer epoch (a zombie session) | `AppendOutcome::Fenced` |
-| `ERR_AT_CAPACITY`                 | a produce was shed at the durable-log byte cap (drop-new) | at-capacity `EngineError::Storage` |
+| `ERR_AT_CAPACITY`                 | a produce was shed at the durable-log byte cap (drop-new), or the disk is full | at-capacity `EngineError::Storage` |
 | `ERR_NOT_ENOUGH_ISR`              | a clustered `C2-fsync` produce that too few replicas confirmed within ten seconds, or that came while too many others waited for that. Retryable, but the message stays in the leader's log and may still be delivered, so a retry can duplicate it unless it carries a `msg_id` or a sequence | the cluster's ack gate (`release_front` and `AckDisposition::Rejected`) |
 | `ERR_GENERATION_EXHAUSTED`        | the lease generation space is exhausted (unreachable in practice) | `EngineError::GenerationExhausted` |
 | `ERR_MISSING_RECORD`              | an internal invariant broke (a deliverable offset had no record) | `EngineError::MissingRecord` |
 | `ERR_ZERO_MAX_IN_FLIGHT`          | `max_in_flight` was zero, rejected at open | `EngineError::ZeroMaxInFlight` |
-| `ERR_STORAGE`                     | a residual storage error (not the byte-cap shed) | `EngineError::Storage` |
+| `ERR_STORAGE`                     | a residual storage error (neither the byte-cap shed nor a full disk) | `EngineError::Storage` |
 | `ERR_DELAY_TOO_LONG`              | a publish carried a `DLY1` delayed-delivery request over the broker's `max_delay_ms` (#555): rejected fail-closed, nothing appended, never silently clamped | `EngineError::DelayTooLong` |
 | `ERR_INVALID_DELAY_HEADER`        | a publish carried a raw broker-only `DUE1` due-instant block in its wire headers (#555 injection hardening): only the broker mints `DUE1`; send a `DLY1` relative request | `EngineError::DueTimeInjected` |
 

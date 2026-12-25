@@ -285,7 +285,8 @@ pub enum ProduceOutcome {
     /// double-append. Reply a stable error, keep the session (the producer can resync from the
     /// expected sequence). NOTHING was appended.
     OutOfOrder,
-    /// The durable-log byte cap shed (drop-new): reply a stable "at capacity" error, keep the session.
+    /// The durable-log byte cap shed (drop-new), or the disk is full: reply a stable "at capacity" error,
+    /// keep the session.
     AtCapacity,
     /// A CoDel load-shed (#68): the broker is overloaded past the controlled-delay target, so this
     /// NEW produce was shed (rejected) to protect tail latency. Distinct from `AtCapacity` (a byte-cap
@@ -1494,7 +1495,7 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
         None
     }
 
-    /// How many streams are not available because their files are damaged, published and read the same way.
+    /// How many streams are not available, published and read the same way.
     fn unavailable_streams(&self) -> usize {
         0
     }
@@ -3275,7 +3276,9 @@ where
             return;
         }
         match engine.begin_async_commit() {
-            Ok(None) => {}
+            // Everything is durable. That includes replies that were parked a moment ago, if a message after
+            // them has made the log finish its segment, but could not be stored itself.
+            Ok(None) => self.release_ready(engine),
             Ok(Some((file, commit))) => {
                 self.next_seq += 1;
                 let seq = self.next_seq;
@@ -7436,6 +7439,63 @@ mod tests {
             "ONE covering barrier for all three: the linger folded C into the first dispatch"
         );
         let _ = recover(handle, actor);
+    }
+
+    /// Finishing a segment makes the messages in it durable. If the next segment cannot be started, only the
+    /// message that needs it is refused.
+    #[test]
+    fn messages_before_a_failed_segment_change_are_acknowledged() {
+        use crate::engine::DurabilityLevel;
+        for (durability_level, comes_late) in [
+            (DurabilityLevel::Sync, false),
+            (DurabilityLevel::Sync, true),
+            (DurabilityLevel::None, false),
+        ] {
+            let (fs, control) = FaultFs::new(InMemoryFs::new());
+            let config = EngineConfig {
+                log: LogConfig {
+                    max_segment_bytes: 300,
+                    ..LogConfig::default()
+                },
+                durability_level,
+                ..config()
+            };
+            let mut engine = Engine::open(fs, ManualClock::new(), config).unwrap();
+            // The actor then waits a moment for more messages before it flushes the first ones.
+            engine.set_last_fsync_nanos_for_test(4_000_000);
+            let (handle, actor) = spawn_actor(engine, DEFAULT_CHANNEL_BOUND);
+            let publish = || handle.produce_async(append(&[7; 100])).unwrap();
+            let (entered, release) = send_blocking_job(&handle);
+            entered.recv().unwrap();
+            let first = publish();
+            let second = publish();
+            control.fail_create_new(2);
+            let refused = if comes_late {
+                let (entered_next, release_next) = send_blocking_job(&handle);
+                release.send(()).unwrap();
+                entered_next.recv().unwrap();
+                let refused = publish();
+                release_next.send(()).unwrap();
+                refused
+            } else {
+                let refused = publish();
+                release.send(()).unwrap();
+                refused
+            };
+            let outcome = |reply: Receiver<ProduceOutcome>| {
+                let reply = reply.recv_timeout(std::time::Duration::from_secs(10));
+                reply.expect("nobody answers")
+            };
+            assert!(matches!(outcome(refused), ProduceOutcome::Failed(_)));
+            for (expected, reply) in [first, second].into_iter().enumerate() {
+                match outcome(reply) {
+                    ProduceOutcome::Appended(offset) => assert_eq!(offset.get(), expected as u64),
+                    other => panic!("{durability_level:?} {comes_late}: {other:?}"),
+                }
+            }
+            assert!(matches!(outcome(publish()), ProduceOutcome::Appended(o) if o.get() == 2));
+            let _ = recover(handle, actor);
+        }
     }
 
     #[test]

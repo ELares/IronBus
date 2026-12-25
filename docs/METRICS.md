@@ -87,7 +87,7 @@ snapshot already dominates the replay increments nothing).
 |---------|--------------------------|--------------------|
 | `ironbus_produced_total` | A message is appended by `produce`. | Throughput baseline (the denominator for shed/drop rates). |
 | `ironbus_produced_bytes_total` | Logical message bytes (key + headers + payload) appended by `produce`. | Throughput / flash-wear baseline. |
-| `ironbus_produce_rejected_total` | A `produce` to any stream is rejected because its durable log is at or over its byte cap (`max_total_bytes`) and nothing in it may be deleted, or because the daily write budget is used up. Nothing is written and no offset advances. | **Shed** (drop-new backpressure): the broker refuses the *new* write to protect the disk. The producer is told; nothing already durable is lost. |
+| `ironbus_produce_rejected_total` | A `produce` to any stream is rejected because its durable log is at or over its byte cap (`max_total_bytes`) and nothing in it may be deleted, because the disk is full, or because the daily write budget is used up. Nothing is written and no offset advances. | **Shed** (drop-new backpressure): the broker refuses the *new* write to protect the disk. The producer is told; nothing already durable is lost. |
 | `ironbus_delivered_total` | A delivery is handed out by `poll` (a redelivery counts again). | Delivery baseline. |
 | `ironbus_redelivered_total` | A delivery whose lease had expired and the message was redelivered. | **Redelivery**: at-least-once retry, not loss. The signal that consumers are not acking in time. |
 | `ironbus_dead_lettered_total` | A message is dead-lettered: it exceeds `MaxDeliver`, or (with a dead-letter exchange configured) a TTL-expired/rejected message is routed to it. The message is committed past and moved to the dead-letter sink, recording the reason. | **Dead-letter**: a poison/expired/rejected message is removed from the main flow into the (default or configured) dead-letter sink rather than looping forever or vanishing. |
@@ -171,7 +171,7 @@ always reported, never silently accepted.
 ```
 ironbus_recovery_truncated_bytes              total bytes dropped at the last recovery (the grand total, includes torn tails)
 ironbus_recovery_data_loss_bytes              bytes of REAL data loss at the last recovery (the total with torn_tail excluded)
-ironbus_streams_unavailable                   named streams that are not available because their files are damaged
+ironbus_streams_unavailable                   named streams that are not available, for example because their files are damaged
 ironbus_recovery_loss_bytes{reason=...}       bytes dropped at the last recovery, by reason
 ironbus_recovery_loss_records{reason=...}     records dropped at the last recovery, by reason
 ironbus_quarantine_bytes                      persisted on-disk bytes of the forensic quarantine store (surviving restart)
@@ -206,10 +206,12 @@ a gauge (no `_total`), so it is outside the frozen counter set by construction.
 
 `ironbus_streams_unavailable` (#1133) is the number of named streams that the broker does
 without because their files are damaged: at the start, or when a stream is opened again that was
-closed to stay within `--max-open-streams`. `/readyz` stays at 200, because all other streams are
-served, but its text has the number too. The broker's log names each of these streams once, with the reason, and
-[RECOVERY.md section 3.6](RECOVERY.md) says what to do. It is `0` again once the damage is
-repaired or accepted and the broker is started again.
+closed to stay within `--max-open-streams`. It also counts a partitioned stream whose creation
+was interrupted, if the start had no space for the partitions that it lacks. `/readyz` stays at
+200, because all other streams are served, but its text has the number too. The broker's log
+names each of these streams once, with the reason, and [RECOVERY.md section 3.6](RECOVERY.md)
+says what to do. It is `0` again once the damage is repaired or accepted, or there is space,
+and the broker is started again.
 
 `ironbus_quarantine_bytes` (#134, #315) is the **persisted on-disk footprint** of
 the forensic **quarantine store**: the total bytes of the corrupt-byte copies
@@ -778,7 +780,7 @@ The health server exposes two probes alongside `/metrics`:
 - `GET /readyz` is **readiness** (the writer-frozen / shutdown gate): 503 while the
   durable-log writer is frozen by a fatal fsync or the broker is shutting down, 200
   once it accepts writes. The text is `ready`, or `ready, but <n> stream(s) are not
-  available because their files are damaged`. Replay-in-progress readiness gating is a follow-up
+  available; the broker's log says why`. Replay-in-progress readiness gating is a follow-up
   (recovery completes before the listener opens today, so a started broker has
   already replayed).
 
@@ -856,7 +858,7 @@ These events go with the metrics above and say where and why. The names are the 
 | `cannot write the footer of a damaged segment; the next start finds the damage again` | warn | `log`, `segment`, `error` | The damaged messages were given up, but the segment could not remember that. |
 | `a consumer group was moved past damaged messages` | warn | `stream`, `group`, `first_offset`, `skipped`, `held_back` | The group was told, and continues behind the damage. |
 | `reading messages failed` | warn | `stream`, `group`, `reason`, `held_back` | A fetch failed, for example because of a disk error. Nothing was skipped; the next fetch tries again. |
-| `refusing new messages` | warn | `stream`, `reason`, `held_back` | The size limit or the daily write budget is reached, or the disk refuses a write. |
+| `refusing new messages` | warn | `stream`, `reason`, `held_back` | The size limit or the daily write budget is reached, the disk is full, or it refuses a write. |
 
 `log` is the directory of the log concerned; `stream` is empty for the default stream. An event
 that could repeat with every message is written at most once in 10 seconds, over all streams, groups

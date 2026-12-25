@@ -835,7 +835,7 @@ fn a_broker_starts_without_a_stream_that_is_damaged() {
                 panic!("{parent}, {what}: {error:?}");
             };
             assert_eq!(name, STREAM);
-            let is_damage = reason.starts_with("damaged records at offsets ");
+            let is_damage = reason.starts_with("its files are damaged: damaged records at ");
             assert!(is_damage, "{parent}, {what}: {reason}");
         }
         let error = engine.txn_commit(b"transaction").unwrap_err();
@@ -891,7 +891,7 @@ fn a_closed_stream_with_damage_is_refused_by_itself() {
                 Ok(Poll::Idle) => {}
                 Err(EngineError::StreamUnavailable { name, reason }) => {
                     assert_eq!(name, STREAM);
-                    let what = "damaged records at offsets 8 to 8 ";
+                    let what = "its files are damaged: damaged records at offsets 8 to 8 ";
                     assert!(reason.starts_with(what), "{reason}");
                 }
                 other => panic!("unexpected: {other:?}"),

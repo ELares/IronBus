@@ -496,7 +496,7 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         txn_config: TxnConfig,
         back_check_config: BackCheckConfig,
     ) -> Result<TxnStore<F, C>, StorageError> {
-        let txn_fs = parent_fs.subdir(TXN_SUBDIR).map_err(StorageError::Io)?;
+        let txn_fs = parent_fs.subdir(TXN_SUBDIR)?;
         let log = Log::open(txn_fs, clock, config)?;
         let mut store = TxnStore {
             log,

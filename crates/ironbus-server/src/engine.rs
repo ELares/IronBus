@@ -72,7 +72,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// What the engine does with a produce that would exceed the durable-log byte cap
-/// ([`LogConfig::max_total_bytes`]): the overflow policy (#82). The default, [`DiskFullPolicy::DropNew`],
+/// ([`LogConfig::max_total_bytes`]): the overflow policy (#82). It does not matter when the disk itself is
+/// full: the produce is refused then ([`StorageError::DiskFull`]). The default, [`DiskFullPolicy::DropNew`],
 /// is the historical drop-new shed; [`DiskFullPolicy::DropOldest`] is the opt-in telemetry-style
 /// reclamation that frees space by deleting the OLDEST sealed segment (even one a slow consumer
 /// has not consumed) and then accepts the produce.
@@ -751,12 +752,13 @@ pub enum EngineError {
         /// The cap that was reached.
         max: usize,
     },
-    /// A named stream is not available because its own files, or those of one of its partitions, are damaged.
-    /// The other streams are. It stays like this until the files are repaired and the broker starts again.
+    /// A named stream is not available because its own files, or those of one of its partitions, are damaged,
+    /// or because there was no space for a partition that it lacks. The other streams are. It stays like this
+    /// until the files are repaired and the broker starts again.
     StreamUnavailable {
         /// The name of the stream.
         name: String,
-        /// What is wrong with its files.
+        /// Why, as it goes on after "because".
         reason: String,
     },
     /// A stream was declared that exists already, but with another number of partitions, or with partitions
@@ -995,10 +997,9 @@ impl core::fmt::Display for EngineError {
             EngineError::TooManyStreams { max } => {
                 write!(f, "named-stream limit {max} reached")
             }
-            EngineError::StreamUnavailable { name, reason } => write!(
-                f,
-                "stream {name:?} is not available, because its files are damaged: {reason}"
-            ),
+            EngineError::StreamUnavailable { name, reason } => {
+                write!(f, "stream {name:?} is not available, because {reason}")
+            }
             EngineError::StreamExists {
                 name,
                 partitions,
@@ -1150,7 +1151,7 @@ impl From<StorageError> for EngineError {
 
 impl From<std::io::Error> for EngineError {
     fn from(e: std::io::Error) -> Self {
-        EngineError::Storage(StorageError::Io(e))
+        EngineError::Storage(e.into())
     }
 }
 
@@ -3006,7 +3007,7 @@ fn recover_named_stream_groups<F: Filesystem, C: Clock>(
     Ok(out)
 }
 
-/// The named streams that are not available ([`EngineError::StreamUnavailable`]), and what is wrong with each.
+/// The named streams that are not available, and why ([`EngineError::StreamUnavailable`]).
 type UnavailableStreams = BTreeMap<String, String>;
 
 /// Leaves out the stream `id` if its own files are damaged, so that the others can be served. Every other error
@@ -3019,13 +3020,13 @@ fn without_damaged<T>(
     match recovered {
         Ok(value) => Ok(Some(value)),
         Err(EngineError::Storage(e)) if e.is_damage() => {
-            let reason = e.to_string();
             tracing::error!(
                 stream = id.name(),
-                reason,
+                reason = e.to_string(),
                 "a stream is not available, because its files are damaged; stop the broker and run \
                  `ironbus verify` to see what can be done"
             );
+            let reason = format!("its files are damaged: {e}");
             unavailable.insert(id.name().to_string(), reason);
             Ok(None)
         }
@@ -3189,7 +3190,8 @@ type PartitionedRecovery<F, C> = (
 /// A foreign/non-canonical child directory is skipped; a data dir without `subdir` returns empty maps (and
 /// no recovery summaries) and never materializes it (the non-partitioned image is unchanged). A stream with
 /// a damaged partition goes to `unavailable` as a whole: which partition a message is in depends on its key,
-/// so without one of them the stream has holes that nobody would notice.
+/// so without one of them the stream has holes that nobody would notice. So does a stream that lacks a partition,
+/// because its creation was interrupted, if there is no space to create it now.
 ///
 /// # Errors
 /// Propagates a storage error from enumerating `subdir`, opening/recovering a partition's log, or
@@ -3221,6 +3223,16 @@ where
             continue;
         };
         let recovered = recover_partitions(&pfs.subdir(&dir)?, root_log, lease, opened_at);
+        if let Err(EngineError::Storage(StorageError::DiskFull(e))) = &recovered {
+            tracing::error!(
+                stream = name,
+                "a stream is not available, because it lacks a partition, and there is no space to create it; \
+                 start the broker again when there is"
+            );
+            let reason = format!("it lacks a partition, and there is no space to create it: {e}");
+            unavailable.insert(name, reason);
+            continue;
+        }
         let Some(Some((stream, groups, partition_recoveries))) =
             without_damaged(&id, recovered, unavailable)?
         else {
@@ -3259,8 +3271,8 @@ where
     let Some(count) = partition_count_in(dir)? else {
         return Ok(None);
     };
-    let (stream, recoveries) =
-        PartitionedStream::open(dir, root_log.clock_clone(), root_log.config(), count)?;
+    let config = one_commit_per_message(root_log.config());
+    let (stream, recoveries) = PartitionedStream::open(dir, root_log.clock_clone(), config, count)?;
     let mut consumers = Vec::new();
     for i in 0..count.get() {
         if let Some(log) = stream.partition(PartitionIndex::new(i)) {
@@ -4278,7 +4290,7 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// recognized as KNOWN (reopen it) rather than UNKNOWN (reject it). Seeded at open from every
     /// recovered named stream and bounded by `max_streams`. The default stream `""` is never a member.
     known_named_streams: std::collections::BTreeSet<StreamId>,
-    /// The streams that exist, but cannot be used because their own files are damaged. None of them is in
+    /// The streams that exist, but cannot be used ([`EngineError::StreamUnavailable`]). None of them is in
     /// [`Engine::known_named_streams`] or [`Engine::partitioned`].
     unavailable: UnavailableStreams,
     /// The idle window in NANOSECONDS after which a fully-caught-up, lease-free NAMED group is
@@ -4727,9 +4739,18 @@ fn storage_mode_mismatch(message: String) -> EngineError {
     )))
 }
 
-/// Whether a log has refused a message because it is at its size limit.
+/// Whether a log has refused a message because it is at its size limit or the disk is full.
 fn is_refused_as_full<T>(appended: &Result<T, StorageError>) -> bool {
     matches!(appended, Err(e) if e.is_at_capacity())
+}
+
+/// The settings for a log that the engine commits after every message, which is each log except for the default
+/// stream's. A message for which the disk has no space is then refused before the commit.
+fn one_commit_per_message(config: LogConfig) -> LogConfig {
+    LogConfig {
+        write_at_once: true,
+        ..config
+    }
 }
 
 /// A typed shared-WAL-mode UNSUPPORTED-feature refusal (#597 wiring): the fail-closed reject for a
@@ -5006,6 +5027,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             tindex_stride_records: config.log.tindex_stride_records,
             damaged_segments: config.log.damaged_segments,
             cut_at_damage: false,
+            write_at_once: true,
         };
         // The dead-letter TARGET subdirs (#551): the configured dead-letter EXCHANGE's ordered
         // target list, or the single default fixed `dlq/` (byte-identical to today) when none is
@@ -5173,6 +5195,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             tindex_stride_records: config.log.tindex_stride_records,
             damaged_segments: config.log.damaged_segments,
             cut_at_damage: false,
+            write_at_once: true,
         };
         let txn = if Self::txn_dir_exists(&log) {
             Some(TxnStore::open(
@@ -5533,7 +5556,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let ((streams, stream_recoveries), damaged) = StreamSet::open_with_at_rest_for_shard(
             &fs_for_streams,
             clock,
-            config,
+            one_commit_per_message(config),
             at_rest,
             |_name| true,
         )
@@ -5569,7 +5592,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // fold the shared commit log's loss report into the recovery-event counters and surface the
         // undecodable-tag record count: a torn SHARED tail is CROSS-STREAM loss and must be at
         // least as visible as the root log's.
-        let (wal, recovery) = SharedWal::open(&fs_for_wal, clock.clone(), config)?;
+        let wal_config = one_commit_per_message(config);
+        let (wal, recovery) = SharedWal::open(&fs_for_wal, clock.clone(), wal_config)?;
         let streams = StreamSet::open_default_only(&fs_for_streams, clock, config)
             .map_err(EngineError::Storage)?;
         Ok((log, streams, wal, recovery))
@@ -7511,9 +7535,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Distinct-stream cap (#863): count partitions alongside named streams (inode/fd bound).
         self.check_partition_cap(pc)?;
         let root = self.partitioned_stream_root(&id)?;
-        let (ps, _recoveries) =
-            PartitionedStream::open(&root, self.log.clock_clone(), self.log.config(), pc)
-                .map_err(EngineError::Storage)?;
+        let config = one_commit_per_message(self.log.config());
+        let (ps, _recoveries) = PartitionedStream::open(&root, self.log.clock_clone(), config, pc)
+            .map_err(EngineError::Storage)?;
         self.partitioned.insert(id, ps);
         Ok(true)
     }
@@ -8227,9 +8251,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Distinct-stream cap (#863): count lanes alongside named streams (inode/fd bound).
         self.check_partition_cap(pc)?;
         let root = self.priority_stream_root(&id)?;
-        let (ps, _recoveries) =
-            PartitionedStream::open(&root, self.log.clock_clone(), self.log.config(), pc)
-                .map_err(EngineError::Storage)?;
+        let config = one_commit_per_message(self.log.config());
+        let (ps, _recoveries) = PartitionedStream::open(&root, self.log.clock_clone(), config, pc)
+            .map_err(EngineError::Storage)?;
         self.partitioned.insert(id.clone(), ps);
         self.priority_streams.insert(id);
         Ok(true)
@@ -8586,9 +8610,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                         ));
                     }
                 }
-                // Durably append + fsync the half record. If the durable write fails, ROLL BACK the
-                // in-memory prepared state so the table and the durable log stay consistent (the
-                // prepare did not happen), and surface the error.
+                // Durably append + fsync the half record. If that fails, the prepare has not happened: forget
+                // it, so that the producer can send it again, for example when the disk has space again.
                 match store.append_half(txn_id, stream, message) {
                     Ok(()) => {
                         // Enroll the fresh half message for back-checking: it becomes eligible for its
@@ -8604,12 +8627,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                         Ok(())
                     }
                     Err(e) => {
-                        // The half record is NOT durable: undo the in-memory prepare (mark it rolled
-                        // back in memory only — no op record is written, and on reopen there is no half
-                        // record either, so the txn is simply absent). We use the table's rollback to
-                        // clear the prepared entry; the durable log never saw this txn.
-                        let _ = store.table_mut().rollback(txn_id, now);
-                        store.back_check_mut().forget(txn_id);
+                        store.table_mut().cancel_prepared(txn_id);
                         Err(txn_store_error_to_engine(e))
                     }
                 }
@@ -8860,9 +8878,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             ironbus_core::txn::ResolveDecision::Resolved => {
                 // The FRESH rollback: durably record the rolled-back op-marker. The buffered payload is
                 // dropped by the store; it never reaches the real stream.
-                store
-                    .mark_rolled_back(txn_id)
-                    .map_err(txn_store_error_to_engine)?;
+                if let Err(e) = store.mark_rolled_back(txn_id) {
+                    // Without the marker, a restart brings the half message back. So the rollback has not
+                    // happened, and the next one must not be taken for a repetition.
+                    store.table_mut().revert_resolved_to_prepared(txn_id, now);
+                    return Err(txn_store_error_to_engine(e));
+                }
                 // The txn is resolved: drop its back-check bookkeeping (never back-check it again) and
                 // its routing owner. (Same cleanup as the commit path; the rolled-back op-marker
                 // supersedes any durable BACK record on a future replay.)
@@ -9227,13 +9248,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             || self.unavailable.contains_key(stream)
     }
 
-    /// The number of streams that are not available because their own files are damaged.
+    /// The number of streams that are not available ([`EngineError::StreamUnavailable`]).
     #[must_use]
     pub fn unavailable_streams(&self) -> usize {
         self.unavailable.len()
     }
 
-    /// Refuses a stream that is not available because its own files are damaged. Each way to use a named stream
+    /// Refuses a stream that is not available ([`EngineError::StreamUnavailable`]). Each way to use a named stream
     /// has to come past here, or it would find no such stream and create an empty one in its place.
     ///
     /// # Errors
@@ -11970,13 +11991,18 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Appends `message` to the default stream's log, returning the storage-level result.
     ///
-    /// If the log is at its size limit ([`StorageError::AtCapacity`]), this first deletes what retention no
-    /// longer keeps. That otherwise happens after a commit, and a full log gets none, so it would stay full
-    /// for good. If it is not enough, the overflow policy decides (#82):
+    /// If the log is at its size limit ([`StorageError::AtCapacity`]) or the disk is full
+    /// ([`StorageError::DiskFull`]), this first deletes what retention no longer keeps. That otherwise happens
+    /// after a commit, and a full log gets none, so it would stay full for good. If it is not enough, the
+    /// overflow policy decides about a log at its size limit (#82):
     ///
     /// - [`DiskFullPolicy::DropNew`] (the default) refuses the message.
     /// - [`DiskFullPolicy::DropOldest`] deletes the OLDEST sealed segments until there is room, even those
     ///   that a slow consumer still needs. It only refuses the message if none is left.
+    ///
+    /// If the disk is full, the message is refused under both. Deleting messages need not make room there, since
+    /// a snapshot may keep the files and other programs may take the space, so it could cost all of them for
+    /// nothing.
     ///
     /// The opt-in daily-write-budget shed ([`StorageError::DailyWriteBudgetExceeded`], #118) is final under
     /// EVERY policy: no reap ever lowers today's physical-write meter, so force-reaping to relieve it would
@@ -11992,7 +12018,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.reap_for_retention();
             appended = self.log_append(message, precomputed, subject);
         }
-        while is_refused_as_full(&appended)
+        while matches!(appended, Err(StorageError::AtCapacity { .. }))
             && self.disk_full_policy == DiskFullPolicy::DropOldest
             && self.force_out_oldest_segment()?
         {
@@ -16366,6 +16392,7 @@ mod tests {
     use ironbus_core::types::RecordFlags;
     use ironbus_storage::fault::{FaultControl, FaultFs};
     use ironbus_storage::fs::InMemoryFs;
+    use ironbus_storage::limited::{Disk, LimitedFs};
 
     #[test]
     fn an_error_behind_damage_does_not_hide_the_damage() {
@@ -21608,7 +21635,9 @@ mod tests {
         probe.durable_record_bytes()
     }
 
-    type FaultyEngine = Engine<FaultFs<InMemoryFs>, Arc<ManualClock>>;
+    /// An engine whose clock the test can move.
+    type TestEngine<F> = Engine<F, Arc<ManualClock>>;
+    type FaultyEngine = TestEngine<FaultFs<InMemoryFs>>;
 
     /// An engine whose disk can be made to fail, and its clock.
     fn open_faulty(config: EngineConfig) -> (FaultyEngine, FaultControl, Arc<ManualClock>) {
@@ -21623,8 +21652,8 @@ mod tests {
         try_publish_to(e, stream, key, &[0xab; 16]).unwrap();
     }
 
-    fn try_publish_to(
-        e: &mut FaultyEngine,
+    fn try_publish_to<F: Filesystem + Clone>(
+        e: &mut TestEngine<F>,
         stream: &str,
         key: &[u8],
         payload: &[u8],
@@ -21637,6 +21666,95 @@ mod tests {
             payload,
         };
         e.produce_in_stream(stream, &message)
+    }
+
+    /// A kind of stream, and how to use one of that kind.
+    struct Kind<F: Filesystem> {
+        name: &'static str,
+        stream: &'static str,
+        storage_mode: StorageMode,
+        declare: fn(&mut TestEngine<F>) -> Result<bool, EngineError>,
+        poll: fn(&mut TestEngine<F>, &str, u64) -> Result<Poll, EngineError>,
+        ack: fn(&mut TestEngine<F>, &str, &LeaseToken) -> AckResult,
+    }
+
+    fn kinds<F: Filesystem + Clone>() -> [Kind<F>; 5] {
+        // The messages of a partitioned stream go to its second partition.
+        let partition =
+            ironbus_core::partition::partition_for_key(b"key", PartitionCount::new(2).unwrap());
+        assert_eq!(partition.get(), 1);
+        let named = |name, storage_mode| Kind {
+            name,
+            stream: "s",
+            storage_mode,
+            declare: |e| e.declare_stream("s"),
+            poll: |e, group, now| e.poll_in_stream("s", group, now),
+            ack: |e, group, token| e.ack_in_stream("s", group, token),
+        };
+        [
+            Kind {
+                name: "default",
+                stream: "",
+                storage_mode: StorageMode::PerStreamLogs,
+                declare: |_| Ok(false),
+                poll: |e, group, now| e.poll_in(group, now),
+                ack: |e, group, token| e.ack_in(group, token),
+            },
+            named("named", StorageMode::PerStreamLogs),
+            named("shared", StorageMode::SharedWal),
+            Kind {
+                name: "partitioned",
+                stream: "s",
+                storage_mode: StorageMode::PerStreamLogs,
+                declare: |e| e.declare_partitioned_stream("s", 2),
+                poll: |e, group, now| e.poll_partition("s", 1, group, now),
+                ack: |e, group, token| e.ack_partition("s", 1, group, token),
+            },
+            Kind {
+                name: "priority",
+                stream: "s",
+                storage_mode: StorageMode::PerStreamLogs,
+                declare: |e| e.declare_priority_stream("s", 2),
+                poll: |e, group, now| e.poll_priority("s", group, now),
+                ack: |e, group, token| e.ack_priority("s", group, token),
+            },
+        ]
+    }
+
+    impl<F: Filesystem + Clone> Kind<F> {
+        /// Publishes a message with the payload `number`.
+        fn publish(&self, e: &mut TestEngine<F>, number: u32) -> Result<Offset, EngineError> {
+            try_publish_to(e, self.stream, b"key", &number.to_le_bytes())
+        }
+
+        /// Checks that a message is refused for want of space.
+        fn is_full(&self, e: &mut TestEngine<F>) {
+            let rejected = e.counters().produce_rejected;
+            let error = self.publish(e, u32::MAX).expect_err(self.name);
+            assert!(error.is_at_capacity(), "{}: {error}", self.name);
+            assert_eq!(e.counters().produce_rejected, rejected + 1, "{}", self.name);
+        }
+
+        /// Reads and acks the next message of a group, if there is one, and returns its number.
+        fn read(&self, e: &mut TestEngine<F>, group: &str) -> Option<u32> {
+            match (self.poll)(e, group, 0).unwrap() {
+                Poll::Message(d) => {
+                    let acked = (self.ack)(e, group, &d.token);
+                    assert_eq!(acked, AckResult::Acked, "{}", self.name);
+                    Some(u32::from_le_bytes(d.record.payload[..].try_into().unwrap()))
+                }
+                Poll::Idle => None,
+                other => panic!("{}: {other:?}", self.name),
+            }
+        }
+
+        /// Checks that a group gets these messages now, and no others.
+        fn reads(&self, e: &mut TestEngine<F>, group: &str, numbers: std::ops::Range<u32>) {
+            for number in numbers {
+                assert_eq!(self.read(e, group), Some(number), "{}", self.name);
+            }
+            assert_eq!(self.read(e, group), None, "{}", self.name);
+        }
     }
 
     /// Runs `f` and returns what it logged, one JSON object per line.
@@ -22271,81 +22389,254 @@ mod tests {
     /// The clean-up that makes room comes after a commit, and a full log gets none.
     #[test]
     fn a_full_stream_takes_messages_again_once_they_have_been_read() {
-        type Declare = fn(&mut FaultyEngine);
-        /// Asks for a message of a stream.
-        type Fetch = fn(&mut FaultyEngine, &str) -> Poll;
-        type Ack = fn(&mut FaultyEngine, &str, &LeaseToken) -> AckResult;
-
         const LIMIT: u64 = 20_000;
-        let partition =
-            ironbus_core::partition::partition_for_key(b"key", PartitionCount::new(2).unwrap());
-        assert_eq!(partition.get(), 1);
-        let logs = EngineConfig {
-            log: LogConfig::default().with_max_total_bytes(LIMIT),
-            max_retained_bytes: LIMIT / 2,
-            ..config(10, 5)
-        };
-        let shared = EngineConfig {
-            storage_mode: StorageMode::SharedWal,
-            ..logs.clone()
-        };
-        let fetch: Fetch = |e, stream| e.poll_in_stream(stream, "g", 0).unwrap();
-        let ack: Ack = |e, stream, token| e.ack_in_stream(stream, "g", token);
-        let kinds: [(&str, &str, EngineConfig, Declare, Fetch, Ack); 5] = [
-            ("default", "", logs.clone(), |_| {}, fetch, ack),
-            ("named", "s", logs.clone(), |_| {}, fetch, ack),
-            ("shared", "s", shared, |_| {}, fetch, ack),
-            (
-                "partitioned",
-                "s",
-                logs.clone(),
-                |e| assert!(e.declare_partitioned_stream("s", 2).unwrap()),
-                |e, stream| e.poll_partition(stream, 1, "g", 0).unwrap(),
-                |e, stream, token| e.ack_partition(stream, 1, "g", token),
-            ),
-            (
-                "priority",
-                "s",
-                logs,
-                |e| assert!(e.declare_priority_stream("s", 2).unwrap()),
-                |e, stream| e.poll_priority(stream, "g", 0).unwrap(),
-                |e, stream, token| e.ack_priority(stream, "g", token),
-            ),
-        ];
-        for (kind, stream, config, declare, fetch, ack) in kinds {
-            let (mut e, _control, _clock) = open_faulty(config);
-            declare(&mut e);
-            let publish = |e: &mut FaultyEngine, i: u32| {
-                try_publish_to(e, stream, b"key", &i.to_le_bytes()).map(|_| ())
-            };
-            let read = |e: &mut FaultyEngine| match fetch(e, stream) {
-                Poll::Message(d) => {
-                    assert_eq!(ack(e, stream, &d.token), AckResult::Acked, "{kind}");
-                    Some(d.record.payload.to_vec())
-                }
-                Poll::Idle => None,
-                other => panic!("{kind}: {other:?}"),
-            };
-            publish(&mut e, 0).unwrap();
-            assert_eq!(read(&mut e), Some(0u32.to_le_bytes().to_vec()), "{kind}");
+        for kind in kinds() {
+            let (mut e, _control, _clock) = open_faulty(EngineConfig {
+                log: LogConfig::default().with_max_total_bytes(LIMIT),
+                max_retained_bytes: LIMIT / 2,
+                storage_mode: kind.storage_mode,
+                ..config(10, 5)
+            });
+            (kind.declare)(&mut e).unwrap();
+            kind.publish(&mut e, 0).unwrap();
+            kind.reads(&mut e, "g", 0..1);
 
             // The consumer is away.
-            let refused = (1..1_000).find(|&i| publish(&mut e, i).is_err());
+            let refused = (1..1_000).find(|&i| kind.publish(&mut e, i).is_err());
             let refused = refused.unwrap();
-            assert!(refused > 200, "{kind}: {refused}");
-            let error = publish(&mut e, refused).unwrap_err();
-            assert!(error.is_at_capacity(), "{kind}: {error}");
-            assert_eq!(e.counters().produce_rejected, 2, "{kind}");
+            assert!(refused > 200, "{}: {refused}", kind.name);
+            kind.is_full(&mut e);
 
             // It comes back and finds everything.
-            for i in 1..refused {
-                assert_eq!(read(&mut e), Some(i.to_le_bytes().to_vec()), "{kind}");
-            }
-            assert_eq!(read(&mut e), None, "{kind}");
-            publish(&mut e, refused).unwrap();
-            assert_eq!(read(&mut e), Some(refused.to_le_bytes().to_vec()), "{kind}");
-            assert_eq!(e.counters().produce_rejected, 2, "{kind}");
+            kind.reads(&mut e, "g", 1..refused);
+            kind.publish(&mut e, refused).unwrap();
+            kind.reads(&mut e, "g", refused..refused + 1);
+            assert_eq!(e.counters().produce_rejected, 2, "{}", kind.name);
         }
+    }
+
+    /// A disk whose space can be taken away, and what opens an engine on it that has small segments.
+    fn limited_disk<F: Filesystem + Clone>(
+        inner: F,
+        config: EngineConfig,
+    ) -> (Disk, impl Fn() -> TestEngine<LimitedFs<F>>) {
+        let (fs, disk) = LimitedFs::new(inner, PLENTY);
+        let config = EngineConfig {
+            log: LogConfig::new(400).unwrap(),
+            ..config
+        };
+        let open =
+            move || Engine::open(fs.clone(), Arc::new(ManualClock::new()), config.clone()).unwrap();
+        (disk, open)
+    }
+
+    /// The free space of a disk that is not full.
+    const PLENTY: u64 = 1 << 20;
+
+    #[test]
+    fn a_full_disk_refuses_messages_and_consumers_go_on() {
+        // The default stream commits several messages at once, and stops when that finds no space.
+        for kind in kinds().into_iter().skip(1) {
+            for can_reserve in [true, false] {
+                let config = EngineConfig {
+                    storage_mode: kind.storage_mode,
+                    ..config(1_000, 5)
+                };
+                let (disk, open) = limited_disk(InMemoryFs::new(), config);
+                disk.set_can_reserve(can_reserve);
+                let mut e = open();
+                (kind.declare)(&mut e).unwrap();
+                kind.publish(&mut e, 0).unwrap();
+
+                disk.set_free(3_000);
+                let refused = (1..100).find(|&i| kind.publish(&mut e, i).is_err());
+                let refused = refused.unwrap();
+                assert!(refused > 20, "{}: {refused}", kind.name);
+                disk.set_free(0);
+                kind.is_full(&mut e);
+                kind.reads(&mut e, "a", 0..refused);
+                kind.is_full(&mut e);
+                drop(e);
+
+                let mut e = open();
+                // The start gives back what an empty partition had reserved.
+                disk.set_free(0);
+                kind.is_full(&mut e);
+                kind.reads(&mut e, "b", 0..refused);
+
+                disk.set_free(PLENTY);
+                for number in refused..refused + 20 {
+                    kind.publish(&mut e, number).unwrap();
+                }
+                kind.reads(&mut e, "b", refused..refused + 20);
+                drop(e);
+                kind.reads(&mut open(), "c", 0..refused + 20);
+            }
+        }
+    }
+
+    /// Others can have the space, so that deleting messages makes no room. It must not cost all of them.
+    #[test]
+    fn a_full_disk_deletes_nothing_even_if_the_oldest_may_go() {
+        let [default, ..] = kinds();
+        let config = EngineConfig {
+            disk_full_policy: DiskFullPolicy::DropOldest,
+            ..config(10, 5)
+        };
+        let (disk, open) = limited_disk(InMemoryFs::new(), config);
+        disk.set_can_reserve(false);
+        let mut e = open();
+        let last = (0..30).find(|&number| {
+            default.publish(&mut e, number).unwrap();
+            e.log.segment_count() == 3 && e.log.active_segment_at_or_over_cap().unwrap()
+        });
+        // The next message needs a new segment.
+        let next = last.unwrap() + 1;
+        disk.set_free(0);
+        default.is_full(&mut e);
+        disk.set_free(PLENTY);
+        default.publish(&mut e, next).unwrap();
+        default.reads(&mut e, "g", 0..next + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_stream_on_a_full_disk_waits_for_space() {
+        for (i, kind) in kinds().into_iter().enumerate().skip(1) {
+            for (free, restart) in [(0, false), (0, true), (1, false), (1, true)] {
+                let config = EngineConfig {
+                    storage_mode: kind.storage_mode,
+                    ..config(10, 5)
+                };
+                // The in-memory filesystem has no empty directories.
+                let dir = tempfile::tempdir().unwrap();
+                let fs = ironbus_storage::fs::StdFs::new(dir.path().to_path_buf());
+                let (disk, open) = limited_disk(fs, config);
+                // A shared log would still have space in its segment.
+                disk.set_can_reserve(false);
+                let mut e = open();
+                disk.set_free(free);
+                for _ in 0..2 {
+                    match (kind.declare)(&mut e) {
+                        Ok(_) => kind.is_full(&mut e),
+                        Err(e) => assert!(e.is_at_capacity(), "{}: {e}", kind.name),
+                    }
+                }
+                if restart {
+                    drop(e);
+                    e = open();
+                    // There was only space for one of its two partitions.
+                    let is_incomplete = i > 2 && free == 1;
+                    assert_eq!(e.unavailable_streams(), usize::from(is_incomplete));
+                    let error = kind.publish(&mut e, 0).unwrap_err().to_string();
+                    let is_told = error.contains("because it lacks a partition");
+                    assert_eq!(is_told, is_incomplete, "{error}");
+                    drop(e);
+                    disk.set_free(PLENTY);
+                    e = open();
+                }
+                disk.set_free(PLENTY);
+                (kind.declare)(&mut e).unwrap();
+                kind.publish(&mut e, 0).unwrap();
+                drop(e);
+                kind.reads(&mut open(), "a", 0..1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dead_letter_waits_for_space_and_nobody_else_does() {
+        // The other kinds have no dead letters.
+        for kind in kinds().into_iter().take(3) {
+            let name = kind.name;
+            let config = EngineConfig {
+                storage_mode: kind.storage_mode,
+                ..config(10, 1)
+            };
+            let (disk, open) = limited_disk(InMemoryFs::new(), config);
+            disk.set_can_reserve(false);
+            let mut e = open();
+            // In the first round, there is no log for dead letters yet.
+            for round in 0..2 {
+                let start = 100 * round;
+                let first = 3 * round;
+                for number in first..first + 3 {
+                    kind.publish(&mut e, u32::try_from(number).unwrap())
+                        .unwrap();
+                }
+                let late = message((kind.poll)(&mut e, "g", start).unwrap());
+                assert_eq!(late.offset.get(), first, "{name}");
+
+                // Its time is over, and it had only one.
+                disk.set_free(0);
+                let error = (kind.poll)(&mut e, "g", start + 30).unwrap_err();
+                assert!(error.is_at_capacity(), "{name}: {error}");
+                for offset in first..first + 3 {
+                    let delivery = message((kind.poll)(&mut e, "g", start + 30).unwrap());
+                    assert_eq!(delivery.offset.get(), offset, "{name}");
+                    if offset > first {
+                        let acked = (kind.ack)(&mut e, "g", &delivery.token);
+                        assert_eq!(acked, AckResult::Acked, "{name}");
+                    }
+                }
+                assert_eq!(e.dlq_records(), round, "{name}");
+
+                disk.set_free(PLENTY);
+                match (kind.poll)(&mut e, "g", start + 60).unwrap() {
+                    Poll::Parked { offset, .. } => assert_eq!(offset.get(), first, "{name}"),
+                    other => panic!("{name}: {other:?}"),
+                }
+                assert_eq!(e.dlq_records(), round + 1, "{name}");
+                let next = (kind.poll)(&mut e, "g", start + 90).unwrap();
+                assert!(matches!(next, Poll::Idle), "{name}: {next:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_transaction_on_a_full_disk_waits_for_space() {
+        fn refused<T: std::fmt::Debug>(result: Result<T, EngineError>) {
+            let error = result.unwrap_err();
+            assert!(error.is_at_capacity(), "{error}");
+        }
+        let (disk, open) = limited_disk(InMemoryFs::new(), config(10, 5));
+        disk.set_can_reserve(false);
+        let half = Append {
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: &7u32.to_le_bytes(),
+        };
+        let mut e = open();
+        // The first time, there is no log for transactions yet.
+        for id in ["commit", "roll back"] {
+            disk.set_free(0);
+            refused(e.txn_prepare(id.as_bytes(), "s", &half, b""));
+            disk.set_free(PLENTY);
+            e.txn_prepare(id.as_bytes(), "s", &half, b"").unwrap();
+        }
+        disk.set_free(0);
+        for _ in 0..2 {
+            refused(e.txn_commit(b"commit"));
+            refused(e.txn_rollback(b"roll back"));
+            assert_eq!(e.txn_prepared_count(), 2);
+        }
+        drop(e);
+
+        let mut e = open();
+        assert_eq!(e.txn_prepared_count(), 2);
+        refused(e.txn_commit(b"commit"));
+        refused(e.txn_rollback(b"roll back"));
+        disk.set_free(PLENTY);
+        assert_eq!(e.txn_commit(b"commit").unwrap(), Offset::ZERO);
+        e.txn_rollback(b"roll back").unwrap();
+        drop(e);
+
+        let mut e = open();
+        assert_eq!(e.txn_prepared_count(), 0);
+        let [_, named, ..] = kinds();
+        named.reads(&mut e, "g", 7..8);
     }
 
     /// Whether a log has one large segment or many small ones, there is always something to delete.

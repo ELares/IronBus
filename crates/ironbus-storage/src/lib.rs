@@ -36,6 +36,7 @@ pub mod io;
 /// distinct from the per-segment `FORMAT_VERSION`. Version 1 is today's layout (root log = default
 /// stream, `dlq/` subdir), and it reserves the `streams/` subtree for per-stream logs (M2-I2).
 pub mod layout;
+pub mod limited;
 pub mod log;
 pub mod loss;
 pub mod naming;

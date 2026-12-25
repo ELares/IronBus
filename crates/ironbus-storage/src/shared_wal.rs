@@ -263,8 +263,8 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         clock: C,
         config: LogConfig,
     ) -> Result<OpenedSharedWal<F, C>, StorageError> {
-        let log_fs = fs.subdir(SHARED_WAL_SUBDIR).map_err(StorageError::Io)?;
-        let shared_fs = fs.subdir(SHARED_WAL_SUBDIR).map_err(StorageError::Io)?;
+        let log_fs = fs.subdir(SHARED_WAL_SUBDIR)?;
+        let shared_fs = fs.subdir(SHARED_WAL_SUBDIR)?;
         // A single damaged record cannot be given up here. Nothing tells which stream it was in, and the later
         // ones of that stream would all get the wrong position.
         let config = LogConfig {
