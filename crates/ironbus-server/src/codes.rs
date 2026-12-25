@@ -168,13 +168,14 @@ impl ErrorCode {
     /// at-capacity [`EngineError::Storage`].
     pub const ERR_AT_CAPACITY: ErrorCode = ErrorCode("ERR_AT_CAPACITY");
 
-    /// A clustered `C2-fsync` produce could not be quorum-committed because the partition's parked-ack
-    /// backlog is at its cap (#864/#883): an unsatisfiable ISR is already withholding the cap's worth of
-    /// acks, so the data plane refused to park another (the honest unavailable-over-unsafe signal) rather
-    /// than grow toward OOM or ack a record durable only on the leader. A genuinely RETRYABLE condition —
-    /// the producer backs off and retries once the ISR recovers. Not an `EngineError` and not an
-    /// `AppendOutcome`: it is the [`AckDisposition::Rejected`](crate::cluster::dataplane::AckDisposition)
-    /// gate outcome, tagged directly at its reply site. The contract's `ERR_NOT_ENOUGH_ISR`.
+    /// A clustered `C2-fsync` produce is not quorum-committed: either enough replicas did not confirm it
+    /// within ten seconds, or the partition's parked-ack backlog is at its cap (#864/#883), because an
+    /// unsatisfiable ISR is already withholding the cap's worth of acks. This is the honest
+    /// unavailable-over-unsafe signal, rather than an ack for a record durable only on the leader. A
+    /// genuinely RETRYABLE condition: the producer backs off and retries once the ISR recovers. The
+    /// message stays in the leader's log and may still be delivered, so a retry can duplicate it unless
+    /// it carries a `msg_id` or a sequence. Not an `EngineError` and not an `AppendOutcome`: it is tagged
+    /// directly at its two reply sites. The contract's `ERR_NOT_ENOUGH_ISR`.
     pub const ERR_NOT_ENOUGH_ISR: ErrorCode = ErrorCode("ERR_NOT_ENOUGH_ISR");
 
     /// The lease generation space is exhausted (unreachable in practice). Maps

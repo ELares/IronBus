@@ -40,9 +40,10 @@ pub enum ServerErrorCode {
     /// `ERR_AT_CAPACITY`: the durable log is at its byte cap (the drop-new shed) — a benign,
     /// retryable backpressure signal, NOT a permanent reject.
     AtCapacity,
-    /// `ERR_NOT_ENOUGH_ISR`: a clustered `C2-fsync` produce could not be quorum-committed because the
-    /// partition's parked-ack backlog is at its cap (not enough in-sync replicas) — a RETRYABLE
-    /// unavailable-over-unsafe signal, NOT a permanent reject: retry once the ISR recovers.
+    /// `ERR_NOT_ENOUGH_ISR`: a clustered `C2-fsync` produce is not quorum-committed, because not enough
+    /// replicas confirmed it in time or because too many others already wait for that. This is a RETRYABLE
+    /// unavailable-over-unsafe signal, NOT a permanent reject: retry once the ISR recovers. The message
+    /// may still be delivered, so a retry can duplicate it unless it carries a `msg_id` or a sequence.
     NotEnoughIsr,
     /// `ERR_STORAGE`: a generic storage fault.
     Storage,

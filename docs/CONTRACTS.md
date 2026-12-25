@@ -1463,6 +1463,7 @@ the `AckStatus` byte, so the frozen wire is byte-for-byte unchanged. A later wir
 | `ERR_INVALID_GROUP_NAME`          | a group name was empty, too long, or non-graphic ASCII | `EngineError::InvalidGroupName` |
 | `ERR_PRODUCER_FENCED`             | a produce presented a STALE producer epoch (a zombie session) | `AppendOutcome::Fenced` |
 | `ERR_AT_CAPACITY`                 | a produce was shed at the durable-log byte cap (drop-new) | at-capacity `EngineError::Storage` |
+| `ERR_NOT_ENOUGH_ISR`              | a clustered `C2-fsync` produce that too few replicas confirmed within ten seconds, or that came while too many others waited for that. Retryable, but the message stays in the leader's log and may still be delivered, so a retry can duplicate it unless it carries a `msg_id` or a sequence | the cluster's ack gate (`release_front` and `AckDisposition::Rejected`) |
 | `ERR_GENERATION_EXHAUSTED`        | the lease generation space is exhausted (unreachable in practice) | `EngineError::GenerationExhausted` |
 | `ERR_MISSING_RECORD`              | an internal invariant broke (a deliverable offset had no record) | `EngineError::MissingRecord` |
 | `ERR_ZERO_MAX_IN_FLIGHT`          | `max_in_flight` was zero, rejected at open | `EngineError::ZeroMaxInFlight` |

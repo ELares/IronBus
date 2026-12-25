@@ -13,7 +13,9 @@ var ErrClosed = errors.New("ironbus: client is closed")
 // these, or empty for an uncoded (legacy-shape) rejection or a token this SDK
 // build predates.
 const (
-	ErrCodeAtCapacity              = "ERR_AT_CAPACITY"
+	ErrCodeAtCapacity = "ERR_AT_CAPACITY"
+	// ErrCodeNotEnoughISR: a cluster did not get the message onto enough
+	// replicas in time. Retry, but the message may still be delivered.
 	ErrCodeNotEnoughISR            = "ERR_NOT_ENOUGH_ISR"
 	ErrCodeStorage                 = "ERR_STORAGE"
 	ErrCodeProducerFenced          = "ERR_PRODUCER_FENCED"
