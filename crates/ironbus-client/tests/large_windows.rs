@@ -23,20 +23,28 @@ const MORE_THAN_THE_BUFFERS: usize = 16 << 20;
 
 type Script = Box<dyn FnOnce(Peer) + Send>;
 
-fn over_tcp(script: Script) -> Client {
-    Client::connect_with(broker(script), &config()).unwrap()
+/// Connects to a broker with this script, with the default write timeout of these tests or another one.
+type Connect = fn(Script, Option<Duration>) -> Client;
+
+fn over_tcp(script: Script, write_timeout: Option<Duration>) -> Client {
+    let config = ClientConfig {
+        write_timeout: write_timeout.or(config().write_timeout),
+        ..config()
+    };
+    Client::connect_with(broker(script), &config).unwrap()
 }
 
 #[cfg(feature = "tls")]
-fn over_tls(script: Script) -> Client {
+fn over_tls(script: Script, write_timeout: Option<Duration>) -> Client {
     let config = ClientConfig {
+        write_timeout: write_timeout.or(config().write_timeout),
         tls: Some(scripted::tls()),
         ..config()
     };
     Client::connect_with(scripted::tls_broker(script), &config).unwrap()
 }
 
-const TRANSPORTS: &[fn(Script) -> Client] = &[
+const TRANSPORTS: &[Connect] = &[
     over_tcp,
     #[cfg(feature = "tls")]
     over_tls,
@@ -118,7 +126,7 @@ fn a_produce_window_may_be_larger_than_the_buffers() {
     let payloads: Vec<_> = (0..MESSAGES).map(payload).collect();
     let window: Vec<_> = payloads.iter().map(|payload| message(payload)).collect();
     for connect in TRANSPORTS {
-        let mut client = connect(refuse_unread(MESSAGES, is_the_nth_message));
+        let mut client = connect(refuse_unread(MESSAGES, is_the_nth_message), None);
         let result = client.produce_window(&window);
         assert_refused_and_in_step(result, &mut client);
     }
@@ -127,7 +135,7 @@ fn a_produce_window_may_be_larger_than_the_buffers() {
 #[test]
 fn a_pipelined_producer_may_buffer_more_than_the_buffers_hold() {
     for connect in TRANSPORTS {
-        let mut client = connect(refuse_unread(MESSAGES, is_the_nth_message));
+        let mut client = connect(refuse_unread(MESSAGES, is_the_nth_message), None);
         let mut producer = client.pipelined_producer_with_window(MESSAGES + 1);
         for nth in 0..MESSAGES {
             producer.produce(&message(&payload(nth))).unwrap();
@@ -142,11 +150,12 @@ fn a_batch_of_acks_may_be_larger_than_the_buffers() {
     let count = MORE_THAN_THE_BUFFERS / 32;
     let acks: Vec<_> = (0..count as u64).map(|offset| (offset, 7)).collect();
     for connect in TRANSPORTS {
-        let mut client = connect(refuse_unread(count, |nth, ty, body| {
+        let script = refuse_unread(count, |nth, ty, body| {
             assert_eq!(ty, FrameType::Ack);
             let ack = decode_ack(body).unwrap();
             assert_eq!((ack.offset, ack.generation), (nth as u64, 7));
-        }));
+        });
+        let mut client = connect(script, None);
         let result = client.ack_many(&acks);
         assert_refused_and_in_step(result, &mut client);
     }
@@ -159,7 +168,7 @@ fn the_answers_to_many_transaction_checks_may_be_larger_than_the_buffers() {
     const CHECKS: usize = 1024;
     let id = |nth: usize| format!("{nth:0>256}").into_bytes();
     for connect in TRANSPORTS {
-        let mut client = connect(Box::new(move |mut peer| {
+        let script: Script = Box::new(move |mut peer| {
             assert_eq!(peer.recv().unwrap().0, FrameType::Ping);
             let mut frames = vec![pong()];
             for nth in 0..CHECKS {
@@ -176,7 +185,8 @@ fn the_answers_to_many_transaction_checks_may_be_larger_than_the_buffers() {
                 assert_eq!(decode_txn_check_result(&body).unwrap().txn_id, id(nth));
             }
             peer.serve(|_, _| vec![pong()]);
-        }));
+        });
+        let mut client = connect(script, None);
         let answered = client
             .run_transaction_listener(|_| TxnDecision::Commit, Duration::from_secs(3))
             .unwrap();
@@ -185,9 +195,36 @@ fn the_answers_to_many_transaction_checks_may_be_larger_than_the_buffers() {
     }
 }
 
+/// The write timeout is for a connection on which nothing moves. Here a single reply takes longer than that
+/// to arrive, and the broker reads nothing meanwhile.
+#[test]
+fn a_slow_reply_is_not_taken_for_a_stuck_connection() {
+    let limit = Duration::from_secs(2);
+    let script = move || -> Script {
+        Box::new(move |mut peer| {
+            peer.trickle(&(FrameType::Err, b"0 ".repeat(1000)), limit * 3 / 2);
+            peer.send(&vec![(FrameType::Err, b"later".to_vec()); MESSAGES - 1]);
+            for nth in 0..MESSAGES {
+                let (ty, body) = peer.recv().expect("the client hung up");
+                is_the_nth_message(nth, ty, &body);
+            }
+            peer.serve(|_, _| vec![pong()]);
+        })
+    };
+    let payloads: Vec<_> = (0..MESSAGES).map(payload).collect();
+    let window: Vec<_> = payloads.iter().map(|payload| message(payload)).collect();
+    for connect in TRANSPORTS {
+        let mut client = connect(script(), Some(limit));
+        let result = client.produce_window(&window);
+        assert_refused_and_in_step(result, &mut client);
+    }
+}
+
 #[test]
 fn a_broker_that_neither_reads_nor_answers_times_out() {
+    // Windows takes a window of any size at once, so there the call goes on to wait for the replies.
     let config = ClientConfig {
+        read_timeout: Some(Duration::from_secs(5)),
         write_timeout: Some(Duration::from_millis(200)),
         ..config()
     };

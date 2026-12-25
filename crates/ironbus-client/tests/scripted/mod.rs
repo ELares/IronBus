@@ -45,6 +45,19 @@ impl Peer {
         }
     }
 
+    /// Sends one frame in many small pieces, for about as long as `time`.
+    pub fn trickle(&mut self, frame: &(FrameType, Vec<u8>), time: Duration) {
+        let mut wire = Vec::new();
+        encode_frame(frame.0, &frame.1, &mut wire).unwrap();
+        for piece in wire.chunks(wire.len().div_ceil(32)) {
+            std::thread::sleep(time / 32);
+            let _ = self
+                .transport
+                .write_all(piece)
+                .and_then(|()| self.transport.flush());
+        }
+    }
+
     /// Sends the frames in ONE write, as the broker flushes everything a request produced.
     pub fn send(&mut self, frames: &[(FrameType, Vec<u8>)]) {
         let mut wire = Vec::new();

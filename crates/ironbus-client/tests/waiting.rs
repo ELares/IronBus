@@ -11,6 +11,7 @@ use ironbus_proto::message::{
 };
 use scripted::{broker, pong};
 use std::net::SocketAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -136,14 +137,57 @@ fn a_produce_stream_waits_for_a_slow_source() {
 
 #[test]
 fn a_produce_stream_still_times_out_when_the_broker_goes_silent() {
-    let addr = broker(|peer| {
-        let mut acks = vec![vec![pub_ack(0)]];
-        peer.serve(|_, _| acks.pop().unwrap_or_default());
-    });
-    let mut client = connect_impatient(addr);
+    let mut client = connect_impatient(answers_once());
     let started = Instant::now();
     let result = client.produce_stream([message(b"answered"), message(b"not")], 1);
     assert!(matches!(result, Err(ClientError::Io(_))), "{result:?}");
     assert!(started.elapsed() < 20 * IMPATIENT);
     assert!(client.is_closed());
+}
+
+/// The broker answers the first message, and then keeps the connection open without a word.
+fn answers_once() -> SocketAddr {
+    broker(|peer| {
+        let mut acks = vec![vec![pub_ack(0)]];
+        peer.serve(|_, _| acks.pop().unwrap_or_default());
+    })
+}
+
+#[test]
+fn a_panic_in_the_callers_messages_ends_a_produce_stream() {
+    let mut client = connect_impatient(answers_once());
+    let (done, outcome) = mpsc::channel();
+    std::thread::spawn(move || {
+        let source = (0..2).map(|nth| {
+            assert_eq!(nth, 0, "this panic belongs to the test");
+            message(b"m")
+        });
+        let stream = AssertUnwindSafe(|| client.produce_stream(source, 1));
+        let panicked = catch_unwind(stream).is_err();
+        let _ = done.send((panicked, client.is_closed()));
+    });
+    let outcome = outcome.recv_timeout(Duration::from_secs(60));
+    assert_eq!(outcome.expect("the call hangs"), (true, true));
+}
+
+#[test]
+fn a_produce_stream_takes_no_reply_that_it_did_not_ask_for() {
+    // Two replies to one message, and a `Pong` in place of the reply to a message.
+    let too_many = || vec![pub_ack(0), pub_ack(1)];
+    let wrong = || vec![pong()];
+    for replies in [too_many, wrong] {
+        let addr = broker(move |peer| peer.serve(|_, _| replies()));
+        let mut client = connect_impatient(addr);
+        let source = (0..3).map(|_| {
+            // Time for all replies to the message before.
+            std::thread::sleep(IMPATIENT / 5);
+            message(b"m")
+        });
+        let result = client.produce_stream(source, 1);
+        assert!(
+            matches!(result, Err(ClientError::BadResponse(_))),
+            "{result:?}"
+        );
+        assert!(client.is_closed());
+    }
 }
