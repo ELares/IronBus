@@ -6520,19 +6520,23 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// since its last checkpoint (and skips the in-memory-only named groups whose durable per-group
     /// state is #60). Unlike [`Engine::maybe_checkpoint_group`] this is not interval-gated: it is the
     /// final flush a SIGTERM/SIGINT handler triggers, where a few extra checkpoint writes are cheap
-    /// against the cost of redelivering already-acked messages. On the first per-group write error it
-    /// stops and propagates, so a disk failure is surfaced rather than swallowed.
+    /// against the cost of redelivering already-acked messages.
     ///
     /// It is also the graceful-shutdown flush point for the resilience COUNTERS (#98): the final
     /// counters snapshot is written here AFTER every cursor is flushed, so a restart after a clean
-    /// stop shows the final counts, not a stale cadence snapshot. The counters flush is explicit
-    /// (its error is surfaced) but runs LAST, so a counters disk failure never prevents the
-    /// correctness-critical cursor flush from completing first.
+    /// stop shows the final counts, not a stale cadence snapshot.
+    ///
+    /// A step that fails does not keep the others from being done.
     ///
     /// # Errors
-    /// Propagates the first storage error from writing a group's checkpoint, or from the final
-    /// counters snapshot.
+    /// The first storage error of any step.
     pub fn checkpoint_all_groups(&mut self) -> Result<(), EngineError> {
+        let mut first_error = None;
+        let mut done = |step: Result<(), EngineError>| {
+            if let Err(e) = step {
+                first_error.get_or_insert(e);
+            }
+        };
         // The CLEAN-SHUTDOWN durability barrier (#341, #379): force a real covering `fdatasync`
         // FIRST, so a relaxed level (`interval`/`async`/`none`) makes every acked-but-unsynced record
         // durable before the graceful stop completes. This is what bounds the relaxed levels' loss to
@@ -6540,12 +6544,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // cut exposes the open window. Under the default `sync` level there is never an unsynced tail,
         // so this is a cheap no-op fsync. It runs before the cursor checkpoints so the durable log
         // head the checkpoints clamp against is already advanced.
-        self.force_sync()?;
+        done(self.force_sync());
         // Snapshot the names first so the checkpoint calls (which take `&mut self`) do not borrow
         // the live `groups` map across the loop.
         let names: Vec<String> = self.groups.keys().cloned().collect();
         for name in names {
-            self.checkpoint_group(&name)?;
+            done(self.checkpoint_group(&name));
         }
         // Flush every NAMED stream's per-group consumer cursor (#681), the per-stream twin of the
         // default-stream loop above: a clean operator shutdown persists every named-stream consumer's
@@ -6560,7 +6564,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
         }
         for (id, group) in stream_groups {
-            self.checkpoint_named_group(&id, &group)?;
+            done(self.checkpoint_named_group(&id, &group));
         }
         // Flush every PARTITION's per-group consumer cursor (#693), the per-partition twin of the
         // named-stream loop above: a clean shutdown persists each partition-addressed consumer's
@@ -6575,17 +6579,18 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
         }
         for (id, partition, group) in partition_groups {
-            self.checkpoint_partition_group(&id, PartitionIndex::new(partition), &group)?;
+            let partition = PartitionIndex::new(partition);
+            done(self.checkpoint_partition_group(&id, partition, &group));
         }
         // Flush the idempotent-producer SEQUENCE high-waters (V2-M8) on the clean-shutdown barrier too,
         // AFTER the cursors are flushed (so the durable head the high-waters clamp against is advanced)
         // and BEFORE the observability-only counters. CORRECTNESS state: a restart after a clean stop
         // resumes dedup exactly where it left off. A no-op when no producer has ever sequenced.
-        self.checkpoint_producer_seq()?;
-        // Flush the resilience counters LAST, so the cursor flushes (correctness) always complete
-        // first. A restart after this clean stop resumes the final counts (#98).
-        self.checkpoint_counters()?;
-        Ok(())
+        done(self.checkpoint_producer_seq());
+        // Flush the resilience counters LAST. A restart after this clean stop resumes the final
+        // counts (#98).
+        done(self.checkpoint_counters());
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Writes a named work-group's cursor snapshot to its `cursor-<hex>.ckpt`, creating the file
@@ -17874,6 +17879,69 @@ mod tests {
             Offset::new(2),
             "checkpoint_all_groups flushed the named group's cursor too"
         );
+    }
+
+    #[test]
+    fn a_shutdown_saves_every_position_it_can_whichever_step_fails() {
+        // Every group has confirmed one of two messages.
+        let consumed = || {
+            let (mut e, faults, _clock) = open_faulty(config(10, 5));
+            e.declare_partitioned_stream("parts", 2).unwrap();
+            for _ in 0..2 {
+                for stream in ["", "orders", "parts"] {
+                    publish_to(&mut e, stream, b"key");
+                }
+            }
+            let mut partition = 0;
+            for (group, default_group) in [("a", ""), ("b", "b")] {
+                let d = message(e.poll_in(default_group, 0).unwrap());
+                assert_eq!(e.ack_in(default_group, &d.token), AckResult::Acked);
+
+                let d = message(e.poll_in_stream("orders", group, 0).unwrap());
+                let acked = e.ack_in_stream("orders", group, &d.token);
+                assert_eq!(acked, AckResult::Acked);
+
+                let polled = |p| match e.poll_partition("parts", p, group, 0).unwrap() {
+                    Poll::Message(d) => Some((p, d)),
+                    _ => None,
+                };
+                let (p, d) = (0..2).find_map(polled).unwrap();
+                let acked = e.ack_partition("parts", p, group, &d.token);
+                assert_eq!(acked, AckResult::Acked);
+                partition = p;
+            }
+            (e, faults, partition)
+        };
+        // How many of the six positions a restart does not find, or seven with the counters.
+        let lost = |e: FaultyEngine, partition| {
+            let produced = e.counters().produced;
+            let fs = e.into_filesystem().into_inner();
+            let e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
+            let positions = [("a", ""), ("b", "b")].into_iter();
+            let positions = positions.flat_map(|(group, default_group)| {
+                [
+                    e.committed_offset_in(default_group),
+                    e.committed_offset_in_stream("orders", group),
+                    e.committed_offset_in_partition("parts", partition, group),
+                ]
+            });
+            positions.filter(|p| *p != Offset::new(1)).count()
+                + usize::from(e.counters().produced != produced)
+        };
+
+        let (mut e, faults, partition) = consumed();
+        let before = faults.change_count();
+        e.checkpoint_all_groups().unwrap();
+        let steps = faults.change_count() - before;
+        assert_eq!(lost(e, partition), 0);
+
+        for step in 1..=steps {
+            let (mut e, faults, partition) = consumed();
+            faults.fail_change_on(step);
+            assert!(e.checkpoint_all_groups().is_err(), "step {step}");
+            assert!(!faults.is_failure_pending(), "step {step}");
+            assert!(lost(e, partition) <= 1, "step {step}");
+        }
     }
 
     #[test]
