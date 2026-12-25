@@ -445,8 +445,8 @@ named streams. A consumer that still needed them is told how many it has missed.
 `--max-streams` limits how many named streams there can be; each partition or priority lane
 counts as one. `--max-open-streams` limits how many streams without partitions are open at the
 same time. When another one is needed, the stream that was not used for the longest time is
-closed, and it is opened again when somebody uses it. Retention does not delete anything from a
-stream while it is closed.
+closed, and it is opened again when somebody uses it. Its consumers do not notice that. Retention
+does not delete anything from a stream while it is closed.
 
 #### Open files
 
