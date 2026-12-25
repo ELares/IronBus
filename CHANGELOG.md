@@ -77,6 +77,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 - The mTLS client-certificate verifier uses the broker's own crypto provider instead of the process-wide default (refs #766).
 - `verify`, `group ls` and `group info` report a consumer position that is damaged, with exit code 3. `verify` used to leave that group out and say that all was well, although the broker gives such a group all messages again. The `--json` objects of `verify` and `group ls` have a new list for this, `unreadable_cursors` and `unreadable` (#1206).
 - Releases wait for CI. A rolling release was published for every push to main, including commits that did not build or whose tests failed; it is now published once CI has passed. A tagged release checks the same first (refs #128).
+- A release no longer fails now and then because GitHub's list of runs does not show yet that CI has passed (refs #128).
 
 ### Security
 
