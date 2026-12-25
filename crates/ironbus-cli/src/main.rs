@@ -4138,7 +4138,42 @@ fn parse_serve_flags_with_env_and_reader(
                 .to_string(),
         );
     }
+    let links_warning = unfinished_links_warning(&parsed);
+    parsed.config_warnings.extend(links_warning);
     Ok(parsed)
+}
+
+/// What clients should not expect yet of the configured links to other clusters: mirrors, leaf nodes and
+/// federation copy messages, but the logs with these copies are not connected to the streams of the broker.
+fn unfinished_links_warning(parsed: &ParsedServe) -> Option<String> {
+    let bridges = &parsed.leaf.bridges;
+    let copies = !parsed.geo.is_empty()
+        || !parsed.federation.mirrored_streams().is_empty()
+        || bridges.iter().any(|b| b.mirror_local_stream.is_some())
+        || parsed.leaf_hub_serve.is_some();
+    let forwards = bridges.iter().any(|b| b.forward_local_stream.is_some());
+    let serves = !parsed.federation.served_streams().is_empty();
+    let gaps: Vec<&str> = [
+        (
+            copies,
+            "clients cannot read what this broker copies or receives from others",
+        ),
+        (
+            forwards,
+            "`--leaf-forward` does not send what clients publish",
+        ),
+        (
+            serves,
+            "`--federate` serves the default stream, whatever the name",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(applies, gap)| applies.then_some(gap))
+    .collect();
+    (!gaps.is_empty()).then(|| {
+        let gaps = gaps.join("; ");
+        format!("links between clusters are not finished: {gaps} (issue 1075)")
+    })
 }
 
 /// Builds the IO-free [`ironbus_core::config::ResolvedConfig`] view from the assembled
@@ -15931,6 +15966,46 @@ mod tests {
             "expected the coupled-set warning, got {:?}",
             parsed.config_warnings
         );
+    }
+
+    #[test]
+    fn every_link_between_clusters_draws_a_warning() {
+        let warning = |flags: &[&str]| {
+            let parsed = parse_serve_flags(&serve_args(flags)).unwrap();
+            let mut warnings = parsed.config_warnings.into_iter();
+            warnings.find(|w| w.contains("links between clusters are not finished"))
+        };
+        assert_eq!(warning(&[]), None);
+
+        let hub = "--leaf-hub";
+        let peer = [
+            "--gateway-domain",
+            "here",
+            "--gateway",
+            "east=10.0.0.2:7600",
+        ];
+        let unread: [&[&str]; 5] = [
+            &["--mirror", "copy=10.0.0.1:7500/orders"],
+            &["--source", "all=10.0.0.1:7500/a,10.0.0.2:7500/b"],
+            &[hub, "10.0.0.1:7500", "--leaf-mirror", "copy=orders"],
+            &["--leaf-hub-serve", "inbox"],
+            &[&peer[..], &["--federate", "copy=@east/orders"]].concat(),
+        ];
+        for flags in unread {
+            let warning = warning(flags).unwrap();
+            assert!(warning.contains("clients cannot read"), "{warning}");
+            assert!(!warning.contains(';'), "{warning}");
+        }
+
+        let forward = warning(&[hub, "10.0.0.1:7500", "--leaf-forward", "up=inbox"]).unwrap();
+        assert!(
+            forward.contains("does not send what clients publish"),
+            "{forward}"
+        );
+        let served = [&peer[..], &["--federate", "orders=@here/orders"]].concat();
+        let served = warning(&served).unwrap();
+        assert!(served.contains("serves the default stream"), "{served}");
+        assert!(!served.contains("clients cannot read"), "{served}");
     }
 
     #[test]
