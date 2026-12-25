@@ -90,6 +90,8 @@ themselves.
   valid at the previous version (the batch simply re-materializes on resume); a crash *after* it has
   already advanced the watermark, so the broker cursor (committed last) redelivering that batch is
   dropped by the dedup filter. Either way, no duplicate and no dropped row.
+* Messages that are damaged on the broker's disk are lost. The broker reports them, and the sink says how
+  many are missing, goes on behind them, and counts them in its summary.
 * The broker consumer-group cursor is advanced after each commit so retention can progress, but it is
   only advisory — the table watermark is authoritative.
 

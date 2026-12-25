@@ -1049,7 +1049,7 @@ pub fn decode_truncated(body: &[u8]) -> Result<TruncatedBody, BodyError> {
 
 /// The reason a span of offsets is permanently absent from the DELIVER stream, carried in the
 /// one-byte `reason` field of a [`GapMarkerBody`] (#346). The values are append-only and map onto
-/// the recovery-side cause: a retention/trim reap, or a future key-compaction skip (#337). An
+/// the recovery-side cause: a retention/trim reap, a key-compaction skip (#337), or damage. An
 /// unknown value a future server might send is tolerated by the client as "absent for an
 /// unspecified reason" rather than rejected, so the reason field can grow without a new frame.
 pub mod gap_reason {
@@ -1059,9 +1059,7 @@ pub mod gap_reason {
     /// signals; a gap-marker-capable consumer receives this richer marker instead.
     pub const TRIMMED: u8 = 1;
     /// The span was removed by key-compaction: a later record for the same key superseded the
-    /// offsets in the hole, so they are permanently absent mid-stream (#337). Reserved for the
-    /// compaction work; no path emits it yet, but the wire reason is pinned so compaction is purely
-    /// additive when it lands.
+    /// offsets in the hole, so they are permanently absent mid-stream (#337).
     pub const COMPACTED: u8 = 2;
     /// The span was SKIPPED by a per-subject FILTERED consumer (#594, V2-M2): the offsets in the
     /// hole carried a stored subject that did NOT match the work-group's subject filter (or carried
@@ -1071,6 +1069,10 @@ pub mod gap_reason {
     /// restart. Unlike `COMPACTED` (a physically-absent offset run), a filtered hole's offsets are
     /// still present in the log and delivered to an UNFILTERED group; the absence is per-filter.
     pub const FILTERED: u8 = 3;
+    /// The messages in the span are damaged on the broker's disk: their records fail their checksums, so
+    /// nobody can receive them any more. This is message loss. `bytes_skipped` is the space they take up
+    /// in the log, or `0` if that is not known.
+    pub const DAMAGED: u8 = 4;
 }
 
 /// A consumer-visible gap marker (the `GapMarker` frame body, #346, refs #59, #9): the broker tells
@@ -1096,8 +1098,8 @@ pub struct GapMarkerBody {
     /// cause is byte-untracked (a plain retention/trim reap reports the record-count span via
     /// `to - from`, not a byte total).
     pub bytes_skipped: u64,
-    /// Why the span is absent (a [`gap_reason`] value: trimmed / compacted). An unknown value is
-    /// tolerated by a reader as "absent for an unspecified reason", never an error.
+    /// Why the span is absent (a [`gap_reason`] value: trimmed / compacted / filtered / damaged). An
+    /// unknown value is tolerated by a reader as "absent for an unspecified reason", never an error.
     pub reason: u8,
 }
 

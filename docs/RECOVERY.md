@@ -358,6 +358,51 @@ intended path, and the fail-closed behavior is pinned by
 
 ---
 
+### 3.5 Damage found while the broker runs (#1074)
+
+Sections 1 to 3.4 are about the start of the broker. A record can also go bad
+later, for example on worn flash. The broker notices when it reads the record,
+because every read verifies the checksums.
+
+A read returns the intact messages before the damage and stops there. The next
+read starts at the damage, and finds out how far it reaches:
+
+- If only the body of a record is damaged, its header still says where the next
+  record starts.
+- If the header is damaged too, the broker comes from the other end. Every record
+  ends with its own length, so the segment can be walked backwards from any place
+  where a record is known to start or the last one to end.
+
+Neither way searches for a record magic (section 5). If the headers of two records
+are lost, nothing tells where the records between them start, so these count as
+damaged too. The seek index keeps such stretches short: it holds a known place
+every 4 KiB, if it was built before the damage happened. The damage never reaches
+beyond its segment. See `crates/ironbus-storage/src/damage.rs`.
+
+A compacted segment (section 6) is the exception. If it is read for the first
+time after it was damaged, all of it counts as damaged.
+
+What happens then:
+
+- The broker logs `found damaged records`, with the segment, the offsets and the
+  position in the file ([METRICS.md](METRICS.md#logs)).
+- A consumer group is moved past the damaged messages, and only those. Its consumer
+  is told, with a `GapMarker` (reason `DAMAGED`) or a `Truncated`. A streaming
+  fetch that starts at the damage gets the same notice first, then the messages
+  behind it.
+- `ironbus_damage_skips_total` and `ironbus_damage_skipped_records_total` count it.
+
+A disk error, a file that has become shorter and a record that cannot be decrypted
+are not taken for damage, because they may pass or may be the fault of a wrong key.
+The fetch fails, the broker logs `reading messages failed`, nothing is skipped, and
+the next fetch tries again.
+
+The files are not changed. When the broker starts again, sections 1 to 3.4 apply:
+damage in a finished segment keeps it from starting (row 18), and damage in the
+active segment ends that segment there.
+
+---
+
 ## 4. Recovery modes (#58): v1 ships exactly one
 
 IronBus v1 ships ONE hardcoded, safe recovery behavior. There is no recovery-mode

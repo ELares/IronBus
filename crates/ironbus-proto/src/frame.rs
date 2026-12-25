@@ -109,8 +109,7 @@ pub enum FrameType {
     /// double-signal), and an old consumer that never advertised it keeps receiving the legacy
     /// `Truncated` and is never sent this NEW append-only tag. Body: the gap's `from`/`to` (exclusive)
     /// offsets and `bytes_skipped` as little-endian `u64`s, then a one-byte `reason` (trimmed /
-    /// compacted), sourced from the already-frozen `loss-report.v1` skip record. The `Deliver` (tag
-    /// 13) body is UNCHANGED.
+    /// compacted / filtered / damaged). The `Deliver` (tag 13) body is UNCHANGED.
     GapMarker,
     /// Server->producer confirmation that an ack-level-2 (server+client-ack) publish has reached its
     /// terminal produce outcome (#494, part of #499): the producer's confirmation completes only once
@@ -148,10 +147,12 @@ pub enum FrameType {
     /// work-queue Tier-W batch pull): where `Fetch` runs the per-record lease/cursor poll, this serves
     /// a contiguous read off the durable prefix and leaves all offset bookkeeping to the consumer,
     /// which removes exactly the per-record lease + generation + cursor cost that makes single-consumer
-    /// durable consume lose to NATS. The RESPONSE reuses the existing delivery frames verbatim — a run
-    /// of [`FrameType::Deliver`] (with any interleaved [`FrameType::Truncated`] /
-    /// [`FrameType::GapMarker`] advisory), terminated by exactly one [`FrameType::FlowEnd`] carrying
-    /// the delivered count — so no new response frame is introduced. It is a NEW append-only request
+    /// durable consume lose to NATS. The RESPONSE reuses the existing delivery frames verbatim: a run
+    /// of [`FrameType::Deliver`] (or [`FrameType::DeliverBatch`]), terminated by exactly one
+    /// [`FrameType::FlowEnd`] carrying the delivered count, so no new response frame is introduced. If the
+    /// records at `start_offset` are damaged, one [`FrameType::GapMarker`] or [`FrameType::Truncated`]
+    /// comes first and the run starts behind them (#1074). Records that compaction removed are left out
+    /// without an advisory. It is a NEW append-only request
     /// tag: an old client never sends it and the existing `Fetch` (tag 23) and `Flow` (tag 10) wires
     /// are byte-for-byte unchanged. Body: a [`crate::message::StreamFetchBody`] (`start_offset: u64`,
     /// `max_records: u32`, `max_bytes: u64`), versioned and forward-compatible.

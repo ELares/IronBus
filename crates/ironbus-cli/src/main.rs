@@ -12691,6 +12691,7 @@ fn map_offline_err(data_dir: &Path, e: &StorageError) -> CliError {
         }
         StorageError::Io(io) => CliError::Internal(format!("reading {at}: {io}")),
         StorageError::Record(_)
+        | StorageError::Damaged(_)
         | StorageError::Segment(_)
         | StorageError::FooterSegmentMismatch { .. }
         | StorageError::UnsealedPredecessor { .. }

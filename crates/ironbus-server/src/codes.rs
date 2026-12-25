@@ -75,6 +75,11 @@ impl ErrorCode {
     #[allow(non_upper_case_globals)]
     pub const OFFSET_COMPACTED: ErrorCode = ErrorCode("OFFSET_COMPACTED");
 
+    /// The next messages are DAMAGED on the broker's disk (#1074): the engine moved the cursor past them
+    /// and surfaced it ONCE (the `Poll::Damaged` advisory). Not an `EngineError`, but a loss.
+    #[allow(non_upper_case_globals)]
+    pub const OFFSET_DAMAGED: ErrorCode = ErrorCode("OFFSET_DAMAGED");
+
     // ----- rejection codes (one per EngineError, plus the fenced-ack / producer-fence outcomes) -----
 
     /// A cumulative ack was refused because the group is a COMPETING (or `key_shared`, or unknown,
@@ -369,6 +374,7 @@ mod tests {
         assert_eq!(ErrorCode::ERR_NOT_ENOUGH_ISR.as_str(), "ERR_NOT_ENOUGH_ISR");
         assert_eq!(ErrorCode::OFFSET_TRIMMED.as_str(), "OFFSET_TRIMMED");
         assert_eq!(ErrorCode::OFFSET_COMPACTED.as_str(), "OFFSET_COMPACTED");
+        assert_eq!(ErrorCode::OFFSET_DAMAGED.as_str(), "OFFSET_DAMAGED");
         assert_eq!(
             ErrorCode::ERR_PRODUCER_FENCED.as_str(),
             "ERR_PRODUCER_FENCED"

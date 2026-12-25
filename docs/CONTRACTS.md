@@ -671,7 +671,7 @@ numbers, planes, and purposes:
 |-----|-----------|-------------------|---------|
 | 22  | `ProduceConfirm` | server to client | Level-2 consumed-confirmation for an opted-in produce: `offset` (8B LE) + one-byte status (0 consumed, 1 timed-out, 2 dead-lettered) (#494, #497) |
 | 23  | `Fetch` | client to server | batched work-group pull; answered with the existing `Deliver`/advisory frames terminated by one `FlowEnd` (#464) |
-| 24  | `StreamFetch` | client to server | Tier-S window fetch: `start_offset` + caps, plus the ADDITIVE optional `start_time_ms`/`end_time_ms` seek-by-time block appended inside `field_len` only when a time bound is present, so an offset-only fetch is byte-identical (#543, #772) |
+| 24  | `StreamFetch` | client to server | Tier-S window fetch: `start_offset` + caps, plus the ADDITIVE optional `start_time_ms`/`end_time_ms` seek-by-time block appended inside `field_len` only when a time bound is present, so an offset-only fetch is byte-identical (#543, #772). The reply starts with one `GapMarker` or `Truncated` if the messages at `start_offset` are damaged (#1074), and ends before damage that comes later, so the next fetch starts with it. Records that compaction removed are left out without one: the offsets jump |
 | 25  | `StreamCommit` | client to server | Tier-S cumulative cursor commit for a streaming group (#550) |
 | 26  | `DeliverBatch` | server to client | one contiguous Tier-S run as raw on-disk frame bytes; capability-gated (an old client always gets per-record `Deliver`s) (#541) |
 | 27  | `Raft` | peer only | embedded metadata-Raft message envelope; a client never sends or receives it (#578) |
@@ -882,7 +882,7 @@ Trailing bytes are rejected.
 
 | field               | type | width | notes |
 |---------------------|------|-------|-------|
-| `earliest_retained` | u64  | 8     | the new earliest-retained log offset the cursor was reset to |
+| `earliest_retained` | u64  | 8     | the offset where delivery resumes: the earliest retained one, or the first one behind messages that are damaged on the broker's disk (#1074) |
 | `skipped`           | u64  | 8     | how many records the consumer skipped (`earliest_retained - old_cursor`) |
 
 Trailing bytes are rejected.
@@ -894,15 +894,14 @@ offset span `[from, to)` is PERMANENTLY ABSENT (skipped) from the DELIVER stream
 contiguity learns the offset jump is a bounded, REPORTED gap rather than message loss. Emitted just
 BEFORE the next delivery across the gap, exactly once per gap, and ONLY to a consumer that negotiated
 gap-marker support (the `Connect` capability bit below); such a consumer receives this INSTEAD of a
-`Truncated` advisory (no double-signal). `bytes_skipped` and `reason` are sourced from the
-already-frozen `loss-report.v1` skip record.
+`Truncated` advisory (no double-signal).
 
 | field           | type | width | notes |
 |-----------------|------|-------|-------|
 | `from`          | u64  | 8     | the first absent offset (inclusive): where the hole begins (the last delivered offset plus one) |
 | `to`            | u64  | 8     | the first present offset after the hole (exclusive): delivery resumes here, and the next record (if any) carries this offset |
-| `bytes_skipped` | u64  | 8     | the reported bytes lost in the hole (from `loss-report.v1`); `0` when the cause is byte-untracked (a plain retention/trim reap, whose span is the record count `to - from`) |
-| `reason`        | u8   | 1     | why the span is absent: `1` = `gap_reason::TRIMMED` (a retention / disk-full drop-oldest reap), `2` = `gap_reason::COMPACTED` (#337 key-compaction; EMITTED since #411 when a gap-marker-capable consumer reads across a mid-stream compacted hole), `3` = `gap_reason::FILTERED` (#594 per-subject filtered consumer; the offsets in `[from, to)` did not match the group's subject filter, or carried no stored subject — a per-filter absence, the offsets are still present for an unfiltered group). An unknown future value is TOLERATED by a reader (decoded verbatim, never an error), so the reason field grows without a new frame |
+| `bytes_skipped` | u64  | 8     | the bytes that the skipped records take up on the broker's disk, for `reason` `4`; `0` when they are not known, as for every other reason (the span is then the record count `to - from`) |
+| `reason`        | u8   | 1     | why the span is absent: `1` = `gap_reason::TRIMMED` (a retention / disk-full drop-oldest reap), `2` = `gap_reason::COMPACTED` (#337 key-compaction; EMITTED since #411 when a gap-marker-capable consumer reads across a mid-stream compacted hole), `3` = `gap_reason::FILTERED` (#594 per-subject filtered consumer; the offsets in `[from, to)` did not match the group's subject filter, or carried no stored subject; a per-filter absence, the offsets are still present for an unfiltered group), `4` = `gap_reason::DAMAGED` (#1074; the records are damaged on the broker's disk, so the messages are lost). An unknown future value is TOLERATED by a reader (decoded verbatim, never an error), so the reason field grows without a new frame |
 
 Trailing bytes are rejected; the `reason` byte is NOT validated by the codec (an unknown reason is a
 valid, tolerated marker). The frame is the OPT-IN, richer twin of `Truncated`: for a trim, `to ==
@@ -913,7 +912,8 @@ earliest_retained` and `from == earliest_retained - skipped`, so the same hole t
 hole the server sends one such `GapMarker` with `bytes_skipped == 0` (the span is the record count
 `to - from`, a compaction hole is byte-untracked and is NOT a loss). A NON-capable consumer takes the
 silent cursor-advance instead (no frame), so a compacted hole never reaches an old consumer and never
-double-signals.
+double-signals. Damaged messages are a loss, so a NON-capable consumer is told about them too, with a
+`Truncated` that names the same span (#1074).
 
 ### SubBody (wire body of `Sub`)
 
@@ -1178,8 +1178,10 @@ unacked) at a crash redelivers (at-least-once safe).
 
 A tagged enum: `Message(Delivery)`, `Parked { offset, record }` (poison, dead-lettered),
 `Truncated { earliest_retained, skipped }` (cursor fell below the oldest retained record),
-or `Idle` (nothing deliverable now). The `Truncated` outcome is engine-internal and consumer
-capability-agnostic: the SESSION maps it to the wire `Truncated` frame (tag 18) for a legacy consumer,
+`Damaged { from, to, bytes }` (the next messages are damaged on disk and the group was moved past them),
+`Compacted` and `Filtered` (the group was moved past records that compaction removed, or that its filter
+does not let through), or `Idle` (nothing deliverable now). `Truncated` and `Damaged` are engine-internal
+and consumer capability-agnostic: the SESSION maps them to the wire `Truncated` frame (tag 18) for a legacy consumer,
 or to the richer `GapMarker` frame (tag 21) for a consumer that negotiated gap-marker support (#346),
 so the choice of wire frame is a session concern, not an engine one.
 
@@ -1453,6 +1455,7 @@ the `AckStatus` byte, so the frozen wire is byte-for-byte unchanged. A later wir
 | `DUPLICATE`                       | a benign dedup hit: the `msg_id` was in the window, so the ORIGINAL offset is returned with no second append (`duplicate = true`, `rc = 0`, never an error) | `AppendOutcome::Duplicate` |
 | `OFFSET_TRIMMED`                  | a read fell below the trim/retention horizon; the cursor reset up to `earliest_retained` and the skip is surfaced ONCE (as the wire `Truncated` frame, or, for a gap-marker consumer, the richer `GapMarker` frame with explicit `[from, to)` + reason, #346) | `Poll::Truncated` |
 | `OFFSET_COMPACTED`                | a read crossed an INTERIOR key-compaction hole; the cursor advanced past the `[from, to)` run and the skip is surfaced ONCE as a `GapMarker(reason = COMPACTED)` to a gap-marker consumer (a non-capable consumer advances silently). NOT a loss: the latest-value-per-key view is intact, the cursor still reaches head, no `LossReport` (#337, #411) | `Poll::Compacted` |
+| `OFFSET_DAMAGED`                  | the next messages are damaged on the broker's disk; the cursor advanced past them and the skip is surfaced ONCE (as a `GapMarker(reason = DAMAGED)`, or as a `Truncated` frame to a consumer without gap-marker support). A loss (#1074) | `Poll::Damaged` |
 | `ERR_CUMULATIVE_ACK_NOT_ALLOWED`  | a cumulative ack on a competing / `key_shared` / unknown / not-marked-broadcast group | `EngineError::CumulativeAckOnWorkGroup` |
 | `ERR_ACK_NOT_OWNED`               | an ack/nack/term/progress on a lease this consumer does not own (never delivered, or a stale generation) | `AckResult::Fenced` / `NackResult::Fenced` (wire status `0`) |
 | `ERR_CUMULATIVE_ACK_OUT_OF_RANGE` | a broadcast cumulative ack whose `up_to` is past the durable head or below earliest-retained | `EngineError::CumulativeAckOutOfRange` |

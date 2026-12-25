@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! A real broker process for tests.
+#![allow(dead_code)] // Every test file uses its own part of this.
+
+use ironbus_client::proto::PubBody;
+use ironbus_client::{Client, ClientConfig};
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+/// Long enough for a very busy machine. Only a broken broker takes this long.
+pub const PATIENCE: Duration = Duration::from_secs(60);
+
+/// A running `ironbus serve`, killed when dropped.
+pub struct Broker {
+    process: Child,
+    addr: String,
+    /// Standard error, line by line.
+    pub log: Receiver<String>,
+}
+
+impl Broker {
+    pub fn start(data_dir: &Path, extra: &[&str]) -> Broker {
+        Broker::start_with_output(Stdio::piped(), Stdio::piped(), data_dir, extra)
+    }
+
+    pub fn start_with_output(
+        stdout: Stdio,
+        stderr: Stdio,
+        data_dir: &Path,
+        extra: &[&str],
+    ) -> Broker {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_ironbus"))
+            .args(["serve", "--addr", "127.0.0.1:0", "--data-dir"])
+            .arg(data_dir)
+            .args(extra)
+            .env_remove("IRONBUS_LOG_LEVEL")
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let (tx, log) = channel();
+        if let Some(stderr) = process.stderr.take() {
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        let addr = match process.stdout.take() {
+            // Reads the startup line and then closes the pipe, as a supervisor may.
+            Some(stdout) => {
+                let mut started = String::new();
+                BufReader::new(stdout).read_line(&mut started).unwrap();
+                after(&started, "ironbus listening on ").to_string()
+            }
+            None => after(&log.recv_timeout(PATIENCE).unwrap(), " addr=").to_string(),
+        };
+        Broker { process, addr, log }
+    }
+
+    pub fn connect(&self) -> Client {
+        self.connect_with(ClientConfig::default())
+    }
+
+    pub fn connect_with(&self, config: ClientConfig) -> Client {
+        let config = ClientConfig {
+            read_timeout: Some(PATIENCE),
+            ..config
+        };
+        Client::connect_with(&self.addr, &config).unwrap()
+    }
+
+    pub fn signal(&self, signal: i32) {
+        let pid = i32::try_from(self.process.id()).unwrap();
+        // SAFETY: `kill` only takes a process id and a signal, and the process is our own child.
+        #[allow(unsafe_code)]
+        let sent = unsafe { libc::kill(pid, signal) };
+        assert_eq!(sent, 0);
+    }
+
+    /// Asks the broker to stop and waits for it, then returns the rest of the log.
+    pub fn stop(mut self) -> Vec<String> {
+        self.signal(libc::SIGTERM);
+        let deadline = Instant::now() + PATIENCE;
+        let status = loop {
+            match self.process.try_wait().unwrap() {
+                Some(status) => break status,
+                None if Instant::now() > deadline => panic!("the broker does not stop"),
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        assert!(status.success(), "{status}");
+        self.log.iter().collect()
+    }
+}
+
+/// What follows `prefix` in `line`, up to the next space or comma.
+fn after<'a>(line: &'a str, prefix: &str) -> &'a str {
+    let (_, rest) = line
+        .split_once(prefix)
+        .unwrap_or_else(|| panic!("no {prefix:?} in {line:?}"));
+    rest.split([' ', ',']).next().unwrap_or(rest)
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+pub fn message(payload: &[u8]) -> PubBody<'_> {
+    PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload,
+    }
+}

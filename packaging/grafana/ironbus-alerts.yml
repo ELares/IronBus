@@ -49,6 +49,14 @@ groups:
           summary: "IronBus consumer truncation on {{ $labels.instance }} (a live consumer lost data)"
           description: "ironbus_truncations_total increased: a consumer's cursor fell below the oldest retained record (force-reaped out from under it) and was reset forward. The span [old_cursor, earliest_retained) is lost for that consumer."
 
+      - alert: IronbusDamagedMessages
+        expr: increase(ironbus_damage_skips_total[5m]) > 0
+        for: 0m
+        labels: {severity: critical}
+        annotations:
+          summary: "IronBus on {{ $labels.instance }} moved a consumer past messages damaged on disk"
+          description: "ironbus_damage_skips_total increased: records failed their checksums, so their messages are lost. ironbus_damage_skipped_records_total counts them, and the broker's log names the segment and the offsets. The disk may be failing."
+
       - alert: IronbusRecoveryDataLoss
         expr: ironbus_recovery_data_loss_bytes > 0
         for: 0m

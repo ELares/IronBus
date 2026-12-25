@@ -474,6 +474,10 @@ pub struct ClientConfig {
     /// it and ALWAYS receives per-record `Deliver` frames — byte-for-byte today's behavior. A caller
     /// checks [`Client::deliver_batch_enabled`] after connecting to learn whether the server confirmed
     /// it. The decoded `Message`s are IDENTICAL either way; this only changes the wire framing.
+    ///
+    /// The broker does not check the messages of such a run. If one is damaged on its disk, the fetch
+    /// returns those before it, and the next one starts with it: it reports the damaged messages
+    /// ([`Fetch::gaps`] or [`Fetch::truncations`]) and goes on behind them.
     pub understands_deliver_batch: bool,
     /// Whether this client ADVERTISES that it understands the stream-addressed wire verbs
     /// (`StreamDeclare`/`StreamInfo`/`PubTo`/`SubTo`, tags 28-31, #588, V2-M2-I10): when `true`, the
@@ -653,8 +657,9 @@ pub struct DeadLetter {
 
 /// A truncation advisory: the broker reset this consumer's cursor UP to `earliest_retained`
 /// because the disk-full drop-oldest policy force-reaped its old segments out from under it
-/// (#82, #84). The consumer lost the span `[old_cursor, earliest_retained)` and delivery resumes
-/// at `earliest_retained`; it is surfaced exactly once per gap, never repeated for the same gap.
+/// (#82, #84), or because its next messages are damaged on the broker's disk (#1074). The consumer lost
+/// the span `[old_cursor, earliest_retained)` and delivery resumes at `earliest_retained`; it is
+/// surfaced exactly once per gap, never repeated for the same gap. [`Gap`] says which of the two it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Truncation {
     /// The new earliest-retained log offset the cursor was reset to (delivery resumes here).
@@ -680,8 +685,9 @@ pub struct Gap {
     /// cause is byte-untracked (a plain retention/trim reap, whose span is the record count
     /// `to - from`).
     pub bytes_skipped: u64,
-    /// Why the span is absent: `1` = trimmed (a retention/disk-full reap), `2` = compacted (#337,
-    /// reserved); an unknown future value is surfaced verbatim, never an error.
+    /// Why the span is absent: `1` = trimmed (a retention/disk-full reap), `2` = compacted (#337),
+    /// `3` = filtered out by the group's subject filter (#594), `4` = damaged on the broker's disk, so the
+    /// messages are lost (#1074); an unknown future value is surfaced verbatim, never an error.
     pub reason: u8,
 }
 
@@ -2708,6 +2714,9 @@ impl Client {
         // RAM, while a consumer that negotiated a larger byte window is not falsely rejected.
         let max_aggregate = self.fetch_decompressed_cap();
         let mut decompressed_bytes = 0usize;
+        // Whether the messages of this fetch end at a damaged record. What follows it is left for the next
+        // fetch, which starts with it, so that the broker can report the damage.
+        let mut cut_short = false;
         loop {
             // Buffer one complete frame, then decode its body by BORROWING it out of `self.buf`
             // (#818) rather than copying it into a throwaway owned `Vec` as `read_frame_from` does. Every
@@ -2744,6 +2753,7 @@ impl Client {
                 frames += 1;
             }
             match frame_type {
+                FrameType::Deliver | FrameType::DeliverBatch if cut_short => {}
                 FrameType::Deliver => {
                     let d = decode_deliver(body).map_err(ClientError::Body)?;
                     ingest_delivery(
@@ -2760,9 +2770,8 @@ impl Client {
                 // (first_offset + i, the run being dense and contiguous), feeding each through the SAME
                 // per-record path a `Deliver` takes — so the resulting `Message`s are byte-for-byte what
                 // an equivalent run of per-record `Deliver` frames would yield. Each frame's CRC is
-                // VERIFIED here by `codec::decode` (header and body), so integrity is checked end-to-end;
-                // a corrupt frame is a typed error, never silently accepted. Only seen on a
-                // batch-capable connection; an old server never sends this tag.
+                // VERIFIED here by `codec::decode` (header and body), so integrity is checked end-to-end.
+                // Only seen on a batch-capable connection; an old server never sends this tag.
                 FrameType::DeliverBatch => {
                     let (header, record_bytes) =
                         decode_deliver_batch(body).map_err(ClientError::Body)?;
@@ -2782,13 +2791,13 @@ impl Client {
                     let mut offset = header.first_offset;
                     let mut decoded = 0u32;
                     while cursor < record_bytes.len() {
-                        // CRC-verify and decode ONE on-disk record frame. A bad frame (torn, or a CRC
-                        // mismatch) is a typed `BadResponse`, so the broker never slips a corrupt or
-                        // truncated batch past the client unnoticed.
-                        let (view, consumed) = ironbus_core::codec::decode(&record_bytes[cursor..])
-                            .map_err(|_| {
-                                ClientError::BadResponse("malformed record in DeliverBatch body")
-                            })?;
+                        // The broker sends the records as they lie on its disk, and checks only the first.
+                        let Ok((view, consumed)) =
+                            ironbus_core::codec::decode(&record_bytes[cursor..])
+                        else {
+                            cut_short = true;
+                            break;
+                        };
                         // Reconstruct the on-wire per-record `Deliver` from the on-disk record: the
                         // OFFSET is positional (the on-disk frame carries `seq`, not offset), and the
                         // generation is the batch's (0 for the lease-free Tier-S path). The remaining
@@ -2815,9 +2824,15 @@ impl Client {
                         cursor += consumed;
                     }
                     // The decoded frame count MUST match the header's record_count and consume the body
-                    // exactly: a mismatch means a malformed batch (a partial frame, or a wrong count),
-                    // which is a typed error rather than a silently short batch.
-                    if cursor != record_bytes.len() || decoded != header.record_count {
+                    // exactly: a mismatch means a malformed batch (a wrong count), which is a typed error
+                    // rather than a silently short batch.
+                    if cut_short {
+                        if messages.is_empty() {
+                            return Err(ClientError::BadResponse(
+                                "DeliverBatch starts with a malformed record",
+                            ));
+                        }
+                    } else if cursor != record_bytes.len() || decoded != header.record_count {
                         return Err(ClientError::BadResponse(
                             "DeliverBatch record_count or body length mismatch",
                         ));
@@ -4698,7 +4713,7 @@ pub struct StreamBatch {
 impl StreamBatch {
     /// Whether this batch delivered no messages: the signal the stream has drained to its durable head
     /// (a `next_batch` that returns an empty batch has caught up; the caller typically pauses or polls
-    /// again). Advisories without messages also yield `true` here.
+    /// again). It can still hold a notice, if the last messages of the stream are lost.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
@@ -4810,33 +4825,44 @@ impl StreamingConsumer<'_> {
     /// not negotiated, or a commit was refused), or a malformed/over-cap response. An interrupted request
     /// closes the [`Client`].
     pub fn next_batch(&mut self) -> Result<StreamBatch, ClientError> {
-        // Read this window, in priority order: (1) one that is already held; (2) a pipelined read-ahead
-        // response outstanding on the wire; (3) a fresh synchronous fetch. All three yield the SAME run
-        // from `next_offset`: the read-ahead only moves WHEN the request was written, never WHICH
-        // records come back.
-        let read = if let Some(held) = self.stashed.take() {
-            Ok(held)
-        } else if let Some(limit) = self.prefetch.take() {
-            self.client.read_stream_fetch_response(limit)
-        } else {
-            self.client.stream_fetch(
-                self.next_offset,
-                self.window_records(),
-                self.config.max_bytes,
-            )
-        };
         let commit_due = self.batches_since_commit >= self.commit_cadence();
-        let window = match read {
-            Ok(window) => window,
-            Err(e) => {
-                // The caller is done with the earlier windows whether or not there is another one.
-                if commit_due && !self.client.is_closed() {
-                    let _ = self.commit_now();
+        let mut window = Fetch::default();
+        let mut next_offset = self.next_offset;
+        loop {
+            // Read this window, in priority order: (1) one that is already held; (2) a pipelined read-ahead
+            // response outstanding on the wire; (3) a fresh synchronous fetch. All three yield the SAME run
+            // from `next_offset`: the read-ahead only moves WHEN the request was written, never WHICH
+            // records come back.
+            let read = if let Some(held) = self.stashed.take() {
+                Ok(held)
+            } else if let Some(limit) = self.prefetch.take() {
+                self.client.read_stream_fetch_response(limit)
+            } else {
+                self.client
+                    .stream_fetch(next_offset, self.window_records(), self.config.max_bytes)
+            };
+            let read = match read {
+                Ok(read) => read,
+                Err(e) => {
+                    // The caller is done with the earlier windows whether or not there is another one.
+                    if commit_due && !self.client.is_closed() {
+                        let _ = self.commit_now();
+                    }
+                    return Err(e);
                 }
-                return Err(e);
+            };
+            let start = next_offset;
+            next_offset = read.next_offset(start);
+            window.messages = read.messages;
+            window.dead_letters.extend(read.dead_letters);
+            window.truncations.extend(read.truncations);
+            window.gaps.extend(read.gaps);
+            // Notices about lost messages can fill a whole window. The stream goes on behind them, and an
+            // empty batch would tell the caller that it ends here.
+            if !window.messages.is_empty() || next_offset == start {
+                break;
             }
-        };
-        let next_offset = window.next_offset(self.next_offset);
+        }
         let drained = window.messages.is_empty();
         let mut notices = Fetch::default();
         if drained {
@@ -8465,6 +8491,78 @@ toYtkjmdU2eQ2pK/3gM=
             "a corrupt batch record is a typed BadResponse, got {err:?}"
         );
         drop(c);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_damaged_record_ends_a_fetch_and_the_next_one_starts_with_it() {
+        // The broker sends a batch without checking its records (#1074).
+        let mut records = Vec::new();
+        for payload in [&b"zero"[..], b"damaged", b"two"] {
+            let record = ironbus_core::codec::RecordView {
+                seq: ironbus_core::types::Seq::new(0),
+                timestamp_ms: 0,
+                flags: RecordFlags::EMPTY,
+                key: b"",
+                headers: b"",
+                payload,
+            };
+            ironbus_core::codec::encode(&record, &mut records).unwrap();
+        }
+        let at = records.windows(7).position(|part| part == b"damaged");
+        records[at.unwrap()] ^= 1;
+        let mut batch = Vec::new();
+        let header = ironbus_proto::message::DeliverBatchHeader {
+            first_offset: 0,
+            generation: 0,
+            record_count: 3,
+        };
+        ironbus_proto::message::encode_deliver_batch(&header, &records, &mut batch);
+        let deliver = |offset, payload| {
+            let mut body = Vec::new();
+            let message = DeliverBody {
+                offset,
+                generation: 0,
+                flags: 0,
+                timestamp_ms: 0,
+                key: b"",
+                headers: b"",
+                payload,
+            };
+            encode_deliver(&message, &mut body).unwrap();
+            frame(FrameType::Deliver, &body)
+        };
+        let mut marker = Vec::new();
+        let gap = ironbus_proto::message::GapMarkerBody {
+            from: 1,
+            to: 2,
+            bytes_skipped: 51,
+            reason: ironbus_proto::message::gap_reason::DAMAGED,
+        };
+        ironbus_proto::message::encode_gap_marker(&gap, &mut marker);
+        let script = [
+            frame(FrameType::Info, b""),
+            frame(FrameType::DeliverBatch, &batch),
+            deliver(3, b"three"),
+            frame(FrameType::FlowEnd, &4u32.to_le_bytes()),
+            // What the broker answers to a fetch from 1 on.
+            frame(FrameType::GapMarker, &marker),
+            deliver(2, b"two"),
+            deliver(3, b"three"),
+            frame(FrameType::FlowEnd, &2u32.to_le_bytes()),
+        ]
+        .concat();
+        let (addr, handle) = raw_server(script);
+        let mut client = Client::connect(addr).unwrap();
+        let offsets = |fetch: &Fetch| fetch.messages.iter().map(|m| m.offset).collect::<Vec<_>>();
+        let first = client.stream_fetch(0, 10, 0).unwrap();
+        assert_eq!(offsets(&first), [0]);
+        assert!(first.gaps.is_empty());
+        let second = client.stream_fetch(1, 10, 0).unwrap();
+        assert_eq!(second.gaps[0].from..second.gaps[0].to, 1..2);
+        assert_eq!(second.gaps[0].reason, 4);
+        assert_eq!(offsets(&second), [2, 3]);
+        drop(client);
         handle.join().unwrap();
     }
 

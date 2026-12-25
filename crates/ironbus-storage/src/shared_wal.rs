@@ -95,6 +95,7 @@
 //! untouched.
 
 use crate::checkpoint::SharedWalReapCheckpoint;
+use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
 use crate::layout::SHARED_WAL_SUBDIR;
 use crate::log::{Append, Log, LogConfig, ReapOutcome, RetentionBounds};
@@ -385,29 +386,30 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
                 )));
             }
             let bytes: &[u8] = &run.bytes;
-            let base = run.first_offset.get();
             let mut pos = 0usize;
-            // Frames in a contiguous raw run occupy dense offsets `base + i`; `pos` walks the variable
-            // frame lengths within the buffer. (`i` indexes the record; `pos` is not a simple counter.)
-            for i in 0..run.record_count {
+            // Frames in a contiguous raw run occupy dense offsets from `cursor` on; `pos` walks the
+            // variable frame lengths within the buffer.
+            for _ in 0..run.record_count {
                 // The raw run carries only header-CRC-validated frames; the full decode here also
-                // verifies the body and tag CRCs. Within the durable prefix every frame is intact (the
-                // log's recovery kept only fully-valid frames), so a decode error is a fail-closed bug,
-                // surfaced rather than silently skipped.
-                let (_view, tag, consumed) =
-                    codec::decode_with_stream_tag(&bytes[pos..]).map_err(StorageError::Record)?;
+                // verifies the body and tag CRCs. The log's recovery kept only fully-valid frames, so a
+                // frame that fails here was damaged since. The next read starts at it and fails: whose
+                // record it was is unknown, so the index cannot be rebuilt exactly (fail-closed).
+                let Ok((_view, tag, consumed)) = codec::decode_with_stream_tag(&bytes[pos..])
+                else {
+                    break;
+                };
                 if let Some(id) = tag_to_stream_id(tag) {
                     self.index
                         .entry(id)
                         .or_default()
                         .offsets
-                        .push(Offset::new(base + i));
+                        .push(Offset::new(cursor));
                 } else {
                     undecodable += 1;
                 }
                 pos += consumed;
+                cursor += 1;
             }
-            cursor = run.next_offset.get();
         }
         Ok(undecodable)
     }
@@ -487,9 +489,8 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     /// below-earliest check against [`SharedWal::stream_earliest`]).
     ///
     /// # Errors
-    /// Returns [`StorageError::Io`] wrapping `NotFound` if `id` is not declared; [`StorageError`] from
-    /// the underlying positioned read; or `InvalidData` if an indexed offset's record does not carry
-    /// `id`'s tag (a fail-closed demux-integrity guard that should be unreachable).
+    /// The same as [`SharedWal::read_at`]. A damaged record ends the read, and is an error only if it is
+    /// the first one.
     pub fn read_stream(
         &self,
         id: &StreamId,
@@ -502,9 +503,12 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         let mut out = Vec::new();
         let mut pos = from_stream_pos.max(self.stream_earliest(id));
         while out.len() < max {
-            match self.read_at(id, pos)? {
-                Some(record) => out.push(record),
-                None => break,
+            match self.read_at(id, pos) {
+                Ok(Some(record)) => out.push(record),
+                Ok(None) => break,
+                // The next read starts at the damaged record and reports it.
+                Err(StorageError::Damaged(_)) if !out.is_empty() => break,
+                Err(e) => return Err(e),
             }
             pos += 1;
         }
@@ -522,6 +526,8 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     /// [`StorageError::Io`]/`NotFound` if `id` is not declared; `InvalidData` if `pos` is below the
     /// stream's reaped earliest position (the caller checks [`SharedWal::stream_earliest`] first, so
     /// reaching this is an internal-ordering bug surfaced fail-closed, never a silent wrong record);
+    /// [`StorageError::Damaged`] if the record is damaged, with the range of the STREAM's positions that
+    /// are lost with it (its bytes include records of other streams that lie in between);
     /// else a storage error from the positioned read or the tag re-verify.
     pub fn read_at(&self, id: &StreamId, pos: u64) -> Result<Option<OwnedRecord>, StorageError> {
         let slot = self.index.get(id).ok_or_else(|| not_declared(id))?;
@@ -546,7 +552,16 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         if offset.get() >= self.log.flushed_offset().get() {
             return Ok(None);
         }
-        let mut record = self.read_one_demuxed(id, offset)?;
+        let mut record = self
+            .read_one_demuxed(id, offset)
+            .map_err(|error| match error {
+                StorageError::Damaged(range) => StorageError::Damaged(DamagedRange {
+                    from: pos,
+                    to: slot.base + slot.surviving_below(range.to) as u64,
+                    ..range
+                }),
+                error => error,
+            })?;
         // The consumer-visible offset space is the STREAM-RELATIVE position: dense per stream, the
         // exact shape a per-stream log's offsets have, so the engine's cursor/lease machinery (#681)
         // composes unchanged.
@@ -893,6 +908,61 @@ mod tests {
 
     fn named(name: &str) -> StreamId {
         StreamId::named(name).unwrap()
+    }
+
+    /// Every stream learns which of ITS positions are lost, and nothing about those of the others.
+    #[test]
+    fn a_damaged_stretch_is_reported_in_each_streams_own_positions() {
+        let fs = InMemoryFs::new();
+        let (mut wal, _) = open(&fs);
+        let ids = [named("alpha"), named("beta"), named("gamma")];
+        for id in &ids {
+            wal.declare(id).unwrap();
+        }
+        // alpha gets every other record, beta and gamma share the rest.
+        let mut starts = vec![64];
+        for i in 0..20u8 {
+            let id = &ids[[0, 1, 0, 2][usize::from(i) % 4]];
+            let position = wal.append_to(id, &rec(&[i])).unwrap();
+            assert_eq!(position, u64::from(if i % 2 == 0 { i / 2 } else { i / 4 }));
+            starts.push(starts[usize::from(i)] + 44 + 1 + 6 + id.name().len());
+        }
+        wal.sync().unwrap();
+
+        // Two broken headers make everything between them unreadable: the shared records 6 to 9.
+        let file = fs
+            .subdir(SHARED_WAL_SUBDIR)
+            .unwrap()
+            .open(&segment_file_name(0))
+            .unwrap();
+        for record in [6, 9] {
+            file.write_all_at(&[0xFF], starts[record] as u64 + 33)
+                .unwrap();
+        }
+
+        let mut lost = Vec::new();
+        for id in &ids {
+            let mut next = 0;
+            while next < wal.stream_durable_len(id) {
+                match wal.read_stream(id, next, 100) {
+                    Ok(records) => {
+                        assert!(!records.is_empty());
+                        for record in records {
+                            assert_eq!(record.offset.get(), next);
+                            next += 1;
+                        }
+                    }
+                    Err(StorageError::Damaged(range)) => {
+                        assert_eq!(range.from, next);
+                        assert!(range.to > next);
+                        lost.push((id.name(), range.from, range.to));
+                        next = range.to;
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+        assert_eq!(lost, [("alpha", 3, 5), ("beta", 2, 3), ("gamma", 1, 2)]);
     }
 
     /// N streams write to ONE shared WAL; each consumer reads ONLY its own stream's records, in order,

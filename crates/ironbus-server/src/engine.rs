@@ -49,6 +49,7 @@ use ironbus_storage::checkpoint::{
     CheckpointArtifact, CountersCheckpoint, ProducerSeqCheckpoint, RecoveredCheckpoint,
     ATTEMPTS_PAYLOAD, BINDINGS_PAYLOAD, MAX_PAYLOAD, PRODUCER_SEQ_PAYLOAD,
 };
+use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::{DeadLetterExchange, DeadLetterReason, DlqSink, DLQ_SUBDIR};
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::layout::{
@@ -1221,6 +1222,10 @@ pub enum Poll {
         /// The first present offset after the hole, exclusive: delivery resumes here.
         to: Offset,
     },
+    /// The next messages are damaged, so nobody will ever receive them. The engine has already moved the
+    /// group past them, and the next poll goes on behind them. The caller tells the consumer: with a
+    /// `GapMarker` (`reason = DAMAGED`), or with a `Truncated` if it does not understand those.
+    Damaged(DamageGap),
     /// A per-subject FILTERED group's cursor advanced across a run of NON-MATCHING offsets (#594,
     /// V2-M2): every record in `[from, to)` carried a stored subject that did NOT match the group's
     /// subject filter (or carried NO stored subject — a plain `Pub`/`PubTo`, treated as non-matching,
@@ -1242,6 +1247,17 @@ pub enum Poll {
     },
     /// Nothing is deliverable right now (all caught up, or the in-flight window is full).
     Idle,
+}
+
+/// Messages a group will never receive, because their records in the log fail their checksums.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamageGap {
+    /// The first of them.
+    pub from: Offset,
+    /// The offset after the last of them, where delivery goes on.
+    pub to: Offset,
+    /// How many bytes they take up in the log, or 0 if that is not known.
+    pub bytes: u64,
 }
 
 /// The result of an [`Engine::ack`].
@@ -1276,11 +1292,22 @@ pub struct StreamBatch {
     /// the SAME materialized, CRC-validated records the Tier-W poll path returns — only the
     /// lease/cursor bookkeeping is skipped.
     pub records: Vec<OwnedRecord>,
+    /// Damaged messages at `start_offset`, which nobody will ever receive. The records follow them.
+    pub gap: Option<DamageGap>,
     /// The offset the consumer should resume from on its NEXT fetch: one past the last record served
     /// (or `start_offset` itself when the batch is empty). It never exceeds the flushed head. A
     /// reconnecting consumer that has not committed simply re-passes its last committed offset, not
     /// this value, and the uncommitted span redelivers.
     pub next_offset: Offset,
+}
+
+impl StreamBatch {
+    fn empty(at: Offset) -> StreamBatch {
+        StreamBatch {
+            next_offset: at,
+            ..StreamBatch::default()
+        }
+    }
 }
 
 /// A Tier-S STREAMING fetch result served as RAW on-disk frame bytes (#541, M1-I5): the zero-copy twin
@@ -1308,6 +1335,26 @@ pub struct StreamRawBatch {
     /// BOTH `raw` and `tail` (or `start_offset` when the whole batch is empty). Never exceeds the
     /// flushed head.
     pub next_offset: Offset,
+    /// Damaged messages at `start_offset`, which nobody will ever receive. The records follow them.
+    pub gap: Option<DamageGap>,
+}
+
+impl StreamRawBatch {
+    fn empty(at: Offset) -> StreamRawBatch {
+        StreamRawBatch {
+            raw: RawByteRun {
+                first_offset: at,
+                next_offset: at,
+                ..RawByteRun::default()
+            },
+            next_offset: at,
+            ..StreamRawBatch::default()
+        }
+    }
+
+    fn records(&self) -> u64 {
+        self.raw.record_count.saturating_add(self.tail.len() as u64)
+    }
 }
 
 /// A live, spliceable file descriptor source for the Linux `sendfile(2)` zero-copy Tier-S consume path
@@ -1376,6 +1423,8 @@ pub enum StreamFdBatch {
         tail: Vec<OwnedRecord>,
         /// The consumer's resume offset: one past the last record across BOTH the splice and the tail.
         next_offset: Offset,
+        /// Damaged messages in front of the run, which nobody will ever receive.
+        gap: Option<DamageGap>,
     },
     /// The copy path: the zero-copy path was unavailable for this window; serve this materialized batch
     /// exactly as [`Engine::stream_fetch_raw_in_stream`] does (byte-identical wire).
@@ -1547,6 +1596,12 @@ pub struct Counters {
     /// so a broker with no filtered consumers is byte-identical. Saturating; exposed as the
     /// `ironbus_filtered_total` counter.
     pub filtered: u64,
+    /// How often a group was moved past damaged messages, and its consumer told so. A streaming consumer
+    /// that reads the same place again is told, and counted, again. Exposed as the
+    /// `ironbus_damage_skips_total` counter.
+    pub damage_skips: u64,
+    /// The messages in all of these skips. Exposed as the `ironbus_damage_skipped_records_total` counter.
+    pub damage_skipped_records: u64,
 }
 
 /// The recovery-event counter family (#575): the FLAGSHIP corruption-recovery metrics NATS has no
@@ -1708,6 +1763,8 @@ struct LogThrottles {
     refused: Throttle,
     force_reaped: Throttle,
     truncated: Throttle,
+    damaged: Throttle,
+    failed_fetch: Throttle,
 }
 
 /// The durable counters-snapshot format version (#98). A future field addition bumps this only if
@@ -1737,7 +1794,9 @@ const COUNTERS_SNAPSHOT_VERSION: u8 = 1;
 /// ignored).
 /// The subject-filter family (#594) appended one more trailing field (`filtered`), same rule: a
 /// pre-#594 snapshot reads it as zero, and a newer snapshot decodes on an old binary (ignored).
-const COUNTERS_FIELD_COUNT: usize = 28;
+/// The damage family (#1074) appended two more trailing fields (`damage_skips`,
+/// `damage_skipped_records`), same rule.
+const COUNTERS_FIELD_COUNT: usize = 30;
 
 impl Counters {
     /// Serializes the counters into a small versioned little-endian byte string for the durable
@@ -1791,9 +1850,13 @@ impl Counters {
             // family: a pre-M8 snapshot is too short to hold it (it reads as zero). Operational, no
             // replay reconciliation, so the resumed value is the snapshot-only lower bound.
             self.producer_out_of_order,
-            // The per-subject FILTERED skip counter (#594), appended last: a pre-#594 snapshot is too
+            // The per-subject FILTERED skip counter (#594), appended after it: a pre-#594 snapshot is too
             // short to hold it (it reads as zero). Operational, no replay reconciliation.
             self.filtered,
+            // The damage family (#1074), appended last under the same rule. The log cannot tell which
+            // group met the damage, so nothing is reconciled.
+            self.damage_skips,
+            self.damage_skipped_records,
         ] {
             buf.extend_from_slice(&v.to_le_bytes());
         }
@@ -1861,6 +1924,9 @@ impl Counters {
             // The per-subject FILTERED skip counter (#594) at field 27: a pre-#594 snapshot reads it
             // as zero (the tolerant decode). Operational, no replay reconciliation.
             filtered: field(27),
+            // The damage family (#1074) at fields 28 and 29, same rule.
+            damage_skips: field(28),
+            damage_skipped_records: field(29),
         }
     }
 }
@@ -3208,6 +3274,144 @@ fn resume_attempts_from_snapshot(
         .collect()
 }
 
+/// The message a read for `offset` found, which is a later one if the log was compacted, or the damaged
+/// ones it met instead.
+fn read_one(
+    read: Result<impl IntoIterator<Item = OwnedRecord>, StorageError>,
+    offset: Offset,
+) -> Result<Result<OwnedRecord, DamagedRange>, EngineError> {
+    match read {
+        Ok(records) => records.into_iter().next().map(Ok).ok_or(
+            // Unreachable: only offsets that hold a message are read. It is reported loudly, because a
+            // consumer would otherwise wait at this offset forever.
+            EngineError::MissingRecord {
+                offset: offset.get(),
+            },
+        ),
+        Err(StorageError::Damaged(range)) => Ok(Err(range)),
+        Err(e) => Err(EngineError::Storage(e)),
+    }
+}
+
+/// The messages a streaming fetch asks for.
+#[derive(Clone, Copy)]
+struct Window {
+    start: Offset,
+    max_records: usize,
+    max_bytes: Option<usize>,
+}
+
+/// Reads a window with `read`. Damaged messages at its start are stepped over and returned with the batch
+/// behind them, or with `empty` if there is none. Damage further on ends the batch, so the next fetch starts
+/// with it.
+fn read_past_damage<T>(
+    window: Window,
+    read: impl Fn(Window) -> Result<T, StorageError>,
+    empty: impl Fn(Offset) -> T,
+) -> Result<(Option<DamagedRange>, T), StorageError> {
+    match read(window) {
+        Ok(batch) => Ok((None, batch)),
+        Err(StorageError::Damaged(range)) => {
+            let rest = Window {
+                start: Offset::new(range.to),
+                // Clients count the notice like a message, and take no more than they asked for.
+                max_records: window.max_records.saturating_sub(1),
+                ..window
+            };
+            // If the messages behind cannot be read either, the next fetch will find out why.
+            let batch = read(rest).unwrap_or_else(|_| empty(rest.start));
+            Ok((Some(range), batch))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The offset after the last of `records`, or `start` if there are none.
+fn end_of(records: &[OwnedRecord], start: Offset) -> Offset {
+    records
+        .last()
+        .map_or(start, |r| r.offset.checked_next().unwrap_or(r.offset))
+}
+
+fn read_batch<F: Filesystem, C: Clock>(
+    log: &Log<F, C>,
+    window: Window,
+) -> Result<StreamBatch, StorageError> {
+    let records = log.read_range(window.start, window.max_records, window.max_bytes)?;
+    Ok(StreamBatch {
+        gap: None,
+        next_offset: end_of(&records, window.start),
+        records,
+    })
+}
+
+fn read_raw_batch<F: Filesystem, C: Clock>(
+    log: &Log<F, C>,
+    window: Window,
+) -> Result<StreamRawBatch, StorageError> {
+    let (raw, rest) = log.read_range_raw(window.start, window.max_records, window.max_bytes)?;
+    let tail = read_tail(log, window, raw.record_count, rest)?;
+    Ok(StreamRawBatch {
+        gap: None,
+        next_offset: end_of(&tail, raw.next_offset),
+        raw,
+        tail,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_fd_batch<F: Filesystem, C: Clock>(
+    log: &Log<F, C>,
+    window: Window,
+    min_splice_bytes: u64,
+) -> Result<StreamFdBatch, StorageError>
+where
+    F::File: 'static,
+{
+    let (run, rest) =
+        log.read_range_fd_range(window.start, window.max_records, window.max_bytes)?;
+    let Some(run) = run.filter(|run| splice_meets_min(run.len(), min_splice_bytes)) else {
+        return read_raw_batch(log, window).map(StreamFdBatch::Copy);
+    };
+    let tail = read_tail(log, window, run.record_count(), rest)?;
+    Ok(StreamFdBatch::Fd {
+        gap: None,
+        file_offset: run.file_offset(),
+        len: run.len(),
+        first_offset: run.first_offset(),
+        record_count: run.record_count(),
+        next_offset: end_of(&tail, run.next_offset()),
+        tail,
+        holder: Box::new(run),
+    })
+}
+
+/// Reads what is left of a window behind its raw run of `served` records, from `rest` on. The byte limit
+/// applies to it anew.
+fn read_tail<F: Filesystem, C: Clock>(
+    log: &Log<F, C>,
+    window: Window,
+    served: u64,
+    rest: Option<Offset>,
+) -> Result<Vec<OwnedRecord>, StorageError> {
+    let served = usize::try_from(served).unwrap_or(usize::MAX);
+    let Some(rest) = rest.filter(|_| served < window.max_records) else {
+        return Ok(Vec::new());
+    };
+    match log.read_range(rest, window.max_records - served, window.max_bytes) {
+        Err(StorageError::Damaged(_)) if served > 0 => Ok(Vec::new()),
+        read => read,
+    }
+}
+
+/// The ONE splice-vs-copy SIZE gate (#1198) every `sendfile(2)` decision consults, so that the policy cannot
+/// drift between tiers: whether a run of `len` on-disk bytes is at or above the threshold
+/// ([`EngineConfig::min_splice_bytes`]). A smaller run takes the copy path, which sends the same bytes.
+#[cfg(target_os = "linux")]
+fn splice_meets_min(len: usize, min_splice_bytes: u64) -> bool {
+    u64::try_from(len).unwrap_or(u64::MAX) >= min_splice_bytes
+}
+
 /// Per-work-group consumer state over the shared log: an independent committed cursor and
 /// in-flight lease table. A broadcast subscriber is a group of one (it sees every message);
 /// a competing group is shared by several members (each message goes to one member). The
@@ -3444,6 +3648,33 @@ impl WorkGroup {
             .shift_deadlines(p.until.saturating_sub(p.paused_at));
         self.paused = None;
         false
+    }
+
+    /// Moves the group past damaged messages, from the offset a poll came to, whose lease the poll has
+    /// released if it took one. Returns the offset where the group goes on.
+    ///
+    /// It stops early at a message that was acked or is still held: a consumer got that one intact. If
+    /// compaction removed the messages before the damaged ones, it moves the group past those alone.
+    fn give_up(&mut self, from: Offset, range: &DamagedRange, now: u64) -> Offset {
+        let mut next = from.get();
+        let end = if next < range.from {
+            range.from
+        } else {
+            range.to
+        };
+        while next < end {
+            let offset = Offset::new(next);
+            if self.cursor.is_acked(offset) || !self.leases.forget(offset, now) {
+                break;
+            }
+            self.cursor.ack(offset);
+            next += 1;
+        }
+        let to = Offset::new(next);
+        if let Some(router) = self.router.as_mut() {
+            router.clear_range(from, to);
+        }
+        to
     }
 
     /// The instant at which lease EXPIRY should be observed for this group at wall instant `now`
@@ -7482,12 +7713,24 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 Claim::Granted { token, deliveries } => {
                     // Read the record off this partition's sub-log (immutable `partitioned` borrow,
                     // DISJOINT from the `partition_consumers` field borrowed above).
-                    let record = match self.partitioned.get(id).and_then(|ps| ps.partition(idx)) {
-                        Some(log) => log.read_from(off, 1).map_err(EngineError::Storage)?,
+                    let read = match self.partitioned.get(id).and_then(|ps| ps.partition(idx)) {
+                        Some(log) => read_one(log.read_from(off, 1), off)?,
                         None => return Ok(Poll::Idle),
                     };
-                    let Some(record) = record.into_iter().next() else {
-                        return Err(EngineError::MissingRecord { offset });
+                    let record = match read {
+                        Ok(record) => record,
+                        Err(range) => {
+                            let Some(g) = self
+                                .partition_consumers
+                                .get_mut(&key)
+                                .and_then(|ns| ns.groups.get_mut(group))
+                            else {
+                                return Ok(Poll::Idle);
+                            };
+                            g.leases.ack(&token);
+                            let to = g.give_up(off, &range, now);
+                            return Ok(self.given_up(id.name(), group, off, to, &range));
+                        }
                     };
                     // A compacted hole (a later record superseded `off`): ack the group cursor past the
                     // whole absent run and surface `Poll::Compacted`. A dense partition never takes this.
@@ -7768,6 +8011,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 from: tag(from),
                 to: tag(to),
             },
+            Poll::Damaged(gap) => Poll::Damaged(DamageGap {
+                from: tag(gap.from),
+                to: tag(gap.to),
+                ..gap
+            }),
             Poll::Idle => Poll::Idle,
         }
     }
@@ -9198,20 +9446,24 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 //    stream's own log, or the SHARED-WAL demux read at this position (#597 —
                 //    tag-verified, offset already remapped to the position, so the arms below are
                 //    mode-agnostic).
-                let record = if let Some(wal) = self.shared_wal.as_ref() {
-                    wal.read_at(id, offset).map_err(EngineError::Storage)?
+                let read = if let Some(wal) = self.shared_wal.as_ref() {
+                    read_one(wal.read_at(id, offset), off)?
                 } else {
                     match self.streams.get(id) {
-                        Some(log) => log
-                            .read_from(off, 1)
-                            .map_err(EngineError::Storage)?
-                            .into_iter()
-                            .next(),
+                        Some(log) => read_one(log.read_from(off, 1), off)?,
                         None => return Ok(Poll::Idle),
                     }
                 };
-                let Some(record) = record else {
-                    return Err(EngineError::MissingRecord { offset });
+                let record = match read {
+                    Ok(record) => record,
+                    Err(range) => {
+                        // Which member they were meant for is lost with their keys.
+                        let Some(g) = self.named_group_mut(id, group) else {
+                            return Ok(Poll::Idle);
+                        };
+                        let to = g.give_up(off, &range, now);
+                        return Ok(self.given_up(id.name(), group, off, to, &range));
+                    }
                 };
                 // COMPACTION HOLE (#337/#566): the read returned a record ABOVE `off`, so `off` was
                 // compacted away (a later record for its key superseded it) and the whole run
@@ -9351,20 +9603,28 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // ended: its own log, or the SHARED-WAL demux read at this position (#597 — the stored
             // tag is re-verified and the offset remapped to the position, so everything below is
             // mode-agnostic; a shared read never returns a sparse offset, positions are dense).
-            let record = if let Some(wal) = self.shared_wal.as_ref() {
-                wal.read_at(id, offset).map_err(EngineError::Storage)?
+            let read = if let Some(wal) = self.shared_wal.as_ref() {
+                read_one(wal.read_at(id, offset), off)?
             } else {
                 match self.streams.get(id) {
-                    Some(log) => log
-                        .read_from(off, 1)
-                        .map_err(EngineError::Storage)?
-                        .into_iter()
-                        .next(),
+                    Some(log) => read_one(log.read_from(off, 1), off)?,
                     None => return Ok(Poll::Idle),
                 }
             };
-            let Some(record) = record else {
-                return Err(EngineError::MissingRecord { offset });
+            let record = match read {
+                Ok(record) => record,
+                Err(range) => {
+                    let Some(g) = self.named_group_mut(id, group) else {
+                        return Ok(Poll::Idle);
+                    };
+                    g.leases.ack(&token);
+                    if filtered_from.is_some() {
+                        // The notice about the messages filtered out so far goes first.
+                        break;
+                    }
+                    let to = g.give_up(off, &range, now);
+                    return Ok(self.given_up(id.name(), group, off, to, &range));
+                }
             };
             // COMPACTION HOLE (#337/#566): the read returned a record ABOVE the leased `off`, so `off`
             // was compacted away and the whole run `[off, record.offset)` is absent. Release the lease
@@ -10878,6 +11138,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         EngineError::Storage(error)
     }
 
+    /// Logs that a consumer's fetch failed because the log could not be read.
+    pub(crate) fn log_failed_fetch(&mut self, stream: &str, group: &str, reason: &str) {
+        let now = self.log.now_monotonic();
+        if let Some(held_back) = self.log_throttles.failed_fetch.admit(now) {
+            tracing::warn!(stream, group, reason, held_back, "reading messages failed");
+        }
+    }
+
     /// Accounts for messages that were deleted before `group` read them, and builds the notice that
     /// tells its consumer (#84). The caller has moved the group up to `earliest`, so this happens once
     /// per gap.
@@ -10904,6 +11172,56 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Poll::Truncated {
             earliest_retained: Offset::new(earliest),
             skipped,
+        }
+    }
+
+    /// What to tell the consumer of a group that [`WorkGroup::give_up`] moved from `from` to `to`.
+    fn given_up(
+        &mut self,
+        stream: &str,
+        group: &str,
+        from: Offset,
+        to: Offset,
+        range: &DamagedRange,
+    ) -> Poll {
+        if from.get() < range.from {
+            // Compaction removed these messages. The next poll finds the damaged ones.
+            return Poll::Compacted { from, to };
+        }
+        Poll::Damaged(self.damage_gap(stream, group, from, to, range))
+    }
+
+    /// Accounts for damaged messages that `group` is moved past, and describes them for its consumer. The
+    /// log reports the damage itself when it finds it.
+    fn damage_gap(
+        &mut self,
+        stream: &str,
+        group: &str,
+        from: Offset,
+        to: Offset,
+        range: &DamagedRange,
+    ) -> DamageGap {
+        let skipped = to.get().saturating_sub(from.get());
+        self.counters.damage_skips = self.counters.damage_skips.saturating_add(1);
+        self.counters.damage_skipped_records =
+            self.counters.damage_skipped_records.saturating_add(skipped);
+        self.counters.last_skip_offset = self.counters.last_skip_offset.max(to.get());
+        let now = self.log.now_monotonic();
+        if let Some(held_back) = self.log_throttles.damaged.admit(now) {
+            tracing::warn!(
+                stream,
+                group,
+                first_offset = from.get(),
+                skipped,
+                held_back,
+                "a consumer group was moved past damaged messages"
+            );
+        }
+        let whole = (from.get(), to.get()) == (range.from, range.to);
+        DamageGap {
+            from,
+            to,
+            bytes: if whole { range.bytes() } else { 0 },
         }
     }
 
@@ -12295,10 +12613,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 }
                 Claim::Exhausted => return Err(EngineError::GenerationExhausted),
                 Claim::Granted { token, deliveries } => {
-                    let Some(record) = self.log.read_from(off, 1)?.into_iter().next() else {
-                        // Unreachable: `off` is below the flushed offset, so a record exists.
-                        // Surface it loudly rather than silently stalling if an invariant breaks.
-                        return Err(EngineError::MissingRecord { offset });
+                    let record = match read_one(self.log.read_from(off, 1), off)? {
+                        Ok(record) => record,
+                        Err(range) => {
+                            g.leases.ack(&token);
+                            if filtered_from.is_some() {
+                                // The notice about the messages filtered out so far goes first.
+                                break;
+                            }
+                            let to = g.give_up(off, &range, now);
+                            let committed = g.cursor.committed().get();
+                            self.sync_consumer_lag(group, committed);
+                            return Ok(self.given_up("", group, off, to, &range));
+                        }
                     };
                     // SPARSE-OFFSET tolerance for a compacted log (#337): if the record the read
                     // returned is NOT at `off`, then `off` was COMPACTED AWAY (a superseded value
@@ -13548,8 +13875,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
             // Read the record to learn its key, then ask the router whether THIS member may take
             // it now. The read is over a single offset; only candidate (claimable) offsets are read.
-            let Some(record) = self.log.read_from(off, 1)?.into_iter().next() else {
-                return Err(EngineError::MissingRecord { offset });
+            let record = match read_one(self.log.read_from(off, 1), off)? {
+                Ok(record) => record,
+                Err(range) => {
+                    // Which member they were meant for is lost with their keys.
+                    let to = g.give_up(off, &range, now);
+                    let committed = g.cursor.committed().get();
+                    self.sync_consumer_lag(group, committed);
+                    return Ok(self.given_up("", group, off, to, &range));
+                }
             };
             // SPARSE-OFFSET tolerance for a compacted log (#337): a record returned at an offset
             // ABOVE `off` means `off` was COMPACTED AWAY (a superseded value). The read advanced to
@@ -13786,7 +14120,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// [`ironbus_storage::log::Log::read_range_fd_range`] already applies (byte-for-byte the
     /// `read_range_raw` the copy path falls back to). A spliceable run BELOW
     /// [`EngineConfig::min_splice_bytes`] is likewise served as `Copy` (#1198, the shared
-    /// [`Engine::splice_meets_min`] gate): too small for the splice's fixed per-run costs, identical on
+    /// `splice_meets_min` gate): too small for the splice's fixed per-run costs, identical on
     /// the wire. On the fd path the returned [`StreamFdBatch::Fd`]
     /// holds the segment reader ALIVE (via its `Box<dyn SpliceSource>` holder) so a concurrent compaction
     /// retire cannot close the fd mid-splice.
@@ -13811,7 +14145,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if let Some(fd_run) = fd_run {
             // The min-splice size gate (#1198): a run below the threshold falls through to the
             // byte-identical copy fallback below — the splice's fixed per-run costs only pay above it.
-            if self.splice_meets_min(fd_run.len()) {
+            if splice_meets_min(fd_run.len(), self.min_splice_bytes) {
                 let file_offset = fd_run.file_offset();
                 let len = fd_run.len();
                 let first_offset = fd_run.first_offset();
@@ -13827,6 +14161,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                     // records (`run.records[sealed..]`), so the engine returns no tail here.
                     tail: Vec::new(),
                     next_offset,
+                    gap: None,
                 });
             }
         }
@@ -13835,8 +14170,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let next_offset = raw.next_offset;
         Ok(StreamFdBatch::Copy(StreamRawBatch {
             raw,
-            tail: Vec::new(),
             next_offset,
+            ..StreamRawBatch::default()
         }))
     }
 
@@ -13854,16 +14189,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// safe to change at any time. `0` splices every non-empty run.
     pub fn set_min_splice_bytes(&mut self, bytes: u64) {
         self.min_splice_bytes = bytes;
-    }
-
-    /// The ONE splice-vs-copy SIZE gate (#1198) every `sendfile(2)` decision consults — the Tier-S
-    /// [`Engine::stream_fetch_fd_in`] / [`Engine::stream_fetch_fd_in_stream`] and the Tier-W
-    /// [`Engine::work_batch_fd_in`] all route a spliceable run through this single predicate, so the
-    /// min-splice policy cannot drift between tiers: `true` iff a run of `len` on-disk bytes is at or
-    /// above [`Engine::min_splice_bytes`] (a below-threshold run takes the byte-identical copy path).
-    #[cfg(target_os = "linux")]
-    fn splice_meets_min(&self, len: usize) -> bool {
-        u64::try_from(len).unwrap_or(u64::MAX) >= self.min_splice_bytes
     }
 
     /// The name of the ONE designated group whose ack confirms a Level-2 produce (#497). Defaults to
@@ -14817,6 +15142,69 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
+    /// Starts a streaming fetch: checks that the group is a streaming one, marks it active, and returns the
+    /// log to read. While the group is paused (#771) there is none, and the fetch is an empty batch.
+    fn begin_stream_fetch(
+        &mut self,
+        stream: &str,
+        group: &str,
+    ) -> Result<Option<&Log<F, C>>, EngineError> {
+        let unknown = || EngineError::UnknownStream {
+            name: stream.to_string(),
+        };
+        let id = if stream.is_empty() {
+            StreamId::default_stream()
+        } else {
+            let id = StreamId::named(stream)?;
+            // This opens a stream again that was closed to stay within the limit of open ones (#565), but
+            // never creates one.
+            if !self.ensure_named_stream_resident(&id)? {
+                return Err(unknown());
+            }
+            id
+        };
+        // Any other group hands out messages one by one, each under a lease. A fetch would bypass that.
+        if !self.is_streaming_in_stream(stream, group) {
+            return Err(EngineError::CumulativeAckOnWorkGroup);
+        }
+        let now = self.log.now_monotonic();
+        let g = if id.is_default() {
+            self.groups.get_mut(group)
+        } else {
+            self.named_group_mut(&id, group)
+        };
+        if let Some(g) = g {
+            // From now on the group's committed offset holds back retention (#424).
+            g.last_activity = now;
+            g.touched = true;
+            if g.pause_active(now) {
+                return Ok(None);
+            }
+        }
+        let log = if id.is_default() {
+            Some(&self.log)
+        } else {
+            self.streams.get(&id)
+        };
+        log.map(Some).ok_or_else(unknown)
+    }
+
+    /// Accounts for a streaming fetch that returns `records` messages and stepped over the `damaged` ones.
+    fn end_stream_fetch(
+        &mut self,
+        stream: &str,
+        group: &str,
+        window: Window,
+        damaged: Option<DamagedRange>,
+        records: u64,
+    ) -> Option<DamageGap> {
+        self.counters.delivered = self.counters.delivered.saturating_add(records);
+        let range = damaged?;
+        // What lies between the start of the window and the damage was removed by compaction.
+        let from = Offset::new(window.start.get().max(range.from));
+        Some(self.damage_gap(stream, group, from, Offset::new(range.to), &range))
+    }
+
     /// Serves a Tier-S STREAMING fetch (#544, M1-I7): a CONTIGUOUS batch of records starting at the
     /// consumer-managed `start_offset`, bounded by `max_records` / `max_bytes` and the flushed
     /// frontier — with NO lease grant, NO generation fence, and NO per-record cursor write. This is the
@@ -14849,57 +15237,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn stream_fetch_in(
         &mut self,
         group: &str,
-        _member: MemberId,
+        member: MemberId,
         start_offset: Offset,
         max_records: usize,
         max_bytes: Option<usize>,
     ) -> Result<StreamBatch, EngineError> {
-        // A streaming fetch belongs to a streaming group ONLY. A Tier-W (lease) group must keep using
-        // the poll/Fetch path; serving it a contiguous lease-free batch would bypass its lease/cursor
-        // semantics. Reject with the wrong-mode error rather than silently degrade the work-queue.
-        if !self.is_streaming_in(group) {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
-        let now = self.log.now_monotonic();
-        // A fetch IS activity: refresh the idle stamp and mark the group touched so its committed
-        // cursor pins the retention floor (#277 / #424), exactly like a Tier-W poll.
-        if let Some(g) = self.groups.get_mut(group) {
-            g.last_activity = now;
-            g.touched = true;
-            // The PAUSE gate (#771), the Tier-S twin of the `poll_in` gate: a paused streaming
-            // group's fetch is an EMPTY batch (resuming at the caller's own offset, so nothing is
-            // skipped) without reading the log. A streaming group holds no leases, so the gate is
-            // pure delivery suppression here.
-            if g.pause_active(now) {
-                return Ok(StreamBatch {
-                    records: Vec::new(),
-                    next_offset: start_offset,
-                });
-            }
-        }
-        // The contiguous read off the durable, flushed prefix. `Log::read_range` bounds the read by the
-        // flushed frontier (no un-flushed record is served), `max_records`, and `max_bytes`, and
-        // returns the SAME CRC-validated records the Tier-W poll's `read_from` does — the single shared
-        // read primitive. NO lease is claimed, NO cursor is written: this is the whole point.
-        let records = self.log.read_range(start_offset, max_records, max_bytes)?;
-        // The consumer resumes from one past the last record served (or `start_offset` when empty). The
-        // records are contiguous and offset-ordered, so the last one's offset + 1 is the resume point;
-        // it never exceeds the flushed head (read_range clamps to it). `checked_next` only returns
-        // `None` at the `u64::MAX` boundary a real deployment never reaches; fall back to the record's
-        // own offset there rather than wrap, mirroring `AckCursor::ack`'s exhausted-boundary handling.
-        let next_offset = records.last().map_or(start_offset, |r| {
-            r.offset.checked_next().unwrap_or(r.offset)
-        });
-        // Count the streaming deliveries on the SAME `delivered` counter the Tier-W poll drives, so the
-        // observability taxonomy is unchanged (no new counter). A streaming delivery is never a
-        // redelivery from the broker's view (the broker keeps no per-delivery state); a consumer-driven
-        // re-read after an uncommitted crash is invisible here, exactly as the at-least-once contract
-        // intends.
-        self.counters.delivered = self.counters.delivered.saturating_add(records.len() as u64);
-        Ok(StreamBatch {
-            records,
-            next_offset,
-        })
+        self.stream_fetch_in_stream("", group, member, start_offset, max_records, max_bytes)
     }
 
     /// Serves a Tier-S streaming fetch in the default work-group (#544): delegates to
@@ -14932,8 +15275,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// policy but is NOT used: a streaming consumer manages its own offset, so the contiguous read is not
     /// member-routed — the SAME choice the default stream's `stream_fetch_in` makes (so a `key_shared`
     /// named group that is ALSO marked streaming serves the full contiguous run, key routing inert on the
-    /// streaming path, matching the default). The default stream (`""`) routes to
-    /// [`Engine::stream_fetch_in`] BYTE-FOR-BYTE.
+    /// streaming path, matching the default). [`Engine::stream_fetch_in`] is this function for the default
+    /// stream (`""`).
     ///
     /// # Errors
     /// [`EngineError::InvalidStreamName`] for a malformed name, [`EngineError::UnknownStream`] for a
@@ -14943,66 +15286,24 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         &mut self,
         stream: &str,
         group: &str,
-        member: MemberId,
+        _member: MemberId,
         start_offset: Offset,
         max_records: usize,
         max_bytes: Option<usize>,
     ) -> Result<StreamBatch, EngineError> {
-        // The DEFAULT stream ("") delegates to `stream_fetch_in` (which itself ignores the member on the
-        // contiguous read). A NAMED stream is likewise not member-routed on the streaming path (see the
-        // doc), so `member` is only forwarded to the default delegate and otherwise unreferenced below.
-        if stream.is_empty() {
-            return self.stream_fetch_in(group, member, start_offset, max_records, max_bytes);
-        }
-        let id = StreamId::named(stream)?;
-        // Reopen a KNOWN stream the hot-set LRU evicted (resuming its durable cursor from disk), else
-        // reject a never-declared one (#565): a streaming fetch is a consume, so it resumes an evicted
-        // stream but never creates a new one.
-        if !self.ensure_named_stream_resident(&id)? {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        }
-        // A streaming fetch belongs to a STREAMING named group ONLY (the same wrong-mode guard as
-        // `stream_fetch_in`): a Tier-W named group must keep using the poll/Fetch path.
-        if !self.is_streaming_in_stream(stream, group) {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
-        // A fetch IS activity: refresh the named group's idle stamp and mark it touched so its committed
-        // cursor pins the per-stream retention floor, exactly like the default streaming fetch. The
-        // `named_group_mut` borrow ends before the read below (disjoint fields), so the borrows never
-        // overlap.
-        let now = self.streams.get(&id).map_or(0, Log::now_monotonic);
-        if let Some(g) = self.named_group_mut(&id, group) {
-            g.last_activity = now;
-            g.touched = true;
-            // The PAUSE gate (#771), the named Tier-S twin of the `stream_fetch_in` gate: a paused
-            // named streaming group's fetch is an EMPTY batch at the caller's own offset.
-            if g.pause_active(now) {
-                return Ok(StreamBatch {
-                    records: Vec::new(),
-                    next_offset: start_offset,
-                });
-            }
-        }
-        // The contiguous read off THIS stream's durable, flushed prefix — the SAME `Log::read_range`
-        // primitive the default streaming fetch and the Tier-W named poll use. NO lease, NO cursor write.
-        let Some(log) = self.streams.get(&id) else {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
+        let window = Window {
+            start: start_offset,
+            max_records,
+            max_bytes,
         };
-        let records = log.read_range(start_offset, max_records, max_bytes)?;
-        // Resume one past the last record served (or `start_offset` when empty), mirroring
-        // `stream_fetch_in`'s `next_offset`.
-        let next_offset = records.last().map_or(start_offset, |r| {
-            r.offset.checked_next().unwrap_or(r.offset)
-        });
-        self.counters.delivered = self.counters.delivered.saturating_add(records.len() as u64);
-        Ok(StreamBatch {
-            records,
-            next_offset,
-        })
+        let Some(log) = self.begin_stream_fetch(stream, group)? else {
+            return Ok(StreamBatch::empty(start_offset));
+        };
+        let (damaged, mut batch) =
+            read_past_damage(window, |w| read_batch(log, w), StreamBatch::empty)?;
+        let records = batch.records.len() as u64;
+        batch.gap = self.end_stream_fetch(stream, group, window, damaged, records);
+        Ok(batch)
     }
 
     /// Resolves the SEEK-BY-TIME bounds of a Tier-S streaming fetch in the DEFAULT work-group to log
@@ -15098,66 +15399,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn stream_fetch_raw_in(
         &mut self,
         group: &str,
-        _member: MemberId,
+        member: MemberId,
         start_offset: Offset,
         max_records: usize,
         max_bytes: Option<usize>,
     ) -> Result<StreamRawBatch, EngineError> {
-        // The wrong-mode guard and activity refresh are IDENTICAL to `stream_fetch_in`: a raw fetch is
-        // the same Tier-S streaming fetch, only the delivery encoding differs.
-        if !self.is_streaming_in(group) {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
-        let now = self.log.now_monotonic();
-        if let Some(g) = self.groups.get_mut(group) {
-            g.last_activity = now;
-            g.touched = true;
-            // The PAUSE gate (#771), identical to `stream_fetch_in`'s: a paused streaming group's
-            // raw fetch is an EMPTY batch at the caller's own offset, no log read.
-            if g.pause_active(now) {
-                return Ok(StreamRawBatch {
-                    raw: RawByteRun {
-                        bytes: bytes::Bytes::new(),
-                        first_offset: start_offset,
-                        record_count: 0,
-                        next_offset: start_offset,
-                    },
-                    tail: Vec::new(),
-                    next_offset: start_offset,
-                });
-            }
-        }
-        // The contiguous SEALED prefix as raw on-disk frame bytes (zero-copy, no body decode), plus the
-        // resume point for anything this single-segment raw read did not serve.
-        let (raw, tail_from) = self
-            .log
-            .read_range_raw(start_offset, max_records, max_bytes)?;
-        // Materialize the ACTIVE-tail remainder (if any), bounded by the records the raw run did NOT
-        // already serve and the residual byte budget, so the raw + tail run never exceeds the request.
-        let raw_count = usize::try_from(raw.record_count).unwrap_or(usize::MAX);
-        let tail = match tail_from {
-            Some(from) if raw_count < max_records => {
-                let remaining = max_records - raw_count;
-                // The byte budget the raw run already consumed cannot be cheaply known here; pass the
-                // ORIGINAL `max_bytes` so the tail is bounded by the same cap (the first-frame-always
-                // rule keeps a single over-cap tail record from stalling). The record-count remainder is
-                // the hard bound that keeps raw + tail within the request.
-                self.log.read_range(from, remaining, max_bytes)?
-            }
-            _ => Vec::new(),
-        };
-        // The resume offset is one past the last record across raw and tail (or `start_offset` when
-        // both are empty), mirroring `stream_fetch_in`'s `next_offset`.
-        let next_offset = tail.last().map_or(raw.next_offset, |r| {
-            r.offset.checked_next().unwrap_or(r.offset)
-        });
-        let total = raw.record_count.saturating_add(tail.len() as u64);
-        self.counters.delivered = self.counters.delivered.saturating_add(total);
-        Ok(StreamRawBatch {
-            raw,
-            tail,
-            next_offset,
-        })
+        self.stream_fetch_raw_in_stream("", group, member, start_offset, max_records, max_bytes)
     }
 
     /// Serves a Tier-S streaming RAW fetch in the default work-group (#541): delegates to
@@ -15182,7 +15429,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// accounting as [`Engine::stream_fetch_in_stream`], so the raw and per-record named streaming fetches
     /// are interchangeable on the wire (the records reconstructed from `raw` plus `tail` are EXACTLY the
     /// records `stream_fetch_in_stream` would return for the same window). NO lease, NO fence, NO cursor
-    /// write. The default stream (`""`) routes to [`Engine::stream_fetch_raw_in`] BYTE-FOR-BYTE.
+    /// write. [`Engine::stream_fetch_raw_in`] is this function for the default stream (`""`).
     ///
     /// # Errors
     /// [`EngineError::InvalidStreamName`] for a malformed name, [`EngineError::UnknownStream`] for a
@@ -15192,83 +15439,24 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         &mut self,
         stream: &str,
         group: &str,
-        member: MemberId,
+        _member: MemberId,
         start_offset: Offset,
         max_records: usize,
         max_bytes: Option<usize>,
     ) -> Result<StreamRawBatch, EngineError> {
-        // As `stream_fetch_in_stream`: `member` is only forwarded to the default-stream delegate; the
-        // named streaming raw read is not member-routed.
-        if stream.is_empty() {
-            return self.stream_fetch_raw_in(group, member, start_offset, max_records, max_bytes);
-        }
-        let id = StreamId::named(stream)?;
-        // Mode-aware existence (#597): a shared-mode stream exists without a per-stream log. The
-        // wrong-mode guard below then rejects it — Tier-S cannot be enabled in shared mode
-        // (`set_streaming_in_stream` fail-closes), so a shared raw fetch is always a typed reject.
-        let resident = if self.shared_wal.is_some() {
-            self.known_named_streams.contains(&id)
-        } else {
-            self.streams.get(&id).is_some()
+        let window = Window {
+            start: start_offset,
+            max_records,
+            max_bytes,
         };
-        if !resident {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        }
-        // The same wrong-mode guard as `stream_fetch_raw_in`: a raw fetch is the same Tier-S streaming
-        // fetch, only the delivery encoding differs.
-        if !self.is_streaming_in_stream(stream, group) {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
-        let now = self.streams.get(&id).map_or(0, Log::now_monotonic);
-        if let Some(g) = self.named_group_mut(&id, group) {
-            g.last_activity = now;
-            g.touched = true;
-            // The PAUSE gate (#771), identical to the default-stream raw fetch's: a paused named
-            // streaming group's raw fetch is an EMPTY batch at the caller's own offset.
-            if g.pause_active(now) {
-                return Ok(StreamRawBatch {
-                    raw: RawByteRun {
-                        bytes: bytes::Bytes::new(),
-                        first_offset: start_offset,
-                        record_count: 0,
-                        next_offset: start_offset,
-                    },
-                    tail: Vec::new(),
-                    next_offset: start_offset,
-                });
-            }
-        }
-        let Some(log) = self.streams.get(&id) else {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
+        let Some(log) = self.begin_stream_fetch(stream, group)? else {
+            return Ok(StreamRawBatch::empty(start_offset));
         };
-        // The contiguous SEALED prefix as raw on-disk frame bytes (zero-copy), plus the resume point for
-        // anything this single-segment raw read did not serve — the SAME primitive the default path uses.
-        let (raw, tail_from) = log.read_range_raw(start_offset, max_records, max_bytes)?;
-        // Materialize the ACTIVE-tail remainder (if any), bounded by the records the raw run did NOT
-        // already serve and the residual byte budget, so raw + tail never exceeds the request — identical
-        // to `stream_fetch_raw_in`.
-        let raw_count = usize::try_from(raw.record_count).unwrap_or(usize::MAX);
-        let tail = match tail_from {
-            Some(from) if raw_count < max_records => {
-                let remaining = max_records - raw_count;
-                log.read_range(from, remaining, max_bytes)?
-            }
-            _ => Vec::new(),
-        };
-        let next_offset = tail.last().map_or(raw.next_offset, |r| {
-            r.offset.checked_next().unwrap_or(r.offset)
-        });
-        let total = raw.record_count.saturating_add(tail.len() as u64);
-        self.counters.delivered = self.counters.delivered.saturating_add(total);
-        Ok(StreamRawBatch {
-            raw,
-            tail,
-            next_offset,
-        })
+        let (damaged, mut batch) =
+            read_past_damage(window, |w| read_raw_batch(log, w), StreamRawBatch::empty)?;
+        let records = batch.records();
+        batch.gap = self.end_stream_fetch(stream, group, window, damaged, records);
+        Ok(batch)
     }
 
     /// The Linux `sendfile(2)` zero-copy sibling of [`Engine::stream_fetch_raw_in`] (#1034 / #658):
@@ -15284,7 +15472,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// (offloaded) slot, a no-fd backend (memory / `O_DIRECT`), or a not-yet-indexed active tail — reusing
     /// the exact fail-closed reroutes [`ironbus_storage::log::Log::read_range_fd_range`] already applies.
     /// A spliceable run BELOW [`EngineConfig::min_splice_bytes`] is likewise served through the copy path
-    /// (#1198, the shared [`Engine::splice_meets_min`] gate): too small for the splice's fixed per-run
+    /// (#1198, the shared `splice_meets_min` gate): too small for the splice's fixed per-run
     /// costs, identical on the wire. On
     /// the fd path the returned [`StreamFdBatch::Fd`] holds the segment reader ALIVE (via its
     /// `Box<dyn SpliceSource>` holder) so a concurrent compaction retire cannot close the fd mid-splice.
@@ -15296,7 +15484,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn stream_fetch_fd_in(
         &mut self,
         group: &str,
-        _member: MemberId,
+        member: MemberId,
         start_offset: Offset,
         max_records: usize,
         max_bytes: Option<usize>,
@@ -15304,95 +15492,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     where
         <F as Filesystem>::File: 'static,
     {
-        // The wrong-mode guard, activity refresh, and PAUSE gate are IDENTICAL to `stream_fetch_raw_in`.
-        if !self.is_streaming_in(group) {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
-        let now = self.log.now_monotonic();
-        if let Some(g) = self.groups.get_mut(group) {
-            g.last_activity = now;
-            g.touched = true;
-            if g.pause_active(now) {
-                return Ok(StreamFdBatch::Copy(StreamRawBatch {
-                    raw: RawByteRun {
-                        bytes: bytes::Bytes::new(),
-                        first_offset: start_offset,
-                        record_count: 0,
-                        next_offset: start_offset,
-                    },
-                    tail: Vec::new(),
-                    next_offset: start_offset,
-                }));
-            }
-        }
-        // Try the zero-copy fd path first. `read_range_fd_range` fail-closes (returns `None`) for every
-        // case the copy path must handle, so a `Some` here is a genuine spliceable sealed run.
-        let (fd_run, tail_from) =
-            self.log
-                .read_range_fd_range(start_offset, max_records, max_bytes)?;
-        if let Some(fd_run) = fd_run {
-            // The min-splice size gate (#1198): a run below the threshold falls through to the
-            // byte-identical copy fallback below — the splice's fixed per-run costs only pay above it.
-            if self.splice_meets_min(fd_run.len()) {
-                // ACTIVE-tail remainder, bounded exactly as `stream_fetch_raw_in` bounds it.
-                let fd_count = usize::try_from(fd_run.record_count()).unwrap_or(usize::MAX);
-                let tail = match tail_from {
-                    Some(from) if fd_count < max_records => {
-                        self.log
-                            .read_range(from, max_records - fd_count, max_bytes)?
-                    }
-                    _ => Vec::new(),
-                };
-                let next_offset = tail.last().map_or(fd_run.next_offset(), |r| {
-                    r.offset.checked_next().unwrap_or(r.offset)
-                });
-                let total = fd_run.record_count().saturating_add(tail.len() as u64);
-                let file_offset = fd_run.file_offset();
-                let len = fd_run.len();
-                let first_offset = fd_run.first_offset();
-                let record_count = fd_run.record_count();
-                // `self.log` borrow ended above (the tail read was its last use); bump the counter now.
-                self.counters.delivered = self.counters.delivered.saturating_add(total);
-                return Ok(StreamFdBatch::Fd {
-                    holder: Box::new(fd_run),
-                    file_offset,
-                    len,
-                    first_offset,
-                    record_count,
-                    tail,
-                    next_offset,
-                });
-            }
-        }
-        // Copy fallback: byte-for-byte the body of `stream_fetch_raw_in` post-guard.
-        let (raw, tail_from) = self
-            .log
-            .read_range_raw(start_offset, max_records, max_bytes)?;
-        let raw_count = usize::try_from(raw.record_count).unwrap_or(usize::MAX);
-        let tail = match tail_from {
-            Some(from) if raw_count < max_records => {
-                self.log
-                    .read_range(from, max_records - raw_count, max_bytes)?
-            }
-            _ => Vec::new(),
-        };
-        let next_offset = tail.last().map_or(raw.next_offset, |r| {
-            r.offset.checked_next().unwrap_or(r.offset)
-        });
-        let total = raw.record_count.saturating_add(tail.len() as u64);
-        self.counters.delivered = self.counters.delivered.saturating_add(total);
-        Ok(StreamFdBatch::Copy(StreamRawBatch {
-            raw,
-            tail,
-            next_offset,
-        }))
+        self.stream_fetch_fd_in_stream("", group, member, start_offset, max_records, max_bytes)
     }
 
     /// The NAMED-stream twin of [`Engine::stream_fetch_fd_in`] (#1034 / #658): the `sendfile(2)` zero-copy
     /// sibling of [`Engine::stream_fetch_raw_in_stream`]. Routes a named stream to its OWN per-stream log's
     /// [`ironbus_storage::log::Log::read_range_fd_range`], with the IDENTICAL existence + wrong-mode guard,
-    /// activity refresh, PAUSE gate, and `delivered` accounting as `stream_fetch_raw_in_stream`. The default
-    /// stream (`""`) routes to [`Engine::stream_fetch_fd_in`] BYTE-FOR-BYTE. FAIL-CLOSES to
+    /// activity refresh, PAUSE gate, and `delivered` accounting as `stream_fetch_raw_in_stream`.
+    /// [`Engine::stream_fetch_fd_in`] is this function for the default stream (`""`). FAIL-CLOSES to
     /// [`StreamFdBatch::Copy`] for every non-spliceable window, exactly as `stream_fetch_fd_in`.
     ///
     /// # Errors
@@ -15404,7 +15511,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         &mut self,
         stream: &str,
         group: &str,
-        member: MemberId,
+        _member: MemberId,
         start_offset: Offset,
         max_records: usize,
         max_bytes: Option<usize>,
@@ -15412,97 +15519,29 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     where
         <F as Filesystem>::File: 'static,
     {
-        if stream.is_empty() {
-            return self.stream_fetch_fd_in(group, member, start_offset, max_records, max_bytes);
-        }
-        let id = StreamId::named(stream)?;
-        // Mode-aware existence (#597), identical to `stream_fetch_raw_in_stream`.
-        let resident = if self.shared_wal.is_some() {
-            self.known_named_streams.contains(&id)
-        } else {
-            self.streams.get(&id).is_some()
+        let window = Window {
+            start: start_offset,
+            max_records,
+            max_bytes,
         };
-        if !resident {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        }
-        if !self.is_streaming_in_stream(stream, group) {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
-        let now = self.streams.get(&id).map_or(0, Log::now_monotonic);
-        if let Some(g) = self.named_group_mut(&id, group) {
-            g.last_activity = now;
-            g.touched = true;
-            if g.pause_active(now) {
-                return Ok(StreamFdBatch::Copy(StreamRawBatch {
-                    raw: RawByteRun {
-                        bytes: bytes::Bytes::new(),
-                        first_offset: start_offset,
-                        record_count: 0,
-                        next_offset: start_offset,
-                    },
-                    tail: Vec::new(),
-                    next_offset: start_offset,
-                }));
-            }
-        }
-        let Some(log) = self.streams.get(&id) else {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
+        let empty = |at| StreamFdBatch::Copy(StreamRawBatch::empty(at));
+        let min_splice_bytes = self.min_splice_bytes;
+        let Some(log) = self.begin_stream_fetch(stream, group)? else {
+            return Ok(empty(start_offset));
         };
-        let (fd_run, tail_from) = log.read_range_fd_range(start_offset, max_records, max_bytes)?;
-        if let Some(fd_run) = fd_run {
-            // The min-splice size gate (#1198): a run below the threshold falls through to the
-            // byte-identical copy fallback below — the splice's fixed per-run costs only pay above it.
-            if self.splice_meets_min(fd_run.len()) {
-                let fd_count = usize::try_from(fd_run.record_count()).unwrap_or(usize::MAX);
-                let tail = match tail_from {
-                    Some(from) if fd_count < max_records => {
-                        log.read_range(from, max_records - fd_count, max_bytes)?
-                    }
-                    _ => Vec::new(),
-                };
-                let next_offset = tail.last().map_or(fd_run.next_offset(), |r| {
-                    r.offset.checked_next().unwrap_or(r.offset)
-                });
-                let total = fd_run.record_count().saturating_add(tail.len() as u64);
-                let file_offset = fd_run.file_offset();
-                let len = fd_run.len();
-                let first_offset = fd_run.first_offset();
-                let record_count = fd_run.record_count();
-                // `log` borrow (of `self.streams`) ended above; bump the counter now.
-                self.counters.delivered = self.counters.delivered.saturating_add(total);
-                return Ok(StreamFdBatch::Fd {
-                    holder: Box::new(fd_run),
-                    file_offset,
-                    len,
-                    first_offset,
-                    record_count,
-                    tail,
-                    next_offset,
-                });
-            }
-        }
-        let (raw, tail_from) = log.read_range_raw(start_offset, max_records, max_bytes)?;
-        let raw_count = usize::try_from(raw.record_count).unwrap_or(usize::MAX);
-        let tail = match tail_from {
-            Some(from) if raw_count < max_records => {
-                log.read_range(from, max_records - raw_count, max_bytes)?
-            }
-            _ => Vec::new(),
+        let read = |w| read_fd_batch(log, w, min_splice_bytes);
+        let (damaged, mut batch) = read_past_damage(window, read, empty)?;
+        let (records, gap) = match &mut batch {
+            StreamFdBatch::Fd {
+                record_count,
+                tail,
+                gap,
+                ..
+            } => (record_count.saturating_add(tail.len() as u64), gap),
+            StreamFdBatch::Copy(batch) => (batch.records(), &mut batch.gap),
         };
-        let next_offset = tail.last().map_or(raw.next_offset, |r| {
-            r.offset.checked_next().unwrap_or(r.offset)
-        });
-        let total = raw.record_count.saturating_add(tail.len() as u64);
-        self.counters.delivered = self.counters.delivered.saturating_add(total);
-        Ok(StreamFdBatch::Copy(StreamRawBatch {
-            raw,
-            tail,
-            next_offset,
-        }))
+        *gap = self.end_stream_fetch(stream, group, window, damaged, records);
+        Ok(batch)
     }
 
     /// Commits a Tier-S STREAMING group's cursor up to the EXCLUSIVE offset `up_to` (#544, M1-I7): the
@@ -15773,13 +15812,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 return Ok(AckResult::Fenced);
             };
             // Read the record for the forensic copy. A read at a compacted-away offset returns the
-            // next survivor; the filter drops it so a compacted message terms as a plain drop.
-            let record = self
-                .log
-                .read_from(token.offset, 1)?
-                .into_iter()
-                .next()
-                .filter(|r| r.offset == token.offset);
+            // next survivor; the filter drops it so a compacted message terms as a plain drop. So does
+            // one that was damaged after it was delivered.
+            let record = match self.log.read_from(token.offset, 1) {
+                Ok(records) => records
+                    .into_iter()
+                    .next()
+                    .filter(|r| r.offset == token.offset),
+                Err(StorageError::Damaged(_)) => None,
+                Err(e) => return Err(e.into()),
+            };
             if let Some(record) = record {
                 // FAN OUT with reason Rejected, append+fsync BEFORE the commit below — the same
                 // ordering + per-target idempotency contract as `dead_letter_in`. An error
@@ -16287,6 +16329,35 @@ mod tests {
     use ironbus_core::delivery::DeliveryConfig;
     use ironbus_core::types::RecordFlags;
     use ironbus_storage::fs::InMemoryFs;
+
+    #[test]
+    fn an_error_behind_damage_does_not_hide_the_damage() {
+        let damaged = DamagedRange {
+            segment_id: 0,
+            from: 4,
+            to: 6,
+            start_byte: 64,
+            end_byte: 128,
+            reason: ironbus_storage::loss::ReasonCode::CorruptRecordBody,
+        };
+        let window = Window {
+            start: Offset::new(4),
+            max_records: 10,
+            max_bytes: None,
+        };
+        let read = |asked: Window| {
+            if asked.start == window.start {
+                return Err(StorageError::Damaged(damaged));
+            }
+            assert_eq!(asked.start, Offset::new(6));
+            Err(StorageError::Io(std::io::Error::other("injected")))
+        };
+        let (found, batch) = read_past_damage(window, read, StreamBatch::empty).unwrap();
+        assert_eq!(found, Some(damaged));
+        assert!(batch.records.is_empty());
+        // The next fetch starts behind the damage and returns the error.
+        assert_eq!(batch.next_offset, Offset::new(6));
+    }
 
     // Regression for #893: `EngineError::source()` must forward the wrapped typed reason for the
     // `InvalidSubject`/`BindRejected` variants so a chain-walk can downcast to the root error, not
@@ -17836,6 +17907,7 @@ mod tests {
                 Poll::Truncated { .. } => panic!("unexpected truncation"),
                 Poll::Compacted { .. } => panic!("unexpected compaction"),
                 Poll::Filtered { .. } => panic!("unexpected filtered"),
+                Poll::Damaged(_) => panic!("unexpected damage"),
             }
         }
         assert_eq!(
@@ -17888,6 +17960,7 @@ mod tests {
                 Poll::Truncated { .. } => panic!("unexpected truncation"),
                 Poll::Compacted { .. } => panic!("unexpected compaction"),
                 Poll::Filtered { .. } => panic!("unexpected filtered"),
+                Poll::Damaged(_) => panic!("unexpected damage"),
             }
         }
         // A 64-byte slot holds the leading 3 acked-ahead runs (offsets 1, 3, 5), so those are
@@ -19134,6 +19207,7 @@ mod tests {
                 Poll::Truncated { .. } => panic!("unexpected truncation"),
                 Poll::Compacted { .. } => panic!("unexpected compaction"),
                 Poll::Filtered { .. } => panic!("unexpected filtered"),
+                Poll::Damaged(_) => panic!("unexpected damage"),
             }
         }
         assert_eq!(
@@ -19770,6 +19844,8 @@ mod tests {
             // non-zero so the round-trip proves the new trailing field is carried.
             producer_out_of_order: 1357,
             filtered: 246,
+            damage_skips: 12,
+            damage_skipped_records: 3456,
         };
         let encoded = counters.encode_snapshot();
         assert_eq!(Counters::decode_snapshot(&encoded), counters);
@@ -20813,6 +20889,7 @@ mod tests {
                     Poll::Truncated { .. } => panic!("unexpected truncation"),
                     Poll::Compacted { .. } => panic!("unexpected compaction"),
                     Poll::Filtered { .. } => panic!("unexpected filtered"),
+                    Poll::Damaged(_) => panic!("unexpected damage"),
                     Poll::Idle => break,
                 }
                 now += 1;
@@ -21210,6 +21287,7 @@ mod tests {
                     Poll::Truncated { .. } => panic!("unexpected truncation"),
                     Poll::Compacted { .. } => panic!("unexpected compaction"),
                     Poll::Filtered { .. } => panic!("unexpected filtered"),
+                    Poll::Damaged(_) => panic!("unexpected damage"),
                     Poll::Idle => break,
                 }
                 lease_now += 1;
@@ -21499,6 +21577,49 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_that_cannot_be_read_is_logged() {
+        use crate::actor::DirectEngine;
+        use ironbus_proto::frame::{encode_frame, FrameType};
+        use ironbus_proto::message::{encode_fetch, FetchBody};
+        use ironbus_storage::fault::FaultFs;
+        let mut fetch = Vec::new();
+        let one = FetchBody {
+            max_records: 1,
+            max_bytes: 0,
+            expires_ms: 0,
+            no_wait: true,
+        };
+        encode_fetch(&one, &mut fetch);
+        for (ty, body) in [
+            (FrameType::Flow, 1u32.to_le_bytes().to_vec()),
+            (FrameType::Fetch, fetch),
+        ] {
+            let events = logged(|| {
+                let (fs, control) = FaultFs::new(InMemoryFs::new());
+                let mut e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
+                e.produce(&Append {
+                    timestamp_ms: 0,
+                    flags: RecordFlags::EMPTY,
+                    key: b"",
+                    headers: b"",
+                    payload: b"message",
+                })
+                .unwrap();
+                let broker = DirectEngine::new(e);
+                let mut session = crate::session::Session::new();
+                for (ty, body) in [(FrameType::Connect, Vec::new()), (ty, body)] {
+                    let mut request = Vec::new();
+                    encode_frame(ty, &body, &mut request).unwrap();
+                    session.process(&broker, &request, &mut Vec::new()).unwrap();
+                    control.set_fail_read(true);
+                }
+            });
+            let about = |event: &&String| event.contains("reading messages failed");
+            assert_eq!(events.iter().filter(about).count(), 1, "{events:?}");
+        }
+    }
+
+    #[test]
     fn drop_oldest_force_reaps_a_stuck_consumer_and_accepts_the_produce() {
         // A STUCK consumer leases offset 0 but never acks, so its committed stays 0 and the
         // consumer-safe reaper can never reclaim segment 0. Under DropOldest, producing past the
@@ -21702,6 +21823,7 @@ mod tests {
                 Poll::Truncated { .. } => panic!("must not re-truncate the same gap"),
                 Poll::Compacted { .. } => panic!("unexpected compaction"),
                 Poll::Filtered { .. } => panic!("unexpected filtered"),
+                Poll::Damaged(_) => panic!("unexpected damage"),
                 Poll::Parked { .. } => {}
             }
         }
@@ -21739,6 +21861,7 @@ mod tests {
                     Poll::Truncated { .. } => panic!("a caught-up consumer is never truncated"),
                     Poll::Compacted { .. } => panic!("unexpected compaction"),
                     Poll::Filtered { .. } => panic!("unexpected filtered"),
+                    Poll::Damaged(_) => panic!("unexpected damage"),
                     Poll::Parked { .. } => {}
                     Poll::Idle => break,
                 }

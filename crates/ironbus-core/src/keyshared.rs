@@ -234,6 +234,13 @@ impl KeyRouter {
         }
     }
 
+    /// Clears the in-flight entries of the offsets from `from` up to but not including `to`, freeing their
+    /// keys. Linear in the number of busy keys, however long the range is.
+    pub fn clear_range(&mut self, from: Offset, to: Offset) {
+        self.in_flight
+            .retain(|_, &mut off| off < from.get() || off >= to.get());
+    }
+
     /// Drops every in-flight entry strictly below `committed`, keeping the per-key map bounded to
     /// the in-flight window (mirrors how the session prunes its `leased` map past the committed
     /// cursor). Only an offset strictly below the committed cursor is acked, so the entry at
@@ -596,6 +603,17 @@ mod tests {
             RouteDecision::KeyBusy,
             "the key at off == committed is still busy: its next record must wait"
         );
+    }
+
+    #[test]
+    fn clear_range_frees_only_the_keys_of_its_offsets() {
+        let mut router = KeyRouter::new();
+        for offset in 1..=5u8 {
+            router.mark_in_flight(&[offset], Offset::new(offset.into()));
+        }
+        router.clear_range(Offset::new(2), Offset::new(4));
+        let busy: Vec<_> = router.in_flight.values().copied().collect();
+        assert_eq!(busy, [1, 4, 5]);
     }
 
     #[test]

@@ -13,20 +13,22 @@ use crate::cold::{
     cold_object_name, parse_cold_object_name, ColdEntry, ColdManifest, ColdStorageConfig,
     ColdStore, COLD_MANIFEST_DAMAGED_FILE, COLD_MANIFEST_FILE, COLD_ORPHANS_SUBDIR,
 };
+use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
 use crate::io::{InMemoryFile, RandomAccessFile};
 use crate::loss::{LossEvent, LossReport, ReasonCode};
 use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
 use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
-    OwnedRecord, RawByteRun, RecoveryScan, SegmentReader, SegmentWriter, StorageError,
+    add_anchor, OwnedRecord, Position, RawByteRun, RecoveryScan, SegmentReader, SegmentWriter,
+    StorageError,
 };
 use bytes::Bytes;
 use ironbus_core::clock::Clock;
-use ironbus_core::codec::{BodyChecksums, RecordView};
+use ironbus_core::codec::{self, BodyChecksums, RecordView};
 use ironbus_core::format::{
-    RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SEGMENT_FLAG_ENCRYPTED, SEGMENT_FOOTER_LEN,
-    SEGMENT_HEADER_LEN,
+    COMPACTION_META_LEN, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SEGMENT_FLAG_ENCRYPTED,
+    SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN,
 };
 use ironbus_core::segment::SegmentHeader;
 use ironbus_core::types::{Offset, RecordFlags, Seq};
@@ -454,6 +456,8 @@ struct OrdinaryCandidate {
     tail_reason: Option<ReasonCode>,
     last_seq: Seq,
     header: SegmentHeader,
+    /// The seek index anchors of an unsealed segment, see [`RecoveryScan::anchors`].
+    anchors: Vec<Position>,
 }
 
 /// One COMPACTED (v2) segment discovered during compaction-aware recovery (#337): its survivor
@@ -482,16 +486,6 @@ struct RecoveredChain {
     /// The highest segment's recovery scan (always present: `recover` is only called non-empty).
     highest: RecoveryScan,
 }
-
-/// The byte stride between [`SegmentIndex`] anchors (#537): one sparse anchor per this many bytes of
-/// frame data, Kafka's `.index` default interval. It bounds a resident dense-segment index's RAM to
-/// `O(region_bytes / stride)` (independent of the record count) and the per-read forward scan from
-/// an anchor to `stride` bytes. 4 KiB on an 8 MiB edge segment is ~2048 anchors ≈ 32 KiB resident
-/// (vs ~1.86 MiB for a dense one-entry-per-36-byte-record index), well inside the tiny-profile RAM
-/// budget while keeping the bounded scan tiny (~114 minimum-size frames). NOT an on-disk constant:
-/// the index is in-memory only, rebuilt from the durable frames on reopen, so changing it is a pure
-/// memory/latency trade with no format or recovery impact.
-const SEGMENT_INDEX_STRIDE_BYTES: u64 = 4096;
 
 /// The RESIDENT, in-memory `offset -> byte position` seek index for ONE open DENSE (v1) segment
 /// (#483, sparsified by #537). It lets [`Log::read_from`] SEEK to a record's frame in near-O(1)
@@ -536,18 +530,8 @@ struct SegmentIndex {
     anchors: Vec<(u64, u64)>,
     /// How many records this index covers: the covered offset range is `[base_offset, base_offset +
     /// record_count)`. Tracked separately from `anchors.len()` because the index is SPARSE (far
-    /// fewer anchors than records). A read targeting an offset at or past `base_offset +
-    /// record_count` is in the not-yet-indexed tail, so the seek returns `None`.
+    /// fewer anchors than records).
     record_count: u64,
-    /// The frame byte stride between anchors: at most this many bytes separate consecutive anchors,
-    /// so a read forward-scans at most this far from an anchor to the target. Echoed from
-    /// [`SEGMENT_INDEX_STRIDE_BYTES`] (or set per-test); kept on the index so the append-extend path
-    /// uses the SAME stride the build used.
-    stride: u64,
-    /// The next byte position at or past which the next appended frame is anchored (the active
-    /// segment's running anchor boundary): advances by `stride` each time an anchor is taken, so the
-    /// append-seeded index stays byte-identical to a rebuild.
-    next_anchor_at: u64,
     /// The byte offset at which the valid record region ends: the read-forward upper bound, so a
     /// seek never materializes a frame from beyond the durable prefix (a torn tail or a footer). For
     /// the active segment this tracks the appended prefix (`write_pos`), which may include the
@@ -559,22 +543,61 @@ struct SegmentIndex {
     /// flush pending to the file first), so every record below `flushed_offset` is guaranteed in the
     /// file up to here. For a SEALED segment this equals `valid_end` (the whole region is durable).
     flushed_end: u64,
+    /// The damaged records found in this segment so far, in offset order. No anchor lies inside such a
+    /// range, but there is one at the record behind it.
+    damaged: Vec<DamagedRange>,
 }
 
 impl SegmentIndex {
+    /// The index of a segment whose records are all in the file, `record_count` of them up to `valid_end`.
+    fn new(
+        base_offset: u64,
+        record_count: u64,
+        valid_end: u64,
+        anchors: Vec<Position>,
+    ) -> SegmentIndex {
+        SegmentIndex {
+            base_offset,
+            anchors,
+            record_count,
+            valid_end,
+            flushed_end: valid_end,
+            damaged: Vec::new(),
+        }
+    }
+
+    /// The index of an unsealed segment that has just been scanned.
+    fn from_scan(scan: &RecoveryScan) -> SegmentIndex {
+        SegmentIndex::new(
+            scan.header.base_offset.get(),
+            scan.record_count,
+            scan.valid_end,
+            scan.anchors.clone(),
+        )
+    }
+
+    /// Takes in the record appended at `offset`, whose frame starts at `pos` and is `len` bytes long.
+    fn append(&mut self, offset: u64, pos: u64, len: u64) {
+        debug_assert_eq!(self.covered_end(), offset, "the index covers every record");
+        add_anchor(&mut self.anchors, (offset, pos));
+        self.record_count = self.record_count.saturating_add(1);
+        self.valid_end = pos.saturating_add(len);
+    }
+
+    /// The damaged range that `offset` lies in, if any.
+    fn damage_at(&self, offset: u64) -> Option<DamagedRange> {
+        let next = self.damaged.partition_point(|range| range.to <= offset);
+        self.damaged
+            .get(next)
+            .copied()
+            .filter(|range| range.from <= offset)
+    }
+
     /// The SEEK target for log offset `offset`: the `(anchor offset, anchor byte position)` of the
     /// nearest anchor AT OR BEFORE `offset`, so the caller seeks to the anchor byte position, reads
-    /// forward, and skips the (at most `stride`-bytes' worth of) records before `offset`. `None`
-    /// when `offset` is below the base or at/past the last covered offset (the caller then has no
-    /// in-range anchor to seek to and falls back to a full scan).
-    ///
-    /// `covered_end` is the first offset this index does NOT cover (the active segment's not-yet-
-    /// indexed tail begins here), so a target at or beyond it returns `None` rather than seeking to
-    /// the last anchor and reading a partially-indexed region.
-    fn seek_anchor(&self, offset: u64, covered_end: u64) -> Option<(u64, u64)> {
-        if offset < self.base_offset || offset >= covered_end {
-            return None;
-        }
+    /// forward, and skips the (at most `stride`-bytes' worth of) records before `offset`. Without one, the
+    /// segment's first record.
+    fn seek_anchor(&self, offset: u64) -> Position {
         // The anchors ascend by offset; find the last one whose offset is <= `offset`.
         let idx = self
             .anchors
@@ -582,11 +605,11 @@ impl SegmentIndex {
         idx.checked_sub(1)
             .and_then(|i| self.anchors.get(i))
             .copied()
+            .unwrap_or((self.base_offset, SEGMENT_HEADER_LEN as u64))
     }
 
     /// The first log offset this index does NOT yet cover (`base_offset + record_count`): the offset
-    /// the next appended record to the active segment will carry, used to EXTEND the active
-    /// segment's index and to bound [`SegmentIndex::seek_anchor`]'s covered range.
+    /// the next appended record to the active segment will carry.
     fn covered_end(&self) -> u64 {
         self.base_offset.saturating_add(self.record_count)
     }
@@ -661,17 +684,8 @@ struct CompactedIndex {
     /// The byte offset at which the survivor record region ends (the footer start): the
     /// read-forward upper bound, so a seek never materializes the trailing footer/compaction block.
     valid_end: u64,
-}
-
-impl CompactedIndex {
-    /// The frame byte position of the FIRST survivor whose offset is at or above `start`, if any.
-    /// A `start` that lands on a present survivor returns that survivor; a `start` in a compaction
-    /// HOLE (or below the lowest survivor) returns the next present survivor, so the read advances
-    /// over the gap; a `start` past the last survivor returns `None` (nothing left to seek to).
-    fn seek_at_or_after(&self, start: u64) -> Option<u64> {
-        let idx = self.entries.partition_point(|&(offset, _)| offset < start);
-        self.entries.get(idx).map(|&(_, byte_pos)| byte_pos)
-    }
+    /// The damaged survivors found so far.
+    damaged: Vec<DamagedRange>,
 }
 
 /// A shared, resident sparse `.tindex` anchor list (#772): the ascending `(offset, exclusive
@@ -1104,6 +1118,26 @@ struct ReadBounds {
     max: usize,
     /// The optional cap on total ENCODED frame bytes across the whole read (`None` = uncapped).
     max_bytes: Option<usize>,
+}
+
+/// Where a read of a dense segment starts and ends, from [`Log::seek_in_segment`].
+struct Seek {
+    /// The record to start from, at or before the first wanted one.
+    from: Position,
+    /// The position in the file up to which to read.
+    read_end: u64,
+    /// How many records come before the first wanted one.
+    gap: usize,
+    /// How many records there are to read, those before the first wanted one included.
+    want: usize,
+}
+
+/// The error for a record that a read finds damaged and a second look at it does not.
+fn unstable_read(segment_id: u64) -> StorageError {
+    StorageError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("segment {segment_id} returns different data each time it is read"),
+    ))
 }
 
 /// The peak number of concurrent [`Log::open`] recoveries a multi-stream / multi-partition boot
@@ -1980,9 +2014,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             physical_bytes_written_today: 0,
             physical_write_today_day: 0,
             daily_budget_sheds: 0,
-            // Resident seek indexes (#483) are built lazily on the read path and EXTENDED as the
-            // active segment appends, so recovery starts them empty: nothing is read yet, and a
-            // reopen always rebuilds from the durable frames (the index is never persisted).
+            // Resident seek indexes (#483) are never persisted: that of the active segment is taken
+            // from the recovery scan below and EXTENDED as the segment appends, the others are built
+            // from the durable frames when they are first read.
             segment_indexes: std::cell::RefCell::new(std::collections::HashMap::new()),
             // The compacted (sparse) seek index map (#481) is likewise resident-only: a reopen
             // rebuilds it lazily from the durable frames the first time a compacted slot is read.
@@ -2075,6 +2109,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 file.set_len(scan.valid_end)?;
                 file.sync_all()?;
             }
+            log.segment_indexes
+                .get_mut()
+                .insert(last_id, SegmentIndex::from_scan(&scan));
             let record_count =
                 u32::try_from(scan.record_count).map_err(|_| StorageError::SegmentFull)?;
             let last_seq = scan.last_seq;
@@ -2243,6 +2280,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     tail_reason: scan.tail_reason,
                     last_seq: scan.last_seq,
                     header: scan.header,
+                    anchors: scan.anchors,
                 }))
             }
         });
@@ -2596,6 +2634,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     file.set_len(a.valid_end)?;
                     file.sync_all()?;
                 }
+                log.segment_indexes.get_mut().insert(
+                    a.id,
+                    SegmentIndex::new(a.base_offset, a.record_count, a.valid_end, a.anchors),
+                );
                 let record_count =
                     u32::try_from(a.record_count).map_err(|_| StorageError::SegmentFull)?;
                 log.active = Some(SegmentWriter::resume(
@@ -2736,19 +2778,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // EXTEND it in lockstep (so the consume hot path hits the cache without ever rebuilding), and
         // its `valid_end` tracks the writer's flushed prefix. A fresh segment holds no records yet, so
         // `valid_end` is the header end and the first appended frame (which starts AT the header end)
-        // is the first anchor (`next_anchor_at` = header end). The id is fresh (ADR 0002), so no stale
-        // entry can exist.
-        self.segment_indexes.borrow_mut().insert(
+        // is the first anchor. The id is fresh (ADR 0002), so no stale entry can exist.
+        self.segment_indexes.get_mut().insert(
             id,
-            SegmentIndex {
-                base_offset: base_offset.get(),
-                anchors: Vec::new(),
-                record_count: 0,
-                stride: SEGMENT_INDEX_STRIDE_BYTES,
-                next_anchor_at: SEGMENT_HEADER_LEN as u64,
-                valid_end: SEGMENT_HEADER_LEN as u64,
-                flushed_end: SEGMENT_HEADER_LEN as u64,
-            },
+            SegmentIndex::new(base_offset.get(), 0, SEGMENT_HEADER_LEN as u64, Vec::new()),
         );
         // Reset the ACTIVE segment's accumulating `.tindex` anchors (#772): a fresh segment starts
         // empty and its anchors are COMPLETE from the base, so appends extend them in lockstep and a
@@ -3573,31 +3606,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // EXTEND the active segment's resident seek index (#483, sparse #537) in lockstep with the
         // append: the record's frame starts at `pos_before` (the writer's `write_pos` before this
         // append, the exact file byte offset it will occupy once flushed) and ends at `pos_before +
-        // frame_len`, which becomes the new readable `valid_end`. The frame is ANCHORED only when it
-        // is the first frame at or past the running `next_anchor_at` boundary (so anchors stay
-        // `stride` bytes apart, byte-identical to a rebuild's sparse walk); `record_count` still
-        // advances for EVERY record so the covered offset range is exact. Reads are clamped to
+        // frame_len`, which becomes the new readable `valid_end`. Reads are clamped to
         // `flushed_offset`, which never runs ahead of the file, so an index entry is only ever USED
-        // once its bytes are in the file. Keeping the index current here lets the consume hot path
-        // seek without rebuilding. If the active entry was evicted (it never is on this path, but be
-        // defensive), skip silently: a later read rebuilds.
-        {
-            let mut indexes = self.segment_indexes.borrow_mut();
-            if let Some(idx) = indexes.get_mut(&self.active_id) {
-                // The append must be contiguous with the index (dense, in-order). If it somehow is
-                // not (an inconsistency that cannot occur on the single-writer path), drop the entry
-                // rather than record a wrong position, so a later read rebuilds from disk.
-                if idx.covered_end() == offset.get() {
-                    if pos_before >= idx.next_anchor_at {
-                        idx.anchors.push((offset.get(), pos_before));
-                        idx.next_anchor_at = pos_before.saturating_add(idx.stride);
-                    }
-                    idx.record_count = idx.record_count.saturating_add(1);
-                    idx.valid_end = pos_before.saturating_add(frame_len);
-                } else {
-                    indexes.remove(&self.active_id);
-                }
-            }
+        // once its bytes are in the file. The active segment always has an index: it got one when it was
+        // started or resumed.
+        if let Some(idx) = self.segment_indexes.get_mut().get_mut(&self.active_id) {
+            idx.append(offset.get(), pos_before, frame_len);
         }
         // EXTEND the active segment's in-memory `.tindex` anchors in lockstep (#772): anchor this
         // record when it STARTS a new stride bucket (its index within the segment is a multiple of
@@ -4079,8 +4093,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// past the flushed offset.
     ///
     /// # Errors
-    /// Returns [`StorageError::OffsetOutOfRange`] if `start` is older than the oldest
-    /// retained record, or an IO error reading a segment.
+    /// The same as [`Log::read_range`].
     pub fn read_from(&self, start: Offset, max: usize) -> Result<Vec<OwnedRecord>, StorageError> {
         // `read_from` is `read_range` with no byte cap: one seek + one forward pass per segment.
         self.read_range(start, max, None)
@@ -4111,9 +4124,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// #550, and the lock-free off-actor read plane the separate #539; this issue is the single-pass
     /// primitive only.
     ///
+    /// It never skips a damaged record: the read ends before it, and the next one, which starts there,
+    /// returns [`StorageError::Damaged`] with the range to skip.
+    ///
     /// # Errors
     /// Returns [`StorageError::OffsetOutOfRange`] if `start` is older than the oldest retained
-    /// record, or an IO error reading a segment.
+    /// record, [`StorageError::Damaged`] if the record at `start` is damaged, or an IO error reading a
+    /// segment.
     pub fn read_range(
         &self,
         start: Offset,
@@ -4163,9 +4180,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             if out.len() >= max {
                 break;
             }
-            let stop = self.read_slot_into(slot, &bounds, &mut out, &mut byte_total)?;
-            if stop {
-                break;
+            match self.read_slot_into(slot, &bounds, &mut out, &mut byte_total) {
+                Ok(false) => {}
+                Ok(true) => break,
+                // The records read so far are fine. The next read starts at the damaged one and reports it.
+                Err(StorageError::Damaged(_)) if !out.is_empty() => break,
+                Err(e) => return Err(e),
             }
         }
         Ok(out)
@@ -4232,99 +4252,30 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             self.ensure_segment_local(slot.id)?;
         }
         let remaining = bounds.max - out.len();
-        // A COMPACTED segment is SPARSE: SEEK via the resident #481 sparse index to the FIRST
-        // survivor at or above the per-segment start, then read FORWARD up to `remaining`, instead of
-        // re-decoding the WHOLE survivor region per poll. A start that lands on a compacted-away hole
-        // resolves to the next present survivor (the read skips the gap). Survivors come back already
-        // at-or-above the start, so no below-start skip is needed; the per-segment start is
-        // `max(start_v, covered_base)`.
-        if slot.compacted_covered.is_some() {
-            let seg_start = bounds.start_v.max(slot.covered_base_offset());
-            let reader = SegmentReader::open(self.fs.open(&segment_file_name(slot.id))?)?;
-            let Some((byte_pos, base_off, base_seq, read_end)) =
-                self.seek_in_compacted(slot, seg_start, &reader)?
-            else {
-                // No survivor at or above `seg_start`: the segment is exhausted for this read; advance.
-                return Ok(false);
-            };
-            // Survivors come back at-or-above `seg_start` (no gap-skip), so the remaining byte budget
-            // can bound the segment-level scan directly; `push_record` enforces the exact cap.
-            let seg_byte_budget = bounds.max_bytes.map(|cap| cap.saturating_sub(*byte_total));
-            let records = reader.scan_compacted_range(
-                byte_pos,
-                base_off,
-                base_seq,
-                read_end,
-                remaining,
-                seg_byte_budget,
-            )?;
-            // A sparse survivor may still land at/beyond `flushed`; the per-record flushed clamp in
-            // `push_record` handles it (a no-op for a sealed compacted predecessor).
-            for record in records {
-                if Self::push_record(record, bounds, out, byte_total) {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
-        // ORDINARY (dense, v1) segment: SEEK via the resident #483/#537 SPARSE index to the nearest
-        // ANCHOR at or before the start frame and read FORWARD, instead of rescanning from the base.
-        // The anchor may sit a BOUNDED run (<= `stride` bytes) BEFORE `seg_start`; those records come
-        // back and are skipped below. The per-segment start is `max(start_v, base)`.
-        let seg_start = bounds.start_v.max(slot.base_offset);
-        // #664: bound the seek's read span to the WINDOW (`remaining` records from `seg_start`), not
-        // the whole segment, so a forward streaming drain reads O(window) bytes per fetch (not
-        // O(distance-to-segment-end)). The `want`/gap clamp below still governs the records returned.
-        let Some((anchor_offset, byte_pos, read_end)) =
-            self.seek_in_segment(slot, seg_start, remaining)?
-        else {
-            // The index does not cover `seg_start` (the as-yet-unflushed active tail): fall back to a
-            // full scan for this segment — correct, only (rarely) slower, the same records. The
-            // ACTIVE segment's scan is bounded at the writer's `write_pos`: its preallocated logical
-            // extension makes the FILE roll-size long, and an unbounded fallback would eagerly
-            // allocate and read the whole zero tail (up to 64 MiB of zeros for the same records).
-            // `open_reader` attaches the at-rest keyring (#780), so `scan()` DECRYPTS an encrypted
-            // segment on this fallback path (a resumed active segment whose seek index is not yet
-            // seeded lands here); a plaintext log opens the reader byte-identically.
-            let mut reader = self.open_reader(self.fs.open(&segment_file_name(slot.id))?)?;
-            if slot.id == self.active_id {
-                if let Some(writer) = self.active.as_ref() {
-                    reader = reader.with_data_end(writer.write_pos());
-                }
-            }
-            let records = reader.scan()?.records;
-            for record in records {
-                if record.offset.get() < bounds.start_v {
-                    continue;
-                }
-                if Self::push_record(record, bounds, out, byte_total) {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
+        let seg_start = bounds.start_v.max(slot.covered_base_offset());
+        // A read that falls short of what the segment holds has met the byte cap or a damaged record. Either
+        // way it ends there, and the next one goes on from there or reports the damage.
+        let (records, gap, complete) = if let Some(cover) = &slot.compacted_covered {
+            let budget = bounds.max_bytes.map(|cap| cap.saturating_sub(*byte_total));
+            let (records, complete) =
+                self.read_compacted(slot.id, cover, seg_start, remaining, budget)?;
+            (records, 0, complete)
+        } else {
+            self.read_dense(slot, seg_start, remaining, |reader, seek| {
+                // No byte cap here: the records before `seg_start` would be charged to it.
+                // `push_record` applies it.
+                let first = Offset::new(seek.from.0);
+                let records = reader.scan_from(seek.from.1, first, seek.read_end, seek.want)?;
+                let complete = records.len() == seek.want;
+                Ok((records.len() > seek.gap).then_some((records, seek.gap, complete)))
+            })?
         };
-        // `want` covers the bounded gap (`seg_start - anchor_offset`, <= `stride` bytes) the anchor
-        // precedes `seg_start` by, plus the records wanted, clamped to the records below `flushed`.
-        // No segment-level byte cap on the DENSE scan: the dropped gap records would mis-charge it;
-        // the `want` count bounds the read and `push_record` enforces the whole-read byte cap.
-        let gap = usize::try_from(seg_start.saturating_sub(anchor_offset)).unwrap_or(0);
-        let below_flushed =
-            usize::try_from(bounds.flushed.saturating_sub(anchor_offset)).unwrap_or(usize::MAX);
-        let want = remaining.saturating_add(gap).min(below_flushed);
-        // #808: reuse an opened reader for a SEALED segment (the consume hot path — Tier-W polls
-        // `read_from(off, 1)` per delivered message), re-opening only the growing active segment.
-        let reader = self.sealed_reader_for(slot.id)?;
-        let records = reader.scan_from(byte_pos, Offset::new(anchor_offset), read_end, want)?;
-        for record in records {
-            // Skip the bounded run of records the anchor preceded `seg_start` by.
-            if record.offset.get() < seg_start {
-                continue;
-            }
+        for record in records.into_iter().skip(gap) {
             if Self::push_record(record, bounds, out, byte_total) {
                 return Ok(true);
             }
         }
-        Ok(false)
+        Ok(!complete)
     }
 
     /// Admits `record` to a [`Log::read_range`] result `out` (advancing `byte_total`) unless a bound
@@ -4373,7 +4324,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///
     /// # Errors
     /// Returns [`StorageError::OffsetOutOfRange`] if `start` is older than the oldest retained record,
-    /// or an IO error reading a segment.
+    /// [`StorageError::Damaged`] if the record at `start` is damaged, or an IO error reading a segment.
     pub fn read_range_raw(
         &self,
         start: Offset,
@@ -4425,41 +4376,27 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return Ok((empty, Some(Offset::new(tail))));
         }
         let seg_start = start_v.max(slot.base_offset);
-        // #664: bound the seek's read span to the WINDOW (`max_records` records from `seg_start`), not
-        // the whole segment, so a forward Tier-S streaming drain reads O(window) bytes per fetch (not
-        // O(distance-to-segment-end) => O(N^2) overall). The `want`/`max_records` clamp below still
-        // governs the frames returned; `read_end` only bounds how many bytes are read into the buffer.
-        let Some((anchor_offset, byte_pos, read_end)) =
-            self.seek_in_segment(slot, seg_start, max_records)?
-        else {
-            // The dense index does not cover `seg_start` (a not-yet-indexed active tail): serve it
-            // through the materialize path, exactly as `read_slot_into`'s full-scan fallback would.
-            return Ok((empty, Some(start)));
-        };
-        // The anchor may sit a BOUNDED run before `seg_start`; `raw_byte_range` returns frames from the
-        // anchor forward, so trim the leading `gap` records below `seg_start` after the read. We read
-        // `gap + max_records` frames so the wanted count survives the trim, clamped to records below
-        // `flushed` (the per-frame visibility bound the raw read cannot apply itself).
-        let gap = usize::try_from(seg_start.saturating_sub(anchor_offset)).unwrap_or(0);
-        let below_flushed =
-            usize::try_from(flushed.saturating_sub(anchor_offset)).unwrap_or(usize::MAX);
-        let want = max_records.saturating_add(gap).min(below_flushed);
-        let reader = SegmentReader::open(self.fs.open(&segment_file_name(slot.id))?)?;
-        // No byte cap on the raw read when there is a leading gap: the trimmed frames would mis-charge
-        // it. When there is NO gap (`gap == 0`, the common case where the anchor lands exactly on
-        // `seg_start`) the byte cap binds the read directly, identical to `read_range`.
-        let raw_max_bytes = if gap == 0 { max_bytes } else { None };
-        let run = reader.raw_byte_range(
-            byte_pos,
-            Offset::new(anchor_offset),
-            read_end,
-            want,
-            raw_max_bytes,
-        )?;
-        // Trim the leading `gap` frames (the bounded run the anchor preceded `seg_start` by) and apply
-        // the record-count and byte caps to the surviving frames, so the result is byte-identical to the
-        // prefix `read_range` would return over the same single segment.
-        let trimmed = trim_and_bound_raw_run(&run, seg_start, max_records, max_bytes);
+        let trimmed = self.read_dense(slot, seg_start, max_records, |reader, seek| {
+            // No byte cap on the raw read when there is a leading gap: the trimmed frames would mis-charge
+            // it. When there is NO gap (`gap == 0`, the common case where the anchor lands exactly on
+            // `seg_start`) the byte cap binds the read directly, identical to `read_range`.
+            let raw_max_bytes = if seek.gap == 0 { max_bytes } else { None };
+            let first = Offset::new(seek.from.0);
+            let run = reader.raw_byte_range(
+                seek.from.1,
+                first,
+                seek.read_end,
+                seek.want,
+                raw_max_bytes,
+            )?;
+            // Trim the leading `gap` frames (the bounded run the anchor preceded `seg_start` by) and apply
+            // the record-count and byte caps to the surviving frames, so the result is byte-identical to
+            // the prefix `read_range` would return over the same single segment.
+            let trimmed = trim_and_bound_raw_run(&run, seg_start, max_records, max_bytes);
+            // The bodies ship unchecked, the consumer verifies them. But check the first one, so that a run
+            // never starts with a damaged record: the consumer could not get past it.
+            Ok(codec::decode(&trimmed.bytes).is_ok().then_some(trimmed))
+        })?;
         // Where does the caller resume? If the trimmed run stopped strictly below the flushed head with
         // records still available in this segment or beyond, the caller continues from `next_offset`
         // through the materialize path (the next segment, or the active tail). If it reached the flushed
@@ -4503,8 +4440,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// `read_range_raw`'s exactly, so a caller can chain the two paths interchangeably.
     ///
     /// # Errors
-    /// Returns [`StorageError::OffsetOutOfRange`] if `start` is older than the oldest retained record,
-    /// or an IO error reading a segment header.
+    /// The same as [`Log::read_range_raw`].
     #[cfg(unix)]
     pub fn read_range_fd_range(
         &self,
@@ -4546,74 +4482,55 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return Ok((None, Some(Offset::new(tail))));
         }
         let seg_start = start_v.max(slot.base_offset);
-        let Some((anchor_offset, byte_pos, read_end)) =
-            self.seek_in_segment(slot, seg_start, max_records)?
-        else {
-            // The dense index does not cover `seg_start` (a not-yet-indexed active tail): copy path.
-            return Ok((None, Some(start)));
-        };
-        // Identical gap / want / byte-cap setup to `read_range_raw` (see its comments): read
-        // `gap + max_records` frames so the wanted count survives the leading-gap trim, and bind the
-        // byte cap to the anchor read only when there is no gap.
-        let gap = usize::try_from(seg_start.saturating_sub(anchor_offset)).unwrap_or(0);
-        let below_flushed =
-            usize::try_from(flushed.saturating_sub(anchor_offset)).unwrap_or(usize::MAX);
-        let want = max_records.saturating_add(gap).min(below_flushed);
-        let reader = SegmentReader::open(self.fs.open(&segment_file_name(slot.id))?)?;
-        let raw_max_bytes = if gap == 0 { max_bytes } else { None };
-        // The anchor run over this single segment: ONE bulk window read + an in-memory walk that also
-        // records the admitted frames' LENGTH PLAN (#1198). `None` = no splice fd for this segment
-        // (an `O_DIRECT` sealed segment): the caller serves the whole window through the copy path.
-        let Some((anchor, plan)) = reader.raw_fd_range_with_plan(
-            byte_pos,
-            Offset::new(anchor_offset),
-            read_end,
-            want,
-            raw_max_bytes,
-        )?
-        else {
-            return Ok((None, Some(start)));
-        };
-        // Copy the anchor run's plain byte plan out before the borrowed `fd` (which borrows `reader`)
-        // has to be dropped so `reader` can move into `FdRun`. `RawFdRun` is `Copy`, so its last field
-        // read below ends the borrow (NLL) — no explicit `drop` (which clippy would reject on a Copy).
-        let anchor_start = anchor.file_offset;
-        let anchor_first = anchor.first_offset.get();
-        // Trim the leading `gap` frames and re-bound to `max_records` / `max_bytes` — the fd twin of
-        // `trim_and_bound_raw_run`, pure arithmetic over the anchor walk's frame plan (#1198): it
-        // never re-reads a header, producing byte-identical boundaries with zero additional syscalls.
-        let (file_offset, len, first_offset, record_count, next) = crate::segment::trim_fd_run(
-            anchor_start,
-            anchor_first,
-            &plan,
-            seg_start,
-            max_records,
-            max_bytes,
-        );
-        // Resume reporting: byte-for-byte the same computation `read_range_raw` performs.
-        let tail_from = if next < flushed && record_count >= max_records as u64 {
-            None
-        } else if next < flushed {
-            Some(Offset::new(next))
-        } else {
-            None
-        };
-        if record_count == 0 {
-            // Nothing survived the trim as a spliceable run (mirrors an empty `read_range_raw` run):
-            // hand back only the resume point so the caller serves it via the copy path.
-            return Ok((None, tail_from));
-        }
-        Ok((
-            Some(FdRun {
-                reader,
+        let run = self.read_dense(slot, seg_start, max_records, |reader, seek| {
+            // The byte cap as in `read_range_raw`.
+            let raw_max_bytes = if seek.gap == 0 { max_bytes } else { None };
+            // The anchor run over this single segment: ONE bulk window read + an in-memory walk that also
+            // records the admitted frames' LENGTH PLAN (#1198). `None` = no splice fd for this segment
+            // (an `O_DIRECT` sealed segment): the caller serves the whole window through the copy path.
+            let first = Offset::new(seek.from.0);
+            let Some((anchor, plan, window)) = reader.raw_fd_range_with_plan(
+                seek.from.1,
+                first,
+                seek.read_end,
+                seek.want,
+                raw_max_bytes,
+            )?
+            else {
+                return Ok(Some(None));
+            };
+            // Trim the leading `gap` frames and re-bound to `max_records` / `max_bytes`, the fd twin of
+            // `trim_and_bound_raw_run`, pure arithmetic over the anchor walk's frame plan (#1198): it
+            // never re-reads a header, producing byte-identical boundaries with zero additional syscalls.
+            let (file_offset, len, first_offset, record_count, next) = crate::segment::trim_fd_run(
+                anchor.file_offset,
+                anchor.first_offset.get(),
+                &plan,
+                seg_start,
+                max_records,
+                max_bytes,
+            );
+            // Check the first body, as `read_range_raw` does.
+            let at = usize::try_from(file_offset - anchor.file_offset).unwrap_or(window.len());
+            if codec::decode(&window[at..at + len]).is_err() {
+                return Ok(None);
+            }
+            Ok(Some(Some(FdRun {
+                reader: Arc::clone(reader),
                 file_offset,
                 len,
                 first_offset: Offset::new(first_offset),
                 record_count,
                 next_offset: Offset::new(next),
-            }),
-            tail_from,
-        ))
+            })))
+        })?;
+        let Some(run) = run else {
+            return Ok((None, Some(start)));
+        };
+        // Resume reporting: byte-for-byte the same computation `read_range_raw` performs.
+        let next = run.next_offset;
+        let more = next.get() < flushed && run.record_count < max_records as u64;
+        Ok((Some(run), more.then_some(next)))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -5804,9 +5721,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // replication (follower-divergence) path, which encryption fail-closes at `append_verbatim`, so
         // this is defense-in-depth: a truncated encrypted active segment stays correctly keyed.
         self.finalize_at_rest()?;
-        // The kept active segment's resident seek index must be rebuilt from the truncated bytes, so
-        // evict any stale one (a later read rebuilds it). The dropped segments' indexes were evicted.
+        // The kept active segment's resident seek index is stale; the scan of the truncated bytes yields
+        // the new one. The dropped segments' indexes were evicted.
         self.evict_segment_index(last_id);
+        self.segment_indexes
+            .get_mut()
+            .insert(last_id, SegmentIndex::from_scan(&scan));
         // The kept active segment was RESUMED over its truncated bytes (not started from its base),
         // so its accumulating `.tindex` anchors are incomplete: reset them and mark incomplete so an
         // active-segment seek scans rather than trusting a partial anchor set (#772).
@@ -6042,178 +5962,268 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         end
     }
 
-    /// The index in `segments` of the segment whose range holds `offset` (the slot with
-    /// the largest `base_offset` not exceeding `offset`). Callers guarantee `offset` is
-    /// at least the oldest base offset.
-    /// The durable RECORD bytes (`valid_end - SEGMENT_HEADER_LEN`) and record COUNT of one segment,
-    /// read the SAME way the running totals were accumulated, so a reap's decrement is exact. A
-    /// COMPACTED segment is read via the v2 scan (its survivors are sparse and would fail the dense
-    /// v1 recovery scan); an ordinary segment uses the streaming recovery scan. Used by the reapers
-    /// so they can reclaim a compacted oldest segment too.
+    /// The durable RECORD bytes and record COUNT of one sealed segment, exactly as they went into the running
+    /// totals, so that a reap's decrement is exact. They come from the length of the file and from the slot and
+    /// not from reading the records, some of which may have been damaged since.
     fn segment_record_bytes_and_count(
         &self,
         slot: &SegmentSlot,
     ) -> Result<(u64, u64), StorageError> {
-        let name = segment_file_name(slot.id);
-        let reader = SegmentReader::open(self.fs.open(&name)?)?;
+        let reader = SegmentReader::open(self.fs.open(&segment_file_name(slot.id))?)?;
+        let mut end = reader.records_end();
         if slot.compacted_covered.is_some() {
-            match reader.scan_compacted()? {
-                Some(scan) => Ok((
-                    scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64),
-                    scan.records.len() as u64,
-                )),
-                None => Err(StorageError::WriterFrozen),
-            }
-        } else {
-            let scan = reader.scan_recovery()?;
-            Ok((
-                scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64),
-                scan.record_count,
-            ))
+            end = end.saturating_sub(COMPACTION_META_LEN as u64);
         }
+        Ok((
+            end.saturating_sub(SEGMENT_HEADER_LEN as u64),
+            slot.record_count,
+        ))
     }
 
-    /// Ensures a RESIDENT seek index (#483) exists for the DENSE (v1) segment `slot`, building it
-    /// from a one-time frame walk of the durable record region if it is not already cached, and
-    /// returns the byte position of `start_offset`'s frame together with the byte READ-END for a
-    /// seek-and-read-forward bounded by `flushed`. The frame walk validates each frame's header CRC
-    /// and delimits the SAME valid prefix a full scan would (it stops at the first torn or corrupt
-    /// frame); the FULL body-CRC validation of the records actually returned happens in
-    /// [`SegmentReader::scan_from`].
-    ///
-    /// The read-end is the byte position of the FIRST non-visible offset (`flushed`) within this
-    /// segment when the index covers it, otherwise the segment's `valid_end`. This is CRITICAL: a
-    /// record's index entry is written on append (`valid_end` extends immediately), but the bytes
-    /// may still sit in the writer's pending buffer until a flush; reads are clamped to `flushed`,
-    /// and every record BELOW `flushed` is guaranteed to be IN the file (a flush precedes raising
-    /// the visible head), so bounding the read at `flushed`'s byte position never reads a pending
-    /// (not-yet-in-file) frame.
-    ///
-    /// Returns `Ok(None)` only when `start_offset` is NOT covered by the built index (it is at or
-    /// past the segment's last indexed record — e.g. the read targets the as-yet-unflushed tail);
-    /// the caller falls back to its existing scan for that segment, so a miss is never wrong, only
-    /// (rarely) slower. The active segment's index is seeded/extended by the append path, so the
-    /// common consume case hits the cache without a rebuild.
-    fn seek_in_segment(
+    /// Runs `f` on the RESIDENT seek index (#483) of the DENSE (v1) segment `slot`. The active segment always
+    /// has one, which grows with every append. That of a sealed segment is built on its first use, by reading
+    /// the segment once, and shows which of its records are damaged.
+    fn with_segment_index<T>(
         &self,
         slot: &SegmentSlot,
-        start_offset: u64,
-        want_records: usize,
-    ) -> Result<Option<(u64, u64, u64)>, StorageError> {
+        f: impl FnOnce(&mut SegmentIndex) -> T,
+    ) -> Result<T, StorageError> {
         // A compacted (v2, sparse) segment is never indexed here; the caller routes it to the v2
         // scan. This guard keeps the resident index strictly to the dense case.
         debug_assert!(slot.compacted_covered.is_none());
-        if let Some(idx) = self.segment_indexes.borrow().get(&slot.id) {
-            return Ok(Self::seek_with(idx, start_offset, want_records));
+        if let Some(idx) = self.segment_indexes.borrow_mut().get_mut(&slot.id) {
+            return Ok(f(idx));
         }
-        // Build once from the durable frames: the SPARSE anchors delimit exactly the valid prefix a
-        // scan would (the streaming walk stops at the same torn tail), so seeking into the index can
-        // never point past a torn tail. The build is `O(records)` ONCE (header-only stepping, no body
-        // materialization) and the resident result is `O(region_bytes / stride)`. This build path is
-        // for SEALED predecessors (the active segment's index is always append-seeded), whose whole
-        // record region is durable and in the file, so `flushed_end == valid_end`.
-        let reader = SegmentReader::open(self.fs.open(&segment_file_name(slot.id))?)?;
-        let (anchors, valid_end) =
-            reader.sparse_record_byte_positions(SEGMENT_INDEX_STRIDE_BYTES)?;
-        // The covered record count is the dense record count of the valid prefix. Recover it from the
-        // segment's own recovery scan (the authoritative count of the valid prefix), falling back to
-        // the slot's running count if that scan somehow fails.
-        let record_count = reader
-            .scan_recovery()
-            .map_or(slot.record_count, |r| r.record_count);
-        let index = SegmentIndex {
-            base_offset: slot.base_offset,
-            anchors,
-            record_count,
-            stride: SEGMENT_INDEX_STRIDE_BYTES,
-            next_anchor_at: valid_end,
-            valid_end,
-            flushed_end: valid_end,
-        };
-        let result = Self::seek_with(&index, start_offset, want_records);
-        self.segment_indexes.borrow_mut().insert(slot.id, index);
+        let reader = self.sealed_reader_for(slot.id)?;
+        let end = (
+            slot.base_offset.saturating_add(slot.record_count),
+            reader.records_end(),
+        );
+        let (anchors, damaged) = reader.survey(reader.first_position(), end)?;
+        self.log_damage(&damaged);
+        let mut idx = SegmentIndex::new(slot.base_offset, slot.record_count, end.1, anchors);
+        idx.damaged = damaged;
+        let result = f(&mut idx);
+        self.segment_indexes.borrow_mut().insert(slot.id, idx);
         Ok(result)
     }
 
-    /// Resolves `start_offset` to its SEEK anchor (the nearest indexed `(anchor offset, anchor byte
-    /// position)` at or before it) and the WINDOW-BOUNDED read-end against a built `index` (#537,
-    /// window bound #664). The caller seeks to the anchor byte position, reads forward, and skips the
-    /// bounded run of records below `start_offset`. `None` when `start_offset` is not covered (the
-    /// caller falls back to a full scan).
+    /// Where a read of up to `max` records from `offset` on starts in the file and how far it goes (#483,
+    /// #537): at the nearest anchor at or before `offset`, and past the last wanted record by one stride at
+    /// most (#664), so that it reads `O(max + stride)` bytes wherever in the segment it starts. It stays
+    /// below the flushed end in any case: an appended record is in the index at once, but maybe not in the
+    /// file yet.
     ///
-    /// The read-end is bounded BOTH by the index's `flushed_end` (the in-file prefix end — for the
-    /// active segment the byte position up to which pending bytes were last flushed, so a seek never
-    /// reads an appended-but-not-yet-flushed frame; for a sealed predecessor the whole durable record
-    /// region, `flushed_end == valid_end`) AND by the WINDOW (#664): `want_records` records starting
-    /// at `start_offset` span at most up to the first sparse anchor above `start_offset +
-    /// want_records`, so a seek-and-read-forward reads `O(want + stride)` bytes, NOT
-    /// `O(distance-to-segment-end)`. Before #664 the read-end was the segment-wide `flushed_end`,
-    /// making a forward streaming drain `O(N^2)`. The per-record `>= flushed` / `max` filters in the
-    /// scan then enforce the exact visibility and count boundary among the frames the read returns.
-    fn seek_with(
-        index: &SegmentIndex,
-        start_offset: u64,
-        want_records: usize,
-    ) -> Option<(u64, u64, u64)> {
-        let covered_end = index.covered_end();
-        let (anchor_offset, byte_pos) = index.seek_anchor(start_offset, covered_end)?;
-        let flushed_end = index.flushed_end.min(index.valid_end);
-        // #664: bound the read to the WINDOW (anchor -> first anchor above `start + want`), clamped to
-        // the flushed prefix end. The anchor may sit BELOW `start_offset` (sparse, one-per-stride), so
-        // the window is measured from `start_offset` (where the caller's wanted records begin); the
-        // gap below it is at most one stride and is contained by the same first-anchor-above bound.
-        let read_end = index.window_read_end(start_offset, want_records, flushed_end);
-        Some((anchor_offset, byte_pos, read_end))
-    }
-
-    /// Ensures a RESIDENT sparse seek index (#481) exists for the COMPACTED (v2) segment `slot`,
-    /// building it from a one-time validating walk of the survivor region ([`SegmentReader::
-    /// compacted_byte_positions`]) if it is not already cached, and returns the SEEK target for a
-    /// read starting at `start_offset`: the byte position of the first survivor at or above
-    /// `start_offset`, the segment's offset/sequence base (for the original-offset reconstruction),
-    /// and the survivor-region byte READ-END.
-    ///
-    /// The build applies the SAME structural validation `scan_compacted` does, so a slot that no
-    /// longer indexes as a valid compacted segment surfaces [`StorageError::WriterFrozen`] (the
-    /// recovery reconciliation should have prevented it) rather than silently serving nothing —
-    /// preserving the pre-#481 behavior where the read path errored on an invalid compacted slot.
-    ///
-    /// Returns `Ok(None)` when no survivor is at or above `start_offset` (the segment is exhausted
-    /// for this read): the caller advances to the next slot. A `start_offset` that lands in a
-    /// compaction HOLE resolves to the next present survivor, so the read advances over the gap. The
-    /// survivor region lies entirely below `flushed` for a sealed compacted segment (compaction only
-    /// ever produces sealed segments, never the active one), so unlike the dense path there is no
-    /// flushed-byte clamp here; the per-record `>= flushed` filter in `read_from` is the (no-op for a
-    /// compacted slot, belt-and-suspenders) visibility bound.
-    fn seek_in_compacted<R: RandomAccessFile>(
+    /// # Errors
+    /// Returns [`StorageError::Damaged`] if the record at `offset` is known to be damaged, or an IO error
+    /// from building the index.
+    fn seek_in_segment(
         &self,
         slot: &SegmentSlot,
-        start_offset: u64,
-        reader: &SegmentReader<R>,
-    ) -> Result<Option<(u64, u64, u64, u64)>, StorageError> {
-        debug_assert!(slot.compacted_covered.is_some());
-        let base_off = reader.header().base_offset.get();
-        let base_seq = reader.header().base_seq.get();
-        if let Some(idx) = self.compacted_indexes.borrow().get(&slot.id) {
-            return Ok(idx
-                .seek_at_or_after(start_offset)
-                .map(|byte_pos| (byte_pos, base_off, base_seq, idx.valid_end)));
+        offset: u64,
+        max: usize,
+    ) -> Result<Seek, StorageError> {
+        let flushed = self.flushed_offset.get();
+        self.with_segment_index(slot, |idx| {
+            if let Some(range) = idx.damage_at(offset) {
+                return Err(StorageError::Damaged(range));
+            }
+            let from = idx.seek_anchor(offset);
+            let gap = usize::try_from(offset - from.0).unwrap_or(usize::MAX);
+            let left = idx.covered_end().min(flushed).saturating_sub(from.0);
+            Ok(Seek {
+                from,
+                read_end: idx.window_read_end(offset, max, idx.flushed_end),
+                gap,
+                want: max
+                    .saturating_add(gap)
+                    .min(usize::try_from(left).unwrap_or(usize::MAX)),
+            })
+        })?
+    }
+
+    /// Reads up to `max` records of the dense segment `slot` from `offset` on. `read` does the reading and
+    /// returns `None` if it cannot get at the record at `offset`. That record, or one the read had to step
+    /// over, is damaged then: this finds out which, and tries again if it was one before `offset`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Damaged`] if the record at `offset` is damaged, or an IO error.
+    fn read_dense<T>(
+        &self,
+        slot: &SegmentSlot,
+        offset: u64,
+        max: usize,
+        read: impl Fn(&Arc<SegmentReader<F::File>>, &Seek) -> Result<Option<T>, StorageError>,
+    ) -> Result<T, StorageError> {
+        // #808: reuse an opened reader for a SEALED segment (the consume hot path: Tier-W polls
+        // `read_from(off, 1)` per delivered message), re-opening only the growing active segment.
+        let reader = self.sealed_reader_for(slot.id)?;
+        let seek = self.seek_in_segment(slot, offset, max)?;
+        if let Some(found) = read(&reader, &seek)? {
+            return Ok(found);
         }
-        // Build once from the durable survivor frames: the walk validates the footer/block and the
-        // whole-set sequence run exactly as `scan_compacted` does, so a seek into the index can never
-        // point past the survivor region or serve an unvalidated set.
-        let Some((entries, valid_end)) = reader.compacted_byte_positions()? else {
-            // A compacted slot that no longer scans as a valid compacted segment is a structural
-            // inconsistency the recovery reconciliation should have prevented; surface it rather than
-            // silently serving nothing (the same verdict the pre-#481 read path reached).
-            return Err(StorageError::WriterFrozen);
+        self.survey_damage(slot, offset, &reader)?;
+        let seek = self.seek_in_segment(slot, offset, max)?;
+        read(&reader, &seek)?.ok_or_else(|| unstable_read(slot.id))
+    }
+
+    /// Finds out which records around `offset` are damaged and enters them into the seek index. It looks at
+    /// the records from the anchor before `offset` to the one behind it, and goes on from there for as long as
+    /// the damage does.
+    fn survey_damage(
+        &self,
+        slot: &SegmentSlot,
+        offset: u64,
+        reader: &SegmentReader<F::File>,
+    ) -> Result<(), StorageError> {
+        let flushed = self.flushed_offset.get();
+        self.with_segment_index(slot, |idx| {
+            let end = (idx.covered_end().min(flushed), idx.flushed_end);
+            let start = idx.seek_anchor(offset);
+            let mut from = start;
+            let mut anchors = Vec::new();
+            let mut damaged = Vec::new();
+            loop {
+                let next = idx.anchors.partition_point(|anchor| anchor.0 <= from.0);
+                let to = idx.anchors.get(next).map_or(end, |&anchor| anchor.min(end));
+                let (more_anchors, more_damaged) = reader.survey(from, to)?;
+                anchors.extend(more_anchors);
+                for range in more_damaged {
+                    range.add_to(&mut damaged);
+                }
+                from = to;
+                if to == end || damaged.last().map_or(true, |range| range.to != to.0) {
+                    break;
+                }
+            }
+            let mut new = damaged.clone();
+            new.retain(|range| !idx.damaged.contains(range));
+            self.log_damage(&new);
+            let surveyed = start.0..from.0;
+            idx.anchors.retain(|anchor| !surveyed.contains(&anchor.0));
+            idx.anchors.extend(anchors);
+            idx.anchors.sort_unstable();
+            idx.damaged.retain(|range| !surveyed.contains(&range.from));
+            idx.damaged.extend(damaged);
+            idx.damaged.sort_unstable_by_key(|range| range.from);
+            Ok(())
+        })?
+    }
+
+    /// Reports damaged records the moment they are found. Their messages are lost.
+    fn log_damage(&self, damaged: &[DamagedRange]) {
+        let (Some(first), Some(last)) = (damaged.first(), damaged.last()) else {
+            return;
         };
-        let index = CompactedIndex { entries, valid_end };
-        let result = index
-            .seek_at_or_after(start_offset)
-            .map(|byte_pos| (byte_pos, base_off, base_seq, index.valid_end));
-        self.compacted_indexes.borrow_mut().insert(slot.id, index);
+        tracing::error!(
+            log = self.fs.location(),
+            segment = first.segment_id,
+            reason = first.reason.metric_label(),
+            first_offset = first.from,
+            last_offset = last.to.saturating_sub(1),
+            records = damaged.iter().map(DamagedRange::records).sum::<u64>(),
+            bytes = damaged.iter().map(DamagedRange::bytes).sum::<u64>(),
+            "found damaged records"
+        );
+    }
+
+    /// Runs `f` on the RESIDENT sparse seek index (#481) of the COMPACTED (v2) segment `slot`. It is built on
+    /// its first use, from a one-time validating walk of the survivor region
+    /// ([`SegmentReader::compacted_byte_positions`]).
+    ///
+    /// The walk applies the SAME structural validation `scan_compacted` does. Recovery did that when the log
+    /// was opened, so a segment that fails it now was damaged since, and counts as damaged as a whole.
+    fn with_compacted_index<T>(
+        &self,
+        id: u64,
+        cover: &CompactedCover,
+        reader: &SegmentReader<F::File>,
+        f: impl FnOnce(&mut CompactedIndex) -> T,
+    ) -> Result<T, StorageError> {
+        if let Some(idx) = self.compacted_indexes.borrow_mut().get_mut(&id) {
+            return Ok(f(idx));
+        }
+        let mut idx = if let Some((entries, valid_end)) = reader.compacted_byte_positions()? {
+            CompactedIndex {
+                entries,
+                valid_end,
+                damaged: Vec::new(),
+            }
+        } else {
+            let start_byte = SEGMENT_HEADER_LEN as u64;
+            let valid_end = reader
+                .records_end()
+                .saturating_sub(COMPACTION_META_LEN as u64)
+                .max(start_byte);
+            let damaged = vec![DamagedRange {
+                segment_id: id,
+                from: cover.covered_base_offset,
+                to: cover.covered_end_offset,
+                start_byte,
+                end_byte: valid_end,
+                reason: ReasonCode::CorruptRecordBody,
+            }];
+            self.log_damage(&damaged);
+            CompactedIndex {
+                entries: Vec::new(),
+                valid_end,
+                damaged,
+            }
+        };
+        let result = f(&mut idx);
+        self.compacted_indexes.borrow_mut().insert(id, idx);
         Ok(result)
+    }
+
+    /// Reads up to `max` survivors of a COMPACTED segment from `offset` on, the first one whatever its size
+    /// and the following ones as long as they fit into `max_bytes`. An `offset` in a compaction HOLE resolves
+    /// to the next present survivor, so the read advances over the gap. Returns the survivors, and whether the
+    /// segment has no more of the wanted ones.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Damaged`] if the first of them is damaged, or an IO error.
+    fn read_compacted(
+        &self,
+        id: u64,
+        cover: &CompactedCover,
+        offset: u64,
+        max: usize,
+        max_bytes: Option<usize>,
+    ) -> Result<(Vec<OwnedRecord>, bool), StorageError> {
+        let reader = self.sealed_reader_for(id)?;
+        self.with_compacted_index(id, cover, &reader, |idx| {
+            let first = idx.entries.partition_point(|entry| entry.0 < offset);
+            let survivors = &idx.entries[first..];
+            let damage = idx.damaged.iter().filter(|range| range.to > offset);
+            if let Some(range) = damage.min_by_key(|range| range.from) {
+                if survivors.first().map_or(true, |next| range.from <= next.0) {
+                    return Err(StorageError::Damaged(*range));
+                }
+            }
+            let Some(&(survivor, start)) = survivors.first() else {
+                return Ok((Vec::new(), true));
+            };
+            let end_of = |n: usize| survivors.get(n).map_or(idx.valid_end, |next| next.1);
+            let records = reader.scan_compacted_range(
+                start,
+                reader.header().base_offset.get(),
+                reader.header().base_seq.get(),
+                end_of(max),
+                max,
+                max_bytes,
+            )?;
+            if records.is_empty() {
+                let end = (survivor + 1, end_of(1));
+                let damaged = reader.walk_records((survivor, start), end, |_, _| {})?;
+                self.log_damage(&damaged);
+                idx.damaged.extend(&damaged);
+                return Err(damaged
+                    .first()
+                    .map_or_else(|| unstable_read(id), |range| StorageError::Damaged(*range)));
+            }
+            let complete = records.len() == survivors.len().min(max);
+            Ok((records, complete))
+        })?
     }
 
     /// EVICTS the resident seek index for segment `id`, called on EVERY segment retirement (reap,
@@ -6244,9 +6254,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// Rebuilds a sealed segment's sparse `.tindex` anchors from a validating scan of its durable
     /// frames (#772), the deterministic source of truth for the sidecar. Used by
     /// [`Log::load_or_rebuild_tindex`] on a missing/torn/stale sidecar.
-    fn rebuild_tindex_anchors(&self, id: u64) -> Result<Vec<(u64, u64)>, StorageError> {
-        let reader = SegmentReader::open(self.fs.open(&segment_file_name(id))?)?;
-        reader.time_anchors(self.config.tindex_stride_records)
+    fn rebuild_tindex_anchors(&self, slot: &SegmentSlot) -> Result<Vec<(u64, u64)>, StorageError> {
+        let reader = self.sealed_reader_for(slot.id)?;
+        let end = (
+            slot.base_offset.saturating_add(slot.record_count),
+            reader.records_end(),
+        );
+        reader.time_anchors(end, self.config.tindex_stride_records)
     }
 
     /// The durable write of a `.tindex` sidecar: remove any stale file, create it fresh, write,
@@ -6309,7 +6323,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // stays byte-identical — and the write is off the durability contract: a failure just leaves
         // no sidecar and the next seek rebuilds again. The bytes are deterministic (the same scan on
         // any node yields the same anchors), so a persisted sidecar is byte-identical across nodes.
-        let anchors = self.rebuild_tindex_anchors(slot.id)?;
+        let anchors = self.rebuild_tindex_anchors(slot)?;
         let bytes = crate::tindex::encode(
             slot.id,
             slot.base_offset,
@@ -6451,24 +6465,40 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 // No anchors (a compacted segment, or a resumed active one): scan the whole readable range.
                 (base, seg_end)
             };
-        let scan_bound = scan_bound.min(seg_end);
-        if scan_bound <= scan_from {
-            return Ok(None);
-        }
-        let want = usize::try_from(scan_bound.saturating_sub(scan_from)).unwrap_or(usize::MAX);
-        // Read the bounded window (CRC-validated, compaction-hole-aware) and return the first match.
-        let records = self.read_range(Offset::new(scan_from), want, None)?;
-        for record in records {
-            if record.offset.get() >= scan_bound {
-                break;
+        // Read the bounded window (CRC-validated, compaction-hole-aware) and return the first match. A read
+        // ends at a damaged record. If the match that must lie in the window was that one, the next match can
+        // be anywhere behind it.
+        let mut from = scan_from;
+        let mut scan_bound = scan_bound.min(seg_end);
+        while from < scan_bound {
+            let want = usize::try_from(scan_bound - from).unwrap_or(usize::MAX);
+            let records = match self.read_range(Offset::new(from), want, None) {
+                Err(StorageError::Damaged(range)) => {
+                    from = range.to;
+                    scan_bound = seg_end;
+                    continue;
+                }
+                records => records?,
+            };
+            for record in &records {
+                if record.offset.get() >= scan_bound {
+                    return Ok(None);
+                }
+                if meets(record.timestamp_ms) {
+                    return Ok(Some(record.offset));
+                }
             }
-            if meets(record.timestamp_ms) {
-                return Ok(Some(record.offset));
+            match records.last() {
+                Some(last) => from = last.offset.get() + 1,
+                None => break,
             }
         }
         Ok(None)
     }
 
+    /// The index in `segments` of the segment whose range holds `offset` (the slot with
+    /// the largest `base_offset` not exceeding `offset`). Callers guarantee `offset` is
+    /// at least the oldest base offset.
     fn segment_index_for(&self, offset: u64) -> usize {
         // Search by the segment's COVERED base offset, not the survivor base: for a compacted
         // segment the covered base can be BELOW the lowest survivor, and a target offset in that
@@ -6494,10 +6524,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// EXCLUDED: it is still being appended to (its index is mutated on every append), so it is never
     /// in the snapshot and a reader can never observe its in-flight bytes off-actor.
     ///
-    /// Anchors are taken from the resident seek index when cached (a sealed segment's `flushed_end`
-    /// equals its `valid_end`, so the cached anchors are complete), and built once from the durable
-    /// frames otherwise — exactly the same `sparse_record_byte_positions` walk `seek_in_segment`
-    /// uses, so the snapshot's anchors are byte-identical to the through-actor read's. A COMPACTED
+    /// Anchors are taken from the resident seek index (a sealed segment's `flushed_end` equals its
+    /// `valid_end`, so they are complete), which is built first if need be. A COMPACTED
     /// (v2, sparse) sealed segment is recorded as a fallback marker (no anchors): the off-actor plane
     /// hands its reads back to the through-actor v2 scan.
     fn build_sealed_descriptor(&self) -> Result<(Vec<SealedSegment>, u64, u64), StorageError> {
@@ -6565,16 +6593,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 });
                 continue;
             }
-            // Prefer the resident index (a sealed segment's anchors are complete: flushed_end ==
-            // valid_end), else build once from the durable frames — the SAME sparse walk the read
-            // path uses, so the snapshot's anchors match the through-actor read byte-for-byte.
             let (anchors, valid_end) =
-                if let Some(idx) = self.segment_indexes.borrow().get(&slot.id) {
-                    (idx.anchors.clone(), idx.valid_end)
-                } else {
-                    let reader = SegmentReader::open(self.fs.open(&segment_file_name(slot.id))?)?;
-                    reader.sparse_record_byte_positions(SEGMENT_INDEX_STRIDE_BYTES)?
-                };
+                self.with_segment_index(slot, |idx| (idx.anchors.clone(), idx.valid_end))?;
             sealed.push(SealedSegment {
                 id: slot.id,
                 base_offset: slot.base_offset,
@@ -6685,7 +6705,7 @@ pub type FdRangeRead<F> = (Option<FdRun<F>>, Option<Offset>);
 #[cfg(unix)]
 #[derive(Debug)]
 pub struct FdRun<F: RandomAccessFile> {
-    reader: SegmentReader<F>,
+    reader: Arc<SegmentReader<F>>,
     file_offset: u64,
     len: usize,
     first_offset: Offset,
@@ -6843,11 +6863,14 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.segment_indexes.borrow().len()
     }
 
-    /// Drops EVERY cached seek index, forcing the next read to rebuild from the durable frames. A
-    /// test uses this to prove the freshly-BUILT index path (not just the append-seeded one) is
+    /// Drops every cached seek index of a sealed segment, forcing the next read to rebuild from the durable
+    /// frames. A test uses this to prove the freshly-BUILT index path (not just the append-seeded one) is
     /// byte-identical to a full scan.
     fn clear_segment_indexes(&self) {
-        self.segment_indexes.borrow_mut().clear();
+        let active = self.active_id;
+        self.segment_indexes
+            .borrow_mut()
+            .retain(|&id, _| id == active);
     }
 
     /// Drops EVERY cached `.tindex` anchor set, forcing the next seek-by-time to reload from the
@@ -6866,18 +6889,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     fn poison_segment_index(&self, id: u64, base_offset: u64, len: usize, valid_end: u64) {
         self.segment_indexes.borrow_mut().insert(
             id,
-            SegmentIndex {
+            // A single anchor at the END of the region: `seek_anchor` resolves every covered
+            // offset to it, so a read would seek past the records and return the wrong (empty)
+            // slice, clear evidence the poisoned index was consulted instead of being evicted.
+            SegmentIndex::new(
                 base_offset,
-                // A single anchor at the END of the region: `seek_anchor` resolves every covered
-                // offset to it, so a read would seek past the records and return the wrong (empty)
-                // slice — clear evidence the poisoned index was consulted instead of being evicted.
-                anchors: vec![(base_offset, valid_end)],
-                record_count: len as u64,
-                stride: SEGMENT_INDEX_STRIDE_BYTES,
-                next_anchor_at: valid_end,
+                len as u64,
                 valid_end,
-                flushed_end: valid_end,
-            },
+                vec![(base_offset, valid_end)],
+            ),
         );
     }
 
@@ -6906,6 +6926,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             CompactedIndex {
                 entries: offsets.iter().map(|&o| (o, first)).collect(),
                 valid_end,
+                damaged: Vec::new(),
             },
         );
     }
@@ -10446,7 +10467,7 @@ mod tests {
             .map(|idx| idx.anchors.len())
             .unwrap();
         let frame_bytes = log.durable_record_bytes();
-        let bound = (frame_bytes / SEGMENT_INDEX_STRIDE_BYTES) as usize + 2;
+        let bound = (frame_bytes / crate::segment::SEGMENT_INDEX_STRIDE_BYTES) as usize + 2;
         assert!(
             anchors <= bound,
             "anchors {anchors} exceed the stride bound {bound}"
@@ -10854,6 +10875,191 @@ mod tests {
         let file = torn.open(&segment_file_name(0)).unwrap();
         file.set_len(end_of(&file) - 3).unwrap();
         assert_eq!(reopen(torn), Vec::<String>::new());
+    }
+
+    #[test]
+    fn damage_is_logged_once_when_a_read_finds_it() {
+        let mut log = open_mem(small_config());
+        for _ in 0..7 {
+            log.append(&rec(b"eighteen bytes and")).unwrap();
+        }
+        log.sync().unwrap();
+        // One record is 62 bytes long, and a segment holds two of them.
+        assert_eq!(log.active_segment_id(), 3);
+        let flip = |segment, record: u64, byte| {
+            let file = log.fs.open(&segment_file_name(segment)).unwrap();
+            let at = SEGMENT_HEADER_LEN as u64 + record * 62 + byte;
+            file.write_all_at(&[0xFF], at).unwrap();
+        };
+        flip(1, 1, 50);
+        flip(3, 0, 10);
+        let events = logged(|| {
+            for _ in 0..2 {
+                assert_eq!(log.read_from(Offset::ZERO, 100).unwrap().len(), 3);
+                for (damaged, behind) in [(3, 4), (6, 7)] {
+                    let error = log.read_from(Offset::new(damaged), 100).unwrap_err();
+                    let StorageError::Damaged(range) = error else {
+                        panic!("{error}");
+                    };
+                    assert_eq!((range.from, range.to), (damaged, behind));
+                }
+                assert_eq!(log.read_from(Offset::new(4), 100).unwrap().len(), 2);
+            }
+        });
+        assert_eq!(events.len(), 2, "{events:?}");
+        for (event, fields) in events.iter().zip([
+            [
+                "segment=1",
+                "corrupt_record_body",
+                "first_offset=3",
+                "last_offset=3",
+            ],
+            [
+                "segment=3",
+                "corrupt_record_header",
+                "first_offset=6",
+                "last_offset=6",
+            ],
+        ]) {
+            for part in fields {
+                assert!(event.contains(part), "{part}: {event}");
+            }
+            for part in [
+                "found damaged records",
+                "log=\"memory\"",
+                "records=1",
+                "bytes=62",
+            ] {
+                assert!(event.contains(part), "{part}: {event}");
+            }
+        }
+    }
+
+    /// What reading the whole log twice reports: the damaged ranges, and the number of damaged records in
+    /// each log event.
+    fn damage_and_events(log: &Log<InMemoryFs, ManualClock>) -> (Vec<(u64, u64)>, Vec<u64>) {
+        let mut damaged = Vec::new();
+        let events = logged(|| {
+            for _ in 0..2 {
+                damaged.clear();
+                let mut next = 0;
+                while next < log.flushed_offset().get() {
+                    match log.read_from(Offset::new(next), 1) {
+                        Ok(records) => next = records[0].offset.get() + 1,
+                        Err(StorageError::Damaged(range)) => {
+                            assert!(range.to > next);
+                            damaged.push((range.from, range.to));
+                            next = range.to;
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+        });
+        let records = |event: &String| {
+            let (_, records) = event.split_once(" records=").unwrap();
+            records.split(' ').next().unwrap().parse().unwrap()
+        };
+        (damaged, events.iter().map(records).collect())
+    }
+
+    #[test]
+    fn every_damaged_record_is_logged_once_however_it_is_found() {
+        let config = || LogConfig {
+            max_segment_bytes: 64 * 1024,
+            ..small_config()
+        };
+        let mut log = open_mem(config());
+        for _ in 0..1_500 {
+            log.append(&rec(b"eighteen bytes and")).unwrap();
+        }
+        log.sync().unwrap();
+        let flip = |log: &Log<InMemoryFs, ManualClock>, record: u64| {
+            let file = log.fs.open(&segment_file_name(0)).unwrap();
+            let at = SEGMENT_HEADER_LEN as u64 + record * 62 + 50;
+            file.write_all_at(&[0xFF], at).unwrap();
+        };
+        // The seek index has a place every 4 KiB: records 0, 67, 134 and so on. Damage that goes on over
+        // one of them is a single stretch.
+        for record in 65..69 {
+            flip(&log, record);
+        }
+        assert_eq!(damage_and_events(&log), (vec![(65, 69)], vec![4]));
+        // More damage close by does not bring up the old one again.
+        flip(&log, 75);
+        flip(&log, 80);
+        assert_eq!(
+            damage_and_events(&log),
+            (vec![(65, 69), (75, 76), (80, 81)], vec![2])
+        );
+        // Not even if it lies behind the new one.
+        flip(&log, 72);
+        assert_eq!(
+            damage_and_events(&log),
+            (vec![(65, 69), (72, 73), (75, 76), (80, 81)], vec![1])
+        );
+
+        // A finished segment that this process did not write gets its index when it is first read.
+        let mut log = open_mem(config());
+        for _ in 0..1_500 {
+            log.append(&rec(b"eighteen bytes and")).unwrap();
+        }
+        log.sync().unwrap();
+        let log = Log::open(log.fs.clone(), ManualClock::new(), config()).unwrap();
+        assert!(log.active_segment_id() > 0);
+        flip(&log, 65);
+        assert_eq!(damage_and_events(&log), (vec![(65, 66)], vec![1]));
+    }
+
+    #[test]
+    fn damage_in_a_compacted_segment_is_logged_once() {
+        for read_before in [true, false] {
+            let mut log = open_mem(small_config());
+            for i in 0..12u8 {
+                log.append(&Append {
+                    key: &[i % 5],
+                    ..rec(b"payload")
+                })
+                .unwrap();
+            }
+            log.sync().unwrap();
+            let id = log
+                .maybe_compact(&crate::compaction::CompactionConfig::enabled())
+                .unwrap()
+                .compacted_segment_id
+                .unwrap();
+            if read_before {
+                assert_eq!(damage_and_events(&log), (Vec::new(), Vec::new()));
+            }
+            let file = log.fs.open(&segment_file_name(id)).unwrap();
+            file.write_all_at(&[0xFF], SEGMENT_HEADER_LEN as u64 + 40)
+                .unwrap();
+            let (damaged, events) = damage_and_events(&log);
+            assert_eq!((damaged.len(), events.len()), (1, 1), "{damaged:?}");
+        }
+    }
+
+    /// A disk that fails to read says nothing about the records on it. They may be back in a moment.
+    #[test]
+    fn a_failed_read_is_not_taken_for_damage() {
+        use crate::fault::FaultFs;
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
+        let mut log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+        for _ in 0..20 {
+            log.append(&rec(b"eighteen bytes and")).unwrap();
+        }
+        log.sync().unwrap();
+        let events = logged(|| {
+            for start in 0..20 {
+                control.set_fail_read(true);
+                let read = log.read_from(Offset::new(start), 100);
+                assert!(matches!(read, Err(StorageError::Io(_))), "{read:?}");
+                control.set_fail_read(false);
+                let read = log.read_from(Offset::new(start), 100).unwrap();
+                assert_eq!(read.len() as u64, 20 - start);
+            }
+        });
+        assert_eq!(events, Vec::<String>::new());
     }
 
     #[test]

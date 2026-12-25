@@ -22,7 +22,8 @@ use crate::actor::{
 use crate::cluster::dataplane::FollowerReadOutcome;
 use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
-    AckResult, EngineError, NackResult, Poll, ProgressResult, StreamBatch, StreamRawBatch,
+    AckResult, DamageGap, EngineError, NackResult, Poll, ProgressResult, StreamBatch,
+    StreamRawBatch,
 };
 // The Linux `sendfile(2)` zero-copy Tier-S types (#1034 / #658). Gated on `target_os = "linux"` — the
 // only target the splice path compiles on; every other target takes the userspace copy path and never
@@ -60,7 +61,7 @@ use ironbus_proto::message::{
 };
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
-use ironbus_storage::segment::{OwnedRecord, RawByteRun};
+use ironbus_storage::segment::{OwnedRecord, StorageError};
 use ironbus_storage::streamset::StreamId;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -3364,6 +3365,7 @@ impl Session {
         let longpoll_cell = engine.commit_notify().map(|n| n.cell(&self.stream));
         let longpoll_budget = std::time::Duration::from_millis(self.consume_longpoll_ms);
         let longpoll_start = std::time::Instant::now();
+        let answer_start = out.len();
         // DISTRIBUTED-TRACING sink (#770): hoisted ONCE per flow, so a delivered record emits a
         // CONSUMER span linking back to its producer WITHOUT a per-record sink lookup. `None` (a broker
         // without `--enable-otlp-export`) makes every per-record emission a zero-cost no-op, so the
@@ -3603,6 +3605,12 @@ impl Session {
                             Self::emit_filtered_gap(out, &mut frame_body, from.get(), to.get());
                         }
                     }
+                    // The next messages are damaged, and the engine has moved the group past them.
+                    Ok(Poll::Damaged(gap)) => {
+                        delivered = delivered
+                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
+                        self.emit_damage(out, &mut frame_body, &gap);
+                    }
                     // Nothing more deliverable right now: flush the staged run and end the batch early.
                     Ok(Poll::Idle) => {
                         delivered = delivered
@@ -3613,7 +3621,8 @@ impl Session {
                         reply_err(out, "fatal storage error");
                         return Err(SessionError::EngineFatal(e));
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        self.log_failed_fetch(engine, &e)?;
                         // Flush any staged run FIRST so its records ship before the Err terminator, exactly
                         // as the per-record path emits records inline before hitting this arm. The delivered
                         // count is not read past the immediate return, so it is discarded.
@@ -3629,14 +3638,15 @@ impl Session {
             // the client promptly (never held across a blocking wait) and `delivered` reflects them for
             // the empty-drain re-wait test below.
             delivered = delivered.saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-            // Long-poll re-wait decision (push delivery, #1100 L3): the drain drew NOTHING and a budget +
+            // Long-poll re-wait decision (push delivery, #1100 L3): the drain drew NOTHING, not even a
+            // notice (which the client should get now, and which counts toward its credit), and a budget +
             // a commit-notify seam are both configured, so block on THIS stream's cell for the REMAINING
             // budget (recomputed from the loop's start each pass, so the TOTAL wait can never exceed
             // `consume_longpoll_ms` no matter how many spurious wakes intervene) until a commit advances
             // the frontier or that remaining budget elapses, then re-drain. A delivered drain, a zero
             // budget, no seam (a non-actor engine), or an exhausted budget (`remaining == 0`) all break to
             // the unchanged tail below, which runs EXACTLY once after the loop resolves.
-            if delivered == 0 && self.consume_longpoll_ms > 0 {
+            if out.len() == answer_start && self.consume_longpoll_ms > 0 {
                 if let (Some(cell), Some(snapshot)) = (&longpoll_cell, longpoll_snapshot) {
                     let remaining = longpoll_budget.saturating_sub(longpoll_start.elapsed());
                     if !remaining.is_zero() {
@@ -3796,6 +3806,7 @@ impl Session {
         let longpoll_cell = engine.commit_notify().map(|n| n.cell(&self.stream));
         let longpoll_budget = std::time::Duration::from_millis(self.consume_longpoll_ms);
         let longpoll_start = std::time::Instant::now();
+        let answer_start = out.len();
         // Batched + zero-copy Tier-W delivery (#546, M1-I8), the `handle_flow` twin: a `DeliverBatch`-
         // capable ROOT consumer STAGES a contiguous run and flushes it as ONE zero-copy `DeliverBatch`.
         let batchable = self.tierw_batchable();
@@ -3958,6 +3969,12 @@ impl Session {
                             Self::emit_filtered_gap(out, &mut frame_body, from.get(), to.get());
                         }
                     }
+                    // The next messages are damaged, and the engine has moved the group past them.
+                    Ok(Poll::Damaged(gap)) => {
+                        delivered = delivered
+                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
+                        self.emit_damage(out, &mut frame_body, &gap);
+                    }
                     // Nothing more deliverable right now: flush the staged run and end the batch early
                     // (the no_wait / ready-now case).
                     Ok(Poll::Idle) => {
@@ -3969,7 +3986,8 @@ impl Session {
                         reply_err(out, "fatal storage error");
                         return Err(SessionError::EngineFatal(e));
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        self.log_failed_fetch(engine, &e)?;
                         // Flush any staged run FIRST so its records ship before the Err terminator; the
                         // count is not read past the immediate return, so it is discarded.
                         self.flush_run(engine, &mut run, capable, out)?;
@@ -3984,12 +4002,12 @@ impl Session {
             // its records reach the client before the long-poll wait decision and `delivered` reflects them.
             delivered = delivered.saturating_add(self.flush_run(engine, &mut run, capable, out)?);
             // Long-poll re-wait decision (push delivery, #1100 L3), the `handle_flow` twin plus the
-            // `no_wait` exemption: an empty drain on a waiting fetch with a configured budget + seam blocks
+            // `no_wait` exemption: a drain that wrote nothing on a waiting fetch with a configured budget + seam blocks
             // on the default cell for the REMAINING budget (recomputed from the loop start each pass, so
             // the TOTAL wait never exceeds `consume_longpoll_ms`) and re-drains; a delivered drain, a zero
             // budget, no seam, an exhausted budget, or a `no_wait` fetch all fall through to the unchanged
             // tail, which runs EXACTLY once after the loop resolves.
-            if delivered == 0 && self.consume_longpoll_ms > 0 && !req.no_wait {
+            if out.len() == answer_start && self.consume_longpoll_ms > 0 && !req.no_wait {
                 if let (Some(cell), Some(snapshot)) = (&longpoll_cell, longpoll_snapshot) {
                     let remaining = longpoll_budget.saturating_sub(longpoll_start.elapsed());
                     if !remaining.is_zero() {
@@ -4202,7 +4220,7 @@ impl Session {
                 engine, &stream, &group, member, start, want, max_bytes, capable, out,
             )?
         } else {
-            Self::serve_stream_fetch_per_record(
+            self.serve_stream_fetch_per_record(
                 engine, &stream, &group, member, start, want, max_bytes, capable, end_offset, out,
             )?
         };
@@ -4336,6 +4354,7 @@ impl Session {
         C: Clock + Clone + 'static,
         E: EngineAccess<F, C>,
     >(
+        &self,
         engine: &E,
         stream: &GroupName,
         group: &GroupName,
@@ -4361,11 +4380,14 @@ impl Session {
         match engine.with_on_shard(shard, move |e| {
             e.stream_fetch_in_stream(&stream, &group, member, start, want, max_bytes)
         })? {
-            Ok(StreamBatch { records, .. }) => {
+            Ok(StreamBatch { gap, records, .. }) => {
                 let mut delivered = 0u32;
                 // One reusable scratch buffer for this batch's per-record frame bodies (#826):
                 // cleared and reused each iteration instead of a fresh `Vec` per delivered record.
                 let mut frame_body = Vec::with_capacity(DELIVER_FRAME_SCRATCH_CAP);
+                if let Some(gap) = gap {
+                    self.emit_damage(out, &mut frame_body, &gap);
+                }
                 for record in &records {
                     // SEEK-BY-TIME exclusive end bound (#772): stop before the first record at or past
                     // the resolved end offset, so a `[start_time, end_time]` replay delivers exactly
@@ -4414,6 +4436,7 @@ impl Session {
             // recoverable rejections: surface the engine's typed reason and keep the connection open. Do
             // NOT also send a FlowEnd (the Err is the terminator), matching the Fetch error path.
             Err(e) => {
+                self.log_failed_fetch(engine, &e)?;
                 reply_err_coded(out, e.code().as_str(), &e.to_string());
                 Ok(None)
             }
@@ -4459,11 +4482,15 @@ impl Session {
     /// `serve_stream_fetch_batch` and the `sendfile(2)` path's copy-fallback (#1034), so the framing has
     /// one source of truth.
     fn emit_stream_raw_batch(
-        raw: &RawByteRun,
-        tail: &[OwnedRecord],
+        &self,
+        batch: &StreamRawBatch,
         capable: bool,
         out: &mut Vec<u8>,
     ) -> u32 {
+        let StreamRawBatch { gap, raw, tail, .. } = batch;
+        if let Some(gap) = gap {
+            self.emit_damage(out, &mut Vec::new(), gap);
+        }
         let mut delivered: u32 = 0;
         // A zero-record run is NOT framed (no empty batch on the wire); the tail and the FlowEnd still
         // terminate the response.
@@ -4541,14 +4568,13 @@ impl Session {
         match engine.with_on_shard(shard, move |e| {
             e.stream_fetch_raw_in_stream(&stream, &group, member, start, want, max_bytes)
         })? {
-            Ok(StreamRawBatch { raw, tail, .. }) => {
-                Ok(Some(Self::emit_stream_raw_batch(&raw, &tail, capable, out)))
-            }
+            Ok(batch) => Ok(Some(self.emit_stream_raw_batch(&batch, capable, out))),
             Err(e) if e.is_fatal() => {
                 reply_err(out, "fatal storage error");
                 Err(SessionError::EngineFatal(e))
             }
             Err(e) => {
+                self.log_failed_fetch(engine, &e)?;
                 reply_err_coded(out, e.code().as_str(), &e.to_string());
                 Ok(None)
             }
@@ -4599,7 +4625,11 @@ impl Session {
                 record_count,
                 tail,
                 next_offset: _,
+                gap,
             }) => {
+                if let Some(gap) = &gap {
+                    self.emit_damage(out, &mut Vec::new(), gap);
+                }
                 let mut delivered: u32 = 0;
                 // The SEALED prefix as ONE DeliverBatch delivered by `sendfile(2)`: write only the fixed
                 // frame HEADER into `out`, then record the splice so the server writes the body straight
@@ -4637,14 +4667,15 @@ impl Session {
             }
             // The fd path was unavailable for this window: serve the materialized batch byte-for-byte as
             // the copy path (the engine already fail-closed to a plain `StreamRawBatch`).
-            Ok(StreamFdBatch::Copy(StreamRawBatch { raw, tail, .. })) => {
-                Ok(Some(Self::emit_stream_raw_batch(&raw, &tail, capable, out)))
+            Ok(StreamFdBatch::Copy(batch)) => {
+                Ok(Some(self.emit_stream_raw_batch(&batch, capable, out)))
             }
             Err(e) if e.is_fatal() => {
                 reply_err(out, "fatal storage error");
                 Err(SessionError::EngineFatal(e))
             }
             Err(e) => {
+                self.log_failed_fetch(engine, &e)?;
                 reply_err_coded(out, e.code().as_str(), &e.to_string());
                 Ok(None)
             }
@@ -4807,6 +4838,56 @@ impl Session {
             frame_body,
         );
         reply(out, FrameType::GapMarker, frame_body);
+    }
+
+    /// Tells the consumer about damaged messages that it will never receive. One that does not understand
+    /// gap markers gets the legacy truncation notice, the only other way to say that messages are gone.
+    fn emit_damage(&self, out: &mut Vec<u8>, frame_body: &mut Vec<u8>, gap: &DamageGap) {
+        let (from, to) = (gap.from.get(), gap.to.get());
+        frame_body.clear();
+        if self.gap_marker_enabled {
+            encode_gap_marker(
+                &GapMarkerBody {
+                    from,
+                    to,
+                    bytes_skipped: gap.bytes,
+                    reason: gap_reason::DAMAGED,
+                },
+                frame_body,
+            );
+            reply(out, FrameType::GapMarker, frame_body);
+        } else {
+            encode_truncated(
+                &TruncatedBody {
+                    earliest_retained: to,
+                    skipped: to.saturating_sub(from),
+                },
+                frame_body,
+            );
+            reply(out, FrameType::Truncated, frame_body);
+        }
+    }
+
+    /// Logs a fetch that failed because the log could not be read. The client is only told that it failed.
+    fn log_failed_fetch<
+        F: Filesystem + 'static,
+        C: Clock + Clone + 'static,
+        E: EngineAccess<F, C>,
+    >(
+        &self,
+        engine: &E,
+        error: &EngineError,
+    ) -> Result<(), SessionError> {
+        let reason = match error {
+            // The client asked for an offset that is gone.
+            EngineError::Storage(StorageError::OffsetOutOfRange { .. }) => return Ok(()),
+            EngineError::Storage(e) => e.to_string(),
+            _ => return Ok(()),
+        };
+        let (stream, group) = (self.stream.clone(), self.subscription.clone());
+        let shard = crate::actor::shard_of(&stream, engine.shard_count());
+        engine.with_on_shard(shard, move |e| e.log_failed_fetch(&stream, &group, &reason))?;
+        Ok(())
     }
 
     /// Subscribes a MULTI-TENANT connection to one of its tenant-scoped streams (#765): the tenant's
@@ -18990,8 +19071,18 @@ mod tests {
         crate::actor::EngineHandle<InMemoryFs, ManualClock>,
         std::thread::JoinHandle<Engine<InMemoryFs, ManualClock>>,
     ) {
+        longpoll_rig_on(InMemoryFs::new(), consume_longpoll_ms)
+    }
+
+    fn longpoll_rig_on(
+        disk: InMemoryFs,
+        consume_longpoll_ms: u64,
+    ) -> (
+        crate::actor::EngineHandle<InMemoryFs, ManualClock>,
+        std::thread::JoinHandle<Engine<InMemoryFs, ManualClock>>,
+    ) {
         let engine = Engine::open(
-            InMemoryFs::new(),
+            disk,
             ManualClock::new(),
             EngineConfig {
                 consume_longpoll_ms,
@@ -19104,6 +19195,36 @@ mod tests {
         drop(s);
         drop(handle);
         actor.join().unwrap();
+    }
+
+    #[test]
+    fn longpoll_does_not_hold_back_the_notice_about_a_lost_message() {
+        use ironbus_storage::io::RandomAccessFile;
+        for request in [
+            frame(FrameType::Flow, &10u32.to_le_bytes()),
+            fetch_frame(10, 0, 0, false),
+        ] {
+            let disk = InMemoryFs::new();
+            let (handle, actor) = longpoll_rig_on(disk.clone(), 5_000);
+            handle.produce(longpoll_append(b"to be lost")).unwrap();
+            let file = disk.open("seg-0000000000000000.log").unwrap();
+            let mut content = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
+            file.read_exact_at(&mut content, 0).unwrap();
+            let at = content.windows(10).position(|part| part == b"to be lost");
+            file.write_all_at(b"X", at.unwrap() as u64).unwrap();
+
+            let mut s = longpoll_consumer(&handle);
+            let mut out = Vec::new();
+            let start = std::time::Instant::now();
+            s.process(&handle, &request, &mut out).unwrap();
+            let elapsed = start.elapsed();
+            let frames: Vec<_> = decode_all(&out).into_iter().map(|(ty, _)| ty).collect();
+            assert_eq!(frames, [FrameType::Truncated, FrameType::FlowEnd]);
+            assert!(elapsed < std::time::Duration::from_secs(4), "{elapsed:?}");
+            drop(s);
+            drop(handle);
+            actor.join().unwrap();
+        }
     }
 
     #[test]

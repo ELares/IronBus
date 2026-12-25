@@ -335,6 +335,16 @@ fn render_recovery(addr: &str, m: &Metrics) -> String {
     );
     let _ = writeln!(
         s,
+        "  damage skips:          {}",
+        m.u64_or_zero("ironbus_damage_skips_total")
+    );
+    let _ = writeln!(
+        s,
+        "  damaged records:       {}",
+        m.u64_or_zero("ironbus_damage_skipped_records_total")
+    );
+    let _ = writeln!(
+        s,
         "  quarantine bytes:      {}",
         m.u64_or_zero("ironbus_quarantine_bytes")
     );
@@ -488,6 +498,8 @@ ironbus_bytes_skipped 48
 ironbus_last_skip_offset 12
 ironbus_truncations_total 1
 ironbus_truncated_records_total 3
+ironbus_damage_skips_total 6
+ironbus_damage_skipped_records_total 41
 ironbus_quarantine_bytes 16
 ironbus_recovery_loss_bytes{reason=\"torn_tail\"} 48
 ironbus_recovery_loss_bytes{reason=\"unsynced\"} 0
@@ -600,6 +612,8 @@ ironbus_stream_produced_total{stream=\"audit\"} 40
         assert!(text.contains("writer healthy:        true"), "{text}");
         assert!(text.contains("recovery runs:         2"), "{text}");
         assert!(text.contains("records skipped:       3"), "{text}");
+        assert!(text.contains("damage skips:          6"), "{text}");
+        assert!(text.contains("damaged records:       41"), "{text}");
         // Only the nonzero reason (torn_tail=48) is listed; the zero (unsynced) is suppressed.
         assert!(text.contains("torn_tail"), "{text}");
         assert!(

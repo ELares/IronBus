@@ -31,9 +31,9 @@
 //!
 //! # Source of truth
 //! The segment records are authoritative; the `.tindex` is a pure accelerator. A missing, torn, or
-//! corrupt `.tindex` is REBUILT from a segment scan ([`crate::segment::SegmentReader::
-//! time_anchors`]); it never fails a log open and never gates durability. It is a SEPARATE file, so
-//! it never perturbs the byte-identity of the segment `.log`.
+//! corrupt `.tindex` is REBUILT from the segment's records; it never fails a log open and never
+//! gates durability. It is a SEPARATE file, so it never perturbs the byte-identity of the segment
+//! `.log`.
 
 use ironbus_core::format::CHECKSUM_ALGO_CRC32C;
 
@@ -62,12 +62,11 @@ const CRC_LEN: usize = 4;
 /// records strictly before that anchor's offset. `stride` is clamped up to 1 so a degenerate `0`
 /// cannot anchor every record.
 ///
-/// This is the single source of the anchor shape. A SEALED segment's on-disk sidecar is built by
-/// scanning its durable frames through [`crate::segment::SegmentReader::time_anchors`] (which uses
-/// this rule) the first time it is seeked by time; the ACTIVE segment's anchors are accumulated
-/// incrementally as it appends (`Log::append`) with the identical rule — so the scanned, the
-/// append-seeded, and the persisted anchors are all byte-identical and a seek resolves the same
-/// offset however the anchors were obtained.
+/// A SEALED segment's on-disk sidecar is built from its durable frames with the same rule
+/// (`SegmentReader::time_anchors`, which also copes with damaged ones) the first time it is seeked by
+/// time; the ACTIVE segment's anchors are accumulated incrementally as it appends (`Log::append`) with
+/// the identical rule, so the scanned, the append-seeded, and the persisted anchors are all
+/// byte-identical and a seek resolves the same offset however the anchors were obtained.
 #[must_use]
 pub fn build_anchors<I: IntoIterator<Item = u64>>(
     timestamps: I,

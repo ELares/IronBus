@@ -11,6 +11,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 
 ### Added
 
+- `ironbus_damage_skips_total` and `ironbus_damage_skipped_records_total` count damaged messages that consumers were moved past, and the alert `IronbusDamagedMessages` watches them (#1074).
 - `serve --log-level` (also `IRONBUS_LOG_LEVEL`, and `log_level` under `[observability]` in the config file, which SIGHUP applies to a running broker) (refs #1074).
 - The broker logs why it stopped writing, what it dropped during recovery, messages it deleted before they were read, and refused messages. `/readyz` gives the reason for a frozen writer (refs #1074).
 - Opt-in `dump --json --digests` reports SHA-256 of record keys and decoded payloads for offline recovery reconciliation. It preserves default output, refuses decode failures or record loss, and does not print message contents (refs #1207).
@@ -46,6 +47,10 @@ negotiated wire envelope are the stability anchors called out per entry.
 - The build and every CI lane compile again on current Rust: a renamed standard-library method is allowed where the 1.78 MSRV lacks the replacement, and new lints are resolved.
 - A thread of a running broker that logged something, or panicked, waited forever: the main thread kept standard output locked. A cluster node could stop at its first log line. A log that nobody reads does not stop the broker either: lines that do not fit in 256 KiB are counted and left out (refs #1074).
 - The broker no longer exits when its standard output is closed after the first line and a later startup line follows, as with `--health-addr`.
+- A message that goes bad on the disk while the broker runs no longer costs the rest of its segment, which the consumer silently missed. The broker logs where the damage is, and every consumer that is moved past it is told: with a `GapMarker` that has the new reason `DAMAGED`, or with a `Truncated`. Both Rust clients return the intact messages before a damaged one instead of failing the fetch, and the Iceberg sink goes on behind it (#1074).
+- Rust clients (sync and async): `StreamingConsumer::next_batch` returns an empty batch only at the end of the stream. A fetch that held nothing but a notice about lost messages gave one too, and a program that stops at an empty batch missed the rest (#1074).
+- A cluster node can compact its metadata log more than once. The second time failed (refs #660).
+- After a restart, a cluster node no longer reads all its older segments again each time it starts a new one (refs #539).
 - `cargo deny check` passes again: the client crates' path-only dev-dependencies are an allowed exception to the wildcard ban, which had been failing since they were introduced (refs #1201, #1202).
 - The mTLS client-certificate verifier uses the broker's own crypto provider instead of the process-wide default (refs #766).
 - Releases wait for CI. A rolling release was published for every push to main, including commits that did not build or whose tests failed; it is now published once CI has passed. A tagged release checks the same first (refs #128).

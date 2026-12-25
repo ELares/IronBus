@@ -1430,7 +1430,7 @@ fn drain(
         let fetched = fetch_batch_pull(&mut consumer, addr, cfg.fetch_batch)?;
         let now = Instant::now();
         // Tally the filter's wire-visible skips (#594): one coalesced FILTERED marker per skipped
-        // run, spanning `[from, to)` offsets. Other gap reasons (trim/compaction) are not the
+        // run, spanning `[from, to)` offsets. Other gap reasons (trim/compaction/damage) are not the
         // filter's doing and are left out of the filter accounting.
         for g in &fetched.gaps {
             if g.reason == gap_reason::FILTERED {

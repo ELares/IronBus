@@ -1665,7 +1665,7 @@
     {
       "id": 29,
       "type": "timeseries",
-      "title": "Force-reap & consumer truncation rate",
+      "title": "Messages consumers never got",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1676,7 +1676,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "ironbus_segments_force_reaped_total (drop-oldest deleting maybe-unconsumed data) and ironbus_truncations_total (a live consumer losing a span). Non-zero = real data loss.",
+      "description": "ironbus_segments_force_reaped_total (drop-oldest deleting maybe-unconsumed data), ironbus_truncations_total (a live consumer losing a span) and ironbus_damage_skipped_records_total (messages damaged on disk). Non-zero = real data loss.",
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -1732,6 +1732,15 @@
           },
           "expr": "rate(ironbus_truncated_records_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "truncated records/s"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(ironbus_damage_skipped_records_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "damaged records/s"
         }
       ]
     },

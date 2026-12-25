@@ -1063,13 +1063,17 @@ impl<F: Filesystem, C: Clock> MirrorApplier<F, C> {
     /// or whose tail is not a marker (a fresh log, or a legacy pre-#906 log), recovers as an EMPTY map:
     /// the safe degrade to cursor-only (`durable_anchor == cursor`), identical to pre-#906 behavior, which
     /// self-heals after the first new batch writes a marker. A marker-LOOKING but undecodable tail (a
-    /// pathological key+magic collision) likewise degrades to empty rather than failing the open.
+    /// pathological key+magic collision) or a damaged one likewise degrades to empty rather than failing
+    /// the open.
     fn read_durable_hwm(&self) -> Result<BTreeMap<String, u64>, GeoError> {
         let next = self.log.next_offset().get();
         if next == 0 {
             return Ok(BTreeMap::new());
         }
-        let tail = self.log.read_from(Offset::new(next - 1), 1)?;
+        let tail = match self.log.read_from(Offset::new(next - 1), 1) {
+            Err(StorageError::Damaged(_)) => return Ok(BTreeMap::new()),
+            tail => tail?,
+        };
         match tail.first() {
             Some(rec) if Self::is_hwm_marker(rec) => {
                 let body = &rec.payload.as_ref()[GEO_HWM_MARKER_MAGIC.len()..];

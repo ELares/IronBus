@@ -485,6 +485,8 @@ ironbus_segments_reaped_total segments reclaimed by consumer-safe retention
 ironbus_segments_force_reaped_total segments force-reaped by the disk-full drop-oldest policy
 ironbus_truncations_total      below-earliest truncations served to a consumer (the skip signal)
 ironbus_truncated_records_total records skipped by those truncations
+ironbus_damage_skips_total     times a group was moved past messages damaged on disk
+ironbus_damage_skipped_records_total messages in those skips
 ironbus_dedup_hits_total       benign opt-in dedup hits (a msg_id retry returned the original offset, no second copy)
 ironbus_dedup_out_of_window_total dedup ids that aged out of the window (size the window if non-zero)
 ```

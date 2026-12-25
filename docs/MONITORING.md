@@ -85,15 +85,16 @@ Each row answers one operator question:
 | `IronbusWriterFrozen` | `ironbus_writer_healthy == 0` | a fatal fsync froze the writer; produces refused |
 | `IronbusForceReapDataLoss` | `segments_force_reaped_total` rises | drop-oldest deleted maybe-unconsumed data (disk at cap) |
 | `IronbusConsumerTruncation` | `truncations_total` rises | a live consumer lost a span of records |
+| `IronbusDamagedMessages` | `damage_skips_total` rises | messages are damaged on disk; a consumer was moved past them |
 | `IronbusRecoveryDataLoss` | `recovery_data_loss_bytes > 0` | the last restart lost previously-durable data |
 
 Each **act-now** alert has a response runbook. `IronbusWriterFrozen` → the frozen-writer
 runbook, [RECOVERY.md section 8.6](RECOVERY.md#86-the-runbook-the-writer-froze) (a fatal fsync
 fail-stopped the writer to hold "acked ⇒ durable"; recovery is fix-storage-then-restart, since
 a freeze is terminal and cannot self-thaw). `IronbusForceReapDataLoss` /
-`IronbusConsumerTruncation` / `IronbusRecoveryDataLoss` → the data-loss and segment runbooks,
-[RECOVERY.md sections 8.1 and 8.4](RECOVERY.md). The broker's log says where each of them happened,
-and why ([METRICS.md](METRICS.md#logs)).
+`IronbusConsumerTruncation` / `IronbusDamagedMessages` / `IronbusRecoveryDataLoss` → the data-loss and
+segment runbooks, [RECOVERY.md sections 8.1 and 8.4](RECOVERY.md). The broker's log says where each of
+them happened, and why ([METRICS.md](METRICS.md#logs)).
 
 Warnings cover degrading-but-not-down posture: `IronbusPowerLossUnsafe` (relaxed
 durability is active), `IronbusFsyncP99High` (> 6 ms SLO), `IronbusConsumerLagHigh`,
@@ -122,7 +123,7 @@ increments a stable, documented counter ([METRICS.md](METRICS.md)). Row 6 is tha
 contract made visual: in steady state every series there is **flat zero**, so the
 dashboard's job is to make any non-zero impossible to miss. If you only watch a few
 things, watch `ironbus_writer_healthy`, `ironbus_segments_force_reaped_total`,
-`ironbus_truncations_total`, and `ironbus_recovery_data_loss_bytes`.
+`ironbus_truncations_total`, `ironbus_damage_skips_total`, and `ironbus_recovery_data_loss_bytes`.
 
 ## Regenerating the dashboard
 

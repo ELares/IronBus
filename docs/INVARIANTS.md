@@ -145,6 +145,13 @@ unbounded silent loss. The loss is never partial within a record because the
 record CRC32C gates resync: a frame either passes its checksums whole or ends the
 valid prefix.
 
+A record can also go bad later, while the broker runs. That is noticed when the
+record is read. The broker logs where the damage is, counts it
+(`ironbus_damage_skips_total`), and tells every consumer that it moves past the
+damaged messages. An intact message is only skipped, and reported in the same way,
+if the damage around it hides where it starts (see
+[RECOVERY.md section 3.5](RECOVERY.md)).
+
 **Where.** The schema, the caps, and `check_caps`:
 `crates/ironbus-storage/src/loss.rs` (`LossEvent`, `LossReport`, `ReasonCode`,
 `CapViolation`, `PER_EVENT_BYTE_CAP`, `GLOBAL_LOSS_CAP_NUMERATOR` over
@@ -157,7 +164,10 @@ compute the caps, fail closed): the I3 block of `Log::recover` in
 `check_caps_rejects_a_cascade_over_the_global_cap`, and
 `global_loss_cap_is_one_percent_rounding_down` in `loss.rs`. The README records
 the same cap: "at most one segment or 64 MiB per event, at most 1 percent of
-durable bytes per recovery".
+durable bytes per recovery". Damage that is found while reading:
+`crates/ironbus-storage/src/damage.rs`, with the tests `damaged_reads.rs` in
+`crates/ironbus-storage/tests` and `damaged_messages.rs` in
+`crates/ironbus-server/tests` and `crates/ironbus-cli/tests`.
 
 ### I4: recovery is a pure function of the durable bytes
 
