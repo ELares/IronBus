@@ -671,7 +671,8 @@ With `--apply`, `repair`:
    directory-fsync discipline for any file it rewrites. It NEVER makes the data less
    recoverable than recovery already would (it IS recovery). The data directory's
    uid/gid/mode are preserved because recovery only truncates existing files in place; it
-   never recreates the directory.
+   never recreates the directory. A log whose only segment is the first one and holds nothing
+   but zeros begins anew ([RECOVERY.md section 3.4](RECOVERY.md#34-corrupt-active-segment-header)).
 3. Gives up the damaged records, those in finished segments like a start with
    `serve --damaged-segments accept`, and says which ones. They stay where they are, and only
    the footer of their segment is written, with the number of damaged records. Then the

@@ -2034,19 +2034,12 @@ impl RandomAccessFile for DirectFile {
         // `unwritten->written` conversion, no `i_size` update, no per-op metadata journaling. After
         // this the kept barrier is metadata-free. `len == 0` is a no-op.
         //
-        // PRECONDITION: this zero-writes `[0, len)`, so it MUST run on a freshly-created, still-empty
-        // segment — exactly where the log calls it (`create_new` then `preallocate`, before the
-        // header write). A resumed segment is `SegmentWriter::resume`d and NEVER re-preallocated, so
-        // this never zeroes committed data. The debug assert pins that invariant against future
-        // misuse (a release build still zeroes from 0, correct for the only real call path).
-        if len == 0 {
+        // It starts behind the block that the data ends in, so what is there already stays. The log has
+        // written the header by now. The rest of its block is zeros, because blocks are written whole.
+        let data_end = self.lock().data_end;
+        if len <= data_end {
             return Ok(());
         }
-        debug_assert_eq!(
-            self.lock().data_end,
-            0,
-            "pre-format (preallocate) must run on a freshly-created empty segment, before any write"
-        );
         let bs = DIO_ALIGN;
         let hi = align_up(len, bs);
         // 1) Reserve the blocks (Linux). Best-effort: an fs without allocation support degrades to
@@ -2071,13 +2064,13 @@ impl RandomAccessFile for DirectFile {
                 }
             }
         }
-        // 2) Sequentially O_DIRECT-write zeros over the whole logical length, one reusable aligned
+        // 2) Sequentially O_DIRECT-write zeros over the rest of the logical length, one reusable aligned
         //    chunk at a time, so every extent becomes `written`. `hi` and `PREFORMAT_CHUNK_BYTES`
         //    are both block multiples, so their min is a block-aligned buffer length (>= one block).
         let cap = (PREFORMAT_CHUNK_BYTES as u64).min(hi);
         let chunk_len = usize::try_from(cap).unwrap_or(PREFORMAT_CHUNK_BYTES);
         let zeros = AlignedBuf::zeroed(chunk_len)?;
-        let mut off = 0u64;
+        let mut off = align_up(data_end, bs);
         while off < hi {
             let n =
                 usize::try_from((hi - off).min(chunk_len as u64)).expect("chunk length fits usize");
@@ -2437,6 +2430,29 @@ mod direct_file_tests {
             seg_bytes,
             "appends land inside the pre-format, no i_size churn"
         );
+    }
+
+    /// The header of a segment is there before the space for its records is reserved.
+    #[test]
+    fn direct_preformat_keeps_what_is_written() {
+        let d = dir();
+        let len = 4 * BS as u64 + 10;
+        for written in [1, 64, BS - 1, BS, BS + 1, 3 * BS] {
+            let f = DirectFile::create_new(&d.path().join(format!("{written}"))).unwrap();
+            let mut expected = vec![7; written];
+            f.write_all_at(&expected, 0).unwrap();
+            f.preallocate(len).unwrap();
+            f.write_all_at(b"record", written as u64).unwrap();
+            f.preallocate(1).unwrap();
+            f.sync_data().unwrap();
+
+            assert_eq!(f.len().unwrap(), len);
+            expected.extend(b"record");
+            expected.resize(usize::try_from(len).unwrap(), 0);
+            let mut all = vec![1; expected.len()];
+            f.read_exact_at(&mut all, 0).unwrap();
+            assert!(all == expected, "{written} bytes written before");
+        }
     }
 
     #[test]

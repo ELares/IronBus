@@ -1489,6 +1489,23 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         config: LogConfig,
         at_rest: AtRestCrypto,
     ) -> Result<Log<F, C>, StorageError> {
+        let location = fs.location();
+        let opened = Self::recover_or_create(fs, clock, config, at_rest);
+        match &opened {
+            // Damaged records have been logged one by one.
+            Ok(_) | Err(StorageError::Damaged(_)) => {}
+            // A broker has many logs, and the error does not say which one it is about.
+            Err(e) => tracing::error!(log = location, error = %e, "cannot open a log"),
+        }
+        opened
+    }
+
+    fn recover_or_create(
+        fs: F,
+        clock: C,
+        config: LogConfig,
+        at_rest: AtRestCrypto,
+    ) -> Result<Log<F, C>, StorageError> {
         // Check (and, on a pre-marker dir, durably write) the data-directory LAYOUT version marker
         // BEFORE any recovery, so a FUTURE layout is refused fail-closed before its unknown-shaped
         // contents are interpreted (#562). An absent or torn/corrupt marker recovers as layout v1
@@ -1555,11 +1572,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // here so recovery rolls forward and recreates it; the abandonment is recorded in the loss
         // report below. Strictly the trailing id, strictly an undecodable/too-short HEADER — see
         // `bad_trailing_segment` for the cases this deliberately leaves to hard-fail.
-        let recreated_bad_tail = Self::bad_trailing_segment(&fs, &ids)?;
-        if let Some(id) = recreated_bad_tail {
-            fs.remove(&segment_file_name(id))?;
-            ids.pop();
-        }
+        let recreated_bad_tail = Self::remove_bad_tail(&fs, &mut ids, &config)?;
         let mut log = match ids.last().copied() {
             None => {
                 // Even with no live segments, a prior recovery's quarantine blobs may still occupy
@@ -1694,8 +1707,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     bytes,
                     "recovery dropped damaged records"
                 );
-            } else {
-                // Normal after a crash or a power loss, which cuts off the write in progress.
+            } else if bytes > 0 {
+                // Normal after a crash or a power loss, which cuts off the write in progress. Without any
+                // bytes, it is a segment that had nothing in it, which has been logged already.
                 tracing::info!(
                     log = self.fs.location(),
                     segment = first.segment_id,
@@ -1763,17 +1777,49 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         }
     }
 
+    /// Removes the segment that [`Log::bad_trailing_segment`] finds, and returns its id.
+    fn remove_bad_tail(
+        fs: &F,
+        ids: &mut Vec<u64>,
+        config: &LogConfig,
+    ) -> Result<Option<u64>, StorageError> {
+        let is_accepted = config.damaged_segments == DamagedSegments::Accept;
+        let found = Self::bad_trailing_segment(fs, ids, is_accepted)?;
+        if let Some(segment) = found {
+            let log = fs.location();
+            if ids.len() > 1 {
+                tracing::info!(
+                    log,
+                    segment,
+                    "a segment has nothing in it, as after a crash while it was created; it is created again"
+                );
+            } else {
+                tracing::warn!(
+                    log,
+                    "a log has nothing in it, as after a crash while it was created; it starts anew"
+                );
+            }
+            fs.remove(&segment_file_name(segment))?;
+            ids.pop();
+        }
+        Ok(found)
+    }
+
     /// #868: returns the HIGHEST-id segment if it is an EMPTY unsealed tail left by a crash during
     /// `start_segment` (a 0-length or header-only file, or a header followed by an all-zero
-    /// preallocated body). [`Log::open`] removes it, then rolls forward and recreates it instead of
-    /// aborting the whole boot. The reaped tail holds nothing durable: the prior segment was sealed
-    /// before this one was created.
+    /// preallocated body, as earlier versions could leave one). [`Log::open`] removes it, then rolls
+    /// forward and recreates it instead of aborting the whole boot. The reaped tail holds nothing
+    /// durable: the prior segment was sealed before this one was created.
     ///
     /// Deliberately narrow, because for a durable log a WRONG reap is silent data loss. ALL hold:
-    /// - There is at least one PREDECESSOR (`ids.len() >= 2`). A sole bad-header segment is left to
+    /// - There is at least one PREDECESSOR (`ids.len() >= 2`), or this is the very first segment of the log
+    ///   and not longer than a header, which goes to a new file before anything else
+    ///   ([`Log::create_segment`]). Any other sole bad-header segment is left to
     ///   the strict scan, which fails closed: an unreadable header gives no way to reconstruct the
     ///   offset/seq space, and an empty-looking sole segment is byte-indistinguishable from a wholly
     ///   corrupt one (the corruption-corpus `*_fails_closed` contract, e.g. `all_zeros_whole_*`).
+    ///   Only the operator can know that, so a first segment of any length is replaced if the loss
+    ///   `is_accepted` ([`DamagedSegments::Accept`]), and [`StorageError::BlankLog`] otherwise.
     /// - The trailing HEADER is undecodable or too short. A header that DECODES (even to a
     ///   conflicting id, the [`StorageError::SegmentIdMismatch`] case) is a normal tail for the scan.
     /// - The trailing BODY is provably EMPTY (see
@@ -1784,9 +1830,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///   between an availability recovery and data loss.
     /// - A bad header on any NON-final segment is untouched here and still hard-fails in the scan.
     /// - A real IO error (not a structural header error) is propagated, never masked into a reap.
-    pub(crate) fn bad_trailing_segment(fs: &F, ids: &[u64]) -> Result<Option<u64>, StorageError> {
-        // A sole bad-header segment has no predecessor to roll forward from: fail closed.
-        let [_, .., last] = *ids else {
+    pub(crate) fn bad_trailing_segment(
+        fs: &F,
+        ids: &[u64],
+        is_accepted: bool,
+    ) -> Result<Option<u64>, StorageError> {
+        let Some(&last) = ids.last() else {
             return Ok(None);
         };
         let name = segment_file_name(last);
@@ -1800,8 +1849,20 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // The header is undecodable. Reap ONLY if the body carries no record bytes — a genuinely
         // empty preallocated tail, not a populated segment whose header rotted. The re-open is
         // because `SegmentReader::open` consumed the first handle.
-        let is_empty = Self::segment_body_is_all_zero(&fs.open(&name)?)?;
-        Ok(is_empty.then_some(last))
+        let file = fs.open(&name)?;
+        let is_first = match ids {
+            [FIRST_SEGMENT_ID] => true,
+            [_, _, ..] => false,
+            // It has no predecessor to roll forward from: fail closed.
+            _ => return Ok(None),
+        };
+        if !Self::segment_body_is_all_zero(&file)? {
+            return Ok(None);
+        }
+        if is_first && !is_accepted && file.len()? > SEGMENT_HEADER_LEN as u64 {
+            return Err(StorageError::BlankLog);
+        }
+        Ok(Some(last))
     }
 
     /// `true` if `file` has no record bytes past the 64-byte segment header: it is at most a header
@@ -2770,6 +2831,23 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         base_seq: Seq,
         base_offset: Offset,
     ) -> Result<(), StorageError> {
+        let mut writer = self.create_segment(id, base_seq, base_offset)?;
+        self.make_durable(&mut writer)?;
+        self.install_started_segment(writer, id, base_offset);
+        Ok(())
+    }
+
+    /// Creates the file of the segment `id` and writes its header, which is not durable yet.
+    ///
+    /// Nothing may come before the header, not even the reservation of space for the records. A crash then
+    /// leaves the file with its header, or shorter than one. That is how [`Log::bad_trailing_segment`] knows
+    /// that there was never a record in it.
+    fn create_segment(
+        &self,
+        id: u64,
+        base_seq: Seq,
+        base_offset: Offset,
+    ) -> Result<SegmentWriter<F::File>, StorageError> {
         // At-rest encryption (#780 phase 2): a FRESH active segment is created ENCRYPTED whenever an
         // at-rest write key is configured, so its header carries the `SEGMENT_FLAG_ENCRYPTED` flag (set
         // here so the IN-MEMORY header matches the on-disk `encode_encrypted` header) and every append
@@ -2789,6 +2867,18 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             flags,
         };
         let file = self.fs.create_new(&segment_file_name(id))?;
+        // `create_encrypted` needs the `Arc`, so clone the write context (cheap `Arc` bump).
+        #[cfg(feature = "encryption")]
+        if let Some(crypto) = self.at_rest.crypto.clone() {
+            return SegmentWriter::create_encrypted(file, header, crypto);
+        }
+        SegmentWriter::create(file, header)
+    }
+
+    /// Makes the header of a new segment and its directory entry durable, and reserves the space for its
+    /// records in between.
+    fn make_durable(&self, writer: &mut SegmentWriter<F::File>) -> Result<(), StorageError> {
+        writer.sync()?;
         // Preallocate the new active segment to the full roll size BEFORE the first append: the
         // production backend reserves the blocks AND advances the LOGICAL length to the roll size
         // (`docs/PREALLOCATION.md`), so every steady-state append lands inside both the reserved
@@ -2806,21 +2896,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // it falls back to grow-on-append and surfaces at the append/sync as it does today (the
         // doc's ENOSPC-to-`AtCapacity` routing is a forward refinement, not required for
         // correctness).
-        let _ = file.preallocate(self.config.max_segment_bytes);
-        // Create encrypted when a write key is configured (writes the `encode_encrypted` header +
-        // attaches the write crypto), else the plaintext create. `create_encrypted` needs the `Arc`, so
-        // clone the write context (cheap `Arc` bump).
-        #[cfg(feature = "encryption")]
-        let mut writer = if let Some(crypto) = self.at_rest.crypto.clone() {
-            SegmentWriter::create_encrypted(file, header, crypto)?
-        } else {
-            SegmentWriter::create(file, header)?
-        };
-        #[cfg(not(feature = "encryption"))]
-        let mut writer = SegmentWriter::create(file, header)?;
-        writer.sync()?; // the header is durable...
-        self.fs.sync_dir()?; // ...and so is its directory entry.
-        self.install_started_segment(writer, id, base_offset);
+        let _ = writer.preallocate(self.config.max_segment_bytes);
+        self.fs.sync_dir()?;
         Ok(())
     }
 
@@ -2970,12 +3047,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///
     /// The predecessor was already sealed and fsynced before this is reached, so NOTHING here can lose
     /// durable data, and reads keep serving off the sealed plane regardless of the outcome:
-    /// - **Create phase** (`create_new` + `SegmentWriter::create`): a failure is a transient resource
+    /// - **Create phase** ([`Log::create_segment`]): a failure is a transient resource
     ///   fault (EMFILE from fd exhaustion, a short ENOSPC a reap will clear, EINTR). Record a
     ///   [`PendingRoll`] and return the RAW error, which is NOT [`StorageError::WriterFrozen`], so
     ///   [`EngineError::is_fatal`] is false and the writer stays RESUMABLE: the next write retries via
     ///   [`ensure_writable`](Log::ensure_writable), so the writer resumes once the fault clears.
-    /// - **Durability-barrier phase** (the header / dir fsync): a failure means the disk cannot make
+    /// - **Durability-barrier phase** ([`Log::make_durable`]): a failure means the disk cannot make
     ///   even the 64-byte header durable — a genuine durability fault — so FREEZE
     ///   ([`StorageError::WriterFrozen`]), exactly as a failed sync on the append path does, so a dead
     ///   disk is surfaced fail-stop to health rather than retried forever.
@@ -2990,64 +3067,32 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         base_offset: Offset,
     ) -> Result<(), StorageError> {
         let _ = self.fs.remove(&segment_file_name(id));
-        // At-rest encryption (#780 phase 2): a segment created on a ROLL is encrypted whenever a write
-        // key is configured, exactly as `start_segment` does for the first segment — so EVERY new active
-        // segment of an encrypted log is uniformly encrypted, never a plaintext leak on a roll.
-        let flags = if self.at_rest.writes_encrypted() {
-            SEGMENT_FLAG_ENCRYPTED
-        } else {
-            0
-        };
-        let header = SegmentHeader {
-            segment_id: id,
-            base_seq,
-            base_offset,
-            created_unix_ms: self.clock.now_unix_millis(),
-            flags,
-        };
         // Create phase — a failure is transient: DEFER (the predecessor is durably sealed, no loss).
-        let defer = |this: &mut Self, e: StorageError| -> StorageError {
-            let _ = this.fs.remove(&segment_file_name(id));
-            let retrying = this.pending_roll.replace(PendingRoll {
-                id,
-                base_seq,
-                base_offset,
-            });
-            if retrying.is_none() {
-                tracing::error!(
-                    log = this.fs.location(),
-                    segment = id,
-                    error = %e,
-                    "cannot start the next segment; writes are refused until it succeeds"
-                );
+        let mut writer = match self.create_segment(id, base_seq, base_offset) {
+            Ok(writer) => writer,
+            Err(e) => {
+                let _ = self.fs.remove(&segment_file_name(id));
+                let retrying = self.pending_roll.replace(PendingRoll {
+                    id,
+                    base_seq,
+                    base_offset,
+                });
+                if retrying.is_none() {
+                    tracing::error!(
+                        log = self.fs.location(),
+                        segment = id,
+                        error = %e,
+                        "cannot start the next segment; writes are refused until it succeeds"
+                    );
+                }
+                return Err(e);
             }
-            e
-        };
-        let file = match self.fs.create_new(&segment_file_name(id)) {
-            Ok(f) => f,
-            Err(e) => return Err(defer(self, StorageError::Io(e))),
-        };
-        let _ = file.preallocate(self.config.max_segment_bytes);
-        #[cfg(feature = "encryption")]
-        let created = if let Some(crypto) = self.at_rest.crypto.clone() {
-            SegmentWriter::create_encrypted(file, header, crypto)
-        } else {
-            SegmentWriter::create(file, header)
-        };
-        #[cfg(not(feature = "encryption"))]
-        let created = SegmentWriter::create(file, header);
-        let mut writer = match created {
-            Ok(w) => w,
-            Err(e) => return Err(defer(self, e)),
         };
         // Durability-barrier phase — a failure is a genuine durability fault: FREEZE. Clear any
         // pending roll so the freeze is TERMINAL even when this is a retry of a previously-deferred
         // roll, matching `WriterFrozen`'s "fatal, never-retried" contract (a later write must not
         // resume it via `ensure_writable`). The orphan new segment is recovered at boot (#868).
-        let durable = writer
-            .sync()
-            .and_then(|()| self.fs.sync_dir().map_err(StorageError::Io));
-        if let Err(e) = durable {
+        if let Err(e) = self.make_durable(&mut writer) {
             return Err(self.freeze("flushing a new segment to disk failed", &e));
         }
         // Durable: install the new active segment and clear the pending roll.
@@ -7832,13 +7877,13 @@ mod tests {
         );
 
         // (2) A SOLE bad-header segment has no predecessor to roll forward from, so it fails closed
-        // whether its id is 0 (a wholly-corrupt log is byte-indistinguishable from an empty one — the
-        // corruption-corpus `*_fails_closed` contract) or > 0 (predecessors retention-reaped, so the
-        // offset/seq space cannot be reconstructed from an unreadable header).
-        for sole_id in [0u64, 5] {
+        // whether its id is 0 (a wholly-corrupt log is byte-indistinguishable from an empty one if there is
+        // more than a header, see the corruption-corpus `*_fails_closed` contract) or > 0 (predecessors
+        // retention-reaped, so the offset/seq space cannot be reconstructed from an unreadable header).
+        for (sole_id, len) in [(0, SEGMENT_HEADER_LEN + 1), (5, SEGMENT_HEADER_LEN)] {
             let fs = InMemoryFs::new();
             let f = fs.create_new(&segment_file_name(sole_id)).unwrap();
-            f.write_all_at(&[0u8; SEGMENT_HEADER_LEN], 0).unwrap();
+            f.write_all_at(&vec![0; len], 0).unwrap();
             f.sync_data().unwrap();
             assert!(
                 Log::open(fs, ManualClock::new(), small_config()).is_err(),

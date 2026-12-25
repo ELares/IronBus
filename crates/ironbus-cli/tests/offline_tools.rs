@@ -4,7 +4,7 @@
 
 mod broker;
 
-use broker::{message, Broker};
+use broker::{message, refused, Broker};
 use ironbus_client::{Client, ClientConfig};
 use ironbus_core::clock::ManualClock;
 use ironbus_core::types::RecordFlags;
@@ -556,6 +556,45 @@ fn a_log_that_cannot_be_read_does_not_hide_the_others() {
         let (code, _, error) = ironbus(&format!("backup --out {}", backup.path().display()), dir);
         assert_eq!(code, 4, "{error}");
         assert_all_in(&error, &["corrupt data directory", "streams/62"]);
+    }
+}
+
+/// A broker that is killed while it creates a stream must be able to start again.
+#[test]
+fn a_stream_starts_anew_if_its_creation_was_interrupted() {
+    for len in [0, 40, 100_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::create_dir_all(dir.join(ORDERS)).unwrap();
+        let first = dir.join(ORDERS).join("seg-0000000000000000.log");
+        std::fs::write(&first, vec![0; len]).unwrap();
+        if len > 64 {
+            // This could also be a file that was wiped, so somebody has to decide.
+            let output = refused(dir, &[]);
+            assert_all_in(
+                &output,
+                &["cannot open a log", ORDERS, "--damaged-segments accept"],
+            );
+            for command in ["verify", "repair"] {
+                let (code, human, _) = ironbus(command, dir);
+                assert_eq!(code, 4, "{human}");
+                let advice =
+                    "nothing but zeros behind it; if this log was never used, begin it anew with";
+                assert_all_in(&human, &["cannot be read", ORDERS, advice]);
+            }
+            assert_eq!(std::fs::read(&first).unwrap(), vec![0; len]);
+            let (code, human, error) = ironbus("repair --apply --force", dir);
+            assert_eq!(code, 0, "{human}{error}");
+        }
+        let (code, human, _) = ironbus("verify", dir);
+        assert_eq!(code, 0, "{human}");
+        let broker = Broker::start(dir, &[]);
+        let mut client = broker.connect_with(ClientConfig {
+            understands_streams: true,
+            ..ClientConfig::default()
+        });
+        let offset = client.publish_to("orders", &message(b"first"));
+        assert_eq!(offset.unwrap(), 0);
     }
 }
 

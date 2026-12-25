@@ -11103,7 +11103,7 @@ fn dead_letter_exchange_config(
         .map_err(|e| CliError::Internal(format!("dead-letter exchange: {e}")))
 }
 
-/// What to do about damaged records that keep the broker from starting.
+/// What to do about damage that keeps the broker from starting.
 #[cfg(unix)]
 fn damage_advice(
     error: &ironbus_server::engine::EngineError,
@@ -11111,18 +11111,23 @@ fn damage_advice(
 ) -> &'static str {
     use ironbus_server::engine::EngineError;
 
-    if !matches!(error, EngineError::Storage(StorageError::Damaged(_))) {
+    let EngineError::Storage(error) = error else {
         return "";
-    }
-    match setting {
-        DamagedSegments::Refuse => {
+    };
+    match (error, setting) {
+        (StorageError::Damaged(_), DamagedSegments::Refuse) => {
             "; no segment was changed. Restore this one from a backup, or start once with \
              `--damaged-segments accept` to give these records up and keep all others"
         }
-        DamagedSegments::Accept => {
+        (StorageError::BlankLog, DamagedSegments::Refuse) => {
+            "; it was not changed. If this log was never used, start once with \
+             `--damaged-segments accept` to begin it anew. Otherwise restore it from a backup"
+        }
+        (StorageError::Damaged(_) | StorageError::BlankLog, DamagedSegments::Accept) => {
             "; `--damaged-segments accept` does not apply to this log, because it needs every \
              record. Restore the segment from a backup"
         }
+        _ => "",
     }
 }
 
@@ -12859,6 +12864,7 @@ fn map_offline_err(data_dir: &Path, e: &StorageError) -> CliError {
         StorageError::Record(_)
         | StorageError::Damaged(_)
         | StorageError::Segment(_)
+        | StorageError::BlankLog
         | StorageError::FooterSegmentMismatch { .. }
         | StorageError::UnsealedPredecessor { .. }
         | StorageError::SegmentIdMismatch { .. }
@@ -13317,10 +13323,7 @@ fn cmd_repair(
                 let damaged = reader.damaged().filter(|(_, refused)| *refused);
                 refused.extend(damaged.map(|(range, _)| *range));
             }
-            Err(e) if !log.is_empty() => {
-                plan.add_unreadable(data_dir, &log, &e)?;
-                continue;
-            }
+            // Opening it fails in the same way, unless it is a log without anything in it.
             Err(_) => {}
         }
         let config = LogConfig {
@@ -13527,11 +13530,19 @@ impl ScrubPlan {
         error: &StorageError,
     ) -> Result<(), CliError> {
         match map_offline_err(&data_dir.join(log), error) {
-            CliError::Corrupt(message) => self.unreadable.push(UnreadableLog {
-                log: log.to_string(),
-                message,
-                is_corrupt: true,
-            }),
+            CliError::Corrupt(mut message) => {
+                if matches!(error, StorageError::BlankLog) && !needs_every_record(log) {
+                    message.push_str(
+                        "; if this log was never used, begin it anew with `ironbus repair --apply --force`. \
+                         Otherwise restore it from a backup",
+                    );
+                }
+                self.unreadable.push(UnreadableLog {
+                    log: log.to_string(),
+                    message,
+                    is_corrupt: true,
+                });
+            }
             other => return Err(other),
         }
         Ok(())

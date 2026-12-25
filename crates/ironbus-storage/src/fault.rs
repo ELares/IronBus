@@ -110,6 +110,10 @@ pub struct FaultControl {
     /// removal, so a test can prove `truncate_to` unlinks its divergent tail HIGHEST-id-first — the
     /// order that leaves a contiguous, always-openable prefix at every crash point (#873).
     fail_remove_on: Arc<AtomicU64>,
+    /// How many operations that change the disk have been tried.
+    change_count: Arc<AtomicU64>,
+    /// While non-zero, every such operation whose 1-based ordinal is at or above this threshold fails.
+    stop_at: Arc<AtomicU64>,
 }
 
 /// A condvar-backed gate the sync path waits on while closed (#177): `open` starts open (syncs pass),
@@ -166,6 +170,22 @@ struct RendezvousState {
 }
 
 impl FaultControl {
+    /// Lets only the first `changes` operations succeed that change the disk, and none after them, as if the
+    /// process had been killed there.
+    pub fn stop_after(&self, changes: u64) {
+        self.stop_at.store(changes + 1, Ordering::SeqCst);
+    }
+
+    /// Fails if the process has been stopped ([`FaultControl::stop_after`]).
+    fn change(&self) -> io::Result<()> {
+        let ordinal = self.change_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let stop_at = self.stop_at.load(Ordering::SeqCst);
+        if stop_at != 0 && ordinal >= stop_at {
+            return Err(io::Error::other("injected fault: the process has stopped"));
+        }
+        Ok(())
+    }
+
     /// Arms (or disarms) sync failure: while armed, every `sync_data` and `sync_all` on any
     /// file of the owning [`FaultFs`] returns an injected IO error instead of flushing.
     pub fn set_fail_sync(&self, fail: bool) {
@@ -708,6 +728,7 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
     }
 
     fn create_new(&self, name: &str) -> io::Result<Self::File> {
+        self.control.change()?;
         // A transient create fault (#867): fail BEFORE delegating, so no partial file is left behind,
         // modelling EMFILE/short-ENOSPC where the inode is never created.
         if self.control.create_new_should_fail() {
@@ -722,6 +743,7 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
+        self.control.change()?;
         // Count the unlink BEFORE the fault check so a threshold arm fires on the exact Nth removal,
         // then, if that ordinal is armed, fail WITHOUT unlinking — the mid-loop crash point a
         // multi-segment `truncate_to`/`reap` unlink must degrade to a contiguous prefix across (#873).
@@ -743,6 +765,7 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
+        self.control.change()?;
         // Count the directory-publish boundary so a test can assert it was reached, then, if armed,
         // fail it WITHOUT publishing: the rename-analogue crash point (#55). IronBus uses no
         // `rename`; the `sync_dir` that makes a new segment's directory entry durable is its
@@ -758,6 +781,7 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
     }
 
     fn subdir(&self, name: &str) -> io::Result<FaultFs<F>> {
+        self.control.change()?;
         // The subdirectory shares the SAME `FaultControl`, so a fault armed through the parent's
         // control also fires on the dead-letter sink under the subdir. This is what lets a test
         // inject a crash on the DLQ append between the append and the source-cursor commit (#63).
@@ -829,6 +853,7 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
     }
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        self.control.change()?;
         // A one-shot checksum flip (#118): if armed and this write covers the armed offset, persist
         // the buffer with the one covered byte XOR'd by a bit. The write SUCCEEDS (no error), so a
         // complete-but-corrupt record lands on disk and a later recovery detects the checksum
@@ -857,6 +882,7 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
     }
 
     fn sync_data(&self) -> io::Result<()> {
+        self.control.change()?;
         // Join the group-commit rendezvous FIRST (#823, top of the data-sync path): the overlap test
         // arms it so all K fan-out barriers must be inside their `fdatasync` at once to proceed —
         // disarmed (every other test) this is one atomic load and a return.
@@ -871,6 +897,7 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
     }
 
     fn sync_all(&self) -> io::Result<()> {
+        self.control.change()?;
         self.control.enter_sync_rendezvous();
         self.control.enter_sync_gate();
         if self.control.sync_should_fail() {
@@ -884,10 +911,12 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
+        self.control.change()?;
         self.inner.set_len(len)
     }
 
     fn preallocate(&self, len: u64) -> io::Result<()> {
+        self.control.change()?;
         // Preallocation is a best-effort optimization with no fault arm of its own: it delegates to
         // the inner file (the in-memory backend tracks the reservation without changing bytes). A
         // test that needs a preallocate FAILURE arms `set_fail_write`, exercising start_segment's

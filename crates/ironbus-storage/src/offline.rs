@@ -123,7 +123,9 @@ impl<F: Filesystem> OfflineReader<F> {
             loss_report: LossReport::new(),
             flawed: Vec::new(),
         };
-        if Log::<F, NoClock>::bad_trailing_segment(&reader.fs, &reader.segment_ids)?.is_some() {
+        let nothing_in_it =
+            Log::<F, NoClock>::bad_trailing_segment(&reader.fs, &reader.segment_ids, false)?;
+        if nothing_in_it.is_some() {
             reader.segment_ids.pop();
         }
         if reader.segment_ids.is_empty() {
