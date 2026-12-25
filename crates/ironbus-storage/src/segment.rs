@@ -9,7 +9,7 @@
 
 use crate::damage::DamagedRange;
 use crate::io::{last_nonzero_end, RandomAccessFile};
-use crate::loss::{CapViolation, ReasonCode};
+use crate::loss::{CapViolation, LossEvent, ReasonCode};
 use bytes::{Bytes, BytesMut};
 use ironbus_core::codec::{self, BodyChecksums, DecodeError, RecordView};
 use ironbus_core::format::{
@@ -1688,6 +1688,23 @@ impl RecoveryScan {
     /// ones were last given up.
     pub(crate) fn has_new_damage(&self) -> bool {
         self.stale_footer && !self.damaged.is_empty()
+    }
+
+    /// What is lost at the end of an unsealed segment, which is in `file`: everything behind its last valid
+    /// record. The space that was reserved for more records holds zeros, which never were a record. They are no
+    /// loss, and a segment full of them must not trip the caps.
+    pub(crate) fn tail_loss<F: RandomAccessFile>(
+        &self,
+        file: &F,
+    ) -> Result<Option<LossEvent>, StorageError> {
+        let end = last_nonzero_end(file, self.valid_end, file.len()?)?;
+        if end == self.valid_end {
+            return Ok(None);
+        }
+        // How many records these bytes were cannot be told, but at least one.
+        let reason = self.tail_reason.unwrap_or(ReasonCode::TornTail);
+        let id = self.header.segment_id;
+        Ok(Some(LossEvent::span(id, self.valid_end, end, 1, reason)))
     }
 }
 

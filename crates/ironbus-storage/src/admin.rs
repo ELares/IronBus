@@ -35,7 +35,8 @@
 //! scheme.
 
 use crate::checkpoint::Checkpoint;
-use crate::dlq::{read_dlq_entries, DlqEntry};
+use crate::compaction::directory_has_compacted_segment;
+use crate::dlq::{dead_letters_in, open_dead_letters, read_dlq_entries, DlqEntry, DLQ_SUBDIR};
 use crate::fs::Filesystem;
 use crate::io::RandomAccessFile;
 use crate::layout::STREAMS_SUBDIR;
@@ -44,7 +45,7 @@ use crate::naming::{
     cursor_checkpoint_name, cursor_checkpoint_names, is_valid_stream_name,
     parse_stream_subdir_name, stream_subdir_name,
 };
-use crate::offline::OfflineReader;
+use crate::offline::{find_logs, OfflineReader};
 use crate::segment::StorageError;
 use crate::streamset::{StreamId, StreamSet};
 use ironbus_core::clock::Clock;
@@ -95,10 +96,12 @@ pub struct RedriveOutcome {
     /// The number of DLQ records re-injected onto the main log on THIS run (0 on an idempotent
     /// re-run after a completed redrive).
     pub redriven: u64,
-    /// The total number of DLQ records the sink holds.
+    /// The total number of DLQ records the sink holds, without the damaged ones.
     pub dlq_records: u64,
     /// The number of DLQ records already redriven before this run (the watermark on entry).
     pub already_redriven: u64,
+    /// The number of DLQ records that are damaged and were given up, so that they cannot be redriven.
+    pub damaged_records: u64,
 }
 
 /// A failure of an offline admin operation (#299), kept typed so the CLI maps it onto the frozen
@@ -274,18 +277,29 @@ pub struct CursorStatus {
 /// other offline readers use).
 pub fn inspect_cursors<F: Filesystem>(fs: F) -> Result<(Vec<CursorStatus>, F), StorageError> {
     // The durable range to validate each cursor against, learned read-only (no mutation). The
-    // OfflineReader hands the filesystem back so the cursor decode below reuses the same handle.
+    // OfflineReader hands the filesystem back.
     let reader = OfflineReader::open(fs)?;
+    let statuses = cursors_of(&reader)?;
+    Ok((statuses, reader.into_filesystem()))
+}
+
+/// [`inspect_cursors`] for a log that is open already: the cursors in its directory.
+///
+/// # Errors
+/// [`StorageError`] for an IO fault.
+pub fn cursors_of<F: Filesystem>(
+    reader: &OfflineReader<F>,
+) -> Result<Vec<CursorStatus>, StorageError> {
+    let fs = reader.filesystem();
     let earliest = reader.earliest_retained().get();
     let head = reader.durable_head().get();
-    let fs = reader.into_filesystem();
 
     let mut statuses = Vec::new();
-    for (group, _file) in cursor_checkpoint_names(&fs)? {
+    for (group, _file) in cursor_checkpoint_names(fs)? {
         // Decode the committed watermark with the broker's exact codec. A cursor whose both slots are
         // torn (no recovered payload) is skipped: the checkpoint reverts it cleanly on next open, so
         // it is not a log inconsistency to flag.
-        if let Some(committed) = read_committed(&fs, &group)? {
+        if let Some(committed) = read_committed(fs, &group)? {
             let in_range = committed >= earliest && committed <= head;
             statuses.push(CursorStatus {
                 group,
@@ -294,7 +308,7 @@ pub fn inspect_cursors<F: Filesystem>(fs: F) -> Result<(Vec<CursorStatus>, F), S
             });
         }
     }
-    Ok((statuses, fs))
+    Ok(statuses)
 }
 
 /// Rewrites a work-group's durable cursor checkpoint to a chosen offset, clamped to the durable
@@ -387,15 +401,15 @@ fn write_cursor_checkpoint<F: Filesystem>(
 /// VALUE (the main log must own it) and returns it.
 ///
 /// Crash-safe, idempotent ordering:
-/// 1. Read the DLQ entries (read-only) and the durable redrive watermark (how many DLQ records a
+/// 1. Read the DLQ entries (read-only) and the durable redrive watermark (the DLQ position up to which a
 ///    prior run already re-injected). Only the un-redriven suffix is considered.
 /// 2. Append each un-redriven record's ORIGINAL payload/key/headers/timestamp to the main log via
 ///    the same `Log::append` the broker uses, then `Log::sync` ONCE so every re-injected record is
 ///    durable (fsynced) before the watermark moves.
-/// 3. Advance the durable redrive watermark to the DLQ depth through the dual-slot CRC checkpoint.
+/// 3. Advance the durable redrive watermark to the end of the DLQ through the dual-slot CRC checkpoint.
 ///
 /// The watermark is what makes a COMPLETED redrive idempotent: a re-run sees the watermark already
-/// at the DLQ depth and re-injects nothing. The ordering (records durable BEFORE the watermark
+/// at the end of the DLQ and re-injects nothing. The ordering (records durable BEFORE the watermark
 /// advances) means a crash between steps 2 and 3 leaves the records re-injected but the watermark
 /// not advanced, so the next run re-injects that suffix again. That is at-least-once (a duplicate
 /// of the just-redriven suffix), never a corrupt log and never a lost record: the main log and the
@@ -410,35 +424,36 @@ pub fn redrive_dlq<F: Filesystem, C: Clock>(
     clock: C,
     config: LogConfig,
 ) -> Result<(RedriveOutcome, F), AdminError> {
-    // Read the DLQ entries read-only (an absent `dlq/` is an empty list, not an error). They come
-    // back in DLQ-offset order, which is dead-letter order.
-    let entries: Vec<DlqEntry> = read_dlq_entries(&fs)?;
-    let dlq_records = entries.len() as u64;
-
-    // The durable redrive watermark: how many leading DLQ records a prior run already re-injected.
     let already_redriven = read_redrive_watermark(&fs)?;
-    // Clamp the watermark to the current DLQ length (defensive: the sink only grows, but a clamp
-    // keeps the slice index sound even if the watermark were ever ahead).
-    let start = usize::try_from(already_redriven)
-        .unwrap_or(usize::MAX)
-        .min(entries.len());
-    if start == entries.len() {
+    let mut outcome = RedriveOutcome {
+        redriven: 0,
+        dlq_records: 0,
+        already_redriven,
+        damaged_records: 0,
+    };
+    // Read the DLQ entries read-only (an absent `dlq/` is nothing to redrive, not an error). They come
+    // back in DLQ-offset order, which is dead-letter order.
+    let Some(dead_letters) = open_dead_letters(&fs, DLQ_SUBDIR)? else {
+        return Ok((outcome, fs));
+    };
+    // The watermark moves past damaged records, so only past those that somebody has given up.
+    dead_letters.refuse_new_damage()?;
+    let entries: Vec<DlqEntry> = dead_letters_in(&dead_letters)?;
+    outcome.dlq_records = entries.len() as u64;
+    outcome.damaged_records = dead_letters.damaged_records();
+
+    // The durable redrive watermark is the DLQ position up to which a prior run already re-injected. It is not
+    // a count of `entries`, which lack the damaged records.
+    let start = entries.partition_point(|entry| entry.dlq_offset.get() < already_redriven);
+    let Some(last) = entries[start..].last() else {
         // Nothing new to redrive: a completed redrive re-run is a no-op (idempotent).
-        return Ok((
-            RedriveOutcome {
-                redriven: 0,
-                dlq_records,
-                already_redriven,
-            },
-            fs,
-        ));
-    }
+        return Ok((outcome, fs));
+    };
 
     // Open the MAIN log (this recovers the active tail exactly as the broker's recovery does; the
     // caller holds the lock, so this is the only writer). Append each pending record's ORIGINAL
     // content; the DLQ entry already carries the original key/headers/payload/timestamp verbatim.
     let mut log = Log::open(fs, clock, config)?;
-    let mut redriven = 0u64;
     for entry in &entries[start..] {
         log.append(&Append {
             timestamp_ms: entry.timestamp_ms,
@@ -454,27 +469,20 @@ pub fn redrive_dlq<F: Filesystem, C: Clock>(
             headers: &entry.headers,
             payload: &entry.payload,
         })?;
-        redriven += 1;
+        outcome.redriven += 1;
     }
     // Make every re-injected record durable BEFORE advancing the watermark: this ordering is the
     // crash-safety contract (records durable first, then the idempotency watermark).
     log.sync()?;
     let fs = log.into_filesystem();
 
-    // Advance the durable redrive watermark to the full DLQ depth, so a re-run re-injects nothing.
-    write_redrive_watermark(&fs, dlq_records)?;
+    // Advance the durable redrive watermark to the end of the DLQ, so a re-run re-injects nothing.
+    write_redrive_watermark(&fs, last.dlq_offset.get() + 1)?;
 
-    Ok((
-        RedriveOutcome {
-            redriven,
-            dlq_records,
-            already_redriven,
-        },
-        fs,
-    ))
+    Ok((outcome, fs))
 }
 
-/// Reads the durable redrive watermark (the count of DLQ records already re-injected), or `0` if
+/// Reads the durable redrive watermark (the DLQ position behind the last record that was re-injected), or `0` if
 /// the redrive checkpoint is absent (nothing redriven yet) or its slot is torn (the dual-slot
 /// checkpoint discards a torn slot, so the value is the last fully-written one, never a torn one).
 fn read_redrive_watermark<F: Filesystem>(fs: &F) -> Result<u64, StorageError> {
@@ -493,9 +501,9 @@ fn read_redrive_watermark<F: Filesystem>(fs: &F) -> Result<u64, StorageError> {
     Ok(value)
 }
 
-/// Writes the redrive watermark (the count of DLQ records re-injected, little-endian) through the
-/// dual-slot CRC [`Checkpoint`], creating the file (and fsyncing the directory) on first use. The
-/// payload is a bare 8-byte count, well under the slot's `MAX_PAYLOAD`.
+/// Writes the redrive watermark (a DLQ position, little-endian) through the dual-slot CRC [`Checkpoint`],
+/// creating the file (and fsyncing the directory) on first use. The payload is 8 bytes, well under the slot's
+/// `MAX_PAYLOAD`.
 fn write_redrive_watermark<F: Filesystem>(fs: &F, watermark: u64) -> Result<(), StorageError> {
     let file = if fs.exists(REDRIVE_CHECKPOINT)? {
         fs.open(REDRIVE_CHECKPOINT)?
@@ -687,12 +695,15 @@ pub fn stream_summary<F: Filesystem + Clone>(
     let reader = open_stream_reader(fs, stream)?;
     let earliest_retained = reader.earliest_retained().get();
     let durable_head = reader.durable_head().get();
+    let damaged_records = reader.damaged_records();
     Ok(StreamSummary {
         stream: stream.to_string(),
         earliest_retained,
         durable_head,
-        records: durable_head.saturating_sub(earliest_retained),
-        has_loss: !reader.loss_report().is_empty(),
+        records: durable_head
+            .saturating_sub(earliest_retained)
+            .saturating_sub(damaged_records),
+        has_loss: damaged_records > 0 || !reader.loss_report().is_empty(),
     })
 }
 
@@ -901,6 +912,14 @@ pub enum BackupError {
     /// clobber it. Carries the count of existing entries so the CLI can report what it would have
     /// overwritten.
     TargetNotEmpty(usize),
+    /// The broker would refuse to start with one of the logs below the data directory, so it is not backed up
+    /// either.
+    Log {
+        /// The directory of the log, relative to the data directory.
+        path: String,
+        /// Why the broker would refuse it.
+        error: StorageError,
+    },
     /// A storage/IO error reading the source dir, reading the backup, or writing the target. Carries
     /// the underlying [`StorageError`] so the CLI classifies it exactly as the other offline verbs do.
     Storage(StorageError),
@@ -920,6 +939,7 @@ impl core::fmt::Display for BackupError {
                 "target data directory is not empty ({n} existing entr{}); pass --force to overwrite",
                 if *n == 1 { "y" } else { "ies" }
             ),
+            BackupError::Log { path, error } => write!(f, "in {path}: {error}"),
             BackupError::Storage(e) => write!(f, "{e}"),
         }
     }
@@ -928,7 +948,7 @@ impl core::fmt::Display for BackupError {
 impl std::error::Error for BackupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            BackupError::Storage(e) => Some(e),
+            BackupError::Log { error, .. } | BackupError::Storage(error) => Some(error),
             BackupError::InvalidManifest(_)
             | BackupError::IncompatibleVersion { .. }
             | BackupError::CorruptBackup(_)
@@ -1055,7 +1075,7 @@ fn collect_tree<F: Filesystem>(
 /// and the caller holds the exclusive lock, these are settled values: the snapshot they describe is a
 /// single consistent point (no cursor can be past this head, no DLQ entry can dangle). Returns the
 /// four fields; on a freshly-empty or unopenable-as-a-log dir the durable range is `(0, 0)` (an empty
-/// log is a valid point).
+/// log is a valid point). Fails if the broker would refuse to start with one of the logs in the directory.
 fn capture_consistency_fields<F: Filesystem + Clone>(
     fs: &F,
 ) -> Result<(u64, u64, usize, usize), BackupError> {
@@ -1065,7 +1085,17 @@ fn capture_consistency_fields<F: Filesystem + Clone>(
     let reader = OfflineReader::open(fs.clone())?;
     let earliest_retained = reader.earliest_retained().get();
     let durable_head = reader.durable_head().get();
-    drop(reader);
+    // Nobody has accepted new damage yet, so the backup must not take the place of an intact one.
+    reader.refuse_new_damage()?;
+    for (path, fs) in find_logs(fs.clone())? {
+        // The offline reader cannot read compacted segments yet. If a header cannot be read, it says more about
+        // that, and it knows whether that matters.
+        if path.is_empty() || directory_has_compacted_segment(&fs).unwrap_or(false) {
+            continue;
+        }
+        let checked = OfflineReader::open(fs).and_then(|reader| reader.refuse_new_damage());
+        checked.map_err(|error| BackupError::Log { path, error })?;
+    }
     let cursors = cursor_checkpoint_names(fs).map_err(io_err)?.len();
     let dlq_records = read_dlq_entries(fs)?.len();
     Ok((earliest_retained, durable_head, cursors, dlq_records))
@@ -1802,6 +1832,41 @@ mod tests {
         assert_eq!(second.redriven, 2, "only the 2 newly-added poison records");
         assert_eq!(second.already_redriven, 2);
         assert_eq!(main_records(&fs).len() as u64, mid + 2);
+    }
+
+    /// The dead letters behind one that was given up keep their positions, so each of them is still redriven once.
+    #[test]
+    fn redrive_goes_on_behind_a_dead_letter_that_was_given_up() {
+        let mut config = cfg();
+        config.max_segment_bytes = 500;
+        let add = |fs: &InMemoryFs, config, dead_letters: std::ops::Range<u64>| {
+            let mut sink = DlqSink::open(fs, ManualClock::new(), config).unwrap();
+            for n in dead_letters {
+                let source = source_record(n, b"", b"", format!("poison-{n}").as_bytes());
+                sink.append_poison("orders", &source, 6).unwrap();
+            }
+            assert!(sink.log().segment_count() > 1);
+        };
+        let fs = log_with(1);
+        add(&fs, config, 0..8);
+        let (outcome, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
+        assert_eq!((outcome.redriven, outcome.damaged_records), (8, 0));
+
+        let file = fs.subdir(DLQ_SUBDIR).unwrap();
+        let file = file.open(&segment_file_name(0)).unwrap();
+        file.write_all_at(&[0xFF], 64 + 40).unwrap();
+        assert!(matches!(
+            redrive_dlq(fs.clone(), ManualClock::new(), cfg()),
+            Err(AdminError::Storage(StorageError::Damaged(_)))
+        ));
+        let accept = config.with_damaged_segments(crate::log::DamagedSegments::Accept);
+        add(&fs, accept, 8..10);
+        let (outcome, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
+        assert_eq!((outcome.redriven, outcome.dlq_records), (2, 9));
+        assert_eq!((outcome.already_redriven, outcome.damaged_records), (8, 1));
+        let redriven = main_records(&fs).into_iter().skip(1);
+        let expected = (0..10u64).map(|n| format!("poison-{n}").into_bytes());
+        assert!(redriven.map(|record| record.payload).eq(expected));
     }
 
     #[test]

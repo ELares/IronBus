@@ -440,9 +440,10 @@ offset=0 ts_ms=100 bytes=5 key_bytes=6 crc=ok codec=none
 | `peek` | `--data-dir <dir>` (required), `--from-offset <n>`, `--limit <n>`, `--json` | A bounded window of records (default 10), from `--from-offset`. |
 | `dump` | `--data-dir <dir>` (required), `--limit <n>`, `--json` | Every record, one per line (NDJSON with `--json`). |
 
-Both mark, never hide, a torn or corrupt tail: a trailing note (a `{"loss":...}` object in
-`--json` mode) reports the dropped byte span and the reason, so the holes are shown rather
-than silently skipped. A clean directory prints no note. Both bound memory to one segment
+Both mark, never hide, damaged records and a torn or corrupt tail: a trailing note (a
+`{"loss":...}` object in `--json` mode) reports the offsets or the byte span and the reason, so
+the holes are shown rather than silently skipped. The exit code is `3` then, except for a torn
+tail alone. A clean directory prints no note. Both bound memory to one segment
 at a time. The offline verbs are Unix only in v1, like `serve`.
 
 The offline verbs only apply to the disk backend: a `--storage memory` broker (#443) keeps

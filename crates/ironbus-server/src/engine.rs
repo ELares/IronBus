@@ -56,7 +56,7 @@ use ironbus_storage::layout::{
     PARTITIONED_STREAMS_SUBDIR, PRIORITY_STREAMS_SUBDIR, SHARED_WAL_SUBDIR, STREAMS_SUBDIR,
 };
 use ironbus_storage::log::{Append, AtRestCrypto, Log, LogConfig, RetentionBounds, SyncTicket};
-use ironbus_storage::loss::LossReport;
+use ironbus_storage::loss::{LossEvent, LossReport};
 use ironbus_storage::naming::{
     parse_partition_subdir_name, parse_stream_subdir_name, stream_subdir_name, MAX_STREAM_NAME_LEN,
 };
@@ -5963,11 +5963,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         undecodable_tag_records: u64,
     ) {
         let clean = losses.iter().all(|l| l.is_empty()) && undecodable_tag_records == 0;
-        // The records of a segment file that was cut off are lost although no byte in it was skipped.
-        let quarantined = losses.iter().flat_map(|l| &l.events).any(|event| {
-            event.reason_code.is_data_loss()
-                && (event.bytes_skipped > 0 || event.records_lost_estimate > 0)
-        });
+        let mut events = losses.iter().flat_map(|l| &l.events);
+        let quarantined = events.any(LossEvent::is_data_loss);
         let outcome = if clean {
             RecoveryOutcome::Clean
         } else if undecodable_tag_records > 0 {

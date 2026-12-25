@@ -458,8 +458,10 @@ was idle and is opened again. If it is refused, only that stream is unavailable.
 At a start there is no seek index yet. If the headers of two records in a segment are
 damaged, all records between them count as damaged.
 
-`verify`, `scrub` and `repair` cannot tell these cases apart yet. They stop at any
-damaged finished segment and call it `not sealed`, also after it was accepted.
+The offline commands (section 8) read a damaged segment with the same code. `verify` and
+`scrub` say which records are damaged and that the broker does not start with them.
+`repair --apply --force` gives them up as a start with `accept` does. `peek` and `dump` show
+all other records, and what is missing.
 
 ---
 
@@ -644,21 +646,28 @@ no server and do not touch the broker runtime. They share the recovery decode pa
 every byte.
 
 - **`ironbus verify --data-dir <dir> [--json]`** — the READ-ONLY fsck (the
-  `fsck --dry-run` NATS lacks). It CRC-validates every segment of the log (the
-  longest-valid-prefix scan of section 1.3, in read-only mode), then ALSO validates
-  the layout marker (section 1.1 / #670), every consumer cursor against the durable
-  range `[earliest_retained, durable_head]`, and the DLQ, and reports the forensic
-  `quarantine/` footprint. It **MUTATES NOTHING**: a torn tail or corruption is
+  `fsck --dry-run` NATS lacks). It CRC-validates every segment of every log in the data
+  directory (the scans of sections 1.3 and 3.6, in read-only mode): the log of the default
+  stream, and in the subdirectories those of named streams, dead letters, transactions,
+  replicas and so on (#1076). Then it ALSO validates
+  the layout marker (section 1.1 / #670) and every consumer cursor against the durable
+  range `[earliest_retained, durable_head]` of its log, and reports the forensic
+  `quarantine/` footprint. A log in a subdirectory that has compacted segments cannot be
+  read yet; the report says so. It **MUTATES NOTHING**: a torn tail or corruption is
   DETECTED and REPORTED — never truncated, never quarantined, never a cursor
   rewritten. It is built entirely from the read-only `OfflineReader`,
   `check_layout_marker` (which, unlike recovery's `open_or_upgrade`, never writes the
-  v1 marker), `inspect_cursors`, `read_dlq_entries`, and `quarantine::persisted_bytes`.
+  v1 marker), `cursors_of`, `read_dlq_entries`, and `quarantine::persisted_bytes`.
   Exit codes (the frozen scheme): **0** clean (a torn-tail-only result stays 0, the
   data-loss boundary of section 1.3), **3** it found and reported real data-loss
   corruption OR a cursor-vs-log mismatch, **2** the data dir is missing, **4** the
-  chain is structurally unreadable (or a future layout marker blocks the open,
-  section 1.1). `--json` emits a single `ironbus.cli.verify.v1` object with the
-  segment `events` (segment id + byte span + reason + `data_loss`), the `cursors`
+  chain of a log is structurally unreadable (or a future layout marker blocks the open,
+  section 1.1). The report covers all other logs then too. Damaged records that were given
+  up earlier are only a note, and so is a damaged footer that costs nothing.
+  `--json` emits a single `ironbus.cli.verify.v1` object with the
+  segment `events` (log + segment id + byte span + reason + `data_loss`, and the offsets if
+  the segment is finished), the logs that are `unreadable`, `given_up_records`,
+  `damaged_footers`, `start_refused`, the `cursors`
   array, `dlq_records`, `quarantine_bytes`, `layout_version`, and the `exit_code`.
 
 - **`ironbus repair --data-dir <dir> [--apply --force] [--json]`** — the MUTATING
@@ -668,12 +677,16 @@ every byte.
   bare `repair --apply` is refused with exit 1, checked before any lock or recovery,
   so `repair` never silently destroys). `--apply --force` takes the EXCLUSIVE
   data-dir lock first (exit 5 if a broker holds it — it never races a live writer),
-  then runs recovery via `Log::open`, which:
+  then runs recovery via `Log::open` on every log that needs it, which:
   1. **QUARANTINES (copy-then-drop, NEVER delete)** each corrupt span to the capped
      `quarantine/` store BEFORE truncating it (section 3.2). The forensic bytes
      survive; nothing is ever deleted.
   2. **Truncates to the longest valid prefix** exactly as recovery does (section
      1.3), preserving every committed record and the data dir's uid/gid/mode.
+  3. **Gives up the damaged records of finished segments** and keeps all others, as a
+     start with `--damaged-segments accept` does (section 3.6). The broker starts
+     without that setting afterwards. If there is an intact copy of the segment, restore
+     that instead.
   It NEVER makes the data less recoverable than the broker's own next-start recovery
   would. The bounded loss is REPORTED (the `LossReport`, human or
   `ironbus.cli.repair.v1`).
@@ -725,21 +738,23 @@ the CLI and the metric together.
 
 ### 8.4 The runbook: a segment went bad
 
-This is for the active segment, the newest one of a log. If an older one is damaged,
-these tools only say that it is `not sealed` (exit 4); what to do then is in section
-3.6.
+The runbook is the same whether the segment is the active one, the newest of its log,
+which the broker repairs by itself at the next start, or an older one, which keeps it from
+starting (section 3.6).
 
 1. **Stop the broker** (the offline tools take the exclusive data-dir lock; a live
    broker blocks `repair --apply` with exit 5).
 2. **`ironbus verify --data-dir <dir> --json`** — see WHAT is wrong, WHERE (segment +
    byte offset), and HOW MUCH is lost (bounded by the I3 caps). Exit 3 means a
    data-loss corruption or a cursor mismatch; exit 0 means clean or torn-tail-only.
-   This mutates nothing, so it is always safe to run.
+   This mutates nothing, so it is always safe to run. If there is an intact copy of the
+   segment in a backup, restore it now.
 3. **`ironbus repair --data-dir <dir>`** (no flags) — review the read-only PLAN: what
    `--apply` WOULD quarantine and truncate, changing nothing.
 4. **`ironbus repair --data-dir <dir> --apply --force`** — perform the bounded,
    reported repair: quarantine the corrupt span (copy-then-drop, forensics
-   preserved), truncate to the longest valid prefix (committed data preserved).
+   preserved), truncate the active segment to the longest valid prefix (committed data
+   preserved), and give up the damaged records of older ones.
 5. **`ironbus verify --data-dir <dir>`** — confirm the dir is now clean.
 6. **Restart the broker.** Its `Engine::open` recovery is a no-op on the
    already-repaired dir (an empty loss report), and `ironbus_recovery_runs_total{outcome="clean"}`

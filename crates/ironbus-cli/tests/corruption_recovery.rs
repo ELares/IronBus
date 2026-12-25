@@ -47,8 +47,6 @@ const BIN: &str = env!("CARGO_BIN_EXE_ironbus");
 
 /// The `verify` exit code for handled (reported, non-structural) corruption spans.
 const EXIT_HANDLED_CORRUPTION: i32 = 3;
-/// The offline exit code for a structurally corrupt directory the tools refuse to interpret.
-const EXIT_STRUCTURAL_CORRUPTION: i32 = 4;
 
 /// Kills and reaps the broker on drop, so a panicking assertion never leaks a serve process.
 struct ChildGuard(Child);
@@ -282,13 +280,10 @@ fn flip_one_bit_at(path: &PathBuf, needle: &[u8]) -> u64 {
     pos as u64
 }
 
-/// The trailing `{"loss":{...}}` object from a `dump --json` run.
-fn dump_loss_json(data_dir: &str) -> String {
-    let (out, _err, code) = run(&["dump", "--data-dir", data_dir, "--json"]);
-    assert_eq!(
-        code, 0,
-        "dump --json over a reported-corruption dir succeeds (reported, not fatal): {out}"
-    );
+/// The trailing `{"loss":{...}}` object from a `dump --json` run, which must end with `exit_code`.
+fn dump_loss_json(data_dir: &str, exit_code: i32) -> String {
+    let (out, err, code) = run(&["dump", "--data-dir", data_dir, "--json"]);
+    assert_eq!(code, exit_code, "{out}{err}");
     out.lines()
         .find(|l| l.trim_start().starts_with("{\"loss\":"))
         .expect("dump --json emits the structured loss object")
@@ -376,7 +371,7 @@ fn bit_flip_in_active_segment_is_bounded_reported_quarantined_and_served() {
         vout.contains("corrupt_record_body"),
         "verify names the reason: {vout}"
     );
-    let loss = dump_loss_json(dir);
+    let loss = dump_loss_json(dir, EXIT_HANDLED_CORRUPTION);
     assert!(
         loss.contains("\"reason\":\"corrupt_record_body\""),
         "the loss report names the reason: {loss}"
@@ -461,8 +456,8 @@ fn bit_flip_in_active_segment_is_bounded_reported_quarantined_and_served() {
 //
 // NATS started anyway and silently lost acked records from the middle of the log. IronBus
 // measured behavior: FAIL CLOSED. The broker REFUSES to open (a precise error naming the
-// damage), the offline tools refuse to interpret the directory as truth (exit 4, structural),
-// and every on-disk byte is left untouched for repair/forensics. Nothing is silently dropped.
+// damage), `verify` finds the same record (exit 3), and every on-disk byte is left untouched
+// for repair/forensics. Nothing is silently dropped.
 // Availability is traded for integrity; the operator restores from a replica or backup with the
 // evidence intact, or gives the damaged records up with `--damaged-segments accept`
 // (tests/damaged_messages.rs).
@@ -548,11 +543,15 @@ fn bit_flip_in_a_sealed_segment_fails_closed_and_preserves_evidence() {
         "the refusal names the damage precisely: {serr}"
     );
 
-    // FAIL CLOSED (offline tools): the directory is not interpreted as truth either.
-    let (_vout, verr, vcode) = run(&["verify", "--data-dir", dir]);
+    // REPORTED (offline tools): `verify` finds the same record, and says what to do about it.
+    let (vout, verr, vcode) = run(&["verify", "--data-dir", dir]);
     assert_eq!(
-        vcode, EXIT_STRUCTURAL_CORRUPTION,
-        "verify refuses a structurally corrupt chain: {verr}"
+        vcode, EXIT_HANDLED_CORRUPTION,
+        "verify finds the damage: {verr}"
+    );
+    assert!(
+        vout.contains("data-loss offsets 1 to 1") && vout.contains("--damaged-segments accept"),
+        "verify names the damage and the ways on: {vout}"
     );
 
     // EVIDENCE PRESERVED: the refusal changed NOTHING on disk — every segment is byte-identical
@@ -697,8 +696,8 @@ fn torn_tail_is_bounded_reported_and_every_acked_record_survives() {
     f.sync_all().expect("persist the torn tail");
     drop(f);
 
-    // REPORTED offline: the exact byte count and reason, before any recovery ran.
-    let loss = dump_loss_json(dir);
+    // REPORTED offline: the exact byte count and reason, before any recovery ran. It costs no message.
+    let loss = dump_loss_json(dir, 0);
     assert!(
         loss.contains("\"reason\":\"torn_tail\""),
         "the loss report names torn_tail: {loss}"

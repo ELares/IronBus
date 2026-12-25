@@ -13,6 +13,8 @@ use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
+use ironbus_storage::loss::LossReport;
+use ironbus_storage::offline::OfflineReader;
 use ironbus_storage::read_plane::ReadPlane;
 use ironbus_storage::segment::StorageError;
 use ironbus_storage::sim::SplitMix64;
@@ -677,6 +679,29 @@ mod restart {
         Log::open(fs.clone(), ManualClock::new(), config)
     }
 
+    /// Reads the log the way the offline tools do, which must change nothing, and must show every record but the
+    /// ones in `lost`. Returns what the tools say that a start has to give up.
+    fn check_offline(fixture: &Fixture<InMemoryFs>, lost: &[u64]) -> LossReport {
+        let fs = fixture.log.filesystem();
+        let before = files(fs);
+        let reader = OfflineReader::open(fs.clone()).unwrap();
+        assert_eq!(reader.durable_head(), fixture.log.next_offset());
+        let damaged = reader.damaged().flat_map(|(range, _)| range.from..range.to);
+        assert!(damaged.eq(lost.iter().copied()));
+        let mut expected = (0..fixture.written.len() as u64).filter(|n| !lost.contains(n));
+        for &id in reader.segment_ids() {
+            for record in reader.read_segment(id).unwrap() {
+                let offset = record.offset.get();
+                assert_eq!(expected.next(), Some(offset));
+                let written = &fixture.written[usize::try_from(offset).unwrap()];
+                assert_eq!(record.payload, written[..]);
+            }
+        }
+        assert_eq!(expected.next(), None);
+        assert_eq!(files(fs), before);
+        reader.loss_report().clone()
+    }
+
     /// Restarts a log in which the records `lost` are damaged, `new` of them since it was last opened.
     fn check_restart(
         fixture: &mut Fixture<InMemoryFs>,
@@ -687,7 +712,9 @@ mod restart {
         let fs = fixture.log.filesystem().clone();
         let head = fixture.log.next_offset();
         let before = files(&fs);
+        let expected = check_offline(fixture, lost);
         if new.is_empty() {
+            assert!(expected.is_empty());
             fixture.log = open(&fs, DamagedSegments::Refuse).unwrap();
             assert!(fixture.log.loss_report().is_empty());
             assert_eq!(fixture.log.loss_end(), None);
@@ -700,6 +727,7 @@ mod restart {
 
             fixture.log = open(&fs, DamagedSegments::Accept).unwrap();
             let report = fixture.log.loss_report();
+            assert_eq!(*report, expected);
             assert!(report.total_records_lost_estimate() >= new.len() as u64);
             assert!(report.total_records_lost_estimate() <= lost.len() as u64);
             assert!(fixture.log.loss_end().unwrap().get() > new[new.len() - 1]);
@@ -823,11 +851,14 @@ mod restart {
                 }
                 Err(e) => panic!("seed {seed}: {e}"),
             };
+            let offline = OfflineReader::open(fs.clone()).unwrap();
             fixture.log = open(&fs, DamagedSegments::Accept).unwrap();
+            assert_eq!(fixture.log.loss_report(), offline.loss_report());
             let count = fixture.log.loss_report().total_records_lost_estimate();
             assert_eq!(refused, count > 0);
             let lost = fixture.drain(|log, from| records(log, from, 1_000, None));
             assert_eq!(lost.len() as u64, count);
+            assert!(check_offline(&fixture, &lost).is_empty());
             check_every_read(&fixture, rng, &lost);
 
             fixture.log = open(&fs, DamagedSegments::Refuse).unwrap();

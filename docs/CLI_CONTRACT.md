@@ -269,11 +269,12 @@ normally; for a compressed record whose dictionary is missing it is `false` with
 `reason` field (`"missing-dict:<id>"`), per the #136 body and
 [`DICTIONARY_LIFECYCLE.md`](DICTIONARY_LIFECYCLE.md) (a missing dictionary is a
 structured-degraded record, NOT a failure, unless `--require-dict` is set). `peek` uses the
-same record under `ironbus.cli.peek-record.v1`. The stream's trailing loss object (the
-torn/corrupt tail) is its own schema, the promotion of [`CLI.md`](CLI.md)'s
+same record under `ironbus.cli.peek-record.v1`. The stream's trailing loss object (damaged records
+and a torn/corrupt tail) is its own schema, the promotion of [`CLI.md`](CLI.md)'s
 `{"loss":{...}}` object to `ironbus.cli.dump.loss.v1`, carrying the same
 `bytes`/`events[]` shape as the `ironbus.loss-report.v1` events (segment id, start, end,
-reason), so the CLI loss object and the recovery loss report agree on every field name.
+reason), so the CLI loss object and the recovery loss report agree on every field name. Damaged
+records of a finished segment have `first_offset` and `last_offset` too.
 
 #### `admin-consumer-reset` (offline MUTATING; the `admin consumer-reset` result, #299)
 
@@ -314,13 +315,15 @@ the main log, crash-safely and idempotently, under the exclusive lock).
   "redriven": 4,
   "dlq_records": 4,
   "already_redriven": 0,
+  "damaged_records": 0,
   "ok": true,
   "exit_code": 0
 }
 ```
 
 `redriven` is how many DLQ records this run re-injected (0 on an idempotent re-run after a
-completed redrive); `dlq_records` is the DLQ depth; `already_redriven` is the durable redrive
+completed redrive); `dlq_records` is the DLQ depth, without the `damaged_records`, which were
+given up and cannot be re-injected; `already_redriven` is the durable redrive
 watermark on entry. The crash-safe ordering (records fsynced, THEN the watermark advanced) and
 the at-least-once re-redrive on a crash before the watermark advance are described in
 [`CLI.md`](CLI.md).
@@ -343,7 +346,7 @@ verbs take the same exclusive data-dir lock as `admin consumer-reset` (exit 5 if
 {"schema":"ironbus.cli.stream-create.v1","stream":"<name>","created":true,"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.stream-bind.v1","subject":"order.>","stream":"<name>","target_declared":true,"route_persisted":false,"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.stream-rm.v1","stream":"<name>","records_dropped":5,"segments_removed":1,"ok":true,"exit_code":0}
-{"schema":"ironbus.cli.dlq-ls.v1","records":4,"by_group":[{"group":"<name>","records":4}],"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.dlq-ls.v1","records":4,"by_group":[{"group":"<name>","records":4}],"damaged_records":0,"ok":true,"exit_code":0}
 ```
 
 `group reset` reuses `ironbus.cli.admin-consumer-reset.v1`; `dlq peek` reuses the `dump --dlq`
@@ -473,8 +476,9 @@ verbosity and never changes a command's output contract or exit code.
 ## 3. The exit-code-3 gate
 
 [`CLI.md`](CLI.md) freezes the SHIPPED exit-code scheme from the `EXIT_*` constants in
-`main.rs`: `0` clean, `1` usage, `2` not-found, `4` corrupt-blocked, `5` unreachable,
-`70+` internal. The value `3` is currently UNUSED by the binary. This section reserves it.
+`main.rs`: `0` clean, `1` usage, `2` not-found, `3` handled corruption, `4` corrupt-blocked,
+`5` unreachable, `70+` internal. This section is about `3`. The binary returns it for the first
+of the two conditions below; `consumer lag` does not exist yet.
 
 ### 3.1 What exit `3` means
 
@@ -483,8 +487,8 @@ COMPLETION and produced a structured result, but that result reports a degraded 
 the operator should alert on. It is the code that lets an alert fire WITHOUT the command
 itself having failed. Two conditions return `3`:
 
-1. A read-only inspection (`scrub`, `peek`, `dump`, `segments verify`) completed and
-   reported one or more SKIPPED records: it read past a torn or corrupt span, marked it
+1. A read-only inspection (`scrub`, `verify`, `peek`, `dump`, `dlq ls`), or `repair`, completed and
+   reported one or more SKIPPED records: it read past a corrupt span, marked it
    (never hid it), and finished. The data it could read is in the stream; the skipped span
    is in the trailing loss object and counted in the result object's `detail`.
 2. A `--max-lag` threshold was exceeded (3.3): the lag query succeeded and returned a real
@@ -498,8 +502,7 @@ the code.
 
 ### 3.2 Why `3` does not collide with the existing scheme
 
-The shipped scheme has a deliberate hole at `3`, and the new meaning is DISTINCT from each
-neighbor, so nothing is overloaded:
+The meaning of `3` is DISTINCT from each neighbor, so nothing is overloaded:
 
 | Code | Meaning | How `3` differs |
 |------|---------|-----------------|
@@ -510,17 +513,18 @@ neighbor, so nothing is overloaded:
 | `5` | broker unreachable for an online verb | `3` is independent of reachability; an offline `scrub` never touches the broker |
 | `70+` | internal/runtime failure (IO error, wrong-shape frame, unsupported platform) | `3` is an expected, structured outcome, not an internal fault |
 
-The existing `0` (a `peek`/`dump` that marked a torn tail still exits `0`) is the key
-boundary to honor: TODAY, a marked torn tail is exit `0` because the binary has no `3`. The
-DESIGN refines that for the inspection verbs (`scrub`/`peek`/`dump`/`segments verify`): once
-`3` exists, a run that SKIPPED a span (a real corruption skip, reason other than the
-expected `TornTail`) exits `3`, while a clean run, AND a run whose only skip is an expected
-`TornTail` brownout truncation, stays `0`. This mirrors the loss-report's own
+The boundary to `0` is the torn tail. A run that SKIPPED a span (a real corruption skip, reason
+other than the expected `TornTail`) exits `3`, while a clean run, AND a run whose only skip is an
+expected `TornTail` brownout truncation, stays `0`. This mirrors the loss-report's own
 data-loss-vs-reported-skip boundary ([`schemas/loss-report.v1.md`](schemas/loss-report.v1.md),
 `ReasonCode::is_data_loss`): a `TornTail` is a REPORTED SKIP but NOT data loss, so it does
 NOT trip the alert code; every other reason IS data loss and trips `3`. This keeps `3`
 consistent with the recovery scheme rather than inventing a second corruption taxonomy.
-No existing code changes meaning; `3` fills the reserved hole.
+
+Damaged records in a finished segment are data loss for `scrub`, `verify` and `repair` until
+somebody gives them up (`serve --damaged-segments accept`, `repair --apply --force`). From then on
+there is nothing left to do about them, and these commands only note them. `peek`, `dump` and
+`dlq ls` return `3` for them in any case, because the records are missing in what they show.
 
 ### 3.3 Which commands honor `--max-lag`
 

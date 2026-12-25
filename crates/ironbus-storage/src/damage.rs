@@ -18,11 +18,13 @@ use ironbus_core::format::{
     SEGMENT_HEADER_LEN,
 };
 use ironbus_core::segment::SegmentFooter;
-use ironbus_core::types::Seq;
+use ironbus_core::types::{Offset, Seq};
 
 use crate::io::RandomAccessFile;
-use crate::loss::ReasonCode;
-use crate::segment::{add_anchor, Position, RecoveryScan, SegmentReader, StorageError};
+use crate::loss::{LossEvent, ReasonCode};
+use crate::segment::{
+    add_anchor, OwnedRecord, Position, RecoveryScan, SegmentReader, StorageError,
+};
 
 /// A run of records that can no longer be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +54,17 @@ impl DamagedRange {
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.end_byte.saturating_sub(self.start_byte)
+    }
+
+    /// The entry of a loss report for these records.
+    pub(crate) fn loss(&self) -> LossEvent {
+        LossEvent::span(
+            self.segment_id,
+            self.start_byte,
+            self.end_byte,
+            self.records(),
+            self.reason,
+        )
     }
 
     /// Appends this range to `ranges`, or extends the last one if this continues it.
@@ -390,6 +403,26 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             }
         }
         Ok(None)
+    }
+
+    /// Reads the records up to the position `end`, except for the `damaged` ones, which must be all that there
+    /// are.
+    pub(crate) fn intact_records(
+        &self,
+        damaged: &[DamagedRange],
+        end: u64,
+    ) -> Result<Vec<OwnedRecord>, StorageError> {
+        let mut records = Vec::new();
+        let mut from = self.first_position();
+        let gaps = damaged
+            .iter()
+            .map(|range| (range.start_byte, (range.to, range.end_byte)));
+        for (end, next) in gaps.chain([(end, from)]) {
+            let offset = Offset::new(from.0);
+            records.extend(self.scan_range(from.1, offset, end, usize::MAX, None)?);
+            from = next;
+        }
+        Ok(records)
     }
 
     /// Rebuilds the entries of a finished segment's time index (#772), the same ones that
