@@ -75,6 +75,7 @@ resume" below), so it is NOT fsynced on every ack.
 | `--consumer-credit-bytes <n>` | `8388608` (8 MiB) | The per-connection un-acked byte budget (key plus headers plus payload), the RAM-side companion to `--consumer-credit`; `0` means unlimited. A single message larger than the whole budget is still delivered when nothing is in flight, so it never wedges. |
 | `--max-segment-bytes <n>` | `67108864` | The soft per-segment size cap (64 MiB). A quarter of `--max-total-bytes` applies if that is less. Must be at least 4096 (smaller caps proliferate segments). |
 | `--max-total-bytes <bytes>` | `0` (unlimited) | The hard durable-log byte cap. At or over it, a produce is rejected (drop-new shed) with an `at capacity` error. See "Bounding disk use" below. |
+| `--min-free-bytes <bytes>` | a twentieth of the disk, at most 64 MiB | How much of the disk stays free. A produce that needs some of it is refused with an `at capacity` error. See "Bounding disk use" below. |
 | `--max-retained-bytes <bytes>` | `0` (off) | Size-based retention: reclaim whole old SEALED segments, once every group has committed past them, while the durable log exceeds this many record bytes. See "Bounding disk use" below. |
 | `--max-age-ms <ms>` | `0` (off) | Time-based retention: reclaim a fully-consumed sealed segment once its newest record is older than this many milliseconds. See "Bounding disk use" below. |
 | `--max-messages <n>` | `0` (off) | Count-based retention: reclaim oldest fully-consumed sealed segments once the total durable record count exceeds this bound. See "Bounding disk use" below. |
@@ -166,11 +167,12 @@ the new produce; a consumer whose records were force-reaped sees a one-time trun
 notice and resumes at the oldest record still present. It applies to the default stream
 only. All others shed the new produce ([#1116](https://github.com/ELares/IronBus/issues/1116)).
 
-None of these flags looks at the free space of the disk. If the disk itself is full, the
-broker refuses new messages with the same `at capacity` error, and takes them again once
-there is space. Consumers can go on meanwhile. This needs a file system that can reserve
-space. On ZFS the default stream can stop instead, until the broker is restarted, and on NFS
-every stream can.
+These flags do not look at the free space of the disk, but `--min-free-bytes` does. By default,
+messages leave a twentieth of the disk free, at most 64 MiB. The broker refuses a message that
+needs some of that space with the same `at capacity` error, and takes messages again once there
+is enough. Consumers can go on meanwhile. It does the same if others fill up the disk
+completely. That needs a file system that can reserve space. On ZFS the default stream can stop
+instead, until the broker is restarted, and on NFS every stream can.
 
 The two relevant metrics on `/metrics` are `ironbus_produce_rejected_total` (produces shed
 by the byte cap) and `ironbus_segments_reaped_total` (segments reclaimed by retention).
@@ -477,7 +479,7 @@ ironbus serve --data-dir /var/lib/ironbus --health-addr 127.0.0.1:9090
 | Endpoint | Meaning |
 |----------|---------|
 | `GET /healthz` | Liveness: `200 ok` whenever the process is up. |
-| `GET /readyz` | Readiness: `200 ready`, or `503` if the durable log writer has frozen. It goes on with `but` if a stream is missing, for example because its files are damaged. |
+| `GET /readyz` | Readiness: `200 ready`, or `503` if the durable log writer has frozen. It goes on with `but` if a stream is missing, for example because its files are damaged, or if the disk has no space for more messages. |
 | `GET /metrics` | Prometheus text exposition format. |
 
 `/metrics` exposes the headline gauges and counters:

@@ -67,6 +67,7 @@ use crate::metrics::{LatencyHistogram, FSYNC_BUCKET_LE_SECONDS};
 use crate::registry::{FixedHistogram, REGISTRY_BUCKET_LE_SECONDS};
 use ironbus_core::clock::Clock;
 use ironbus_storage::fs::Filesystem;
+use ironbus_storage::io::DiskSpace;
 use ironbus_storage::loss::ReasonCode;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -141,6 +142,85 @@ struct HealthShedSnapshot {
     spawn_refused: u64,
 }
 
+/// The disk of the data directory, for the health server to watch.
+#[derive(Clone, Copy, Debug)]
+pub struct DataDisk<'a> {
+    /// The data directory.
+    pub dir: &'a Path,
+    /// How much of the disk stays free, see [`LogConfig::min_free_bytes`](ironbus_storage::log::LogConfig::min_free_bytes).
+    pub min_free_bytes: Option<u64>,
+}
+
+/// The space on the disk of the data directory, in bytes. `-1` is not known.
+#[derive(Clone, Copy, Debug)]
+struct DiskMetrics {
+    free: i64,
+    min_free: i64,
+    /// Whether the last message was refused because the disk is full ([`EngineAccess::refuses_for_space`]). That
+    /// does not follow from the numbers: the user can have a quota, for example.
+    is_refusing: bool,
+}
+
+impl DiskMetrics {
+    /// Asks the file system. This does not go through the append actor, since it is not the engine's state.
+    fn read(disk: Option<DataDisk<'_>>, is_refusing: bool) -> DiskMetrics {
+        let known = disk.and_then(|disk| {
+            let space = DiskSpace::of_directory(disk.dir)?;
+            Some((space.free, space.min_free(disk.min_free_bytes)))
+        });
+        let (free, min_free) = known.map_or(
+            (crate::rss::UNAVAILABLE, crate::rss::UNAVAILABLE),
+            |(free, min_free)| {
+                let bytes = |n| i64::try_from(n).unwrap_or(i64::MAX);
+                (bytes(free), bytes(min_free))
+            },
+        );
+        DiskMetrics {
+            free,
+            min_free,
+            is_refusing,
+        }
+    }
+
+    /// Whether so little is free that messages can be refused. That begins above the minimum, since a message has
+    /// to fit in between. A few are larger than this margin.
+    fn is_low(self) -> bool {
+        const MARGIN: i64 = 1 << 20;
+        self.free >= 0 && self.free.saturating_sub(self.min_free) < MARGIN
+    }
+
+    fn is_full(self) -> bool {
+        self.is_refusing || self.is_low()
+    }
+}
+
+/// What `/readyz` says about a broker that is ready. If there is something that it cannot do, that is no reason
+/// to take it out of service, since the rest works. But somebody has to know: `ironbus server check` looks for
+/// this text.
+fn ready_text(unavailable_streams: usize, disk: DiskMetrics) -> String {
+    let mut limits = Vec::new();
+    if unavailable_streams > 0 {
+        limits.push(format!(
+            "{unavailable_streams} stream(s) are not available; the broker's log says why"
+        ));
+    }
+    if disk.is_low() {
+        limits.push(format!(
+            "only {} bytes are free on the disk, so new messages can be refused",
+            disk.free
+        ));
+    } else if disk.is_refusing {
+        limits.push(
+            "new messages are refused because the disk is full; the broker's log says more"
+                .to_string(),
+        );
+    }
+    if limits.is_empty() {
+        return "ready".to_string();
+    }
+    format!("ready, but {}", limits.join("; and "))
+}
+
 /// Serves the health endpoints over `listener` until `shutdown` is set. Connections are
 /// handled inline (health traffic is low and loopback), each bounded by [`REQUEST_TIMEOUT`].
 ///
@@ -193,9 +273,8 @@ where
 
 /// Serves the health endpoints exactly like [`serve_health`], plus the connection-signal ("connz",
 /// #572) and disk-free storage telemetry (#573): the SAME shared `Arc<ConnectionMetrics>` the wire
-/// server records into (so `/metrics` exposes the live connz), and the broker's `data_dir` (so
-/// `ironbus_disk_free_bytes` reports the free space on the filesystem the durable log lives on, or the
-/// `-1` unavailable sentinel for an in-memory broker / when it cannot be read). [`serve_health`]
+/// server records into (so `/metrics` exposes the live connz), and the `disk` of the broker's data directory
+/// (so `/metrics` and `/readyz` can tell how much is free there; `None` for an in-memory broker). [`serve_health`]
 /// delegates here with a fresh un-shared metric and no data-dir, keeping its signature stable for the
 /// existing callers.
 ///
@@ -211,7 +290,7 @@ pub fn serve_health_connz<F, C, E>(
     liveness_window_nanos: u64,
     clock: &C,
     connz: &Arc<ConnectionMetrics>,
-    data_dir: Option<&Path>,
+    disk: Option<DataDisk<'_>>,
 ) -> std::io::Result<()>
 where
     F: Filesystem + 'static,
@@ -232,7 +311,7 @@ where
         liveness_window_nanos,
         clock,
         connz,
-        data_dir,
+        disk,
     )
 }
 
@@ -259,16 +338,13 @@ pub fn serve_health_connz_draining<F, C, E>(
     liveness_window_nanos: u64,
     clock: &C,
     connz: &Arc<ConnectionMetrics>,
-    data_dir: Option<&Path>,
+    disk: Option<DataDisk<'_>>,
 ) -> std::io::Result<()>
 where
     F: Filesystem + 'static,
     C: Clock + Clone + 'static,
     E: EngineAccess<F, C> + Sync,
 {
-    // Own the data-dir path once for the loop's lifetime (each per-request handler borrows it).
-    let data_dir = data_dir.map(Path::to_path_buf);
-    let data_dir = data_dir.as_deref();
     listener.set_nonblocking(true)?;
     // The number of health handlers currently in flight, the BOUND enforced against
     // `MAX_CONCURRENT_HEALTH_HANDLERS` (#874). Lives on this loop's stack; the scoped handler threads
@@ -328,7 +404,7 @@ where
                                     liveness_window_nanos,
                                     clock,
                                     connz,
-                                    data_dir,
+                                    disk,
                                     shed,
                                 );
                             }
@@ -365,7 +441,7 @@ fn handle<F, C, E>(
     liveness_window_nanos: u64,
     clock: &C,
     connz: &Arc<ConnectionMetrics>,
-    data_dir: Option<&Path>,
+    disk: Option<DataDisk<'_>>,
     shed: &HealthShedCounters,
 ) -> std::io::Result<()>
 where
@@ -403,6 +479,10 @@ where
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("");
+    let read_disk = || {
+        let is_refusing = engine.refuses_for_space(clock.now_monotonic_nanos());
+        DiskMetrics::read(disk, is_refusing)
+    };
     if method != "GET" {
         return respond(
             &mut stream,
@@ -462,7 +542,7 @@ where
             // an orchestrator stops routing new work to it BEFORE the drain begins — the "stop
             // accepting before stop serving" ordering. The engine is still healthy at this instant
             // (the drain has not started), so the 503 must come from the gate, not the engine check.
-            // FULLY NON-BLOCKING readiness (#862): four atomic reads, NO actor round-trip, so a HUNG
+            // NON-BLOCKING readiness (#862): four atomic reads, NO actor round-trip, so a HUNG
             // fsync can never block this handler and — on the single-threaded health server — wedge the
             // whole health surface (the bug the old `engine.with(|e| e.is_healthy())` had: it queued a
             // job behind the wedged fsync and hung FOREVER, so even the watchdog's own 503 was never
@@ -487,14 +567,9 @@ where
                     "append actor wedged",
                 )
             } else if engine.writer_appears_healthy() {
-                // The other streams can be used, so this is no reason to take the broker out of service. But
-                // somebody has to know: `ironbus server check` looks for this text.
-                let body = match engine.unavailable_streams() {
-                    0 => "ready".to_string(),
-                    count => format!(
-                        "ready, but {count} stream(s) are not available; the broker's log says why"
-                    ),
-                };
+                // Only a disk on the network can keep this waiting, if its server is gone. Then the broker is not
+                // ready either.
+                let body = ready_text(engine.unavailable_streams(), read_disk());
                 respond(&mut stream, 200, "OK", &body)
             } else {
                 let body = match engine.writer_freeze_reason() {
@@ -504,7 +579,7 @@ where
                 respond(&mut stream, 503, "Service Unavailable", &body)
             }
         }
-        "/metrics" => match metrics_snapshot(engine, connz, data_dir, shed.snapshot()) {
+        "/metrics" => match metrics_snapshot(engine, connz, read_disk(), shed.snapshot()) {
             Ok(snapshot) => respond(&mut stream, 200, "OK", &metrics_body(snapshot)),
             Err(_) => respond(&mut stream, 503, "Service Unavailable", "shutting down"),
         },
@@ -521,7 +596,7 @@ where
             // ignores Accept. The v1 and v2 bodies share ONE off-lock-augmented snapshot (the v1
             // renderer simply ignores the v2-only fields), so a v1 request stays byte-for-byte v1.
             match admin_accept_decision(&accept) {
-                AcceptDecision::ServeV1 => match admin_snapshot(engine, connz, data_dir) {
+                AcceptDecision::ServeV1 => match admin_snapshot(engine, connz, read_disk()) {
                     // v1 keeps its historical generic `application/json` Content-Type so a v1 pin is
                     // byte-for-byte the prior response (header AND body); only the body schema is the
                     // contract, but holding the header steady too keeps a v1 consumer untouched.
@@ -534,7 +609,7 @@ where
                     ),
                     Err(_) => respond(&mut stream, 503, "Service Unavailable", "shutting down"),
                 },
-                AcceptDecision::ServeV2 => match admin_snapshot(engine, connz, data_dir) {
+                AcceptDecision::ServeV2 => match admin_snapshot(engine, connz, read_disk()) {
                     // v2 labels the response with the versioned media type so a client can confirm
                     // which representation it received without parsing the body's `schema_version`.
                     Ok(snapshot) => respond_json(
@@ -718,7 +793,7 @@ fn admin_accept_decision(accept: &str) -> AcceptDecision {
 fn metrics_snapshot<F, C, E>(
     engine: &E,
     connz: &ConnectionMetrics,
-    data_dir: Option<&Path>,
+    disk: DiskMetrics,
     health_shed: HealthShedSnapshot,
 ) -> Result<MetricsSnapshot, crate::actor::ActorGone>
 where
@@ -726,7 +801,7 @@ where
     C: Clock + Clone + 'static,
     E: EngineAccess<F, C>,
 {
-    let mut snapshot = engine.with(|g| {
+    let mut snapshot = engine.with(move |g| {
         // Fold the loss report ONCE into its per-reason and grand totals (#504). The standalone
         // accessors each rescan the whole event list, so reading every per-reason series the old
         // way was O(reasons · events); `aggregate` makes the scrape O(events). The per-reason
@@ -786,12 +861,10 @@ where
             backpressure: g.backpressure_snapshot(),
             // Filled in below, outside the engine lock; `None` is the not-yet-read placeholder.
             rss: None,
-            // The connection-signal snapshot (#572) and the disk-free reading (#573) are filled in
-            // below, OUTSIDE the engine lock: connz is a shared off-engine atomic set, and disk-free is
-            // a process-level `df` read, neither is engine state, so keeping them off the lock avoids a
-            // `df`/atomic read inside the actor job. The defaults are the not-yet-read placeholders.
+            // The connection-signal snapshot (#572) is filled in below, OUTSIDE the engine lock: it is no engine
+            // state. The default is the not-yet-read placeholder.
             connz: ConnectionMetricsSnapshot::default(),
-            disk_free: crate::rss::UNAVAILABLE,
+            disk,
             // The health-shed counts (#953) are OFF-lock health-server state, not engine state, so
             // they are the not-yet-set placeholder here and filled in below (like connz / disk-free).
             health_shed: HealthShedSnapshot::default(),
@@ -815,14 +888,6 @@ where
     // Attach the health-probe SHED counts (#953): health-server state the handler passed in, not
     // engine state, so like connz it is set here rather than read under the engine lock.
     snapshot.health_shed = health_shed;
-    // Read the DISK-FREE bytes (#573) off-lock on the filesystem the durable log lives on, when a data
-    // dir is known. An in-memory broker (no data dir) and a platform where `df` is unavailable both
-    // report the `-1` unavailable sentinel rather than a misleading zero, exactly like the RAM gauges.
-    snapshot.disk_free = data_dir
-        .and_then(crate::rss::disk_free_bytes)
-        .map_or(crate::rss::UNAVAILABLE, |free| {
-            i64::try_from(free).unwrap_or(i64::MAX)
-        });
     Ok(snapshot)
 }
 
@@ -838,14 +903,14 @@ where
 fn admin_snapshot<F, C, E>(
     engine: &E,
     connz: &ConnectionMetrics,
-    data_dir: Option<&Path>,
+    disk: DiskMetrics,
 ) -> Result<AdminSnapshot, crate::actor::ActorGone>
 where
     F: Filesystem + 'static,
     C: Clock + Clone + 'static,
     E: EngineAccess<F, C>,
 {
-    let mut snapshot = engine.with(|g| AdminSnapshot {
+    let mut snapshot = engine.with(move |g| AdminSnapshot {
         healthy: g.is_healthy(),
         flushed: g.flushed_offset().get(),
         committed: g.committed_offset().get(),
@@ -868,20 +933,13 @@ where
         // filled below, exactly as `metrics_snapshot` defers them.
         ram_ceiling_bytes: g.ram_ceiling_bytes(),
         connz: ConnectionMetricsSnapshot::default(),
-        disk_free: crate::rss::UNAVAILABLE,
+        disk_free: disk.free,
         rss: None,
     })?;
-    // Read the OFF-LOCK fields exactly as `metrics_snapshot` does (#572/#573/#574): connz is a shared
-    // off-engine atomic set, disk-free a process-level `df`, RSS a process-level `/proc`/`ps` read —
-    // none is engine state, so keeping them off the lock avoids a `df`/`ps`/atomic read inside the
-    // actor job. The defaults above are the not-yet-read placeholders (the same honest zero / `-1`
-    // sentinels `/metrics` uses on the legacy path).
+    // Read the OFF-LOCK fields exactly as `metrics_snapshot` does (#572/#573/#574): none is engine state, so
+    // no actor job has to wait for them. The defaults above are the not-yet-read placeholders (the same honest
+    // zero / `-1` sentinels `/metrics` uses on the legacy path).
     snapshot.connz = connz.snapshot();
-    snapshot.disk_free = data_dir
-        .and_then(crate::rss::disk_free_bytes)
-        .map_or(crate::rss::UNAVAILABLE, |free| {
-            i64::try_from(free).unwrap_or(i64::MAX)
-        });
     snapshot.rss = crate::rss::current_rss_bytes();
     Ok(snapshot)
 }
@@ -1001,11 +1059,9 @@ struct MetricsSnapshot {
     /// connz), so it is passed in by the handler rather than read under the engine lock. Rendered as
     /// the labeled counter `ironbus_health_shed_total{reason}`; zero when the surface has never shed.
     health_shed: HealthShedSnapshot,
-    /// The FREE bytes on the filesystem the durable log lives on (#573), or the `-1` unavailable
-    /// sentinel for an in-memory broker (no data dir), a platform where `df` is unavailable, or the
-    /// legacy `serve_health` path (no data dir threaded). Read OUTSIDE the engine lock (a process-level
-    /// `df` read, not engine state).
-    disk_free: i64,
+    /// The space on the disk the durable log lives on (#573). It is not known for an in-memory broker, and on
+    /// the legacy `serve_health` path. Read OUTSIDE the engine lock.
+    disk: DiskMetrics,
     /// The backpressure controllers' observable state (#68, #69): the CoDel / retry-budget /
     /// fire-and-forget / egress shed counters and the sojourn-estimate / retry-ratio / egress-limit
     /// gauges. Read under the same engine lock as the rest, so every metric is from one instant. All
@@ -1174,7 +1230,7 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
         rss,
         connz,
         health_shed,
-        disk_free,
+        disk,
         groups,
         registry,
     } = snapshot;
@@ -1200,7 +1256,7 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
     body.push_str(&cold_offload_error_lines());
     body.push_str(&housekeeping_failure_lines(housekeeping_failures));
     body.push_str(&fsync_histogram_lines(&fsync));
-    body.push_str(&edge_metric_lines(&edge, rss, disk_free));
+    body.push_str(&edge_metric_lines(&edge, rss, disk));
     body.push_str(&connz_metric_lines(connz));
     body.push_str(&health_shed_lines(health_shed));
     body.push_str(&durability_metric_lines(&durability));
@@ -1360,7 +1416,7 @@ fn backpressure_metric_lines(bp: &BackpressureSnapshot) -> String {
 /// point (integer milli-units), and is `0.000` until the first logical byte is produced (a fresh
 /// broker has no ratio yet). `ram_headroom_bytes` is `ceiling - rss`, or the `-1` unavailable
 /// sentinel when no ceiling is set or RSS could not be read (see [`crate::rss`]).
-fn edge_metric_lines(edge: &EdgeMetrics, rss: Option<u64>, disk_free: i64) -> String {
+fn edge_metric_lines(edge: &EdgeMetrics, rss: Option<u64>, disk: DiskMetrics) -> String {
     let mut s = String::new();
     // The write-amplification counters and the derived ratio (#118).
     let _ = write!(
@@ -1411,14 +1467,22 @@ fn edge_metric_lines(edge: &EdgeMetrics, rss: Option<u64>, disk_free: i64) -> St
         "The fraction of the configured RAM ceiling the process RSS currently occupies (rss / ceiling), in [0, 1] (clamped at 1 once at/over the cap), or -1 when no ceiling is set or RSS is unavailable.",
         rss_over_cap,
     );
-    // The DISK-FREE storage telemetry (#573): the free bytes on the filesystem the durable log lives
-    // on, or the `-1` unavailable sentinel for an in-memory broker / a platform where `df` is
-    // unavailable. Read OUT-OF-BAND in the snapshot (not from any in-process accounting), like RSS.
+    // The DISK-FREE storage telemetry (#573), read OUT-OF-BAND in the snapshot (not from any in-process
+    // accounting), like RSS.
     let _ = write!(
         s,
         "# HELP ironbus_disk_free_bytes Free (available-to-an-unprivileged-process) bytes on the filesystem the durable log lives on, or -1 for an in-memory broker or when it cannot be read on this platform.\n\
          # TYPE ironbus_disk_free_bytes gauge\n\
-         ironbus_disk_free_bytes {disk_free}\n"
+         ironbus_disk_free_bytes {free}\n\
+         # HELP ironbus_disk_min_free_bytes Bytes that stay free on that filesystem: a log that needs some of them refuses new messages. -1 if ironbus_disk_free_bytes is.\n\
+         # TYPE ironbus_disk_min_free_bytes gauge\n\
+         ironbus_disk_min_free_bytes {min_free}\n\
+         # HELP ironbus_disk_full Whether there is no space for more messages (1) or there is (0). 1 if the last one was refused for that reason in the last 5 minutes, or if less than 1 MiB is free above the minimum.\n\
+         # TYPE ironbus_disk_full gauge\n\
+         ironbus_disk_full {is_full}\n",
+        free = disk.free,
+        min_free = disk.min_free,
+        is_full = u8::from(disk.is_full()),
     );
     // The persisted DURABLE STORAGE footprint (#573): the durable record bytes and the segment count,
     // the storage-side counterpart of the RAM gauges, so an operator can watch the on-disk growth that
@@ -2305,7 +2369,7 @@ struct AdminSnapshot {
     /// block on the legacy un-shared path.
     connz: ConnectionMetricsSnapshot,
     /// The FREE bytes on the filesystem the durable log lives on (#573), or the `-1` unavailable
-    /// sentinel (in-memory broker / `df` unavailable / legacy path). Read OFF-LOCK.
+    /// sentinel (in-memory broker / legacy path). Read OFF-LOCK.
     disk_free: i64,
     /// This process's resident-set size in bytes (#118/#574), or `None` when it cannot be read on this
     /// platform. Read OFF-LOCK; the v2 storage object's RAM headroom degrades to the `-1` sentinel
@@ -2417,8 +2481,8 @@ fn admin_connections_section(s: &mut String, snapshot: &AdminSnapshot) {
 /// Appends the v2 `"storage":{...}` object (#577): the on-disk footprint and the RAM headroom, so an
 /// operator reads the storage picture without the scrape. `segment_count` and `durable_record_bytes`
 /// are the on-disk log footprint (#573); `disk_free_bytes` is the free space on the filesystem the
-/// durable log lives on, or the `-1` unavailable sentinel for an in-memory broker / a platform where
-/// `df` is unavailable (#573). The RAM block mirrors the `/metrics` edge gauges (#118/#574):
+/// durable log lives on, or the `-1` unavailable sentinel for an in-memory broker / where it is not known
+/// (#573). The RAM block mirrors the `/metrics` edge gauges (#118/#574):
 /// `ram_ceiling_bytes` is the configured ceiling (`0` = unset); `rss_bytes` is the live resident-set
 /// size or the `-1` sentinel when it cannot be read; `ram_headroom_bytes` is `ceiling - rss` (or `-1`
 /// when no ceiling is set or RSS is unavailable); and `rss_over_cap_ratio_permille` is the RSS-vs-cap
@@ -6069,6 +6133,8 @@ mod tests {
         // Disk-free + durable-storage telemetry (#573): the free bytes on the log's filesystem, the
         // on-disk record footprint it is measured against, and the segment-file count. All GAUGES.
         ("ironbus_disk_free_bytes", "gauge"),
+        ("ironbus_disk_min_free_bytes", "gauge"),
+        ("ironbus_disk_full", "gauge"),
         ("ironbus_durable_record_bytes", "gauge"),
         ("ironbus_segment_count", "gauge"),
         // RAM ratios (#574): the headroom ratio and the rss-vs-cap ratio, float-free per-mille gauges
@@ -6345,7 +6411,10 @@ mod tests {
                     0,
                     &SystemClock::new(),
                     &connz,
-                    Some(&data_dir),
+                    Some(DataDisk {
+                        dir: &data_dir,
+                        min_free_bytes: None,
+                    }),
                 )
                 .unwrap();
             }
@@ -6371,8 +6440,8 @@ mod tests {
             "{m}"
         );
         assert!(m.contains("ironbus_connections_open 2"), "{m}");
-        // Disk-free reads a REAL non-`-1` figure on a unix dev/CI host (the temp dir's filesystem). On
-        // an exotic host where `df` is unavailable it degrades to -1, which this tolerates.
+        // Disk-free reads a REAL non-`-1` figure on a unix dev/CI host (the temp dir's filesystem).
+        // Elsewhere it is -1, which this tolerates.
         let disk_line = m
             .lines()
             .find(|l| l.starts_with("ironbus_disk_free_bytes "))
@@ -6389,6 +6458,96 @@ mod tests {
 
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broker_that_gets_no_more_space_says_so() {
+        let engine = Engine::open(InMemoryFs::new(), SystemClock::new(), test_eng_cfg()).unwrap();
+        let shared: SharedEngine<InMemoryFs, SystemClock> = Arc::new(Mutex::new(engine));
+        let dir = std::env::temp_dir();
+        for (min_free, shown, is_full) in [(0, "0", 0), (u64::MAX, "9223372036854775807", 1)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shutdown = AtomicBool::new(false);
+            let [ready, metrics] = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    serve_health_connz(
+                        &listener,
+                        &shared,
+                        &shutdown,
+                        false,
+                        &LivenessBeacon::new(0),
+                        0,
+                        &SystemClock::new(),
+                        &Arc::new(ConnectionMetrics::new()),
+                        Some(DataDisk {
+                            dir: &dir,
+                            min_free_bytes: Some(min_free),
+                        }),
+                    )
+                    .unwrap();
+                });
+                // The scope waits for the server, so that must end in any case.
+                let answers = std::panic::catch_unwind(|| {
+                    ["/readyz", "/metrics"]
+                        .map(|path| request(addr, &format!("GET {path} HTTP/1.1\r\n\r\n")))
+                });
+                shutdown.store(true, Ordering::Release);
+                answers.unwrap()
+            });
+            let (status, body) = split_body(&ready);
+            assert!(status.starts_with("HTTP/1.1 200 "), "{ready}");
+            if min_free == 0 {
+                assert_eq!(body, "ready");
+            } else {
+                let rest = body.strip_prefix("ready, but only ").unwrap();
+                let (free, rest) = rest.split_once(' ').unwrap();
+                assert!(free.parse::<u64>().unwrap() > 0, "{body}");
+                let what = "bytes are free on the disk, so new messages can be refused";
+                assert_eq!(rest, what);
+            }
+            for line in [
+                format!("\nironbus_disk_min_free_bytes {shown}\n"),
+                format!("\nironbus_disk_full {is_full}\n"),
+            ] {
+                assert!(metrics.contains(&line), "{metrics}");
+            }
+        }
+    }
+
+    #[test]
+    fn readiness_names_everything_that_a_broker_cannot_do() {
+        let disk = |free, min_free, is_refusing| DiskMetrics {
+            free,
+            min_free,
+            is_refusing,
+        };
+        let streams = "ready, but 2 stream(s) are not available; the broker's log says why";
+        for enough in [
+            disk(5_000_000 + (1 << 20), 5_000_000, false),
+            disk(-1, -1, false),
+        ] {
+            assert!(!enough.is_full());
+            assert_eq!(ready_text(0, enough), "ready");
+            assert_eq!(ready_text(2, enough), streams);
+        }
+        for (low, free) in [
+            (disk(5_000_000 + (1 << 20) - 1, 5_000_000, false), "6048575"),
+            (disk(0, 0, true), "0"),
+            (disk(7, i64::MAX, false), "7"),
+        ] {
+            assert!(low.is_full());
+            let low = ready_text(2, low);
+            let what = "bytes are free on the disk, so new messages can be refused";
+            assert_eq!(low, format!("{streams}; and only {free} {what}"));
+        }
+        for refusing in [disk(1 << 40, 5_000_000, true), disk(-1, -1, true)] {
+            assert!(refusing.is_full());
+            let what =
+                "new messages are refused because the disk is full; the broker's log says more";
+            assert_eq!(ready_text(0, refusing), format!("ready, but {what}"));
+        }
     }
 
     #[test]
@@ -7351,7 +7510,10 @@ mod tests {
                     0,
                     &SystemClock::new(),
                     &connz,
-                    Some(&data_dir),
+                    Some(DataDisk {
+                        dir: &data_dir,
+                        min_free_bytes: None,
+                    }),
                 )
                 .unwrap();
             }

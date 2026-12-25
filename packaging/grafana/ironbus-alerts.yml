@@ -73,6 +73,14 @@ groups:
           summary: "IronBus on {{ $labels.instance }} runs without {{ $value }} stream(s)"
           description: "ironbus_streams_unavailable > 0: requests for these streams are refused, all others are served. The broker's log names them and says why. If their files are damaged, stop the broker and run `ironbus verify`, which says what can be done. If there was no space on the disk, make some and start the broker again."
 
+      - alert: IronbusDiskFull
+        expr: ironbus_disk_full == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "IronBus on {{ $labels.instance }} has no space for more messages on its disk"
+          description: "ironbus_disk_full == 1: the last message was refused because the disk is full, or ironbus_disk_free_bytes is less than 1 MiB above ironbus_disk_min_free_bytes, which the broker leaves free (--min-free-bytes). Producers get `at capacity`. Consumers go on. Make room on the disk, and the broker takes messages again without a restart. If much of it is free, look for a quota or a filesystem without free inodes; the broker's log has the error. To let it delete old messages by itself, set a retention bound, for example --max-retained-bytes."
+
   # -------------------------------------------------------------------------
   - name: ironbus.warning
     rules:
@@ -161,6 +169,17 @@ groups:
         annotations:
           summary: "IronBus on {{ $labels.instance }} keeps failing at the clean-up step {{ $labels.step }}"
           description: "ironbus_housekeeping_failures_total has been increasing for 10m. No message is affected, but old segments keep their disk space (retention, compaction) or idle consumer groups their memory (idle_groups). The broker's log has the error."
+
+      - alert: IronbusDiskFillingUp
+        # TUNE: how early you want to know, and how long the past is that says how fast the disk fills.
+        expr: |
+          ironbus_disk_free_bytes > ironbus_disk_min_free_bytes
+          and predict_linear(ironbus_disk_free_bytes[6h], 86400) <= ironbus_disk_min_free_bytes
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "The disk of IronBus on {{ $labels.instance }} is full within a day at this rate ({{ $value | humanize1024 }}B free)"
+          description: "At the rate of the last 6 hours, ironbus_disk_free_bytes falls to ironbus_disk_min_free_bytes within a day. The broker then refuses new messages. Make room, find out what uses the space, or set a retention bound, for example --max-retained-bytes."
 
       - alert: IronbusWriteAmplificationHigh
         # The LIVE bound is ~20x, NOT the 4x figure. The 4x is the `--compression none`

@@ -27,7 +27,8 @@ so `serve` refuses a non-loopback `--health-addr` without `--health-allow-public
   503 only after a full `--health-liveness-window-ms` with no progress.
 - **`GET /readyz`** -- readiness. 503 while the writer is frozen or shutting down,
   200 once it accepts writes. `ironbus server check` exits with `3` for a 503, and also
-  if the broker is ready but has to do without a stream, for example because its files are damaged.
+  if the broker is ready but has to do without a stream, for example because its files are damaged,
+  or if the disk has no space for more messages.
 - **`GET /admin`** -- opt-in (`serve --enable-admin`) read-only JSON snapshot, the
   same data `ironbus admin` renders. Survives a metric rename (it parses no metric
   names), so it is the fallback when a dashboard breaks.
@@ -89,6 +90,7 @@ Each row answers one operator question:
 | `IronbusDamagedMessages` | `damage_skips_total` rises | messages are damaged on disk; a consumer was moved past them |
 | `IronbusRecoveryDataLoss` | `recovery_data_loss_bytes > 0` | the last restart lost previously-durable data |
 | `IronbusStreamsUnavailable` | `streams_unavailable > 0` | the files of a stream are damaged, or it lacks a partition that did not fit on the disk; the broker runs without it |
+| `IronbusDiskFull` | `disk_full == 1` | there is no space for more messages; consumers go on |
 
 Each **act-now** alert has a response runbook. `IronbusWriterFrozen` → the frozen-writer
 runbook, [RECOVERY.md section 8.6](RECOVERY.md#86-the-runbook-the-writer-froze) (a fatal fsync
@@ -96,7 +98,8 @@ fail-stopped the writer to hold "acked ⇒ durable"; recovery is fix-storage-the
 a freeze is terminal and cannot self-thaw). `IronbusForceReapDataLoss` /
 `IronbusConsumerTruncation` / `IronbusDamagedMessages` / `IronbusRecoveryDataLoss` → the data-loss and
 segment runbooks, [RECOVERY.md sections 8.1 and 8.4](RECOVERY.md). `IronbusStreamsUnavailable` →
-[RECOVERY.md section 3.6](RECOVERY.md). The broker's log says where each of
+[RECOVERY.md section 3.6](RECOVERY.md). `IronbusDiskFull` → make room on the disk; the broker goes on
+without a restart ([WAL.md](WAL.md#when-the-disk-itself-is-full)). The broker's log says where each of
 them happened, and why ([METRICS.md](METRICS.md#logs)).
 
 Warnings cover degrading-but-not-down posture: `IronbusPowerLossUnsafe` (relaxed
@@ -104,7 +107,7 @@ durability is active), `IronbusFsyncP99High` (> 6 ms SLO), `IronbusConsumerLagHi
 `IronbusRedeliveryStorm`, `IronbusDeadLettering`, `IronbusBackpressureShedding`,
 `IronbusProduceSaturated`, `IronbusWriteAmplificationHigh` (>= 4x), `IronbusRamHeadroomLow`,
 `IronbusDailyWriteBudgetOver`, `IronbusHousekeepingFailing` (old segments cannot be deleted, so the disk
-fills up). Info covers notable events that are not outages:
+fills up), `IronbusDiskFillingUp` (within a day, if it goes on like this). Info covers notable events that are not outages:
 `IronbusRestarted`, `IronbusHardCrashRecovered`, `IronbusConsumerOverflowSaturated`,
 `IronbusConsumerLabelsDropped`.
 

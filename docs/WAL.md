@@ -301,6 +301,12 @@ that is started on a full disk behaves the same. This does not depend on the pol
 since deleting the oldest messages need not make any room: a snapshot or another program can
 have the space.
 
+It does not wait until the disk is completely full. `LogConfig::min_free_bytes` stay free, by
+default a twentieth of the disk, but at most 64 MiB. So other programs can go on, and so can
+the rest of the broker, which may use that space: positions of consumers, dead letters, the
+metadata of a cluster, and compaction. If others use that space up as well, or if the minimum
+is `0`, the following applies:
+
 - If the next segment cannot be started for want of space, every write tries that again.
 - A consumer group whose position has been saved once can save it on a full disk, too, unless
   the file system is Btrfs or ZFS: they need new space even to overwrite something. The first
@@ -467,6 +473,7 @@ All of these are `ironbus serve` flags (`crates/ironbus-cli/src/main.rs`), mappe
 | --- | --- | --- | --- |
 | `--max-segment-bytes` | `LogConfig::max_segment_bytes` | 64 MiB | Soft roll cap on the active segment. A quarter of `--max-total-bytes` applies if that is less. Rejected below `MIN_MAX_SEGMENT_BYTES`. |
 | `--max-total-bytes` | `LogConfig::max_total_bytes` | 0 (unlimited) | Hard cap on total durable record bytes. At/over it, a produce is shed with `AtCapacity`. |
+| `--min-free-bytes` | `LogConfig::min_free_bytes` | a twentieth of the disk, at most 64 MiB | How much of the disk stays free. A produce that needs some of it is refused with `DiskFull`. |
 | `--tindex-stride-records` | `LogConfig::tindex_stride_records` | 1024 | Seek-by-time `.tindex` density (#772): one sparse timestamp anchor per this many records. A memory/latency trade over the seek accelerator; never affects correctness, durability, or the segment bytes. |
 | `--max-retained-bytes` | `EngineConfig::max_retained_bytes` | 0 (off) | Size retention bound: reap fully-consumed sealed segments while over this. |
 | `--max-age-ms` | `EngineConfig::max_age_ms` | 0 (off) | Age retention bound (ms): reap a sealed segment once all its records are older than this. |

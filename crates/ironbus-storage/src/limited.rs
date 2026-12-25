@@ -8,7 +8,7 @@
 //! other programs do that use the same disk.
 
 use crate::fs::Filesystem;
-use crate::io::{no_space, RandomAccessFile};
+use crate::io::{no_space, DiskSpace, RandomAccessFile};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,6 +27,7 @@ pub struct Disk {
 #[allow(clippy::struct_excessive_bools)] // File systems differ in each of them.
 struct Space {
     free: u64,
+    total: u64,
     can_reserve: bool,
     can_shorten: bool,
     is_found_by_sync: bool,
@@ -43,6 +44,12 @@ impl Disk {
     /// Changes how many bytes are free.
     pub fn set_free(&self, bytes: u64) {
         lock(&self.space).free = bytes;
+    }
+
+    /// Sets how large the disk says it is. At the start that is 0, so a log keeps nothing free unless its settings
+    /// say how much.
+    pub fn set_total(&self, bytes: u64) {
+        lock(&self.space).total = bytes;
     }
 
     /// Sets whether space can be reserved ([`RandomAccessFile::preallocate`]), which is so at the start. If not,
@@ -64,7 +71,7 @@ impl Disk {
         lock(&self.space).is_found_by_sync = is_found_by_sync;
     }
 
-    /// Sets whether a program can ask how much space is free ([`RandomAccessFile::free_space`]), as it can at the
+    /// Sets whether a program can ask how much space is free ([`RandomAccessFile::disk_space`]), as it can at the
     /// start.
     pub fn set_told(&self, is_told: bool) {
         lock(&self.space).is_told = is_told;
@@ -165,6 +172,7 @@ impl<F: Filesystem> LimitedFs<F> {
         let disk = Disk {
             space: Arc::new(Mutex::new(Space {
                 free,
+                total: 0,
                 can_reserve: true,
                 can_shorten: true,
                 is_found_by_sync: false,
@@ -332,9 +340,12 @@ impl<F: RandomAccessFile> RandomAccessFile for LimitedFile<F> {
         Ok(())
     }
 
-    fn free_space(&self) -> Option<u64> {
+    fn disk_space(&self) -> Option<DiskSpace> {
         let space = lock(&self.extent.disk.space);
-        space.is_told.then_some(space.free)
+        space.is_told.then_some(DiskSpace {
+            free: space.free,
+            total: space.total,
+        })
     }
 }
 
@@ -435,9 +446,11 @@ mod tests {
         assert!(is_no_space(&file.preallocate(12).unwrap_err()));
         assert_eq!((disk.free(), file.len().unwrap()), (3, 8));
 
-        assert_eq!(file.free_space(), Some(3));
+        disk.set_total(100);
+        let space = file.disk_space().unwrap();
+        assert_eq!((space.free, space.total), (3, 100));
         disk.set_told(false);
-        assert_eq!(file.free_space(), None);
+        assert_eq!(file.disk_space(), None);
         disk.set_can_reserve(false);
         file.preallocate(12).unwrap();
         assert_eq!((disk.free(), file.len().unwrap()), (3, 12));

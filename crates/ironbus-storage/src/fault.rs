@@ -20,7 +20,7 @@
 //! [`InMemoryFs::simulate_power_loss_reorder`](crate::fs::InMemoryFs::simulate_power_loss_reorder).
 
 use crate::fs::Filesystem;
-use crate::io::RandomAccessFile;
+use crate::io::{DiskSpace, RandomAccessFile};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1013,8 +1013,8 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
         self.inner.preallocate(len)
     }
 
-    fn free_space(&self) -> Option<u64> {
-        self.inner.free_space()
+    fn disk_space(&self) -> Option<DiskSpace> {
+        self.inner.disk_space()
     }
 }
 

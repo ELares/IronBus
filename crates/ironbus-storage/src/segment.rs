@@ -73,8 +73,9 @@ pub enum StorageError {
     },
     /// The segment is full: its record count or byte length would overflow.
     SegmentFull,
-    /// The disk has no space left, or this user may not use more of it. A record is refused then, and nothing
-    /// of it is stored. The log takes records again as soon as there is space.
+    /// The disk has no space left, this user may not use more of it, or the rest is to stay free
+    /// ([`LogConfig::min_free_bytes`](crate::log::LogConfig::min_free_bytes)). A record is refused then, and
+    /// nothing of it is stored. The log takes records again as soon as there is space.
     DiskFull(io::Error),
     /// Recovery found a non-final segment that is not sealed, so two segments would be
     /// appendable at once.
@@ -922,11 +923,13 @@ const MIN_RESERVED_BYTES: u64 = 64 * 1024;
 
 /// What a segment has to know to reserve its space in steps.
 #[derive(Clone, Copy, Debug)]
-struct Reserving {
+pub(crate) struct Reserving {
     /// The size at which the log starts the next segment.
-    full: u64,
+    pub(crate) full: u64,
     /// How many bytes of records the other segments of the log have.
-    others: u64,
+    pub(crate) others: u64,
+    /// See [`LogConfig::min_free_bytes`](crate::log::LogConfig::min_free_bytes).
+    pub(crate) min_free_bytes: Option<u64>,
 }
 
 /// The read window the streaming recovery walk ([`SegmentReader::scan_body_streaming`]) fills per
@@ -1081,11 +1084,10 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         self
     }
 
-    /// Makes the segment reserve the space for each record before it accepts it. `full` is the size at which
-    /// the log starts the next segment, and `others` is how many bytes of records it has in its other ones.
+    /// Makes the segment reserve the space for each record before it accepts it.
     #[must_use]
-    pub(crate) fn reserving(mut self, full: u64, others: u64) -> SegmentWriter<F> {
-        self.reserving = Some(Reserving { full, others });
+    pub(crate) fn reserving(mut self, reserving: Reserving) -> SegmentWriter<F> {
+        self.reserving = Some(reserving);
         self
     }
 
@@ -1506,23 +1508,33 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
     /// takes only one for each segment.
     ///
     /// # Errors
-    /// [`StorageError::DiskFull`] if there is no space. Every other error is ignored, since a file system need
-    /// not be able to reserve any. It is then taken when the records are written.
+    /// [`StorageError::DiskFull`] if there is no space, or if less than the minimum would stay free. Every other
+    /// error is ignored, since a file system need not be able to reserve any. It is then taken when the records
+    /// are written.
     fn reserve(&mut self) -> Result<(), StorageError> {
         let needed = self.write_pos.saturating_add(SEGMENT_FOOTER_LEN as u64);
-        let (full, others) = match self.reserving {
-            Some(Reserving { full, others }) if needed > self.reserved_to => (full, others),
+        let reserving = match self.reserving {
+            Some(reserving) if needed > self.reserved_to => reserving,
             _ => return Ok(()),
         };
-        let twice = needed.saturating_mul(2).saturating_add(others);
-        let mut end = twice.max(MIN_RESERVED_BYTES).min(full).max(needed);
-        if let Some(free) = self.file.free_space() {
-            if needed - self.reserved_to > free {
-                return Err(StorageError::DiskFull(no_space()));
+        let twice = needed.saturating_mul(2).saturating_add(reserving.others);
+        let step = twice.max(MIN_RESERVED_BYTES).min(reserving.full);
+        let mut end = step.max(needed);
+        if let Some(disk) = self.file.disk_space() {
+            let min_free = disk.min_free(reserving.min_free_bytes);
+            let usable = disk.free.saturating_sub(min_free);
+            if needed - self.reserved_to > usable {
+                let free = disk.free;
+                return Err(StorageError::DiskFull(match min_free {
+                    0 => no_space(),
+                    _ => io::Error::other(format!(
+                        "only {free} bytes are free, and {min_free} are to stay free"
+                    )),
+                }));
             }
             // What is left is for all logs. None of them takes most of it for records that may never come.
             end = end
-                .min(self.reserved_to.saturating_add(free / 2))
+                .min(self.reserved_to.saturating_add(usable / 2))
                 .max(needed);
         }
         let mut reserved = self.file.preallocate(end);
@@ -3592,7 +3604,11 @@ mod tests {
         let file = fs.create_new("a").unwrap();
         let mut w = SegmentWriter::create(file, header())
             .unwrap()
-            .reserving(1 << 20, 0);
+            .reserving(Reserving {
+                full: 1 << 20,
+                others: 0,
+                min_free_bytes: None,
+            });
         let created = disk.free();
         w.append(&rec(0, b"first")).unwrap();
         let reserved = disk.free();
