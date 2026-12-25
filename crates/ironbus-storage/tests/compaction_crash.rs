@@ -23,7 +23,7 @@ use ironbus_core::format::{COMPACTION_META_LEN, SEGMENT_FOOTER_LEN, SEGMENT_HEAD
 use ironbus_core::segment::{SegmentFooter, SegmentHeader};
 use ironbus_core::types::Offset;
 use ironbus_storage::compaction::CompactionConfig;
-use ironbus_storage::fault::FaultFs;
+use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::invariants::{check_longest_valid_prefix, check_no_acked_loss};
 use ironbus_storage::io::RandomAccessFile;
@@ -90,6 +90,19 @@ fn all_records(log: &Log<InMemoryFs, ManualClock>) -> Vec<OwnedRecord> {
     let head = log.flushed_offset().get();
     log.read_from(Offset::ZERO, usize::try_from(head).unwrap())
         .unwrap()
+}
+
+/// The first syncs of the directory in a compaction right after a start, in this order. The first one is for the
+/// deletions of the last run, which can have ended before it synced them.
+#[derive(Clone, Copy)]
+enum DirSync {
+    Commit = 2,
+    FirstRetire = 3,
+}
+
+/// Lets `sync` and every later one fail.
+fn fail_from(control: &FaultControl, sync: DirSync) {
+    control.fail_sync_dir_after(control.sync_dir_count() + sync as u64);
 }
 
 /// Builds a dirty log, FULLY compacts it on a clean disk (so the compacted segment is durable and
@@ -325,14 +338,13 @@ fn a_clean_compaction_then_reopen_keeps_survivors_at_original_offsets() {
 
 #[test]
 fn crash_before_the_commit_point_keeps_the_originals() {
-    // Arm the FIRST sync_dir (the compaction commit point) to fail: the compacted segment is
-    // written but never committed, so a power loss reverts it and the originals stay authoritative.
+    // Arm the compaction commit point to fail: the compacted segment is written but never committed,
+    // so a power loss reverts it and the originals stay authoritative.
     let (fs, before, head) = build_dirty_log(InMemoryFs::new());
     let (faulty, control) = FaultFs::new(fs);
     let mut log = Log::open(faulty, ManualClock::new(), small_config()).unwrap();
-    // Fail every sync_dir from the very first one (the commit): the compacted segment cannot become
-    // durable.
-    control.fail_sync_dir_after(1);
+    // The compacted segment cannot become durable.
+    fail_from(&control, DirSync::Commit);
     // The pass fails at the commit point (a sync_dir error).
     let result = log.maybe_compact(&CompactionConfig::enabled());
     assert!(result.is_err(), "the commit-point dir-fsync failed");
@@ -363,15 +375,14 @@ fn crash_before_the_commit_point_keeps_the_originals() {
 
 #[test]
 fn crash_after_the_commit_during_retire_keeps_the_compacted_set() {
-    // Commit succeeds (the 1st sync_dir), then the retire's dir-fsync (the 2nd) fails: the
-    // compacted segment is DURABLE but the originals are still present (their removal was not
-    // dir-synced). This is the crash-after-commit-mid-retire window.
+    // Commit succeeds, then the retire's dir-fsync fails: the compacted segment is DURABLE but the
+    // originals are still present (their removal was not dir-synced). This is the
+    // crash-after-commit-mid-retire window.
     let (fs, before, head) = build_dirty_log(InMemoryFs::new());
     let want = expected_survivors(&before);
     let (faulty, control) = FaultFs::new(fs);
     let mut log = Log::open(faulty, ManualClock::new(), small_config()).unwrap();
-    // Let the commit (1st) sync_dir succeed; fail the 2nd and onward (the retire dir-fsyncs).
-    control.fail_sync_dir_after(2);
+    fail_from(&control, DirSync::FirstRetire);
     let result = log.maybe_compact(&CompactionConfig::enabled());
     assert!(
         result.is_err(),
@@ -449,7 +460,7 @@ fn recovery_is_identical_whether_the_crash_was_before_or_after_a_full_retire() {
     assert_eq!(before, before_b, "the two builds are identical");
     let (faulty, control) = FaultFs::new(fs_b);
     let mut log_b = Log::open(faulty, ManualClock::new(), small_config()).unwrap();
-    control.fail_sync_dir_after(2);
+    fail_from(&control, DirSync::FirstRetire);
     let _ = log_b.maybe_compact(&CompactionConfig::enabled());
     let faulty = log_b.into_filesystem();
     faulty.inner().simulate_power_loss();
@@ -507,7 +518,7 @@ fn the_invariant_checkers_pass_across_a_compaction_and_crash() {
     let (fs, before, _) = build_dirty_log(InMemoryFs::new());
     let (faulty, control) = FaultFs::new(fs);
     let mut log = Log::open(faulty, ManualClock::new(), small_config()).unwrap();
-    control.fail_sync_dir_after(2);
+    fail_from(&control, DirSync::FirstRetire);
     let _ = log.maybe_compact(&CompactionConfig::enabled());
     let faulty = log.into_filesystem();
     faulty.inner().simulate_power_loss();

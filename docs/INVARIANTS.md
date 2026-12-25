@@ -58,6 +58,11 @@ on behind it if it is certain where the next record starts; if not, the log ends
 gives the record up if the operator allows it. A record that is given up keeps its
 offset, and a consumer that gets to it is told that it is lost (I3).
 
+What recovery has accepted is also durable before anybody gets it, so that the next power
+loss cannot make the prefix shorter. After a power loss that is so anyway. But if only the
+broker was killed, the newest records may still be in the page cache alone, so the start
+syncs the newest segment. All others were synced before the next one was created.
+
 **Where.** Per-segment scan: `SegmentReader::scan_recovery` and
 `scan_body_streaming` in `crates/ironbus-storage/src/segment.rs`, which stop at the
 first frame that is not intact, and `SegmentReader::scan_newest` in
@@ -66,7 +71,8 @@ one. Chain validation and the
 roll-forward of a crash that left the highest segment sealed:
 `Log::scan_recover_chain` and `Log::recover` in
 `crates/ironbus-storage/src/log.rs` (`SegmentChainBroken`,
-`UnsealedPredecessor`). The prefix property is asserted by
+`UnsealedPredecessor`). The sync at the start: `Log::finish_newest`, with the test
+`what_a_start_has_read_is_durable`. The prefix property is asserted by
 `check_longest_valid_prefix` (the checker labeled I2) in
 `crates/ironbus-storage/src/invariants.rs`, with negative fixtures
 `i2_negative_fixture_a_gap_in_offsets` and
