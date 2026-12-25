@@ -162,11 +162,15 @@ use ironbus_server::engine::{DiskFullPolicy, DurabilityLevel, Engine, EngineConf
 #[cfg(unix)]
 use ironbus_server::health::serve_health_connz_draining;
 #[cfg(unix)]
-use ironbus_storage::admin::{inspect_cursors, CursorStatus};
+use ironbus_storage::admin::{cursors_of, CursorStatus};
+#[cfg(unix)]
+use ironbus_storage::damage::DamagedRange;
 #[cfg(all(unix, feature = "zstd"))]
 use ironbus_storage::dict_store::{CachingDictResolver, DictSidecarStore, DICTS_SUBDIR};
 #[cfg(unix)]
-use ironbus_storage::dlq::{read_dlq_entries, DlqEntry};
+use ironbus_storage::dlq::{
+    dead_letters_in, open_dead_letters, read_dlq_entries, DlqEntry, DLQ_SUBDIR,
+};
 #[cfg(unix)]
 use ironbus_storage::fs::{EphemeralFs, Filesystem, StdFs};
 #[cfg(unix)]
@@ -175,9 +179,9 @@ use ironbus_storage::log::DamagedSegments;
 #[cfg(unix)]
 use ironbus_storage::log::LogConfig;
 #[cfg(unix)]
-use ironbus_storage::loss::LossReport;
+use ironbus_storage::loss::{LossEvent, LossReport};
 #[cfg(unix)]
-use ironbus_storage::offline::OfflineReader;
+use ironbus_storage::offline::{find_logs, OfflineReader};
 #[cfg(unix)]
 use ironbus_storage::segment::{OwnedRecord, StorageError};
 #[cfg(unix)]
@@ -12356,8 +12360,8 @@ struct InspectPayload {
 }
 
 /// Decodes a data directory offline and writes its durable records (from `from_offset`, at most
-/// `limit` of them) to `out`, then a final note for any torn or corrupt tail recovery would
-/// skip, so the holes are shown, not hidden. Shared by `peek` (a bounded window) and `dump`
+/// `limit` of them) to `out`, then a final note for the damaged records and any torn or corrupt tail,
+/// so the holes are shown, not hidden. Shared by `peek` (a bounded window) and `dump`
 /// (the whole log). Memory is bounded to one segment at a time; a per-record streaming reader
 /// for a multi-GB segment within a fixed RAM ceiling is tracked in #92.
 #[cfg(unix)]
@@ -12391,13 +12395,58 @@ fn cmd_inspect(
             shown += 1;
         }
     }
-    write_loss(reader.loss_report(), json, out)?;
-    if payload.digests && !reader.loss_report().is_empty() {
+    let missing = Missing::from(&reader);
+    write_loss(&missing, json, out)?;
+    if payload.digests && !missing.is_empty() {
         return Err(CliError::HandledCorruption(
             "content digest inspection found record loss; discard partial output".to_string(),
         ));
     }
-    Ok(())
+    missing.check()
+}
+
+/// What an offline command cannot show of a log.
+#[cfg(unix)]
+#[derive(Default)]
+struct Missing {
+    /// The damaged records of finished segments, whether they were given up already or not.
+    damaged: Vec<DamagedRange>,
+    /// The end of the active segment, if it is torn or corrupt.
+    tail: Option<LossEvent>,
+}
+
+#[cfg(unix)]
+impl<F: Filesystem> From<&OfflineReader<F>> for Missing {
+    fn from(reader: &OfflineReader<F>) -> Missing {
+        let damaged: Vec<_> = reader.damaged().map(|(range, _)| *range).collect();
+        let mut events = reader.loss_report().events.iter().copied();
+        let tail = events.find(|event| damaged.iter().all(|r| r.segment_id != event.segment_id));
+        Missing { damaged, tail }
+    }
+}
+
+#[cfg(unix)]
+impl Missing {
+    fn is_empty(&self) -> bool {
+        self.damaged.is_empty() && self.tail.is_none()
+    }
+
+    /// How many records are damaged, except for those in a corrupt tail, whose number nobody knows.
+    fn damaged_records(&self) -> u64 {
+        self.damaged.iter().map(DamagedRange::records).sum()
+    }
+
+    /// Exit 3 if records are missing because they are damaged (#136). A torn tail is what a crash leaves
+    /// behind, and stays 0.
+    fn check(&self) -> Result<(), CliError> {
+        let damaged_tail = self.tail.filter(LossEvent::is_data_loss);
+        if self.damaged.is_empty() && damaged_tail.is_none() {
+            return Ok(());
+        }
+        Err(CliError::HandledCorruption(
+            "damaged records are missing in the output".to_string(),
+        ))
+    }
 }
 
 /// The dictionary resolver for an offline inspect pass (#430, the #92/#136 surface) on a `zstd`
@@ -12597,27 +12646,38 @@ fn inspect_sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// Writes a final summary of any torn or corrupt tail the durable prefix dropped (marking the
+/// Writes a final summary of the records that are damaged and of a torn or corrupt tail (marking the
 /// holes, not hiding them). Nothing is written for a clean directory, so a clean `dump --json`
 /// stays pure record NDJSON.
 #[cfg(unix)]
-fn write_loss(report: &LossReport, json: bool, out: &mut impl Write) -> Result<(), CliError> {
-    if report.is_empty() {
+fn write_loss(missing: &Missing, json: bool, out: &mut impl Write) -> Result<(), CliError> {
+    if missing.is_empty() {
         return Ok(());
     }
+    let (damaged, tail) = (&missing.damaged, &missing.tail);
+    let damaged_bytes = damaged.iter().map(DamagedRange::bytes).sum::<u64>();
+    let tail_bytes = tail.map_or(0, |event| event.bytes_skipped);
     if json {
-        write!(
-            out,
-            "{{\"loss\":{{\"bytes\":{},\"events\":[",
-            report.total_bytes_skipped()
-        )?;
-        for (n, e) in report.events.iter().enumerate() {
-            if n > 0 {
-                write!(out, ",")?;
-            }
+        let bytes = damaged_bytes + tail_bytes;
+        write!(out, "{{\"loss\":{{\"bytes\":{bytes},\"events\":[")?;
+        for (n, range) in damaged.iter().enumerate() {
+            let comma = if n > 0 { "," } else { "" };
             write!(
                 out,
-                "{{\"segment\":{},\"start\":{},\"end\":{},\"reason\":\"{}\"}}",
+                "{comma}{{\"segment\":{},\"start\":{},\"end\":{},\"reason\":\"{}\",\"first_offset\":{},\"last_offset\":{}}}",
+                range.segment_id,
+                range.start_byte,
+                range.end_byte,
+                range.reason.metric_label(),
+                range.from,
+                range.to.saturating_sub(1),
+            )?;
+        }
+        if let Some(e) = tail {
+            let comma = if damaged.is_empty() { "" } else { "," };
+            write!(
+                out,
+                "{comma}{{\"segment\":{},\"start\":{},\"end\":{},\"reason\":\"{}\"}}",
                 e.segment_id,
                 e.byte_offset_start,
                 e.byte_offset_end,
@@ -12625,23 +12685,40 @@ fn write_loss(report: &LossReport, json: bool, out: &mut impl Write) -> Result<(
             )?;
         }
         writeln!(out, "]}}}}")?;
-    } else {
+        return Ok(());
+    }
+    if !damaged.is_empty() {
         writeln!(
             out,
-            "note: {} byte(s) past the durable head are torn or corrupt and were not shown ({} event(s))",
-            report.total_bytes_skipped(),
-            report.events.len(),
+            "note: {} record(s) are damaged and were not shown",
+            missing.damaged_records(),
         )?;
-        for e in &report.events {
+        for range in damaged {
             writeln!(
                 out,
-                "  segment {} bytes [{}, {}) reason={}",
-                e.segment_id,
-                e.byte_offset_start,
-                e.byte_offset_end,
-                e.reason_code.metric_label(),
+                "  offsets {} to {} segment {} bytes [{}, {}) reason={}",
+                range.from,
+                range.to.saturating_sub(1),
+                range.segment_id,
+                range.start_byte,
+                range.end_byte,
+                range.reason.metric_label(),
             )?;
         }
+    }
+    if let Some(e) = tail {
+        writeln!(
+            out,
+            "note: {tail_bytes} byte(s) past the durable head are torn or corrupt and were not shown (1 event(s))",
+        )?;
+        writeln!(
+            out,
+            "  segment {} bytes [{}, {}) reason={}",
+            e.segment_id,
+            e.byte_offset_start,
+            e.byte_offset_end,
+            e.reason_code.metric_label(),
+        )?;
     }
     Ok(())
 }
@@ -12670,16 +12747,27 @@ fn cmd_inspect_dlq(
             data_dir.display()
         )));
     }
-    let subdir = exchange.unwrap_or(ironbus_storage::dlq::DLQ_SUBDIR);
-    let entries =
-        ironbus_storage::dlq::read_dead_letter_entries(&StdFs::new(data_dir.to_path_buf()), subdir)
-            .map_err(|e| map_offline_err(data_dir, &e))?;
+    let subdir = exchange.unwrap_or(DLQ_SUBDIR);
+    let (entries, missing) = read_dead_letters(data_dir, subdir)?;
     // `--limit` caps how many records are shown; `usize::MAX` (no limit) shows them all.
     let cap = limit.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
     for entry in entries.iter().take(cap) {
         write_dlq_entry(entry, json, out)?;
     }
-    Ok(())
+    write_loss(&missing, json, out)?;
+    missing.check()
+}
+
+/// Reads the dead letters in the subdirectory `subdir` of the data directory, and what is missing in them.
+#[cfg(unix)]
+fn read_dead_letters(data_dir: &Path, subdir: &str) -> Result<(Vec<DlqEntry>, Missing), CliError> {
+    let sink = open_dead_letters(&StdFs::new(data_dir.to_path_buf()), subdir)
+        .map_err(|e| map_offline_err(data_dir, &e))?;
+    let Some(sink) = sink else {
+        return Ok((Vec::new(), Missing::default()));
+    };
+    let entries = dead_letters_in(&sink).map_err(|e| map_offline_err(data_dir, &e))?;
+    Ok((entries, Missing::from(&sink)))
 }
 
 /// Writes one DLQ entry as a human line or a single NDJSON object. Like `write_record`, this
@@ -12758,7 +12846,9 @@ fn map_offline_err(data_dir: &Path, e: &StorageError) -> CliError {
         | StorageError::FooterSegmentMismatch { .. }
         | StorageError::UnsealedPredecessor { .. }
         | StorageError::SegmentIdMismatch { .. }
-        | StorageError::SegmentChainBroken { .. } => {
+        | StorageError::SegmentChainBroken { .. }
+        | StorageError::RecoveredSequenceMismatch { .. }
+        | StorageError::ExcessiveRecoveryLoss(_) => {
             CliError::Corrupt(format!("corrupt data directory at {at}: {e}"))
         }
         other => CliError::Internal(format!("reading {at}: {other}")),
@@ -12791,15 +12881,16 @@ struct VerifyReport {
     /// absent/torn marker treated as v1 (verify never WRITES the marker, unlike recovery). A
     /// fully-valid FUTURE marker is a structural block surfaced as exit 4 before this is built.
     layout_version: Option<u32>,
-    /// Every consumer cursor's committed offset and whether it is valid against the durable range.
-    cursors: Vec<CursorStatus>,
+    /// Every consumer cursor's committed offset and whether it is valid against the durable range of its log,
+    /// with the path of the log as in [`ScrubEvent::log`].
+    cursors: Vec<(String, CursorStatus)>,
     /// The number of cursors that are out of range (a cursor-vs-log mismatch): a data-integrity
     /// finding that trips the non-zero exit even when the log itself is clean.
     cursor_mismatches: usize,
     /// The count of durable DLQ records the read-only DLQ scan decoded (an integrity signal: the DLQ
     /// opened and decoded cleanly; a corrupt DLQ surfaces as a structural error before this).
     dlq_records: usize,
-    /// The persisted on-disk bytes of the forensic quarantine store (`quarantine/`). `> 0` means a
+    /// The persisted on-disk bytes of the forensic quarantine stores (`quarantine/`) of all logs. `> 0` means a
     /// prior recovery (or `repair`) preserved corrupt bytes; verify REPORTS it (quarantine-present)
     /// without touching the blobs.
     quarantine_bytes: u64,
@@ -12811,18 +12902,18 @@ impl VerifyReport {
     /// AND no cursor is out of range. A present quarantine store is NOT itself an issue (it is the
     /// expected forensic residue of a prior repair), so it does not flip this.
     fn is_clean(&self) -> bool {
-        self.plan.data_loss_bytes == 0 && self.cursor_mismatches == 0
+        self.plan.exit_code() == 0 && self.cursor_mismatches == 0
     }
 
-    /// The frozen exit code this verify run returns: 3 ([`EXIT_HANDLED_CORRUPTION`]) when it found
+    /// The frozen exit code this verify run returns: 4 ([`EXIT_CORRUPT`]) if a log could not be read, else
+    /// 3 ([`EXIT_HANDLED_CORRUPTION`]) when it found
     /// real data-loss corruption or a cursor-vs-log mismatch (the fsck found a problem), else 0. A
-    /// torn-tail-only result stays 0 (recovery's data-loss boundary). The structural blocks (missing
-    /// dir -> 2, unreadable chain / future layout -> 4) are mapped before the report is built.
+    /// torn-tail-only result stays 0 (recovery's data-loss boundary). A missing dir (2) and a future
+    /// layout (4) are mapped before the report is built.
     fn exit_code(&self) -> u8 {
-        if self.is_clean() {
-            0
-        } else {
-            EXIT_HANDLED_CORRUPTION
+        match self.plan.exit_code() {
+            0 if self.cursor_mismatches > 0 => EXIT_HANDLED_CORRUPTION,
+            code => code,
         }
     }
 }
@@ -12830,17 +12921,17 @@ impl VerifyReport {
 /// Runs `verify` (#601, M6-I17): the first-class READ-ONLY offline fsck NATS lacks. It composes the
 /// existing recovery-grade read-only machinery, MUTATING NOTHING:
 ///
-/// 1. CRC-validate every segment of the log via [`OfflineReader::open`] (the same decode path
+/// 1. CRC-validate every segment of every log via [`OfflineReader::open`] (the same decode path
 ///    recovery uses, in read-only mode — it never truncates, quarantines, rolls, or creates a
-///    segment), yielding the longest-valid-prefix [`ScrubPlan`] (torn tails + corrupt regions, each
-///    with the segment id and byte span).
+///    segment), yielding the [`ScrubPlan`] (torn tails + damaged records, each with the log, the
+///    segment id and the byte span).
 /// 2. Check the layout marker (#670) READ-ONLY via [`check_layout_marker`], which (unlike recovery's
 ///    `open_or_upgrade`) NEVER writes the v1 marker on an absent dir; a fully-valid FUTURE marker is
 ///    a structural block (exit 4), exactly as the broker would refuse to open it.
-/// 3. Validate every consumer cursor against the durable range via [`inspect_cursors`] (read-only),
+/// 3. Validate every consumer cursor against the durable range of its log via [`cursors_of`] (read-only),
 ///    flagging a cursor below `earliest_retained` or above `durable_head` as a mismatch.
-/// 4. Validate + count the DLQ via [`read_dlq_entries`] (read-only; a corrupt DLQ surfaces as a
-///    structural error) and report the forensic [`quarantine`](ironbus_storage::quarantine) footprint
+/// 4. Count the DLQ via [`read_dlq_entries`] (read-only) and report the forensic
+///    [`quarantine`](ironbus_storage::quarantine) footprint
 ///    via [`ironbus_storage::quarantine::persisted_bytes`] (read-only).
 ///
 /// It writes the structured result (human, or `--json` `ironbus.cli.verify.v1`) and returns the exit
@@ -12849,12 +12940,16 @@ impl VerifyReport {
 /// marker blocks the open. It is the read-only twin of `repair`: it detects + reports, never repairs.
 #[cfg(unix)]
 fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), CliError> {
-    // 1) The segment integrity scan: read-only, the same loss report `scrub` computes (so the two
-    //    agree on the log). `OfflineReader::open` is documented (and tested here) to never mutate.
-    let reader = OfflineReader::open(StdFs::new(data_dir.to_path_buf()))
-        .map_err(|e| map_offline_err(data_dir, &e))?;
-    let plan = ScrubPlan::from_report(reader.loss_report(), reader.segment_ids().len());
-    drop(reader);
+    // 1) The segment integrity scan: read-only, the same plan `scrub` computes (so the two agree). And
+    // 3) every consumer cursor, validated against the durable range of its log. A cursor out of
+    //    range is a cursor-vs-log mismatch the broker would clamp on next start; verify reports it.
+    let mut cursors = Vec::new();
+    let plan = ScrubPlan::scan(data_dir, |log, reader| {
+        let found = cursors_of(reader)?.into_iter();
+        cursors.extend(found.map(|cursor| (log.to_string(), cursor)));
+        Ok(())
+    })?;
+    let cursor_mismatches = cursors.iter().filter(|(_, c)| !c.in_range).count();
 
     // 2) The layout marker (#670), read-only: a future marker is a structural block (exit 4), exactly
     //    as the broker would refuse the open; an absent/torn marker is treated as v1 WITHOUT writing.
@@ -12865,18 +12960,21 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
         LayoutMarker::AbsentTreatedAsV1 => None,
     };
 
-    // 3) Every consumer cursor, validated against the durable range (read-only). A cursor out of
-    //    range is a cursor-vs-log mismatch the broker would clamp on next start; verify reports it.
-    let (cursors, _fs) = inspect_cursors(StdFs::new(data_dir.to_path_buf()))
-        .map_err(|e| map_offline_err(data_dir, &e))?;
-    let cursor_mismatches = cursors.iter().filter(|c| !c.in_range).count();
-
-    // 4) The DLQ (read-only validate + count) and the forensic quarantine footprint (read-only).
-    let dlq_records = read_dlq_entries(&StdFs::new(data_dir.to_path_buf()))
+    // 4) The DLQ (read-only count) and the forensic quarantine footprint (read-only). If the DLQ cannot
+    //    be read, the plan says so.
+    let dlq_records = if plan.is_unreadable(DLQ_SUBDIR) {
+        0
+    } else {
+        read_dlq_entries(&StdFs::new(data_dir.to_path_buf()))
+            .map_err(|e| map_offline_err(data_dir, &e))?
+            .len()
+    };
+    let logs = find_logs(StdFs::new(data_dir.to_path_buf()))
         .map_err(|e| map_offline_err(data_dir, &e))?
-        .len();
-    let quarantine_bytes =
-        ironbus_storage::quarantine::persisted_bytes(&StdFs::new(data_dir.to_path_buf()));
+        .into_iter();
+    let quarantine_bytes = logs
+        .map(|(_, fs)| ironbus_storage::quarantine::persisted_bytes(&fs))
+        .sum();
 
     let report = VerifyReport {
         plan,
@@ -12887,8 +12985,8 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
         quarantine_bytes,
     };
     write_verify_result(data_dir, &report, json, out)?;
-    let code = report.exit_code();
-    if code == EXIT_HANDLED_CORRUPTION {
+    report.plan.check_unreadable()?;
+    if report.exit_code() == EXIT_HANDLED_CORRUPTION {
         // The structured result is already on stdout; the non-zero return only carries the exit code.
         return Err(CliError::HandledCorruption(format!(
             "verify found {} data-loss corruption span(s) ({} byte(s)) and {} cursor mismatch(es)",
@@ -12945,6 +13043,7 @@ fn write_verify_human(
                 report.plan.torn_tail_bytes,
             )?;
         }
+        report.plan.write_notes(false, out)?;
         if report.quarantine_bytes > 0 {
             writeln!(
                 out,
@@ -12963,19 +13062,8 @@ fn write_verify_human(
         report.plan.torn_tail_bytes,
         report.cursor_mismatches,
     )?;
-    for e in &report.plan.events {
-        let kind = if e.is_data_loss {
-            "data-loss"
-        } else {
-            "torn-tail (no data loss)"
-        };
-        writeln!(
-            out,
-            "  segment {} bytes [{}, {}) reason={} {kind}",
-            e.segment_id, e.start, e.end, e.reason,
-        )?;
-    }
-    for c in report.cursors.iter().filter(|c| !c.in_range) {
+    report.plan.write_events(out)?;
+    for (log, c) in report.cursors.iter().filter(|(_, c)| !c.in_range) {
         let group = if c.group.is_empty() {
             "(default)"
         } else {
@@ -12983,13 +13071,22 @@ fn write_verify_human(
         };
         writeln!(
             out,
-            "  cursor group={group} committed={} out-of-range (cursor-vs-log mismatch)",
+            "  {}cursor group={group} committed={} out-of-range (cursor-vs-log mismatch)",
+            log_label(log),
             c.committed,
         )?;
     }
+    report.plan.write_notes(false, out)?;
+    report.plan.write_refusal(out)?;
+    // For damaged records in a finished segment, the lines above say what to do.
+    let what_next = if report.plan.is_refused() {
+        ""
+    } else {
+        "; run `ironbus repair --apply --force` to quarantine + truncate"
+    };
     writeln!(
         out,
-        "  read-only fsck: nothing changed; run `ironbus repair --apply --force` to quarantine + truncate (see docs/RECOVERY.md)",
+        "  read-only fsck: nothing changed{what_next} (see docs/RECOVERY.md)",
     )?;
     Ok(())
 }
@@ -13011,30 +13108,21 @@ fn write_verify_json(
         "{{\"schema\":\"ironbus.cli.verify.v{VERIFY_SCHEMA_VERSION}\",\"data_dir\":\"{}\",\"segments\":{},\"skipped_spans\":{},\"data_loss_spans\":{},\"data_loss_bytes\":{},\"torn_tail_bytes\":{},",
         escape_json(&data_dir.display().to_string()),
         plan.segments,
-        plan.skipped_spans,
+        plan.events.len(),
         plan.data_loss_spans,
         plan.data_loss_bytes,
         plan.torn_tail_bytes,
     )?;
-    write!(out, "\"events\":[")?;
-    for (n, e) in plan.events.iter().enumerate() {
+    plan.write_json(out)?;
+    write!(out, ",\"cursors\":[")?;
+    for (n, (log, c)) in report.cursors.iter().enumerate() {
         if n > 0 {
             write!(out, ",")?;
         }
         write!(
             out,
-            "{{\"segment\":{},\"start\":{},\"end\":{},\"reason\":\"{}\",\"data_loss\":{}}}",
-            e.segment_id, e.start, e.end, e.reason, e.is_data_loss,
-        )?;
-    }
-    write!(out, "],\"cursors\":[")?;
-    for (n, c) in report.cursors.iter().enumerate() {
-        if n > 0 {
-            write!(out, ",")?;
-        }
-        write!(
-            out,
-            "{{\"group\":\"{}\",\"committed\":{},\"in_range\":{}}}",
+            "{{{}\"group\":\"{}\",\"committed\":{},\"in_range\":{}}}",
+            log_json(log),
             escape_json(&c.group),
             c.committed,
             c.in_range,
@@ -13077,22 +13165,15 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
 /// - `2` ([`CliError::NotFound`]): the data dir is missing.
 /// - `4` ([`CliError::Corrupt`]): the chain is structurally unreadable (BLOCKED, distinct from 3).
 ///
-/// It is strictly read-only: the only storage call is [`OfflineReader::open`], which the storage
+/// It is strictly read-only: it only opens logs with [`OfflineReader::open`], which the storage
 /// crate documents (and a test here proves) never writes.
 #[cfg(unix)]
 fn cmd_scrub(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), CliError> {
-    let reader = OfflineReader::open(StdFs::new(data_dir.to_path_buf()))
-        .map_err(|e| map_offline_err(data_dir, &e))?;
-    let report = reader.loss_report();
-    let plan = ScrubPlan::from_report(report, reader.segment_ids().len());
+    let plan = ScrubPlan::scan(data_dir, |_, _| Ok(()))?;
     write_scrub_result(data_dir, &plan, json, out)?;
-    // Exit 3 ONLY for real data loss; a torn-tail-only result stays exit 0 (the loss-report
-    // data-loss boundary, the same one recovery and the quarantine store use). The structured
-    // result has already been written above, so the non-zero return only carries the exit code.
-    if plan.data_loss_bytes > 0 {
-        return Err(CliError::HandledCorruption(plan.summary("scrub", false)));
-    }
-    Ok(())
+    // The structured result has already been written above, so the non-zero return only carries the
+    // exit code.
+    plan.check("scrub", false)
 }
 
 /// Runs `repair` (#92). Without `--apply` it is `scrub` re-labeled: the SAME read-only plan (open
@@ -13102,11 +13183,14 @@ fn cmd_scrub(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), Cl
 /// 1. Acquire the EXCLUSIVE data-dir lock ([`dirlock::DirLock`], the same lock `serve` holds). If a
 ///    broker holds it, fail fast with exit 5 ([`CliError::Unreachable`]) and change nothing, so
 ///    `--apply` can never race a live writer and corrupt the MANIFEST.
-/// 2. Run recovery via [`Log::open`], which QUARANTINES (copies to `quarantine/`, never deletes) any
+/// 2. Run recovery via [`Log::open`] on the log of the data directory and on every other one below it
+///    that needs it. It QUARANTINES (copies to `quarantine/`, never deletes) any
 ///    corrupt span BEFORE truncating it, truncates the active segment to the longest valid prefix,
 ///    and uses the atomic write-temp+fsync+rename + dir-fsync discipline for every file it rewrites.
-///    It NEVER edits a sealed segment in place and NEVER makes the data less recoverable than
-///    recovery already would (it IS recovery). The data dir's uid/gid/mode are preserved because
+///    Damaged records in a sealed segment are given up, as with `serve --damaged-segments accept`: they
+///    stay where they are, and only the segment's footer is written again (#1133).
+///    It NEVER makes the data less recoverable than such a start would (it IS recovery). The data
+///    dir's uid/gid/mode are preserved because
 ///    recovery only truncates EXISTING files in place; it never recreates the directory.
 ///
 /// The exit mapping matches [`cmd_scrub`]; additionally an apply that races a broker is exit 5, and
@@ -13120,14 +13204,9 @@ fn cmd_repair(
 ) -> Result<(), CliError> {
     if !apply {
         // Read-only by default: the plan, computed exactly as scrub computes it, changing nothing.
-        let reader = OfflineReader::open(StdFs::new(data_dir.to_path_buf()))
-            .map_err(|e| map_offline_err(data_dir, &e))?;
-        let plan = ScrubPlan::from_report(reader.loss_report(), reader.segment_ids().len());
+        let plan = ScrubPlan::scan(data_dir, |_, _| Ok(()))?;
         write_repair_result(data_dir, &plan, false, json, out)?;
-        if plan.data_loss_bytes > 0 {
-            return Err(CliError::HandledCorruption(plan.summary("repair", false)));
-        }
-        return Ok(());
+        return plan.check("repair", false);
     }
 
     // `--apply`: take the EXCLUSIVE lock FIRST, so a running broker (which holds it) blocks us with a
@@ -13158,87 +13237,268 @@ fn cmd_repair(
     // quarantine budget); repair never makes the data LESS recoverable than this. A structural fault
     // maps to exit 4 (blocked), an I3 cap breach the same (recovery itself would refuse), an IO
     // fault to exit 70.
-    let recovered = ironbus_storage::log::Log::open(
-        StdFs::new(data_dir.to_path_buf()),
-        SystemClock::new(),
-        LogConfig::default(),
-    )
-    .map_err(|e| map_offline_err(data_dir, &e))?;
-    let plan = ScrubPlan::from_report(recovered.loss_report(), recovered.segment_count());
-    // Drop the recovered log (releasing its file handles) BEFORE reporting, so nothing dangles.
-    drop(recovered);
-    write_repair_result(data_dir, &plan, true, json, out)?;
-    if plan.data_loss_bytes > 0 {
-        return Err(CliError::HandledCorruption(plan.summary("repair", true)));
+    let mut plan = ScrubPlan::default();
+    let logs = find_logs(StdFs::new(data_dir.to_path_buf()));
+    for (log, fs) in logs.map_err(|e| map_offline_err(data_dir, &e))? {
+        if plan.skips(data_dir, &log, &fs) {
+            continue;
+        }
+        let mut footers = 0;
+        match OfflineReader::open(fs.clone()) {
+            // The other logs are only opened if there is something to repair.
+            Ok(reader) if !log.is_empty() && !needs_repair(&reader) => {
+                plan.add_reader(&log, &reader);
+                continue;
+            }
+            Ok(reader) => footers = reader.damaged_footers().count(),
+            Err(e) if !log.is_empty() => {
+                plan.add_unreadable(data_dir, &log, &e)?;
+                continue;
+            }
+            Err(_) => {}
+        }
+        let config = LogConfig::default().with_damaged_segments(if needs_every_record(&log) {
+            DamagedSegments::Refuse
+        } else {
+            DamagedSegments::Accept
+        });
+        match ironbus_storage::log::Log::open(fs, SystemClock::new(), config) {
+            Ok(recovered) => {
+                plan.add(
+                    &log,
+                    recovered.segment_count(),
+                    recovered.loss_report(),
+                    recovered.damaged(),
+                );
+                plan.damaged_footers += footers;
+            }
+            Err(e) => plan.add_unreadable(data_dir, &log, &e)?,
+        }
     }
-    Ok(())
+    write_repair_result(data_dir, &plan, true, json, out)?;
+    plan.check("repair", true)
 }
 
-/// The structured plan a `scrub`/`repair` run produces: the segment count it scanned, and the loss
-/// the durable prefix dropped, split into the data-loss total (corruption, the exit-3 trigger) and
-/// the torn-tail total (a reported skip that is NOT data loss). Built from the recovery
-/// [`LossReport`] so the offline plan and the broker's next-start recovery agree on every span.
+/// Whether opening the log would drop something or write a footer again.
 #[cfg(unix)]
+fn needs_repair<F: Filesystem>(reader: &OfflineReader<F>) -> bool {
+    !reader.loss_report().is_empty() || reader.damaged_footers().next().is_some()
+}
+
+/// Whether the log at the path `log` is one of those in which no record can be given up, so that the broker
+/// refuses damage in them with `--damaged-segments accept` too.
+#[cfg(unix)]
+fn needs_every_record(log: &str) -> bool {
+    use ironbus_server::cluster::metadata_storage::METADATA_SUBDIR;
+    use ironbus_storage::layout::SHARED_WAL_SUBDIR;
+
+    [METADATA_SUBDIR, SHARED_WAL_SUBDIR].contains(&log)
+}
+
+/// The structured plan a `scrub`/`repair` run produces: how many segments of all logs of the data directory it
+/// scanned, and the loss that opening them would report, split into the data-loss total (corruption, the exit-3
+/// trigger) and the torn-tail total (a reported skip that is NOT data loss). Built from the recovery
+/// [`LossReport`]s so the offline plan and the broker's next-start recovery agree on every span.
+#[cfg(unix)]
+#[derive(Default)]
 struct ScrubPlan {
     /// How many segments the scan walked.
     segments: usize,
-    /// The number of skip spans the report carries (corruption + torn tail).
-    skipped_spans: usize,
-    /// The total bytes of real DATA loss (the exit-3 trigger): the sum over events whose reason
-    /// [`ReasonCode::is_data_loss`], i.e. every reason EXCEPT `TornTail`.
+    /// The total bytes of real DATA loss ([`LossEvent::is_data_loss`]).
     data_loss_bytes: u64,
     /// The total bytes of torn/unsynced tail skipped (a reported skip, NOT data loss).
     torn_tail_bytes: u64,
-    /// The number of spans that are real data loss (corruption skips).
+    /// The number of spans that are real data loss (corruption skips), the exit-3 trigger. Not the bytes,
+    /// because the records of a file that was cut off have none left.
     data_loss_spans: usize,
-    /// The per-event spans, copied so the renderer does not borrow the report.
+    /// Every skip span (corruption + torn tail).
     events: Vec<ScrubEvent>,
+    /// How many damaged records were given up earlier. There is nothing left to do about them.
+    given_up: u64,
+    /// How many segments have a damaged footer, but only intact records.
+    damaged_footers: usize,
+    /// The logs that could not be read.
+    unreadable: Vec<UnreadableLog>,
+}
+
+/// A log that a [`ScrubPlan`] says nothing else about.
+#[cfg(unix)]
+struct UnreadableLog {
+    /// As in [`ScrubEvent::log`].
+    log: String,
+    /// Why it could not be read.
+    message: String,
+    /// Whether it is the log's fault.
+    is_corrupt: bool,
 }
 
 /// One loss span in a [`ScrubPlan`], flattened from a [`ironbus_storage::loss::LossEvent`] for
-/// rendering (the segment, the byte span, the reason label, and whether it counts as data loss).
+/// rendering (the log, the segment, the byte span, the reason label, and whether it counts as data loss).
 #[cfg(unix)]
 struct ScrubEvent {
+    /// The directory of the log relative to the data directory. Empty for the log of the default stream.
+    log: String,
     segment_id: u64,
     start: u64,
     end: u64,
     reason: &'static str,
     is_data_loss: bool,
+    /// The first and the last of the damaged records if they are in a finished segment. Those keep the broker
+    /// from starting until somebody gives them up.
+    offsets: Option<(u64, u64)>,
 }
 
 #[cfg(unix)]
 impl ScrubPlan {
-    /// Builds the plan from a recovery [`LossReport`] and the scanned segment count, classifying
-    /// each span by [`ReasonCode::is_data_loss`] so a torn-tail-only report yields
-    /// `data_loss_bytes == 0` (exit 0) while any corruption span trips the exit-3 total.
-    fn from_report(report: &LossReport, segments: usize) -> ScrubPlan {
-        let events: Vec<ScrubEvent> = report
-            .events
-            .iter()
-            .map(|e| ScrubEvent {
+    /// Reads every log of a data directory and changes nothing. `each` gets each one that can be read.
+    fn scan(
+        data_dir: &Path,
+        mut each: impl FnMut(&str, &OfflineReader<StdFs>) -> Result<(), StorageError>,
+    ) -> Result<ScrubPlan, CliError> {
+        let mut plan = ScrubPlan::default();
+        let logs = find_logs(StdFs::new(data_dir.to_path_buf()));
+        for (log, fs) in logs.map_err(|e| map_offline_err(data_dir, &e))? {
+            if plan.skips(data_dir, &log, &fs) {
+                continue;
+            }
+            let read = OfflineReader::open(fs).and_then(|reader| {
+                each(&log, &reader)?;
+                plan.add_reader(&log, &reader);
+                Ok(())
+            });
+            if let Err(e) = read {
+                plan.add_unreadable(data_dir, &log, &e)?;
+            }
+        }
+        Ok(plan)
+    }
+
+    fn add_reader(&mut self, log: &str, reader: &OfflineReader<StdFs>) {
+        let damaged = reader.damaged().map(|(range, _)| *range);
+        self.add(
+            log,
+            reader.segment_ids().len(),
+            reader.loss_report(),
+            damaged,
+        );
+        self.damaged_footers += reader.damaged_footers().count();
+    }
+
+    /// Adds what was found in one log. A torn-tail-only report leaves `data_loss_spans == 0` (exit 0) while any
+    /// corruption span trips the exit-3 total.
+    fn add(
+        &mut self,
+        log: &str,
+        segments: usize,
+        report: &LossReport,
+        damaged: impl IntoIterator<Item = DamagedRange>,
+    ) {
+        let mut damaged: std::collections::BTreeMap<(u64, u64), DamagedRange> = damaged
+            .into_iter()
+            .map(|range| ((range.segment_id, range.start_byte), range))
+            .collect();
+        for e in &report.events {
+            let range = damaged.remove(&(e.segment_id, e.byte_offset_start));
+            let is_data_loss = e.is_data_loss();
+            self.data_loss_spans += usize::from(is_data_loss);
+            self.events.push(ScrubEvent {
+                log: log.to_string(),
                 segment_id: e.segment_id,
                 start: e.byte_offset_start,
                 end: e.byte_offset_end,
                 reason: e.reason_code.metric_label(),
-                is_data_loss: e.reason_code.is_data_loss(),
-            })
-            .collect();
-        let data_loss_spans = events.iter().filter(|e| e.is_data_loss).count();
-        ScrubPlan {
-            segments,
-            skipped_spans: report.events.len(),
-            data_loss_bytes: report.data_loss_bytes(),
-            torn_tail_bytes: report
-                .total_bytes_skipped()
-                .saturating_sub(report.data_loss_bytes()),
-            data_loss_spans,
-            events,
+                is_data_loss,
+                offsets: range.map(|range| (range.from, range.to.saturating_sub(1))),
+            });
         }
+        self.segments += segments;
+        self.data_loss_bytes += report.data_loss_bytes();
+        self.torn_tail_bytes += report
+            .total_bytes_skipped()
+            .saturating_sub(report.data_loss_bytes());
+        // The report only has the ones that nobody has given up yet.
+        self.given_up += damaged.values().map(DamagedRange::records).sum::<u64>();
+    }
+
+    /// Whether to leave out a log below the data directory because it has compacted segments, which
+    /// [`OfflineReader`] cannot read yet.
+    fn skips(&mut self, data_dir: &Path, log: &str, fs: &StdFs) -> bool {
+        let compacted = ironbus_storage::compaction::directory_has_compacted_segment(fs);
+        // If a header cannot be read, reading the log says more about it.
+        let skip = !log.is_empty() && compacted.unwrap_or(false);
+        if skip {
+            self.unreadable.push(UnreadableLog {
+                log: log.to_string(),
+                message: format!(
+                    "{} has compacted segments, which cannot be checked yet",
+                    data_dir.join(log).display(),
+                ),
+                is_corrupt: false,
+            });
+        }
+        skip
+    }
+
+    /// Notes down a log that cannot be read because it is damaged. Any other error ends the command.
+    fn add_unreadable(
+        &mut self,
+        data_dir: &Path,
+        log: &str,
+        error: &StorageError,
+    ) -> Result<(), CliError> {
+        match map_offline_err(&data_dir.join(log), error) {
+            CliError::Corrupt(message) => self.unreadable.push(UnreadableLog {
+                log: log.to_string(),
+                message,
+                is_corrupt: true,
+            }),
+            other => return Err(other),
+        }
+        Ok(())
+    }
+
+    fn is_unreadable(&self, log: &str) -> bool {
+        self.unreadable
+            .iter()
+            .any(|unreadable| unreadable.log == log)
+    }
+
+    /// The first log that is too damaged to be read.
+    fn corrupt_log(&self) -> Option<&UnreadableLog> {
+        self.unreadable.iter().find(|log| log.is_corrupt)
     }
 
     /// `true` if the scan found nothing to report (a clean directory).
     fn is_clean(&self) -> bool {
-        self.skipped_spans == 0
+        self.events.is_empty() && self.corrupt_log().is_none()
+    }
+
+    /// 4 if a log could not be read. Else 3 ONLY for real data loss; a torn-tail-only result stays 0 (the
+    /// loss-report data-loss boundary, the same one recovery and the quarantine store use).
+    fn exit_code(&self) -> u8 {
+        if self.corrupt_log().is_some() {
+            EXIT_CORRUPT
+        } else if self.data_loss_spans > 0 {
+            EXIT_HANDLED_CORRUPTION
+        } else {
+            0
+        }
+    }
+
+    fn check_unreadable(&self) -> Result<(), CliError> {
+        match self.corrupt_log() {
+            Some(log) => Err(CliError::Corrupt(log.message.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// The error that carries the exit code, if it is not 0.
+    fn check(&self, command: &str, applied: bool) -> Result<(), CliError> {
+        self.check_unreadable()?;
+        if self.data_loss_spans > 0 {
+            return Err(CliError::HandledCorruption(self.summary(command, applied)));
+        }
+        Ok(())
     }
 
     /// A one-line informational summary for the [`CliError::HandledCorruption`] message (exit 3) and
@@ -13255,6 +13515,172 @@ impl ScrubPlan {
             self.data_loss_spans, self.data_loss_bytes, self.torn_tail_bytes,
         )
     }
+
+    /// One indented line per span and per log that could not be read.
+    fn write_events(&self, out: &mut impl Write) -> Result<(), CliError> {
+        for e in &self.events {
+            let kind = if e.is_data_loss {
+                "data-loss"
+            } else if e.start < e.end {
+                "torn-tail (no data loss)"
+            } else {
+                "unfinished segment (no data loss)"
+            };
+            write!(
+                out,
+                "  {}segment {} bytes [{}, {}) reason={} {kind}",
+                log_label(&e.log),
+                e.segment_id,
+                e.start,
+                e.end,
+                e.reason,
+            )?;
+            match e.offsets {
+                Some((first, last)) => writeln!(out, " offsets {first} to {last}")?,
+                None => writeln!(out)?,
+            }
+        }
+        for log in self.unreadable.iter().filter(|log| log.is_corrupt) {
+            writeln!(out, "  cannot be read: {}", log.message)?;
+        }
+        Ok(())
+    }
+
+    /// What is worth knowing although nothing has to be done about it. `applied` is whether the repair is done.
+    fn write_notes(&self, applied: bool, out: &mut impl Write) -> Result<(), CliError> {
+        if self.given_up > 0 {
+            writeln!(
+                out,
+                "  note: {} damaged record(s) were given up earlier",
+                self.given_up,
+            )?;
+        }
+        if self.damaged_footers > 0 {
+            let what_next = if applied {
+                "they have been written again"
+            } else {
+                "the next start writes them again"
+            };
+            writeln!(
+                out,
+                "  note: {} segment footer(s) are damaged, which costs no record; {what_next}",
+                self.damaged_footers,
+            )?;
+        }
+        for log in self.unreadable.iter().filter(|log| !log.is_corrupt) {
+            writeln!(out, "  note: {}", log.message)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the broker refuses to start with what was found, unless it is told to accept it.
+    fn is_refused(&self) -> bool {
+        self.events.iter().any(|e| e.offsets.is_some())
+    }
+
+    /// What to do if the broker refuses to start.
+    fn write_refusal(&self, out: &mut impl Write) -> Result<(), CliError> {
+        let refused = self.events.iter().filter(|e| e.offsets.is_some());
+        let (needed, others): (Vec<_>, Vec<_>) = refused.partition(|e| needs_every_record(&e.log));
+        if !others.is_empty() {
+            writeln!(
+                out,
+                "  the broker does not start while there are damaged records (those with offsets). Restore the \
+                 segment from a backup, or give them up and keep all others: `ironbus repair --apply --force`, or \
+                 start once with `ironbus serve --damaged-segments accept`",
+            )?;
+        }
+        if let Some(e) = needed.first() {
+            writeln!(
+                out,
+                "  the broker needs every record of the log in {}, so the damaged ones cannot be given up. Restore \
+                 the segment from a backup",
+                e.log,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The members that `scrub`, `repair` and `verify` have in common, from `events` on.
+    fn write_json(&self, out: &mut impl Write) -> Result<(), CliError> {
+        write!(out, "\"events\":[")?;
+        for (n, e) in self.events.iter().enumerate() {
+            let comma = if n > 0 { "," } else { "" };
+            write!(
+                out,
+                "{comma}{{{}\"segment\":{},\"start\":{},\"end\":{},\"reason\":\"{}\",\"data_loss\":{}",
+                log_json(&e.log),
+                e.segment_id,
+                e.start,
+                e.end,
+                e.reason,
+                e.is_data_loss,
+            )?;
+            if let Some((first, last)) = e.offsets {
+                write!(out, ",\"first_offset\":{first},\"last_offset\":{last}")?;
+            }
+            write!(out, "}}")?;
+        }
+        write!(out, "],\"unreadable\":[")?;
+        for (n, unreadable) in self.unreadable.iter().enumerate() {
+            let comma = if n > 0 { "," } else { "" };
+            write!(
+                out,
+                "{comma}{{{}\"error\":\"{}\"}}",
+                log_json(&unreadable.log),
+                escape_json(&unreadable.message),
+            )?;
+        }
+        write!(
+            out,
+            "],\"given_up_records\":{},\"damaged_footers\":{},\"start_refused\":{}",
+            self.given_up,
+            self.damaged_footers,
+            self.is_refused(),
+        )?;
+        Ok(())
+    }
+}
+
+/// The name of the stream that the log at the path `log` belongs to, if the path has one.
+#[cfg(unix)]
+fn stream_of_log(log: &str) -> Option<String> {
+    use ironbus_storage::layout::{
+        PARTITIONED_STREAMS_SUBDIR, PRIORITY_STREAMS_SUBDIR, STREAMS_SUBDIR,
+    };
+    let mut dirs = log.split('/');
+    let parent = dirs.next()?;
+    [
+        STREAMS_SUBDIR,
+        PARTITIONED_STREAMS_SUBDIR,
+        PRIORITY_STREAMS_SUBDIR,
+    ]
+    .contains(&parent)
+    .then(|| ironbus_storage::naming::parse_stream_subdir_name(dirs.next()?))?
+}
+
+/// Names a log in front of what a line says about it. Nothing for the log of the default stream.
+#[cfg(unix)]
+fn log_label(log: &str) -> String {
+    match stream_of_log(log) {
+        _ if log.is_empty() => String::new(),
+        Some(stream) => format!("stream {stream:?} in {log}: "),
+        None => format!("log in {log}: "),
+    }
+}
+
+/// The same as the first members of a JSON object, with a comma behind them.
+#[cfg(unix)]
+fn log_json(log: &str) -> String {
+    match stream_of_log(log) {
+        _ if log.is_empty() => String::new(),
+        Some(stream) => format!(
+            "\"log\":\"{}\",\"stream\":\"{}\",",
+            escape_json(log),
+            escape_json(&stream),
+        ),
+        None => format!("\"log\":\"{}\",", escape_json(log)),
+    }
 }
 
 /// Writes the `scrub` result: the human plan (or the `ironbus.cli.scrub.v1` `--json` object). The
@@ -13267,11 +13693,7 @@ fn write_scrub_result(
     json: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let exit_code = if plan.data_loss_bytes > 0 {
-        EXIT_HANDLED_CORRUPTION
-    } else {
-        0
-    };
+    let exit_code = plan.exit_code();
     if json {
         write_plan_json(
             out,
@@ -13298,11 +13720,7 @@ fn write_repair_result(
     json: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let exit_code = if plan.data_loss_bytes > 0 {
-        EXIT_HANDLED_CORRUPTION
-    } else {
-        0
-    };
+    let exit_code = plan.exit_code();
     if json {
         write_plan_json(
             out,
@@ -13336,6 +13754,7 @@ fn write_plan_human(
             data_dir.display(),
             plan.segments,
         )?;
+        plan.write_notes(applied == Some(true), out)?;
         if let Some(false) = applied {
             writeln!(
                 out,
@@ -13347,19 +13766,15 @@ fn write_plan_human(
     writeln!(
         out,
         "{command}: {} segment(s) scanned, {} skip span(s): {} byte(s) of data loss, {} torn-tail byte(s) (not data loss)",
-        plan.segments, plan.skipped_spans, plan.data_loss_bytes, plan.torn_tail_bytes,
+        plan.segments,
+        plan.events.len(),
+        plan.data_loss_bytes,
+        plan.torn_tail_bytes,
     )?;
-    for e in &plan.events {
-        let kind = if e.is_data_loss {
-            "data-loss"
-        } else {
-            "torn-tail (no data loss)"
-        };
-        writeln!(
-            out,
-            "  segment {} bytes [{}, {}) reason={} {kind}",
-            e.segment_id, e.start, e.end, e.reason,
-        )?;
+    plan.write_events(out)?;
+    plan.write_notes(applied == Some(true), out)?;
+    if applied != Some(true) {
+        plan.write_refusal(out)?;
     }
     match applied {
         None => {}
@@ -13368,6 +13783,12 @@ fn write_plan_human(
                 out,
                 "  applied: quarantined the corrupt span(s) to quarantine/ and truncated to the longest valid prefix",
             )?;
+            if plan.is_refused() {
+                writeln!(
+                    out,
+                    "  gave up the damaged records (those with offsets): the broker starts without them",
+                )?;
+            }
         }
         Some(false) => {
             writeln!(
@@ -13400,7 +13821,7 @@ fn write_plan_json(
         "{{\"schema\":\"{schema_command}.v{schema_version}\",\"data_dir\":\"{}\",\"segments\":{},\"skipped_spans\":{},\"data_loss_spans\":{},\"data_loss_bytes\":{},\"torn_tail_bytes\":{},",
         escape_json(&data_dir.display().to_string()),
         plan.segments,
-        plan.skipped_spans,
+        plan.events.len(),
         plan.data_loss_spans,
         plan.data_loss_bytes,
         plan.torn_tail_bytes,
@@ -13408,19 +13829,9 @@ fn write_plan_json(
     if let Some(applied) = applied {
         write!(out, "\"applied\":{applied},")?;
     }
-    write!(out, "\"events\":[")?;
-    for (n, e) in plan.events.iter().enumerate() {
-        if n > 0 {
-            write!(out, ",")?;
-        }
-        write!(
-            out,
-            "{{\"segment\":{},\"start\":{},\"end\":{},\"reason\":\"{}\",\"data_loss\":{}}}",
-            e.segment_id, e.start, e.end, e.reason, e.is_data_loss,
-        )?;
-    }
+    plan.write_json(out)?;
     let ok = exit_code == 0;
-    writeln!(out, "],\"ok\":{ok},\"exit_code\":{exit_code}}}")?;
+    writeln!(out, ",\"ok\":{ok},\"exit_code\":{exit_code}}}")?;
     Ok(())
 }
 
@@ -13597,11 +14008,12 @@ fn write_dlq_redrive_result(
     if json {
         writeln!(
             out,
-            "{{\"schema\":\"ironbus.cli.admin-dlq-redrive.v{ADMIN_DLQ_REDRIVE_SCHEMA_VERSION}\",\"data_dir\":\"{}\",\"redriven\":{},\"dlq_records\":{},\"already_redriven\":{},\"ok\":true,\"exit_code\":0}}",
+            "{{\"schema\":\"ironbus.cli.admin-dlq-redrive.v{ADMIN_DLQ_REDRIVE_SCHEMA_VERSION}\",\"data_dir\":\"{}\",\"redriven\":{},\"dlq_records\":{},\"already_redriven\":{},\"damaged_records\":{},\"ok\":true,\"exit_code\":0}}",
             escape_json(&data_dir.display().to_string()),
             outcome.redriven,
             outcome.dlq_records,
             outcome.already_redriven,
+            outcome.damaged_records,
         )?;
     } else {
         writeln!(
@@ -13609,6 +14021,13 @@ fn write_dlq_redrive_result(
             "admin dlq-redrive: re-injected {} of {} DLQ record(s) onto the main log ({} already redriven)",
             outcome.redriven, outcome.dlq_records, outcome.already_redriven,
         )?;
+        if outcome.damaged_records > 0 {
+            writeln!(
+                out,
+                "  note: {} more DLQ record(s) are damaged and cannot be redriven",
+                outcome.damaged_records,
+            )?;
+        }
     }
     Ok(())
 }
@@ -13762,6 +14181,7 @@ fn map_backup_err(data_dir: &Path, e: ironbus_storage::admin::BackupError) -> Cl
         | BackupError::IncompatibleVersion { .. }
         | BackupError::CorruptBackup(_)
         | BackupError::TargetNotEmpty(_) => CliError::Usage(e.to_string()),
+        BackupError::Log { path, error } => map_offline_err(&data_dir.join(path), &error),
         BackupError::Storage(s) => map_offline_err(data_dir, &s),
     }
 }
@@ -14439,8 +14859,9 @@ fn cmd_dlq_ls(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
             data_dir.display()
         )));
     }
-    let entries = read_dlq_entries(&StdFs::new(data_dir.to_path_buf()))
-        .map_err(|e| map_mgmt_storage_err(data_dir, &e))?;
+    let (entries, missing) = read_dead_letters(data_dir, DLQ_SUBDIR)?;
+    let damaged = missing.damaged_records();
+    let result = missing.check();
     // Tally per-group counts deterministically (a BTreeMap keeps the JSON/human order stable).
     let mut per_group: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for e in &entries {
@@ -14458,9 +14879,12 @@ fn cmd_dlq_ls(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
             }
             write!(out, "{{\"group\":\"{}\",\"records\":{n}}}", escape_json(g))?;
         }
-        writeln!(out, "],\"ok\":true,\"exit_code\":0}}")?;
-    } else if total == 0 {
-        writeln!(out, "dlq: 0 dead-letter record(s)")?;
+        let exit_code = result.as_ref().map_or_else(CliError::exit_code, |()| 0);
+        let ok = result.is_ok();
+        writeln!(
+            out,
+            "],\"damaged_records\":{damaged},\"ok\":{ok},\"exit_code\":{exit_code}}}"
+        )?;
     } else {
         writeln!(out, "dlq: {total} dead-letter record(s)")?;
         for (g, n) in &per_group {
@@ -14471,8 +14895,14 @@ fn cmd_dlq_ls(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
             };
             writeln!(out, "  group {label}: {n} record(s)")?;
         }
+        if damaged > 0 {
+            writeln!(
+                out,
+                "  note: {damaged} dead-letter record(s) are damaged and not counted"
+            )?;
+        }
     }
-    Ok(())
+    result
 }
 
 /// `group`/`stream`/`dlq-ls` management verbs require Unix in v1 (the on-disk storage and the
@@ -18159,6 +18589,26 @@ mod tests {
             "verify never creates quarantine/ (that is repair's job)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The offline reader shares the code of a start, and so its errors.
+    #[cfg(unix)]
+    #[test]
+    fn errors_of_a_start_count_as_corruption() {
+        let sequence = StorageError::RecoveredSequenceMismatch {
+            index: 3,
+            expected: 3,
+            found: 5,
+        };
+        let caps =
+            StorageError::ExcessiveRecoveryLoss(ironbus_storage::loss::CapViolation::Global {
+                total_bytes_skipped: 20,
+                cap: 10,
+            });
+        for error in [sequence, caps] {
+            let error = map_offline_err(Path::new("data"), &error);
+            assert_eq!(error.exit_code(), EXIT_CORRUPT);
+        }
     }
 
     #[cfg(unix)]

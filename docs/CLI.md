@@ -547,6 +547,12 @@ read-only. `--data-dir` is REQUIRED. Takes no positional arguments.
 Note: `dump` has NO `--from-offset`; it always starts at offset 0. Only `peek` accepts
 `--from-offset`/`--offset`.
 
+Records of a finished segment that are damaged are left out of the output, and all others are
+shown. A note at the end says which ones, or a `{"loss":...}` object in `--json` mode, as it
+does for a torn or corrupt tail. `dump` and `peek` then exit with `3`, also after the records
+were given up (`serve --damaged-segments accept`, `repair`). Only a torn tail, which is what a
+power loss leaves behind, is exit `0`.
+
 `--raw` and `--require-dict` are the committed #136 surface, LIVE since the write path was
 wired (#430). A compressed record decodes by default (`codec` names the real stored codec,
 `bytes` is the original payload length, `decoded:true`); one that cannot be decoded degrades
@@ -572,6 +578,11 @@ the recovery decode path (the storage crate's `OfflineReader`). It reports every
 torn-tail, or checksum issue it finds (the plan), marking, never hiding, what recovery would
 quarantine, and NEVER writes. `--data-dir` is REQUIRED. Takes no positional arguments.
 
+It reads every log in the data directory: that of the default stream and, in the
+subdirectories, those of named streams, dead letters, transactions, replicas and so on. A log
+in a subdirectory that has compacted segments (`serve --compact`) cannot be read yet, and the
+report says so.
+
 | Flag | Value type | Default | Unit | Meaning |
 |------|-----------|---------|------|---------|
 | `--data-dir <dir>` | path | required | path | The data directory to scan. |
@@ -584,8 +595,14 @@ Exit codes (the exit-code-3 gate, see [`CLI_CONTRACT.md`](CLI_CONTRACT.md)):
 - `3`: the scan FINISHED and found one or more real data-loss spans (a corruption skip,
   reason other than `torn_tail`). The plan is on stdout; the code is the degraded finding.
 - `2`: the data directory does not exist.
-- `4`: the directory is structurally corrupt and could not be read (a broken segment chain or
+- `4`: a log is structurally corrupt and could not be read (a broken segment chain or
   an undecodable header). This is the BLOCKED case, distinct from `3` (FINISHED-and-reported).
+  The report still covers all other logs.
+
+Damaged records in a finished segment keep the broker from starting until they are given up
+(`serve --damaged-segments`), and count as data loss here until then. Afterwards they are only
+a note, and the exit code is `0`. So is a damaged footer of a segment whose records are all
+intact: the next start writes it again.
 
 ### `scrub` output shapes
 
@@ -600,14 +617,25 @@ Human form, a damaged directory (one indented line per skip span):
 ```
 scrub: <n> segment(s) scanned, <k> skip span(s): <d> byte(s) of data loss, <t> torn-tail byte(s) (not data loss)
   segment <id> bytes [<start>, <end>) reason=<reason> data-loss
-  segment <id> bytes [<start>, <end>) reason=torn_tail torn-tail (no data loss)
+  segment <id> bytes [<start>, <end>) reason=<reason> data-loss offsets <first> to <last>
+  stream "<name>" in streams/<hex>: segment <id> bytes [<start>, <end>) reason=<reason> data-loss
+  log in <directory>: segment <id> bytes [<start>, <end>) reason=torn_tail torn-tail (no data loss)
+  cannot be read: <why>
 ```
+
+A line without a stream or a directory is about the log of the default stream. The lines with
+offsets are the damaged records in finished segments.
 
 `--json` form (the single versioned result object, `ironbus.cli.scrub.v1`):
 
 ```json
-{"schema":"ironbus.cli.scrub.v1","data_dir":"<dir>","segments":<n>,"skipped_spans":<k>,"data_loss_spans":<d>,"data_loss_bytes":<db>,"torn_tail_bytes":<tb>,"events":[{"segment":<id>,"start":<s>,"end":<e>,"reason":"<reason>","data_loss":<bool>}],"ok":<bool>,"exit_code":<code>}
+{"schema":"ironbus.cli.scrub.v1","data_dir":"<dir>","segments":<n>,"skipped_spans":<k>,"data_loss_spans":<d>,"data_loss_bytes":<db>,"torn_tail_bytes":<tb>,"events":[{"log":"<directory>","stream":"<name>","segment":<id>,"start":<s>,"end":<e>,"reason":"<reason>","data_loss":<bool>,"first_offset":<first>,"last_offset":<last>}],"unreadable":[{"log":"<directory>","stream":"<name>","error":"<why>"}],"given_up_records":<n>,"damaged_footers":<n>,"start_refused":<bool>,"ok":<bool>,"exit_code":<code>}
 ```
+
+`log` is missing for the log of the default stream, and `stream` if the log is not that of a
+named stream. Only damaged records in finished segments have `first_offset` and `last_offset`.
+`start_refused` says whether there are any, so that the broker does not start with its default
+settings.
 
 The result object is emitted on EVERY exit path (a clean `exit_code:0` AND the `exit_code:3`
 data-loss path), carrying `ok` (true only on a clean run) and the `exit_code` it returns. The
@@ -634,13 +662,20 @@ With `--apply`, `repair`:
 1. Takes the EXCLUSIVE data-dir lock (`flock(LOCK_EX|LOCK_NB)` on the `LOCK` file, the same
    lock `serve` holds) FIRST. If a broker holds it, `repair --apply` FAILS FAST with exit `5`
    and changes nothing, so it can never race a live writer and corrupt the data.
-2. Runs recovery (`Log::open`): it QUARANTINES (copies to `quarantine/`, never deletes) any
-   corrupt span BEFORE truncating it, truncates the active segment to the longest valid
-   prefix, and uses the atomic write-then-fsync-then-rename + directory-fsync discipline for
-   any file it rewrites. It NEVER edits a sealed segment in place and NEVER makes the data
-   less recoverable than recovery already would (it IS recovery). The data directory's
+2. Runs recovery (`Log::open`) on every log that needs it: it QUARANTINES (copies to
+   `quarantine/`, never deletes) any corrupt span BEFORE truncating it, truncates the active
+   segment to the longest valid prefix, and uses the atomic write-then-fsync-then-rename +
+   directory-fsync discipline for any file it rewrites. It NEVER makes the data less
+   recoverable than recovery already would (it IS recovery). The data directory's
    uid/gid/mode are preserved because recovery only truncates existing files in place; it
    never recreates the directory.
+3. Gives up the damaged records in finished segments, like a start with
+   `serve --damaged-segments accept`, and says which ones. They stay where they are, and only
+   the footer of their segment is written again, with the number of damaged records. Then the
+   broker starts with its default settings, and consumers get all other records. Restoring the
+   segment from a backup is better, if there is one. The metadata log of a cluster node
+   (`metaraft/`) and the shared WAL (`shared-wal/`) need every record, so there it changes
+   nothing and exits with `4`.
 
 Exit codes match `scrub` (`0` clean / torn-tail-only, `3` handled data loss, `2` not found,
 `4` structurally corrupt/blocked), plus: `--apply` against a broker that holds the lock is
@@ -692,6 +727,10 @@ CRC32C/length of every captured file + the captured durable offsets / cursor / D
 consistency self-check) and a `data/` subtree that is a faithful, recursively-enumerated copy of the
 data dir. The CLI `LOCK` file is excluded. The manifest is written LAST, so a crash mid-backup leaves
 a backup a restore rejects (no manifest), never one promising files not on disk.
+
+If one of the logs has damaged records that nobody has given up yet, or cannot be read,
+`backup` exits with `4` and writes nothing, so that a damaged backup does not take the place of
+an intact one. After `repair --apply --force` it goes through.
 
 The human line reports the captured file/byte counts, the durable range, and the cursor/DLQ counts.
 The `--json` form:
@@ -786,13 +825,16 @@ poison batch an operator has fixed can be reprocessed.
 
 Crash-safe, idempotent ordering: the un-redriven DLQ records' ORIGINAL key/headers/payload/timestamp
 are appended to the main log via the log's own append path and fsynced FIRST, then a durable redrive
-watermark (a dual-slot CRC `dlq-redrive.ckpt`, the count of DLQ records already re-injected) is
-advanced. The watermark makes a COMPLETED redrive idempotent: a re-run sees the watermark at the DLQ
-depth and re-injects nothing (no duplicates). A crash BETWEEN the fsync and the watermark advance
+watermark (a dual-slot CRC `dlq-redrive.ckpt`, the DLQ position behind the last record that was
+re-injected) is advanced. The watermark makes a COMPLETED redrive idempotent: a re-run sees the
+watermark at the end of the DLQ and re-injects nothing (no duplicates). A crash BETWEEN the fsync and the watermark advance
 leaves the records re-injected but the watermark not advanced, so the next run re-injects that suffix
 again (at-least-once); the main log and the DLQ sink are intact and recoverable at every instant. The
 DLQ sink is PRESERVED (redrive copies forward; it does not delete the sink). An absent or empty DLQ
 redrives zero records and is not an error.
+
+Damaged DLQ records cannot be re-injected. If nobody has given them up yet, the command exits
+with `4` and changes nothing. Otherwise it skips them, and `damaged_records` says how many there are.
 
 Exit codes: `0` success (including the idempotent zero-redriven re-run), `2` data dir not found, `4`
 structurally corrupt/blocked, `5` a broker holds the lock, `70` IO fault.
@@ -806,7 +848,7 @@ admin dlq-redrive: re-injected 4 of 4 DLQ record(s) onto the main log (0 already
 `--json` form (the single versioned result object, `ironbus.cli.admin-dlq-redrive.v1`):
 
 ```json
-{"schema":"ironbus.cli.admin-dlq-redrive.v1","data_dir":"<dir>","redriven":<n>,"dlq_records":<total>,"already_redriven":<prior>,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.admin-dlq-redrive.v1","data_dir":"<dir>","redriven":<n>,"dlq_records":<total>,"already_redriven":<prior>,"damaged_records":<d>,"ok":true,"exit_code":0}
 ```
 
 ## `top` (LIVE: any platform; OFFLINE: Unix only in v1)
@@ -952,8 +994,8 @@ output. The values come from the `EXIT_*` constants in `main.rs`, and `main` map
 | `0` | `ExitCode::SUCCESS` | Clean: the command completed (a `peek`/`dump`/`scrub`/`repair` that marked a torn tail still exits 0; the loss is reported, not an error). |
 | `1` | `EXIT_USAGE` (`CliError::Usage`) | Usage or argument error: an unknown subcommand or flag, a missing required value, a bad numeric value, a missing `--data-dir`, an out-of-range `serve` knob, a second disposition or payload. The usage banner is also printed to stderr. |
 | `2` | `EXIT_NOT_FOUND` (`CliError::NotFound`) | Operational not-found: an offline verb's `--data-dir` does not exist (`peek` / `dump`, including `dump --dlq`; `scrub` / `repair`). |
-| `3` | `EXIT_HANDLED_CORRUPTION` (`CliError::HandledCorruption`) | Handled corruption / structured-but-degraded: an inspection verb (`scrub`, or `repair` reporting its plan or what it applied) RAN TO COMPLETION and reported one or more real data-loss spans (a corruption skip, reason other than `torn_tail`). The command succeeded at its job; the code is the degraded finding, not a failure. A clean run, AND a run whose only skip is an expected `torn_tail` brownout truncation, stays `0` (the loss-report data-loss boundary, `ReasonCode::is_data_loss`). |
-| `4` | `EXIT_CORRUPT` (`CliError::Corrupt`) | Corrupt data, BLOCKED: an offline verb found the data directory structurally corrupt (a broken segment chain, an undecodable header, a footer/segment-id mismatch) and could not finish, distinct from a clean torn TAIL it can read past (exit 0) and from a handled corruption skip it finished reporting (exit 3). The load-bearing distinction: `4` is "I gave up", `3` is "I finished and here is the damage". |
+| `3` | `EXIT_HANDLED_CORRUPTION` (`CliError::HandledCorruption`) | Handled corruption / structured-but-degraded: an inspection verb (`scrub`, `verify`, `peek`, `dump`, `dlq ls`, or `repair` reporting its plan or what it applied) RAN TO COMPLETION and reported one or more real data-loss spans (a corruption skip, reason other than `torn_tail`). The command succeeded at its job; the code is the degraded finding, not a failure. A clean run, AND a run whose only skip is an expected `torn_tail` brownout truncation, stays `0` (the loss-report data-loss boundary, `ReasonCode::is_data_loss`). |
+| `4` | `EXIT_CORRUPT` (`CliError::Corrupt`) | Corrupt data, BLOCKED: an offline verb found the data directory structurally corrupt (a broken segment chain, an undecodable header, a footer/segment-id mismatch), or damaged in a way that nobody has accepted yet (`backup`, `admin dlq-redrive`), and could not finish, distinct from a clean torn TAIL it can read past (exit 0) and from a handled corruption skip it finished reporting (exit 3). The load-bearing distinction: `4` is "I gave up", `3` is "I finished and here is the damage". |
 | `5` | `EXIT_UNREACHABLE` (`CliError::Unreachable`) | Broker unreachable: an online verb could not reach the broker, or the broker dropped the connection mid-request (a connection-level IO error or a closed socket); also `repair --apply` when a broker holds the exclusive data-dir lock (it refuses to touch a live broker's data dir). |
 | `70` | `EXIT_INTERNAL` (`CliError::Internal`) | Internal or runtime failure: an IO error, a broker that answered with a wrong-shape or error frame, or an unsupported platform (`serve`/`peek`/`dump`/`scrub`/`repair` on non-Unix). |
 

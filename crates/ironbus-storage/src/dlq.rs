@@ -760,20 +760,43 @@ pub fn read_dlq_entries<F: Filesystem>(parent_fs: &F) -> Result<Vec<DlqEntry>, S
 ///
 /// # Errors
 /// Propagates an IO error or a chain error from the offline reader. A missing `subdir` is NOT an
-/// error (it yields an empty list).
+/// error (it yields an empty list). Damaged records are left out; [`open_dead_letters`] tells about them.
 pub fn read_dead_letter_entries<F: Filesystem>(
     parent_fs: &F,
     subdir: &str,
 ) -> Result<Vec<DlqEntry>, StorageError> {
+    match open_dead_letters(parent_fs, subdir)? {
+        Some(reader) => dead_letters_in(&reader),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Opens the log of the dead-letter sink rooted at `subdir`, read-only, or returns `None` if it does not exist.
+///
+/// # Errors
+/// Propagates an IO error or a chain error from the offline reader.
+pub fn open_dead_letters<F: Filesystem>(
+    parent_fs: &F,
+    subdir: &str,
+) -> Result<Option<OfflineReader<F>>, StorageError> {
     // The subdir may not exist yet (nothing was ever dead-lettered there): treat that as empty,
     // never an error, so `dump --dlq` on a clean directory shows nothing. Probe WITHOUT creating
     // it (the inspector must never mutate the directory), so a read of a poison-free data dir does
     // not materialize the subdirectory.
     if !parent_fs.subdir_exists(subdir).map_err(StorageError::Io)? {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let dlq_fs = parent_fs.subdir(subdir).map_err(StorageError::Io)?;
-    let reader = OfflineReader::open(dlq_fs)?;
+    OfflineReader::open(dlq_fs).map(Some)
+}
+
+/// Decodes the dead letters in `reader`, except for the damaged ones ([`OfflineReader::damaged`]).
+///
+/// # Errors
+/// Propagates an IO error or a decode error from the offline reader.
+pub fn dead_letters_in<F: Filesystem>(
+    reader: &OfflineReader<F>,
+) -> Result<Vec<DlqEntry>, StorageError> {
     let mut entries = Vec::new();
     for &id in reader.segment_ids() {
         for record in reader.read_segment(id)? {

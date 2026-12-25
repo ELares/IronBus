@@ -224,6 +224,15 @@ impl LossEvent {
             reason_code,
         }
     }
+
+    /// Whether durable records are lost. A torn tail never was durable, and an event without bytes or records
+    /// only says that something was put right. An event can have records but no bytes: those of a file that was
+    /// cut off.
+    #[must_use]
+    pub fn is_data_loss(&self) -> bool {
+        self.reason_code.is_data_loss()
+            && (self.bytes_skipped > 0 || self.records_lost_estimate > 0)
+    }
 }
 
 /// A versioned, structured report of everything recovery dropped: the single source of truth

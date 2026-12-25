@@ -520,18 +520,25 @@ struct CompactedCandidate {
 /// the in-memory slots (with their per-segment retention metadata), the running totals the live
 /// log tracks (durable record bytes and count), the next base offset and sequence past the prefix,
 /// and the highest segment's scan (the active segment, unless a seal-only crash rolls it forward).
-struct RecoveredChain {
+pub(crate) struct RecoveredChain {
     slots: Vec<SegmentSlot>,
-    next_base_offset: u64,
+    pub(crate) next_base_offset: u64,
     next_base_seq: u64,
     /// Total durable record-region bytes across the recovered prefix, for the I3 global loss cap.
     durable_bytes: u64,
     /// Total durable record COUNT across the recovered prefix: the running count-retention total.
     total_record_count: u64,
     /// The finished segments that have damaged records or a damaged footer.
-    flawed: Vec<RecoveryScan>,
+    pub(crate) flawed: Vec<RecoveryScan>,
     /// The highest segment's recovery scan (always present: `recover` is only called non-empty).
-    highest: RecoveryScan,
+    pub(crate) highest: RecoveryScan,
+}
+
+impl RecoveredChain {
+    /// The offset at which the oldest segment starts.
+    pub(crate) fn earliest_offset(&self) -> u64 {
+        self.slots.first().map_or(0, |slot| slot.base_offset)
+    }
 }
 
 /// The RESIDENT, in-memory `offset -> byte position` seek index for ONE open DENSE (v1) segment
@@ -1505,7 +1512,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             });
         // PURGE any restore-on-access CACHE file for a REMOTE id BEFORE recovery. A cache file is a
         // process-lifetime, re-fetchable copy of an offloaded segment — deleting it here means NO
-        // recovery scan (the compaction-segment probe, `reap_bad_trailing_segment`, the chain scan)
+        // recovery scan (the compaction-segment probe, `bad_trailing_segment`, the chain scan)
         // can trip over a partial restore (a phantom gap) or a torn cache (a crash mid-restore, since
         // the fs seam has no atomic rename). The authoritative copy is the object store + the manifest
         // splice below; a later read re-fetches the segment cleanly. This is what makes a restart
@@ -1523,7 +1530,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         }
         // The remaining segment files are all genuine LOCAL segments (every REMOTE id's cache was
         // purged above); the filter is defense-in-depth on the id list.
-        let ids: Vec<u64> = segment_ids(&fs)?
+        let mut ids: Vec<u64> = segment_ids(&fs)?
             .into_iter()
             .filter(|id| !remote_ids.contains(id))
             .collect();
@@ -1534,8 +1541,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // loops forever and the node stays down until an operator deletes the file by hand. Reap it
         // here so recovery rolls forward and recreates it; the abandonment is recorded in the loss
         // report below. Strictly the trailing id, strictly an undecodable/too-short HEADER — see
-        // `reap_bad_trailing_segment` for the cases this deliberately leaves to hard-fail.
-        let (ids, recreated_bad_tail) = Self::reap_bad_trailing_segment(&fs, ids)?;
+        // `bad_trailing_segment` for the cases this deliberately leaves to hard-fail.
+        let recreated_bad_tail = Self::bad_trailing_segment(&fs, &ids)?;
+        if let Some(id) = recreated_bad_tail {
+            fs.remove(&segment_file_name(id))?;
+            ids.pop();
+        }
         let mut log = match ids.last().copied() {
             None => {
                 // Even with no live segments, a prior recovery's quarantine blobs may still occupy
@@ -1658,7 +1669,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             let first = losses[0];
             let reason = first.reason_code.metric_label();
             let bytes = losses.iter().map(|loss| loss.bytes_skipped).sum::<u64>();
-            if first.reason_code.is_data_loss() {
+            if first.is_data_loss() {
                 let records = losses.iter().map(|loss| loss.records_lost_estimate);
                 tracing::error!(
                     log = self.fs.location(),
@@ -1735,11 +1746,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(())
     }
 
-    /// #868: if the HIGHEST-id segment is an EMPTY unsealed tail left by a crash during
+    /// #868: returns the HIGHEST-id segment if it is an EMPTY unsealed tail left by a crash during
     /// `start_segment` (a 0-length or header-only file, or a header followed by an all-zero
-    /// preallocated body), remove it and return the reduced id list plus its id, so [`Log::open`]
-    /// rolls forward and recreates it instead of aborting the whole boot. The reaped tail holds
-    /// nothing durable: the prior segment was sealed before this one was created.
+    /// preallocated body). [`Log::open`] removes it, then rolls forward and recreates it instead of
+    /// aborting the whole boot. The reaped tail holds nothing durable: the prior segment was sealed
+    /// before this one was created.
     ///
     /// Deliberately narrow, because for a durable log a WRONG reap is silent data loss. ALL hold:
     /// - There is at least one PREDECESSOR (`ids.len() >= 2`). A sole bad-header segment is left to
@@ -1756,34 +1767,24 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///   between an availability recovery and data loss.
     /// - A bad header on any NON-final segment is untouched here and still hard-fails in the scan.
     /// - A real IO error (not a structural header error) is propagated, never masked into a reap.
-    fn reap_bad_trailing_segment(
-        fs: &F,
-        mut ids: Vec<u64>,
-    ) -> Result<(Vec<u64>, Option<u64>), StorageError> {
-        let Some(&last) = ids.last() else {
-            return Ok((ids, None));
-        };
+    pub(crate) fn bad_trailing_segment(fs: &F, ids: &[u64]) -> Result<Option<u64>, StorageError> {
         // A sole bad-header segment has no predecessor to roll forward from: fail closed.
-        if ids.len() < 2 {
-            return Ok((ids, None));
-        }
+        let [_, .., last] = *ids else {
+            return Ok(None);
+        };
         let name = segment_file_name(last);
         // A decodable header is a normal tail (recovered / rolled / id-rejected by the strict scan);
         // only an undecodable/too-short header is a reap candidate. A real IO error is surfaced.
         match SegmentReader::open(fs.open(&name)?) {
-            Ok(_) => return Ok((ids, None)),
+            Ok(_) => return Ok(None),
             Err(StorageError::Segment(_)) => {}
             Err(e) => return Err(e),
         }
         // The header is undecodable. Reap ONLY if the body carries no record bytes — a genuinely
         // empty preallocated tail, not a populated segment whose header rotted. The re-open is
         // because `SegmentReader::open` consumed the first handle.
-        if !Self::segment_body_is_all_zero(&fs.open(&name)?)? {
-            return Ok((ids, None));
-        }
-        fs.remove(&name)?;
-        ids.pop();
-        Ok((ids, Some(last)))
+        let is_empty = Self::segment_body_is_all_zero(&fs.open(&name)?)?;
+        Ok(is_empty.then_some(last))
     }
 
     /// `true` if `file` has no record bytes past the 64-byte segment header: it is at most a header
@@ -1929,7 +1930,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// recovered result (slots, offsets, sequence run, running totals, and every error decision) is
     /// byte-for-byte identical to a strictly serial scan, since the fold consumes the scans in the
     /// same id order and returns the first failing id's error exactly as the serial loop did.
-    fn scan_recover_chain(fs: &F, ids: &[u64]) -> Result<RecoveredChain, StorageError> {
+    pub(crate) fn scan_recover_chain(fs: &F, ids: &[u64]) -> Result<RecoveredChain, StorageError> {
         let mut next_base_offset = 0u64;
         let mut next_base_seq = 0u64;
         let mut durable_bytes = 0u64;
@@ -2185,13 +2186,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 return Err(StorageError::Damaged(*range));
             }
             self.loss_end = Some(Offset::new(range.to));
-            losses.push(LossEvent::span(
-                range.segment_id,
-                range.start_byte,
-                range.end_byte,
-                range.records(),
-                range.reason,
-            ));
+            losses.push(range.loss());
         }
         let active = match active {
             Some(scan) => {
@@ -2201,16 +2196,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             None => None,
         };
         if let Some((scan, file)) = &active {
-            // The space that was reserved for more records holds zeros, which never were a record: they are no
-            // loss, and a segment full of them must not trip the caps.
-            let id = scan.header.segment_id;
-            let end = crate::io::last_nonzero_end(file, scan.valid_end, file.len()?)?;
-            if end > scan.valid_end {
-                self.recovered_truncated_bytes = end - scan.valid_end;
+            if let Some(loss) = scan.tail_loss(file)? {
+                self.recovered_truncated_bytes = loss.bytes_skipped;
                 self.loss_end = Some(self.next_offset);
-                // How many records these bytes were cannot be told, but at least one.
-                let reason = scan.tail_reason.unwrap_or(ReasonCode::TornTail);
-                losses.push(LossEvent::span(id, scan.valid_end, end, 1, reason));
+                losses.push(loss);
             }
         }
         let captured = crate::quarantine::quarantine_recovery_losses(
@@ -4108,6 +4097,17 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     #[must_use]
     pub fn loss_report(&self) -> &LossReport {
         &self.loss_report
+    }
+
+    /// The damaged records that have been found in finished segments so far, in order: those that recovery gave
+    /// up, now or earlier, and those that a read has come across since.
+    #[must_use]
+    pub fn damaged(&self) -> Vec<DamagedRange> {
+        let indexes = self.segment_indexes.borrow();
+        let damaged = indexes.values().flat_map(|idx| &idx.damaged);
+        let mut damaged: Vec<_> = damaged.copied().collect();
+        damaged.sort_unstable_by_key(|range| range.from);
+        damaged
     }
 
     /// The offset at which the log goes on behind the last records that recovery found to be lost, or `None` if
@@ -6075,19 +6075,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let indexes = self.segment_indexes.borrow();
         let damaged = indexes.get(&id).map_or(&[][..], |idx| &idx.damaged);
         if damaged.is_empty() {
-            return Ok(reader.scan()?.records);
+            Ok(reader.scan()?.records)
+        } else {
+            reader.intact_records(damaged, reader.records_end())
         }
-        let mut records = Vec::new();
-        let mut from = reader.first_position();
-        let gaps = damaged
-            .iter()
-            .map(|range| (range.start_byte, (range.to, range.end_byte)));
-        for (end, next) in gaps.chain([(reader.records_end(), from)]) {
-            let offset = Offset::new(from.0);
-            records.extend(reader.scan_range(from.1, offset, end, usize::MAX, None)?);
-            from = next;
-        }
-        Ok(records)
     }
 
     /// Runs `f` on the RESIDENT seek index (#483) of the DENSE (v1) segment `slot`. The active segment always
@@ -11064,6 +11055,14 @@ mod tests {
         let file = torn.open(&segment_file_name(0)).unwrap();
         file.set_len(end_of(&file) - 3).unwrap();
         assert_eq!(reopen(torn), Vec::<String>::new());
+
+        // A crash right after a new segment was created leaves it empty: nothing was in it.
+        let empty = written();
+        let mut log = Log::open(empty.clone(), ManualClock::new(), LogConfig::default()).unwrap();
+        log.seal_active_segment().unwrap();
+        let file = empty.open(&segment_file_name(1)).unwrap();
+        file.set_len(0).unwrap();
+        assert_eq!(reopen(empty), Vec::<String>::new());
     }
 
     /// Neither thousands of damaged places nor many starts may bury the rest of the log.

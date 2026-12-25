@@ -632,8 +632,8 @@ fn golden_path_power_cut_recovers_the_durable_prefix_and_reports_loss() {
     // never reading past the durable head.
     let (dumped, code) = run(&["dump", "--data-dir", &data_dir]);
     assert_eq!(
-        code, 0,
-        "dump over a torn dir still succeeds (the tail is reported, not fatal)"
+        code, 3,
+        "dump shows the rest and says that something is missing: these bytes are not the start of a record"
     );
     assert_eq!(
         offline_offsets(&dumped),

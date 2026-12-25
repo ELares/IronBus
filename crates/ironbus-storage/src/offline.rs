@@ -16,12 +16,58 @@
 //! show a badly corrupted directory, not refuse to open it. This backs the offline `peek` /
 //! `dump` / `info` verbs (#92).
 
+use crate::cold::COLD_ORPHANS_SUBDIR;
+use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
-use crate::io::RandomAccessFile;
-use crate::loss::{LossEvent, LossReport, ReasonCode};
+use crate::log::Log;
+use crate::loss::LossReport;
 use crate::naming::{segment_file_name, segment_ids};
-use crate::segment::{OwnedRecord, SegmentReader, StorageError};
+use crate::segment::{OwnedRecord, RecoveryScan, SegmentReader, StorageError};
+use ironbus_core::clock::Clock;
 use ironbus_core::types::Offset;
+
+/// Finds every log in and below a data directory, and returns the path of each, relative to `root`, and its
+/// directory. The log of `root` itself comes first, with an empty path. The others are those of named streams,
+/// dead letters, transactions, replicas and whatever else a broker has written: every directory that has a
+/// segment in it, except for the segments that were put aside ([`COLD_ORPHANS_SUBDIR`]).
+///
+/// # Errors
+/// Propagates an IO error.
+pub fn find_logs<F: Filesystem>(root: F) -> Result<Vec<(String, F)>, StorageError> {
+    let mut logs = Vec::new();
+    let mut dirs = vec![(String::new(), root)];
+    // This comes to an end because `list_subdirs` does not follow links.
+    while let Some((path, fs)) = dirs.pop() {
+        for name in fs.list_subdirs()?.iter().rev() {
+            if name == COLD_ORPHANS_SUBDIR {
+                continue;
+            }
+            let below = if path.is_empty() {
+                name.clone()
+            } else {
+                format!("{path}/{name}")
+            };
+            dirs.push((below, fs.subdir(name)?));
+        }
+        if path.is_empty() || !segment_ids(&fs)?.is_empty() {
+            logs.push((path, fs));
+        }
+    }
+    Ok(logs)
+}
+
+/// Stands in for the clock of a log that is only looked at, and so never needs one.
+enum NoClock {}
+
+impl Clock for NoClock {
+    fn now_unix_millis(&self) -> u64 {
+        match *self {}
+    }
+
+    fn now_monotonic_nanos(&self) -> u64 {
+        match *self {}
+    }
+}
 
 /// A read-only view of a data directory's durable records (#90).
 #[derive(Debug)]
@@ -38,103 +84,58 @@ pub struct OfflineReader<F: Filesystem> {
     /// empty directory (the range is empty). Reaped segments raise this above zero, so an offline
     /// consumer-reset (#299) clamps a chosen offset into the records that still exist.
     earliest_retained: Offset,
-    /// What the durable prefix dropped to reach the last intact record (a torn or corrupt
-    /// active tail), in the same shape recovery reports. Empty for a clean directory.
+    /// What opening the log would drop, in the same shape recovery reports. Empty for a clean directory.
     loss_report: LossReport,
+    /// The finished segments that have damaged records or a damaged footer.
+    flawed: Vec<RecoveryScan>,
 }
 
 impl<F: Filesystem> OfflineReader<F> {
     /// Opens a data directory read-only, validating the segment chain and computing the durable
     /// high-water mark and the loss report WITHOUT modifying anything.
     ///
-    /// The chain is validated exactly as recovery validates it: each segment's stored id
-    /// matches its file name, each base continues from its predecessor, and every non-final
-    /// segment is sealed. A broken chain returns the same typed [`StorageError`] recovery does,
-    /// so the offline view and online recovery agree on what is a valid directory. The records
-    /// are decoded only on demand by [`OfflineReader::read_segment`], so opening is O(segments),
-    /// not O(records).
+    /// The chain is read and validated by the function that recovery uses ([`Log::scan_recover_chain`]), so the
+    /// offline view and online recovery agree on what is a valid directory. A broken chain returns the same
+    /// typed [`StorageError`]. Damaged records in a finished segment do not: recovery may refuse them, but they
+    /// can be shown ([`OfflineReader::damaged`]). A last segment that a crash has left without anything in it is
+    /// left out, because recovery replaces it. The records are decoded only on demand by
+    /// [`OfflineReader::read_segment`].
     ///
     /// # Errors
     /// Propagates an IO error, or a chain error ([`StorageError::SegmentIdMismatch`],
     /// [`StorageError::SegmentChainBroken`], [`StorageError::UnsealedPredecessor`]).
     pub fn open(fs: F) -> Result<OfflineReader<F>, StorageError> {
-        let ids = segment_ids(&fs)?;
-        let total = ids.len();
-        let mut next_base_offset = 0u64;
-        let mut next_base_seq = 0u64;
-        // The oldest retained offset: the base offset of the FIRST segment, captured in the loop
-        // below. An empty directory leaves it at the durable head (an empty range).
-        let mut earliest_retained = 0u64;
-        let mut loss_report = LossReport::new();
-        for (i, &id) in ids.iter().enumerate() {
-            let name = segment_file_name(id);
-            // Capture the physical length before the reader consumes the file handle, so a torn
-            // tail past the valid prefix can be reported as loss.
-            let physical_len = fs.open(&name)?.len()?;
-            let scan = SegmentReader::open(fs.open(&name)?)?.scan_recovery()?;
-            let header = scan.header;
-            if header.segment_id != id {
-                return Err(StorageError::SegmentIdMismatch {
-                    file_id: id,
-                    header_id: header.segment_id,
-                });
-            }
-            let base_offset = header.base_offset.get();
-            let base_seq = header.base_seq.get();
-            if i == 0 {
-                // The first (lowest-id) segment's base offset is the oldest retained offset.
-                earliest_retained = base_offset;
-            }
-            if i > 0 && (base_offset != next_base_offset || base_seq != next_base_seq) {
-                return Err(StorageError::SegmentChainBroken {
-                    segment_id: id,
-                    expected_base_offset: next_base_offset,
-                    found_base_offset: base_offset,
-                    expected_base_seq: next_base_seq,
-                    found_base_seq: base_seq,
-                });
-            }
-            let is_last = i + 1 == total;
-            if !is_last && scan.footer.is_none() {
-                return Err(StorageError::UnsealedPredecessor { segment_id: id });
-            }
-            let count = scan.record_count;
-            next_base_offset = base_offset
-                .checked_add(count)
-                .ok_or(StorageError::SegmentFull)?;
-            next_base_seq = base_seq
-                .checked_add(count)
-                .ok_or(StorageError::SegmentFull)?;
-            // Only the active (final, unsealed) segment can carry a torn or corrupt tail past
-            // its valid prefix; a sealed segment's `valid_end` is its footer start, with no
-            // loss. Record the dropped span exactly as recovery would — the same zero-tail rule
-            // ([`crate::io::last_nonzero_end`], `docs/PREALLOCATION.md`): an ALL-ZERO tail is the
-            // unwritten remainder of the preallocated logical extension (the NORMAL shape of
-            // EVERY cleanly-stopped broker's active segment, up to a roll size of never-written
-            // zeros), not loss, so it is not reported at all; a non-zero tail's span is bounded
-            // at one past its last non-zero byte. Unlike recovery, nothing is truncated: the
-            // bytes stay on disk for an operator to inspect.
-            if is_last && scan.footer.is_none() && scan.valid_end < physical_len {
-                let reported_end =
-                    crate::io::last_nonzero_end(&fs.open(&name)?, scan.valid_end, physical_len)?;
-                if reported_end > scan.valid_end {
-                    let reason = scan.tail_reason.unwrap_or(ReasonCode::TornTail);
-                    loss_report.push(LossEvent::span(id, scan.valid_end, reported_end, 1, reason));
-                }
-            }
-        }
-        // With no segments the range is empty; pin earliest to the head so `[earliest, head)` is
-        // the empty range `[head, head)` rather than `[0, head)` for a never-written directory.
-        if ids.is_empty() {
-            earliest_retained = next_base_offset;
-        }
-        Ok(OfflineReader {
+        let mut reader = OfflineReader {
+            segment_ids: segment_ids(&fs)?,
             fs,
-            segment_ids: ids,
-            durable_head: Offset::new(next_base_offset),
-            earliest_retained: Offset::new(earliest_retained),
-            loss_report,
-        })
+            durable_head: Offset::ZERO,
+            earliest_retained: Offset::ZERO,
+            loss_report: LossReport::new(),
+            flawed: Vec::new(),
+        };
+        if Log::<F, NoClock>::bad_trailing_segment(&reader.fs, &reader.segment_ids)?.is_some() {
+            reader.segment_ids.pop();
+        }
+        let Some(&last_id) = reader.segment_ids.last() else {
+            return Ok(reader);
+        };
+        let chain = Log::<F, NoClock>::scan_recover_chain(&reader.fs, &reader.segment_ids)?;
+        reader.durable_head = Offset::new(chain.next_base_offset);
+        reader.earliest_retained = Offset::new(chain.earliest_offset());
+        let new_damage = chain.flawed.iter().filter(|scan| scan.has_new_damage());
+        for range in new_damage.flat_map(|scan| &scan.damaged) {
+            reader.loss_report.push(range.loss());
+        }
+        // Only the active segment can end in something that is not a record. Unlike recovery, this leaves the
+        // bytes on the disk, for an operator to look at.
+        if chain.highest.footer.is_none() {
+            let file = reader.fs.open(&segment_file_name(last_id))?;
+            if let Some(loss) = chain.highest.tail_loss(&file)? {
+                reader.loss_report.push(loss);
+            }
+        }
+        reader.flawed = chain.flawed;
+        Ok(reader)
     }
 
     /// The oldest retained offset: the low end of the durable range `[earliest_retained,
@@ -154,12 +155,50 @@ impl<F: Filesystem> OfflineReader<F> {
         self.durable_head
     }
 
-    /// The loss the durable prefix dropped to reach the last intact record (a torn or corrupt
-    /// active tail), in the same structured shape recovery reports. Empty for a clean
+    /// What opening the log would drop, in the same structured shape recovery reports: the damaged records of
+    /// finished segments, if it is told to give them up, and a torn or corrupt active tail. Empty for a clean
     /// directory. Unlike recovery, the offline reader does not fail closed on excessive loss.
+    ///
+    /// Damaged records that were given up earlier are not in it, because recovery reports them only once. See
+    /// [`OfflineReader::damaged`].
     #[must_use]
     pub fn loss_report(&self) -> &LossReport {
         &self.loss_report
+    }
+
+    /// The damaged records of the finished segments, in order. The flag says whether their segment has new
+    /// damage: then the broker refuses to start unless it is told to give them up. If not, they were given up
+    /// earlier.
+    pub fn damaged(&self) -> impl Iterator<Item = (&DamagedRange, bool)> {
+        self.flawed.iter().flat_map(|scan| {
+            let new = scan.has_new_damage();
+            scan.damaged.iter().map(move |range| (range, new))
+        })
+    }
+
+    /// Fails where recovery does if it is not told to give damaged records up. For what changes the log or
+    /// copies it, so that a loss that nobody has accepted yet does not spread.
+    ///
+    /// # Errors
+    /// [`StorageError::Damaged`] with the first run of records that are damaged and have not been given up.
+    pub fn refuse_new_damage(&self) -> Result<(), StorageError> {
+        match self.damaged().find(|(_, new)| *new) {
+            Some((range, _)) => Err(StorageError::Damaged(*range)),
+            None => Ok(()),
+        }
+    }
+
+    /// How many records of the finished segments are damaged, given up or not.
+    #[must_use]
+    pub fn damaged_records(&self) -> u64 {
+        self.damaged().map(|(range, _)| range.records()).sum()
+    }
+
+    /// The finished segments whose footer is damaged while all their records are intact. That costs nothing:
+    /// recovery writes the footer again.
+    pub fn damaged_footers(&self) -> impl Iterator<Item = u64> + '_ {
+        let intact = self.flawed.iter().filter(|scan| scan.damaged.is_empty());
+        intact.map(|scan| scan.header.segment_id)
     }
 
     /// The validated segment ids, ascending. Iterate them to read the whole directory one
@@ -171,15 +210,26 @@ impl<F: Filesystem> OfflineReader<F> {
 
     /// Decodes the durable records of one segment, in order, reusing the recovery decode path
     /// ([`SegmentReader::scan`]). The records stop at the segment's durable valid prefix, so a
-    /// torn or unsynced tail is never returned. Reading one segment at a time bounds memory to
+    /// torn or unsynced tail is never returned. The damaged records of a finished segment are left
+    /// out, see [`OfflineReader::damaged`]. Reading one segment at a time bounds memory to
     /// a single segment's records rather than the whole directory.
     ///
     /// # Errors
     /// Propagates an IO error (including a segment id not present in the directory) or a decode
     /// error from the segment header.
     pub fn read_segment(&self, id: u64) -> Result<Vec<OwnedRecord>, StorageError> {
-        let scan = SegmentReader::open(self.fs.open(&segment_file_name(id))?)?.scan()?;
-        Ok(scan.records)
+        let reader = SegmentReader::open(self.fs.open(&segment_file_name(id))?)?;
+        let mut flawed = self.flawed.iter();
+        match flawed.find(|scan| scan.header.segment_id == id) {
+            Some(scan) => reader.intact_records(&scan.damaged, scan.valid_end),
+            None => Ok(reader.scan()?.records),
+        }
+    }
+
+    /// The filesystem of the directory.
+    #[must_use]
+    pub fn filesystem(&self) -> &F {
+        &self.fs
     }
 
     /// Consumes the reader and returns its filesystem, so the caller (e.g. a test or a later
@@ -194,7 +244,9 @@ impl<F: Filesystem> OfflineReader<F> {
 mod tests {
     use super::*;
     use crate::fs::InMemoryFs;
+    use crate::io::RandomAccessFile;
     use crate::log::{Append, Log, LogConfig};
+    use crate::loss::{LossEvent, ReasonCode};
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::RecordFlags;
 
@@ -216,6 +268,48 @@ mod tests {
             out.extend(reader.read_segment(id).unwrap());
         }
         out
+    }
+
+    #[test]
+    fn every_log_is_found_once() {
+        let fs = InMemoryFs::new();
+        fs.subdir("empty").unwrap();
+        let orphans = format!("streams/62/{COLD_ORPHANS_SUBDIR}");
+        for path in ["txn", "streams/61/dlq", "streams/61", &orphans] {
+            let dirs = path.split('/');
+            let dir = dirs.fold(fs.clone(), |dir, name| dir.subdir(name).unwrap());
+            Log::open(dir, ManualClock::new(), LogConfig::default()).unwrap();
+        }
+        let logs = find_logs(fs).unwrap();
+        let paths: Vec<_> = logs.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["", "streams/61", "streams/61/dlq", "txn"]);
+        assert!(logs[1..]
+            .iter()
+            .all(|(_, fs)| segment_ids(fs).unwrap() == [0]));
+    }
+
+    /// A crash can leave the last segment with nothing in it. Recovery replaces it (#868).
+    #[test]
+    fn a_last_segment_with_nothing_in_it_is_left_out() {
+        for len in [0, 10, 64, 5_000] {
+            let fs = InMemoryFs::new();
+            let config = LogConfig::default();
+            let mut log = Log::open(fs.clone(), ManualClock::new(), config).unwrap();
+            append(&mut log, b"message");
+            log.seal_active_segment().unwrap();
+            let last = fs.open(&segment_file_name(1)).unwrap();
+            last.set_len(0).unwrap();
+            last.set_len(len).unwrap();
+
+            let reader = OfflineReader::open(fs.clone()).unwrap();
+            assert_eq!(reader.segment_ids(), [0]);
+            assert_eq!(reader.durable_head(), Offset::new(1));
+            assert!(reader.loss_report().is_empty());
+            assert_eq!(last.len().unwrap(), len);
+            let log = Log::open(fs, ManualClock::new(), config).unwrap();
+            assert_eq!(log.next_offset(), Offset::new(1));
+            assert!(!log.loss_report().events.iter().any(LossEvent::is_data_loss));
+        }
     }
 
     #[test]
