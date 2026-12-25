@@ -59,6 +59,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 - Rust clients (sync and async): `StreamingConsumer::next_batch` returns an empty batch only at the end of the stream. A fetch that held nothing but a notice about lost messages gave one too, and a program that stops at an empty batch missed the rest (#1074).
 - A cluster node can compact its metadata log more than once. The second time failed (refs #660).
 - After a restart, a cluster node no longer reads all its older segments again each time it starts a new one (refs #539).
+- A crash while a stream with partitions or priority lanes is created no longer leaves it with fewer of them, which nobody could correct afterwards. A declaration that does not fit the existing stream says what exists, instead of `invalid stream name`, and one without a number of partitions no longer creates a second, empty stream with the same name (refs #693, #553).
 - `cargo deny check` passes again: the client crates' path-only dev-dependencies are an allowed exception to the wildcard ban, which had been failing since they were introduced (refs #1201, #1202).
 - The mTLS client-certificate verifier uses the broker's own crypto provider instead of the process-wide default (refs #766).
 - `verify`, `group ls` and `group info` report a consumer position that is damaged, with exit code 3. `verify` used to leave that group out and say that all was well, although the broker gives such a group all messages again. The `--json` objects of `verify` and `group ls` have a new list for this, `unreadable_cursors` and `unreadable` (#1206).
@@ -66,6 +67,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 
 ### Security
 
+- One stream declaration can no longer exhaust the memory, the file handles or the disk of the broker. The number of partitions in it had no limit, and each one is a log with files of its own. Now each partition or priority lane counts as a stream for `--max-streams` and for the `max_streams` of a tenant, and one stream has at most 4096 of them. Streams that exist are not affected. If you use many partitions, you may have to raise `--max-streams` (default 1024) before you create more (refs #693, #863).
 - Dependency updates for 13 advisories (`rustls`, `rustls-webpki`, `tokio`, `serde_json`, and the opt-in `zstd` crates) and one yanked crate, all within the 1.78 MSRV and with the bundled zstd C library unchanged at 1.5.7 (#1209, #1210, #1211, #1212, #1213, #1214, #1215, #1216, #1217, #1218, #1220, #1221, #1222).
 
 ## [v0.1.0]

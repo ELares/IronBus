@@ -32,6 +32,7 @@
 
 use ironbus_core::clock::ManualClock;
 use ironbus_core::format::{RECORD_HEADER_LEN, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN};
+use ironbus_core::partition::PartitionCount;
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
@@ -43,6 +44,7 @@ use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
 use ironbus_storage::loss::{LossEvent, ReasonCode};
 use ironbus_storage::naming::segment_file_name;
+use ironbus_storage::partitioned::{partition_count_in, PartitionedStream};
 use ironbus_storage::segment::StorageError;
 use ironbus_storage::streamset::{StreamId, StreamSet};
 use proptest::prelude::*;
@@ -1420,6 +1422,44 @@ fn check_interrupted_creation<F: Filesystem + Clone>(
     panic!("creating a stream takes too many steps");
 }
 
+/// The same with a stream of several partitions. Only the names of their directories tell how many it has.
+fn check_interrupted_partitions<F: Filesystem + Clone>(disk: impl Fn() -> F, crash: impl Fn(&F)) {
+    let config = LogConfig {
+        max_segment_bytes: 10_000,
+        ..LogConfig::default()
+    };
+    let count = PartitionCount::new(3).unwrap();
+    for step in 0..100 {
+        let fs = disk();
+        let (faulty, control) = FaultFs::new(fs.clone());
+        control.stop_after(step);
+        let created = PartitionedStream::open(&faulty, ManualClock::new(), config, count);
+        crash(&fs);
+
+        // Either there is nothing yet, or it has all of them.
+        let found = partition_count_in(&fs).unwrap();
+        let is_right = [None, Some(count)].contains(&found);
+        assert!(is_right, "killed at step {step}: {found:?}");
+        for _restart in 0..2 {
+            let (stream, _) = PartitionedStream::open(&fs, ManualClock::new(), config, count)
+                .unwrap_or_else(|e| panic!("killed at step {step}: {e}"));
+            assert_eq!(stream.count(), count);
+            assert_eq!(partition_count_in(&fs).unwrap(), Some(count));
+        }
+        if created.is_ok() {
+            assert!(step > 10, "{step} steps are too few");
+            return;
+        }
+    }
+    panic!("creating a stream takes too many steps");
+}
+
+#[test]
+fn a_crash_while_partitions_are_created_does_not_change_their_number() {
+    check_interrupted_partitions(InMemoryFs::new, |_| ());
+    check_interrupted_partitions(InMemoryFs::new, InMemoryFs::simulate_power_loss);
+}
+
 #[test]
 fn a_crash_while_a_log_is_created_does_not_keep_the_broker_from_starting() {
     let first = segment_file_name(0);
@@ -1454,6 +1494,7 @@ fn a_crash_while_real_files_are_created_does_not_keep_the_broker_from_starting()
             fs
         };
         check_interrupted_creation(disk, |_, _| ());
+        check_interrupted_partitions(disk, |_| ());
     }
 }
 

@@ -115,16 +115,16 @@ impl ErrorCode {
     /// [`EngineError::TooManyGroups`].
     pub const ERR_TOO_MANY_GROUPS: ErrorCode = ErrorCode("ERR_TOO_MANY_GROUPS");
 
-    /// A new named stream exceeded the per-engine resident-stream cap (#863). Maps
-    /// [`EngineError::TooManyStreams`].
+    /// A new named stream exceeded the per-engine resident-stream cap (#863), by itself or with its
+    /// partitions. Maps [`EngineError::TooManyStreams`] and [`EngineError::TooManyPartitions`].
     pub const ERR_TOO_MANY_STREAMS: ErrorCode = ErrorCode("ERR_TOO_MANY_STREAMS");
 
     /// A work-group name was empty, too long, or non-graphic ASCII (#240). Maps
     /// [`EngineError::InvalidGroupName`].
     pub const ERR_INVALID_GROUP_NAME: ErrorCode = ErrorCode("ERR_INVALID_GROUP_NAME");
 
-    /// A NAMED stream name was empty, too long, or non-graphic ASCII (#676). Maps
-    /// [`EngineError::InvalidStreamName`].
+    /// A NAMED stream name was empty, too long, or non-graphic ASCII (#676), or it belongs to a stream with
+    /// other partitions. Maps [`EngineError::InvalidStreamName`] and [`EngineError::StreamExists`].
     pub const ERR_INVALID_STREAM_NAME: ErrorCode = ErrorCode("ERR_INVALID_STREAM_NAME");
 
     /// A consume/ack/commit targeted a NAMED stream that was never declared (#676). Maps
@@ -258,9 +258,13 @@ impl ErrorCode {
             EngineError::BroadcastGroupNotNamed { .. } => Self::ERR_BROADCAST_GROUP_NOT_NAMED,
             EngineError::EphemeralGroupConflict { .. } => Self::ERR_EPHEMERAL_GROUP_CONFLICT,
             EngineError::TooManyGroups { .. } => Self::ERR_TOO_MANY_GROUPS,
-            EngineError::TooManyStreams { .. } => Self::ERR_TOO_MANY_STREAMS,
+            EngineError::TooManyStreams { .. } | EngineError::TooManyPartitions { .. } => {
+                Self::ERR_TOO_MANY_STREAMS
+            }
             EngineError::InvalidGroupName => Self::ERR_INVALID_GROUP_NAME,
-            EngineError::InvalidStreamName { .. } => Self::ERR_INVALID_STREAM_NAME,
+            EngineError::InvalidStreamName { .. } | EngineError::StreamExists { .. } => {
+                Self::ERR_INVALID_STREAM_NAME
+            }
             EngineError::MirrorReadOnly { .. } => Self::ERR_MIRROR_READ_ONLY,
             EngineError::UnknownStream { .. } => Self::ERR_UNKNOWN_STREAM,
             EngineError::InvalidSubject(_) => Self::ERR_INVALID_SUBJECT,
@@ -461,6 +465,18 @@ mod tests {
                     name: "bad name".to_string(),
                 },
                 ErrorCode::ERR_INVALID_STREAM_NAME,
+            ),
+            (
+                EngineError::StreamExists {
+                    name: "orders".to_string(),
+                    partitions: 3,
+                    is_priority: false,
+                },
+                ErrorCode::ERR_INVALID_STREAM_NAME,
+            ),
+            (
+                EngineError::TooManyPartitions { count: 9, left: 8 },
+                ErrorCode::ERR_TOO_MANY_STREAMS,
             ),
             (
                 EngineError::UnknownStream {

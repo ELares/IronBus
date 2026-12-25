@@ -57,10 +57,10 @@ use ironbus_storage::layout::{
 };
 use ironbus_storage::log::{Append, AtRestCrypto, Log, LogConfig, RetentionBounds, SyncTicket};
 use ironbus_storage::loss::{LossEvent, LossReport};
-use ironbus_storage::naming::{
-    parse_partition_subdir_name, parse_stream_subdir_name, stream_subdir_name, MAX_STREAM_NAME_LEN,
+use ironbus_storage::naming::{parse_stream_subdir_name, stream_subdir_name, MAX_STREAM_NAME_LEN};
+use ironbus_storage::partitioned::{
+    partition_count_in, PartitionRecovery, PartitionedStream, MAX_PARTITIONS,
 };
-use ironbus_storage::partitioned::{PartitionRecovery, PartitionedStream};
 use ironbus_storage::segment::{OwnedRecord, RawByteRun, StorageError};
 use ironbus_storage::shared_wal::{SharedWal, SharedWalRecovery, StorageMode};
 use ironbus_storage::streamset::{CommitOutcome, StreamError, StreamId, StreamRecovery, StreamSet};
@@ -421,6 +421,7 @@ pub struct EngineConfig {
     /// [`EngineError::TooManyStreams`] BEFORE its `Log` is opened; an already-resident stream and the
     /// default stream are always allowed (the default does not count). `0` means UNLIMITED, matching the
     /// other `0` = off bounds; the default is [`DEFAULT_MAX_STREAMS`] (1024), an edge profile lowers it.
+    /// Each partition or priority lane of a stream has such a `Log`, so each one counts as a stream here.
     pub max_streams: usize,
     /// The cap on the number of OPEN (fd-resident) NAMED streams — the `max_open_streams` hot-set LRU
     /// (#565, M2-I4). A broker with many named streams cannot keep every per-stream log open (each pins
@@ -747,6 +748,26 @@ pub enum EngineError {
         /// The cap that was reached.
         max: usize,
     },
+    /// A stream was declared that exists already, but with another number of partitions, or with partitions
+    /// instead of priority lanes. That never changes, because the messages of a key would move to another
+    /// partition.
+    StreamExists {
+        /// The name of the stream.
+        name: String,
+        /// The number of its partitions or priority lanes, 1 for a stream without any.
+        partitions: u32,
+        /// Whether these are priority lanes.
+        is_priority: bool,
+    },
+    /// A new stream has more partitions or priority lanes than the broker may open logs for: each one counts
+    /// against the cap of [`EngineError::TooManyStreams`], and one stream has at most [`MAX_PARTITIONS`].
+    /// Rejected before anything is created.
+    TooManyPartitions {
+        /// The number that was asked for.
+        count: u32,
+        /// The number that would still be allowed.
+        left: u32,
+    },
     /// A work-group name was empty, too long, or held a non-graphic-ASCII byte (#240).
     InvalidGroupName,
     /// A cumulative ack (ack-all-up-to-offset) was requested on a competing work-group (#63).
@@ -962,6 +983,25 @@ impl core::fmt::Display for EngineError {
             }
             EngineError::TooManyStreams { max } => {
                 write!(f, "named-stream limit {max} reached")
+            }
+            EngineError::StreamExists {
+                name,
+                partitions,
+                is_priority,
+            } => {
+                write!(f, "stream {name:?} exists already, ")?;
+                match (partitions, is_priority) {
+                    (1, _) => write!(f, "without partitions"),
+                    (n, false) => write!(f, "with {n} partitions"),
+                    (n, true) => write!(f, "with {n} priority lanes"),
+                }
+            }
+            EngineError::TooManyPartitions { count, left } => {
+                write!(
+                    f,
+                    "too many partitions: {count} are asked for, but each counts as a named stream, \
+                     and there is room for {left}"
+                )
             }
             EngineError::InvalidGroupName => {
                 write!(
@@ -3080,8 +3120,8 @@ type PartitionedRecovery<F, C> = (
 /// Reopens every PARTITIONED stream (#693) under `pstreams/<hex(name)>/`, and resumes each partition's
 /// per-group consumer cursor from its own sub-log subdir — the partitioned twin of
 /// [`recover_named_stream_groups`]. For each `pstreams/` child whose name is a canonical hex-encoded
-/// stream name, the partition count `P` is DERIVED from the number of materialized `p-<08x>/` subdirs
-/// (the source of truth #591 lays down), and the [`PartitionedStream`] is reopened with that `P` so its
+/// stream name, the partition count `P` is DERIVED from the names of the materialized `p-<08x>/` subdirs
+/// ([`partition_count_in`]), and the [`PartitionedStream`] is reopened with that `P` so its
 /// `P` sub-logs each recover independently over their own durable bytes. Each partition's cursor is
 /// resumed via [`recover_one_named_stream`] on that partition's [`Log`], so a partition-addressed
 /// consumer resumes at its committed offset after a restart instead of redelivering the partition.
@@ -3119,13 +3159,7 @@ where
             continue;
         };
         let stream_root = pfs.subdir(&dir)?;
-        // P = the count of canonical `p-<08x>/` partition subdirs #591 materialized under this stream.
-        let count = stream_root
-            .list_subdirs()?
-            .iter()
-            .filter(|d| parse_partition_subdir_name(d).is_some())
-            .count();
-        let Some(pc) = u32::try_from(count).ok().and_then(PartitionCount::new) else {
+        let Some(pc) = partition_count_in(&stream_root)? else {
             continue;
         };
         // The per-partition recovery summaries are COLLECTED (not discarded, #575/#1130) so `open`
@@ -3164,7 +3198,7 @@ type PriorityRecovery<F, C> = (
 
 /// Reopens every PRIORITY-LANE stream (#553) under `prstreams/<hex(name)>/`, the priority-mode twin of
 /// [`recover_partitioned_streams`]. It is byte-for-byte the same machinery — reopen the `P` lane
-/// sub-logs (with `P` derived from the materialized `p-<08x>/` lane-subdir count) as a
+/// sub-logs (with `P` derived from the names of the materialized `p-<08x>/` lane subdirs) as a
 /// [`PartitionedStream`], and resume each lane's per-group consumer cursor from its own lane subdir —
 /// except that it reads the SEPARATE `prstreams/` subtree, so a stream found here is KNOWN to be
 /// priority-mode (the mode is encoded in the path, needing no marker file), and it collects the set of
@@ -3204,13 +3238,7 @@ where
             continue;
         };
         let stream_root = pfs.subdir(&dir)?;
-        // P = the count of canonical `p-<08x>/` lane subdirs materialized under this priority stream.
-        let count = stream_root
-            .list_subdirs()?
-            .iter()
-            .filter(|d| parse_partition_subdir_name(d).is_some())
-            .count();
-        let Some(pc) = u32::try_from(count).ok().and_then(PartitionCount::new) else {
+        let Some(pc) = partition_count_in(&stream_root)? else {
             continue;
         };
         let (ps, lane_recoveries) =
@@ -4220,7 +4248,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     max_groups: usize,
     /// The cap on the number of resident NAMED streams (#863): a new named stream past this is rejected
     /// with [`EngineError::TooManyStreams`] before its `Log` is opened, bounding the fds/inodes/RAM one
-    /// client can pin. `0` means unlimited. See [`EngineConfig::max_streams`].
+    /// client can pin. Each partition of a stream counts as one. `0` means unlimited. See
+    /// [`EngineConfig::max_streams`].
     max_streams: usize,
     /// The cap on the number of OPEN (fd-resident) NAMED streams — the `max_open_streams` hot-set LRU
     /// (#565): when opening one more would exceed this, the least-recently-used open stream is EVICTED
@@ -5050,7 +5079,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
 
         // Recover each PARTITIONED stream (#693) from its `pstreams/<hex(name)>/` subtree: reopen its
-        // `P` sub-logs (with `P` derived from the materialized `p-<08x>/` partition subdir count) as a
+        // `P` sub-logs (with `P` derived from the names of the materialized `p-<08x>/` subdirs) as a
         // `PartitionedStream`, and resume each partition's per-group consumer cursor from THAT
         // partition's own subdir — the per-partition twin of `recover_named_stream_groups` above. A
         // deployment that never declared `P > 1` has no `pstreams/` subtree, so this is a no-op and the
@@ -7350,10 +7379,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// stream cannot be re-declared partitioned — both are rejected fail-closed.
     ///
     /// # Errors
-    /// [`EngineError::InvalidStreamName`] for the empty/default name (it is never partitioned), a
-    /// malformed named name, a name already resident as a single named stream, or a re-declare with a
-    /// DIFFERENT partition count; [`EngineError::TooManyStreams`] if opening one more would exceed the
-    /// distinct-stream cap; else a storage error from opening the partitioned stream's sub-logs.
+    /// [`EngineError::InvalidStreamName`] for the empty/default name (it is never partitioned) or a
+    /// malformed named name; [`EngineError::StreamExists`] for a name already resident in another mode or
+    /// with a DIFFERENT partition count; [`EngineError::TooManyPartitions`] if so many more would exceed
+    /// the distinct-stream cap; else a storage error from opening the partitioned stream's sub-logs.
     pub fn declare_partitioned_stream(
         &mut self,
         stream: &str,
@@ -7393,45 +7422,51 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             PartitionCount::new(partition_count).ok_or_else(|| EngineError::InvalidStreamName {
                 name: stream.to_string(),
             })?;
-        // A name already resident as a PRIORITY-lane stream (#553) cannot be re-declared key-partitioned
-        // — the two partitioned modes are mutually exclusive. Checked BEFORE the count comparison below,
-        // because a priority stream shares the `partitioned` map and could otherwise look like an
-        // idempotent same-count re-declare.
-        if self.priority_streams.contains(&id) {
-            return Err(EngineError::InvalidStreamName {
-                name: stream.to_string(),
-            });
+        if self.is_declared(&id, pc, false)? {
+            return Ok(false);
         }
-        // Idempotent re-declare: SAME P -> Ok(false); DIFFERENT P -> fail-closed (no live repartition).
-        if let Some(existing) = self.partitioned.get(&id) {
-            if existing.count() == pc {
-                return Ok(false);
-            }
-            return Err(EngineError::InvalidStreamName {
-                name: stream.to_string(),
-            });
-        }
-        // A name already resident as a SINGLE named stream cannot also be a partitioned stream (the two
-        // are disjoint namespaces): reject rather than silently shadow.
-        if self.known_named_streams.contains(&id) {
-            return Err(EngineError::InvalidStreamName {
-                name: stream.to_string(),
-            });
-        }
-        // Distinct-stream cap (#863): count partitioned streams alongside named ones (inode/fd bound).
-        if self.max_streams != 0
-            && self.known_named_streams.len() + self.partitioned.len() >= self.max_streams
-        {
-            return Err(EngineError::TooManyStreams {
-                max: self.max_streams,
-            });
-        }
+        // Distinct-stream cap (#863): count partitions alongside named streams (inode/fd bound).
+        self.check_partition_cap(pc)?;
         let root = self.partitioned_stream_root(&id)?;
         let (ps, _recoveries) =
             PartitionedStream::open(&root, self.log.clock_clone(), self.log.config(), pc)
                 .map_err(EngineError::Storage)?;
         self.partitioned.insert(id, ps);
         Ok(true)
+    }
+
+    /// Whether the stream `id` exists already with `count` partitions, or priority lanes if `is_priority`.
+    ///
+    /// # Errors
+    /// [`EngineError::StreamExists`] if it exists, but not like that.
+    fn is_declared(
+        &self,
+        id: &StreamId,
+        count: PartitionCount,
+        is_priority: bool,
+    ) -> Result<bool, EngineError> {
+        let existing = self.partitioned.get(id).map(PartitionedStream::count);
+        let has_lanes = self.priority_streams.contains(id);
+        if existing == Some(count) && has_lanes == is_priority {
+            return Ok(true);
+        }
+        if existing.is_none() && !self.known_named_streams.contains(id) {
+            return Ok(false);
+        }
+        Err(EngineError::StreamExists {
+            name: id.name().to_string(),
+            partitions: existing.map_or(1, PartitionCount::get),
+            is_priority: has_lanes,
+        })
+    }
+
+    /// How many logs the messages of `stream` are in: one for each partition, and 0 if it does not exist.
+    #[must_use]
+    pub fn logs_of(&self, stream: &str) -> u32 {
+        match self.partition_count_of(stream) {
+            Some(count) => count.get(),
+            None => self.stream_exists(stream).into(),
+        }
     }
 
     /// The partition count `P` of the partitioned stream `stream` (#693), or `None` if `stream` is not
@@ -8056,9 +8091,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// a KEY-partitioned stream, is rejected fail-closed — the two partitioned modes never overlap.
     ///
     /// # Errors
-    /// [`EngineError::InvalidStreamName`] for `levels < 2` or `> 256`, the empty/default name, a
-    /// malformed named name, a name already resident in another mode, or a re-declare with a different
-    /// level count; [`EngineError::TooManyStreams`] at the distinct-stream cap; a
+    /// [`EngineError::InvalidStreamName`] for `levels < 2` or `> 256`, the empty/default name, or a
+    /// malformed named name; [`EngineError::StreamExists`] for a name already resident in another mode or
+    /// with a different level count; [`EngineError::TooManyPartitions`] at the distinct-stream cap; a
     /// [`shared_mode_unsupported`] reject in shared-WAL mode (priority streams are per-stream-log
     /// storage); else a storage error from opening the priority stream's lane sub-logs.
     pub fn declare_priority_stream(
@@ -8101,32 +8136,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let pc = PartitionCount::new(levels).ok_or_else(|| EngineError::InvalidStreamName {
             name: stream.to_string(),
         })?;
-        // Idempotent re-declare of an EXISTING priority stream (same levels -> Ok(false)); a different
-        // level count, or a name already resident in the OTHER mode (a key-partitioned stream shares the
-        // `partitioned` map but is NOT in `priority_streams`), is a fail-closed conflict.
-        if let Some(existing) = self.partitioned.get(&id) {
-            if self.priority_streams.contains(&id) && existing.count() == pc {
-                return Ok(false);
-            }
-            return Err(EngineError::InvalidStreamName {
-                name: stream.to_string(),
-            });
+        if self.is_declared(&id, pc, true)? {
+            return Ok(false);
         }
-        // A name already resident as a SINGLE named stream cannot also be a priority stream.
-        if self.known_named_streams.contains(&id) {
-            return Err(EngineError::InvalidStreamName {
-                name: stream.to_string(),
-            });
-        }
-        // Distinct-stream cap (#863): priority streams live in `partitioned`, counted alongside named +
-        // key-partitioned streams (inode/fd bound).
-        if self.max_streams != 0
-            && self.known_named_streams.len() + self.partitioned.len() >= self.max_streams
-        {
-            return Err(EngineError::TooManyStreams {
-                max: self.max_streams,
-            });
-        }
+        // Distinct-stream cap (#863): count lanes alongside named streams (inode/fd bound).
+        self.check_partition_cap(pc)?;
         let root = self.priority_stream_root(&id)?;
         let (ps, _recoveries) =
             PartitionedStream::open(&root, self.log.clock_clone(), self.log.config(), pc)
@@ -9073,7 +9087,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// `streams/<hex(name)>/` and its independent log + recovery) and mirrored in the per-stream
     /// consumer state, exactly as the declare-on-first-produce in [`Engine::produce_in_stream`] does,
     /// so a later produce/consume reuses the same open log. Idempotent: re-declaring an open stream is
-    /// `Ok(false)`; a first declare is `Ok(true)`.
+    /// `Ok(false)`, also one with partitions or priority lanes; a first declare is `Ok(true)`.
     ///
     /// # Errors
     /// [`EngineError::InvalidStreamName`] for a malformed NAMED name (empty is the default, never a
@@ -9091,6 +9105,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(false);
         }
         let id = StreamId::named(stream)?;
+        // It exists, only not in a single log. It must not get a second one that nobody writes to.
+        if self.partitioned.contains_key(&id) {
+            return Ok(false);
+        }
         // #863: cap the DISTINCT-stream count before materializing a NEW stream (inode/dir bound).
         self.check_stream_cap(&id)?;
         // Open (or reopen) through the hot-set LRU (#565); `created` is whether this is the stream's
@@ -10124,15 +10142,35 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// (fds/RAM). An ALREADY-KNOWN stream (including one the LRU evicted) is always allowed — reopening
     /// it creates no new distinct stream. `max_streams == 0` disables the cap.
     fn check_stream_cap(&self, id: &StreamId) -> Result<(), EngineError> {
-        if self.max_streams != 0
-            && !self.known_named_streams.contains(id)
-            && self.known_named_streams.len() >= self.max_streams
-        {
+        if !self.known_named_streams.contains(id) && self.streams_left() == 0 {
             return Err(EngineError::TooManyStreams {
                 max: self.max_streams,
             });
         }
         Ok(())
+    }
+
+    /// Refuses a new stream with `count` partitions if [`EngineConfig::max_streams`] or [`MAX_PARTITIONS`]
+    /// does not allow so many logs.
+    fn check_partition_cap(&self, count: PartitionCount) -> Result<(), EngineError> {
+        let count = count.get();
+        let left = u32::try_from(self.streams_left())
+            .map_or(MAX_PARTITIONS, |left| left.min(MAX_PARTITIONS));
+        if count > left {
+            return Err(EngineError::TooManyPartitions { count, left });
+        }
+        Ok(())
+    }
+
+    /// How many more named streams [`EngineConfig::max_streams`] allows. Each partition of a stream has a log
+    /// with files of its own, so each one counts.
+    fn streams_left(&self) -> usize {
+        if self.max_streams == 0 {
+            return usize::MAX;
+        }
+        let partitions = self.partitioned.values().map(|s| s.count().get() as usize);
+        let used = self.known_named_streams.len() + partitions.sum::<usize>();
+        self.max_streams.saturating_sub(used)
     }
 
     // ===================================================================================
@@ -10460,12 +10498,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             StreamId::default_stream()
         } else {
             let id = StreamId::named(stream)?;
-            // #863: cap the DISTINCT-stream count before materializing a NEW stream (inode/dir bound).
-            self.check_stream_cap(&id)?;
-            // Declare-on-bind THROUGH the hot-set LRU (#565): the stream must have a log to receive a
-            // subject-addressed publish later, exactly as declare-on-first-produce gives the id-routed
-            // path one (idempotent; evicts the least-recently-used open stream first if over the cap).
-            self.ensure_named_stream_open(&id)?;
+            // Declare-on-bind: the stream must have a log to receive a subject-addressed publish later,
+            // exactly as declare-on-first-produce gives the id-routed path one (idempotent).
+            self.declare_stream(stream)?;
             id
         };
         // STAGE: validate + dup-check + tentative registry insert + fail-closed trie rebuild. The
@@ -29049,6 +29084,117 @@ mod tests {
         );
         // The default stream is exempt and works at the cap.
         assert_eq!(produce_to(&mut e, "", b"d"), Offset::new(0));
+    }
+
+    /// A partition costs as much as a stream, and a client says how many it wants.
+    #[test]
+    fn each_partition_counts_as_a_stream() {
+        let mut e = open(config_with_max_streams(8));
+        assert!(e.declare_partitioned_stream("orders", 3).unwrap());
+        assert!(e.declare_priority_stream("jobs", 2).unwrap());
+        assert!(e.declare_stream("plain").unwrap());
+        // Only small numbers: if the limit fails, a large one takes the machine down that runs the test.
+        for count in [3, 4, 200] {
+            for refused in [
+                e.declare_partitioned_stream("large", count),
+                e.declare_priority_stream("large", count),
+            ] {
+                let error = refused.unwrap_err();
+                let EngineError::TooManyPartitions { count: asked, left } = error else {
+                    panic!("{error}");
+                };
+                assert_eq!((asked, left), (count, 2));
+                assert_eq!(error.code(), crate::codes::ErrorCode::ERR_TOO_MANY_STREAMS);
+            }
+        }
+        assert!(!e.stream_exists("large"));
+        let dirs = |e: &Engine<InMemoryFs, ManualClock>, subdir| {
+            let fs = e.log.filesystem().subdir(subdir).unwrap();
+            fs.list_subdirs().unwrap().len()
+        };
+        assert_eq!(dirs(&e, PARTITIONED_STREAMS_SUBDIR), 1);
+        assert_eq!(dirs(&e, PRIORITY_STREAMS_SUBDIR), 1);
+        let logs = ["orders", "jobs", "plain", "large", ""].map(|stream| e.logs_of(stream));
+        assert_eq!(logs, [3, 2, 1, 0, 1]);
+
+        assert!(e.declare_partitioned_stream("small", 2).unwrap());
+        let error = e.declare_stream("one-too-many").unwrap_err();
+        assert!(matches!(error, EngineError::TooManyStreams { max: 8 }));
+        // What is there is not refused, even if the limit is lower after a restart.
+        let config = config_with_max_streams(2);
+        let mut e = Engine::open(e.into_filesystem(), ManualClock::new(), config).unwrap();
+        assert!(!e.declare_partitioned_stream("orders", 3).unwrap());
+        assert!(!e.declare_priority_stream("jobs", 2).unwrap());
+
+        // One stream has a limit even if the broker has none.
+        let mut e = open(config_with_max_streams(0));
+        let error = e.declare_partitioned_stream("large", MAX_PARTITIONS + 1);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("there is room for 4096"), "{error}");
+    }
+
+    /// Everybody who uses a stream may declare it first, and not everybody knows its partitions.
+    #[test]
+    fn a_stream_keeps_its_partitions() {
+        let mut e = open(config(10, 5));
+        e.declare_partitioned_stream("orders", 3).unwrap();
+        e.declare_priority_stream("jobs", 2).unwrap();
+        e.declare_stream("plain").unwrap();
+        for stream in ["orders", "jobs"] {
+            assert!(!e.declare_stream(stream).unwrap());
+            assert!(!e.declare_partitioned_stream(stream, 1).unwrap());
+            e.bind_subject(stream, "sub.>").unwrap();
+        }
+        assert_eq!(e.named_stream_count(), 1, "a second stream of that name");
+
+        for (stream, expected) in [
+            ("orders", "with 3 partitions"),
+            ("jobs", "with 2 priority lanes"),
+            ("plain", "without partitions"),
+        ] {
+            for error in [
+                e.declare_partitioned_stream(stream, 4),
+                e.declare_priority_stream(stream, 3),
+            ] {
+                let expected = format!("stream {stream:?} exists already, {expected}");
+                assert_eq!(error.unwrap_err().to_string(), expected);
+            }
+        }
+    }
+
+    /// If a crash interrupts the creation of a stream, it must not have fewer partitions from then on: the
+    /// declaration with the right number would be refused forever.
+    #[test]
+    fn an_interrupted_creation_does_not_change_the_number_of_partitions() {
+        for (subdir, is_priority) in [
+            (PARTITIONED_STREAMS_SUBDIR, false),
+            (PRIORITY_STREAMS_SUBDIR, true),
+        ] {
+            let fs = InMemoryFs::new();
+            let last = fs.subdir(subdir).unwrap();
+            let last = last.subdir(&stream_subdir_name("orders")).unwrap();
+            let last = last.subdir("p-00000003").unwrap();
+            drop(Log::open(last, ManualClock::new(), LogConfig::default()).unwrap());
+
+            let mut opened = None;
+            let events = logged(|| {
+                opened = Some(Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap());
+            });
+            let is_missing = |event: &&String| event.contains("a partition is missing");
+            let missing: Vec<&String> = events.iter().filter(is_missing).collect();
+            assert_eq!(missing.len(), 3, "{events:?}");
+            assert!(missing[0].contains("\"partition\":0}"), "{missing:?}");
+
+            let mut e = opened.unwrap();
+            assert_eq!(e.partition_count_of("orders").unwrap().get(), 4);
+            assert_eq!(e.is_priority_stream("orders"), is_priority);
+            let is_new = if is_priority {
+                e.declare_priority_stream("orders", 4)
+            } else {
+                e.declare_partitioned_stream("orders", 4)
+            };
+            assert!(!is_new.unwrap());
+        }
     }
 
     #[test]
