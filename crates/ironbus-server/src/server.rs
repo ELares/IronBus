@@ -14,10 +14,12 @@
 use crate::actor::{EngineAccess, EngineHandle};
 use crate::auth::AuthConfig;
 use crate::connz::ConnectionMetrics;
+use crate::obs::Throttle;
 use crate::session::Session;
 use ironbus_core::clock::Clock;
 use ironbus_core::keyshared::MemberId;
 use ironbus_storage::fs::Filesystem;
+use ironbus_storage::io::is_too_many_files;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -498,6 +500,7 @@ where
     // It only needs to be unique among the live connections; wraparound after 2^64 connections is
     // unreachable in any real deployment.
     let next_member = Arc::new(AtomicU64::new(0));
+    let mut throttle = Throttle::default();
     while !shutdown.load(Ordering::Acquire) {
         // Tick the liveness beacon at the TOP of every iteration, before the (possibly blocking)
         // accept. A connection accepted, a connection refused at the cap, AND the idle would-block
@@ -640,8 +643,15 @@ where
             // tear down the whole listener: back off briefly and keep serving. Record it as a connz
             // REFUSAL (#572) — the connection never became a live handler, so it is a refused
             // connection, the same disposition as a cap refusal.
-            Err(_) => {
-                connz.record_refused();
+            Err(error) => {
+                // If no file is free, the connection stays in the queue until there is one. Only macOS closes it.
+                let waits = is_too_many_files(&error) && !cfg!(target_vendor = "apple");
+                if !waits {
+                    connz.record_refused();
+                }
+                if let Some(held_back) = throttle.admit(clock.now_monotonic_nanos()) {
+                    tracing::warn!(%error, held_back, "cannot accept a connection");
+                }
                 std::thread::sleep(ACCEPT_POLL);
             }
         }

@@ -89,6 +89,7 @@ fn plane_reader_cache_cap() -> usize {
     DEFAULT_PLANE_READER_CACHE_CAP
 }
 use crate::naming::segment_file_name;
+use crate::open_segments::Permit;
 use crate::segment::{OwnedRecord, RawByteRun, SegmentReader, StorageError};
 use ironbus_core::types::Offset;
 
@@ -105,12 +106,16 @@ use ironbus_core::types::Offset;
 /// lock-free). A read past the cap opens UNCACHED — per-read, exactly as before #808 — so a cold full
 /// backfill within one generation can never hold one fd per sealed segment at once (the EMFILE exposure).
 /// The cap is a SOFT bound: concurrent openers may exceed it by at most the number of racing threads.
+/// The same goes for a read if all logs together keep too many segments open ([`crate::open_segments`]).
 struct SlotReaders<F: Filesystem> {
-    slots: Vec<OnceLock<Arc<SegmentReader<F::File>>>>,
+    slots: Vec<OnceLock<KeptReader<F::File>>>,
     /// The number of slots actually opened-and-cached so far this generation (the resident-fd bound).
     opened: AtomicUsize,
     cap: usize,
 }
+
+/// A reader that stays open, and the permission for that.
+type KeptReader<File> = (Arc<SegmentReader<File>>, Permit);
 
 impl<F: Filesystem> SlotReaders<F> {
     /// A fresh, all-empty cache sized to `len` sealed segments (one `OnceLock` per slot), bounded to
@@ -321,7 +326,7 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
         i: usize,
         slot: &SealedSegment,
     ) -> Result<Arc<SegmentReader<F::File>>, StorageError> {
-        if let Some(reader) = self.readers.slots[i].get() {
+        if let Some((reader, _)) = self.readers.slots[i].get() {
             return Ok(Arc::clone(reader));
         }
         let opened = Arc::new(SegmentReader::open(
@@ -332,12 +337,16 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
         // fd per sealed segment. `opened < cap` is a soft check (concurrent openers may exceed it by the
         // number of racing threads, never unboundedly).
         if self.readers.opened.load(Ordering::Relaxed) < self.readers.cap {
-            // `set` fails if another thread won the race for this slot; count ONLY a winning set so
-            // `opened` tracks distinct cached slots. Either way the slot is now initialized.
-            if self.readers.slots[i].set(Arc::clone(&opened)).is_ok() {
-                self.readers.opened.fetch_add(1, Ordering::Relaxed);
+            if let Some(permit) = Permit::take() {
+                // `set` fails if another thread won the race for this slot; count ONLY a winning set so
+                // `opened` tracks distinct cached slots. Either way the slot is now initialized.
+                let kept = (Arc::clone(&opened), permit);
+                if self.readers.slots[i].set(kept).is_ok() {
+                    self.readers.opened.fetch_add(1, Ordering::Relaxed);
+                }
+                let kept = self.readers.slots[i].get();
+                return Ok(kept.map_or(opened, |(reader, _)| Arc::clone(reader)));
             }
-            return Ok(self.readers.slots[i].get().map_or(opened, Arc::clone));
         }
         Ok(opened)
     }

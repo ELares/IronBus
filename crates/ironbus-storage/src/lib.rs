@@ -41,6 +41,7 @@ pub mod log;
 pub mod loss;
 pub mod naming;
 pub mod offline;
+pub mod open_segments;
 /// A [`PartitionedStream`](partitioned::PartitionedStream): ONE stream optionally subdivided into `P`
 /// independent sub-logs (partitions) — the parallel-consume scaling lever (#591, V2-M2 M2-I11).
 /// `P = 1` (the default) is the stream's single log at its root (byte-identical to a non-partitioned

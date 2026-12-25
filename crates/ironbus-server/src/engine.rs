@@ -4917,8 +4917,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 // Move the at-rest context into the per-stream open (its only consumer): the shared-WAL
                 // branch above never uses it, and encryption + shared-WAL was already refused, so this
                 // branch owns it outright.
-                let (log, streams, recoveries) =
-                    Self::open_log_and_streams(fs, clock, config.log, at_rest, &mut unavailable)?;
+                let (log, streams, recoveries) = Self::open_log_and_streams(
+                    fs,
+                    clock,
+                    config.log,
+                    at_rest,
+                    config.max_open_streams,
+                    &mut unavailable,
+                )?;
                 (log, streams, None, recoveries, None)
             };
 
@@ -5231,20 +5237,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // touches a stream. This survives a hot-set LRU eviction (which drops the open `Log`), so an
         // evicted-then-consumed stream is recognized as KNOWN (reopened), never UNKNOWN (rejected).
         //
-        // #811 C7: this is seeded from `streams.stream_ids()`, i.e. exactly the named streams THIS
-        // append shard recovered (its `shard_of` subset). At K = 1 that subset is the WHOLE named set,
-        // so this is byte-for-byte today; at K > 1 each shard's set is its own subset and the union
-        // across shards is the full existence set (the cross-shard existence sum the front assembles
-        // is the owner-gated C6 concern, not done here).
-        let known_named_streams: std::collections::BTreeSet<StreamId> = match shared_known {
-            // Shared mode (#597): existence is the wal-scanned ∪ metadata-dir union recovered above
-            // (a shared stream has no per-stream log for `stream_ids` to report).
-            Some(known) => known
-                .into_iter()
-                .filter(|id| !unavailable.contains_key(id.name()))
-                .collect(),
-            None => streams.stream_ids().into_iter().collect(),
-        };
+        // #811 C7: these are exactly the named streams THIS append shard recovered (its `shard_of` subset),
+        // whether they are open or not. At K = 1 that subset is the WHOLE named set; at K > 1 each shard's
+        // set is its own subset and the union across shards is the full existence set (the cross-shard
+        // existence sum the front assembles is the owner-gated C6 concern, not done here).
+        //
+        // Shared mode (#597): existence is the wal-scanned and metadata-dir union recovered above
+        // (a shared stream has no log of its own).
+        let mut known_named_streams =
+            shared_known.unwrap_or_else(|| stream_recoveries.into_keys().collect());
+        known_named_streams.retain(|id| !unavailable.contains_key(id.name()));
         // Recover the durable subject->stream BINDING TABLE (#1106) — deliberately AFTER every
         // stream substrate above (per-stream logs, shared WAL, partitioned streams) has recovered,
         // so routing state never precedes the streams it routes to. The snapshot is LOAD-BEARING
@@ -5494,14 +5496,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // recovery degrades to at-least-once for that producer rather than returning a phantom offset).
         engine.seed_producer_seq_from_recovered(recovered_seq.as_deref(), flushed, opened_at);
 
-        // ENFORCE the hot-set LRU open cap at boot (#565): recovery above opened EVERY on-disk named
-        // stream, which may exceed `max_open_streams`. Evict the least-recently-used ones down to the
-        // cap so the resident-fd invariant (`open named streams <= max_open_streams`) holds immediately
-        // after open, not only once runtime traffic drives an eviction. Each victim's state was just
-        // recovered from disk and is already durable, so eviction here just re-checkpoints (a no-op when
-        // unchanged) and releases the fd + buffers; the stream reopens from disk on its next access.
-        engine.evict_open_streams_down_to_cap()?;
-
         Ok(engine)
     }
 
@@ -5510,7 +5504,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Each named stream under `streams/` is recovered independently. A data dir with no `streams/` subtree
     /// never materializes it.
     ///
-    /// A named stream whose own files are damaged goes to `unavailable`.
+    /// A named stream whose own files are damaged goes to `unavailable`. At most `max_open` streams stay open
+    /// ([`EngineConfig::max_open_streams`]).
     ///
     /// # Errors
     /// Propagates a storage error from either open (including the fail-closed layout-version check).
@@ -5519,6 +5514,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         clock: C,
         config: LogConfig,
         at_rest: AtRestCrypto,
+        max_open: usize,
         unavailable: &mut UnavailableStreams,
     ) -> Result<LogAndStreams<F, C>, EngineError>
     where
@@ -5544,8 +5540,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // shards skip the root log + the global producer-seq/counters/bindings/txn checkpoints so the
         // coordinator opens them ONCE) is C6/C8 and is NOT done here.
         let ((streams, stream_recoveries), damaged) =
-            StreamSet::open_named(&fs_for_streams, clock, config, at_rest, |_name| true)
-                .map_err(EngineError::Storage)?;
+            StreamSet::open_named(&fs_for_streams, clock, config, at_rest, max_open, |_| true)?;
         for (id, e) in damaged {
             without_damaged(&id, Err::<(), _>(e.into()), unavailable)?;
         }
@@ -10442,28 +10437,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         while self.streams.open_named_count() >= self.max_open_streams {
             let Some(victim) = self.streams.lru_victim() else {
                 break; // no named stream open to evict (only possible when the cap is 0-ish)
-            };
-            self.evict_named_stream(&victim)?;
-        }
-        Ok(())
-    }
-
-    /// Evicts least-recently-used open named streams until the open count is AT OR BELOW
-    /// `max_open_streams` (#565): the boot-time enforcement, called once after open (recovery opens
-    /// every on-disk named stream, which may exceed the cap). A no-op when the cap is unlimited or the
-    /// recovered open set already fits.
-    ///
-    /// # Errors
-    /// Propagates a storage error from flushing an evicted stream's durable state or closing its log.
-    fn evict_open_streams_down_to_cap(&mut self) -> Result<(), EngineError> {
-        // SHARED-WAL mode (#597): no per-stream fds exist, so the boot-time cap enforcement is
-        // inert exactly like the runtime LRU (`evict_to_open_cap`).
-        if self.shared_wal.is_some() || self.max_open_streams == 0 {
-            return Ok(());
-        }
-        while self.streams.open_named_count() > self.max_open_streams {
-            let Some(victim) = self.streams.lru_victim() else {
-                break;
             };
             self.evict_named_stream(&victim)?;
         }
@@ -17405,6 +17378,7 @@ mod tests {
                     ManualClock::new(),
                     cfg,
                     AtRestCrypto::default(),
+                    0,
                     |name| shard_of(name, k) == idx,
                 )
                 .unwrap();
@@ -31210,12 +31184,10 @@ mod tests {
         );
     }
 
-    /// Boot-time enforcement: recovery opens EVERY on-disk named stream, so if that exceeds
-    /// `max_open_streams` the engine evicts the least-recently-used ones down to the cap at open — the
-    /// resident-fd invariant holds immediately after a restart, not only once runtime traffic drives an
-    /// eviction. The evicted streams still EXIST and reopen (recovering their data) on demand.
+    /// Recovery looks at EVERY named stream, but only `max_open_streams` of them stay open. The others still EXIST
+    /// and are opened again on demand.
     #[test]
-    fn boot_evicts_recovered_streams_down_to_the_open_cap() {
+    fn boot_keeps_no_more_streams_open_than_the_cap_allows() {
         let fs = InMemoryFs::new();
         {
             // Create three named streams with no open cap (all resident), each with its own record.
@@ -31226,7 +31198,7 @@ mod tests {
             assert_eq!(e.named_stream_count(), 3);
             e.checkpoint_all_groups().unwrap();
         }
-        // Reopen with an open cap of 1: recovery opens all three, then boot-eviction closes two.
+        // Reopen with an open cap of 1.
         let mut e2 = Engine::open(
             fs,
             ManualClock::new(),
@@ -31239,11 +31211,11 @@ mod tests {
         assert_eq!(
             e2.named_stream_count(),
             1,
-            "boot evicted the recovered streams down to the open cap"
+            "boot closed the others after their recovery"
         );
         // All three still EXIST and reopen on demand with their durable data intact.
         for (s, p) in [("a", &b"a0"[..]), ("b", b"b0"), ("c", b"c0")] {
-            assert!(e2.stream_exists(s), "{s} still exists after boot eviction");
+            assert!(e2.stream_exists(s), "{s} still exists after boot");
             let d = message(e2.poll_in_stream(s, "g", 0).unwrap());
             assert_eq!(
                 d.record.payload.as_ref(),
@@ -31447,8 +31419,8 @@ mod tests {
     /// #565 REGRESSION: an evicted poison whose durable attempt count sits in `carried`
     /// (RECOVERED-but-not-yet-re-polled) must NOT have that count clobbered to zero by the eviction.
     /// The eviction persists leases UNION carried, so on reopen the poison resumes at its true attempt
-    /// number and dead-letters at exactly `MaxDeliver` TOTAL. Exercises the BOOT-evict path (restart with
-    /// `max_open_streams` below the on-disk stream count). Before the fix, `evict_named_stream` wrote the
+    /// number and dead-letters at exactly `MaxDeliver` TOTAL. Here the stream is opened after a restart, and
+    /// evicted before anybody polls it. Before the fix, `evict_named_stream` wrote the
     /// live-leases-only snapshot — EMPTY for a recovered-not-repolled stream — overwriting
     /// `attempts.ckpt` to zero, so the poison reset to attempt 1 and escaped its `MaxDeliver` cap.
     #[test]
@@ -31487,9 +31459,9 @@ mod tests {
             drop(e);
         }
 
-        // RESTART with the open cap at 1: boot recovery opens BOTH a and b (loading a's count 3 into
-        // `carried`, `leases` EMPTY), then boot eviction evicts the LRU (`a`, the lowest-keyed) BEFORE it
-        // is ever re-polled — the exact recovered-not-repolled state the clobber bug corrupts.
+        // RESTART with the open cap at 1. Declaring `a` opens it (loading its count 3 into `carried`, `leases`
+        // EMPTY), and declaring `b` evicts it BEFORE it is ever re-polled: the exact recovered-not-repolled
+        // state the clobber bug corrupts.
         let clock2 = std::sync::Arc::new(ManualClock::new());
         let mut e = Engine::open(
             probe.clone(),
@@ -31500,9 +31472,12 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(!e.declare_stream("a").unwrap());
+        assert!(e.is_named_stream_resident("a"));
+        assert!(!e.declare_stream("b").unwrap());
         assert!(
             !e.is_named_stream_resident("a"),
-            "a was evicted at boot in the recovered-not-repolled state"
+            "a was evicted in the recovered-not-repolled state"
         );
         assert_eq!(e.named_stream_count(), 1);
 

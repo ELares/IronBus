@@ -42,6 +42,8 @@ use std::time::{Duration, Instant};
 /// Returns [`CliError::Unreachable`] if the broker cannot be reached, [`CliError::Internal`] for a
 /// run failure or a cleanup failure (the cleanup failure maps to exit 70).
 pub fn execute(cfg: &BenchConfig) -> Result<BenchReport, CliError> {
+    // Each connection takes a file, or two if the broker is in this process as well.
+    crate::open_files::raise_limit();
     match &cfg.live_addr {
         // LIVE mode: the operator acknowledged it; we never spawn or delete anything.
         Some(addr) => drive_load(cfg, addr),

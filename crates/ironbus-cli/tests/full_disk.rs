@@ -4,7 +4,7 @@
 
 mod broker;
 
-use broker::{message, Broker};
+use broker::{message, random, Broker};
 use ironbus_client::{Client, ClientConfig, ClientError, ServerErrorCode};
 use ironbus_storage::io::DiskSpace;
 use std::fs::File;
@@ -12,18 +12,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-
-/// 96 kB that no compression makes smaller, neither in the broker nor in the file system.
-fn random(number: u64) -> Vec<u8> {
-    let mut state = number.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    let words = std::iter::repeat_with(|| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state.to_le_bytes()
-    });
-    words.take(12_000).flatten().collect()
-}
 
 /// `stream` is "" for the default stream, which has a group commit.
 fn connect(broker: &Broker, stream: &str, group: &str) -> Client {

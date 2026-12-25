@@ -109,6 +109,10 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 
+# How many files the broker can have open. Each connection, stream and partition takes one ("Open files" in
+# docs/CONFIG.md). systemd before version 240 allows only 4096.
+LimitNOFILE=524288
+
 # The data dir is the only writable surface the broker needs; harden the rest. The sandbox applies
 # to the ExecStart broker process; the `+`-prefixed helper lines above are exempt by design (#420,
 # see the header comment).
