@@ -234,6 +234,7 @@ mod tests {
             retention_requested: false,
             max_total_bytes: max_total,
             disk_full_policy_drop_oldest: false,
+            compact: false,
             enforce_durability_gate: false,
         }
     }

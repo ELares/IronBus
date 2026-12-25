@@ -45,6 +45,8 @@ pub struct LogConfig {
     /// and a new one started before the first append that would begin at or beyond this size,
     /// so a segment may exceed it by at most the last record. An empty segment is never
     /// rolled, so a record larger than the cap still gets written (to its own segment).
+    /// If the log has a size limit ([`LogConfig::max_total_bytes`]), a segment takes no more
+    /// than about a quarter of that.
     ///
     /// Prefer [`LogConfig::new`], which rejects a cap below
     /// [`LogConfig::MIN_MAX_SEGMENT_BYTES`]. Setting this field directly to `0` or any value
@@ -76,7 +78,8 @@ pub struct LogConfig {
     /// `0` means UNLIMITED (the cap is off), which is the default and preserves the historical
     /// spill-by-default behavior: an operator opts in to the cap. The rejection is non-fatal
     /// and does not freeze the writer (see [`StorageError::AtCapacity`]); once retention frees
-    /// space (#13), a later produce succeeds.
+    /// space (#13), a later produce succeeds. Retention can only delete finished segments, so
+    /// [`Log::housekeep`] makes sure that a full log does not consist of the active one alone.
     pub max_total_bytes: u64,
 
     /// Total byte budget for the forensic QUARANTINE store (#134): the capped, copy-not-move
@@ -227,6 +230,15 @@ impl LogConfig {
             damaged_segments: DamagedSegments::default(),
             cut_at_damage: false,
         })
+    }
+
+    /// The size at which the active segment is finished: `max_segment_bytes`, or a quarter of
+    /// `max_total_bytes` if that is less. Smaller ones than 4 KiB would be mostly overhead.
+    fn roll_bytes(&self) -> u64 {
+        match self.max_total_bytes {
+            0 => self.max_segment_bytes,
+            limit => self.max_segment_bytes.min((limit / 4).max(4096)),
+        }
     }
 
     /// Sets the forensic quarantine byte budget ([`LogConfig::max_quarantine_bytes`]) and returns
@@ -1181,6 +1193,18 @@ pub struct Log<F: Filesystem, C: Clock> {
     leftovers: Leftovers,
     /// When [`Log::housekeep`] goes on after a failure, on the monotonic clock.
     housekeeping_resumes_at: u64,
+    /// The last search of [`Log::maybe_compact`], if it found nothing.
+    fruitless_search: Option<CompactionSearch>,
+}
+
+/// What determines whether a search for segments that are worth compacting finds any.
+#[derive(Debug, PartialEq, Eq)]
+struct CompactionSearch {
+    config: crate::compaction::CompactionConfig,
+    /// The segments that were read. They never change.
+    ids: Vec<u64>,
+    /// Counts up when tombstones may have expired since.
+    period: u64,
 }
 
 /// A deferred active-segment creation: a [`Log::roll`] sealed the old segment but a transient fault
@@ -1690,6 +1714,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     cold_config: ColdStorageConfig::default(),
                     leftovers: Leftovers::default(),
                     housekeeping_resumes_at: 0,
+                    fruitless_search: None,
                 };
                 log.start_segment(FIRST_SEGMENT_ID, Seq::new(0), Offset::ZERO)?;
                 log
@@ -2351,6 +2376,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_config: ColdStorageConfig::default(),
             leftovers: Leftovers::default(),
             housekeeping_resumes_at: 0,
+            fruitless_search: None,
         };
 
         log.settle_losses(&flawed, Some(&scan), durable_bytes)?;
@@ -2955,6 +2981,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_config: ColdStorageConfig::default(),
             leftovers,
             housekeeping_resumes_at: 0,
+            fruitless_search: None,
         };
 
         // #836: record the covered survivor loss of any COMMITTED-but-corrupt compacted segment the
@@ -3052,7 +3079,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// records in between.
     fn make_durable(&self, writer: &mut SegmentWriter<F::File>) -> Result<(), StorageError> {
         writer.sync()?;
-        // Preallocate the new active segment to the full roll size BEFORE the first append: the
+        // Preallocate the new active segment to its full size BEFORE the first append: the
         // production backend reserves the blocks AND advances the LOGICAL length to the roll size
         // (`docs/PREALLOCATION.md`), so every steady-state append lands inside both the reserved
         // space and the logical size and the per-commit fdatasync carries no i_size update (the
@@ -3069,7 +3096,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // it falls back to grow-on-append and surfaces at the append/sync as it does today (the
         // doc's ENOSPC-to-`AtCapacity` routing is a forward refinement, not required for
         // correctness).
-        let _ = writer.preallocate(self.config.max_segment_bytes);
+        let _ = writer.preallocate(self.config.roll_bytes());
         self.fs.sync_dir()?;
         Ok(())
     }
@@ -3364,10 +3391,22 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// writer has no active segment, so its active term is zero.
     #[must_use]
     pub fn durable_record_bytes(&self) -> u64 {
-        let active_record_bytes = self.active.as_ref().map_or(0, |w| {
+        self.sealed_record_bytes
+            .saturating_add(self.active_record_bytes())
+    }
+
+    fn active_record_bytes(&self) -> u64 {
+        self.active.as_ref().map_or(0, |w| {
             w.write_pos().saturating_sub(SEGMENT_HEADER_LEN as u64)
-        });
-        self.sealed_record_bytes.saturating_add(active_record_bytes)
+        })
+    }
+
+    /// Whether the log has reached its size limit ([`LogConfig::max_total_bytes`]). It takes no more messages
+    /// then until some are deleted.
+    #[must_use]
+    pub fn is_at_capacity(&self) -> bool {
+        let limit = self.config.max_total_bytes;
+        limit != 0 && self.durable_record_bytes() >= limit
     }
 
     /// The log's total durable RECORD COUNT across every segment (sealed predecessors and the
@@ -3413,9 +3452,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///
     /// What this estimate DELIBERATELY excludes, because both are backend- and config-dependent
     /// (an honest single number cannot fold them in):
-    /// - DISK PREALLOCATION: a disk-backed broker preallocates the active segment to
-    ///   `max_segment_bytes` (default 64 MiB), so its true disk footprint is up to one
-    ///   `max_segment_bytes` higher than this estimate; the in-memory backend reserves nothing.
+    /// - DISK PREALLOCATION: a disk-backed broker preallocates the active segment to its full size
+    ///   (`max_segment_bytes`, default 64 MiB, or a quarter of `max_total_bytes` if that is less), so
+    ///   its true disk footprint is up to that much higher than this estimate; the in-memory backend
+    ///   reserves nothing.
     /// - the in-memory backend's IMAGE multiplier (the historical 2x copy, being reduced to 1x in
     ///   #492), and the per-segment index cache.
     ///
@@ -3701,8 +3741,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.roll()
     }
 
-    /// Whether the active segment is at or over the soft size cap (`max_segment_bytes`) AND non-empty —
-    /// i.e. the next normal [`append`](Log::append) would roll it first. A caller using
+    /// Whether the active segment is non-empty and has reached the size at which the next normal
+    /// [`append`](Log::append) would roll it first. A caller using
     /// [`append_without_roll`](Log::append_without_roll) consults this to decide when to place a sealing
     /// trailer record + [`seal_active_segment`](Log::seal_active_segment) (#906).
     ///
@@ -3716,7 +3756,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return Ok(false);
         }
         let active = self.active()?;
-        Ok(active.write_pos() >= self.config.max_segment_bytes && active.record_count() > 0)
+        Ok(active.write_pos() >= self.config.roll_bytes() && active.record_count() > 0)
     }
 
     /// Write ONE record into the active segment, either RE-ENCODING it through the codec or copying
@@ -3825,18 +3865,14 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // Hard durable-log byte cap (the drop-new shed): when the log is at or over the cap,
         // reject the produce and write nothing, advancing no offset or sequence. The check is
         // at-or-over BEFORE the append (like the segment cap), so the log overshoots by at most
-        // the last record. A record on an EMPTY log (no durable record bytes yet) is always
-        // written, so an oversized first record is not wedged out. This is non-fatal: the
-        // writer stays live, so a later produce succeeds once retention (#13) frees space.
-        let cap = self.config.max_total_bytes;
-        if cap != 0 {
-            let total = self.durable_record_bytes();
-            if total >= cap && total > 0 {
-                return Err(StorageError::AtCapacity {
-                    durable_bytes: total,
-                    cap,
-                });
-            }
+        // the last record. A record on an EMPTY log is always written, so an oversized first record
+        // is not wedged out. This is non-fatal: the writer stays live, so a later produce succeeds
+        // once retention (#13) frees space.
+        if self.is_at_capacity() {
+            return Err(StorageError::AtCapacity {
+                durable_bytes: self.durable_record_bytes(),
+                cap: self.config.max_total_bytes,
+            });
         }
 
         // OPT-IN daily PHYSICAL write budget (#118), the flash-wear governor: when today's physical
@@ -3874,9 +3910,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // false ONLY on the `append_without_roll` path (#906), where the caller manages segment
         // boundaries explicitly so a marker and the records it covers cannot seal apart.
         let active = self.active()?;
-        if allow_roll
-            && active.write_pos() >= self.config.max_segment_bytes
-            && active.record_count() > 0
+        if allow_roll && active.write_pos() >= self.config.roll_bytes() && active.record_count() > 0
         {
             self.roll()?;
         }
@@ -5709,6 +5743,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///
     /// The messages are safe on disk whether or not this succeeds. So a failure is part of the result and
     /// not an error, and until some time has passed after it, further calls do nothing.
+    ///
+    /// A log at its size limit gets no more commits, so it needs a call before a message is refused. It makes
+    /// room as soon as what is in the way may be deleted.
     pub fn housekeep(
         &mut self,
         bounds: RetentionBounds,
@@ -5720,7 +5757,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return done;
         }
         let result = self
-            .finish_deletions()
+            .finish_large_segment()
+            .and_then(|()| self.finish_deletions())
             .and_then(|()| self.reap_into(&mut done.reaped, bounds, protect_below_offset))
             .map_err(|e| (HousekeepingStep::Retention, e))
             .and_then(|()| match self.maybe_compact(compaction) {
@@ -5732,6 +5770,21 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         }
         done.failed = result.err();
         done
+    }
+
+    /// Finishes the active segment if the log is at its size limit and much of that is in this segment, so
+    /// that it can be deleted, too. Without all finished segments, less than a quarter of the limit is in use.
+    ///
+    /// The segment can be that large if there was no limit or a higher one when it was started, or if a
+    /// message is.
+    pub(crate) fn finish_large_segment(&mut self) -> Result<(), StorageError> {
+        if self.is_at_capacity() {
+            self.ensure_writable()?;
+            if self.active_record_bytes() > self.config.max_total_bytes / 4 {
+                self.roll()?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether [`Log::housekeep`] would do anything now: the log can still be written to, and the last failure
@@ -6107,10 +6160,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.finish_deletions()?;
         // Feed the trigger the resident sealed-segment metadata (#824) so discovery reads the record
         // counts already in RAM instead of re-scanning + CRC-validating every sealed segment on each
-        // produce commit. The active slot is included but skipped by `select_dirty_run`'s
+        // produce commit. The active slot is included but skipped by `next_run`'s
         // `id >= active_id` guard (its count is only meaningful once sealed anyway).
         // #643: an OFFLOADED (REMOTE) segment's bytes are not on local disk, so it can never be a
-        // compaction source. Excluding it here keeps `select_dirty_run`'s candidate run to the local
+        // compaction source. Excluding it here keeps `next_run`'s candidate run to the local
         // segments (the offloaded set is always the oldest contiguous prefix, so the remaining local
         // segments still abut), and it upholds the "a segment is either offloaded or compacted, never
         // concurrently" invariant.
@@ -6128,16 +6181,20 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 is_compacted: slot.compacted_covered.is_some(),
             })
             .collect();
-        let Some(source_ids) = crate::compaction::select_dirty_run(
-            &self.fs,
-            &self.clock,
-            config,
-            self.active_id,
-            &sealed,
-        )?
-        else {
-            return Ok(crate::compaction::CompactionOutcome::default());
+        let source_ids = crate::compaction::next_run(config, self.active_id, &sealed);
+        // Reading the segments again would give the same result, except that tombstones expire.
+        let search = CompactionSearch {
+            config: *config,
+            ids: source_ids.clone(),
+            period: self.clock.now_unix_millis() / config.tombstone_ttl_ms.max(60_000),
         };
+        if source_ids.is_empty() || self.fruitless_search.as_ref() == Some(&search) {
+            return Ok(crate::compaction::CompactionOutcome::default());
+        }
+        if !crate::compaction::is_worth_it(&self.fs, &self.clock, config, &source_ids)? {
+            self.fruitless_search = Some(search);
+            return Ok(crate::compaction::CompactionOutcome::default());
+        }
         // The fresh compacted id is strictly greater than ANY id ever used (ADR 0002): a compacted
         // segment carries a HIGH id but a LOW covered range. The active roll uses the SAME allocator,
         // so the active segment never collides with a compacted id.
@@ -6243,7 +6300,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return false;
         }
         let oldest = self.segments[0];
-        let over_bytes = bounds.max_bytes != 0 && self.durable_record_bytes() > bounds.max_bytes;
+        let bytes = self.durable_record_bytes();
+        // At its size limit the log needs room, so as much as the bound allows is too much there.
+        let over_bytes = bounds.max_bytes != 0
+            && (bytes > bounds.max_bytes || (bytes == bounds.max_bytes && self.is_at_capacity()));
         let over_count =
             bounds.max_messages != 0 && self.durable_record_count() > bounds.max_messages;
         // Aged out iff the segment's NEWEST record is older than the bound. The sum on the left avoids the

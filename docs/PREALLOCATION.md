@@ -78,7 +78,8 @@ engine knowing. v1 satisfies it with `pread`/`ReadFile`-positioned IO on every t
 Preallocation is **default ON**. When a new active segment is created (`Log::open` for the
 first segment, `Log::start_segment` on every roll), the file is preallocated to the
 configured roll size (`LogConfig::max_segment_bytes`, default 64 MiB; 8 MiB at the edge
-size) BEFORE the first record is appended, and after the header of the segment is on the
+size; or a quarter of `LogConfig::max_total_bytes` if that is less) BEFORE the first record is
+appended, and after the header of the segment is on the
 disk: a crash in between must not leave a file full of zeros, which nobody could tell from a
 segment that was wiped. The production preallocation does two things in
 one call: the *physical blocks* backing the roll size are reserved up front (one call, not

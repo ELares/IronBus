@@ -4727,6 +4727,11 @@ fn storage_mode_mismatch(message: String) -> EngineError {
     )))
 }
 
+/// Whether a log has refused a message because it is at its size limit.
+fn is_refused_as_full<T>(appended: &Result<T, StorageError>) -> bool {
+    matches!(appended, Err(e) if e.is_at_capacity())
+}
+
 /// A typed shared-WAL-mode UNSUPPORTED-feature refusal (#597 wiring): the fail-closed reject for a
 /// feature whose contract cannot hold in shared mode (a stored per-record subject and per-subject
 /// filtering — the subject and the stream tag are mutually exclusive frame fields; the Tier-S
@@ -7183,10 +7188,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // dirties the StreamSet's `""` slot (the default stream lives on `self.log`), the default
         // stream's durability is entirely unaffected. An empty `subject` is byte-for-byte the
         // historical subject-less named append.
-        let offset = self
-            .streams
-            .append_to_with_subject(&id, message, subject)
-            .map_err(|e| self.append_failed(stream, e))?;
+        let mut appended = self.streams.append_to_with_subject(&id, message, subject);
+        if is_refused_as_full(&appended) {
+            self.reap_named_for_retention(&id);
+            appended = self.streams.append_to_with_subject(&id, message, subject);
+        }
+        let offset = appended.map_err(|e| self.append_failed(stream, e))?;
         // Per-stream PRODUCE throughput (#571): one record produced to THIS named stream, keyed by its
         // name (bounded + overflow-folded so an unbounded stream cardinality cannot OOM the node). The
         // default stream is counted in `append_no_sync` under the empty label; a named produce never
@@ -7256,16 +7263,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // (an index slot + its metadata dir — no fd, no per-stream log; the density point).
         self.check_stream_cap(id)?;
         self.ensure_named_stream_open(id)?;
-        let position = {
-            let Some(wal) = self.shared_wal.as_mut() else {
-                // Unreachable: the caller routed here because `shared_wal` is `Some`.
-                return Err(shared_mode_unsupported(
-                    "a shared produce without a shared WAL",
-                ));
-            };
-            wal.append_to(id, message)
+        let mut appended = self.append_to_shared_wal(id, message);
+        if is_refused_as_full(&appended) {
+            self.shared_reap_for_retention();
+            appended = self.append_to_shared_wal(id, message);
         }
-        .map_err(|e| self.append_failed(id.name(), e))?;
+        let position = appended.map_err(|e| self.append_failed(id.name(), e))?;
         // Per-stream PRODUCE throughput (#571), keyed by the stream name exactly as the per-stream
         // mode counts it (bounded + overflow-folded).
         self.registry.record_stream_produced(id.name().as_bytes());
@@ -7286,6 +7289,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // per-stream produce reaps after its commit tick. A no-op unless retention is configured.
         self.shared_reap_for_retention();
         Ok(Offset::new(position))
+    }
+
+    fn append_to_shared_wal(
+        &mut self,
+        id: &StreamId,
+        message: &Append<'_>,
+    ) -> Result<u64, StorageError> {
+        match self.shared_wal.as_mut() {
+            Some(wal) => wal.append_to(id, message),
+            None => Err(StorageError::Io(std::io::Error::other(
+                "the shared WAL is not open",
+            ))),
+        }
     }
 
     /// The GLOBAL retention reap of the shared WAL (#597 wiring, the documented REDUCED #566
@@ -7580,17 +7596,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if self.log.is_at_rest_encrypted() {
             return Err(EngineError::EncryptedPartitionedStreamUnsupported);
         }
-        // Route + append to the key's partition (short mutable borrow of the storage map).
-        let appended = {
-            let ps = self
-                .partitioned
-                .get_mut(id)
-                .ok_or_else(|| EngineError::UnknownStream {
-                    name: id.name().to_string(),
-                })?;
-            ps.append(message)
+        let unknown = || EngineError::UnknownStream {
+            name: id.name().to_string(),
         };
-        let (idx, offset) = appended.map_err(|e| self.append_failed(id.name(), e))?;
+        let ps = self.partitioned.get_mut(id).ok_or_else(unknown)?;
+        let idx = ps.next_partition(message.key);
+        let offset = self.append_to_partition(id, idx, message)?;
         // Per-stream PRODUCE throughput (#571), keyed by the stream name (bounded/overflow-folded).
         self.registry.record_stream_produced(id.name().as_bytes());
         // ONE cross-partition group-commit tick (#591): K dirtied partitions => K fdatasync barriers,
@@ -7612,6 +7623,34 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // records are never reaped. A no-op unless retention/compaction is configured.
         self.reap_partition_for_retention(id, idx);
         Ok((idx, offset))
+    }
+
+    /// Appends `message` to the partition or priority lane `idx` of the stream `id`.
+    fn append_to_partition(
+        &mut self,
+        id: &StreamId,
+        idx: PartitionIndex,
+        message: &Append<'_>,
+    ) -> Result<Offset, EngineError> {
+        let mut appended = self.partition_log_mut(id, idx)?.append(message);
+        if is_refused_as_full(&appended) {
+            self.reap_partition_for_retention(id, idx);
+            appended = self.partition_log_mut(id, idx)?.append(message);
+        }
+        appended.map_err(|e| self.append_failed(id.name(), e))
+    }
+
+    fn partition_log_mut(
+        &mut self,
+        id: &StreamId,
+        idx: PartitionIndex,
+    ) -> Result<&mut Log<F, C>, EngineError> {
+        self.partitioned
+            .get_mut(id)
+            .and_then(|ps| ps.partition_mut(idx))
+            .ok_or_else(|| EngineError::UnknownStream {
+                name: id.name().to_string(),
+            })
     }
 
     /// Per-partition retention + compaction (#693), the per-partition twin of
@@ -8230,26 +8269,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if self.log.is_at_rest_encrypted() {
             return Err(EngineError::EncryptedPartitionedStreamUnsupported);
         }
-        // Route + append to the priority's lane (short mutable borrow of the storage map). The lane is
-        // `min(priority, P-1)`: priority mode requires `P >= 2`, so `P - 1 >= 1` never underflows, and a
-        // priority >= P saturates to the top (highest) lane.
-        let (idx, appended) = {
-            let ps = self
-                .partitioned
-                .get_mut(id)
-                .ok_or_else(|| EngineError::UnknownStream {
-                    name: id.name().to_string(),
-                })?;
-            let top = ps.count().get() - 1;
-            let idx = PartitionIndex::new(u32::from(priority).min(top));
-            let log = ps
-                .partition_mut(idx)
-                .ok_or_else(|| EngineError::UnknownStream {
-                    name: id.name().to_string(),
-                })?;
-            (idx, log.append(message))
-        };
-        let offset = appended.map_err(|e| self.append_failed(id.name(), e))?;
+        // The lane is `min(priority, P-1)`: priority mode requires `P >= 2`, so `P - 1 >= 1` never
+        // underflows, and a priority >= P saturates to the top (highest) lane.
+        let ps = self
+            .partitioned
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownStream {
+                name: id.name().to_string(),
+            })?;
+        let top = ps.count().get() - 1;
+        let idx = PartitionIndex::new(u32::from(priority).min(top));
+        let offset = self.append_to_partition(id, idx, message)?;
         // Per-stream PRODUCE throughput (#571), keyed by the stream name (bounded/overflow-folded).
         self.registry.record_stream_produced(id.name().as_bytes());
         // ONE cross-lane group-commit tick (#591): a lane whose covering fdatasync FAILED is FROZEN
@@ -10888,30 +10918,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else {
             None
         };
-        let offset = match self.append_with_policy(to_append, effective_precomputed, subject) {
-            Ok(offset) => offset,
-            Err(e) => {
-                // A drop-new shed: count the rejection (a shed-rate signal) but advance no produce
-                // statistics, since nothing was written. Both the byte-cap shed AND the distinct
-                // daily-write-budget shed are counted rejections (each increments `produce_rejected`
-                // exactly once; the budget shed's own `daily_budget_sheds` counter is bumped once
-                // inside `Log::append`). `e` is the STORAGE error here, so check both predicates;
-                // only the byte cap could ever have force-reaped (the budget shed propagated straight
-                // back from `append_with_policy`). Other storage errors fall through unchanged.
-                if e.is_at_capacity() || e.is_daily_write_budget_exceeded() {
-                    self.counters.produce_rejected =
-                        self.counters.produce_rejected.saturating_add(1);
-                    // The byte-cap / daily-budget shed is the BYTE dimension of the CoDel depth/byte
-                    // backstop (#68): a sojourn-INDEPENDENT bound enforced at enqueue that holds even
-                    // when a stalled drain produces no sojourn samples CoDel could see. Count it as a
-                    // backstop shed so `ironbus_codel_backstop_shed_total` is the unified
-                    // sojourn-independent backstop signal. (`produce_rejected` keeps its own historical
-                    // meaning; this is additive observability, not a behavior change.)
-                    self.record_backstop_shed();
-                }
-                return Err(self.append_failed("", e));
-            }
-        };
+        let offset = self
+            .append_with_policy(to_append, effective_precomputed, subject)
+            .map_err(|e| self.append_failed("", e))?;
         // The record bytes are counted at append time (the bytes are committed to the active
         // segment), but the durable head and the fsync histogram advance only in `commit_batch`.
         // Deliberately measured on the ORIGINAL `message`, not the compressed `to_append` (#430):
@@ -11267,10 +11276,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// The error for a message that could not be appended. It is logged if the cause is the broker or its
     /// disk, and not the message. A frozen writer has said so already.
     fn append_failed(&mut self, stream: &str, error: StorageError) -> EngineError {
-        if error.is_at_capacity()
-            || error.is_daily_write_budget_exceeded()
-            || matches!(error, StorageError::Io(_))
-        {
+        // Refusals by either limit are counted, on every stream. (The daily budget's own
+        // `daily_budget_sheds` counter is bumped inside `Log::append`.)
+        let is_over_limit = error.is_at_capacity() || error.is_daily_write_budget_exceeded();
+        if is_over_limit {
+            self.counters.produce_rejected = self.counters.produce_rejected.saturating_add(1);
+            // This is the BYTE dimension of the CoDel depth/byte backstop (#68): a sojourn-INDEPENDENT
+            // bound enforced at enqueue that holds even when a stalled drain produces no sojourn samples
+            // CoDel could see. `ironbus_codel_backstop_shed_total` is the unified signal for that.
+            self.record_backstop_shed();
+        }
+        if is_over_limit || matches!(error, StorageError::Io(_)) {
             self.log_refused(stream, &error);
         }
         EngineError::Storage(error)
@@ -11947,45 +11963,37 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.log.unsynced_bytes()
     }
 
-    /// Appends `message` honoring the disk-full overflow policy (#82), returning the storage-level
-    /// result so [`Engine::produce`] keeps its existing rejection-counting and statistics path.
+    /// Appends `message` to the default stream's log, returning the storage-level result.
     ///
-    /// Under [`DiskFullPolicy::DropNew`] (the default) this is exactly `log.append`: an over-cap
-    /// produce returns [`StorageError::AtCapacity`] and nothing is reaped, so the historical
-    /// behavior is byte-for-byte unchanged.
+    /// If the log is at its size limit ([`StorageError::AtCapacity`]), this first deletes what retention no
+    /// longer keeps. That otherwise happens after a commit, and a full log gets none, so it would stay full
+    /// for good. If it is not enough, the overflow policy decides (#82):
     ///
-    /// Under [`DiskFullPolicy::DropOldest`], on an `AtCapacity` rejection it reclaims space and
-    /// retries: first the consumer-safe reap (in case retention is also configured and frees space
-    /// without data loss), then, if the log is still over cap, [`Log::reap_oldest_forced`] to delete
-    /// the OLDEST sealed segment (which may drop a slow group's unconsumed records). The loop is
-    /// bounded: if the consumer-safe reap and the forced reap both free nothing (only the active
-    /// segment remains), it returns the original `AtCapacity`, so `produce` falls back to the
-    /// drop-new rejection and a single oversized in-flight set cannot wedge the log empty. Each
-    /// forced reap increments `segments_force_reaped`.
+    /// - [`DiskFullPolicy::DropNew`] (the default) refuses the message.
+    /// - [`DiskFullPolicy::DropOldest`] deletes the OLDEST sealed segments until there is room, even those
+    ///   that a slow consumer still needs. It only refuses the message if none is left.
     ///
-    /// The opt-in daily-write-budget shed ([`StorageError::DailyWriteBudgetExceeded`], #118) is
-    /// EXCLUDED from the `DropOldest` reap path on purpose: no reap ever lowers today's
-    /// physical-write meter, so force-reaping to relieve a budget shed would erase the durable log
-    /// segment-by-segment without ever admitting the produce. It is therefore a FINAL drop-new
-    /// rejection under EVERY policy (it propagates straight back, the same as under `DropNew`), so
-    /// the producer is told to back off and the flash-wear governor protects the disk it is meant to.
+    /// The opt-in daily-write-budget shed ([`StorageError::DailyWriteBudgetExceeded`], #118) is final under
+    /// EVERY policy: no reap ever lowers today's physical-write meter, so force-reaping to relieve it would
+    /// erase the durable log segment by segment without ever admitting the produce.
     fn append_with_policy(
         &mut self,
         message: &Append<'_>,
         precomputed: Option<BodyChecksums>,
         subject: &[u8],
     ) -> Result<Offset, StorageError> {
-        match self.log_append(message, precomputed, subject) {
-            Ok(offset) => Ok(offset),
-            // Only the genuine disk-full byte-cap shed is reclaimable by a reap, so only it may drive
-            // the `DropOldest` reclaim-then-retry loop. The daily-write-budget shed and any other
-            // storage error (a frozen writer, an oversized record) propagate unchanged; under DropNew
-            // every rejection is final too.
-            Err(e) if e.is_at_capacity() && self.disk_full_policy == DiskFullPolicy::DropOldest => {
-                self.make_room_then_append(message, precomputed, subject, e)
-            }
-            Err(e) => Err(e),
+        let mut appended = self.log_append(message, precomputed, subject);
+        if is_refused_as_full(&appended) {
+            self.reap_for_retention();
+            appended = self.log_append(message, precomputed, subject);
         }
+        while is_refused_as_full(&appended)
+            && self.disk_full_policy == DiskFullPolicy::DropOldest
+            && self.force_out_oldest_segment()?
+        {
+            appended = self.log_append(message, precomputed, subject);
+        }
+        appended
     }
 
     /// Dispatches to [`Log::append`] or [`Log::append_precomputed`] (#830), storing the optional
@@ -12008,76 +12016,29 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
-    /// The `DropOldest` reclaim-then-retry loop for an over-cap produce (#82). On entry the append
-    /// already failed with `at_capacity`. It repeatedly frees space (a consumer-safe reap first,
-    /// then a forced oldest-segment reap) and retries the append, until the append succeeds or no
-    /// reap can free anything (only the active segment remains), in which case it returns the last
-    /// `AtCapacity` so the caller falls back to the drop-new rejection (the wedge guard).
-    fn make_room_then_append(
-        &mut self,
-        message: &Append<'_>,
-        precomputed: Option<BodyChecksums>,
-        subject: &[u8],
-        at_capacity: StorageError,
-    ) -> Result<Offset, StorageError> {
-        let mut last = at_capacity;
-        loop {
-            // Prefer the consumer-safe reaper: if retention is also configured, it may free a
-            // fully-consumed segment with NO data loss. The protect floor is the slowest TOUCHED
-            // group's committed offset (#424), so this never drops a record a consumer needs.
-            let protect_below = self.min_committed_offset();
-            let safe = self.log.reap(self.retention, protect_below)?;
-            self.counters.segments_reaped = self
-                .counters
-                .segments_reaped
-                .saturating_add(safe.segments_reaped);
-            // If the consumer-safe reap freed nothing, force out the OLDEST sealed segment, even
-            // one a slow consumer still needs (it sees a one-time truncation on its next poll, #84).
-            let mut forced_this_pass = false;
-            if safe.segments_reaped == 0 {
-                match self.log.reap_oldest_forced()? {
-                    Some(_) => {
-                        self.counters.segments_force_reaped =
-                            self.counters.segments_force_reaped.saturating_add(1);
-                        forced_this_pass = true;
-                        let now = self.log.now_monotonic();
-                        if let Some(held_back) = self.log_throttles.force_reaped.admit(now) {
-                            tracing::warn!(
-                                oldest_kept = self.log.earliest_offset().get(),
-                                held_back,
-                                "deleted the oldest messages to make room, whether or not they were read"
-                            );
-                        }
-                        // The Level-2 force-reap terminal (#497): the forced drop-oldest just deleted
-                        // the oldest sealed segment out from under any slow consumer, so a record
-                        // below the NEW earliest-retained offset can never be consumed (acked) by the
-                        // designated group. Fire a `DeadLettered` `ProduceConfirm` for every pending
-                        // L2 confirm now below that floor, so the producer is not left awaiting a
-                        // confirm the broker has made impossible. A no-op unless an L2 confirm was
-                        // pending in the reaped span. Same threat class as the dead-letter terminal.
-                        let earliest = self.log.earliest_offset().get();
-                        self.terminate_confirms_below(earliest, ConfirmStatus::DeadLettered);
-                    }
-                    // Only the active segment remains: nothing left to free, so the wedge guard
-                    // returns the rejection and `produce` sheds (drop-new fall-back).
-                    None => return Err(last),
-                }
-            }
-            // Retry the append now that space was freed. A success ends the loop; another
-            // at-capacity means one freed segment was not enough, so loop and free more (the loop
-            // terminates because each pass either frees a segment or hits the active-only guard).
-            match self.log_append(message, precomputed, subject) {
-                Ok(offset) => return Ok(offset),
-                Err(e) if e.is_at_capacity() => {
-                    last = e;
-                    // Defensive: if neither reaper made progress this pass, stop rather than spin.
-                    if safe.segments_reaped == 0 && !forced_this_pass {
-                        return Err(last);
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+    /// Deletes the OLDEST sealed segment of the default stream, even one that a slow consumer still needs (it
+    /// sees a one-time truncation on its next poll, #84). Returns whether there was one.
+    fn force_out_oldest_segment(&mut self) -> Result<bool, StorageError> {
+        if self.log.reap_oldest_forced()?.is_none() {
+            return Ok(false);
         }
+        self.counters.segments_force_reaped = self.counters.segments_force_reaped.saturating_add(1);
+        let earliest = self.log.earliest_offset().get();
+        let now = self.log.now_monotonic();
+        if let Some(held_back) = self.log_throttles.force_reaped.admit(now) {
+            tracing::warn!(
+                oldest_kept = earliest,
+                held_back,
+                "deleted the oldest messages to make room, whether or not they were read"
+            );
+        }
+        // The Level-2 force-reap terminal (#497): a record below the NEW earliest-retained offset can
+        // never be consumed (acked) by the designated group. Fire a `DeadLettered` `ProduceConfirm` for
+        // every pending L2 confirm now below that floor, so the producer is not left awaiting a confirm
+        // the broker has made impossible. A no-op unless an L2 confirm was pending in the reaped span.
+        // Same threat class as the dead-letter terminal.
+        self.terminate_confirms_below(earliest, ConfirmStatus::DeadLettered);
+        Ok(true)
     }
 
     /// Reclaims disk by reaping fully-consumed old sealed segments when the durable log trips any
@@ -12091,8 +12052,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// engine clock seam (shared with the log), so the deterministic sim drives it. Counts the
     /// reaped segments (saturating), regardless of which bound triggered.
     ///
-    /// This is called only after a produce already succeeded and was counted. A failure does not undo that
-    /// ([`Engine::record_housekeeping`]).
+    /// This is called after a produce has succeeded and was counted, and before one is refused because the log
+    /// is full. A failure changes nothing about either ([`Engine::record_housekeeping`]).
     ///
     /// The `compact_and_delete` order (#337) is fixed and load-bearing: the cheap WHOLE-SEGMENT
     /// reaper runs FIRST (so CPU and flash are never spent compacting a segment about to be
@@ -21591,14 +21552,23 @@ mod tests {
 
     /// Publishes a message with a payload of 16 bytes.
     fn publish_to(e: &mut FaultyEngine, stream: &str, key: &[u8]) {
+        try_publish_to(e, stream, key, &[0xab; 16]).unwrap();
+    }
+
+    fn try_publish_to(
+        e: &mut FaultyEngine,
+        stream: &str,
+        key: &[u8],
+        payload: &[u8],
+    ) -> Result<Offset, EngineError> {
         let message = Append {
             timestamp_ms: 0,
             flags: RecordFlags::EMPTY,
             key,
             headers: b"",
-            payload: &[0xab; 16],
+            payload,
         };
-        e.produce_in_stream(stream, &message).unwrap();
+        e.produce_in_stream(stream, &message)
     }
 
     /// Runs `f` and returns what it logged, one JSON object per line.
@@ -21925,6 +21895,7 @@ mod tests {
                 assert!(refused.is_err());
             }
             assert!(e.is_healthy());
+            assert_eq!(e.counters().produce_rejected, 0, "there is no limit");
         });
         assert_eq!(events.len(), 1, "{events:?}");
         assert!(events[0].contains("refusing new messages"), "{events:?}");
@@ -22229,61 +22200,164 @@ mod tests {
         );
     }
 
+    /// The clean-up that makes room comes after a commit, and a full log gets none.
     #[test]
-    fn drop_oldest_with_only_the_active_segment_falls_back_to_drop_new() {
-        // The wedge guard: if a single in-flight set fills the log so only the ACTIVE segment is
-        // over cap (nothing sealed to force out), DropOldest falls back to the drop-new rejection
-        // rather than wedging the log empty. A tiny cap with a large segment cap (no rolling) hits
-        // this: the first record is on an empty log (always written), the second is over the cap
-        // with only the active segment present, so it sheds.
-        let one = one_record_bytes();
-        let mut cfg = config(10, 5);
-        // A large segment cap so NOTHING rolls: there is only ever the single active segment.
-        cfg.log = LogConfig::default().with_max_total_bytes(one); // cap = one record
-        cfg.disk_full_policy = DiskFullPolicy::DropOldest;
-        let mut e = open(cfg);
+    fn a_full_stream_takes_messages_again_once_they_have_been_read() {
+        type Declare = fn(&mut FaultyEngine);
+        /// Asks for a message of a stream.
+        type Fetch = fn(&mut FaultyEngine, &str) -> Poll;
+        type Ack = fn(&mut FaultyEngine, &str, &LeaseToken) -> AckResult;
 
-        // First record on the empty log is always written (the empty-log carve-out).
-        assert_eq!(produce(&mut e, &[0xab; 16]), Offset::new(0));
-        // The log is now at the cap with only the active segment: the next produce cannot
-        // force-reap (no sealed predecessor), so DropOldest falls back to the drop-new shed.
-        let err = e
-            .produce(&Append {
-                timestamp_ms: 0,
-                flags: RecordFlags::EMPTY,
-                key: b"",
-                headers: b"",
-                payload: &[0xab; 16],
-            })
-            .unwrap_err();
-        assert!(
-            err.is_at_capacity(),
-            "wedge guard falls back to drop-new: {err:?}"
-        );
-        assert_eq!(
-            e.counters().produce_rejected,
-            1,
-            "the fall-back shed is counted"
-        );
-        assert_eq!(
-            e.counters().segments_force_reaped,
-            0,
-            "nothing could be force-reaped"
-        );
-        assert!(
-            e.is_healthy(),
-            "the writer stays live (the shed is non-fatal)"
-        );
+        const LIMIT: u64 = 20_000;
+        let partition =
+            ironbus_core::partition::partition_for_key(b"key", PartitionCount::new(2).unwrap());
+        assert_eq!(partition.get(), 1);
+        let logs = EngineConfig {
+            log: LogConfig::default().with_max_total_bytes(LIMIT),
+            max_retained_bytes: LIMIT / 2,
+            ..config(10, 5)
+        };
+        let shared = EngineConfig {
+            storage_mode: StorageMode::SharedWal,
+            ..logs.clone()
+        };
+        let fetch: Fetch = |e, stream| e.poll_in_stream(stream, "g", 0).unwrap();
+        let ack: Ack = |e, stream, token| e.ack_in_stream(stream, "g", token);
+        let kinds: [(&str, &str, EngineConfig, Declare, Fetch, Ack); 5] = [
+            ("default", "", logs.clone(), |_| {}, fetch, ack),
+            ("named", "s", logs.clone(), |_| {}, fetch, ack),
+            ("shared", "s", shared, |_| {}, fetch, ack),
+            (
+                "partitioned",
+                "s",
+                logs.clone(),
+                |e| assert!(e.declare_partitioned_stream("s", 2).unwrap()),
+                |e, stream| e.poll_partition(stream, 1, "g", 0).unwrap(),
+                |e, stream, token| e.ack_partition(stream, 1, "g", token),
+            ),
+            (
+                "priority",
+                "s",
+                logs,
+                |e| assert!(e.declare_priority_stream("s", 2).unwrap()),
+                |e, stream| e.poll_priority(stream, "g", 0).unwrap(),
+                |e, stream, token| e.ack_priority(stream, "g", token),
+            ),
+        ];
+        for (kind, stream, config, declare, fetch, ack) in kinds {
+            let (mut e, _control, _clock) = open_faulty(config);
+            declare(&mut e);
+            let publish = |e: &mut FaultyEngine, i: u32| {
+                try_publish_to(e, stream, b"key", &i.to_le_bytes()).map(|_| ())
+            };
+            let read = |e: &mut FaultyEngine| match fetch(e, stream) {
+                Poll::Message(d) => {
+                    assert_eq!(ack(e, stream, &d.token), AckResult::Acked, "{kind}");
+                    Some(d.record.payload.to_vec())
+                }
+                Poll::Idle => None,
+                other => panic!("{kind}: {other:?}"),
+            };
+            publish(&mut e, 0).unwrap();
+            assert_eq!(read(&mut e), Some(0u32.to_le_bytes().to_vec()), "{kind}");
+
+            // The consumer is away.
+            let refused = (1..1_000).find(|&i| publish(&mut e, i).is_err());
+            let refused = refused.unwrap();
+            assert!(refused > 200, "{kind}: {refused}");
+            let error = publish(&mut e, refused).unwrap_err();
+            assert!(error.is_at_capacity(), "{kind}: {error}");
+            assert_eq!(e.counters().produce_rejected, 2, "{kind}");
+
+            // It comes back and finds everything.
+            for i in 1..refused {
+                assert_eq!(read(&mut e), Some(i.to_le_bytes().to_vec()), "{kind}");
+            }
+            assert_eq!(read(&mut e), None, "{kind}");
+            publish(&mut e, refused).unwrap();
+            assert_eq!(read(&mut e), Some(refused.to_le_bytes().to_vec()), "{kind}");
+            assert_eq!(e.counters().produce_rejected, 2, "{kind}");
+        }
+    }
+
+    /// Whether a log has one large segment or many small ones, there is always something to delete.
+    #[test]
+    fn drop_oldest_makes_room_whatever_the_sizes_are() {
+        let one = one_record_bytes();
+        for (max_segment_bytes, limit) in [
+            (LogConfig::DEFAULT_MAX_SEGMENT_BYTES, 1),
+            (LogConfig::DEFAULT_MAX_SEGMENT_BYTES, one),
+            (LogConfig::DEFAULT_MAX_SEGMENT_BYTES, 20_000),
+            (LogConfig::MIN_MAX_SEGMENT_BYTES, 20 * one),
+        ] {
+            let mut cfg = config(10, 5);
+            cfg.log = LogConfig::new(max_segment_bytes).unwrap();
+            cfg.log = cfg.log.with_max_total_bytes(limit);
+            cfg.disk_full_policy = DiskFullPolicy::DropOldest;
+            let mut e = open(cfg);
+            // Nothing is read, so nothing can be deleted without force.
+            assert!(matches!(e.poll_in("slow", 0).unwrap(), Poll::Idle));
+            for i in 0..1_000 {
+                assert_eq!(produce(&mut e, &[0xab; 16]), Offset::new(i), "{limit}");
+                assert!(e.durable_record_bytes() < limit + one, "{limit}");
+            }
+            assert_eq!(e.counters().produce_rejected, 0, "{limit}");
+            assert!(e.counters().segments_force_reaped > 3, "{limit}");
+            // It keeps as much as it can, but for the last segment that it has deleted.
+            let kept = e.durable_record_bytes();
+            assert!(kept + one >= (limit / 2).max(one), "{limit}: {kept}");
+        }
+    }
+
+    /// A lower limit than before can put several segments too many into a log.
+    #[test]
+    fn drop_oldest_deletes_as_much_as_it_takes() {
+        let fs = InMemoryFs::new();
+        let mut cfg = config(10, 5);
+        cfg.log = LogConfig::new(LogConfig::MIN_MAX_SEGMENT_BYTES).unwrap();
+        let mut e = Engine::open(fs.clone(), ManualClock::new(), cfg.clone()).unwrap();
+        for _ in 0..20 {
+            produce(&mut e, &[0xab; 16]);
+        }
+        assert!(matches!(e.poll_in("slow", 0).unwrap(), Poll::Message(_)));
+        drop(e);
+
+        cfg.log = cfg.log.with_max_total_bytes(one_record_bytes());
+        cfg.disk_full_policy = DiskFullPolicy::DropOldest;
+        let mut e = Engine::open(fs, ManualClock::new(), cfg).unwrap();
+        assert_eq!(produce(&mut e, &[0xab; 16]), Offset::new(20));
+        assert_eq!(e.earliest_retained_offset(), Offset::new(20));
+        assert!(e.counters().segments_force_reaped > 5);
+    }
+
+    /// The segment that is written to can only be deleted once the next one has been started.
+    #[test]
+    fn drop_oldest_refuses_a_message_while_nothing_can_be_deleted() {
+        let mut cfg = config(10, 5);
+        cfg.log = cfg.log.with_max_total_bytes(1);
+        cfg.disk_full_policy = DiskFullPolicy::DropOldest;
+        let (mut e, control, clock) = open_faulty(cfg);
+        control.fail_create_new(1);
+        publish_to(&mut e, "", b"");
+        for refused in 1..=2 {
+            let error = try_publish_to(&mut e, "", b"", b"x").unwrap_err();
+            assert!(error.is_at_capacity(), "{error}");
+            assert_eq!(e.counters().produce_rejected, refused);
+        }
+        assert_eq!(e.counters().segments_force_reaped, 0);
+        clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS);
+        publish_to(&mut e, "", b"");
+        assert_eq!(e.counters().segments_force_reaped, 1);
     }
 
     #[test]
     fn drop_oldest_treats_a_daily_budget_shed_as_final_and_never_force_reaps() {
         // Regression for the #118 BLOCKER: under DropOldest the daily-write-budget shed must be a
         // FINAL drop-new reject, NOT routed into the force-reap loop. The pre-fix code returned the
-        // SAME `AtCapacity` for the byte cap and the budget, so a budget shed under DropOldest drove
-        // `make_room_then_append`, which force-reaped EVERY sealed segment (a reap never lowers
-        // today's physical-write meter, so the retry shed again) and inflated `daily_budget_sheds`
-        // by one PER reap-loop retry: catastrophic, unintended data loss.
+        // SAME `AtCapacity` for the byte cap and the budget, so a budget shed under DropOldest
+        // force-reaped EVERY sealed segment (a reap never lowers today's physical-write meter, so the
+        // retry shed again) and inflated `daily_budget_sheds` by one PER reap-loop retry:
+        // catastrophic, unintended data loss.
         //
         // Build several SEALED segments (a tiny segment cap so each rolls), with a daily budget the
         // build-up crosses, then assert an over-budget produce is REJECTED, force-reaps ZERO segments

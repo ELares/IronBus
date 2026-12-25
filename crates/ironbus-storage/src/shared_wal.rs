@@ -676,7 +676,12 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         if !self.log.is_housekeeping_due() {
             return Housekeeping::default();
         }
-        if let Err(e) = self.raise_logical_earliest(bounds, protect_below) {
+        // A segment has to be finished before the messages in it can be given up.
+        let raised = self
+            .log
+            .finish_large_segment()
+            .and_then(|()| self.raise_logical_earliest(bounds, protect_below));
+        if let Err(e) = raised {
             self.log.pause_housekeeping();
             return Housekeeping {
                 failed: Some((HousekeepingStep::Retention, e)),
@@ -1524,6 +1529,26 @@ mod tests {
             assert_eq!(wal.stream_earliest(&a), earliest, "{ordinal}");
         }
         panic!("writing a checkpoint takes too many steps");
+    }
+
+    /// All messages are in the segment that is being written, which cannot be deleted before it is finished.
+    #[test]
+    fn a_single_pass_makes_room_in_a_full_log() {
+        let config = LogConfig::default().with_max_total_bytes(2_000);
+        let (mut wal, _) = SharedWal::open(&InMemoryFs::new(), ManualClock::new(), config).unwrap();
+        let a = named("alpha");
+        wal.declare(&a).unwrap();
+        let refused = (0..100).find_map(|i| wal.append_to(&a, &rec(&[i])).err());
+        assert!(refused.unwrap().is_at_capacity());
+        wal.sync().unwrap();
+        let bounds = RetentionBounds {
+            max_messages: 1,
+            ..RetentionBounds::default()
+        };
+
+        let next = wal.stream_durable_len(&a);
+        assert!(wal.housekeep(bounds, wal.synced_offset()).failed.is_none());
+        assert_eq!(wal.append_to(&a, &rec(b"next")).unwrap(), next);
     }
 
     /// The demuxed record CLEARS the storage-internal `HAS_STREAM_TAG` bit and carries the stored

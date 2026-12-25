@@ -533,7 +533,8 @@ ironbus cheat-sheet — common flows
 START A BROKER
   ironbus serve --data-dir ./data                 # durable, loopback (127.0.0.1:7777)
   ironbus serve --data-dir ./data --addr 0.0.0.0:7000 --enable-admin
-  ironbus serve --storage memory --ephemeral-loss-ack --max-total-bytes 256MiB
+  ironbus serve --storage memory --ephemeral-loss-ack \\
+      --max-total-bytes 268435456 --max-retained-bytes 268435456   # 256 MiB
 
 PRODUCE / CONSUME
   echo 'hello' | ironbus pub                       # payload from stdin

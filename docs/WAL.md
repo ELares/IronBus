@@ -268,20 +268,24 @@ or over it, `Log::append` rejects the produce with the non-fatal
 writer stays live (a later produce succeeds once retention frees space). A record on an
 empty log is always written, so an oversized first record is not wedged out.
 
-What happens on an over-cap produce is the engine's disk-full policy
+Only finished segments can be deleted, so the cap also limits their size. A segment is
+finished at `max_segment_bytes` or at a quarter of `max_total_bytes`, whichever is less, but
+not below 4 KiB. If a log at its cap still has more than a quarter of it in the active
+segment (one large record is enough), `Log::housekeep` finishes that one, too.
+
+Retention normally runs after a commit, and a full log gets no more commits. So on
+`AtCapacity` the engine first runs the consumer-safe reaper and tries again, in every kind
+of stream. If that is not enough, its disk-full policy decides
 (`EngineConfig::disk_full_policy`, `engine.rs`):
 
 - `DropNew` (the default): the rejection is final. The producer is told promptly via
   `AtCapacity`, the `produce_rejected` counter increments, and nothing is written. This
   is the "shed" half of the spill-then-shed policy. Durable topics use it (newest data
   is shed, older accepted data preserved).
-- `DropOldest` (opt-in): on `AtCapacity` the engine reclaims space and retries. It
-  first runs the consumer-safe reaper (in case retention is also configured and can
-  free a fully-consumed segment with no data loss), then, if still over cap,
-  `Log::reap_oldest_forced` deletes the *oldest sealed* segment ignoring
-  consumer-safety, then retries the append. The loop is bounded: if only the active
-  segment remains there is nothing left to force out, so it falls back to the drop-new
-  rejection (a single oversized in-flight set cannot wedge the log empty). A consumer
+- `DropOldest` (opt-in, the default stream only): `Log::reap_oldest_forced` deletes the
+  *oldest sealed* segment ignoring consumer-safety, until the append succeeds. If no
+  sealed segment is left, because the active one could not be finished, it falls back to
+  the drop-new rejection. A consumer
   whose records were force-reaped out from under it gets a one-time truncation signal
   on its next poll (see [recovery and truncation](#crash-mid-write-and-truncation)).
   Telemetry topics use it (freshest data matters most).
@@ -433,7 +437,7 @@ All of these are `ironbus serve` flags (`crates/ironbus-cli/src/main.rs`), mappe
 
 | Flag | Field | Default | What it does |
 | --- | --- | --- | --- |
-| `--max-segment-bytes` | `LogConfig::max_segment_bytes` | 64 MiB | Soft roll cap on the active segment. Rejected below `MIN_MAX_SEGMENT_BYTES`. |
+| `--max-segment-bytes` | `LogConfig::max_segment_bytes` | 64 MiB | Soft roll cap on the active segment. A quarter of `--max-total-bytes` applies if that is less. Rejected below `MIN_MAX_SEGMENT_BYTES`. |
 | `--max-total-bytes` | `LogConfig::max_total_bytes` | 0 (unlimited) | Hard cap on total durable record bytes. At/over it, a produce is shed with `AtCapacity`. |
 | `--tindex-stride-records` | `LogConfig::tindex_stride_records` | 1024 | Seek-by-time `.tindex` density (#772): one sparse timestamp anchor per this many records. A memory/latency trade over the seek accelerator; never affects correctness, durability, or the segment bytes. |
 | `--max-retained-bytes` | `EngineConfig::max_retained_bytes` | 0 (off) | Size retention bound: reap fully-consumed sealed segments while over this. |

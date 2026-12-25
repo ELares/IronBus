@@ -446,7 +446,8 @@ ironbus serve --data-dir /var/lib/ironbus --compression lz4   # the default, sho
 The same engine over an in-memory filesystem — no files, no fsync, explicitly no restart durability — for hot-path fan-out and test rigs. It refuses to boot without the explicit loss consent **and** a RAM cap (`0 = unlimited` would OOM the device, so it is rejected).
 
 ```sh
-ironbus serve --storage memory --ephemeral-loss-ack --max-total-bytes 268435456
+ironbus serve --storage memory --ephemeral-loss-ack --max-total-bytes 268435456 \
+  --max-retained-bytes 268435456   # when it is full, delete what has been read
 ```
 
 ### Checkpoints
