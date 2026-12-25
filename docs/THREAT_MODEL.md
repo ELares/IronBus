@@ -117,6 +117,13 @@ when deciding where to deploy the broker.
   (`crates/ironbus-server/src/engine.rs`). This bounds the per-name and total
   consumer-state memory an attacker can force by naming arbitrary groups over the
   wire (#240).
+- **Resource exhaustion via unbounded streams and partitions.**
+  *Mitigated.* Every named stream is a log with files of its own, and so is every
+  partition or priority lane of a stream. Each of them counts against `max_streams`
+  (default 1024, `0` = unlimited), and one stream has at most 4096 of them in any
+  case. A declaration, first produce or subject binding past that is refused with
+  `EngineError::TooManyStreams` or `EngineError::TooManyPartitions` before anything
+  is allocated or created (`crates/ironbus-server/src/engine.rs`, #863).
 - **Resource exhaustion via unbounded connections.**
   *Mitigated.* The connection cap (`max_connections`, default 256) refuses
   connections past the cap (`serve` in `server.rs`). See T7.
@@ -189,6 +196,7 @@ contains controls that actually run.
 | 30s idle read/write timeout on every connection | `CONNECTION_TIMEOUT`, `server.rs` | T7 (slowloris) |
 | Frame length validated before allocation, hard 16 MiB + 64 KiB cap | `decode_frame_with_cap`, `frame.rs` | T7 (oversized-frame DoS) |
 | Named-group cap (default 1024) + name validation (1 to 128 graphic-ASCII) | `validate_group_name` / `poll_in`, `engine.rs` | T7 (group-name memory exhaustion, #240) |
+| Named-stream cap (default 1024), in which each partition counts, and at most 4096 partitions per stream | `check_stream_cap` / `check_partition_cap`, `engine.rs` | T7 (memory, file-handle and disk exhaustion, #863) |
 | Dedup producer-window cap (default 4096) with LRU eviction + 256-byte `producer_id`/`msg_id` caps | `DedupRegistry::make_room_for`, `dedup.rs`; `Session::handle_pub`, `session.rs` | T7 (distinct-`producer_id` dedup memory exhaustion, #33) |
 | Per-consumer credit (message count auto-tunes 64 floor -> 2048 ceiling, RAM-bounded by the firm 8 MiB byte budget) bounds one connection's in-flight set | `Session` credit / `leased`, `session.rs` | T7 (one consumer starving peers, #65, #552) |
 | Durable-log byte cap + drop-new shed; consumer-safe retention reaper | `Log` byte cap / `Log::reap`, `engine.rs` | T7 (disk exhaustion, #10 / #13) |

@@ -858,14 +858,19 @@ impl Session {
         }
     }
 
-    /// Charges a SCOPED stream against this connection's tenant stream ceiling (#765). A no-op
-    /// (`Ok`) on a single-tenant connection or when no quota registry is wired. Idempotent per stream.
+    /// Charges a SCOPED stream with `logs` logs (one for each partition) against this connection's tenant
+    /// stream ceiling (#765). A no-op (`Ok`) on a single-tenant connection or when no quota registry is
+    /// wired. Idempotent per stream.
     ///
     /// # Errors
     /// [`crate::tenant::QuotaError::MaxStreams`] at the ceiling.
-    fn reserve_tenant_stream(&self, scoped: &str) -> Result<(), crate::tenant::QuotaError> {
+    fn reserve_tenant_stream(
+        &self,
+        scoped: &str,
+        logs: u32,
+    ) -> Result<(), crate::tenant::QuotaError> {
         match (&self.tenant, &self.tenants) {
-            (Some(tenant), Some(reg)) => reg.reserve_stream(tenant, scoped),
+            (Some(tenant), Some(reg)) => reg.reserve_stream(tenant, scoped, logs),
             _ => Ok(()),
         }
     }
@@ -942,7 +947,7 @@ impl Session {
         scoped: &str,
     ) -> Result<(), crate::tenant::QuotaError> {
         match (tenant, &self.tenants) {
-            (Some(t), Some(reg)) => reg.reserve_stream(t, scoped),
+            (Some(t), Some(reg)) => reg.reserve_stream(t, scoped, 1),
             _ => Ok(()),
         }
     }
@@ -1004,7 +1009,7 @@ impl Session {
         // consumer that subscribes BEFORE anyone produces still binds a real, isolated log.
         let default = tenant.scope_stream("");
         if let Some(reg) = self.tenants.as_ref() {
-            if let Err(e) = reg.reserve_stream(&tenant, &default) {
+            if let Err(e) = reg.reserve_stream(&tenant, &default, 1) {
                 reply_err_coded(out, e.code(), e.message());
                 return Err(SessionError::AuthViolation);
             }
@@ -5209,10 +5214,11 @@ impl Session {
         // #765: SERVER-APPLY the tenant prefix so the engine only ever sees `<tenant>/<name>`, and
         // charge the per-tenant stream ceiling fail-closed BEFORE the declare touches the log.
         let stream = self.tenant_stream(stream).into_owned();
-        if let Err(e) = self.reserve_tenant_stream(&stream) {
+        if let Err(e) = self.reserve_tenant_stream(&stream, decoded.partition_count) {
             reply_err_coded(out, e.code(), e.message());
             return Ok(());
         }
+        let charged = self.tenant.clone().zip(self.tenants.clone());
         // #693/#553: the additive `partition_count` + `priority` flag decide the backing. `priority =
         // true` opts the stream into PRIORITY MODE (`P = partition_count` priority lanes, delivered
         // highest-first); otherwise `P <= 1` delegates to the plain single-log declare BYTE-FOR-BYTE and
@@ -5226,11 +5232,16 @@ impl Session {
         // there too. Byte-for-byte `with` at K = 1 (`shard_of` → 0).
         let shard = crate::actor::shard_of(&stream, engine.shard_count());
         let result = engine.with_on_shard(shard, move |e| {
-            if priority {
+            let result = if priority {
                 e.declare_priority_stream(&stream, partition_count)
             } else {
                 e.declare_partitioned_stream(&stream, partition_count)
+            };
+            // The tenant pays for what is there, not for what was asked for.
+            if let Some((tenant, tenants)) = charged {
+                tenants.correct_stream(&tenant, &stream, e.logs_of(&stream));
             }
+            result
         })?;
         match result {
             // Idempotent: a first declare (`true`) and a re-declare (`false`) both reply a body-less Ok.
@@ -5570,7 +5581,7 @@ impl Session {
         // #765: SERVER-APPLY the tenant prefix to the txn's target stream, and charge the per-tenant
         // stream + byte ceilings fail-closed BEFORE the half message is staged.
         let stream = self.tenant_stream(stream).into_owned();
-        if let Err(e) = self.reserve_tenant_stream(&stream) {
+        if let Err(e) = self.reserve_tenant_stream(&stream, 1) {
             reply_err_coded(out, e.code(), e.message());
             return Ok(());
         }
@@ -6186,7 +6197,7 @@ impl Session {
         // the stream nests under `<tenant>/…`. bind_subject declares the stream, so charge the
         // per-tenant stream ceiling fail-closed first.
         let stream = self.tenant_stream(stream).into_owned();
-        if let Err(e) = self.reserve_tenant_stream(&stream) {
+        if let Err(e) = self.reserve_tenant_stream(&stream, 1) {
             reply_err_coded(out, e.code(), e.message());
             return Ok(());
         }
@@ -20613,6 +20624,60 @@ mod tests {
             FrameType::Ok,
             "re-declare is idempotent"
         );
+    }
+
+    /// A stream counts as often as it has partitions, but only if it could be created.
+    #[test]
+    fn a_tenant_pays_for_each_partition_that_exists() {
+        const TOKEN: &[u8] = b"tok-s-666666666666666666666666666";
+        let e = DirectEngine::new(engine());
+        let quotas = crate::tenant::TenantQuotas {
+            max_streams: Some(8),
+            ..Default::default()
+        };
+        let over_quota = "stream quota";
+        // The default stream of the tenant is the first one.
+        let first = [
+            (&b"orders"[..], 8, false, over_quota),
+            (b"orders", 4, false, ""),
+            (b"orders", 4, false, ""),
+            (b"orders", 6, false, "exists already, with 4 partitions"),
+            (b"not valid", 3, false, "invalid stream name"),
+            (b"jobs", 4, true, over_quota),
+            (b"jobs", 3, true, ""),
+            (b"more", 1, false, over_quota),
+        ];
+        // A restart forgets what the tenant has. A declaration counts all partitions again, whether it knows
+        // their number or not.
+        let after_restart = [
+            (&b"orders"[..], 1, false, ""),
+            (b"more", 4, false, over_quota),
+            (b"more", 3, false, ""),
+        ];
+        for declarations in [&first[..], &after_restart] {
+            let auth = mt_auth(&[(TOKEN, &[Scope::Admin], "acme")], &[("acme", quotas)]);
+            let mut session = mt_session(&e, &auth, 1, TOKEN, true);
+            for &(stream_id, partition_count, priority, error) in declarations {
+                let declare = ironbus_proto::message::StreamDeclareBody {
+                    stream_id,
+                    partition_count,
+                    priority,
+                };
+                let mut body = Vec::new();
+                ironbus_proto::message::encode_stream_declare(&declare, &mut body).unwrap();
+                let mut out = Vec::new();
+                let request = frame(FrameType::StreamDeclare, &body);
+                session.process(&e, &request, &mut out).unwrap();
+                let (reply, body) = one_response(&out);
+                let body = String::from_utf8_lossy(&body);
+                assert_eq!(
+                    reply == FrameType::Ok,
+                    error.is_empty(),
+                    "{declare:?}: {body}"
+                );
+                assert!(body.contains(error), "{declare:?}: {body}");
+            }
+        }
     }
 
     #[test]

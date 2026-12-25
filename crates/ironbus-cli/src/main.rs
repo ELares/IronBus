@@ -1171,6 +1171,8 @@ Notes:
     stream pins its own log: an open file descriptor, an inode/directory entry, and per-stream
     buffers, so once the wire can name streams a client cannot exhaust fds/inodes/RAM by naming
     endless streams. A new named stream past the cap is rejected; the default stream is never counted.
+    Each partition or priority lane of a stream has a log of its own and counts as a stream, and one
+    stream has at most 4096 of them, whatever the cap is.
     --max-open-streams (default 1024, 0 = unlimited) caps the number of OPEN (fd-resident) NAMED
     streams — the hot-set LRU. When opening one more would exceed it, the least-recently-used stream's
     log is CLOSED (freeing its fd + buffers) and reopened from disk on demand, so a broker can serve a

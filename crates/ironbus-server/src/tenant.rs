@@ -38,7 +38,7 @@
 //! ABOVE the per-connection #633 `DoS` controls: a single greedy connection still hits its own #633
 //! limit first, while the tenant ceiling caps the whole fleet.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -179,7 +179,8 @@ impl fmt::Display for TenantId {
 /// #633 `DoS` controls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TenantQuotas {
-    /// The maximum number of live named streams the tenant may own (including its default stream).
+    /// The maximum number of live named streams the tenant may own (including its default stream). Each
+    /// partition or priority lane of a stream counts as one.
     pub max_streams: Option<u64>,
     /// The maximum total produced bytes (payload + key + headers) admitted for the tenant. A
     /// conservative, monotonic upper bound on live bytes for phase 1: retention/trim reclamation is
@@ -230,13 +231,20 @@ impl QuotaError {
 struct TenantUsage {
     /// Concurrent connections currently held.
     connections: u64,
-    /// The set of live SCOPED stream names created for the tenant. A set (not a bare count) so
-    /// declare/produce is idempotent — re-declaring or re-producing to an existing stream does not
-    /// re-charge the ceiling.
-    streams: HashSet<String>,
+    /// The live SCOPED stream names created for the tenant, each with the number of its logs, which is
+    /// the number of its partitions. Names (not a bare count) so declare/produce is idempotent:
+    /// re-declaring or re-producing to an existing stream does not re-charge the ceiling.
+    streams: HashMap<String, u32>,
     /// Produced bytes admitted so far (the monotonic phase-1 approximation, see
     /// [`TenantQuotas::max_storage_bytes`]).
     bytes: u64,
+}
+
+impl TenantUsage {
+    /// The number of logs of all streams, against which the stream ceiling counts.
+    fn logs(&self) -> u64 {
+        self.streams.values().copied().map(u64::from).sum()
+    }
 }
 
 /// The broker's tenant registry (#765): the configured per-tenant ceilings plus the live usage,
@@ -309,30 +317,51 @@ impl TenantRegistry {
         }
     }
 
-    /// Atomically records that the tenant owns the SCOPED stream `scoped_name`, or refuses at the
-    /// stream ceiling. Idempotent: recording an already-known stream always succeeds and does not
-    /// re-charge the ceiling (declare / produce-on-first-produce may both reach here for the same
-    /// stream).
+    /// Atomically records that the tenant owns the SCOPED stream `scoped_name` with `logs` logs (one for each
+    /// partition), or refuses at the stream ceiling, against which each log counts. Idempotent: recording an
+    /// already-known stream always succeeds and does not re-charge the ceiling (declare /
+    /// produce-on-first-produce may both reach here for the same stream).
     ///
     /// # Errors
-    /// [`QuotaError::MaxStreams`] if this is a NEW stream and the tenant is already at its maximum.
-    pub fn reserve_stream(&self, tenant: &TenantId, scoped_name: &str) -> Result<(), QuotaError> {
+    /// [`QuotaError::MaxStreams`] if this needs more logs than the maximum of the tenant leaves.
+    pub fn reserve_stream(
+        &self,
+        tenant: &TenantId,
+        scoped_name: &str,
+        logs: u32,
+    ) -> Result<(), QuotaError> {
         let max = self.quotas_for(tenant).max_streams;
         let mut usage = self
             .usage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = usage.entry(tenant.clone()).or_default();
-        if entry.streams.contains(scoped_name) {
+        let known = entry.streams.get(scoped_name).copied().unwrap_or(0);
+        if logs <= known {
             return Ok(());
         }
         if let Some(max) = max {
-            if entry.streams.len() as u64 >= max {
+            if entry.logs() + u64::from(logs - known) > max {
                 return Err(QuotaError::MaxStreams);
             }
         }
-        entry.streams.insert(scoped_name.to_string());
+        entry.streams.insert(scoped_name.to_string(), logs);
         Ok(())
+    }
+
+    /// Corrects what [`TenantRegistry::reserve_stream`] has recorded for a stream, once it is known what became
+    /// of the declaration: it has `logs` logs, or 0 if it does not exist.
+    pub fn correct_stream(&self, tenant: &TenantId, scoped_name: &str, logs: u32) {
+        let mut usage = self
+            .usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = usage.entry(tenant.clone()).or_default();
+        if logs == 0 {
+            entry.streams.remove(scoped_name);
+        } else {
+            entry.streams.insert(scoped_name.to_string(), logs);
+        }
     }
 
     /// Atomically charges `n` produced bytes against the tenant's byte ceiling, or refuses at it.
@@ -365,14 +394,14 @@ impl TenantRegistry {
             .map_or(0, |u| u.connections)
     }
 
-    /// The tenant's current live-stream count (test/introspection helper).
+    /// The number of logs of the tenant's live streams (test/introspection helper).
     #[must_use]
     pub fn stream_count(&self, tenant: &TenantId) -> u64 {
         self.usage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(tenant)
-            .map_or(0, |u| u.streams.len() as u64)
+            .map_or(0, TenantUsage::logs)
     }
 }
 
@@ -943,11 +972,47 @@ mod tests {
             },
         );
         let reg = TenantRegistry::new(q);
-        assert!(reg.reserve_stream(&t, "t").is_ok());
-        assert!(reg.reserve_stream(&t, "t").is_ok()); // idempotent, still one
-        assert!(reg.reserve_stream(&t, "t/orders").is_ok());
+        assert!(reg.reserve_stream(&t, "t", 1).is_ok());
+        assert!(reg.reserve_stream(&t, "t", 1).is_ok()); // idempotent, still one
+        assert!(reg.reserve_stream(&t, "t/orders", 1).is_ok());
         assert_eq!(reg.stream_count(&t), 2);
-        assert_eq!(reg.reserve_stream(&t, "t/new"), Err(QuotaError::MaxStreams));
+        assert_eq!(
+            reg.reserve_stream(&t, "t/new", 1),
+            Err(QuotaError::MaxStreams)
+        );
+    }
+
+    #[test]
+    fn each_partition_counts_as_a_stream() {
+        let t = tid("t");
+        let quotas = TenantQuotas {
+            max_streams: Some(8),
+            ..TenantQuotas::default()
+        };
+        let reg = TenantRegistry::new(HashMap::from([(t.clone(), quotas)]));
+        assert_eq!(reg.reserve_stream(&t, "t", 1), Ok(()));
+        for (name, logs, expected) in [
+            ("t/orders", 8, Err(QuotaError::MaxStreams)),
+            ("t/orders", u32::MAX, Err(QuotaError::MaxStreams)),
+            ("t/orders", 5, Ok(())),
+            ("t/orders", 5, Ok(())),
+            // Somebody publishes to it, without a word about partitions.
+            ("t/orders", 1, Ok(())),
+            ("t/jobs", 3, Err(QuotaError::MaxStreams)),
+            ("t/jobs", 2, Ok(())),
+        ] {
+            assert_eq!(
+                reg.reserve_stream(&t, name, logs),
+                expected,
+                "{name} {logs}"
+            );
+        }
+        assert_eq!(reg.stream_count(&t), 8);
+
+        // Two could not be created as asked for: one does not exist, the other one is smaller.
+        reg.correct_stream(&t, "t/jobs", 0);
+        reg.correct_stream(&t, "t/orders", 4);
+        assert_eq!(reg.stream_count(&t), 5);
     }
 
     #[test]
@@ -974,7 +1039,7 @@ mod tests {
         for _ in 0..1000 {
             let _g = reg.acquire_connection(&t).unwrap();
         }
-        assert!(reg.reserve_stream(&t, "t/x").is_ok());
+        assert!(reg.reserve_stream(&t, "t/x", 1).is_ok());
         assert!(reg.reserve_bytes(&t, u64::MAX).is_ok());
     }
 

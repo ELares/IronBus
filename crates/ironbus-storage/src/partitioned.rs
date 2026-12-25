@@ -106,7 +106,7 @@ use crate::log::{
     par_recover_open, par_sync_data_only, Append, Log, LogConfig, RECOVERY_OPEN_MAX_WORKERS,
 };
 use crate::loss::LossReport;
-use crate::naming::partition_subdir_name;
+use crate::naming::{parse_partition_subdir_name, partition_subdir_name};
 use crate::segment::{OwnedRecord, StorageError};
 use ironbus_core::clock::Clock;
 use ironbus_core::partition::{
@@ -195,6 +195,30 @@ impl<F: Filesystem, C: Clock> std::fmt::Debug for PartitionedStream<F, C> {
     }
 }
 
+/// The most partitions that the broker creates for one stream. Each of them is a log with its own files, so
+/// the number that a client asks for must have a limit even if the broker allows any number of streams.
+pub const MAX_PARTITIONS: u32 = 4096;
+
+/// How many partitions the stream at `root` has, or `None` if there are none yet. Only the names of their
+/// directories tell. [`PartitionedStream::open`] creates the last one first, so the highest index counts: others
+/// can be missing if a crash interrupted that.
+///
+/// # Errors
+/// [`StorageError`] for an IO fault.
+pub fn partition_count_in<F: Filesystem>(root: &F) -> Result<Option<PartitionCount>, StorageError> {
+    let dirs = root.list_subdirs()?;
+    let indices = dirs
+        .iter()
+        .filter_map(|dir| parse_partition_subdir_name(dir));
+    let indices: Vec<u32> = indices.collect();
+    // Versions without the limit can have created more. But a single high index is not from a broker, and must
+    // not make this one create billions of partitions.
+    let found = u32::try_from(indices.len()).unwrap_or(u32::MAX);
+    let limit = MAX_PARTITIONS.max(found.saturating_mul(2));
+    let last = indices.into_iter().filter(|&index| index < limit).max();
+    Ok(last.and_then(|last| PartitionCount::new(last + 1)))
+}
+
 impl<F: Filesystem + Clone, C: Clock + Clone> PartitionedStream<F, C> {
     /// Opens (recovering, or creating fresh) a stream with `count` partitions rooted at `root`.
     ///
@@ -247,6 +271,22 @@ impl<F: Filesystem + Clone, C: Clock + Clone> PartitionedStream<F, C> {
             // index-aligned to `0..count`; the fold below pushes them in index order, so
             // `partitions[i]` is partition i and every `PartitionRecovery` (and the first error
             // surfaced) is byte-for-byte the serial-open result.
+            //
+            // The last one comes first if it is new, for `partition_count_in`.
+            let last = partition_subdir_name(count.get() - 1);
+            if root.subdir_exists(&last)? {
+                for partition in 0..count.get() {
+                    if !root.subdir_exists(&partition_subdir_name(partition))? {
+                        tracing::warn!(
+                            log = root.location(),
+                            partition,
+                            "a partition is missing, as after a crash while the stream was created; it starts anew"
+                        );
+                    }
+                }
+            } else {
+                Log::open(root.subdir(&last)?, clock.clone(), config)?;
+            }
             let indices: Vec<u32> = (0..count.get()).collect();
             let opened = par_recover_open(&indices, RECOVERY_OPEN_MAX_WORKERS, |&i| {
                 let dir = partition_subdir_name(i);
@@ -563,6 +603,39 @@ mod tests {
 
     fn open(fs: &InMemoryFs, p: u32) -> OpenedPartitionedStream<InMemoryFs, ManualClock> {
         PartitionedStream::open(fs, ManualClock::new(), cfg(), count(p)).unwrap()
+    }
+
+    #[test]
+    fn the_highest_index_tells_the_number_of_partitions() {
+        for (indices, expected) in [
+            (&[][..], None),
+            (&[0], Some(1)),
+            (&[0, 1, 2], Some(3)),
+            // A crash interrupted the creation.
+            (&[2], Some(3)),
+            (&[0, 3], Some(4)),
+            (&[MAX_PARTITIONS - 1], Some(MAX_PARTITIONS)),
+            // Not from a broker.
+            (&[MAX_PARTITIONS], None),
+            (&[0, 1, u32::MAX], Some(2)),
+        ] {
+            let fs = InMemoryFs::new();
+            for &index in indices {
+                let dir = fs.subdir(&partition_subdir_name(index)).unwrap();
+                dir.create_new("file").unwrap();
+            }
+            fs.subdir("other").unwrap().create_new("file").unwrap();
+            let count = partition_count_in(&fs).unwrap();
+            assert_eq!(count.map(PartitionCount::get), expected, "{indices:?}");
+        }
+        // An older version has created more than are allowed now, and one of them is missing.
+        let fs = InMemoryFs::new();
+        for index in (0..MAX_PARTITIONS + 2).filter(|&index| index != 7) {
+            let dir = fs.subdir(&partition_subdir_name(index)).unwrap();
+            dir.create_new("file").unwrap();
+        }
+        let count = partition_count_in(&fs).unwrap();
+        assert_eq!(count.map(PartitionCount::get), Some(MAX_PARTITIONS + 2));
     }
 
     /// P = 1 (the DEFAULT) is BYTE-FOR-BYTE today's single log: a single-partition stream writes the
