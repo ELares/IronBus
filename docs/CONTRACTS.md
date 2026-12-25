@@ -208,8 +208,10 @@ what is refused in shared mode:
   reaped-record position base), so a crash anywhere in the reap never renumbers a stream's
   positions; a physical log AHEAD of the checkpoint is refused fail-closed at open. Key compaction
   (#337) is not wired for the shared log.
-- **Disk-full (#1116) is the ONE log's byte cap.** An over-cap shared produce is the shared log's
-  own `AtCapacity` drop-new shed; drop-oldest force-reaping is not wired for the shared log.
+- **The byte cap (#1116) counts for the ONE log.** An over-cap shared produce is the shared log's
+  own `AtCapacity` drop-new shed. Under drop-oldest, the oldest segment of the shared log goes, so
+  every stream with records in it loses them, and not only the one that the new record is for. The
+  reap checkpoint above is written first here, too.
 - **The hot-set LRU (#565) is inert.** `max_open_streams` bounds per-stream fds, and shared mode
   has none (one log serves every stream); the `max_streams` EXISTENCE cap (#863) still applies.
 - **Fail-closed typed rejects (`Unsupported`).** Stored per-record subjects and per-subject
@@ -1113,7 +1115,7 @@ are deferred (no unauthenticated remote config mutation). See the discrepancies 
 | `max_retained_bytes` | u64             | 0 (unlimited) | consumer-safe size retention bound |
 | `max_age_ms`         | u64             | 0 (off) | consumer-safe age retention bound, in milliseconds |
 | `max_messages`       | u64             | 0 (off) | consumer-safe count retention bound |
-| `disk_full_policy`   | `DiskFullPolicy`| `DropNew` | overflow policy: `DropNew` (default shed) or `DropOldest` (force-reap oldest) |
+| `disk_full_policy`   | `DiskFullPolicy`| `DropNew` | overflow policy of every stream, at its byte cap and on a full disk: `DropNew` (default shed) or `DropOldest` (force-reap oldest) |
 | `max_groups`         | usize           | `DEFAULT_MAX_GROUPS` = 1024 | cap on live work-groups including the default `""`; `0` = unlimited |
 
 ### LeaseConfig

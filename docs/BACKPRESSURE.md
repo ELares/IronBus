@@ -95,11 +95,12 @@ the specs below extend, but do not replace, them.
 - **Durable-log overflow policy (drop-new / drop-oldest).** A hard byte cap on the
   durable log (`LogConfig::max_total_bytes`, `serve --max-total-bytes`, `0` =
   unlimited) rejects an over-cap produce before any write with the non-fatal
-  `StorageError::AtCapacity`. The engine's `EngineConfig::disk_full_policy` decides
+  `StorageError::AtCapacity`; a full disk does it with `StorageError::DiskFull`. The
+  engine's `EngineConfig::disk_full_policy` decides
   what happens: `DropNew` (default) sheds the new write and increments
   `ironbus_produce_rejected_total`; `DropOldest` force-reaps the oldest sealed
-  segment to make room and surfaces a one-time `Poll::Truncated` to any consumer it
-  reaped past (`ironbus_segments_force_reaped_total`). Source:
+  segments of the same log to make room and surfaces a one-time `Poll::Truncated` to
+  any consumer it reaped past (`ironbus_segments_force_reaped_total`). Source:
   `crates/ironbus-server/src/engine.rs`, `crates/ironbus-storage/src/log.rs`. See
   [WAL.md](WAL.md) and RR-03 in [RISK_REGISTER.md](RISK_REGISTER.md).
 - **Per-connection consumer credit.** Each connection holds at most

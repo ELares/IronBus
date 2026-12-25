@@ -2550,7 +2550,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "ironbus_disk_free_bytes on the disk of the data directory, and ironbus_disk_min_free_bytes, which stay free. Where they meet, new messages are refused. Not shown if they are not known (-1), as for a broker in memory.",
+      "description": "ironbus_disk_free_bytes on the disk of the data directory, and ironbus_disk_min_free_bytes, which stay free. Where they meet, new messages are refused, or the oldest ones deleted with --disk-full-policy drop-oldest. Not shown if they are not known (-1), as for a broker in memory.",
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",

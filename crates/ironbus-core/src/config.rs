@@ -572,16 +572,16 @@ impl fmt::Display for ValidationError {
 }
 
 /// The coupled-set verdict over a fully-resolved config: the fatal errors (any one refuses
-/// the boot or keeps the old config on a reload) and the non-fatal warnings (a no-op setting,
-/// surfaced but not refused). The caller decides how to render each; the SET is validated as
+/// the boot or keeps the old config on a reload) and the non-fatal warnings (a setting that is hardly meant
+/// that way, surfaced but not refused). The caller decides how to render each; the SET is validated as
 /// a unit, so this carries EVERY violation, not just the first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigVerdict {
     /// The fatal coupled-set / range violations. A non-empty list refuses the boot (or keeps
     /// the old config on a reload).
     pub errors: Vec<ValidationError>,
-    /// The non-fatal warnings (a setting with no effect, e.g. `drop-oldest` with no byte cap, or one that
-    /// is hardly meant that way).
+    /// The non-fatal warnings (a setting that is hardly meant that way, such as a size limit with nothing that
+    /// deletes messages).
     pub warnings: Vec<String>,
 }
 
@@ -640,7 +640,7 @@ pub struct ResolvedConfig {
     /// the gate downstream with the canonical operator messages (and the existing tests expect parse
     /// to succeed and that gate to fire only in `validate_serve_config`); the IO-free unit tests set
     /// it `true` to exercise the durability teeth in the pure core. The non-durability rules
-    /// (segment-fit, retention-all-off, drop-oldest warning) always run.
+    /// (segment-fit, retention-all-off, the warning about a size limit) always run.
     pub enforce_durability_gate: bool,
 }
 
@@ -746,16 +746,7 @@ pub fn validate_coupled_sets(config: &ResolvedConfig) -> ConfigVerdict {
         ));
     }
 
-    // Coupled set 5: `drop-oldest` with no byte cap is a no-op (no produce is ever over-cap),
-    // so WARN (not refuse) so an operator who expected force-reap learns the cap is missing.
-    if config.disk_full_policy_drop_oldest && config.max_total_bytes == 0 {
-        verdict.warnings.push(
-            "backpressure.disk_full_policy = \"drop-oldest\" has no effect: \
-             storage.max_total_bytes is unset (0 = unlimited), so no produce is ever over-cap"
-                .to_string(),
-        );
-    }
-    // The opposite: with a cap and nothing that deletes messages, the log fills up once and for all. A
+    // Coupled set 5: with a cap and nothing that deletes messages, the log fills up once and for all. A
     // retained size above the cap is never reached.
     let is_size_bound =
         config.max_retained_bytes != 0 && config.max_retained_bytes <= config.max_total_bytes;
@@ -1141,15 +1132,15 @@ mod tests {
             .any(|e| e.0.contains("retention requested but every limit is 0")));
     }
 
+    /// It also makes room when the disk is full.
     #[test]
-    fn drop_oldest_with_no_cap_warns_but_does_not_fail() {
-        let mut c = base_resolved();
-        c.disk_full_policy_drop_oldest = true;
-        c.max_total_bytes = 0;
-        let v = validate_coupled_sets(&c);
-        assert!(v.is_ok(), "a no-op policy is a warning, not a fatal error");
-        assert_eq!(v.warnings.len(), 1);
-        assert!(v.warnings[0].contains("has no effect"));
+    fn drop_oldest_needs_no_cap() {
+        let c = ResolvedConfig {
+            disk_full_policy_drop_oldest: true,
+            max_total_bytes: 0,
+            ..base_resolved()
+        };
+        assert_eq!(validate_coupled_sets(&c), ConfigVerdict::default());
     }
 
     #[test]

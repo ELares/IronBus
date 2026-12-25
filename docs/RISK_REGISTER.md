@@ -113,7 +113,8 @@ the defending mechanism and a test cited to the source.
   each `0` = off), never the active segment and never below the slowest consumer's
   committed offset, counted as `ironbus_segments_reaped_total` (#13). The opt-in
   drop-oldest policy (`--disk-full-policy drop-oldest`) force-reaps the oldest
-  sealed segment to accept the produce, surfacing exactly one `Poll::Truncated`
+  sealed segments of a log to accept the produce, at the byte cap and on a full
+  device, surfacing exactly one `Poll::Truncated`
   to a consumer whose cursor fell below earliest-retained, counted as
   `ironbus_segments_force_reaped_total` (#82). Tested at the storage, engine,
   `/metrics`, and golden-path levels (including #133 step 8 over the real binary).

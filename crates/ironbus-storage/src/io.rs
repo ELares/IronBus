@@ -1352,6 +1352,22 @@ fn disk_space(file: &std::fs::File) -> Option<DiskSpace> {
     })
 }
 
+/// Writes everything to the disk that `dir` is on, of all programs. With Btrfs, the space of deleted files is free
+/// then.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn sync_whole_disk(dir: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let dir = std::fs::File::open(dir)?;
+    // SAFETY: this is a libc syscall wrapper that only takes a descriptor. `dir` owns a valid, open one that
+    // outlives the call.
+    #[allow(unsafe_code)]
+    match unsafe { libc::syncfs(dir.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// Reserves `len` backing blocks for `file` AND advances its LOGICAL length up to `len`, with the
 /// per-OS reservation recipe and a fallback ladder that bottoms out at grow-on-append (the
 /// `docs/PREALLOCATION.md` shim, primitive (a)).

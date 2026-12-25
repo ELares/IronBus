@@ -282,10 +282,12 @@ of stream. If that is not enough, its disk-full policy decides
   `AtCapacity`, the `produce_rejected` counter increments, and nothing is written. This
   is the "shed" half of the spill-then-shed policy. Durable topics use it (newest data
   is shed, older accepted data preserved).
-- `DropOldest` (opt-in, the default stream only): `Log::reap_oldest_forced` deletes the
-  *oldest sealed* segment ignoring consumer-safety, until the append succeeds. If no
-  sealed segment is left, because the active one could not be finished, it falls back to
-  the drop-new rejection. A consumer
+- `DropOldest` (opt-in): `Log::drop_oldest` deletes the *oldest sealed* segment of the
+  same log ignoring consumer-safety, until the append succeeds. No other log loses
+  anything. The default stream, each named stream, each partition and each priority lane
+  have a log of their own; streams in the shared log lose its oldest messages, whichever
+  stream they belong to. If no sealed segment is left, because the active one could not be
+  finished, it falls back to the drop-new rejection. A consumer
   whose records were force-reaped out from under it gets a one-time truncation signal
   on its next poll (see [recovery and truncation](#crash-mid-write-and-truncation)).
   Telemetry topics use it (freshest data matters most).
@@ -297,15 +299,38 @@ message before it accepts it ([PREALLOCATION.md](PREALLOCATION.md)). If there is
 quota of the user is used up, it refuses this message with `StorageError::DiskFull`. It keeps
 what it has, and goes on as soon as there is space again, without a restart. The producer is
 told `at capacity`, as at the cap, and `produce_rejected` counts it. Consumers go on. A broker
-that is started on a full disk behaves the same. This does not depend on the policy above,
-since deleting the oldest messages need not make any room: a snapshot or another program can
-have the space.
+that is started on a full disk behaves the same.
 
-It does not wait until the disk is completely full. `LogConfig::min_free_bytes` stay free, by
+Before a message is refused, the engine makes room in its log as it does at the cap, with
+retention and then, under `DropOldest`, by deleting the oldest segments. But another program or
+a snapshot can have the space, and then this frees nothing. So that not all messages go for
+nothing, `DropOldest` deletes none of them, and the message is refused,
+
+- if all messages of the log together are smaller than what is missing,
+- if the oldest segment of the log is in the cold store, and not on this disk,
+- while it waits for the space of the last messages that it has deleted, from whichever
+  stream, because less than half of that is free yet. That begins once it has been so for two
+  segments in a row. After a minute the engine deletes another one, and each time that has not
+  helped either, it waits twice as long. If a snapshot keeps everything, a busy broker thus
+  deletes two segments at once, and one after 1, 3, 7, 15 and 31 minutes, and so on.
+
+A file system can take a moment to free the space of a deleted file. Btrfs does it only every
+30 seconds, unless somebody asks for it. So on Linux the engine asks (`syncfs`), and gives the
+file system up to 100 ms before it refuses the message. ZFS cannot be asked like that, and can
+take a few seconds.
+
+If a log has only one segment, it has to start another one before it can delete that. If the disk
+does not even have the space for this, the message is refused.
+
+`DropOldest` counts for messages from producers. It deletes nothing to make room for a dead
+letter, a message that is only prepared in a transaction, or the copies on a cluster node.
+
+A log does not wait until the disk is completely full. `LogConfig::min_free_bytes` stay free, by
 default a twentieth of the disk, but at most 64 MiB. So other programs can go on, and so can
 the rest of the broker, which may use that space: positions of consumers, dead letters, the
-metadata of a cluster, and compaction. If others use that space up as well, or if the minimum
-is `0`, the following applies:
+metadata of a cluster, and compaction. Btrfs and ZFS count what is written only every 30 and 5
+seconds, so less can stay free there while much is written. If others use that space up as well,
+or if the minimum is `0`, the following applies:
 
 - If the next segment cannot be started for want of space, every write tries that again.
 - A consumer group whose position has been saved once can save it on a full disk, too, unless
@@ -381,6 +406,10 @@ seconds at the earliest.
 single oldest sealed segment *ignoring* consumer-safety, returning `None` when only the
 active segment remains. It can delete records below a slow group's cursor; the engine is
 responsible for surfacing the resulting truncation to that group.
+
+`Log::drop_oldest` decides first whether that can make room for a given record, and finishes
+the active segment if it is in the way. `SharedWal::drop_oldest` does the same for the shared
+log, and writes the checkpoint first that keeps the positions of its streams.
 
 ### Optional key-based compaction (#337): the opposite of the reaper
 
@@ -479,7 +508,7 @@ All of these are `ironbus serve` flags (`crates/ironbus-cli/src/main.rs`), mappe
 | `--max-age-ms` | `EngineConfig::max_age_ms` | 0 (off) | Age retention bound (ms): reap a sealed segment once all its records are older than this. |
 | `--max-messages` | `EngineConfig::max_messages` | 0 (off) | Count retention bound: reap while total record count exceeds this. |
 | `--checkpoint-interval` | `EngineConfig::checkpoint_interval` | 1024 | Checkpoint the cursor after it advances this many offsets. |
-| `--disk-full-policy` | `EngineConfig::disk_full_policy` | `drop-new` | `drop-new` (shed) or `drop-oldest` (force-reap the oldest sealed segment then accept). |
+| `--disk-full-policy` | `EngineConfig::disk_full_policy` | `drop-new` | What happens to a produce at the byte cap or on a full disk: `drop-new` (shed) or `drop-oldest` (force-reap the oldest sealed segments, then accept). |
 
 The 8 MiB edge segment size (`EDGE_SEGMENT_BYTES` in `core/src/format.rs`) is now
 selectable via the shipped profile switch (#87): `serve --profile edge-tiny` sets it,
@@ -540,9 +569,9 @@ code.
   separate durable-point watermark and no debounce/byte-advance trigger.
 - **A 90% disk high-water-mark forced reaper run and a periodic janitor timer.** #135's
   reaper is event-driven on every seal plus a 60 s age timer plus a forced run at 90%
-  disk. The shipped reap runs only on the produce path (after each successful produce) or
-  via the `DropOldest` reclaim loop; there is no disk-usage high-water trigger and no
-  standalone timer.
+  disk. The shipped reap runs only on the produce path: after each successful produce, and
+  before one is rejected at the byte cap or because no more than `min_free_bytes` would stay
+  free. The `DropOldest` reclaim loop follows only then. There is no standalone timer.
 - **`retention.consumer_safe` toggle and a per-consumer max-lag escape hatch.** #135
   exposes a `consumer_safe` flag (and an open question about a lag escape hatch).
   Consumer-safe retention (`Log::reap`) is always consumer-safe; the *only* way to delete
@@ -595,8 +624,8 @@ flagging (beyond the simply-not-yet-built items above). The code wins.
   `StorageError`, see RECOVERY.md section 3.4.)
 - **The README's "spill to disk then shed" is, for a single durable log, just "shed."**
   There is no second spill buffer to spill *into*; the active segment is already on disk,
-  so "spill then shed" collapses to: keep appending until the byte cap, then drop-new
-  (or drop-oldest). This is consistent with ADR 0001 (one log, no second structure), but
+  so "spill then shed" collapses to: keep appending until the byte cap or until the disk is
+  full, then drop-new (or drop-oldest). This is consistent with ADR 0001 (one log, no second structure), but
   the "spill" wording can mislead.
 - **The DLQ is not retained/reaped.** #135 treats every sealed segment as reapable under
   the three watermarks. The DLQ sink's log is opened with no byte cap and is not on the

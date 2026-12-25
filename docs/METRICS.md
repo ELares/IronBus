@@ -87,7 +87,7 @@ snapshot already dominates the replay increments nothing).
 |---------|--------------------------|--------------------|
 | `ironbus_produced_total` | A message is appended by `produce`. | Throughput baseline (the denominator for shed/drop rates). |
 | `ironbus_produced_bytes_total` | Logical message bytes (key + headers + payload) appended by `produce`. | Throughput / flash-wear baseline. |
-| `ironbus_produce_rejected_total` | A `produce` to any stream is rejected because its durable log is at or over its byte cap (`max_total_bytes`) and nothing in it may be deleted, because the disk is full, or because the daily write budget is used up. Nothing is written and no offset advances. | **Shed** (drop-new backpressure): the broker refuses the *new* write to protect the disk. The producer is told; nothing already durable is lost. |
+| `ironbus_produce_rejected_total` | A `produce` to any stream is rejected because its durable log is at or over its byte cap (`max_total_bytes`) or the disk is full, and deleting old messages is not allowed or does not help, or because the daily write budget is used up. Nothing is written and no offset advances. | **Shed** (drop-new backpressure): the broker refuses the *new* write to protect the disk. The producer is told; nothing already durable is lost. |
 | `ironbus_delivered_total` | A delivery is handed out by `poll` (a redelivery counts again). | Delivery baseline. |
 | `ironbus_redelivered_total` | A delivery whose lease had expired and the message was redelivered. | **Redelivery**: at-least-once retry, not loss. The signal that consumers are not acking in time. |
 | `ironbus_dead_lettered_total` | A message is dead-lettered: it exceeds `MaxDeliver`, or (with a dead-letter exchange configured) a TTL-expired/rejected message is routed to it. The message is committed past and moved to the dead-letter sink, recording the reason. | **Dead-letter**: a poison/expired/rejected message is removed from the main flow into the (default or configured) dead-letter sink rather than looping forever or vanishing. |
@@ -95,7 +95,7 @@ snapshot already dominates the replay increments nothing).
 | `ironbus_dlq_records_total` | A record is durably written to the dead-letter sink. | DLQ depth (survives restart): the durable complement of `dead_lettered`. |
 | `ironbus_acks_total` | A commit via `ack` (a `term` commits through the same path). | Commit baseline. |
 | `ironbus_segments_reaped_total` | A whole old **sealed** segment is reclaimed by **consumer-safe** retention (the size, age, or count bound). | **Reclaim, loss-free**: only fully-consumed segments are freed. Space reclamation, never consumer-visible loss. |
-| `ironbus_segments_force_reaped_total` | A whole old sealed segment is **force-reaped** by the disk-full **drop-oldest** policy to make room for an over-cap `produce`, ignoring consumer safety. | **Drop-oldest**: the data-loss-bearing reclamation. May delete records a slow consumer has not consumed; that consumer then sees a one-time truncation. |
+| `ironbus_segments_force_reaped_total` | A whole old sealed segment is **force-reaped** by the disk-full **drop-oldest** policy to make room for a `produce` to any stream at its byte cap or on a full disk, ignoring consumer safety. | **Drop-oldest**: the data-loss-bearing reclamation. May delete records a slow consumer has not consumed; that consumer then sees a one-time truncation. |
 | `ironbus_truncations_total` | A consumer's cursor had fallen **below the oldest retained record** (its data was force-reaped out from under it) and `poll` surfaces a one-time `Poll::Truncated`, resetting the cursor up to `earliest_retained`. One event per surfaced truncation (the same gap never re-counts). | **Skip**: a live consumer loses the span `[old_cursor, earliest_retained)`. Counted the moment it is surfaced so the skip is never silent. The consumer-side complement of `segments_force_reaped`. |
 | `ironbus_truncated_records_total` | The sum of the skipped record span over every `Poll::Truncated`. | The **record count** lost to truncations (the span of `ironbus_truncations_total`). A **consumer-truncation** quantity, not in the durable loss report, so it keeps #306's snapshot-only lower bound and is **not** replay-reconciled (#307). |
 | `ironbus_damage_skips_total` | The next messages for a consumer group are **damaged on disk** (their records fail their checksums), so the group is moved past them and its consumer is told. A streaming consumer that reads the same place again is told, and counted, again. | **Skip**: these messages are lost. The broker's log says where (see [Logs](#logs)). |
@@ -449,8 +449,8 @@ drop-new reject**: the append returns the non-fatal, distinct
 `1`. The budget shed is a **separate error from the disk-full byte-cap shed**
 (`StorageError::AtCapacity`) on purpose: no reap ever lowers today's physical-write
 meter, so the budget shed is **FINAL under every `disk_full_policy`** and **never
-triggers the `DropOldest` force-reap loop** (only the genuine byte-cap shed may
-force-reap). It **never weakens durability** (the record is dropped, not written
+triggers the `DropOldest` force-reap loop** (only the genuine byte cap or a full disk
+does). It **never weakens durability** (the record is dropped, not written
 unsynced), and the writer is not frozen (a budget shed is non-fatal). The first write
 of each day is always admitted, so the broker always makes daily progress. The
 dead-letter sink carries no budget (a poison record is durable evidence and must
@@ -712,10 +712,12 @@ The first two are read **out-of-band** in the scrape (the broker asks the filesy
 data directory), off the engine lock, like RSS. They are `-1` for an in-memory broker, and
 where the filesystem does not say how much space it has.
 
-A message is refused if it does not fit between the two. `ironbus_disk_full` is `1` once they
-are less than 1 MiB apart, and also if the last message was refused because the disk is full,
-which can have other reasons, such as a quota or a filesystem without free inodes. A refusal
-counts for 5 minutes, or until a message is accepted. The text of `/readyz` says the same.
+The disk is full for a message that does not fit between the two. `ironbus_disk_full` is `1`
+if the last message was refused because the disk is full, which can have other reasons, such
+as a quota or a filesystem without free inodes. A refusal counts for 5 minutes, or until a
+message is accepted. With `--disk-full-policy drop-new`, it is also `1` once the two are less
+than 1 MiB apart. With `drop-oldest`, that is normal, since old messages then make room for new
+ones. The text of `/readyz` says the same.
 
 ### RAM ratios (#574)
 
@@ -857,7 +859,7 @@ These events go with the metrics above and say where and why. The names are the 
 | `started the next segment; writes resume` | info | `log`, `segment` | The event above is over. |
 | `recovery dropped damaged records` | error | `log`, `segment`, `reason`, `records`, `bytes` | Found while opening the log. One line per segment. If the end of the newest segment was dropped, `records` is only the least number that this can be. |
 | `recovery dropped an unfinished write` | info | `log`, `segment`, `reason`, `bytes` | Normal after a crash or a power loss. Nobody was told that the message is safe. |
-| `deleted the oldest messages to make room, whether or not they were read` | warn | `oldest_kept`, `held_back` | `--disk-full-policy drop-oldest` at its size limit. |
+| `deleted the oldest messages to make room, whether or not they were read` | warn | `stream`, `held_back` | `--disk-full-policy drop-oldest`, at the size limit or on a full disk. `stream` is empty for the default stream, and `shared-wal` for the log that all named streams share. |
 | `messages were deleted before a consumer group read them` | warn | `stream`, `group`, `skipped`, `held_back` | The group was told, and continues with the oldest message kept. Not logged for a group that has never acknowledged anything, because it looks like a new one. |
 | `found damaged records` | error | `log`, `segment`, `reason`, `first_offset`, `last_offset`, `records`, `bytes` | Found while reading or while opening the log. The messages are lost. Written once per damaged place each time the broker runs, and once per segment at the start. |
 | `a segment has damaged records that were given up earlier` | info | `log`, `segment`, `records` | Found while opening the log. Nothing to do ([RECOVERY.md](RECOVERY.md) section 3.6). |

@@ -206,7 +206,7 @@ ROWS = [
         {"kind": "ts", "title": "Free space on the disk", "w": 12, "unit": "bytes",
          "targets": [(f"ironbus_disk_free_bytes{{{J}}} != -1", "free"),
                      (f"ironbus_disk_min_free_bytes{{{J}}} != -1", "minimum")],
-         "desc": "ironbus_disk_free_bytes on the disk of the data directory, and ironbus_disk_min_free_bytes, which stay free. Where they meet, new messages are refused. Not shown if they are not known (-1), as for a broker in memory."},
+         "desc": "ironbus_disk_free_bytes on the disk of the data directory, and ironbus_disk_min_free_bytes, which stay free. Where they meet, new messages are refused, or the oldest ones deleted with --disk-full-policy drop-oldest. Not shown if they are not known (-1), as for a broker in memory."},
     ]),
 ]
 

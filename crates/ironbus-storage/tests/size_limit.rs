@@ -166,6 +166,29 @@ fn a_full_log_goes_on_after_a_failure() {
     assert_eq!(appended.unwrap(), Offset::new(1));
 }
 
+/// It does not get going again by deleting any.
+#[test]
+fn a_log_that_stops_while_it_makes_room_keeps_its_messages() {
+    let inner = InMemoryFs::new();
+    let mut log = open(inner.clone(), LogConfig::new(30_000).unwrap());
+    for _ in 0..2 {
+        append(&mut log, &vec![7; 40_000]).unwrap();
+    }
+    log.sync().unwrap();
+    drop(log);
+
+    let (fs, control) = FaultFs::new(inner);
+    let config = LogConfig::default().with_max_total_bytes(60_000);
+    let mut log = Log::open(fs, ManualClock::new(), config).unwrap();
+    assert!(append(&mut log, b"next").unwrap_err().is_at_capacity());
+    control.set_fail_sync(true);
+    assert!(log.drop_oldest(&record(b"next")).is_err());
+    let error = append(&mut log, b"next").unwrap_err();
+    assert!(matches!(error, StorageError::WriterFrozen), "{error:?}");
+    assert_eq!(log.segment_count(), 2);
+    assert_eq!(log.earliest_offset(), Offset::ZERO);
+}
+
 proptest! {
     #[test]
     fn a_full_log_has_room_as_soon_as_its_messages_may_be_deleted(

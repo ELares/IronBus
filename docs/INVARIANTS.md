@@ -354,7 +354,7 @@ code, so a subsystem author must hold them too.
   The number of live work-groups is capped by `max_groups`. The durable log can
   be capped by `max_total_bytes` (the drop-new shed) and reclaimed by retention.
   Where: `EngineConfig` and `Engine::poll_in` / `produce` /
-  `append_with_policy` in `crates/ironbus-server/src/engine.rs`; the credit
+  `append_making_room` in `crates/ironbus-server/src/engine.rs`; the credit
   accounting via `LeaseTable::holds_active` in `crates/ironbus-core/src/lease.rs`;
   the byte cap in `Log::append` / `LogConfig` in
   `crates/ironbus-storage/src/log.rs`.

@@ -32,6 +32,19 @@ struct Space {
     can_shorten: bool,
     is_found_by_sync: bool,
     is_told: bool,
+    /// How many bytes the deleted files still take. `None` if they take none.
+    kept: Option<u64>,
+    /// How many bytes were free when somebody last waited for space, if a program is only told that.
+    counted: Option<u64>,
+}
+
+impl Space {
+    fn told(&self) -> Option<DiskSpace> {
+        self.is_told.then_some(DiskSpace {
+            free: self.counted.unwrap_or(self.free),
+            total: self.total,
+        })
+    }
 }
 
 impl Disk {
@@ -43,7 +56,9 @@ impl Disk {
 
     /// Changes how many bytes are free.
     pub fn set_free(&self, bytes: u64) {
-        lock(&self.space).free = bytes;
+        let mut space = lock(&self.space);
+        space.free = bytes;
+        space.counted = space.counted.map(|_| bytes);
     }
 
     /// Sets how large the disk says it is. At the start that is 0, so a log keeps nothing free unless its settings
@@ -75,6 +90,27 @@ impl Disk {
     /// start.
     pub fn set_told(&self, is_told: bool) {
         lock(&self.space).is_told = is_told;
+    }
+
+    /// Sets whether the files that are deleted from now on still take their space, because a snapshot has them,
+    /// for example. When that ends, the space of all of them becomes free.
+    pub fn set_keeps_deleted(&self, keeps_deleted: bool) {
+        let mut space = lock(&self.space);
+        let kept = space.kept.take();
+        if keeps_deleted {
+            space.kept = kept.or(Some(0));
+        } else {
+            space.free += kept.unwrap_or(0);
+        }
+    }
+
+    /// Sets whether the space of files that are deleted from now on is only free once somebody waits for it
+    /// ([`Filesystem::await_space`]), as with Btrfs. Until then, a program is not told either that a file has taken
+    /// some.
+    pub fn set_counts_when_awaited(&self, counts_when_awaited: bool) {
+        self.set_keeps_deleted(counts_when_awaited);
+        let mut space = lock(&self.space);
+        space.counted = counts_when_awaited.then_some(space.free);
     }
 }
 
@@ -149,7 +185,12 @@ impl Extent {
 
 impl Drop for Extent {
     fn drop(&mut self) {
-        self.shrink(0);
+        let mut space = lock(&self.disk.space);
+        let bytes = *lock(&self.bytes);
+        match &mut space.kept {
+            Some(kept) => *kept += bytes,
+            None => space.free += bytes,
+        }
     }
 }
 
@@ -177,6 +218,8 @@ impl<F: Filesystem> LimitedFs<F> {
                 can_shorten: true,
                 is_found_by_sync: false,
                 is_told: true,
+                kept: None,
+                counted: None,
             })),
         };
         let fs = LimitedFs {
@@ -273,6 +316,18 @@ impl<F: Filesystem> Filesystem for LimitedFs<F> {
     fn location(&self) -> String {
         self.inner.location()
     }
+
+    fn disk_space(&self) -> Option<DiskSpace> {
+        lock(&self.disk.space).told()
+    }
+
+    fn await_space(&self, _free: u64) {
+        let mut space = lock(&self.disk.space);
+        if space.counted.is_some() {
+            space.free += space.kept.replace(0).unwrap_or(0);
+            space.counted = Some(space.free);
+        }
+    }
 }
 
 /// A file of a [`LimitedFs`].
@@ -341,11 +396,7 @@ impl<F: RandomAccessFile> RandomAccessFile for LimitedFile<F> {
     }
 
     fn disk_space(&self) -> Option<DiskSpace> {
-        let space = lock(&self.extent.disk.space);
-        space.is_told.then_some(DiskSpace {
-            free: space.free,
-            total: space.total,
-        })
+        lock(&self.extent.disk.space).told()
     }
 }
 
@@ -428,6 +479,46 @@ mod tests {
 
         let error = fs.remove("b").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+
+        // Unless a snapshot has it.
+        disk.set_keeps_deleted(true);
+        drop(next);
+        for (name, free) in [("a", 8), ("c", 7), ("d", 6)] {
+            if name != "a" {
+                fs.create_new(name).unwrap().write_all_at(b"1", 0).unwrap();
+            }
+            disk.set_keeps_deleted(true);
+            fs.remove(name).unwrap();
+            assert_eq!(disk.free(), free);
+        }
+        disk.set_keeps_deleted(false);
+        assert_eq!(disk.free(), 10);
+        disk.set_keeps_deleted(false);
+        assert_eq!(disk.free(), 10);
+    }
+
+    #[test]
+    fn a_disk_can_count_late() {
+        let (fs, disk) = fs(10);
+        disk.set_counts_when_awaited(true);
+        let told = || fs.disk_space().unwrap().free;
+        let file = fs.create_new("a").unwrap();
+        file.write_all_at(b"123", 0).unwrap();
+        assert_eq!((disk.free(), told()), (7, 10));
+        fs.await_space(0);
+        assert_eq!((disk.free(), told()), (7, 7));
+        drop(file);
+        fs.remove("a").unwrap();
+        assert_eq!((disk.free(), told()), (7, 7));
+        fs.await_space(0);
+        assert_eq!((disk.free(), told()), (10, 10));
+
+        disk.set_free(4);
+        assert_eq!(told(), 4);
+        disk.set_counts_when_awaited(false);
+        let file = fs.create_new("b").unwrap();
+        file.write_all_at(b"1", 0).unwrap();
+        assert_eq!((disk.free(), told()), (3, 3));
     }
 
     #[test]
@@ -447,10 +538,13 @@ mod tests {
         assert_eq!((disk.free(), file.len().unwrap()), (3, 8));
 
         disk.set_total(100);
-        let space = file.disk_space().unwrap();
-        assert_eq!((space.free, space.total), (3, 100));
+        for space in [file.disk_space(), fs.disk_space()] {
+            let space = space.unwrap();
+            assert_eq!((space.free, space.total), (3, 100));
+        }
         disk.set_told(false);
         assert_eq!(file.disk_space(), None);
+        assert_eq!(fs.disk_space(), None);
         disk.set_can_reserve(false);
         file.preallocate(12).unwrap();
         assert_eq!((disk.free(), file.len().unwrap()), (3, 12));

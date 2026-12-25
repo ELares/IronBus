@@ -1219,6 +1219,8 @@ pub struct Log<F: Filesystem, C: Clock> {
     cold_config: ColdStorageConfig,
     /// The segment files that are still to be deleted.
     leftovers: Leftovers,
+    /// Whether the last record was refused because the disk is full.
+    is_disk_full: bool,
     /// When [`Log::housekeep`] goes on after a failure, on the monotonic clock.
     housekeeping_resumes_at: u64,
     /// The last search of [`Log::maybe_compact`], if it found nothing.
@@ -1741,6 +1743,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     cold_store: None,
                     cold_config: ColdStorageConfig::default(),
                     leftovers: Leftovers::default(),
+                    is_disk_full: false,
                     housekeeping_resumes_at: 0,
                     fruitless_search: None,
                 };
@@ -2403,6 +2406,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_store: None,
             cold_config: ColdStorageConfig::default(),
             leftovers: Leftovers::default(),
+            is_disk_full: false,
             housekeeping_resumes_at: 0,
             fruitless_search: None,
         };
@@ -3020,6 +3024,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_store: None,
             cold_config: ColdStorageConfig::default(),
             leftovers,
+            is_disk_full: false,
             housekeeping_resumes_at: 0,
             fruitless_search: None,
         };
@@ -3924,6 +3929,16 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     }
 
     fn append_inner(
+        &mut self,
+        source: AppendSource<'_>,
+        allow_roll: bool,
+    ) -> Result<Offset, StorageError> {
+        let appended = self.append_if_there_is_space(source, allow_roll);
+        self.is_disk_full = matches!(appended, Err(StorageError::DiskFull(_)));
+        appended
+    }
+
+    fn append_if_there_is_space(
         &mut self,
         source: AppendSource<'_>,
         allow_roll: bool,
@@ -5819,7 +5834,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return done;
         }
         let result = self
-            .finish_large_segment()
+            .finish_segment_in_the_way(bounds)
             .and_then(|()| self.finish_deletions())
             .and_then(|()| self.reap_into(&mut done.reaped, bounds, protect_below_offset))
             .map_err(|e| (HousekeepingStep::Retention, e))
@@ -5834,19 +5849,39 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         done
     }
 
-    /// Finishes the active segment if the log is at its size limit and much of that is in this segment, so
-    /// that it can be deleted, too. Without all finished segments, less than a quarter of the limit is in use.
+    /// Finishes the active segment if the log needs room and this segment is in the way, so that it can be
+    /// deleted, too:
     ///
-    /// The segment can be that large if there was no limit or a higher one when it was started, or if a
-    /// message is.
-    ///
-    /// If the disk is full, this does nothing. The deletions that follow make room for the next call.
-    pub(crate) fn finish_large_segment(&mut self) -> Result<(), StorageError> {
-        if !self.is_at_capacity() {
-            return Ok(());
+    /// - At the size limit, if much of that is in this segment. Without all finished segments, less than a
+    ///   quarter of the limit is in use then. The segment can be that large if there was no limit or a higher
+    ///   one when it was started, or if a message is.
+    /// - On a full disk, if there is no other segment. That only matters if `bounds` can delete one.
+    pub(crate) fn finish_segment_in_the_way(
+        &mut self,
+        bounds: RetentionBounds,
+    ) -> Result<(), StorageError> {
+        if self.is_at_capacity() {
+            self.finish_active_segment(self.config.max_total_bytes / 4)
+        } else if self.is_disk_full && bounds != RetentionBounds::default() {
+            self.finish_only_segment()
+        } else {
+            Ok(())
         }
+    }
+
+    /// Finishes the active segment if the log has no other one.
+    fn finish_only_segment(&mut self) -> Result<(), StorageError> {
+        match self.segments.len() {
+            1 => self.finish_active_segment(0),
+            _ => Ok(()),
+        }
+    }
+
+    /// Finishes the active segment if its records have more than `bytes`. If the disk does not even have space
+    /// for that, this does nothing. The deletions that follow make some for the next call.
+    fn finish_active_segment(&mut self, bytes: u64) -> Result<(), StorageError> {
         let finished = self.ensure_writable().and_then(|()| {
-            if self.active_record_bytes() > self.config.max_total_bytes / 4 {
+            if self.active_record_bytes() > bytes {
                 self.roll()?;
             }
             Ok(())
@@ -5926,6 +5961,69 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // concurrent reader can seek into it. A no-op if no plane is built.
         self.republish_read_plane();
         Ok(Some(freed))
+    }
+
+    /// Deletes the oldest segment to make room for `record`, which was refused because the log is full, whether
+    /// or not its messages were read ([`Log::reap_oldest_forced`]). `None` if that cannot help, so that the
+    /// record has to be refused for good:
+    ///
+    /// - At the size limit of the log, if there is no finished segment.
+    /// - On a full disk, if others have taken so much space that all messages of the log together do not take what
+    ///   is missing, or if the oldest ones are not on this disk.
+    ///
+    /// If the active segment is the only one on a full disk, it is finished and deleted. That needs a little space
+    /// for the next one.
+    ///
+    /// The space of a deleted segment need not be free at once, and a snapshot can keep it for long. So the caller
+    /// has to see whether it is before it deletes another one, or all messages could go for nothing.
+    ///
+    /// # Errors
+    /// As [`Log::reap_oldest_forced`], and [`StorageError::WriterFrozen`] if finishing the active segment fails.
+    pub fn drop_oldest(
+        &mut self,
+        record: &Append<'_>,
+    ) -> Result<Option<ReapOutcome>, StorageError> {
+        match self.prepare_drop(record)? {
+            Some(_) => self.reap_oldest_forced(),
+            None => Ok(None),
+        }
+    }
+
+    /// Decides whether [`Log::drop_oldest`] deletes the oldest segment, and finishes it if necessary. Returns where
+    /// it ends.
+    pub(crate) fn prepare_drop(
+        &mut self,
+        record: &Append<'_>,
+    ) -> Result<Option<u64>, StorageError> {
+        let finished = if self.is_at_capacity() {
+            self.finish_active_segment(self.config.max_total_bytes / 4)
+        } else if self.would_make_room(record) {
+            self.finish_only_segment()
+        } else {
+            return Ok(None);
+        };
+        // If only the next segment could not be started, the log has said so, and tries it again each time.
+        if self.freeze_reason.is_some() {
+            finished?;
+        }
+        Ok(self.segments.get(1).map(SegmentSlot::covered_base_offset))
+    }
+
+    /// Whether deleting messages can make room for `record` on a full disk, as far as the log knows.
+    fn would_make_room(&self, record: &Append<'_>) -> bool {
+        // More than the frame of a record and its subject take, and the header and footer of a segment.
+        const OVERHEAD: u64 = 1024;
+        // The space of an offloaded segment is on another machine.
+        let is_offloaded = |id| matches!(&self.cold_manifest, Some(m) if m.contains(id));
+        let is_oldest_here = self.segments.first().is_some_and(|s| !is_offloaded(s.id));
+        let record = (record.key.len() + record.headers.len() + record.payload.len()) as u64;
+        let missing = self.fs.disk_space().map_or(0, |space| {
+            space
+                .min_free(self.config.min_free_bytes)
+                .saturating_add(record + OVERHEAD)
+                .saturating_sub(space.free)
+        });
+        is_oldest_here && missing <= self.durable_record_bytes()
     }
 
     /// TRUNCATES the log so its durable bytes end exactly at `target` — dropping the suffix

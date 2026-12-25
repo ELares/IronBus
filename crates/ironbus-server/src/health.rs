@@ -159,11 +159,14 @@ struct DiskMetrics {
     /// Whether the last message was refused because the disk is full ([`EngineAccess::refuses_for_space`]). That
     /// does not follow from the numbers: the user can have a quota, for example.
     is_refusing: bool,
+    /// Whether old messages make room for new ones ([`EngineAccess::drops_oldest`]). Then it is normal that no more
+    /// than the minimum is free.
+    drops_oldest: bool,
 }
 
 impl DiskMetrics {
     /// Asks the file system. This does not go through the append actor, since it is not the engine's state.
-    fn read(disk: Option<DataDisk<'_>>, is_refusing: bool) -> DiskMetrics {
+    fn read(disk: Option<DataDisk<'_>>, is_refusing: bool, drops_oldest: bool) -> DiskMetrics {
         let known = disk.and_then(|disk| {
             let space = DiskSpace::of_directory(disk.dir)?;
             Some((space.free, space.min_free(disk.min_free_bytes)))
@@ -179,6 +182,7 @@ impl DiskMetrics {
             free,
             min_free,
             is_refusing,
+            drops_oldest,
         }
     }
 
@@ -186,7 +190,8 @@ impl DiskMetrics {
     /// to fit in between. A few are larger than this margin.
     fn is_low(self) -> bool {
         const MARGIN: i64 = 1 << 20;
-        self.free >= 0 && self.free.saturating_sub(self.min_free) < MARGIN
+        let is_low = self.free >= 0 && self.free.saturating_sub(self.min_free) < MARGIN;
+        is_low && !self.drops_oldest
     }
 
     fn is_full(self) -> bool {
@@ -481,7 +486,7 @@ where
     let raw_path = parts.next().unwrap_or("");
     let read_disk = || {
         let is_refusing = engine.refuses_for_space(clock.now_monotonic_nanos());
-        DiskMetrics::read(disk, is_refusing)
+        DiskMetrics::read(disk, is_refusing, engine.drops_oldest())
     };
     if method != "GET" {
         return respond(
@@ -1474,10 +1479,10 @@ fn edge_metric_lines(edge: &EdgeMetrics, rss: Option<u64>, disk: DiskMetrics) ->
         "# HELP ironbus_disk_free_bytes Free (available-to-an-unprivileged-process) bytes on the filesystem the durable log lives on, or -1 for an in-memory broker or when it cannot be read on this platform.\n\
          # TYPE ironbus_disk_free_bytes gauge\n\
          ironbus_disk_free_bytes {free}\n\
-         # HELP ironbus_disk_min_free_bytes Bytes that stay free on that filesystem: a log that needs some of them refuses new messages. -1 if ironbus_disk_free_bytes is.\n\
+         # HELP ironbus_disk_min_free_bytes Bytes that stay free on that filesystem: the disk is full for a message that needs some of them. -1 if ironbus_disk_free_bytes is.\n\
          # TYPE ironbus_disk_min_free_bytes gauge\n\
          ironbus_disk_min_free_bytes {min_free}\n\
-         # HELP ironbus_disk_full Whether there is no space for more messages (1) or there is (0). 1 if the last one was refused for that reason in the last 5 minutes, or if less than 1 MiB is free above the minimum.\n\
+         # HELP ironbus_disk_full Whether there is no space for more messages (1) or there is (0). 1 if the last one was refused for that reason in the last 5 minutes, or if less than 1 MiB is free above the minimum and the overflow policy is drop-new.\n\
          # TYPE ironbus_disk_full gauge\n\
          ironbus_disk_full {is_full}\n",
         free = disk.free,
@@ -6522,6 +6527,7 @@ mod tests {
             free,
             min_free,
             is_refusing,
+            drops_oldest: false,
         };
         let streams = "ready, but 2 stream(s) are not available; the broker's log says why";
         for enough in [
@@ -6547,7 +6553,20 @@ mod tests {
             let what =
                 "new messages are refused because the disk is full; the broker's log says more";
             assert_eq!(ready_text(0, refusing), format!("ready, but {what}"));
+            // Old messages were to make room, but that did not work.
+            let refusing = DiskMetrics {
+                drops_oldest: true,
+                ..refusing
+            };
+            assert!(refusing.is_full());
+            assert_eq!(ready_text(0, refusing), format!("ready, but {what}"));
         }
+        let made_room = DiskMetrics {
+            drops_oldest: true,
+            ..disk(5_000_000, 5_000_000, false)
+        };
+        assert!(!made_room.is_full());
+        assert_eq!(ready_text(0, made_room), "ready");
     }
 
     #[test]
