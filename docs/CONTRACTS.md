@@ -402,7 +402,9 @@ offset). The default work-group's checkpoint file is `cursor.ckpt`; a named grou
 name is a safe, reversible filename. The OFFLINE `admin consumer-reset` verb (#299) rewrites
 this exact file: it writes the `AckCursor::resume(target)` snapshot (committed watermark, no
 ahead set) through the same dual-slot CRC checkpoint, so the broker's recovery reads it
-natively. The canonical filename helper is `ironbus_storage::naming::cursor_checkpoint_name`,
+natively. It also removes the group's delivery counts, `attempts.ckpt` or
+`attempts-<hex(name)>.ckpt`. The canonical filename helpers are
+`ironbus_storage::naming::cursor_checkpoint_name` and `attempts_checkpoint_name`,
 which the engine and the offline verb share so the names cannot drift.
 
 These cursor files live at the DATA-DIR ROOT for the DEFAULT stream `""`. A NAMED stream's

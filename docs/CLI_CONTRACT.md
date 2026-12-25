@@ -355,8 +355,9 @@ has torn the very first write, so there was no position to lose. `group info` of
 is exit 3 too, with the message on stderr.
 
 `group reset` reuses `ironbus.cli.admin-consumer-reset.v1`; `dlq peek` reuses the `dump --dlq`
-record stream; `dlq redrive` reuses `ironbus.cli.admin-dlq-redrive.v1`. The `group-purge`/
-`stream-purge` schemas are byte-identical to their `-rm` twins (the durable mutation is the same).
+record stream; `dlq redrive` reuses `ironbus.cli.admin-dlq-redrive.v1`. The `group-purge` and
+`stream-purge` objects have the same fields as those of `-rm`. If `stream rm` removes a stream whose
+log cannot be read, its object also has `unreadable`, a text that says why, and `records_dropped` is `0`.
 `stream bind`'s `route_persisted` is always `false`: the subject→stream route is applied at broker
 runtime over the wire (`BindSubject`, admin scope) and is not stored in the data directory, so the
 verb only declares the target stream's log (`target_declared`).
@@ -498,8 +499,8 @@ itself having failed. Three conditions return `3`:
    is in the trailing loss object and counted in the result object's `detail`.
 2. A `--max-lag` threshold was exceeded (3.3): the lag query succeeded and returned a real
    number, but the number breaches the operator's threshold.
-3. The saved position of a work-group is damaged (`verify`, `group ls`, `group info`) or lies outside
-   its log (`verify`).
+3. The saved position of a work-group is damaged (`verify`, `group ls`, `group info`) or lies past the
+   end of its log (`verify`).
 
 In all these cases the command SUCCEEDED at its job (it scrubbed, it dumped, it measured); the
 non-zero code communicates the DEGRADED FINDING, not a command failure. Under `--json` the

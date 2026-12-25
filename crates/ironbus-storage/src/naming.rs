@@ -65,6 +65,20 @@ pub fn cursor_checkpoint_name(group: &str) -> String {
     }
 }
 
+/// The file with the delivery counts of a work-group's messages (#358), beside its cursor checkpoint:
+/// `attempts.ckpt` for the default group (the empty name), else `attempts-<hex(name)>.ckpt`.
+#[must_use]
+pub fn attempts_checkpoint_name(group: &str) -> String {
+    if group.is_empty() {
+        "attempts.ckpt".to_string()
+    } else {
+        format!(
+            "attempts-{}{NAMED_CURSOR_SUFFIX}",
+            hex_encode(group.as_bytes())
+        )
+    }
+}
+
 /// Lowercase-hex-encodes bytes, for embedding a graphic-ASCII work-group name in a safe,
 /// reversible filename. A 16-entry nibble table makes the encoding total (no fallback, the index
 /// is provably in bounds), so it can never silently emit a wrong digit.

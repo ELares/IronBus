@@ -1259,12 +1259,14 @@ Notes:
     the same exclusive lock (refuse with exit 5 if a broker is running). group ls/info report each
     work-group's committed offset, lag, and whether its cursor is in range; group reset is the same
     cursor rewrite as admin consumer-reset (a convenience alias). group purge/rm DROP a group's
-    durable cursor (a missing group is not-found, exit 2). stream ls/info report each stream's
+    position and delivery counts (a missing group is not-found, exit 2). stream ls/info report each stream's
     durable range, record count, and recovery loss bit (the default stream is the root log);
     stream create declares a named stream's log; stream bind declares the binding's target stream
     offline and explains that the subject->stream ROUTE itself is applied at broker runtime over the
-    wire (BindSubject, admin scope) and is not persisted in the data directory. stream purge/rm are
-    DESTRUCTIVE: they drop a named stream's records (the default stream cannot be purged here).
+    wire (BindSubject, admin scope) and is not persisted in the data directory. stream purge drops a
+    named stream's records, and the next one gets the offset it would have got anyway. stream rm removes
+    the stream with its dead letters and the positions of its groups, even if its log cannot be read.
+    Neither works on the default stream, or with shared-wal storage.
     Every DESTRUCTIVE verb (group/stream purge|rm) REQUIRES an explicit --force (or --yes): without
     it the verb REFUSES and deletes nothing (exit 1), after printing how many records/cursors it
     would remove; under --json the flag is mandatory (there is no interactive prompt). A purge/rm of
@@ -11814,7 +11816,7 @@ fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         }
         "purge" => {
             let (pos, m) = parse_mgmt_args("stream purge", rest, 1, true)?;
-            cmd_stream_purge(
+            cmd_stream_delete(
                 Path::new(&m.data_dir),
                 &pos[0],
                 "purge",
@@ -11825,7 +11827,7 @@ fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         }
         "rm" => {
             let (pos, m) = parse_mgmt_args("stream rm", rest, 1, true)?;
-            cmd_stream_purge(Path::new(&m.data_dir), &pos[0], "rm", m.force, m.json, out)
+            cmd_stream_delete(Path::new(&m.data_dir), &pos[0], "rm", m.force, m.json, out)
         }
         other => Err(CliError::Usage(format!(
             "unknown stream subcommand `{other}` (expected ls|info|create|bind|purge|rm)"
@@ -12987,7 +12989,7 @@ struct VerifyReport {
     /// Every consumer cursor's committed offset and whether it is valid against the durable range of its log,
     /// with the path of the log as in [`ScrubEvent::log`].
     cursors: Vec<(String, CursorStatus)>,
-    /// The number of cursors that are out of range (a cursor-vs-log mismatch): a data-integrity
+    /// The number of cursors that are past the end of their log (a cursor-vs-log mismatch): a data-integrity
     /// finding that trips the non-zero exit even when the log itself is clean.
     cursor_mismatches: usize,
     /// The cursors that cannot be read, with their logs. A damaged one trips the non-zero exit too (#1206).
@@ -13004,7 +13006,7 @@ struct VerifyReport {
 #[cfg(unix)]
 impl VerifyReport {
     /// `true` when verify found nothing wrong: the log is clean (or torn-tail-only, NOT data loss)
-    /// AND no cursor is out of range or damaged. A present quarantine store is NOT itself an issue (it is
+    /// AND no cursor is past the end of its log or damaged. A present quarantine store is NOT itself an issue (it is
     /// the expected forensic residue of a prior repair), so it does not flip this.
     fn is_clean(&self) -> bool {
         self.exit_code() == 0
@@ -13014,6 +13016,19 @@ impl VerifyReport {
     fn damaged_cursors(&self) -> impl Iterator<Item = &(String, UnreadableCursor)> {
         let unreadable = self.unreadable_cursors.iter();
         unreadable.filter(|(_, cursor)| cursor.is_damaged)
+    }
+
+    /// Says how many groups have not confirmed records that are deleted, which is not an issue.
+    fn write_cursor_note(&self, out: &mut impl Write) -> Result<(), CliError> {
+        let is_behind = |(_, c): &&(String, CursorStatus)| !c.in_range && !c.is_past_end;
+        let behind = self.cursors.iter().filter(is_behind).count();
+        if behind > 0 {
+            writeln!(
+                out,
+                "  note: {behind} cursor(s) are before the oldest record of their log: records were deleted that the group had not confirmed"
+            )?;
+        }
+        Ok(())
     }
 
     /// The frozen exit code this verify run returns: 4 ([`EXIT_CORRUPT`]) if a log could not be read, else
@@ -13041,8 +13056,8 @@ impl VerifyReport {
 ///    `open_or_upgrade`) NEVER writes the v1 marker on an absent dir; a fully-valid FUTURE marker is
 ///    a structural block (exit 4), exactly as the broker would refuse to open it.
 /// 3. Validate every consumer cursor against the durable range of its log via [`cursors_of`] (read-only),
-///    flagging a cursor below `earliest_retained` or above `durable_head` as a mismatch, and list those
-///    that cannot be read ([`unreadable_cursors`]).
+///    flagging one above `durable_head` as a mismatch, and list those that cannot be read
+///    ([`unreadable_cursors`]).
 /// 4. Count the DLQ via [`read_dlq_entries`] (read-only) and report the forensic
 ///    [`quarantine`](ironbus_storage::quarantine) footprint
 ///    via [`ironbus_storage::quarantine::persisted_bytes`] (read-only).
@@ -13055,8 +13070,8 @@ impl VerifyReport {
 #[cfg(unix)]
 fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), CliError> {
     // 1) The segment integrity scan: read-only, the same plan `scrub` computes (so the two agree). And
-    // 3) every consumer cursor, validated against the durable range of its log. A cursor out of
-    //    range is a cursor-vs-log mismatch the broker would clamp on next start; verify reports it.
+    // 3) every consumer cursor, validated against the durable range of its log. A cursor past the end
+    //    is a cursor-vs-log mismatch the broker would clamp on next start; verify reports it.
     let mut cursors = Vec::new();
     let mut unreadable = Vec::new();
     let plan = ScrubPlan::scan(data_dir, |log, reader| {
@@ -13066,7 +13081,7 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
         unreadable.extend(found.map(|cursor| (log.to_string(), cursor)));
         Ok(())
     })?;
-    let cursor_mismatches = cursors.iter().filter(|(_, c)| !c.in_range).count();
+    let cursor_mismatches = cursors.iter().filter(|(_, c)| c.is_past_end).count();
 
     // 2) The layout marker (#670), read-only: a future marker is a structural block (exit 4), exactly
     //    as the broker would refuse the open; an absent/torn marker is treated as v1 WITHOUT writing.
@@ -13153,7 +13168,7 @@ fn write_verify_human(
             "verify: {} is clean ({} segment(s) CRC-valid, {} cursor(s) in range, {} DLQ record(s), layout {})",
             data_dir.display(),
             report.plan.segments,
-            report.cursors.len(),
+            report.cursors.iter().filter(|(_, c)| c.in_range).count(),
             report.dlq_records,
             layout,
         )?;
@@ -13165,6 +13180,7 @@ fn write_verify_human(
             )?;
         }
         report.plan.write_notes(false, out)?;
+        report.write_cursor_note(out)?;
         if report.quarantine_bytes > 0 {
             writeln!(
                 out,
@@ -13185,7 +13201,7 @@ fn write_verify_human(
         report.damaged_cursors().count(),
     )?;
     report.plan.write_events(out)?;
-    for (log, c) in report.cursors.iter().filter(|(_, c)| !c.in_range) {
+    for (log, c) in report.cursors.iter().filter(|(_, c)| c.is_past_end) {
         let group = if c.group.is_empty() {
             "(default)"
         } else {
@@ -13193,7 +13209,7 @@ fn write_verify_human(
         };
         writeln!(
             out,
-            "  {}cursor group={group} committed={} out-of-range (cursor-vs-log mismatch)",
+            "  {}cursor group={group} committed={} is past the end of the log (cursor-vs-log mismatch)",
             log_label(log),
             c.committed,
         )?;
@@ -13212,6 +13228,7 @@ fn write_verify_human(
         )?;
     }
     report.plan.write_notes(false, out)?;
+    report.write_cursor_note(out)?;
     report.plan.write_refusal(out)?;
     // For damaged records in a finished segment, the lines above say what to do. No repair changes a cursor.
     let what_next = if report.plan.is_refused() || report.plan.events.is_empty() {
@@ -13228,7 +13245,7 @@ fn write_verify_human(
 
 /// Renders the `verify` result as the single versioned `--json` object (`ironbus.cli.verify.v1`): the
 /// segment tallies + per-span `events` (the same field names the loss report and `scrub` use), the
-/// `cursors` array (group / committed / `in_range`), the `unreadable_cursors`, the `dlq_records` count,
+/// `cursors` array (group / committed / `in_range` / `past_end`), the `unreadable_cursors`, the `dlq_records` count,
 /// the `quarantine_bytes` footprint, the `layout_version`, the `exit_code` it is about to return, and
 /// `ok` (clean exit-0).
 #[cfg(unix)]
@@ -13257,11 +13274,12 @@ fn write_verify_json(
         }
         write!(
             out,
-            "{{{}\"group\":\"{}\",\"committed\":{},\"in_range\":{}}}",
+            "{{{}\"group\":\"{}\",\"committed\":{},\"in_range\":{},\"past_end\":{}}}",
             log_json(log),
             escape_json(&c.group),
             c.committed,
             c.in_range,
+            c.is_past_end,
         )?;
     }
     write!(out, "],\"cursor_mismatches\":{},", report.cursor_mismatches)?;
@@ -14790,10 +14808,10 @@ fn cmd_group_info(
     Ok(())
 }
 
-/// Runs `group purge`/`group rm` (#586): DROP a work-group's durable cursor checkpoint, under the
+/// Runs `group purge`/`group rm` (#586): DROP a work-group's position and its delivery counts, under the
 /// exclusive data-dir lock on a STOPPED broker. DESTRUCTIVE, so it is gated on an explicit `--force`
 /// (refused otherwise, deleting nothing) and a missing group is NOT-FOUND (exit 2). `verb` is the
-/// wording (`purge`/`rm`); the durable mutation is identical (a group's only footprint is its cursor).
+/// wording (`purge`/`rm`); both do the same.
 #[cfg(unix)]
 fn cmd_group_drop(
     data_dir: &Path,
@@ -14812,7 +14830,7 @@ fn cmd_group_drop(
     // the flag is mandatory (there is no interactive prompt to fall back on).
     if !force {
         return Err(CliError::Usage(format!(
-            "group {verb} {label} would DROP the group's durable cursor: pass --force (or --yes) to confirm \
+            "group {verb} {label} would DROP the group's position: pass --force (or --yes) to confirm \
              (nothing was deleted)"
         )));
     }
@@ -14824,7 +14842,7 @@ fn cmd_group_drop(
         // A missing group is not-found (exit 2): a purge/rm of a non-existent group is never a silent
         // success (the count-of-what-was-deleted contract — there was nothing to delete).
         return Err(CliError::NotFound(format!(
-            "no work-group {label} (no durable cursor checkpoint to {verb})"
+            "no work-group {label} (nothing of it is saved)"
         )));
     }
     if json {
@@ -14834,10 +14852,7 @@ fn cmd_group_drop(
             escape_json(group),
         )?;
     } else {
-        writeln!(
-            out,
-            "group {verb}: removed the durable cursor of group {label}"
-        )?;
+        writeln!(out, "group {verb}: removed the position of group {label}")?;
     }
     Ok(())
 }
@@ -15062,13 +15077,12 @@ fn cmd_stream_bind(
     Ok(())
 }
 
-/// Runs `stream purge`/`stream rm` (#586): DROP a NAMED stream's records, under the exclusive
-/// data-dir lock on a STOPPED broker. DESTRUCTIVE, so it is gated on an explicit `--force` (refused
-/// otherwise, deleting nothing) and a missing stream is NOT-FOUND (exit 2). The default stream `""`
-/// cannot be purged here. `verb` is the wording (`purge`/`rm`); the durable mutation is identical (a
-/// named stream's only durable content is its records).
+/// Runs `stream purge` and `stream rm` (#586) under the exclusive data-dir lock on a STOPPED broker. `purge` deletes
+/// the records of a NAMED stream, and `rm` the stream itself, with its dead letters and the positions of its groups.
+/// DESTRUCTIVE, so it is gated on an explicit `--force` (refused otherwise, deleting nothing) and a missing stream is
+/// NOT-FOUND (exit 2). The default stream `""` is the root log and cannot be deleted here.
 #[cfg(unix)]
-fn cmd_stream_purge(
+fn cmd_stream_delete(
     data_dir: &Path,
     stream: &str,
     verb: &str,
@@ -15076,6 +15090,9 @@ fn cmd_stream_purge(
     json: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    use ironbus_storage::admin::{purge_stream, remove_stream, stream_summary};
+    use ironbus_storage::layout::SHARED_WAL_SUBDIR;
+
     // The default stream is the root log; refuse it here up front (it is never a streams/ child).
     if stream.is_empty() {
         return Err(CliError::Usage(format!(
@@ -15087,37 +15104,66 @@ fn cmd_stream_purge(
             "stream {verb} needs a valid NAMED stream name (1 to 128 graphic-ASCII bytes), got {stream:?}"
         )));
     }
+    let fs = StdFs::new(data_dir.to_path_buf());
+    if fs.subdir_exists(SHARED_WAL_SUBDIR)? {
+        return Err(CliError::Usage(format!(
+            "stream {verb} cannot delete a single stream here, because all streams share one log \
+             (--storage-mode shared-wal)"
+        )));
+    }
+    let map_err = |e| map_mgmt_storage_err(data_dir, &e);
     // Fail-closed: REFUSE without --force, deleting nothing (exit 1). To make the count-of-what-would-
     // be-deleted message honest without mutating, peek the stream's record count read-only first; a
     // missing stream is still not-found here (so a typo with --force absent is exit 2, not a fake
     // count). Under --json the flag is mandatory (no prompt).
     if !force {
-        let s = ironbus_storage::admin::stream_summary(&StdFs::new(data_dir.to_path_buf()), stream)
-            .map_err(|e| map_mgmt_storage_err(data_dir, &e))?;
+        let records = match stream_summary(&fs, stream) {
+            Ok(summary) => format!("{} record(s)", summary.records),
+            Err(e @ StorageError::Io(_)) => return Err(map_err(e)),
+            // That does not keep it from being deleted.
+            Err(e) => format!("an unknown number of records ({e})"),
+        };
+        let more = match verb {
+            "rm" => ", its dead letters and the positions of its groups",
+            _ => "",
+        };
         return Err(CliError::Usage(format!(
-            "stream {verb} {stream:?} would DROP {} record(s): pass --force (or --yes) to confirm \
-             (nothing was deleted)",
-            s.records,
+            "stream {verb} {stream:?} would DROP {records}{more}: pass --force (or --yes) to confirm \
+             (nothing was deleted)"
         )));
     }
-    // --force given: take the lock and perform the destructive purge. The storage op opens the stream
-    // read-only FIRST (validating the chain), so a corrupt/missing stream is refused before deletion.
+    // --force given: take the lock and delete.
     let _lock = lock_stopped_broker(data_dir, &format!("{verb} the stream in"))?;
-    let outcome = ironbus_storage::admin::purge_stream(&StdFs::new(data_dir.to_path_buf()), stream)
-        .map_err(|e| map_mgmt_storage_err(data_dir, &e))?;
+    let (records, segments) = if verb == "rm" {
+        let removed = remove_stream(&fs, stream).map_err(map_err)?;
+        (removed.records, removed.segments_removed)
+    } else {
+        let purged = purge_stream(&fs, SystemClock::new(), stream).map_err(map_err)?;
+        (Ok(purged.records), purged.segments_removed)
+    };
+    // Nobody knows how many records there were in a log that cannot be read.
+    let unreadable = records.as_ref().err().map(ToString::to_string);
+    let records = records.unwrap_or(0);
     if json {
+        let unreadable = unreadable.map(|e| format!(",\"unreadable\":\"{}\"", escape_json(&e)));
         writeln!(
             out,
-            "{{\"schema\":\"ironbus.cli.stream-{verb}.v{STREAM_PURGE_SCHEMA_VERSION}\",\"stream\":\"{}\",\"records_dropped\":{},\"segments_removed\":{},\"ok\":true,\"exit_code\":0}}",
+            "{{\"schema\":\"ironbus.cli.stream-{verb}.v{STREAM_PURGE_SCHEMA_VERSION}\",\"stream\":\"{}\",\"records_dropped\":{records},\"segments_removed\":{segments}{},\"ok\":true,\"exit_code\":0}}",
             escape_json(stream),
-            outcome.records,
-            outcome.segments_removed,
+            unreadable.unwrap_or_default(),
         )?;
     } else {
+        let records = match unreadable {
+            Some(e) => format!("an unknown number of records ({e})"),
+            None => format!("{records} record(s)"),
+        };
+        let done = match verb {
+            "rm" => format!("removed stream {stream:?} with {records}"),
+            _ => format!("dropped {records} from stream {stream:?}"),
+        };
         writeln!(
             out,
-            "stream {verb}: dropped {} record(s) from stream {stream:?} ({} segment file(s) removed)",
-            outcome.records, outcome.segments_removed,
+            "stream {verb}: {done} ({segments} segment file(s) removed)"
         )?;
     }
     Ok(())
@@ -15247,7 +15293,7 @@ fn cmd_stream_bind(
     Err(mgmt_unix_only("stream bind"))
 }
 #[cfg(not(unix))]
-fn cmd_stream_purge(
+fn cmd_stream_delete(
     data_dir: &Path,
     stream: &str,
     verb: &str,
@@ -18981,7 +19027,9 @@ mod tests {
         assert_eq!(e.exit_code(), EXIT_HANDLED_CORRUPTION, "{e}");
         let text = String::from_utf8(buf).unwrap();
         assert!(
-            text.contains("\"group\":\"orders\",\"committed\":999,\"in_range\":false"),
+            text.contains(
+                "\"group\":\"orders\",\"committed\":999,\"in_range\":false,\"past_end\":true"
+            ),
             "reports the out-of-range cursor: {text}"
         );
         assert!(text.contains("\"cursor_mismatches\":1"), "{text}");
