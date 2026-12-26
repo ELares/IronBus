@@ -8,22 +8,14 @@
 //! AUTH-FREE subset: operations an operator who already has filesystem access runs against the data
 //! directory while the broker is STOPPED. There is no remote surface to authenticate, so the safety
 //! boundary is "the broker is stopped and the operator owns the bytes", enforced by the CLI taking
-//! the same exclusive data-dir lock `serve` holds before calling in here.
-//!
-//! Two operations live here:
+//! the same exclusive data-dir lock `serve` holds before calling in here. What there is for dead
+//! letters is in [`dead_letter_tools`](crate::dead_letter_tools).
 //!
 //! - [`reset_consumer`]: rewrite a work-group's durable cursor checkpoint to a chosen offset,
 //!   clamped to the durable range `[earliest_retained, head]`. It reuses the EXACT codecs the
 //!   broker writes: the dual-slot CRC [`Checkpoint`](crate::checkpoint::Checkpoint) and the
 //!   [`AckCursor`] snapshot, so the file is byte-for-byte one the broker's recovery resumes from,
 //!   not a new variant. An out-of-range target is rejected before any write.
-//!
-//! - [`redrive_dlq`]: re-inject the dead-lettered records from the durable DLQ sink (`dlq/`) back
-//!   onto the MAIN log, so a poison batch an operator has fixed can be reprocessed. The records are
-//!   appended-and-fsynced to the main log FIRST (the broker's append+sync discipline), and only
-//!   THEN is a durable redrive watermark advanced; the watermark makes a completed redrive
-//!   idempotent (a re-run re-injects nothing), and the ordering means a crash mid-redrive leaves a
-//!   fully recoverable log (it may re-inject a suffix on the next run, at-least-once, never corrupt).
 //!
 //! Force-reap (reaping stuck LEASES on a LIVE broker) is inherently online: offline there are no
 //! live leases to reap, and on a live broker it needs the running engine plus auth, so it is
@@ -36,11 +28,11 @@
 
 use crate::checkpoint::{Checkpoint, RecoveredCheckpoint};
 use crate::compaction::directory_has_compacted_segment;
-use crate::dlq::{dead_letters_in, open_dead_letters, read_dlq_entries, DlqEntry, DLQ_SUBDIR};
+use crate::dlq::read_dlq_entries;
 use crate::fs::Filesystem;
 use crate::io::{last_nonzero_end, RandomAccessFile};
 use crate::layout::{SHARED_WAL_SUBDIR, STREAMS_SUBDIR};
-use crate::log::{Append, AtRestCrypto, Log, LogConfig};
+use crate::log::{AtRestCrypto, Log, LogConfig};
 use crate::naming::{
     attempts_checkpoint_name, cursor_checkpoint_name, cursor_checkpoint_names,
     is_valid_stream_name, parse_segment_file_name, parse_stream_subdir_name, segment_file_name,
@@ -51,15 +43,7 @@ use crate::segment::StorageError;
 use crate::streamset::{StreamId, StreamSet};
 use ironbus_core::clock::Clock;
 use ironbus_core::cursor::AckCursor;
-use ironbus_core::types::{Offset, RecordFlags};
-
-/// The durable file recording how far the offline DLQ redrive (#299) has progressed: the count of
-/// leading DLQ records already re-injected onto the main log. Stored in the SAME dual-slot CRC
-/// [`Checkpoint`] the broker uses for cursors, so it inherits the identical crash-safe two-slot
-/// torn-write tolerance with no new on-disk format. Its absence means "nothing redriven yet". It
-/// never begins with `cursor` or `attempts`, so it is inert to cursor/attempt recovery, and it is
-/// not a segment file, so the log ignores it.
-const REDRIVE_CHECKPOINT: &str = "dlq-redrive.ckpt";
+use ironbus_core::types::Offset;
 
 /// A target offset for an offline consumer reset: an explicit offset, the earliest retained record,
 /// or the durable head. `Earliest` and `Latest` resolve against the live durable range so an
@@ -88,21 +72,6 @@ pub struct ResetOutcome {
     pub earliest_retained: u64,
     /// The durable head the target was clamped against (the high end of the range).
     pub head: u64,
-}
-
-/// The outcome of a successful [`redrive_dlq`]: how many records it re-injected this run and the
-/// DLQ depth, so a re-run reports zero re-injected (idempotent).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RedriveOutcome {
-    /// The number of DLQ records re-injected onto the main log on THIS run (0 on an idempotent
-    /// re-run after a completed redrive).
-    pub redriven: u64,
-    /// The total number of DLQ records the sink holds, without the damaged ones.
-    pub dlq_records: u64,
-    /// The number of DLQ records already redriven before this run (the watermark on entry).
-    pub already_redriven: u64,
-    /// The number of DLQ records that are damaged and were given up, so that they cannot be redriven.
-    pub damaged_records: u64,
 }
 
 /// A failure of an offline admin operation (#299), kept typed so the CLI maps it onto the frozen
@@ -421,133 +390,11 @@ fn write_cursor_checkpoint<F: Filesystem>(
     Ok(())
 }
 
-/// Re-injects the dead-lettered records from the durable DLQ sink (`dlq/`) back onto the MAIN log
-/// (#299, the offline DLQ redrive), so a poison batch an operator has fixed can be reprocessed. The
-/// broker must be STOPPED; the caller holds the exclusive data-dir lock. Takes the filesystem BY
-/// VALUE (the main log must own it) and returns it.
-///
-/// Crash-safe, idempotent ordering:
-/// 1. Read the DLQ entries (read-only) and the durable redrive watermark (the DLQ position up to which a
-///    prior run already re-injected). Only the un-redriven suffix is considered.
-/// 2. Append each un-redriven record's ORIGINAL payload/key/headers/timestamp to the main log via
-///    the same `Log::append` the broker uses, then `Log::sync` ONCE so every re-injected record is
-///    durable (fsynced) before the watermark moves.
-/// 3. Advance the durable redrive watermark to the end of the DLQ through the dual-slot CRC checkpoint.
-///
-/// The watermark is what makes a COMPLETED redrive idempotent: a re-run sees the watermark already
-/// at the end of the DLQ and re-injects nothing. The ordering (records durable BEFORE the watermark
-/// advances) means a crash between steps 2 and 3 leaves the records re-injected but the watermark
-/// not advanced, so the next run re-injects that suffix again. That is at-least-once (a duplicate
-/// of the just-redriven suffix), never a corrupt log and never a lost record: the main log and the
-/// DLQ sink are both intact and recoverable at every instant. The DLQ sink is PRESERVED (the
-/// records stay for inspection); redrive copies forward, it does not delete the sink.
-///
-/// # Errors
-/// [`AdminError::Storage`] for a missing/corrupt data directory or an IO fault. An absent or empty
-/// DLQ is not an error (it redrives zero records).
-pub fn redrive_dlq<F: Filesystem, C: Clock>(
-    fs: F,
-    clock: C,
-    config: LogConfig,
-) -> Result<(RedriveOutcome, F), AdminError> {
-    let already_redriven = read_redrive_watermark(&fs)?;
-    let mut outcome = RedriveOutcome {
-        redriven: 0,
-        dlq_records: 0,
-        already_redriven,
-        damaged_records: 0,
-    };
-    // Read the DLQ entries read-only (an absent `dlq/` is nothing to redrive, not an error). They come
-    // back in DLQ-offset order, which is dead-letter order.
-    let Some(dead_letters) = open_dead_letters(&fs, DLQ_SUBDIR)? else {
-        return Ok((outcome, fs));
-    };
-    // The watermark moves past damaged records, so only past those that somebody has given up.
-    dead_letters.refuse_new_damage()?;
-    let entries: Vec<DlqEntry> = dead_letters_in(&dead_letters)?;
-    outcome.dlq_records = entries.len() as u64;
-    outcome.damaged_records = dead_letters.damaged_records();
-
-    // The durable redrive watermark is the DLQ position up to which a prior run already re-injected. It is not
-    // a count of `entries`, which lack the damaged records.
-    let start = entries.partition_point(|entry| entry.dlq_offset.get() < already_redriven);
-    let Some(last) = entries[start..].last() else {
-        // Nothing new to redrive: a completed redrive re-run is a no-op (idempotent).
-        return Ok((outcome, fs));
-    };
-
-    // Open the MAIN log (this recovers the active tail exactly as the broker's recovery does; the
-    // caller holds the lock, so this is the only writer). Append each pending record's ORIGINAL
-    // content; the DLQ entry already carries the original key/headers/payload/timestamp verbatim.
-    let mut log = Log::open(fs, clock, config)?;
-    for entry in &entries[start..] {
-        log.append(&Append {
-            timestamp_ms: entry.timestamp_ms,
-            // The payload is the original VERBATIM (the sink never decodes it), so a compressed
-            // original is still compressed here: the COMPRESSED flag MUST be carried back or the
-            // consumer would get a compressed stream labeled uncompressed. The main-log append
-            // re-derives HAS_KEY (from the key) and HAS_XXH3 (from the size), so only the content
-            // flag (COMPRESSED) is preserved from the stored DLQ record.
-            flags: RecordFlags::from_bits(
-                entry.original_flags.bits() & RecordFlags::COMPRESSED.bits(),
-            ),
-            key: &entry.key,
-            headers: &entry.headers,
-            payload: &entry.payload,
-        })?;
-        outcome.redriven += 1;
-    }
-    // Make every re-injected record durable BEFORE advancing the watermark: this ordering is the
-    // crash-safety contract (records durable first, then the idempotency watermark).
-    log.sync()?;
-    let fs = log.into_filesystem();
-
-    // Advance the durable redrive watermark to the end of the DLQ, so a re-run re-injects nothing.
-    write_redrive_watermark(&fs, last.dlq_offset.get() + 1)?;
-
-    Ok((outcome, fs))
-}
-
-/// Reads the durable redrive watermark (the DLQ position behind the last record that was re-injected), or `0` if
-/// the redrive checkpoint is absent (nothing redriven yet) or its slot is torn (the dual-slot
-/// checkpoint discards a torn slot, so the value is the last fully-written one, never a torn one).
-fn read_redrive_watermark<F: Filesystem>(fs: &F) -> Result<u64, StorageError> {
-    if !fs.exists(REDRIVE_CHECKPOINT)? {
-        return Ok(0);
-    }
-    let (_, recovered) = Checkpoint::open(fs.open(REDRIVE_CHECKPOINT)?)?;
-    // Offline admin read: a `Damaged` classification (#1142) recovers as the zero watermark, exactly
-    // like a torn slot, so redrive resumes from the start (at-least-once-safe re-injection).
-    let payload = recovered.into_option();
-    let value = payload
-        .as_deref()
-        .and_then(|p| p.get(..8))
-        .and_then(|s| <[u8; 8]>::try_from(s).ok())
-        .map_or(0, u64::from_le_bytes);
-    Ok(value)
-}
-
-/// Writes the redrive watermark (a DLQ position, little-endian) through the dual-slot CRC [`Checkpoint`],
-/// creating the file (and fsyncing the directory) on first use. The payload is 8 bytes, well under the slot's
-/// `MAX_PAYLOAD`.
-fn write_redrive_watermark<F: Filesystem>(fs: &F, watermark: u64) -> Result<(), StorageError> {
-    let file = if fs.exists(REDRIVE_CHECKPOINT)? {
-        fs.open(REDRIVE_CHECKPOINT)?
-    } else {
-        let f = fs.create_new(REDRIVE_CHECKPOINT)?;
-        fs.sync_dir()?;
-        f
-    };
-    let (mut cp, _) = Checkpoint::open(file)?;
-    cp.write(&watermark.to_le_bytes())?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Group + stream lifecycle management (#586): the offline subset of the nats-CLI
 // `consumer`/`stream` management verbs an operator runs against a STOPPED broker's
 // data directory. Every op reuses the same broker-stopped, data-dir-owned safety
-// boundary as `reset_consumer`/`redrive_dlq` (the CLI holds the exclusive lock).
+// boundary as `reset_consumer` (the CLI holds the exclusive lock).
 // ---------------------------------------------------------------------------
 
 /// The outcome of dropping a work-group's durable state offline (#586, `group purge`/`group rm`):
@@ -1552,7 +1399,10 @@ fn non_lock_entries<F: Filesystem>(fs: &F) -> Result<Vec<String>, BackupError> {
 
 /// Deletes everything in the directory `fs`, except the files in it that `stays` returns `true` for, and makes that
 /// durable. A subdirectory only stays if there is something in it that is neither a file nor a directory.
-fn clear_dir<F: Filesystem>(fs: &F, stays: &dyn Fn(&str) -> bool) -> std::io::Result<()> {
+pub(crate) fn clear_dir<F: Filesystem>(
+    fs: &F,
+    stays: &dyn Fn(&str) -> bool,
+) -> std::io::Result<()> {
     for dir in fs.list_subdirs()? {
         clear_dir(&fs.subdir(&dir)?, &|_| false)?;
         // The broker takes an empty directory for a stream without records.
@@ -1569,12 +1419,16 @@ fn clear_dir<F: Filesystem>(fs: &F, stays: &dyn Fn(&str) -> bool) -> std::io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dlq::DlqSink;
+    use crate::dead_letter_tools::{DeadLetterPlace, MessageTime};
+    use crate::dlq::{DlqSink, DLQ_SUBDIR};
     use crate::fs::InMemoryFs;
+    use crate::log::Append;
     use crate::naming::segment_file_name;
-    use crate::segment::{OwnedRecord, SegmentReader};
+    use crate::segment::OwnedRecord;
+    use crate::stream_logs::StreamLog;
     use bytes::Bytes;
     use ironbus_core::clock::ManualClock;
+    use ironbus_core::types::RecordFlags;
     use ironbus_core::types::Seq;
 
     fn cfg() -> LogConfig {
@@ -1620,6 +1474,18 @@ mod tests {
             subject: Bytes::new(),
             stream_tag: Bytes::new(),
         }
+    }
+
+    /// Builds a data directory whose DLQ sink holds `poison` dead-lettered records (with a small
+    /// existing main log), returning the filesystem.
+    fn dir_with_dlq(main: u64, poison: u64) -> InMemoryFs {
+        let fs = log_with(main);
+        let mut sink = DlqSink::open(&fs, ManualClock::new(), cfg()).unwrap();
+        for i in 0..poison {
+            let src = source_record(100 + i, b"k", b"hdr", format!("poison-{i}").as_bytes());
+            sink.append_poison("orders", &src, 6).unwrap();
+        }
+        fs
     }
 
     // --- consumer reset ---
@@ -1861,227 +1727,6 @@ mod tests {
             !fs.exists(&name).unwrap(),
             "a rejected reset wrote no cursor file"
         );
-    }
-
-    // --- DLQ redrive ---
-
-    /// Builds a data directory whose DLQ sink holds `poison` dead-lettered records (with a small
-    /// existing main log), returning the filesystem.
-    fn dir_with_dlq(main: u64, poison: u64) -> InMemoryFs {
-        let fs = log_with(main);
-        let mut sink = DlqSink::open(&fs, ManualClock::new(), cfg()).unwrap();
-        for i in 0..poison {
-            let src = source_record(100 + i, b"k", b"hdr", format!("poison-{i}").as_bytes());
-            sink.append_poison("orders", &src, 6).unwrap();
-        }
-        fs
-    }
-
-    #[test]
-    fn redrive_re_injects_every_poison_record_onto_the_main_log() {
-        let fs = dir_with_dlq(3, 4);
-        let before = main_records(&fs).len() as u64;
-        let (outcome, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
-        assert_eq!(outcome.redriven, 4);
-        assert_eq!(outcome.dlq_records, 4);
-        assert_eq!(outcome.already_redriven, 0);
-        // The four poison payloads now appear at the tail of the main log.
-        let after = main_records(&fs);
-        assert_eq!(after.len() as u64, before + 4);
-        let tail: Vec<Vec<u8>> = after[after.len() - 4..]
-            .iter()
-            .map(|r| r.payload.to_vec())
-            .collect();
-        assert_eq!(
-            tail,
-            (0..4)
-                .map(|i| format!("poison-{i}").into_bytes())
-                .collect::<Vec<_>>()
-        );
-        // The DLQ sink is preserved (redrive copies forward, it does not delete the sink).
-        assert_eq!(read_dlq_entries(&fs).unwrap().len(), 4);
-    }
-
-    #[test]
-    fn redrive_preserves_the_compressed_flag_so_a_consumer_can_decompress() {
-        // A compressed source record (the default lz4 codec, #387) is stored in the DLQ with its
-        // payload VERBATIM (still compressed) plus the COMPRESSED flag. Redrive must carry COMPRESSED
-        // back, or a consumer would receive a compressed stream labeled uncompressed (garbage).
-        let fs = log_with(2);
-        let mut sink = DlqSink::open(&fs, ManualClock::new(), cfg()).unwrap();
-        let compressed_payload = b"\x04\x00\x00\x00lz4-stream-bytes".to_vec();
-        let src = OwnedRecord {
-            offset: Offset::new(100),
-            seq: Seq::new(100),
-            timestamp_ms: 1100,
-            flags: RecordFlags::COMPRESSED.with(RecordFlags::HAS_KEY),
-            key: Bytes::from_static(b"k"),
-            headers: Bytes::from_static(b"hdr"),
-            payload: Bytes::from(compressed_payload.clone()),
-            subject: Bytes::new(),
-            stream_tag: Bytes::new(),
-        };
-        sink.append_poison("orders", &src, 6).unwrap();
-
-        // The DLQ entry must carry the original COMPRESSED bit (it is not decoded by the sink).
-        let entries = read_dlq_entries(&fs).unwrap();
-        assert!(
-            entries[0].original_flags.contains(RecordFlags::COMPRESSED),
-            "the DLQ entry carries the original COMPRESSED flag"
-        );
-
-        let (outcome, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
-        assert_eq!(outcome.redriven, 1);
-        let tail = main_records(&fs).pop().unwrap();
-        assert!(
-            tail.flags.contains(RecordFlags::COMPRESSED),
-            "the redriven record keeps COMPRESSED so the consumer can decompress it"
-        );
-        assert_eq!(
-            tail.payload, compressed_payload,
-            "the compressed payload is preserved verbatim across the redrive"
-        );
-    }
-
-    #[test]
-    fn redrive_is_idempotent_on_a_re_run_no_duplicates() {
-        let fs = dir_with_dlq(2, 3);
-        let (first, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
-        assert_eq!(first.redriven, 3);
-        let after_first = main_records(&fs).len() as u64;
-
-        // A second redrive after the first completed re-injects NOTHING (the watermark covers the
-        // whole DLQ), so the main log does not grow.
-        let (second, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
-        assert_eq!(second.redriven, 0, "a completed redrive re-run is a no-op");
-        assert_eq!(second.already_redriven, 3);
-        assert_eq!(main_records(&fs).len() as u64, after_first, "no duplicates");
-    }
-
-    #[test]
-    fn redrive_picks_up_new_poison_records_after_a_prior_redrive() {
-        // Redrive 2, then dead-letter 2 more, then redrive again: only the 2 new ones re-inject.
-        let fs = dir_with_dlq(1, 2);
-        let (first, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
-        assert_eq!(first.redriven, 2);
-        let mid = main_records(&fs).len() as u64;
-
-        let mut sink = DlqSink::open(&fs, ManualClock::new(), cfg()).unwrap();
-        for i in 0..2u64 {
-            let src = source_record(200 + i, b"k2", b"", format!("late-{i}").as_bytes());
-            sink.append_poison("orders", &src, 6).unwrap();
-        }
-        drop(sink);
-
-        let (second, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
-        assert_eq!(second.redriven, 2, "only the 2 newly-added poison records");
-        assert_eq!(second.already_redriven, 2);
-        assert_eq!(main_records(&fs).len() as u64, mid + 2);
-    }
-
-    /// The dead letters behind one that was given up keep their positions, so each of them is still redriven once.
-    #[test]
-    fn redrive_goes_on_behind_a_dead_letter_that_was_given_up() {
-        let mut config = cfg();
-        config.max_segment_bytes = 500;
-        let add = |fs: &InMemoryFs, config, dead_letters: std::ops::Range<u64>| {
-            let mut sink = DlqSink::open(fs, ManualClock::new(), config).unwrap();
-            for n in dead_letters {
-                let source = source_record(n, b"", b"", format!("poison-{n}").as_bytes());
-                sink.append_poison("orders", &source, 6).unwrap();
-            }
-            assert!(sink.log().segment_count() > 1);
-        };
-        let fs = log_with(1);
-        add(&fs, config, 0..8);
-        let (outcome, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
-        assert_eq!((outcome.redriven, outcome.damaged_records), (8, 0));
-
-        let file = fs.subdir(DLQ_SUBDIR).unwrap();
-        let file = file.open(&segment_file_name(0)).unwrap();
-        file.write_all_at(&[0xFF], 64 + 40).unwrap();
-        assert!(matches!(
-            redrive_dlq(fs.clone(), ManualClock::new(), cfg()),
-            Err(AdminError::Storage(StorageError::Damaged(_)))
-        ));
-        let accept = config.with_damaged_segments(crate::log::DamagedSegments::Accept);
-        add(&fs, accept, 8..10);
-        let (outcome, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
-        assert_eq!((outcome.redriven, outcome.dlq_records), (2, 9));
-        assert_eq!((outcome.already_redriven, outcome.damaged_records), (8, 1));
-        let redriven = main_records(&fs).into_iter().skip(1);
-        let expected = (0..10u64).map(|n| format!("poison-{n}").into_bytes());
-        assert!(redriven.map(|record| record.payload).eq(expected));
-    }
-
-    #[test]
-    fn redrive_with_an_empty_or_absent_dlq_is_a_no_op() {
-        // No DLQ subdir ever materialized: redrive does nothing and is not an error.
-        let fs = log_with(3);
-        let (outcome, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
-        assert_eq!(outcome.redriven, 0);
-        assert_eq!(outcome.dlq_records, 0);
-        // The probe must not have materialized a dlq/ subdir.
-        assert!(!fs.subdir_exists("dlq").unwrap());
-    }
-
-    #[test]
-    fn a_crash_before_the_watermark_advances_leaves_a_recoverable_log_and_re_redrives() {
-        // Simulate the crash window between "records fsynced to the main log" and "watermark
-        // advanced": the records are durable but the redrive checkpoint never moved. The next run
-        // must re-inject them (at-least-once), and the log must be fully recoverable throughout.
-        let fs = dir_with_dlq(2, 3);
-
-        // Step A: re-inject the records onto the main log and fsync, but do NOT advance the
-        // watermark (exactly the state a crash at the ordering point leaves).
-        let entries = read_dlq_entries(&fs).unwrap();
-        let mut log = Log::open(fs.clone(), ManualClock::new(), cfg()).unwrap();
-        for e in &entries {
-            log.append(&Append {
-                timestamp_ms: e.timestamp_ms,
-                flags: RecordFlags::EMPTY,
-                key: &e.key,
-                headers: &e.headers,
-                payload: &e.payload,
-            })
-            .unwrap();
-        }
-        log.sync().unwrap();
-        let crashed = log.into_filesystem();
-
-        // The log is recoverable (a clean reopen succeeds and sees the re-injected records).
-        let reopened = OfflineReader::open(crashed.clone()).unwrap();
-        assert!(
-            reopened.loss_report().is_empty(),
-            "no corruption after the crash"
-        );
-
-        // The watermark is still 0 (never advanced), so a fresh redrive re-injects all 3 again.
-        assert_eq!(read_redrive_watermark(&crashed).unwrap(), 0);
-        let before = main_records(&crashed).len() as u64;
-        let (outcome, after_fs) = redrive_dlq(crashed, ManualClock::new(), cfg()).unwrap();
-        assert_eq!(
-            outcome.redriven, 3,
-            "a crash before the watermark advanced re-redrives (at-least-once)"
-        );
-        assert_eq!(main_records(&after_fs).len() as u64, before + 3);
-    }
-
-    #[test]
-    fn the_main_log_stays_a_valid_segment_chain_after_redrive() {
-        // After a redrive the active segment is still a well-formed, CRC-valid segment the recovery
-        // reader accepts with no loss, proving the re-injection used the log's own append path.
-        let fs = dir_with_dlq(4, 5);
-        let (_, fs) = redrive_dlq(fs, ManualClock::new(), cfg()).unwrap();
-        let reader = OfflineReader::open(fs.clone()).unwrap();
-        assert!(reader.loss_report().is_empty());
-        for &id in reader.segment_ids() {
-            // Each segment scans cleanly through the recovery decode path.
-            SegmentReader::open(fs.open(&segment_file_name(id)).unwrap())
-                .unwrap()
-                .scan()
-                .unwrap();
-        }
     }
 
     // --- group + stream management (#586) ---
@@ -2521,7 +2166,10 @@ mod tests {
         restore_data_dir(&backup, &restored, false).unwrap();
 
         let before = main_records(&restored).len() as u64;
-        let (outcome, restored) = redrive_dlq(restored, ManualClock::new(), cfg()).unwrap();
+        let place = DeadLetterPlace::new(StreamLog::Default, DLQ_SUBDIR).unwrap();
+        let outcome = place
+            .redrive(&restored, &ManualClock::new(), cfg(), MessageTime::Now)
+            .unwrap();
         assert_eq!(
             outcome.redriven, 3,
             "the restored DLQ redrives its 3 records"

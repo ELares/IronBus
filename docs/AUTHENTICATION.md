@@ -259,7 +259,7 @@ connection:
   that lists, adds, or removes identities or credential hashes requires `admin`.
   (v1 rotation is config-and-deploy, not an online verb; see below.)
 
-The **offline** CLI readers (`peek`, `dump`, `dump --dlq`) read the data directory
+The **offline** CLI readers (`peek`, `dump`, `dlq peek`) read the data directory
 directly with the broker stopped (#15, #136); they are governed by filesystem
 permissions, not by a connection scope, because there is no connection. This spec
 does not change that. It governs only what is reachable over an authenticated

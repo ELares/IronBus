@@ -580,7 +580,8 @@ A stream stays unavailable until the broker is started again. Stop it, run
 `ironbus verify` to see what is damaged, and then restore the segment from a backup or
 give the damaged records up, as described above. If neither is possible, the stream can
 start anew: move its folder out of the data directory (`verify` names the damaged log in
-it). Its messages, its dead letters and the positions of its consumers go with it.
+it). Its messages, its dead letters and the positions of its consumers go with it. If only its
+dead letters are damaged, `ironbus dlq purge --stream <name> --force` deletes these alone.
 
 Only damage counts here. If a stream cannot be opened for another reason, for example
 because a key is missing, too many files are open, or a newer version has written its
@@ -799,7 +800,7 @@ every byte.
   DETECTED and REPORTED — never truncated, never quarantined, never a cursor
   rewritten. It is built entirely from the read-only `OfflineReader`,
   `check_layout_marker` (which, unlike recovery's `open_or_upgrade`, never writes the
-  v1 marker), `cursors_of`, `read_dlq_entries`, and `quarantine::persisted_bytes`.
+  v1 marker), `cursors_of`, `read_dead_letters`, and `quarantine::persisted_bytes`.
   Exit codes (the frozen scheme): **0** clean (a torn-tail-only result stays 0, the
   data-loss boundary of section 1.3), **3** it found and reported real data-loss
   corruption, a cursor-vs-log mismatch OR a damaged cursor, **2** the data dir is missing, **4** the
@@ -811,7 +812,8 @@ every byte.
   except for a tail that is cut off), the logs that are `unreadable`, `given_up_records`,
   `damaged_headers`, `damaged_footers`, `start_refused`, `unavailable_streams`, the `cursors`
   array (a mismatch has `past_end: true`), the `unreadable_cursors` (with `damaged: false` for one whose very first write a crash
-  has torn, so that there was no position to lose), `dlq_records`, `quarantine_bytes`,
+  has torn, so that there was no position to lose), `dlq_records` (the dead letters of all streams),
+  `quarantine_bytes`,
   `layout_version`, and the `exit_code`.
 
 - **`ironbus repair --data-dir <dir> [--apply --force] [--json]`** — the MUTATING

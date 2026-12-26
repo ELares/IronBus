@@ -126,8 +126,9 @@ the defending mechanism and a test cited to the source.
 - **Residual risk:** the caps are per-log and opt-in (`0` = unlimited is the
   default). The DLQ sink, the cursor checkpoints, and the data log are not jointly
   budgeted against device free space by a single high-water enforcer (this was R7
-  in the design hunt; the joint budget is not built). The DLQ never reaps by
-  design, so a poison storm grows it without bound. NFS before 4.2 cannot reserve space, and
+  in the design hunt; the joint budget is not built). The broker never deletes dead
+  letters by itself, so a poison storm grows them without bound until somebody stops the
+  broker and runs `ironbus dlq purge`. NFS before 4.2 cannot reserve space, and
   can say only when a record is synced that the disk is full. That still freezes a writer until a
   restart. So can a quota that Btrfs, ZFS or FUSE does not subtract from the free space.
 
