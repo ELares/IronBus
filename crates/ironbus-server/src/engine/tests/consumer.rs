@@ -686,3 +686,29 @@ fn no_message_is_overdue_while_its_group_is_paused() {
         assert_eq!(rig.hold(&token), Hold::Overdue, "{}", rig.kind.name);
     }
 }
+
+/// A consumer gets a message only once it is on the disk. If it does not get there, its producer is told so. A power loss
+/// takes it away then, and another one gets its offset. So no consumer may have got it (I2).
+#[test]
+fn a_message_that_does_not_get_to_the_disk_is_not_delivered() {
+    for (kind, kind_after) in kinds().into_iter().zip(kinds()) {
+        let disk = Fs::new();
+        let (fs, control) = FaultFs::new(disk.clone());
+        let mut rig = Rig::new(kind, fs, config(10, 5));
+        let name = rig.kind.name;
+        control.set_fail_sync(true);
+        assert!(rig.kind.publish(&mut rig.e, 2).is_err(), "{name}");
+        rig.take(0, 1);
+        rig.take(1, 1);
+        assert!(rig.is_idle(), "{name}");
+
+        drop(rig);
+        disk.simulate_power_loss();
+        let mut rig = Rig::open(kind_after, disk, config(10, 5));
+        let offset = rig.kind.publish(&mut rig.e, 3).unwrap();
+        assert_eq!(offset.get(), 2, "{name}");
+        rig.take(0, 1);
+        rig.take(1, 1);
+        rig.take(3, 1);
+    }
+}

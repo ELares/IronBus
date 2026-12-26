@@ -4224,17 +4224,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// # Errors
     /// Returns [`StorageError::WriterFrozen`] if a prior fatal fsync already froze the writer.
     pub fn flush_no_sync(&mut self) -> Result<(), StorageError> {
-        // A frozen writer has no active segment: surface the fatal state rather than silently
-        // advancing the visible head over records the writer can no longer own.
-        if !self.has_active_to_flush()? {
-            return Ok(());
-        }
-        // Flush the writer's pending buffered records to the page cache first (#452): raising
-        // the visible head promises readers the bytes are in the file. A flush failure is the
-        // fatal frozen-writer class, exactly like a failed sync barrier.
-        if let Err(e) = self.active_mut()?.flush_pending() {
-            return Err(self.freeze("writing records failed", &e));
-        }
+        // Raising the visible head promises readers that the bytes are in the file (#452).
+        self.flush_pending()?;
         // Make the flushed records readable by raising the visible head, WITHOUT the fdatasync
         // that `sync` issues. The records are NOT durable until a later `sync`, a roll's seal,
         // or a clean shutdown flush.
@@ -4251,20 +4242,36 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(())
     }
 
+    /// Writes the appended records to the file, but does not show them to readers yet. This is the first step of a commit
+    /// that the caller does itself, with [`Log::sync_data_only`] as the next one. Readers may see the records only once
+    /// that has worked ([`Log::advance_synced_offset_after_external_sync`]). Otherwise a consumer could get a message that
+    /// a power loss takes away, and later another one with the same offset.
+    ///
+    /// # Errors
+    /// [`StorageError::WriterFrozen`] if the writer is frozen, or if the records cannot be written, which freezes it.
+    pub(crate) fn flush_pending(&mut self) -> Result<(), StorageError> {
+        if self.has_active_to_flush()? {
+            if let Err(e) = self.active_mut()?.flush_pending() {
+                return Err(self.freeze("writing records failed", &e));
+            }
+        }
+        Ok(())
+    }
+
     /// Issues the covering `fdatasync` for this log's active segment ALONE — the bare durability
     /// barrier, WITHOUT re-flushing pending bytes and WITHOUT advancing the durable head (#564).
     /// This is the middle phase of [`Log::sync`] exposed on its own so the cross-stream
     /// `CommitCoordinator` (M2-I3) can drive a single commit tick as: (a) one
-    /// [`Log::flush_no_sync`] pass over every DIRTIED stream (drains each `pending` to the page
-    /// cache, raises each visible head), then (b) one `sync_data_only` per dirtied stream's fd (the
+    /// [`Log::flush_pending`] pass over every DIRTIED stream (drains each `pending` to the page
+    /// cache), then (b) one `sync_data_only` per dirtied stream's fd (the
     /// K fdatasyncs the kernel cannot batch across different fds), then (c) one
-    /// [`Log::advance_synced_offset_after_external_sync`] per dirtied stream to advance its durable
-    /// head and release its parked acks. Splitting the phases this way amortizes the per-stream
+    /// [`Log::advance_synced_offset_after_external_sync`] per dirtied stream to advance its visible and its
+    /// durable head and release its parked acks. Splitting the phases this way amortizes the per-stream
     /// barrier across the whole batch exactly as today's single-log group-commit amortizes one
     /// `fdatasync` across a batch of appends — the per-RECORD fsync cost stays O(1/batch); only the
     /// fsync COUNT per tick is O(dirtied streams).
     ///
-    /// The caller MUST have flushed this log first (via [`Log::flush_no_sync`]); this method does
+    /// The caller MUST have flushed this log first (via [`Log::flush_pending`]); this method does
     /// NOT flush, so it makes durable exactly the prefix already in the file. It does NOT touch
     /// `synced_offset`: durability is only ACKNOWLEDGED once the caller follows a SUCCESSFUL
     /// `sync_data_only` with [`Log::advance_synced_offset_after_external_sync`], preserving I2
@@ -4289,10 +4296,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(())
     }
 
-    /// Advances the DURABLE head to the visible head after an EXTERNALLY-issued covering
+    /// Advances the visible and the DURABLE head after an EXTERNALLY-issued covering
     /// `fdatasync` ([`Log::sync_data_only`]) has returned successfully (#564): the final phase of
     /// [`Log::sync`] exposed on its own for the cross-stream `CommitCoordinator`. It advances
-    /// `synced_offset` to `next_offset`, zeroes the unsynced at-risk byte exposure, and republishes
+    /// `flushed_offset` and `synced_offset` to `next_offset`, zeroes the unsynced at-risk byte exposure, and republishes
     /// the flushed frontier — exactly the post-barrier bookkeeping [`Log::sync`] does inline, minus
     /// the fsync (already done by the coordinator's batched barrier).
     ///

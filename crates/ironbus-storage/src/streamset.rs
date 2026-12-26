@@ -51,12 +51,13 @@
 //! ACROSS streams. In ONE tick it:
 //!   1. picks only the DIRTIED streams ([`Log::has_unsynced_records`] — a stream with appended,
 //!      not-yet-durable records); a CLEAN/COLD stream is skipped entirely and costs nothing;
-//!   2. for each dirtied stream, [`Log::flush_no_sync`] drains its `pending` buffer to the page
+//!   2. for each dirtied stream, [`Log::flush_pending`] drains its `pending` buffer to the page
 //!      cache (independent per fd, cheap, no fsync);
 //!   3. for each dirtied stream, [`Log::sync_data_only`] issues the covering `fdatasync` on its fd;
 //!   4. for each dirtied stream whose fdatasync SUCCEEDED,
-//!      [`Log::advance_synced_offset_after_external_sync`] advances its durable head and releases
-//!      its parked producer acks — together, in the same tick, no extra actor round-trips.
+//!      [`Log::advance_synced_offset_after_external_sync`] shows its records to readers, advances its
+//!      durable head and releases its parked producer acks: together, in the same tick, no extra actor
+//!      round-trips.
 //!
 //! ### The HONEST cost framing (the load-bearing claim)
 //!
@@ -785,7 +786,7 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
     ///
     /// The tick has three passes over the dirtied streams (those with appended, not-yet-durable
     /// records — [`Log::has_unsynced_records`]):
-    ///   1. **flush**: [`Log::flush_no_sync`] drains each dirtied stream's `pending` buffer to the
+    ///   1. **flush**: [`Log::flush_pending`] drains each dirtied stream's `pending` buffer to the
     ///      page cache (independent per fd, cheap, no fsync);
     ///   2. **barrier**: [`crate::log::par_sync_data_only`] issues the covering `fdatasync` on each
     ///      dirtied stream's fd — K dirtied streams = K barriers (the kernel cannot batch `fdatasync`
@@ -794,8 +795,8 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
     ///      set and JOINED before any ack releases, so the tick's barrier phase costs max(barrier)
     ///      not sum(barrier) (#823);
     ///   3. **release**: for each stream whose barrier SUCCEEDED,
-    ///      [`Log::advance_synced_offset_after_external_sync`] advances its durable head and the
-    ///      returned [`CommitOutcome::synced`] reports the offset up to which its acks may release.
+    ///      [`Log::advance_synced_offset_after_external_sync`] shows its records to readers and advances its
+    ///      durable head, and the returned [`CommitOutcome::synced`] reports the offset up to which its acks may release.
     ///
     /// ### Cost (the load-bearing claim)
     /// The fsync COUNT is `O(dirtied streams this tick)` ([`CommitOutcome::fdatasyncs_issued`]), NOT
@@ -862,7 +863,7 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
                 let ord = next;
                 next += 1;
                 outcome.fdatasyncs_issued += 1;
-                if log.flush_no_sync().is_err() {
+                if log.flush_pending().is_err() {
                     froze_ord.push(ord);
                     continue;
                 }
@@ -1851,6 +1852,38 @@ mod tests {
             set.append_to(&victim, &rec(b"v1")).is_err(),
             "a frozen stream rejects appends"
         );
+    }
+
+    /// Readers do not get the records of a commit that has failed. Their producers were told so, and a power loss could
+    /// take them away. The next commit does not try again: nobody can say what is on the disk now.
+    #[test]
+    fn the_records_of_a_failed_commit_are_not_shown() {
+        let faults = [FaultControl::set_fail_write, FaultControl::set_fail_sync];
+        for set_fault in faults {
+            let (mut set, _, control) = open_faulty(InMemoryFs::new());
+            let ids = ["a", "b"].map(|name| StreamId::named(name).unwrap());
+            for id in &ids {
+                set.declare(id).unwrap();
+                set.append_to(id, &rec(b"first")).unwrap();
+            }
+            assert!(set.commit_tick().froze.is_empty());
+            for id in &ids {
+                set.append_to(id, &rec(b"second")).unwrap();
+            }
+            set_fault(&control, true);
+            assert_eq!(set.commit_tick().froze, ids);
+            set_fault(&control, false);
+            for id in &ids {
+                let refused = set.append_to(id, &rec(b"third"));
+                assert!(matches!(refused, Err(StorageError::WriterFrozen)));
+            }
+            assert!(set.commit_tick().synced.is_empty());
+            for id in &ids {
+                let log = set.get(id).unwrap();
+                assert_eq!(log.flushed_offset(), Offset::new(1));
+                assert_eq!(log.read_from(Offset::ZERO, 10).unwrap().len(), 1);
+            }
+        }
     }
 
     /// RECOVERY PER STREAM AFTER A COORDINATED COMMIT: every stream committed in one tick recovers,

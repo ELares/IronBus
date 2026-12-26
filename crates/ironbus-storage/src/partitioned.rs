@@ -519,16 +519,16 @@ impl<F: Filesystem, C: Clock> PartitionedStream<F, C> {
     /// granularity, so a partitioned stream's commit folds into the same group-commit discipline.
     ///
     /// The tick has three passes over the DIRTIED partitions ([`Log::has_unsynced_records`]):
-    ///   1. **flush** — [`Log::flush_no_sync`] drains each dirtied partition's `pending` to the page
+    ///   1. **flush**: [`Log::flush_pending`] drains each dirtied partition's `pending` to the page
     ///      cache (cheap, no fsync);
     ///   2. **barrier** — [`crate::log::par_sync_data_only`] issues the covering `fdatasync` on each
     ///      dirtied partition's fd (K dirtied partitions = K barriers; the kernel cannot batch
     ///      `fdatasync` across fds, but because each partition is an INDEPENDENT fd the K barriers are
     ///      FANNED OUT concurrently across a bounded scoped-worker set and JOINED before any ack
     ///      releases, so the tick's barrier phase costs max(barrier) not sum(barrier), #823);
-    ///   3. **release** — for each partition whose barrier SUCCEEDED,
-    ///      [`Log::advance_synced_offset_after_external_sync`] advances its durable head, reported in
-    ///      [`PartitionCommitOutcome::synced`].
+    ///   3. **release**: for each partition whose barrier SUCCEEDED,
+    ///      [`Log::advance_synced_offset_after_external_sync`] shows its records to readers and advances
+    ///      its durable head, reported in [`PartitionCommitOutcome::synced`].
     ///
     /// The [`PartitionCommitOutcome`] mirrors the cross-stream [`crate::streamset::CommitOutcome`],
     /// keyed by [`PartitionIndex`] (a partitioned stream is ONE stream). The fsync COUNT is O(dirtied
@@ -575,7 +575,7 @@ impl<F: Filesystem, C: Clock> PartitionedStream<F, C> {
                 continue;
             }
             outcome.fdatasyncs_issued += 1;
-            if log.flush_no_sync().is_err() {
+            if log.flush_pending().is_err() {
                 froze.push(i);
                 continue;
             }
@@ -1309,6 +1309,44 @@ mod tests {
                 !log.is_writable(),
                 "each dirtied fd froze on its own barrier"
             );
+        }
+    }
+
+    /// Readers do not get the records of a commit that has failed. Their producers were told so, and a power loss could
+    /// take them away. The next commit does not try again: nobody can say what is on the disk now.
+    #[test]
+    fn the_records_of_a_failed_commit_are_not_shown() {
+        let faults = [FaultControl::set_fail_write, FaultControl::set_fail_sync];
+        for set_fault in faults {
+            let (fs, control) = FaultFs::new(InMemoryFs::new());
+            let opened = PartitionedStream::open(&fs, ManualClock::new(), cfg(), count(2));
+            let mut stream = opened.unwrap().0;
+            let parts = [0, 1].map(PartitionIndex::new);
+            for part in parts {
+                let log = stream.partition_mut(part).unwrap();
+                log.append(&keyless(b"first")).unwrap();
+            }
+            assert!(stream.commit_tick().froze.is_empty());
+            for part in parts {
+                let log = stream.partition_mut(part).unwrap();
+                log.append(&keyless(b"second")).unwrap();
+            }
+            set_fault(&control, true);
+            assert_eq!(stream.commit_tick().froze, parts);
+            set_fault(&control, false);
+            for part in parts {
+                let refused = stream
+                    .partition_mut(part)
+                    .unwrap()
+                    .append(&keyless(b"third"));
+                assert!(matches!(refused, Err(StorageError::WriterFrozen)));
+            }
+            assert!(stream.commit_tick().synced.is_empty());
+            for part in parts {
+                let log = stream.partition(part).unwrap();
+                assert_eq!(log.flushed_offset(), Offset::new(1));
+                assert_eq!(log.read_from(Offset::ZERO, 10).unwrap().len(), 1);
+            }
         }
     }
 

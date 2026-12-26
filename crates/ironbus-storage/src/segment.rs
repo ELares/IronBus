@@ -1686,7 +1686,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
     /// Issues the `fdatasync` ALONE, WITHOUT first flushing the pending buffer (#564): the
     /// barrier-only half of [`SegmentWriter::sync`]. The caller MUST have already drained the
     /// pending bytes to the page cache (via [`SegmentWriter::flush_pending`], typically through
-    /// the log's `flush_no_sync`), so the bytes this fdatasync makes durable are exactly the
+    /// the log's function of the same name), so the bytes this fdatasync makes durable are exactly the
     /// bytes already in the file; this method does NOT re-flush. It exists so the cross-stream
     /// `CommitCoordinator` can split a commit tick into one page-cache-flush pass over every
     /// dirtied stream followed by one `fdatasync` per dirtied stream's fd — the two phases of
@@ -1703,7 +1703,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         debug_assert!(
             self.pending.is_empty(),
             "sync_data_only requires the pending buffer already flushed to the page cache; \
-             call flush_pending (or the log's flush_no_sync) first (#564)"
+             call flush_pending first (#564)"
         );
         self.file.sync_data()?;
         Ok(())
