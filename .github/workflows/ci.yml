@@ -454,8 +454,7 @@ jobs:
         if: matrix.target != 'x86_64-unknown-linux-musl'
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user
+          sh scripts/ci/apt-install.sh qemu-user
       # The per-target SMOKE: run the freshly-built static binary and assert it EXECUTES, not merely
       # that it links static. x86_64-musl runs natively on the x86_64 runner; aarch64 and armv7 run
       # under qemu-user (explicit qemu-<arch>, no Docker, no binfmt). Each check is
@@ -590,8 +589,7 @@ jobs:
       - name: install musl tooling and cargo-auditable
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
+          sh scripts/ci/apt-install.sh musl-tools
           cargo install --locked cargo-auditable rust-audit-info
       # Prove the release SBOM path: a cargo-auditable build of the musl binary embeds the
       # dependency manifest, and rust-audit-info can extract it. This is exactly what the
@@ -657,8 +655,7 @@ jobs:
       - name: install musl tooling
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
+          sh scripts/ci/apt-install.sh musl-tools
       # The OPT-IN zstd codec + trained-dictionary lifecycle (#357): build and TEST the feature so
       # the opt-in path (the zstd codec id 2, ZDICT training, the sidecar IO, the dict CLI) is
       # covered per-PR, with the teeth tests (round-trip, corrupt-stream-is-typed-error,
@@ -724,8 +721,7 @@ jobs:
       - name: install musl tooling
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
+          sh scripts/ci/apt-install.sh musl-tools
       # The OPT-IN at-rest AEAD encryption (#780): build and TEST the feature in ISOLATION (only
       # `ironbus-storage/encryption`, no other feature) so the crypto core (suite selection, the
       # deterministic nonce, encrypt/decrypt, the key ring, the raw-key-file loader) and the
@@ -897,8 +893,7 @@ jobs:
       - name: install musl tooling
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
+          sh scripts/ci/apt-install.sh musl-tools
       # The byte-identical reproducibility GATE (#101, acceptance: "two builds of the same commit
       # produce byte-identical binaries, enforced in CI"). It builds the SAME commit TWICE with the
       # exact reproducible invocation pinned in RELEASING.md (SOURCE_DATE_EPOCH from the commit date,
