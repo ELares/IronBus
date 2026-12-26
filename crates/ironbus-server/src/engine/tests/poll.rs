@@ -372,6 +372,27 @@ fn a_message_after_unwanted_ones_is_read_once() {
     }
 }
 
+/// A message that waits for its turn is not read again before that.
+#[test]
+fn a_message_that_waits_is_not_read_again() {
+    for kind in kinds_with_key_order() {
+        let (fs, control) = FaultFs::new(Fs::new());
+        let mut rig = Rig::open(kind, fs, config(10, 5));
+        let name = rig.kind.name;
+        rig.shares_keys();
+        for number in 0..3 {
+            rig.publish(number, b"key", "", b"");
+        }
+        let token = rig.take(0, 1);
+        assert!(rig.is_idle(), "{name}");
+        control.set_fail_read(true);
+        assert!(rig.is_idle(), "{name}");
+        control.set_fail_read(false);
+        rig.settles(&token, AckOp::Ack);
+        rig.take(1, 1);
+    }
+}
+
 /// The message after unwanted ones is not taken from memory if the log has another one there now.
 #[test]
 fn a_message_that_was_read_ahead_can_be_lost() {
@@ -1001,9 +1022,15 @@ fn a_streaming_commit_counts_for_all_consumers_of_a_group() {
     }
 }
 
+/// The keys of messages and the consumers in the random test.
+const KEYS: [&[u8]; 4] = [b"", b"a", b"b", b"c"];
+const MEMBERS: u64 = 3;
+
 /// What a message is like in the random test.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
+    key: &'static [u8],
+    /// Also by a group with a filter.
     is_wanted: bool,
     /// It is too old after this time. 0 is never.
     ttl_ms: u64,
@@ -1014,9 +1041,15 @@ struct Shape {
 enum Step {
     /// This many messages like that.
     Publish(Shape, usize),
-    Poll,
+    /// This consumer asks for a message.
+    Poll(u64),
     /// A consumer answers one of the deliveries so far.
     Settle(Index, AckOp, u64),
+    /// A consumer comes to a key-shared group, or leaves it.
+    Join(u64),
+    Leave(u64),
+    /// The group gets its filter, or loses it.
+    Filter(bool),
     /// This many nanoseconds pass.
     Wait(u64),
     /// The date changes by this many milliseconds.
@@ -1024,11 +1057,12 @@ enum Step {
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
-    let shape = (0..4, 0..4u64, 0..4u64).prop_map(|(unwanted, ttl_ms, delay_ms)| Shape {
+    // Most of them are plain.
+    let shape = (0..KEYS.len(), 0..4, 0..4, 0..4).prop_map(|(key, unwanted, ttl, delay)| Shape {
+        key: KEYS[key],
         is_wanted: unwanted > 0,
-        // Most of them are plain.
-        ttl_ms: if ttl_ms == 1 { 2 } else { 0 },
-        delay_ms: if delay_ms == 1 { 2 } else { 0 },
+        ttl_ms: if ttl == 1 { 2 } else { 0 },
+        delay_ms: if delay == 1 { 2 } else { 0 },
     });
     let op = prop_oneof![
         3 => Just(AckOp::Ack),
@@ -1041,10 +1075,13 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     let count = prop_oneof![5 => Just(1), 1 => 2..10usize];
     let step = prop_oneof![
         4 => (shape, count).prop_map(|(shape, count)| Step::Publish(shape, count)),
-        6 => Just(Step::Poll),
+        8 => (0..MEMBERS).prop_map(Step::Poll),
         4 => (any::<Index>(), op, delay_ms).prop_map(|(i, op, delay)| Step::Settle(i, op, delay)),
         2 => (1..40u64).prop_map(Step::Wait),
         1 => (1..3u64).prop_map(Step::Age),
+        1 => (0..MEMBERS).prop_map(Step::Join),
+        1 => (0..MEMBERS).prop_map(Step::Leave),
+        1 => any::<bool>().prop_map(Step::Filter),
     ];
     proptest::collection::vec(step, 0..80)
 }
@@ -1090,6 +1127,9 @@ struct Model {
     messages: Vec<Expected>,
     /// Which message each delivery was.
     deliveries: Vec<usize>,
+    /// The consumers of a key-shared group.
+    members: Option<KeyRouter>,
+    has_filter: bool,
     expired: u64,
     filtered: u64,
     given_up: u64,
@@ -1106,7 +1146,18 @@ impl Model {
         first.unwrap_or(self.messages.len())
     }
 
-    fn poll(&mut self, earliest: usize, now: u64, now_ms: u64) -> Finds {
+    /// Whether this consumer can get the message. In a key-shared group, a message waits for all earlier ones with its key.
+    fn is_its_turn(&self, offset: usize, member: u64) -> bool {
+        let key = self.messages[offset].shape.key;
+        let Some(members) = self.members.as_ref().filter(|_| !key.is_empty()) else {
+            return true;
+        };
+        let mut earlier = self.messages[..offset].iter();
+        earlier.all(|message| message.shape.key != key || message.state == State::Done)
+            && members.owner(key) == Some(MemberId::new(member))
+    }
+
+    fn poll(&mut self, member: u64, earliest: usize, now: u64, now_ms: u64) -> Finds {
         let first = self.position();
         if first < earliest {
             for message in &mut self.messages[first..earliest] {
@@ -1117,13 +1168,14 @@ impl Model {
         let end = self.messages.len().min(first + Model::WINDOW);
         let mut unwanted = None;
         for offset in first..end {
+            let is_its_turn = self.is_its_turn(offset, member);
             let message = &mut self.messages[offset];
             let is_out = match message.state {
                 State::Free => false,
                 State::Waits(until) | State::Held { until, .. } => now < until,
                 State::Done => true,
             };
-            if !is_out && !message.shape.is_wanted {
+            if !is_out && self.has_filter && !message.shape.is_wanted {
                 message.state = State::Done;
                 self.filtered += 1;
                 unwanted = unwanted.or(Some(offset));
@@ -1143,6 +1195,9 @@ impl Model {
             }
             if age < message.shape.delay_ms {
                 return Finds::Nothing;
+            }
+            if !is_its_turn {
+                continue;
             }
             if message.deliveries == Model::MAX_DELIVER {
                 message.state = State::Done;
@@ -1216,7 +1271,7 @@ struct Pair {
 }
 
 impl Pair {
-    fn new(kind: Kind<Fs>) -> Pair {
+    fn new(kind: Kind<Fs>, shares_keys: bool) -> Pair {
         let window = u32::try_from(Model::WINDOW).unwrap();
         let limits = config_disk_full(500, DiskFullPolicy::DropOldest);
         let config = EngineConfig {
@@ -1224,15 +1279,20 @@ impl Pair {
             max_in_flight: window,
             ..limits
         };
-        let mut rig = Rig::open(kind, Fs::new(), config);
-        if has_subjects(&rig.kind) {
-            rig.wants("orders");
-        }
-        Pair {
+        let rig = Rig::open(kind, Fs::new(), config);
+        let mut pair = Pair {
             rig,
             model: Model::default(),
             tokens: Vec::new(),
+        };
+        pair.step(Step::Filter(true));
+        if shares_keys {
+            pair.rig.shares_keys();
+            let mut members = KeyRouter::new();
+            members.join(MemberId::default());
+            pair.model.members = Some(members);
         }
+        pair
     }
 
     fn publish(&mut self, mut shape: Shape) {
@@ -1246,7 +1306,9 @@ impl Pair {
         let number = u32::try_from(self.model.messages.len()).unwrap();
         let headers = encode_delay_headers(Delay::from_millis(shape.delay_ms), b"");
         let headers = encode_ttl_headers(Ttl::from_millis(shape.ttl_ms), &headers);
-        self.rig.publish(number, b"key", subject, &headers);
+        let has_keys = group_of(&self.rig.kind).part == StreamPart::Whole;
+        let key = if has_keys { shape.key } else { b"key" };
+        self.rig.publish(number, key, subject, &headers);
         self.model.messages.push(Expected {
             shape,
             published_ms: self.rig.clock.now_unix_millis(),
@@ -1255,14 +1317,16 @@ impl Pair {
         });
     }
 
-    fn poll(&mut self) -> bool {
+    fn poll(&mut self, member: u64) -> bool {
         let name = self.rig.kind.name;
         let earliest = self.rig.kind.log(&self.rig.e).earliest_offset().get();
         let earliest = usize::try_from(earliest).unwrap();
         let now = self.rig.clock.now_monotonic_nanos();
         let now_ms = self.rig.clock.now_unix_millis();
-        let expected = self.model.poll(earliest, now, now_ms);
-        let found = match self.rig.poll() {
+        let expected = self.model.poll(member, earliest, now, now_ms);
+        let group = group_of(&self.rig.kind);
+        let found = self.rig.e.poll_group(&group, MemberId::new(member));
+        let found = match found.unwrap() {
             Poll::Idle => Finds::Nothing,
             Poll::Passed => Finds::Passed,
             Poll::Message(d) => {
@@ -1294,16 +1358,43 @@ impl Pair {
         assert_eq!(settled, expected, "{}: {op:?}", self.rig.kind.name);
     }
 
+    fn join(&mut self, member: u64) {
+        if let Some(members) = &mut self.model.members {
+            let member = MemberId::new(member);
+            let (stream, e) = (self.rig.kind.stream, &mut self.rig.e);
+            let is_new = e.join_member_in_stream(stream, GROUP, member);
+            assert_eq!(is_new, members.join(member));
+        }
+    }
+
+    fn leave(&mut self, member: u64) {
+        if let Some(members) = &mut self.model.members {
+            let member = MemberId::new(member);
+            let (stream, e) = (self.rig.kind.stream, &mut self.rig.e);
+            let was_there = e.leave_member_in_stream(stream, GROUP, member);
+            assert_eq!(was_there, members.leave(member));
+        }
+    }
+
     fn step(&mut self, step: Step) {
         match step {
             Step::Publish(shape, count) => (0..count).for_each(|_| self.publish(shape)),
-            Step::Poll => {
-                self.poll();
+            Step::Poll(member) => {
+                self.poll(member);
             }
             Step::Settle(index, op, delay_ms) if !self.tokens.is_empty() => {
                 self.settle(index.index(self.tokens.len()), op, delay_ms);
             }
-            Step::Settle(..) => {}
+            Step::Join(member) => self.join(member),
+            Step::Leave(member) => self.leave(member),
+            Step::Filter(is_on) if has_subjects(&self.rig.kind) => {
+                let pattern = is_on.then_some("orders");
+                let (stream, e) = (self.rig.kind.stream, &mut self.rig.e);
+                e.set_subject_filter_in_stream(stream, GROUP, pattern)
+                    .unwrap();
+                self.model.has_filter = is_on;
+            }
+            Step::Settle(..) | Step::Filter(_) => {}
             Step::Wait(nanos) => self.rig.clock.advance_monotonic_nanos(nanos),
             Step::Age(ms) => {
                 let now_ms = self.rig.clock.now_unix_millis();
@@ -1319,22 +1410,28 @@ impl Pair {
         }
     }
 
+    /// This consumer confirms all messages that it can get.
+    fn confirm_all(&mut self, member: u64) {
+        // Each message is found once at most, and there can be one other answer before it.
+        for _ in 0..=2 * self.model.messages.len() {
+            let before = self.tokens.len();
+            if !self.poll(member) {
+                break;
+            }
+            if self.tokens.len() > before {
+                self.settle(before, AckOp::Ack, 0);
+            }
+        }
+    }
+
     /// Goes on until each message is done, and checks what has become of all.
     fn finish(&mut self) {
         let count = self.model.messages.len();
+        self.join(0);
         for _ in 0..=count {
             self.step(Step::Wait(1000));
             self.step(Step::Age(1000));
-            // Each message is found once at most, and there can be one other answer before it.
-            for _ in 0..=2 * count {
-                let before = self.tokens.len();
-                if !self.poll() {
-                    break;
-                }
-                if self.tokens.len() > before {
-                    self.settle(before, AckOp::Ack, 0);
-                }
-            }
+            (0..MEMBERS).for_each(|member| self.confirm_all(member));
         }
         let name = self.rig.kind.name;
         assert_eq!(self.rig.position(), count as u64, "{name}");
@@ -1365,8 +1462,10 @@ proptest! {
     /// Whatever happens, consumers get their messages as [`Model`] says, in each kind of stream.
     #[test]
     fn messages_are_delivered_as_in_the_model(steps in steps()) {
-        for kind in kinds() {
-            let mut pair = Pair::new(kind);
+        let all = kinds().into_iter().map(|kind| (kind, false));
+        let key_shared = kinds_with_key_order().map(|kind| (kind, true));
+        for (kind, shares_keys) in all.chain(key_shared) {
+            let mut pair = Pair::new(kind, shares_keys);
             for step in &steps {
                 pair.step(*step);
             }

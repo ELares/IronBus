@@ -99,7 +99,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn patience_with(&self, group: &GroupRef<'_>) -> Option<Duration> {
         let log = LogId::whole(group.stream).ok()?;
         let g = self.group_at(&log, group.name)?;
-        let shares_keys = g.router.as_ref().is_some_and(|r| r.member_count() > 1);
+        let shares_keys = g.backlog.router().is_some_and(|r| r.member_count() > 1);
         let holds_up_others = shares_keys || g.broadcast;
         holds_up_others.then(|| Duration::from_nanos(self.lease_config.visibility_nanos))
     }
@@ -202,10 +202,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 return AckResult::Acked;
             }
             Some(BoundedAck::Recorded | BoundedAck::Duplicate) => {}
-        }
-        if let Some(router) = g.router.as_mut() {
-            // The next message with this key can be delivered (#64).
-            router.clear_offset(token.offset);
         }
         let committed = g.backlog.committed().get();
         self.counters.acks = self.counters.acks.saturating_add(1);

@@ -11,11 +11,11 @@ use ironbus_core::clock::Clock;
 use ironbus_core::confirm::ConfirmStatus;
 use ironbus_core::delay::is_undue;
 use ironbus_core::delivery::{DeliveryConfig, Disposition};
-use ironbus_core::keyshared::{MemberId, RouteDecision};
+use ironbus_core::keyshared::MemberId;
 use ironbus_core::lease::{Claim, LeaseConfig, LeaseToken};
 use ironbus_core::partition::PartitionIndex;
 use ironbus_core::subject::{Subject, SubjectPattern};
-use ironbus_core::ttl::{decode_ttl_headers, is_expired, Ttl};
+use ironbus_core::ttl::{decode_ttl_headers, Ttl};
 use ironbus_core::types::Offset;
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::DeadLetterReason;
@@ -69,36 +69,6 @@ enum Cause {
     Unwanted,
 }
 
-impl WorkGroup {
-    /// Moves the group past a message that it does not get, or not any more.
-    fn pass(&mut self, offset: Offset) {
-        self.backlog.pass(offset);
-        if let Some(router) = self.router.as_mut() {
-            router.clear_offset(offset);
-        }
-    }
-
-    /// Moves the group past the messages from `from` up to `to`, which nobody can get. Returns where it goes on. That is
-    /// before `to` if a consumer has already confirmed one of them, or still holds it.
-    fn skip(&mut self, from: Offset, to: Offset, now: u64) -> Offset {
-        let to = self.backlog.skip(from, to, now);
-        if let Some(router) = self.router.as_mut() {
-            router.clear_range(from, to);
-        }
-        to
-    }
-
-    /// Moves the group to `to`, because the messages before it are done, or have been deleted. What it knows about later
-    /// ones stays. Returns how far its position has moved. It never moves back.
-    pub(super) fn move_up_to(&mut self, to: Offset) -> u64 {
-        let moved = self.backlog.move_up_to(to);
-        if let Some(router) = self.router.as_mut() {
-            router.retain_above(to);
-        }
-        moved
-    }
-}
-
 /// One poll: what it looks at, and what it changes.
 struct Scan<'a, F: Filesystem, C: Clock + Clone> {
     stream: &'a StreamId,
@@ -125,7 +95,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         let from = self.group.backlog.committed();
         let to = self.source.earliest();
         if from < to {
-            self.group.move_up_to(to);
+            self.group.backlog.move_up_to(to);
             let cause = Cause::Deleted;
             return Ok(Found::Gap { from, to, cause });
         }
@@ -140,7 +110,8 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         let mut unwanted_from = None;
         let mut at = from;
         loop {
-            let offset = self.group.backlog.next_free(at, self.now);
+            let backlog = &mut self.group.backlog;
+            let offset = backlog.next_free(member, at, self.now, self.now_unix_millis);
             if let Some(from) = unwanted_from.filter(|_| offset > at || offset >= end) {
                 let (to, cause) = (at, Cause::Unwanted);
                 return Ok(Found::Gap { from, to, cause });
@@ -210,24 +181,21 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         }
         let (own_ttl, _) = decode_ttl_headers(&record.headers);
         let ttl = Ttl::lower_of(own_ttl, self.default_ttl);
-        if is_expired(ttl, record.timestamp_ms, self.now_unix_millis) {
+        let deadline = ttl.deadline_from(record.timestamp_ms);
+        if deadline.is_some_and(|deadline| deadline.is_expired_at(self.now_unix_millis)) {
             return Ok(Seen::Expired(record));
         }
         if is_undue(&record.headers, self.now_unix_millis) {
             return Ok(Seen::NotDue);
         }
-        match &group.router {
-            Some(router)
-                if router.decide(member, &record.key, offset) != RouteDecision::Deliver =>
-            {
-                Ok(Seen::Reserved)
-            }
-            _ => Ok(Seen::Free(record)),
+        if !group.backlog.admit(member, offset, &record.key, deadline) {
+            return Ok(Seen::Reserved);
         }
+        Ok(Seen::Free(record))
     }
 
     fn pass_unwanted(&mut self, offset: Offset) {
-        self.group.pass(offset);
+        self.group.backlog.pass(offset);
         self.counters.filtered = self.counters.filtered.saturating_add(1);
         if !self.stream.is_default() {
             let name = self.stream.name().as_bytes();
@@ -237,7 +205,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
 
     /// Moves the group past messages that nobody can get.
     fn skip(&mut self, from: Offset, to: Offset, cause: Cause) -> Found {
-        let to = self.group.skip(from, to, self.now);
+        let to = self.group.backlog.skip(from, to, self.now);
         Found::Gap { from, to, cause }
     }
 
@@ -248,7 +216,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         record: OwnedRecord,
     ) -> Result<Option<Found>, EngineError> {
         if !self.buries_expired {
-            self.group.pass(offset);
+            self.group.backlog.pass(offset);
             self.counters.expired = self.counters.expired.saturating_add(1);
             return Ok(None);
         }
@@ -278,9 +246,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
                 reason,
             }));
         }
-        if let Some(router) = self.group.router.as_mut() {
-            router.mark_in_flight(&record.key, offset);
-        }
+        self.group.backlog.mark_delivered(offset, &record.key);
         self.counters.delivered = self.counters.delivered.saturating_add(1);
         if deliveries > 1 {
             self.counters.redelivered = self.counters.redelivered.saturating_add(1);
@@ -579,7 +545,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Some(g) = self.group_at_mut(log, name) else {
             return Ok(());
         };
-        g.pass(offset);
+        g.backlog.pass(offset);
         let committed = g.backlog.committed().get();
         self.counters.dead_lettered = self.counters.dead_lettered.saturating_add(1);
         self.last_dead_lettered = Some(offset);

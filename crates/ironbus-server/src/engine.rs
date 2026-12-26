@@ -3503,8 +3503,8 @@ fn splice_meets_min(len: usize, min_splice_bytes: u64) -> bool {
 /// lease generation space is per-group, so a [`LeaseToken`] is only meaningful within the
 /// group it was delivered from.
 ///
-/// A group is plain competing by default (`router: None`, [`KeyOrdering::None`]). Opting it
-/// into `key_shared` (#64) attaches a [`KeyRouter`]: the same cursor and lease table still
+/// A group is plain competing by default ([`KeyOrdering::None`]). Opting it
+/// into `key_shared` (#64) attaches a [`KeyRouter`] to its backlog: the same cursor and lease table still
 /// drain the log, but delivery is filtered through the router so a key routes to one live
 /// member and per-key order is preserved.
 // Each bool is a DISTINCT, independently-documented group MODE (`broadcast` #288 / `touched` #424 /
@@ -3513,18 +3513,15 @@ fn splice_meets_min(len: usize, min_splice_bytes: u64) -> bool {
 // bools" suggestion does not apply.
 #[allow(clippy::struct_excessive_bools)]
 struct WorkGroup {
-    /// The position of the group, and its leases.
+    /// The position of the group, its leases, and its `key_shared` router (#64) if it has one. With a router,
+    /// [`Engine::poll_in_member`] routes each record's key to one live member and enforces per-key serialization; without
+    /// it, any consumer gets the next message.
     backlog: Backlog,
-    /// The `key_shared` router (#64), or `None` for the default [`KeyOrdering::None`] (plain
-    /// competing distribution). When present, [`Engine::poll_in_member`] routes each record's
-    /// key to one live member and enforces per-key serialization; when absent, delivery is the
-    /// unchanged claim-the-next-deliverable competing path.
-    router: Option<KeyRouter>,
     /// Whether this group is a BROADCAST consumer (#288): a group-of-one that sees every record in
     /// order, as opposed to a competing or `key_shared` work-group that several members drain out
     /// of order. Only a broadcast group accepts a cumulative ack ([`Engine::cumulative_ack_in`]):
     /// committing its single cursor up to an offset is well-defined and drops nothing because no
-    /// peer holds an in-flight message below it. Mutually exclusive with `router` (a broadcast
+    /// peer holds an in-flight message below it. Mutually exclusive with the router (a broadcast
     /// group is never `key_shared`): [`Engine::set_broadcast_in`] and [`Engine::set_key_ordering_in`]
     /// each clear the other mode. `false` (plain competing) by default, so an unconfigured group is
     /// unaffected and the cumulative-ack guard rejects it exactly as before.
@@ -3672,12 +3669,11 @@ impl WorkGroup {
     }
 
     /// Builds a work-group around an already-recovered `backlog` (the durable-resume path at open,
-    /// #60), plain competing (`router: None`, `broadcast: false`): the mode is re-applied
+    /// #60), plain competing (no router, `broadcast: false`): the mode is re-applied
     /// server-side after open, never restored from disk here.
     fn resume(backlog: Backlog, now: u64) -> WorkGroup {
         WorkGroup {
             backlog,
-            router: None,
             broadcast: false,
             subscribers: std::collections::BTreeSet::new(),
             last_activity: now,
@@ -3719,7 +3715,6 @@ impl WorkGroup {
         // With all fields, so that nobody forgets a new one here.
         let WorkGroup {
             backlog,
-            router,
             broadcast,
             subscribers,
             last_activity: _,
@@ -3731,8 +3726,8 @@ impl WorkGroup {
             ephemeral,
             must_save: _,
         } = self;
-        let is_plain =
-            router.is_none() && !broadcast && !streaming && filter.is_none() && !ephemeral;
+        let is_shared = backlog.router().is_some();
+        let is_plain = !is_shared && !broadcast && !streaming && filter.is_none() && !ephemeral;
         let is_idle = backlog.leases().in_flight() == 0 && subscribers.is_empty();
         let fits = backlog.cursor().ahead_runs() <= MAX_SAVED_RUNS;
         is_plain && is_idle && paused.is_none() && fits
@@ -3746,9 +3741,16 @@ impl WorkGroup {
         if self.read_ahead.as_ref().is_some_and(is_gone) {
             self.read_ahead = None;
         }
-        if let Some(router) = self.router.as_mut() {
-            router.clear_range(Offset::new(head), Offset::new(u64::MAX));
+    }
+
+    /// From now on, the group only gets the messages with a subject that `pattern` matches. `None` means all messages.
+    fn set_filter(&mut self, pattern: Option<&str>) {
+        if self.filter.as_deref() == pattern {
+            return;
         }
+        self.filter = pattern.map(str::to_string);
+        // Some may wait for their turn that nobody wants now.
+        self.backlog.look_again();
     }
 
     /// Whether this group's delivery is CURRENTLY gated by a pause (#771), settling an elapsed
@@ -10624,7 +10626,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         // A key_shared group carries live-member routing state: leave it to its membership
         // lifecycle (leave-on-unsub / disconnect), not the idle sweep.
-        if group.router.is_some() {
+        if group.backlog.router().is_some() {
             return false;
         }
         // A PAUSED group is never evicted (#771): the pause is an explicit operator hold on
@@ -10800,15 +10802,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // Attach a router only if the group is not already key_shared, so re-applying the mode
             // never wipes the live-member set or the in-flight key map.
             KeyOrdering::KeyShared => {
-                if g.router.is_none() {
-                    g.router = Some(KeyRouter::new());
-                }
+                g.backlog.share_keys();
                 // key_shared and broadcast are mutually exclusive (#288): a key_shared group is a
                 // competing group that drains out of order across members, so it can never accept a
                 // cumulative ack. Clear the broadcast flag if it was set.
                 g.broadcast = false;
             }
-            KeyOrdering::None => g.router = None,
+            KeyOrdering::None => g.backlog.stop_sharing_keys(),
         }
         Ok(())
     }
@@ -10899,7 +10899,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // A broadcast group is never key_shared: drop any router so the cumulative-ack guard sees a
         // genuine group-of-one, not a competing cursor wearing the broadcast flag.
         if broadcast {
-            g.router = None;
+            g.backlog.stop_sharing_keys();
         }
         Ok(())
     }
@@ -11182,7 +11182,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     #[must_use]
     pub fn key_ordering_in(&self, group: &str) -> KeyOrdering {
         match self.groups.get(group) {
-            Some(g) if g.router.is_some() => KeyOrdering::KeyShared,
+            Some(g) if g.backlog.router().is_some() => KeyOrdering::KeyShared,
             _ => KeyOrdering::None,
         }
     }
@@ -11193,8 +11193,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn join_member_in(&mut self, group: &str, member: MemberId) -> bool {
         self.groups
             .get_mut(group)
-            .and_then(|g| g.router.as_mut())
-            .is_some_and(|r| r.join(member))
+            .is_some_and(|g| g.backlog.join(member))
     }
 
     /// Removes `member` from a `key_shared` group's live-member set (#64): the consumer left or
@@ -11205,8 +11204,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn leave_member_in(&mut self, group: &str, member: MemberId) -> bool {
         self.groups
             .get_mut(group)
-            .and_then(|g| g.router.as_mut())
-            .is_some_and(|r| r.leave(member))
+            .is_some_and(|g| g.backlog.leave(member))
     }
 
     /// The number of busy keys (delivered-but-unacked, one per key) in a `key_shared` group (#64),
@@ -11215,7 +11213,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn busy_keys_in(&self, group: &str) -> usize {
         self.groups
             .get(group)
-            .and_then(|g| g.router.as_ref())
+            .and_then(|g| g.backlog.router())
             .map_or(0, KeyRouter::busy_keys)
     }
 
@@ -11233,7 +11231,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ) -> Option<RouteDecision> {
         self.groups
             .get(group)
-            .and_then(|g| g.router.as_ref())
+            .and_then(|g| g.backlog.router())
             .map(|r| r.decide(member, key, offset))
     }
 
@@ -11578,7 +11576,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // This also reclaims the in-flight lease slots this commit covers. Otherwise, the leases of a
         // BROADCAST consumer that drains by fetch + cumulative ack would pile up faster than they expire,
         // the in-flight window would fill, and the consumer would starve its own fetches.
-        let advanced = g.move_up_to(up_to);
+        let advanced = g.backlog.move_up_to(up_to);
         let committed = g.backlog.committed().get();
         self.committed_in_bulk(group, advanced, committed);
         Ok(())
@@ -11785,7 +11783,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .groups
             .entry(group.to_string())
             .or_insert_with(|| WorkGroup::new(lease_config, now));
-        g.filter = pattern.map(str::to_string);
+        g.set_filter(pattern);
         Ok(())
     }
 
@@ -11850,7 +11848,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             ));
         }
         let now = self.log.now_monotonic();
-        self.named_group(&id, group, now)?.filter = pattern.map(str::to_string);
+        self.named_group(&id, group, now)?.set_filter(pattern);
         Ok(())
     }
 
@@ -11901,15 +11899,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let g = self.named_group(&id, group, now)?;
         match ordering {
             KeyOrdering::KeyShared => {
-                // Attach a router only if not already key_shared, so re-applying the mode never
-                // wipes the live-member set or the in-flight key map.
-                if g.router.is_none() {
-                    g.router = Some(KeyRouter::new());
-                }
+                // If the group is already key_shared, it keeps its live members and its busy keys.
+                g.backlog.share_keys();
                 // key_shared and broadcast are mutually exclusive (#288): clear the broadcast flag.
                 g.broadcast = false;
             }
-            KeyOrdering::None => g.router = None,
+            KeyOrdering::None => g.backlog.stop_sharing_keys(),
         }
         Ok(())
     }
@@ -11931,7 +11926,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .get(&id)
             .and_then(|s| s.groups.get(group))
         {
-            Some(g) if g.router.is_some() => KeyOrdering::KeyShared,
+            Some(g) if g.backlog.router().is_some() => KeyOrdering::KeyShared,
             _ => KeyOrdering::None,
         }
     }
@@ -11951,8 +11946,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.named_streams
             .get_mut(&id)
             .and_then(|s| s.groups.get_mut(group))
-            .and_then(|g| g.router.as_mut())
-            .is_some_and(|r| r.join(member))
+            .is_some_and(|g| g.backlog.join(member))
     }
 
     /// Removes `member` from `group` OF the named `stream`'s live-member set (#64 follow-up), the twin
@@ -11971,8 +11965,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.named_streams
             .get_mut(&id)
             .and_then(|s| s.groups.get_mut(group))
-            .and_then(|g| g.router.as_mut())
-            .is_some_and(|r| r.leave(member))
+            .is_some_and(|g| g.backlog.leave(member))
     }
 
     /// The number of busy keys (delivered-but-unacked, one per key) in `group` OF the named `stream`
@@ -11989,7 +11982,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.named_streams
             .get(&id)
             .and_then(|s| s.groups.get(group))
-            .and_then(|g| g.router.as_ref())
+            .and_then(|g| g.backlog.router())
             .map_or(0, KeyRouter::busy_keys)
     }
 
@@ -12013,7 +12006,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.named_streams
             .get(&id)
             .and_then(|s| s.groups.get(group))
-            .and_then(|g| g.router.as_ref())
+            .and_then(|g| g.backlog.router())
             .map(|r| r.decide(member, key, offset))
     }
 
@@ -12508,7 +12501,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         g.touched = true;
         // An `up_to` at or below the committed offset is a no-op success, so a re-commit after a redeliver
         // cannot move the group back.
-        let advanced = g.move_up_to(up_to);
+        let advanced = g.backlog.move_up_to(up_to);
         let committed = g.backlog.committed().get();
         self.committed_in_bulk(group, advanced, committed);
         Ok(())
@@ -12608,7 +12601,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         g.last_activity = now;
         g.touched = true;
-        let advanced = g.move_up_to(up_to);
+        let advanced = g.backlog.move_up_to(up_to);
         // Count each newly-committed offset as an ack on the SAME counter the named per-message ack drives
         // (`ack_in_stream`), so the resilience taxonomy is unchanged (no new counter).
         self.counters.acks = self.counters.acks.saturating_add(advanced);
@@ -22936,22 +22929,21 @@ mod tests {
     #[test]
     fn setting_key_shared_attaches_a_router_and_reverting_drops_it() {
         let mut e = open(config(10, 5));
-        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
-        assert_eq!(e.key_ordering_in("g"), KeyOrdering::KeyShared);
-        // Re-applying does not wipe membership.
-        assert!(e.join_member_in("g", MemberId::new(1)));
-        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
-        assert!(
-            !e.join_member_in("g", MemberId::new(1)),
-            "member 1 is still joined after re-applying the mode"
-        );
-        // Reverting to None drops the router.
-        e.set_key_ordering_in("g", KeyOrdering::None).unwrap();
-        assert_eq!(e.key_ordering_in("g"), KeyOrdering::None);
-        assert!(
-            !e.join_member_in("g", MemberId::new(1)),
-            "a None group has no member set to join"
-        );
+        e.declare_stream("s").unwrap();
+        for stream in ["", "s"] {
+            let mut set = |ordering| {
+                let set = e.set_key_ordering_in_stream(stream, "g", ordering);
+                set.unwrap();
+                assert_eq!(e.key_ordering_in_stream(stream, "g"), ordering);
+                e.join_member_in_stream(stream, "g", MemberId::new(1))
+            };
+            assert!(set(KeyOrdering::KeyShared));
+            // Re-applying does not wipe membership.
+            assert!(!set(KeyOrdering::KeyShared), "member 1 is still joined");
+            // Reverting to None drops the router.
+            assert!(!set(KeyOrdering::None), "a None group has no members");
+            assert!(set(KeyOrdering::KeyShared), "nobody has joined again");
+        }
     }
 
     #[test]
@@ -23041,10 +23033,8 @@ mod tests {
         let new_owner = [m1, m3, m4]
             .into_iter()
             .find(|&m| {
-                matches!(
-                    e.route_decision_in("g", m, &key, o1),
-                    Some(RouteDecision::KeyBusy | RouteDecision::Deliver)
-                )
+                // It would get the first record again.
+                e.route_decision_in("g", m, &key, o0) == Some(RouteDecision::Deliver)
             })
             .expect("a new owner among the survivors");
         // The NEW owner cannot take o1 while o0 is in flight: the key is busy.
@@ -23448,7 +23438,7 @@ mod tests {
     fn a_named_stream_key_shared_poison_is_dead_lettered_and_frees_its_key() {
         // #64 follow-up composing with #1110: a poison (over max_deliver) that routes to a key_shared
         // member on a named stream dead-letters to that stream's OWN DLQ, is committed past, and FREES
-        // its key (router.clear_offset) so the key is no longer busy after the move.
+        // its key, so the key is no longer busy after the move.
         let clock = std::sync::Arc::new(ManualClock::new());
         let fs = InMemoryFs::new();
         let mut e = Engine::open(fs, std::sync::Arc::clone(&clock), config(10, 1)).unwrap();
@@ -23605,10 +23595,9 @@ mod tests {
         let new_owner = [m1, m3, m4]
             .into_iter()
             .find(|&m| {
-                matches!(
-                    e.route_decision_in_stream("orders", "g", m, &key, o1),
-                    Some(RouteDecision::KeyBusy | RouteDecision::Deliver)
-                )
+                // It would get the first record again.
+                e.route_decision_in_stream("orders", "g", m, &key, o0)
+                    == Some(RouteDecision::Deliver)
             })
             .expect("a new owner among the survivors");
         // The NEW owner cannot take o1 while o0 is in flight: the key is busy.
@@ -23747,6 +23736,19 @@ mod tests {
         assert!(e.has_group("g"), "a group with an in-flight lease is kept");
         // Acking it later still works (the lease was never dropped by an eviction).
         assert_eq!(e.ack_in("g", &d.token), AckResult::Acked);
+    }
+
+    #[test]
+    fn a_group_that_shares_keys_is_not_evicted() {
+        // Its members would have to join again.
+        let mut e = open(config_with_idle_evict_ms(10));
+        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
+        assert!(e.join_member_in("g", MemberId::new(1)));
+        let _ = e.poll(100 * MS).unwrap();
+        assert_eq!(e.key_ordering_in("g"), KeyOrdering::KeyShared);
+        e.set_key_ordering_in("g", KeyOrdering::None).unwrap();
+        let _ = e.poll(200 * MS).unwrap();
+        assert!(!e.has_group("g"));
     }
 
     #[test]
