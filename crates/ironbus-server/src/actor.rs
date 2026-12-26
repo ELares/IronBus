@@ -49,7 +49,6 @@
 //! - No lost replies / no deadlock: every command gets exactly one reply; a closed channel is a typed
 //!   [`ActorGone`], never a panic, so neither side hangs forever if the other dies.
 
-use crate::commit_notify::{CommitNotify, StreamCell};
 use crate::engine::{AsyncCommit, DiskFullPolicy, Engine, EngineError};
 use crate::flusher::{spawn_flusher, FlushJob, SyncDone};
 use crate::liveness::ActorWatchdog;
@@ -61,7 +60,6 @@ use ironbus_core::types::Offset;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
 use ironbus_storage::streamset::StreamId;
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
@@ -756,18 +754,8 @@ pub struct EngineHandle<F: Filesystem, C: Clock> {
     /// where a produce whose reply the exiting actor never sent would otherwise wedge forever. Shared on
     /// clone (like `cap_gate`): one flag per actor.
     actor_alive: Arc<AtomicBool>,
-    /// The event-driven consume long-poll budget in MILLISECONDS (push delivery), snapshotted from
-    /// [`crate::engine::EngineConfig::consume_longpoll_ms`] at `spawn_actor` time exactly like
-    /// `consumer_credit_caps` — a fixed-for-life value the `Connect` path reads LOCALLY (no actor
-    /// round-trip) to set `Session::consume_longpoll_ms`. `0` (the default) is OFF: an idle Flow/Fetch
-    /// returns empty immediately, byte-for-byte today's behavior.
+    /// [`crate::engine::EngineConfig::consume_longpoll_ms`], which never changes.
     consume_longpoll_ms: u64,
-    /// The engine-wide commit-notify wakeup seam (push delivery): the SAME `Arc` the append actor
-    /// [`CommitNotify::bump`]s whenever the durable poll frontier advances, so an idle consumer that
-    /// long-polls can wake the instant a record commits instead of returning empty. SHARED across every
-    /// connection (one per actor), so a `clone` keeps the SAME `Arc` (like `cap_gate`). Consulted only
-    /// when `consume_longpoll_ms > 0`; the default-off path never touches it.
-    commit_notify: Arc<CommitNotify>,
     /// The distributed-tracing span-emission sink (#770): a set-once slot, EMPTY until the serve path
     /// installs it via [`set_span_sink`](Self::set_span_sink) when `--enable-otlp-export` is on. SHARED
     /// across every per-connection clone (an `Arc`, like `client_ack`), so the ONE sink the CLI built
@@ -827,11 +815,7 @@ impl<F: Filesystem, C: Clock + Clone> Clone for EngineHandle<F, C> {
             actor_watchdog: Arc::clone(&self.actor_watchdog),
             // The SAME shared actor-liveness flag (#949): one per actor, observed by a pending wait.
             actor_alive: Arc::clone(&self.actor_alive),
-            // The fixed-for-life long-poll budget (push delivery): a plain copy, like `reply_spin`.
             consume_longpoll_ms: self.consume_longpoll_ms,
-            // The SAME shared commit-notify seam (push delivery): one per actor, bumped by the actor
-            // and waited on by every idle long-polling consumer, so the `Arc` is shared on clone.
-            commit_notify: Arc::clone(&self.commit_notify),
             // The SAME shared span-emission sink (#770): the ONE sink the serve path installed reaches
             // every connection, so the `Arc<OnceLock>` is shared on clone (like `client_ack`).
             span_sink: Arc::clone(&self.span_sink),
@@ -919,9 +903,8 @@ impl<F: Filesystem + 'static, C: Clock + 'static> EngineHandle<F, C> {
         self.consumer_credit_caps
     }
 
-    /// The event-driven consume long-poll budget in MILLISECONDS (push delivery), snapshotted from the
-    /// engine config at `spawn_actor`. Read by the connection setup to seed `Session::consume_longpoll_ms`
-    /// WITHOUT an actor round-trip (like [`EngineHandle::consumer_credit_caps`]). `0` = OFF (the default).
+    /// How long the answer to a consumer can wait for messages
+    /// ([`crate::engine::EngineConfig::consume_longpoll_ms`]).
     #[must_use]
     pub fn consume_longpoll_ms(&self) -> u64 {
         self.consume_longpoll_ms
@@ -935,13 +918,6 @@ impl<F: Filesystem + 'static, C: Clock + 'static> EngineHandle<F, C> {
     #[must_use]
     pub fn zero_copy_sendfile(&self) -> bool {
         self.zero_copy_sendfile
-    }
-
-    /// The engine-wide commit-notify wakeup seam (push delivery): the shared `Arc` an idle
-    /// long-polling consumer waits on and the append actor bumps on every durable-frontier advance.
-    #[must_use]
-    pub fn commit_notify(&self) -> &Arc<CommitNotify> {
-        &self.commit_notify
     }
 
     /// Submits a produce for the next group commit and AWAITS its outcome. The reply arrives only
@@ -1525,27 +1501,9 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
         true
     }
 
-    /// The engine-wide commit-notify wakeup seam (push delivery), or `None` for an engine that has no
-    /// append actor to bump it. The DEFAULT impl returns `None` (every non-handle `EngineAccess` — the
-    /// in-process test fixtures — has no separate actor to signal a commit), so a session over such an
-    /// engine takes the byte-for-byte-unchanged empty-and-return consume path even when long-poll is
-    /// configured (there is nothing to wake it). [`EngineHandle`] overrides it to hand back its shared
-    /// [`CommitNotify`], which the actor bumps on every durable-frontier advance. Consulted ONLY when
-    /// `Session::consume_longpoll_ms > 0`; the default-off consume path never calls it.
-    fn commit_notify(&self) -> Option<&Arc<CommitNotify>> {
-        None
-    }
-
-    /// Whether an idle consume long-poll should SPIN briefly before parking on the commit-notify
-    /// condvar (#1100). The SAME discriminant the produce path spins on (`reply_spin` =
-    /// `!Engine::commit_syncs_before_ack()`, #1032/#1026): `true` on the no-pre-ack-fsync tiers (memory
-    /// backend or a relaxed `interval`/`async`/`none` level) where a commit is poll-visible within
-    /// microseconds, so a bounded busy-poll catches the wake without the park/unpark round-trip whose
-    /// jitter tail is the p999 delivery regression; `false` on the fsync-barrier `sync` tier where a
-    /// commit is milliseconds away and spinning would only burn a core. The DEFAULT impl returns
-    /// `false` (the in-process test fixtures have no actor to bump the seam, so their long-poll never
-    /// waits anyway); [`EngineHandle`] overrides it with the snapshotted `reply_spin`. Consulted ONLY
-    /// alongside a live [`EngineAccess::commit_notify`] seam when `Session::consume_longpoll_ms > 0`.
+    /// Whether a consumer that waits for a message keeps looking for it for a moment before it sleeps (#1100). This is so
+    /// where a message can be delivered without a sync: then the next one can come within microseconds, and it takes longer
+    /// than that to wake up a thread.
     fn consume_wait_spin(&self) -> bool {
         false
     }
@@ -1736,17 +1694,7 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
         self.actor_alive.load(Ordering::Acquire)
     }
 
-    fn commit_notify(&self) -> Option<&Arc<CommitNotify>> {
-        // The shared seam the append actor bumps on every durable-frontier advance (push delivery): an
-        // idle long-polling consumer waits on this and wakes the instant a record commits.
-        Some(EngineHandle::commit_notify(self))
-    }
-
     fn consume_wait_spin(&self) -> bool {
-        // The SAME fixed-for-life discriminant the produce reply wait spins on (#1032): `reply_spin` =
-        // `!commit_syncs_before_ack()`, snapshotted at `spawn_actor`. On the no-pre-ack-fsync tiers a
-        // commit is poll-visible within microseconds, so an idle long-poll spins briefly to catch the
-        // commit-notify wake without the park round-trip (#1100); the fsync `sync` tier stays parked.
         self.reply_spin
     }
 
@@ -1824,7 +1772,7 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
 ///
 /// Every [`EngineAccess`] method is forwarded EXPLICITLY to the selected shard's handle (rather than
 /// left to the trait default), so the front carries [`EngineHandle`]'s real cluster / watchdog /
-/// span-sink / commit-notify behavior verbatim instead of the inert non-actor defaults — the invariant
+/// span-sink behavior verbatim instead of the inert non-actor defaults: the invariant
 /// that makes K = 1 byte-for-byte the single-handle engine.
 pub struct ShardedEngineHandle<F: Filesystem, C: Clock> {
     /// The per-shard engine handles, indexed by shard id in `0..shards.len()`. Exactly ONE entry today
@@ -1868,12 +1816,8 @@ impl<F: Filesystem, C: Clock + Clone> ShardedEngineHandle<F, C> {
 impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F, C>
     for ShardedEngineHandle<F, C>
 {
-    // NOTE: several forwarded methods (`produce*`, `with`, `consumer_credit_caps`, `commit_notify`,
-    // `drop_client_acks`) share a NAME with an inherent [`EngineHandle`] method, and an inherent method
-    // shadows a trait one in `self.primary().m()` resolution (e.g. inherent `commit_notify` returns
-    // `&Arc<..>`, the trait one `Option<&Arc<..>>`). These are called through fully-qualified
-    // [`EngineAccess`] syntax so the front carries the TRAIT behavior verbatim — the invariant that
-    // makes K = 1 byte-for-byte the single handle.
+    // Some of the methods below have the same name as one of [`EngineHandle`] itself, which `self.primary().m()` would
+    // call. So they name the trait.
 
     fn produce(&self, append: OwnedAppend) -> Result<ProduceOutcome, ActorGone> {
         EngineAccess::produce(self.primary(), append)
@@ -1980,10 +1924,6 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
 
     fn actor_alive(&self) -> bool {
         self.primary().actor_alive()
-    }
-
-    fn commit_notify(&self) -> Option<&Arc<CommitNotify>> {
-        EngineAccess::commit_notify(self.primary())
     }
 
     fn consume_wait_spin(&self) -> bool {
@@ -2323,16 +2263,7 @@ where
     // Snapshot the static per-consumer credit caps (#292) BEFORE the engine moves into the actor, so
     // the Connect handshake can negotiate them off the actor's hot path (no round-trip, #177).
     let consumer_credit_caps = (engine.consumer_credit(), engine.consumer_credit_bytes());
-    // Snapshot the consume long-poll budget (push delivery) BEFORE the engine moves, exactly like the
-    // credit caps above: it is fixed for the engine's life (a `serve` flag sets it once), so the
-    // `Connect` path reads it off the handle to seed `Session::consume_longpoll_ms` with no round-trip.
     let consume_longpoll_ms = engine.consume_longpoll_ms();
-    // The engine-wide commit-notify wakeup seam (push delivery): ONE per actor, cloned into BOTH the
-    // handle template (so every connection shares it) AND the actor thread (which bumps it on every
-    // durable-frontier advance). Created unconditionally — it costs a `Mutex<u64>` + `Condvar` and is
-    // only ever bumped/waited when a consumer long-polls, so a default-off broker never touches it.
-    let commit_notify = CommitNotify::new();
-    let actor_commit_notify = Arc::clone(&commit_notify);
     // Snapshot the produce-reply spin discriminant (#1032) BEFORE the engine moves: a reply wait
     // spins only where the ack waits on NO pre-ack fsync barrier (#1026) — the memory backend or a
     // relaxed durability level — where the round trip is tens of microseconds. Both inputs are fixed
@@ -2412,8 +2343,6 @@ where
                 &actor_gate,
                 &actor_watchdog_thread,
                 &actor_clock,
-                &actor_commit_notify,
-                consume_longpoll_ms,
             )
         })
         // A thread-spawn failure at startup is unrecoverable for the server, but the no-panic bar is
@@ -2444,9 +2373,7 @@ where
             actor_watchdog,
             // The shared actor-liveness flag (#949), observed by a pending produce's `wait`.
             actor_alive,
-            // The consume long-poll budget snapshot + shared commit-notify seam (push delivery).
             consume_longpoll_ms,
-            commit_notify,
             // No span-emission sink by default (#770): a non-tracing broker never installs one, so
             // emission is a zero-cost no-op. A serve started with `--enable-otlp-export` installs the
             // shared sink via [`EngineHandle::set_span_sink`] right after this returns, BEFORE any
@@ -2567,99 +2494,6 @@ struct PipelineRig<File> {
     max_dirty_bytes: u64,
 }
 
-/// One tracked stream in the actor's [`FrontierTracker`]: the last durable head it has already
-/// signalled for this stream, plus a CACHED handle to that stream's [`StreamCell`] so a per-batch
-/// advance bumps it WITHOUT re-locking the commit-notify registry each commit.
-struct TrackedStream {
-    /// The last durable poll frontier already signalled to this stream's long-polling consumers. Only
-    /// a head STRICTLY GREATER than this bumps (and then advances this), so a re-observation of an
-    /// unchanged head is a no-op.
-    last_notified: u64,
-    /// This stream's wakeup cell (get-or-created from the registry once, then cached here). Bumped
-    /// directly on advance — no registry lock on the steady path.
-    cell: Arc<StreamCell>,
-}
-
-/// The append actor's PER-STREAM commit-notify frontier tracker (push delivery, #1100 L2). For each
-/// stream it has observed — the default `""` and every named stream (#588) — it holds the last durable
-/// head it signalled and a cached [`StreamCell`] handle, so a per-batch advance scan bumps ONLY the
-/// streams whose frontier actually grew (the default log AND any named-stream log that advanced),
-/// waking only those streams' waiters. Built ONCE per actor when long-poll is enabled and NEVER touched
-/// on a default-off broker, so the produce hot path is byte-for-byte unchanged when push delivery is
-/// off. Replaces L1's single `last_notified: u64` (which only ever observed the root log).
-struct FrontierTracker {
-    /// stream name -> its last-signalled head + cached wakeup cell.
-    per_stream: HashMap<Arc<str>, TrackedStream>,
-}
-
-impl FrontierTracker {
-    /// Seed the tracker with EVERY currently-open stream's RECOVERED head, WITHOUT bumping — so a
-    /// broker that recovered a non-empty log does not spuriously wake (there are no waiters at spawn
-    /// anyway); only advances AFTER spawn signal. Called once at actor entry when long-poll is enabled.
-    fn seed<F, C>(engine: &Engine<F, C>, commit_notify: &CommitNotify) -> FrontierTracker
-    where
-        F: Filesystem,
-        C: Clock + Clone,
-    {
-        let mut per_stream: HashMap<Arc<str>, TrackedStream> = HashMap::new();
-        engine.for_each_poll_frontier(|name, head| {
-            let cell = commit_notify.cell(name);
-            per_stream.insert(
-                Arc::from(name),
-                TrackedStream {
-                    last_notified: head,
-                    cell,
-                },
-            );
-        });
-        FrontierTracker { per_stream }
-    }
-
-    /// Signal every stream whose DURABLE poll frontier advanced since it was last signalled: scan the
-    /// default log AND every named-stream log, and for each one whose head grew, record the new head
-    /// and [`StreamCell::bump`] THAT stream's cell (waking only its waiters). Called STRICTLY AFTER the
-    /// durability work that may have advanced any frontier, so it never reorders a commit/append/
-    /// release. OVER-bumping a stream is harmless (a woken waiter that still finds nothing re-waits or
-    /// times out); UNDER-bumping only costs that stream's waiters a little latency (they fall back to
-    /// their long-poll timeout). Cheap on the steady state: one head read + compare per open stream,
-    /// and a `bump` (a short per-cell lock + `notify_all`) only on a real advance.
-    ///
-    /// A stream FIRST observed here (declared + produced during the run, so it was absent from the
-    /// spawn-time seed) is registered on the spot with `last_notified = 0`; because its first records
-    /// jump the head to `> 0`, it BUMPS immediately, so a consumer already parked on the freshly
-    /// declared stream wakes on its first commit rather than eating its full budget (over-bump is
-    /// harmless if there is no waiter yet).
-    fn notify_advances<F, C>(&mut self, engine: &Engine<F, C>, commit_notify: &CommitNotify)
-    where
-        F: Filesystem,
-        C: Clock + Clone,
-    {
-        let per_stream = &mut self.per_stream;
-        engine.for_each_poll_frontier(|name, head| {
-            if let Some(tracked) = per_stream.get_mut(name) {
-                if head > tracked.last_notified {
-                    tracked.last_notified = head;
-                    tracked.cell.bump();
-                }
-            } else {
-                let cell = commit_notify.cell(name);
-                // First observation post-seed: seed at 0 so a stream that committed its first records
-                // this very batch (head > 0) still wakes any already-parked waiter. Over-bump is safe.
-                if head > 0 {
-                    cell.bump();
-                }
-                per_stream.insert(
-                    Arc::from(name),
-                    TrackedStream {
-                        last_notified: head,
-                        cell,
-                    },
-                );
-            }
-        });
-    }
-}
-
 /// The actor's run loop. It blocks for one command, then DRAINS every command already queued
 /// (`try_recv`) into the same pass so a burst of produces group-commits together. Produces are
 /// appended (no sync) and their replies parked; a non-produce job or the end of the drain triggers
@@ -2669,11 +2503,7 @@ impl FrontierTracker {
 // The drain/group-commit loop is one cohesive unit (recv → drain → per-command append/run/shutdown →
 // one covering fsync → publish); splitting it would scatter the single-writer ordering it enforces. The
 // #862 watchdog stamps push it one line over the pedantic 100-line bound.
-// One added arg over the pedantic 7-arg bound: the append actor's single-writer loop legitimately
-// threads the engine, command channel, pipeline rig, cap gate, watchdog, clock, and (push delivery)
-// commit-notify seam — bundling any subset into a struct would only obscure the ownership the loop
-// relies on. Same rationale as `handle_connection`'s allow.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn run_actor<F, C>(
     mut engine: Engine<F, C>,
     rx: &Receiver<Command<F, C>>,
@@ -2681,8 +2511,6 @@ fn run_actor<F, C>(
     cap_gate: &ProduceCapGate,
     watchdog: &ActorWatchdog,
     clock: &C,
-    commit_notify: &CommitNotify,
-    consume_longpoll_ms: u64,
 ) -> Engine<F, C>
 where
     F: Filesystem,
@@ -2693,30 +2521,11 @@ where
     // (#1026) the pipelined loop runs; every non-fsync tier falls through to the LEGACY loop below,
     // byte-for-byte (an ack there waits on no barrier, so there is nothing to pipeline).
     if let Some(rig) = pipeline {
-        return run_actor_pipelined(
-            engine,
-            rx,
-            rig,
-            cap_gate,
-            watchdog,
-            clock,
-            commit_notify,
-            consume_longpoll_ms,
-        );
+        return run_actor_pipelined(engine, rx, rig, cap_gate, watchdog, clock);
     }
     // Produces appended this pass but not yet durable: each parked reply is released only after the
     // single covering `commit_batch`, so a `PubAck` never precedes its fsync (I2).
     let mut pending: Vec<PendingProduce> = Vec::new();
-    // Push delivery is OPT-IN and default-OFF (`consume_longpoll_ms == 0`): when off, the actor NEVER
-    // touches the commit-notify seam, so the group-commit hot path is byte-for-byte the historical one
-    // (no `flushed_offset` read, no lock, no `notify_all` per commit). Only a long-poll-enabled broker
-    // seeds the last-signalled frontier and bumps on advance.
-    let longpoll_enabled = consume_longpoll_ms != 0;
-    // The PER-STREAM commit-notify frontier tracker (#1100 L2): seeded to every open stream's recovered
-    // head so only real ADVANCES bump, and it bumps ONLY the cells whose stream advanced (the default
-    // log AND any named-stream log). `None` (and never built) when long-poll is off, so the group-commit
-    // hot path never touches it. Replaces L1's single root-log `last_notified`.
-    let mut frontiers = longpoll_enabled.then(|| FrontierTracker::seed(&engine, commit_notify));
     // The per-pass command batch, hoisted and reused across drains exactly like `pending` above (#828):
     // each pass `clear()`s it and `drain(..)`s it empty, so its backing capacity is retained instead of
     // freed and regrown-from-zero every batch. This actor is the single serialization point for all
@@ -2825,14 +2634,6 @@ where
         // The drain is exhausted: commit the parked produces with the ONE covering fsync, then release
         // their replies. This is the steady-state group commit boundary.
         flush_pending(&mut engine, &mut pending);
-        // Push delivery (OPT-IN): only when long-poll is enabled does the covering commit's frontier
-        // advance wake an idle long-polling consumer. When off this branch is skipped entirely, so the
-        // group-commit boundary stays byte-for-byte the historical path. STRICTLY AFTER the flush (pure
-        // observation; a bump reads the now-current per-stream `flushed_offset`s), never reordered with
-        // it. Bumps ONLY the streams that advanced this batch (#1100 L2), not every idle consumer.
-        if let Some(frontiers) = frontiers.as_mut() {
-            frontiers.notify_advances(&engine, commit_notify);
-        }
         // The batch just changed the durable byte total (an append grows it; a post-commit retention
         // reap can shrink it), so refresh the connection-thread fast-reject gate with the now-current
         // reading (#476). This is the ONE refresh that matters for steady-state load: a produce that
@@ -2879,11 +2680,7 @@ where
 // One cohesive state machine (recv/try_recv → per-command poll+process → pass-end
 // stage/dispatch/release/reconcile); splitting it would scatter the single-writer ordering and the
 // reconcile points the no-wedge lemma is proved over.
-// One added arg over the pedantic 7-arg bound: the append actor's single-writer loop legitimately
-// threads the engine, command channel, pipeline rig, cap gate, watchdog, clock, and (push delivery)
-// commit-notify seam — bundling any subset into a struct would only obscure the ownership the loop
-// relies on. Same rationale as `handle_connection`'s allow.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn run_actor_pipelined<F, C>(
     mut engine: Engine<F, C>,
     rx: &Receiver<Command<F, C>>,
@@ -2891,22 +2688,11 @@ fn run_actor_pipelined<F, C>(
     cap_gate: &ProduceCapGate,
     watchdog: &ActorWatchdog,
     clock: &C,
-    commit_notify: &CommitNotify,
-    consume_longpoll_ms: u64,
 ) -> Engine<F, C>
 where
     F: Filesystem,
     C: Clock + Clone,
 {
-    // Push delivery is OPT-IN and default-OFF: when off, this loop NEVER touches the commit-notify seam,
-    // so the pipelined group-commit path is byte-for-byte the historical one (no `flushed_offset` probe,
-    // no lock, no `notify_all`). Only a long-poll-enabled broker seeds the frontier and bumps on advance.
-    let longpoll_enabled = consume_longpoll_ms != 0;
-    // The PER-STREAM commit-notify frontier tracker (#1100 L2): in this (sync) tier a stream's
-    // `flushed_offset` advances only at barrier completion, so a bump means a record just became
-    // poll-visible on THAT stream. Seeded to every open stream's recovered head so only real advances
-    // signal; `None` (never built) when off. Replaces L1's single root-log `last_notified`.
-    let mut frontiers = longpoll_enabled.then(|| FrontierTracker::seed(&engine, commit_notify));
     let mut pipeline = Pipeline {
         parked: VecDeque::new(),
         in_flight: None,
@@ -2939,14 +2725,6 @@ where
                 Ok(cmd) => cmd,
                 Err(TryRecvError::Empty) => {
                     pipeline.wait_one_completion(&mut engine);
-                    // Push delivery (OPT-IN): waiting out the in-flight barrier is where the durable
-                    // frontier advances while the command channel is idle, so wake any long-polling
-                    // consumer to re-poll the moment the barrier completes. Skipped entirely when off, so
-                    // the idle-wait path is unchanged. STRICTLY AFTER the completion is folded in — pure
-                    // observation of the now-current per-stream `flushed_offset`s (#1100 L2).
-                    if let Some(frontiers) = frontiers.as_mut() {
-                        frontiers.notify_advances(&engine, commit_notify);
-                    }
                     continue;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -3048,18 +2826,6 @@ where
         pipeline.release_ready(&mut engine);
         carryover = pipeline.finish_pass(&mut engine, rx);
         pipeline.reconcile_writer_freeze(&mut engine, None);
-        // Push delivery (OPT-IN): wake any idle long-polling consumer if the durable poll frontier
-        // advanced this pass. Placed AFTER `finish_pass` on purpose: the pass-end dispatch may take the
-        // SOLO-INLINE barrier (a single waiter's covering `fdatasync` run inline), which advances
-        // `flushed_offset` right here with NO in-flight barrier to observe later — a bump before
-        // `finish_pass` would miss it and strand the consumer until its timeout. An ASYNC barrier instead
-        // leaves the frontier unchanged now (this is a no-op) and is caught by the `wait_one_completion`
-        // bump when it completes. Skipped entirely when off, so the pass-end path is unchanged. Pure
-        // observation of the now-current per-stream `flushed_offset`s; never reorders the durability
-        // work above. Bumps ONLY the streams that advanced this pass (#1100 L2).
-        if let Some(frontiers) = frontiers.as_mut() {
-            frontiers.notify_advances(&engine, commit_notify);
-        }
         refresh_cap_gate(cap_gate, &mut engine);
         engine.codel_queue_empty();
         // The same #862 publish → idle RELEASE-store pairing as the legacy loop (do not reorder);

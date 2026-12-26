@@ -198,6 +198,15 @@ impl Backlog {
         self.leases.mark_undelivered(token);
     }
 
+    /// Whether the next message with the key of `offset` goes to another consumer than the one that holds `offset`. This
+    /// happens in a key-shared group if a consumer has come or gone meanwhile.
+    #[must_use]
+    pub fn is_key_of_another(&self, offset: Offset) -> bool {
+        let router = self.router.as_ref();
+        let owner = router.and_then(|router| router.owner_at(offset));
+        owner.is_some() && owner != self.leases.holder_of(offset)
+    }
+
     /// Confirms the message of a lease, and remembers at most `max_runs` runs of messages that are confirmed after the
     /// position ([`AckCursor::ack_bounded`]). `None` if the message was delivered again meanwhile, or is done.
     ///
@@ -603,6 +612,16 @@ mod tests {
             !self.is_free(offset, now) && !self.put_off.contains(&offset)
         }
 
+        /// Whether this key belongs to another consumer, and whether it is busy with this message.
+        fn state_of(&self, key: &[u8], offset: u64, id: u64) -> (bool, bool) {
+            self.sharing.as_ref().map_or((false, false), |sharing| {
+                let (members, busy) = sharing;
+                let owner = members.owner(key).map(MemberId::get);
+                let is_of_another = owner.is_some_and(|owner| owner != id);
+                (is_of_another, busy.get(key) == Some(&offset))
+            })
+        }
+
         fn forget(&mut self, from: u64, to: u64) {
             self.leases.forget_range(off(from), off(to));
             if let Some((_, busy)) = &mut self.sharing {
@@ -874,6 +893,15 @@ mod tests {
                     let holds = self.plain.holds(claimed, id);
                     let found = backlog.leases().holds(member, &claimed.token);
                     assert_eq!(found, holds, "{claimed:?}");
+                    if holds {
+                        let offset = claimed.token.offset;
+                        assert_eq!(backlog.leases().holder_of(offset), Some(member));
+                        let (key, _) = self.shapes.get(offset.get());
+                        let (is_of_another, is_busy) = self.plain.state_of(key, offset.get(), id);
+                        let found = backlog.is_key_of_another(offset);
+                        // The router may not know a message that is held since before the group shared its keys.
+                        assert_eq!(found, is_of_another && (is_busy || found));
+                    }
                     if holds && self.plain.is_in_time(claimed, now) {
                         expected.messages += 1;
                         expected.bytes += claimed.bytes() as u64;

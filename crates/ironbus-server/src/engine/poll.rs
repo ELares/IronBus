@@ -9,13 +9,13 @@ use super::{
 use crate::registry::MetricRegistry;
 use ironbus_core::clock::Clock;
 use ironbus_core::confirm::ConfirmStatus;
-use ironbus_core::delay::is_undue;
+use ironbus_core::delay::decode_due_headers;
 use ironbus_core::delivery::{DeliveryConfig, Disposition};
 use ironbus_core::keyshared::MemberId;
 use ironbus_core::lease::{Claim, LeaseConfig, LeaseToken};
 use ironbus_core::partition::PartitionIndex;
 use ironbus_core::subject::{Subject, SubjectPattern};
-use ironbus_core::ttl::{decode_ttl_headers, Ttl};
+use ironbus_core::ttl::{decode_ttl_headers, Deadline, Ttl};
 use ironbus_core::types::Offset;
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::DeadLetterReason;
@@ -89,6 +89,7 @@ struct Scan<'a, F: Filesystem, C: Clock + Clone> {
 impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
     /// Finds the first message that `member` can get, among the `window` messages after the position of the group.
     fn next(&mut self, member: MemberId, window: u32) -> Result<Found, EngineError> {
+        self.group.due_at = None;
         if self.group.pause_active(self.now) {
             return Ok(Found::Nothing);
         }
@@ -185,7 +186,10 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         if deadline.is_some_and(|deadline| deadline.is_expired_at(self.now_unix_millis)) {
             return Ok(Seen::Expired(record));
         }
-        if is_undue(&record.headers, self.now_unix_millis) {
+        let due_at = decode_due_headers(&record.headers).map(Deadline::at_unix_millis);
+        if let Some(due_at) = due_at.filter(|due| !due.is_expired_at(self.now_unix_millis)) {
+            // It can be too old before that.
+            group.due_at = Some(deadline.map_or(due_at, |deadline| deadline.min(due_at)));
             return Ok(Seen::NotDue);
         }
         if !group.backlog.admit(member, offset, &record.key, deadline) {
@@ -554,8 +558,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         let found = scan.next(member, self.max_in_flight);
         let committed = scan.group.backlog.committed();
-        if log.stream.is_default() && committed != before {
-            self.sync_consumer_lag(name, committed.get());
+        if committed != before {
+            if log.stream.is_default() {
+                self.sync_consumer_lag(name, committed.get());
+            }
+            self.wake_if_full(log, name);
         }
         found
     }
@@ -592,6 +599,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.registry.record_stream_dead_lettered(stream);
         }
         self.dead_letters.prune(log, name, committed);
+        self.wake_if_full(log, name);
         Ok(())
     }
 

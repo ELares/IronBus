@@ -223,6 +223,12 @@ impl KeyRouter {
         self.owner_of(KeyId::of(key)?)
     }
 
+    /// The owner of the key of `offset`, which is a message that is in flight or filed.
+    #[must_use]
+    pub fn owner_at(&self, offset: Offset) -> Option<MemberId> {
+        self.owner_of(self.messages.get(&offset.get())?.key)
+    }
+
     fn owner_of(&self, key: KeyId) -> Option<MemberId> {
         let ranks = self.members.iter().map(|&member| rank(member, key));
         ranks.max().map(|(_, member)| member)
@@ -342,6 +348,12 @@ impl KeyRouter {
         let offset = Offset::new(offset);
         self.take_back(offset);
         Some(offset)
+    }
+
+    /// When the next one of the filed messages is too old ([`KeyRouter::take_expired`]).
+    #[must_use]
+    pub fn first_deadline(&self) -> Option<Deadline> {
+        self.deadlines.first().map(|&(deadline, _)| deadline)
     }
 
     /// Takes back the first filed message, if there is one.
@@ -782,12 +794,13 @@ mod tests {
         router.file(b"k", Offset::new(5), Some(Deadline::at_unix_millis(0)));
         router.forget_range(Offset::new(5), Offset::new(6));
         router.file(b"k", Offset::new(1), Some(Deadline::at_unix_millis(20)));
-        let mut expired = |now| router.take_expired(now).map(Offset::get);
-        assert_eq!(expired(9), None);
-        assert_eq!(expired(10), Some(2));
-        assert_eq!(expired(19), None);
-        assert_eq!(expired(20), Some(1));
-        assert_eq!(expired(u64::MAX), None);
+        let first = |router: &KeyRouter| router.first_deadline().map(Deadline::as_unix_millis);
+        let mut expired = |now| (first(&router), router.take_expired(now).map(Offset::get));
+        assert_eq!(expired(9), (Some(10), None));
+        assert_eq!(expired(10), (Some(10), Some(2)));
+        assert_eq!(expired(19), (Some(20), None));
+        assert_eq!(expired(20), (Some(20), Some(1)));
+        assert_eq!(expired(u64::MAX), (None, None));
         router.forget_range(Offset::new(0), Offset::new(1));
         assert_eq!(turns(&router, 1), [3]);
     }
@@ -814,6 +827,10 @@ mod tests {
                 let owned: Vec<u64> = owned.map(|(_, offset)| offset).collect();
                 assert_eq!(turns(&router, id), owned);
             }
+            for (key, offset) in keys.iter().zip(0..) {
+                assert_eq!(router.owner_at(Offset::new(offset)), router.owner(key));
+            }
+            assert_eq!(router.owner_at(Offset::new(100)), None);
         }
     }
 

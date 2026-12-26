@@ -448,12 +448,8 @@ const DEFAULT_EGRESS_LIMIT: u32 = 0;
 const DEFAULT_WAL_FSYNC_HEADROOM_BYTES: u64 =
     ironbus_core::backpressure::DEFAULT_WAL_FSYNC_HEADROOM_BYTES;
 
-/// The default `--consume-longpoll-ms` for `serve` (push delivery): `0` = OFF (the tunability-safe
-/// default), so an idle consumer that polls an empty group returns an empty batch immediately, exactly
-/// today's behavior. A NON-ZERO value opts in — an idle `Flow`/`Fetch` blocks up to this many
-/// milliseconds on the broker's commit-notify seam and re-polls the instant a record commits, turning
-/// the client's poll-interval latency floor into a commit-driven wakeup. Server-only: no wire, client,
-/// or format change.
+/// The default of `--consume-longpoll-ms` for `serve`: a consumer does not wait for messages
+/// (`EngineConfig::consume_longpoll_ms`).
 const DEFAULT_CONSUME_LONGPOLL_MS: u64 = 0;
 
 /// The default `--default-message-ttl-ms` for `serve` (V2-M4 #549, wired by #710): `0` = OFF (the
@@ -1172,10 +1168,11 @@ Notes:
     despite a small message count: a fetch also stops once a connection's in-flight bytes reach the
     budget, with a hard floor of one message (a single over-budget message is still delivered so it
     never wedges the consumer).
-    --consume-longpoll-ms (default 0 = off) is how long a request for messages waits for a new one if
-    there is none, so that a consumer gets it as soon as it is published. The connection does nothing
-    else meanwhile, and a client may give up after a time limit of its own (the synchronous Rust client
-    does after 30 s by default), so stay below that.
+    --consume-longpoll-ms (default 0 = off) is how long a request for messages waits for one if there
+    is none, so that a consumer gets it as soon as it is published, is due, or comes back from another
+    consumer. The connection does nothing else meanwhile, so a consumer that holds messages has its
+    answer while there is still time to confirm them. A client may give up after a time limit of its
+    own (the synchronous Rust client does after 30 s by default), so stay below that.
     --max-deliver (default 5) caps delivery attempts before a poison message is dead-lettered.
     0 (and the maximum 4294967295) mean unlimited delivery, allowed ONLY with
     --allow-unlimited-deliver, which also prints a startup WARN: an unlimited cap lets a single
@@ -2700,8 +2697,7 @@ struct ServeFlags {
     fire_and_forget_refill_ms: Option<u64>,
     /// The starting / static-floor egress concurrency limit (#69); `None` -> default (16).
     egress_limit: Option<u32>,
-    /// The event-driven consume long-poll budget in MILLISECONDS (push delivery); `None` -> default
-    /// (`0` = off, the byte-identical empty-and-return consume path).
+    /// How long a consumer waits for messages, in milliseconds; `None` -> default (`0` = not at all).
     consume_longpoll_ms: Option<u64>,
     /// The per-stream DEFAULT message TTL in MILLISECONDS (V2-M4 #549, wired by #710); `None` ->
     /// default (`0` = off, records never expire on read — byte-identical).
@@ -3956,9 +3952,7 @@ fn parse_serve_flags_with_env_and_reader(
                 env,
                 DEFAULT_EGRESS_LIMIT,
             )?,
-            // The event-driven consume long-poll budget (push delivery), flag > env > default `0`
-            // (OFF), so a zero-config broker is byte-for-byte unchanged; a non-zero value opts an idle
-            // consumer into commit-driven wakeup instead of empty-and-return.
+            // How long a consumer waits for messages: flag > env > default `0` (not at all).
             consume_longpoll_ms: resolve_number(
                 "--consume-longpoll-ms",
                 f.consume_longpoll_ms,
@@ -5929,10 +5923,7 @@ struct ServeConfig {
     /// The starting / static-floor EGRESS concurrency limit for the AIMD downstream limiter (#69),
     /// adapted within `[4, 128]`. `0` is treated as the doc default floor (16) by the limiter.
     egress_limit: u32,
-    /// The event-driven consume long-poll budget in MILLISECONDS (push delivery): `0` = OFF (the
-    /// default), an idle consumer returns an empty batch immediately; a non-zero value lets an idle
-    /// `Flow`/`Fetch` block up to this budget on the broker's commit-notify seam and re-poll the
-    /// instant a record commits. Threaded into [`EngineConfig::consume_longpoll_ms`]. Server-only.
+    /// How long a consumer waits for messages if there are none ([`EngineConfig::consume_longpoll_ms`]).
     consume_longpoll_ms: u64,
     /// Whether Linux `sendfile(2)` zero-copy Tier-S delivery (#1034 / #658) is ENABLED (default `true` =
     /// AUTO-ON). `--no-zero-copy-sendfile` flips it `false` (the operator kill-switch that forces the
@@ -10573,9 +10564,6 @@ fn open_engine_with<F: Filesystem + Clone>(
         fire_and_forget_byte_rate: config.fire_and_forget_byte_rate,
         fire_and_forget_refill_ms: config.fire_and_forget_refill_ms,
         egress_limit: config.egress_limit,
-        // The event-driven consume long-poll budget (push delivery), wired from
-        // `--consume-longpoll-ms` (default `0` = OFF). Server-only: an idle consumer wakes on a
-        // commit instead of returning empty; no wire/client/format change.
         consume_longpoll_ms: config.consume_longpoll_ms,
         // The `sendfile(2)` min-splice threshold (#1198), wired from `--min-splice-bytes`
         // (default 64 KiB): a spliceable run below this many bytes is served through the

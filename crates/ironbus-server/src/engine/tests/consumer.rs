@@ -12,8 +12,8 @@ pub(super) type Fs = InMemoryFs;
 pub(super) const GROUP: &str = "workers";
 const OPS: [AckOp; 4] = [AckOp::Ack, AckOp::Nack, AckOp::Term, AckOp::Progress];
 /// The consumer that gets the messages, if nothing else is said, and another one.
-const CONSUMER: MemberId = MemberId::new(0);
-const OTHER: MemberId = MemberId::new(1);
+pub(super) const CONSUMER: MemberId = MemberId::new(0);
+pub(super) const OTHER: MemberId = MemberId::new(1);
 /// Two targets for dead letters, instead of the usual one.
 pub(super) const TARGETS: [&str; 2] = ["first", "second"];
 

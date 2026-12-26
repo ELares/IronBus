@@ -444,8 +444,11 @@ whether or not they have been read. With `--storage-mode shared-wal`, those are 
 named streams. A consumer that still needed them is told how many it has missed.
 
 With `--consume-longpoll-ms`, a consumer that asks for messages when there are none has to wait so
-long for its answer, unless somebody publishes one. It gets that one at once then. Choose less than
-the time after which its client gives up. That is 30 s by default in the synchronous Rust client.
+long for its answer. If there is one before that, because somebody has published it, because it is
+due, or because another consumer has not finished it, the consumer gets it at once. A consumer that
+holds messages has its answer while there is still time to confirm them, because it cannot do that
+while it waits. Choose less than the time after which its client gives up. That is 30 s by default
+in the synchronous Rust client.
 
 `--max-streams` limits how many named streams there can be; each partition or priority lane
 counts as one. `--max-open-streams` limits how many streams without partitions are open at the

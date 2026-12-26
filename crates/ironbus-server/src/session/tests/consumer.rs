@@ -16,7 +16,7 @@ use ironbus_storage::fault::FaultFs;
 use ironbus_storage::limited::LimitedFs;
 use ironbus_storage::shared_wal::StorageMode;
 
-const KINDS: [&str; 7] = [
+pub(super) const KINDS: [&str; 7] = [
     "default",
     "named",
     "shared",
@@ -29,7 +29,7 @@ const OPS: [AckOp; 4] = [AckOp::Ack, AckOp::Nack, AckOp::Term, AckOp::Progress];
 const TOKEN: &[u8] = b"acme-token";
 
 /// The offset and the generation of a delivered message.
-type Token = (u64, u64);
+pub(super) type Token = (u64, u64);
 /// The offset, the flags and the payload of a delivered message.
 type Received = (u64, u8, Vec<u8>);
 
@@ -55,29 +55,12 @@ impl Broker<InMemoryFs> {
 impl<F: Filesystem + Clone + 'static> Broker<F> {
     fn open(kind: &'static str, fs: F, config: EngineConfig, messages: u8) -> Self {
         let clock = Arc::new(ManualClock::new());
-        let storage_mode = match kind {
-            "shared" => StorageMode::SharedWal,
-            _ => StorageMode::PerStreamLogs,
-        };
-        let config = EngineConfig {
-            storage_mode,
-            ..config
-        };
-        let mut e = Engine::open(fs, Arc::clone(&clock), config).unwrap();
-        match kind {
-            "default" => {}
-            "partitioned" => drop(e.declare_partitioned_stream("orders", 2).unwrap()),
-            "priority" => drop(e.declare_priority_stream("orders", 2).unwrap()),
-            "default of a tenant" => drop(e.declare_stream("acme").unwrap()),
-            "named of a tenant" => drop(e.declare_stream("acme/orders").unwrap()),
-            _ => drop(e.declare_stream("orders").unwrap()),
-        }
-        let auth = mt_auth(&[(TOKEN, &[Scope::Subscribe], "acme")], &[]);
+        let e = engine_with_stream(kind, fs, Arc::clone(&clock), config);
         let broker = Broker {
             kind,
             e: DirectEngine::new(e),
             clock,
-            auth,
+            auth: auth(),
         };
         for number in 0..messages {
             broker.publish(number, 1);
@@ -100,27 +83,14 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
     }
 
     fn publish_as(&self, flags: RecordFlags, partition: u32, headers: &[u8], payload: &[u8]) {
-        let partitions = PartitionCount::new(2).unwrap();
-        let mut keys = (0..u32::MAX).map(u32::to_le_bytes);
-        let key = keys.find(|key| partition_for_key(key, partitions).get() == partition);
         let message = Append {
             timestamp_ms: 0,
             flags,
-            key: &key.unwrap(),
+            key: b"",
             headers,
             payload,
         };
-        let mut e = self.e.engine_mut();
-        let published = match self.kind {
-            "default" => e.produce(&message),
-            "default of a tenant" => e.produce_in_stream("acme", &message),
-            "named of a tenant" => e.produce_in_stream("acme/orders", &message),
-            _ => {
-                let level = u8::try_from(partition).unwrap();
-                e.produce_in_stream_prioritized("orders", &message, level)
-            }
-        };
-        published.unwrap();
+        publish_to(&mut self.e.engine_mut(), self.kind, partition, &message);
     }
 
     fn consumer(&self) -> Consumer<'_, F> {
@@ -129,14 +99,7 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
 
     /// Partitioned streams have a consumer for each partition.
     fn consumer_of(&self, partition: u32) -> Consumer<'_, F> {
-        let is_tenant = self.kind.ends_with("of a tenant");
-        let (session, connect) = if is_tenant {
-            let auth = Arc::clone(&self.auth);
-            let session = Session::with_member_id_and_auth(next_member_id(), auth, None);
-            (session, mt_connect(TOKEN, true))
-        } else {
-            (Session::new(), streams_connect_frame())
-        };
+        let (session, connect) = new_session(self.kind, &self.auth);
         let broker = self;
         let mut consumer = Consumer { broker, session };
         consumer.send(&connect);
@@ -149,6 +112,89 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
     fn wait(&self, nanos: u64) {
         self.clock.advance_monotonic_nanos(nanos);
     }
+}
+
+/// The login of a consumer that belongs to the tenant `acme`.
+pub(super) fn auth() -> Arc<AuthConfig> {
+    mt_auth(&[(TOKEN, &[Scope::Subscribe], "acme")], &[])
+}
+
+/// A broker with one stream of this kind.
+pub(super) fn engine_with_stream<F: Filesystem + Clone, C: Clock + Clone>(
+    kind: &str,
+    fs: F,
+    clock: C,
+    config: EngineConfig,
+) -> Engine<F, C> {
+    let storage_mode = match kind {
+        "shared" => StorageMode::SharedWal,
+        _ => StorageMode::PerStreamLogs,
+    };
+    let config = EngineConfig {
+        storage_mode,
+        ..config
+    };
+    let mut e = Engine::open(fs, clock, config).unwrap();
+    match kind {
+        "default" => {}
+        "partitioned" => drop(e.declare_partitioned_stream("orders", 2).unwrap()),
+        "priority" => drop(e.declare_priority_stream("orders", 2).unwrap()),
+        "default of a tenant" => drop(e.declare_stream("acme").unwrap()),
+        "named of a tenant" => drop(e.declare_stream("acme/orders").unwrap()),
+        _ => drop(e.declare_stream("orders").unwrap()),
+    }
+    e
+}
+
+/// Publishes to this partition of a partitioned stream, or to this level of a priority stream. The message gets the key
+/// for that.
+pub(super) fn publish_to<F: Filesystem + Clone, C: Clock + Clone>(
+    e: &mut Engine<F, C>,
+    kind: &str,
+    partition: u32,
+    message: &Append<'_>,
+) {
+    let partitions = PartitionCount::new(2).unwrap();
+    let mut keys = (0..u32::MAX).map(u32::to_le_bytes);
+    let key = keys.find(|key| partition_for_key(key, partitions).get() == partition);
+    let message = &Append {
+        key: &key.unwrap(),
+        ..*message
+    };
+    let published = match kind {
+        "default" => e.produce(message),
+        "default of a tenant" => e.produce_in_stream("acme", message),
+        "named of a tenant" => e.produce_in_stream("acme/orders", message),
+        _ => {
+            let level = u8::try_from(partition).unwrap();
+            e.produce_in_stream_prioritized("orders", message, level)
+        }
+    };
+    published.unwrap();
+}
+
+/// A connection for a consumer of such a stream, and the first thing that it has to send.
+pub(super) fn new_session(kind: &str, auth: &Arc<AuthConfig>) -> (Session, Vec<u8>) {
+    if kind.ends_with("of a tenant") {
+        let auth = Arc::clone(auth);
+        let session = Session::with_member_id_and_auth(next_member_id(), auth, None);
+        (session, mt_connect(TOKEN, true))
+    } else {
+        (Session::new(), streams_connect_frame())
+    }
+}
+
+/// Subscribes to the stream, or to this partition of it, in the group `w`.
+pub(super) fn subscribe_frame(kind: &str, partition: u32) -> Vec<u8> {
+    let sub = ironbus_proto::message::SubToBody {
+        stream_id: b"orders",
+        group: b"w",
+        partition: (kind == "partitioned").then_some(partition),
+        ephemeral: false,
+    };
+    let mut body = Vec::new();
+    ironbus_proto::message::encode_sub_to(&sub, &mut body).unwrap();
+    frame(FrameType::SubTo, &body)
 }
 
 /// A broker takes a compressed message without a look at the compressed bytes.
@@ -175,7 +221,7 @@ fn streams_connect_frame() -> Vec<u8> {
     frame(FrameType::Connect, &body)
 }
 
-fn ack_frame(op: AckOp, (offset, generation): Token) -> Vec<u8> {
+pub(super) fn ack_frame(op: AckOp, (offset, generation): Token) -> Vec<u8> {
     let delay_ms = 0;
     let ack = AckBody {
         op,
@@ -212,15 +258,7 @@ impl<F: Filesystem + Clone + 'static> Consumer<'_, F> {
     /// Subscribes to the stream, or to this partition of it.
     fn subscribe(&mut self, partition: u32) {
         let kind = self.broker.kind;
-        let sub = ironbus_proto::message::SubToBody {
-            stream_id: b"orders",
-            group: b"w",
-            partition: (kind == "partitioned").then_some(partition),
-            ephemeral: false,
-        };
-        let mut body = Vec::new();
-        ironbus_proto::message::encode_sub_to(&sub, &mut body).unwrap();
-        let reply = self.send(&frame(FrameType::SubTo, &body));
+        let reply = self.send(&subscribe_frame(kind, partition));
         assert_eq!(one_response(&reply).0, FrameType::Ok, "{kind}");
     }
 
@@ -859,11 +897,7 @@ impl EngineAccess<InMemoryFs, ManualClock> for LateMessage {
         // The first search creates the group.
         if !self.is_there.get() && self.broker.with(|e| e.has_group("w"))? {
             self.is_there.set(true);
-            let commits = self.broker.commit_notify().cell("");
-            let seen = commits.seq();
             self.produce(longpoll_append(b"late"))?;
-            commits.wait_for_change(seen, Duration::from_secs(10), false);
-            assert_ne!(commits.seq(), seen, "a message ends the wait of a consumer");
         }
         Ok(result)
     }
@@ -874,10 +908,6 @@ impl EngineAccess<InMemoryFs, ManualClock> for LateMessage {
 
     fn consumer_credit_caps(&self) -> (u32, u64) {
         self.broker.consumer_credit_caps()
-    }
-
-    fn commit_notify(&self) -> Option<&Arc<crate::commit_notify::CommitNotify>> {
-        Some(self.broker.commit_notify())
     }
 }
 
