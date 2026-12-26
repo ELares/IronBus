@@ -429,6 +429,11 @@ LOCATION, not a new byte layout; a pre-follow-up broker simply ignores it and re
 group's poison at attempt 1 (at-least-once safe). A group that has an `attempts-<hex>.ckpt` but
 no `cursor-<hex>.ckpt` (a poison in flight but never committed) is still rediscovered at open.
 
+A group that reads a partition or a priority level has a position and attempt counts there. The
+two files are in the directory of that partition or level,
+`pstreams/<hex(stream)>/p-<index>/` or `prstreams/<hex(stream)>/p-<level>/`, with the same names
+and in the same formats. The number has eight hexadecimal digits.
+
 ### DLQ redrive watermark (the offline redrive checkpoint, #299)
 
 Source: `crates/ironbus-storage/src/admin.rs`. The OFFLINE `admin dlq-redrive` verb records how
@@ -571,7 +576,10 @@ target). A NAMED stream's poison (#681 DLQ follow-up) routes to that stream's OW
 `streams/<hex(stream)>/<target>/` (the fixed `streams/<hex(stream)>/dlq/` when no exchange
 is configured) — the same on-disk record format and the same crash-atomic, exactly-once
 move, keyed by `(stream, group, source_offset)` so dead-letters (and their per-group
-idempotency sets) are ISOLATED per stream, co-located with the stream's log. These are new
+idempotency sets) are ISOLATED per stream, co-located with the stream's log. A partition or a
+priority level has its own sinks in the same way, in its own directory
+(`pstreams/<hex(stream)>/p-<index>/<target>/` or `prstreams/<hex(stream)>/p-<level>/<target>/`).
+These are new
 LOCATIONS, not new byte layouts: the DLQ record format / `FORMAT_VERSION` is unchanged
 (an exchange target holds v2 reason-carrying records; the unconfigured fixed `dlq/` keeps
 v1, byte-identical). The move ordering is identical to the default's: APPEND+FSYNC the
@@ -614,9 +622,9 @@ shorter blob is rejected as foreign/corrupt).
 | `headers`      | bytes  | the original headers (metadata stripped) |
 | `payload`      | bytes  | the original payload (preserved verbatim) |
 
-The reconciliation key for the crash-atomic, exactly-once move is
-`(group, source_offset, attempt)`. The DLQ log itself is the source of truth: on open,
-the sink rebuilds the per-group highest dead-lettered source offset; there is no sidecar.
+The crash-atomic, exactly-once move goes by the group and the message: its `source_offset`,
+time and checksum. The `attempt` does not matter for it. The DLQ log itself is the source of
+truth: on open, the sink rebuilds which messages of each group it has; there is no sidecar.
 
 ---
 
@@ -1002,6 +1010,10 @@ redelivery, no pause-extended loss of the redelivery contract). The window AUTO-
 deadline with no further frame; a `pause_ms = 0` re-issue resumes early; a re-issue mid-pause
 re-arms the deadline without restarting the stop-the-clock accounting. A paused group is never
 idle-evicted (#277) mid-pause; once the window elapses the ordinary idle policy applies again.
+In a stream with partitions or priority levels, the group is paused in all of them. If that is
+not possible, because one of them has too many groups, it is paused in none.
+A pause does not count as reading: where a group has not asked for messages yet, retention does not
+keep any for it.
 Replies: a body-less `Ok`, or a typed `Err` — `ERR_INVALID_GROUP_NAME` for the default/empty or
 a malformed group, `ERR_UNKNOWN_STREAM` for a never-declared stream, `ERR_TOO_MANY_GROUPS` at
 the group cap (the verb CREATES an absent group, so a pause may precede the group's first
@@ -1158,7 +1170,8 @@ seeds its carried attempt counts so a redelivered message resumes at its true at
 instead of resetting to 1. A NAMED stream now carries this the same way — its per-group attempt
 counts persist to `streams/<hex(stream)>/attempts-<hex(group)>.ckpt` and its poison messages
 dead-letter to its own `streams/<hex(stream)>/dlq/` sink (#681 DLQ follow-up), bringing named
-streams to full DLQ/`MaxDeliver` parity with the default stream.
+streams to full DLQ/`MaxDeliver` parity with the default stream. Partitions and priority levels
+do the same, each in its own directory.
 
 ### LeaseToken (in-memory fencing token)
 

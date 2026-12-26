@@ -451,9 +451,9 @@ does not delete anything from a stream while it is closed.
 #### Open files
 
 A process can only have a certain number of files open. The broker needs one for each connection,
-one for each open stream (two if it has dead letters), and one for each partition or priority
-lane, which always stay open. After a finished segment was read, it stays open for a while as
-well, because it will most likely be read again.
+one for each open stream, and one for each partition or priority lane, which always stay open. For
+each of these, it is one more if there are dead letters. After a finished segment was read, it stays
+open for a while as well, because it will most likely be read again.
 
 At the start, the broker raises its limit as far as the system allows (`ulimit -Hn` shows how far
 that is), and shares the files out:

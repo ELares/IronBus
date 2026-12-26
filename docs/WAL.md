@@ -121,6 +121,8 @@ directory of self-describing files is the authority, no manifest required").
   absent. A named group's file is created lazily on its first checkpoint write.
 - Reaped: never deleted by IronBus. They are tiny fixed-size files, overwritten in
   place, not retired.
+- Elsewhere: a named stream, a partition and a priority level have the files of their own
+  groups in their own directories.
 
 ### 4. The resilience-counters checkpoint (`counters.ckpt`)
 
@@ -153,9 +155,9 @@ directory of self-describing files is the authority, no manifest required").
   segment format and is read by the same `SegmentReader` / `OfflineReader`. Inside
   `dlq/` you find the same `seg-<hex>.log` files (active and sealed).
 - Created: lazily, on the first dead-letter (a message that exceeded `MaxDeliver`), or
-  eagerly by `Engine::open` if the subdirectory already exists (so the per-group
-  dead-lettered high-water mark, the idempotency key, is rebuilt before the first
-  poison can redeliver). A broker that never dead-letters never creates `dlq/`.
+  eagerly by `Engine::open` if the subdirectory already exists (so it is known which
+  messages of which group are in it before the first poison can redeliver, and none is
+  copied twice). A broker that never dead-letters never creates `dlq/`.
 - Reaped: the DLQ log is opened with **no total-byte cap** (poison records are durable
   evidence and must not be shed). It is not on the produce-path retention loop, so in
   the shipped code the DLQ is not auto-reaped.

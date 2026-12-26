@@ -14,6 +14,7 @@
 use crate::actor::{EngineAccess, EngineHandle};
 use crate::auth::AuthConfig;
 use crate::connz::ConnectionMetrics;
+use crate::engine::GroupRef;
 use crate::obs::Throttle;
 use crate::session::Session;
 use ironbus_core::clock::Clock;
@@ -789,22 +790,32 @@ where
     // gate outbox lock only) and a no-op on a single-node / no-cluster broker (no gate), so the
     // single-node disconnect path is byte-for-byte unchanged.
     engine.drop_client_acks(member_id);
-    let group = session.subscription().to_string();
-    // Flush the connection's durable cursor on clean disconnect, routed to its (stream, group) (#681):
-    // a named-stream consumer's committed position is made durable to that stream's own checkpoint, the
-    // default stream (`""`) stays byte-for-byte the historical `checkpoint_group`.
-    let stream = session.stream().to_string();
-    // #811 C2: a named-stream consumer's committed cursor is state OWNED by `shard_of(stream)` (it
-    // persists to `streams/<hex(name)>/cursor-<hex(group)>.ckpt`), so this clean-disconnect flush must
-    // land on that stream's shard, exactly like the session.rs named-stream verbs — the default stream
-    // (`""`) pins to shard 0. At K = 1 `with_on_shard(0, …)` is byte-for-byte `with`; this is the inert
-    // routing plumbing the future owner-gated K > 1 flip needs (a miss would persist the cursor on the
-    // wrong shard → nowhere → mass redelivery on restart, #1177).
+    save_group_of(&session, engine, false);
+    outcome
+}
+
+/// Saves how far the group is that `session` reads for, or does that only if it is due. So after a crash, the group gets
+/// only some messages again that it has confirmed.
+///
+/// This happens on the shard that has the stream (#811). A failure does not end the connection: the engine counts and logs
+/// it, and tries again later. If the engine is gone, nothing happens.
+fn save_group_of<F, C>(session: &Session, engine: &EngineHandle<F, C>, only_if_due: bool)
+where
+    F: Filesystem + Clone + 'static,
+    C: Clock + Clone + 'static,
+{
+    let (stream, part) = (session.stream().to_string(), session.stream_part());
+    let name = session.subscription().to_string();
     let shard = crate::actor::shard_of(&stream, engine.shard_count());
     let _ = engine.with_on_shard(shard, move |e| {
-        let _ = e.checkpoint_in_stream(&stream, &group);
+        let (stream, name) = (stream.as_str(), name.as_str());
+        let group = GroupRef { stream, part, name };
+        if only_if_due {
+            e.save_group_if_due(&group).map(drop)
+        } else {
+            e.save_group(&group)
+        }
     });
-    outcome
 }
 
 /// The per-connection read/dispatch loop, factored out so [`handle_connection`] can run its
@@ -929,28 +940,11 @@ where
                     // `write_all(&out)`.
                     write_response(stream, &out, session)?;
                 }
-                // Persist the session's work-group cursor on the configured interval so a crash
-                // redelivers a bounded tail. ONLY when this pass actually advanced a committed cursor (an
-                // ack/flow/unsub): a ping- or connect-only pass skips the checkpoint entirely, so it
-                // never sends a command to the actor and therefore CANNOT be head-of-line-blocked by
-                // another connection's stalled produce fsync (#177 invariant 4). Best-effort: a
-                // checkpoint write failure only costs redelivery on restart, never correctness, so it
-                // must not fail the connection. Routed to the session's group (#60); a gone actor is a
-                // no-op, never a hang.
+                // ONLY when this pass actually advanced a committed cursor (an ack/flow/unsub): a ping- or connect-only
+                // pass skips it entirely, so it never sends a command to the actor and therefore CANNOT be
+                // head-of-line-blocked by another connection's stalled produce fsync (#177 invariant 4).
                 if progress.committed_progress {
-                    let group = session.subscription().to_string();
-                    // Route the checkpoint to the session's (stream, group) (#681): a named-stream
-                    // consumer persists its cursor to that stream's own `cursor-<hex(group)>.ckpt`, the
-                    // default stream (`""`) stays byte-for-byte the historical `maybe_checkpoint_group`.
-                    let stream = session.stream().to_string();
-                    // #811 C2: route the per-pass committed-progress checkpoint to the shard that OWNS
-                    // this (stream, group)'s durable cursor — the same seam the session.rs named-stream
-                    // verbs use, byte-for-byte `with` at K = 1 (default `""` → shard 0), inert plumbing
-                    // for the future K > 1 flip (a miss would persist the cursor nowhere at K > 1, #1177).
-                    let shard = crate::actor::shard_of(&stream, engine.shard_count());
-                    let _ = engine.with_on_shard(shard, move |e| {
-                        let _ = e.maybe_checkpoint_in_stream(&stream, &group);
-                    });
+                    save_group_of(session, engine, true);
                 }
             }
             // A NON-BLOCKING read found no new bytes while the window is non-empty (#1045): a
@@ -1106,10 +1100,11 @@ mod tests {
     use crate::engine::{DiskFullPolicy, Engine, EngineConfig, Poll};
     use ironbus_core::delivery::DeliveryConfig;
     use ironbus_core::lease::LeaseConfig;
+    use ironbus_core::types::RecordFlags;
     use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
     use ironbus_proto::message::{decode_deliver, encode_ack, encode_pub, AckBody, AckOp, PubBody};
     use ironbus_storage::fs::InMemoryFs;
-    use ironbus_storage::log::LogConfig;
+    use ironbus_storage::log::{Append, LogConfig};
 
     fn config() -> EngineConfig {
         EngineConfig {
@@ -2162,95 +2157,134 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         drop(recover_engine(handle, actor));
     }
 
-    #[test]
-    fn a_clean_disconnect_checkpoints_the_cursor() {
-        // The default interval is 1024, so a single ack does NOT trigger maybe_checkpoint:
-        // the committed cursor can only become durable here via the close-path checkpoint the
-        // server forces when the client disconnects. Reopening then proves that path fired.
-        let (handle, actor) = spawn_inmem();
-
-        // Drive one connection through handle_connection directly so we can JOIN it: when it
-        // returns, the EOF-triggered checkpoint is deterministically complete (no race).
+    /// Serves one connection. The handle gives what became of it.
+    fn serve_one(
+        engine: EngineHandle<InMemoryFs, SystemClock>,
+    ) -> (
+        std::net::SocketAddr,
+        std::thread::JoinHandle<std::io::Result<()>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn({
-            let engine = handle.clone();
-            move || {
-                let (stream, peer) = listener.accept().unwrap();
-                let connz = Arc::new(ConnectionMetrics::new());
-                handle_connection(
-                    stream,
-                    &TlsTermination::default(),
-                    &engine,
-                    MemberId::new(0),
-                    None,
-                    &connz,
-                    None,
-                    peer.ip(),
-                    None,
-                    None,
-                )
-            }
+        let server = std::thread::spawn(move || {
+            let (stream, peer) = listener.accept().unwrap();
+            let connz = Arc::new(ConnectionMetrics::new());
+            handle_connection(
+                stream,
+                &TlsTermination::default(),
+                &engine,
+                MemberId::new(0),
+                None,
+                &connz,
+                None,
+                peer.ip(),
+                None,
+                None,
+            )
         });
+        (addr, server)
+    }
 
-        let mut c = TcpStream::connect(addr).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut buf = Vec::new();
-        c.write_all(&frame(FrameType::Connect, b"")).unwrap();
-        assert_eq!(read_one_frame(&mut c, &mut buf).0, FrameType::Info);
-
-        let mut pub_body = Vec::new();
-        encode_pub(
-            &PubBody {
-                flags: 0,
+    /// The position of a consumer's group is saved when that is due, and when the consumer leaves, whatever it reads. So
+    /// after a crash, the group does not get everything again.
+    #[test]
+    fn the_position_of_a_consumer_is_saved() {
+        use ironbus_proto::message::{encode_connect, encode_sub_to, ConnectBody, SubToBody};
+        let kinds = [
+            ("", None),
+            ("plain", None),
+            ("parts", Some(1)),
+            ("levels", None),
+        ];
+        for ((stream, partition), checkpoint_interval) in
+            kinds.into_iter().flat_map(|kind| [(kind, 1), (kind, 1024)])
+        {
+            let fs = InMemoryFs::new();
+            let config = || EngineConfig {
+                checkpoint_interval,
+                ..config()
+            };
+            let mut e = Engine::open(fs.clone(), SystemClock::new(), config()).unwrap();
+            e.declare_stream("plain").unwrap();
+            e.declare_partitioned_stream("parts", 2).unwrap();
+            e.declare_priority_stream("levels", 2).unwrap();
+            let message = Append {
                 timestamp_ms: 0,
-                key: b"",
+                flags: RecordFlags::EMPTY,
+                key: b"key",
                 headers: b"",
-                dedup: None,
-                fire_and_forget: false,
-                payload: b"persist-me",
-            },
-            &mut pub_body,
-        )
-        .unwrap();
-        c.write_all(&frame(FrameType::Pub, &pub_body)).unwrap();
-        assert_eq!(read_one_frame(&mut c, &mut buf).0, FrameType::PubAck);
+                payload: b"payload",
+            };
+            // The key belongs to partition 1.
+            e.produce_in_stream(stream, &message).unwrap();
+            let (handle, actor) = spawn_actor(e, DEFAULT_CHANNEL_BOUND);
+            // What the disk says while the broker is still running.
+            let saved = || {
+                let e = Engine::open(fs.clone(), SystemClock::new(), config()).unwrap();
+                let position = match (stream, partition) {
+                    ("", _) => e.committed_offset(),
+                    ("levels", _) => e.committed_offset_in_partition(stream, 0, "workers"),
+                    (_, Some(p)) => e.committed_offset_in_partition(stream, p, "workers"),
+                    (_, None) => e.committed_offset_in_stream(stream, "workers"),
+                };
+                position.get()
+            };
 
-        c.write_all(&frame(FrameType::Flow, &1u32.to_le_bytes()))
-            .unwrap();
-        let (ty, body) = read_one_frame(&mut c, &mut buf);
-        assert_eq!(ty, FrameType::Deliver);
-        let delivered = decode_deliver(&body).unwrap();
-        assert_eq!(read_one_frame(&mut c, &mut buf).0, FrameType::FlowEnd);
-
-        let mut ack_body = Vec::new();
-        encode_ack(
-            &AckBody {
+            let (addr, server) = serve_one(handle.clone());
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = Vec::new();
+            // Sends a request and gives the first frame of the answer.
+            let mut ask = |ty, body: &[u8], answer: &[FrameType]| {
+                c.write_all(&frame(ty, body)).unwrap();
+                let frames = answer.iter().map(|_| read_one_frame(&mut c, &mut buf));
+                let (types, mut bodies): (Vec<_>, Vec<_>) = frames.unzip();
+                assert_eq!(types, answer, "{stream}");
+                bodies.swap_remove(0)
+            };
+            let mut body = Vec::new();
+            let connect = ConnectBody {
+                understands_streams: true,
+                ..ConnectBody::default()
+            };
+            encode_connect(&connect, &mut body);
+            ask(FrameType::Connect, &body, &[FrameType::Info]);
+            if !stream.is_empty() {
+                let sub = SubToBody {
+                    stream_id: stream.as_bytes(),
+                    group: b"workers",
+                    partition,
+                    ephemeral: false,
+                };
+                body.clear();
+                encode_sub_to(&sub, &mut body).unwrap();
+                ask(FrameType::SubTo, &body, &[FrameType::Ok]);
+            }
+            let one = 1_u32.to_le_bytes();
+            let got = ask(
+                FrameType::Flow,
+                &one,
+                &[FrameType::Deliver, FrameType::FlowEnd],
+            );
+            let delivered = decode_deliver(&got).unwrap();
+            let ack = AckBody {
                 op: AckOp::Ack,
                 offset: delivered.offset,
                 generation: delivered.generation,
                 delay_ms: 0,
-            },
-            &mut ack_body,
-        );
-        c.write_all(&frame(FrameType::Ack, &ack_body)).unwrap();
-        assert_eq!(read_one_frame(&mut c, &mut buf).0, FrameType::AckStatus);
-
-        // Clean disconnect: handle_connection reads EOF, forces the checkpoint (through the actor),
-        // and returns.
-        drop(c);
-        server.join().unwrap().unwrap();
-
-        // Recover the engine's filesystem and reopen it: the committed cursor (1) was persisted by
-        // the close path, so the engine resumes at 1 rather than redelivering the acked message.
-        let engine = recover_engine(handle, actor);
-        let fs = engine.into_filesystem();
-        let reopened = Engine::open(fs, SystemClock::new(), config()).unwrap();
-        assert_eq!(
-            reopened.committed_offset().get(),
-            1,
-            "a clean disconnect must persist the committed cursor"
-        );
+            };
+            body.clear();
+            encode_ack(&ack, &mut body);
+            ask(FrameType::Ack, &body, &[FrameType::AckStatus]);
+            // The group is saved before the next request is answered.
+            ask(FrameType::Ping, b"", &[FrameType::Pong]);
+            let is_due = checkpoint_interval == 1;
+            assert_eq!(saved(), u64::from(is_due), "{stream}");
+            drop(c);
+            server.join().unwrap().unwrap();
+            assert_eq!(saved(), 1, "{stream}");
+            drop(recover_engine(handle, actor));
+        }
     }
 
     #[test]

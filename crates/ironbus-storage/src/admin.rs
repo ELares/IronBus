@@ -384,7 +384,7 @@ pub fn reset_consumer<F: Filesystem>(
     // What the group gets from here on counts as new, also if it was delivered before.
     remove_if_exists(&fs, &attempts_checkpoint_name(group))?;
     // Open (creating + dir-syncing on first use) the cursor checkpoint and write through the
-    // dual-slot CRC checkpoint, exactly as `Engine::write_group_checkpoint` does.
+    // dual-slot CRC checkpoint, exactly as `Engine::write_position` does.
     write_cursor_checkpoint(&fs, group, &payload)?;
 
     Ok((
@@ -400,7 +400,7 @@ pub fn reset_consumer<F: Filesystem>(
 
 /// Writes `payload` to a work-group's cursor checkpoint via the dual-slot CRC [`Checkpoint`],
 /// creating the file (and fsyncing the directory) on first use. This mirrors the broker's
-/// `write_group_checkpoint` open-and-write sequence so the file is the one the broker resumes from.
+/// `write_position` open-and-write sequence so the file is the one the broker resumes from.
 fn write_cursor_checkpoint<F: Filesystem>(
     fs: &F,
     group: &str,

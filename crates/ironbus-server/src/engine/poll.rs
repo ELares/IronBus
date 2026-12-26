@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! How a consumer gets its next message. This is the same for every kind of stream.
 
+use super::logs::{LogId, Source};
 use super::{
-    compose_priority_offset, read_one, Backpressure, Counters, DamageGap, Delivery, Engine,
-    EngineError, NamedStream, Poll, WorkGroup,
+    compose_priority_offset, Backpressure, Counters, DamageGap, Delivery, Engine, EngineError,
+    NamedStream, Poll, WorkGroup,
 };
 use crate::registry::MetricRegistry;
 use ironbus_core::clock::Clock;
@@ -19,64 +20,8 @@ use ironbus_core::types::Offset;
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::DeadLetterReason;
 use ironbus_storage::fs::Filesystem;
-use ironbus_storage::log::Log;
 use ironbus_storage::segment::OwnedRecord;
-use ironbus_storage::shared_wal::SharedWal;
 use ironbus_storage::streamset::StreamId;
-
-/// Names one of the logs that messages are in. A stream has one, or one for each of its partitions or priority levels.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct LogId {
-    pub(super) stream: StreamId,
-    /// The number of the partition or priority level.
-    pub(super) part: Option<u32>,
-}
-
-impl LogId {
-    /// The log of a stream that has only one. The default stream has the name `""`.
-    ///
-    /// # Errors
-    /// [`EngineError::InvalidStreamName`] if no stream can have this name.
-    pub(super) fn whole(stream: &str) -> Result<LogId, EngineError> {
-        let stream = match stream {
-            "" => StreamId::default_stream(),
-            name => StreamId::named(name)?,
-        };
-        Ok(LogId { stream, part: None })
-    }
-}
-
-/// Where a group gets its messages from.
-enum Source<'a, F: Filesystem, C: Clock + Clone> {
-    Log(&'a Log<F, C>),
-    /// The messages of one stream in the log that all named streams share.
-    Shared(&'a SharedWal<F, C>, &'a StreamId),
-}
-
-impl<F: Filesystem, C: Clock + Clone> Source<'_, F, C> {
-    /// The first message that has not been deleted.
-    fn earliest(&self) -> Offset {
-        match self {
-            Source::Log(log) => log.earliest_offset(),
-            Source::Shared(wal, stream) => Offset::new(wal.stream_earliest(stream)),
-        }
-    }
-
-    /// The offset after the last message that is on the disk.
-    fn end(&self) -> Offset {
-        match self {
-            Source::Log(log) => log.flushed_offset(),
-            Source::Shared(wal, stream) => Offset::new(wal.stream_durable_len(stream)),
-        }
-    }
-
-    fn read(&self, offset: Offset) -> Result<Result<OwnedRecord, DamagedRange>, EngineError> {
-        match self {
-            Source::Log(log) => read_one(log.read_from(offset, 1), offset),
-            Source::Shared(wal, stream) => read_one(wal.read_at(stream, offset.get()), offset),
-        }
-    }
-}
 
 /// What there is at an offset, for one consumer.
 enum Seen {
@@ -479,10 +424,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         group: &str,
         now: u64,
     ) -> Result<Poll, EngineError> {
-        let stream = StreamId::named(stream)?;
-        self.group_of_part(&stream, partition, group, now)?;
-        let part = Some(partition);
-        self.poll_log(&LogId { stream, part }, group, MemberId::default(), now)
+        let (stream, part) = (StreamId::named(stream)?, Some(partition));
+        let log = LogId { stream, part };
+        self.group_in(&log, group, now)?.touched = true;
+        self.poll_log(&log, group, MemberId::default(), now)
     }
 
     /// Gets the next message of the priority stream `stream` for `group`, or what the consumer has to know instead: from
@@ -510,7 +455,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         // In each level, because retention keeps what a group has not read yet only where it knows the group.
         for level in 0..levels {
-            self.group_of_part(&stream, level, group, now)?;
+            let g = self.group_of_part(&stream, level, group, now)?;
+            g.touched = true;
         }
         let part = None;
         let mut log = LogId { stream, part };
@@ -570,9 +516,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         now: u64,
     ) -> Result<Found, EngineError> {
         let now_unix_millis = self.log.now_unix_millis();
-        // Partitions and priority levels have no dead letters.
-        let buries_expired =
-            self.dead_letter_expired && self.dead_letter_exchange.is_some() && log.part.is_none();
+        let buries_expired = self.dead_letter_expired && self.dead_letters.has_exchange();
         let (groups, source) = match (log.part, &self.shared_wal) {
             (Some(part), _) => {
                 let consumers = self
@@ -622,7 +566,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Puts a message that nobody gets any more into the dead letters, and then moves the group past it. If this fails, its
     /// lease stays, so it is tried again when that is over, and nothing is copied twice (see
-    /// [`Engine::fan_out_dead_letter`]).
+    /// [`Engine::keep_dead_letter`]).
     pub(super) fn bury(
         &mut self,
         log: &LogId,
@@ -632,10 +576,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         record: &OwnedRecord,
         reason: DeadLetterReason,
     ) -> Result<(), EngineError> {
-        // Partitions and priority levels have no dead letters.
-        if log.part.is_none() {
-            self.fan_out_dead_letter(&log.stream, name, deliveries, record, reason)?;
-        }
+        self.keep_dead_letter(log, name, deliveries, record, reason)?;
         let Some(g) = self.group_at_mut(log, name) else {
             return Ok(());
         };
@@ -654,14 +595,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let stream = log.stream.name().as_bytes();
             self.registry.record_stream_dead_lettered(stream);
         }
-        if log.part.is_none() {
-            self.prune_dead_letters(&log.stream, name, committed);
-        }
+        self.dead_letters.prune(log, name, committed);
         Ok(())
     }
 
     /// The group `name` of the partition or priority level `part` of `stream`. It is created if there is none.
-    fn group_of_part(
+    pub(super) fn group_of_part(
         &mut self,
         stream: &StreamId,
         part: u32,
@@ -680,32 +619,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .entry((stream.clone(), part))
             .or_insert_with(NamedStream::new);
         consumers.group(name, self.max_groups, self.lease_config, now)
-    }
-
-    /// The group `name` that reads `log`.
-    pub(super) fn group_at(&self, log: &LogId, name: &str) -> Option<&WorkGroup> {
-        let groups = match log.part {
-            Some(part) => {
-                let key = (log.stream.clone(), part);
-                &self.partition_consumers.get(&key)?.groups
-            }
-            None if log.stream.is_default() => &self.groups,
-            None => &self.named_streams.get(&log.stream)?.groups,
-        };
-        groups.get(name)
-    }
-
-    /// [`Engine::group_at`] for a change.
-    pub(super) fn group_at_mut(&mut self, log: &LogId, name: &str) -> Option<&mut WorkGroup> {
-        let groups = match log.part {
-            Some(part) => {
-                let key = (log.stream.clone(), part);
-                &mut self.partition_consumers.get_mut(&key)?.groups
-            }
-            None if log.stream.is_default() => &mut self.groups,
-            None => &mut self.named_streams.get_mut(&log.stream)?.groups,
-        };
-        groups.get_mut(name)
     }
 }
 

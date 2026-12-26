@@ -397,29 +397,27 @@ code, so a subsystem author must hold them too.
   proptest `only_the_latest_token_ever_acks`, and
   `extend_defers_redelivery_but_never_past_the_hard_cap`.
 
-- **Exactly-once DLQ move keyed by (group, source offset, attempt).** A poison
+- **Exactly-once DLQ move keyed by (group, source message).** A poison
   message (over `max_deliver`) ends up in EXACTLY ONE durable place: appended and
   fsync'd to the DLQ sink, THEN the source cursor is committed past it. A crash in
   the window leaves the source uncommitted (it redelivers and re-poisons) while
-  the DLQ record is already durable; on reopen the per-group dead-lettered
-  high-water mark, rebuilt from the DLQ sink itself (no sidecar), suppresses the
-  duplicate append. Where: `Engine::bury` (the append-fsync-then-commit
+  the DLQ record is already durable. On reopen, the sink reads from its own records
+  (no sidecar) which messages of which group it has, and does not append them again.
+  It compares the offset, the time and the checksum of a message: after a power loss
+  with a relaxed durability level, another message can have the offset of one that was
+  lost. This is the same for every kind of stream, and each partition and each priority
+  level has a sink of its own. Where: `Engine::bury` (the append-fsync-then-commit
   ordering) in `crates/ironbus-server/src/engine/poll.rs` and
-  `Engine::fan_out_dead_letter` (the `already_dead_lettered` idempotency check) in
-  `crates/ironbus-server/src/engine.rs`; the sink and its high-water-mark recovery
+  `Engine::keep_dead_letter` in `crates/ironbus-server/src/engine/dead_letters.rs`;
+  the sink and the check (`DlqSink::already_dead_lettered`)
   in `crates/ironbus-storage/src/dlq.rs`; the IO-free disposition decision in
   `crates/ironbus-core/src/delivery.rs`. Tested by a fault-injected crash mid-move
   yielding exactly one DLQ entry with no duplicate on a second crash.
 
-  > Divergence to flag. The issue and the DLQ module doc both name the
-  > reconciliation key `(group, source_offset, attempt)`, but the runtime
-  > idempotency check (`DlqSink::already_dead_lettered`) keys on
-  > `(group, source_offset)` against the per-group high-water mark; the `attempt`
-  > is stored in the DLQ record and is part of the logical key, but it does not
-  > participate in the dedup test (a given source offset dead-letters once per
-  > group regardless of attempt). This is correct for the move (a source offset
-  > is poisoned once), but the (group, offset) wording is the precise enforced
-  > key.
+  > Divergence to flag. The issue names the reconciliation key
+  > `(group, source_offset, attempt)`. The `attempt` is stored in the DLQ record, but
+  > the check does not look at it: a message is dead-lettered once per group, at
+  > whatever attempt that was.
 
 ---
 

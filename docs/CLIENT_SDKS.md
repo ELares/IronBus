@@ -128,8 +128,7 @@ Subscribe to a named group; each record is **leased** to one consumer as an
 
 - **ack**: done; the group commits past it.
 - **nack**: failed here, redeliver (optionally after a delay); after
-  `max_deliver` attempts the record is dead-lettered (poison quarantine). A partition
-  or a priority lane has no dead letters yet: there, the record is dropped.
+  `max_deliver` attempts the record is dead-lettered (poison quarantine).
 - **term**: intentional drop; commit past it without dead-lettering.
 
 This is the same for every kind of stream. A consumer that needs more time for a record

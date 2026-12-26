@@ -141,9 +141,10 @@ segment. So that there are some in a full log, a segment takes at most a quarter
 `--max-total-bytes`, even if `--max-segment-bytes` is larger.
 A segment is reclaimed oldest first, and only once every TOUCHED consumer group
 has committed past it, so the slowest consumer's records are never reaped. A group is
-touched once it has ever seen any consumer interaction (a poll, ack, nack, term,
-progress, or subscribe; for a named broadcast group, a cumulative ack) or has a durable
-cursor or attempts checkpoint from an earlier run.
+touched once it has ever seen any consumer interaction (a poll, ack, nack, term, or
+progress; for a named broadcast group, a cumulative ack) or has a durable
+cursor or attempts checkpoint from an earlier run. Pausing a group does not touch it, and
+neither does a plain subscription: a consumer has to ask for messages first.
 The structural default group (the unnamed wire group) of a deployment that only consumes
 through NAMED groups stays untouched, so it does not hold every retention bound at
 offset 0 forever (#424). The moment anything consumes through the default group it gets

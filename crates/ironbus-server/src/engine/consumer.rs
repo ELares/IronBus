@@ -7,14 +7,14 @@ use super::{
     ProgressResult, WorkGroup,
 };
 use ironbus_core::clock::Clock;
+use ironbus_core::cursor::BoundedAck;
 use ironbus_core::keyshared::MemberId;
-use ironbus_core::lease::{ExtendOutcome, LeaseToken, NackOutcome};
+use ironbus_core::lease::{AckOutcome, ExtendOutcome, LeaseToken, NackOutcome};
 use ironbus_core::types::Offset;
 use ironbus_proto::message::AckOp;
 use ironbus_storage::dlq::DeadLetterReason;
 use ironbus_storage::fs::Filesystem;
-use ironbus_storage::segment::{OwnedRecord, StorageError};
-use ironbus_storage::streamset::StreamId;
+use ironbus_storage::segment::OwnedRecord;
 
 /// What a group reads of its stream. Each part has groups of its own, with positions and leases of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,14 +156,50 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
-    fn confirm(&mut self, group: &GroupRef<'_>, token: &LeaseToken) -> AckResult {
-        match group.part {
-            StreamPart::Whole => self.ack_in_stream(group.stream, group.name, token),
-            StreamPart::Partition(partition) => {
-                self.ack_partition(group.stream, partition, group.name, token)
-            }
-            StreamPart::Levels => self.ack_priority(group.stream, group.name, token),
+    /// Confirms the message that a consumer of `group` holds with `token`. This writes nothing to the disk
+    /// ([`Engine::save_group_if_due`]).
+    pub(super) fn confirm(&mut self, group: &GroupRef<'_>, token: &LeaseToken) -> AckResult {
+        let now = self.log.now_monotonic();
+        let max_runs = self.max_acked_ahead_runs;
+        let Some((log, token)) = group.locate(token) else {
+            return AckResult::Fenced;
+        };
+        // A stream that is in use stays open (#565). If it is closed, it stays closed: its log is not needed here, and
+        // its groups are in memory as long as one has a lease.
+        if self.streams.is_open(&log.stream) {
+            self.streams.touch(&log.stream);
         }
+        // A group is not created here. Without a poll before, there is nothing to confirm.
+        let Some(g) = self.group_at_mut(&log, group.name) else {
+            return AckResult::Fenced;
+        };
+        g.last_activity = now;
+        if g.leases.ack(&token) == AckOutcome::Fenced {
+            return AckResult::Fenced;
+        }
+        if g.cursor.ack_bounded(token.offset, max_runs) == BoundedAck::Shed {
+            // The group has confirmed too many messages out of order to remember this one as well (#543). So it comes
+            // again. Until then, no later message with its key is delivered.
+            self.acked_ahead_shed = self.acked_ahead_shed.saturating_add(1);
+            return AckResult::Acked;
+        }
+        if let Some(router) = g.router.as_mut() {
+            // The next message with this key can be delivered (#64).
+            router.clear_offset(token.offset);
+        }
+        let committed = g.cursor.committed().get();
+        self.counters.acks = self.counters.acks.saturating_add(1);
+        self.registry.record_group_consumed(group.name.as_bytes());
+        if log.stream.is_default() {
+            self.sync_consumer_lag(group.name, committed);
+            self.confirm_designated_commit(group.name, committed);
+        } else {
+            let stream = log.stream.name().as_bytes();
+            self.registry.record_stream_acked(stream);
+        }
+        let took = self.log.now_monotonic().saturating_sub(now);
+        self.registry.observe_consume_nanos(took);
+        AckResult::Acked
     }
 
     pub(super) fn give_back(
@@ -208,63 +244,54 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         group: &GroupRef<'_>,
         token: &LeaseToken,
     ) -> Result<AckResult, EngineError> {
-        // Partitions and priority levels have no dead letters.
-        let is_kept = self.dead_letter_exchange.is_some() && group.part == StreamPart::Whole;
-        let Some((log, _)) = group.locate(token).filter(|_| is_kept) else {
+        if !self.dead_letters.has_exchange() {
             return Ok(self.confirm(group, token));
-        };
-        let id = log.stream;
+        }
         // Without a valid token, nothing may be copied.
-        let attempt = self
-            .group_with(group, token)
-            .and_then(|(g, token)| g.leases.deliveries(&token));
-        let Some(attempt) = attempt else {
+        let held = self.group_with(group, token);
+        let attempt = held.and_then(|(g, token)| g.leases.deliveries(&token));
+        let (Some((log, at)), Some(attempt)) = (group.locate(token), attempt) else {
             return Ok(AckResult::Fenced);
         };
-        if let Some(record) = self.read_if_there(&id, token.offset)? {
+        if let Some(record) = self.read_if_there(&log, at.offset)? {
             let reason = DeadLetterReason::Rejected;
-            self.fan_out_dead_letter(&id, group.name, attempt, &record, reason)?;
+            self.keep_dead_letter(&log, group.name, attempt, &record, reason)?;
             self.counters.dead_lettered = self.counters.dead_lettered.saturating_add(1);
-            self.last_dead_lettered = Some(token.offset);
-            if !id.is_default() {
-                self.registry
-                    .record_stream_dead_lettered(id.name().as_bytes());
+            self.last_dead_lettered = Some(at.offset);
+            if !log.stream.is_default() {
+                let stream = log.stream.name().as_bytes();
+                self.registry.record_stream_dead_lettered(stream);
             }
         }
         let result = self.confirm(group, token);
-        if let Some((g, _)) = self.group_with(group, token) {
+        if let Some(g) = self.group_at(&log, group.name) {
             let committed = g.cursor.committed().get();
-            self.prune_dead_letters(&id, group.name, committed);
+            self.dead_letters.prune(&log, group.name, committed);
         }
         Ok(result)
     }
 
-    /// The message at `offset` of the stream `id`. `None` if it is not there any more: it was compacted away, deleted
-    /// because there was no space for new ones, or is damaged.
+    /// The message at `offset` of `log`. `None` if it is not there any more: it was compacted away, deleted because
+    /// there was no space for new ones, or is damaged.
     fn read_if_there(
         &mut self,
-        id: &StreamId,
+        log: &LogId,
         offset: Offset,
     ) -> Result<Option<OwnedRecord>, EngineError> {
-        let first = |read: Result<Vec<OwnedRecord>, StorageError>| {
-            read.map(|records| records.into_iter().next())
-        };
-        let read = if id.is_default() {
-            first(self.log.read_from(offset, 1))
-        } else {
+        if log.part.is_none() && !log.stream.is_default() {
             // It can have been closed in the meantime.
-            self.ensure_named_stream_open(id)?;
-            match (&self.shared_wal, self.streams.get(id)) {
-                (Some(wal), _) if offset.get() < wal.stream_earliest(id) => Ok(None),
-                (Some(wal), _) => wal.read_at(id, offset.get()),
-                (None, Some(log)) => first(log.read_from(offset, 1)),
-                (None, None) => Ok(None),
-            }
+            self.ensure_named_stream_open(&log.stream)?;
+        }
+        let Some(source) = self.source_of(log) else {
+            return Ok(None);
         };
-        match read {
-            Ok(record) => Ok(record.filter(|record| record.offset == offset)),
-            Err(StorageError::Damaged(_) | StorageError::OffsetOutOfRange { .. }) => Ok(None),
-            Err(error) => Err(error.into()),
+        if offset < source.earliest() {
+            return Ok(None);
+        }
+        match source.read(offset) {
+            Ok(Ok(record)) => Ok(Some(record).filter(|record| record.offset == offset)),
+            Ok(Err(_)) | Err(EngineError::MissingRecord { .. }) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
