@@ -249,6 +249,81 @@ fn a_consumer_of_a_paused_group_gets_nothing() {
     }
 }
 
+/// A silent consumer may be working on a message, as long as it has time left for one.
+#[test]
+fn a_silent_consumer_can_be_at_work() {
+    for kind in KINDS {
+        let broker = Broker::new(kind, 2);
+        let mut consumer = broker.consumer();
+        let is_at_work = |consumer: &mut Consumer<'_, _>| {
+            let silence = Duration::from_secs(3_600);
+            let why = consumer.session.why_silent(&broker.e, silence).unwrap();
+            assert!(matches!(why, Silence::AtWork | Silence::Idle), "{kind}");
+            why == Silence::AtWork
+        };
+        assert!(!is_at_work(&mut consumer), "{kind}");
+        let first = consumer.get(1)[0];
+        broker.wait(20);
+        let second = consumer.get(1)[0];
+        broker.wait(20);
+        assert!(
+            is_at_work(&mut consumer),
+            "{kind}: it still has time for the second one"
+        );
+        broker.wait(10);
+        assert!(!is_at_work(&mut consumer), "{kind}");
+        // Nobody else has asked for the messages since.
+        assert_eq!(consumer.settle(AckOp::Progress, first), 1, "{kind}");
+        assert!(is_at_work(&mut consumer), "{kind}");
+        assert_eq!(consumer.settle(AckOp::Ack, first), 1, "{kind}");
+        assert!(!is_at_work(&mut consumer), "{kind}");
+        assert_eq!(consumer.settle(AckOp::Ack, second), 1, "{kind}");
+    }
+}
+
+/// Others have to wait for a consumer that shares keys with them, and for the only one that its group can have. So it
+/// cannot be silent for longer than it has for a message, 30 ns here.
+#[test]
+fn a_silent_consumer_has_to_make_room_for_others() {
+    let e = DirectEngine::new(engine());
+    let groups = ["shared".to_string()];
+    e.engine_mut().set_configured_key_shared_groups(groups);
+    e.engine_mut().set_broadcast_in("single", true).unwrap();
+    produce_named(&e, "orders", b"x");
+    let is_in_the_way = |consumer: &mut Session| {
+        [29, 30].map(|silence| {
+            let why = consumer.why_silent(&e, Duration::from_nanos(silence));
+            match why.unwrap() {
+                Silence::HoldsUpOthers => true,
+                Silence::Idle => false,
+                other => panic!("{other:?}"),
+            }
+        })
+    };
+    for stream in ["", "orders"] {
+        for (group, keys_are_shared) in [("shared", true), ("workers", false)] {
+            let join = |member| {
+                let (member, group) = (MemberId::new(member), group.as_bytes());
+                match stream {
+                    "" => connect_and_sub(&e, member, group),
+                    _ => connect_streams_and_sub_to(&e, member, stream.as_bytes(), group),
+                }
+            };
+            let mut first = join(1);
+            assert_eq!(is_in_the_way(&mut first), [false, false], "{group}");
+            let mut second = join(2);
+            for consumer in [&mut first, &mut second] {
+                let expected = [false, keys_are_shared];
+                assert_eq!(is_in_the_way(consumer), expected, "{stream}, {group}");
+            }
+            second.leave_current_key_shared(&e).unwrap();
+            assert_eq!(is_in_the_way(&mut first), [false, false], "{group}");
+        }
+    }
+    let mut single = connect_and_sub(&e, MemberId::new(3), b"single");
+    assert_eq!(is_in_the_way(&mut single), [false, true]);
+}
+
 /// Both ways to ask for messages give the same ones, from whatever the consumer reads.
 #[test]
 fn there_are_two_ways_to_get_the_messages() {

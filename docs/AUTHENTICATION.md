@@ -444,7 +444,7 @@ have the same token, username or certificate name.
 | `name` | Required. Letters, digits, `_` and `-`, at most 64. |
 | `max_streams` | How many streams it can have. Its default stream is one of them, and each partition or priority level of a stream counts as one. |
 | `max_storage_bytes` | How many bytes the messages in its streams can take up. See [Limits](#limits). |
-| `max_connections` | How many connections it can have at the same time. |
+| `max_connections` | How many connections it can have at the same time. If another one was refused, a client makes room that does nothing ([CONTRACTS.md](CONTRACTS.md#how-long-a-client-can-be-silent)). |
 | `[[tenant.export]]` | What others can use: a `stream`, or a `subject` that can have the wildcards `*` and `>`. `to` is a list of tenants, or `"public"` for all of them. `access` is a list with `subscribe`, `publish` or both. |
 | `[[tenant.import]]` | What it uses of another tenant: `from` is that tenant, `stream` or `subject` the name there, and `as` the name here. Without a matching export, a request with this name is refused. |
 

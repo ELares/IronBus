@@ -736,6 +736,25 @@ NOT in the protocol yet; until #11 lands, the shed rides the bare `Err` frame, s
 vocabulary above is unchanged (no renumber, no new tag). See
 [BACKPRESSURE.md](BACKPRESSURE.md), "What this changes on the wire".
 
+### How long a client can be silent
+
+A client that is connected (`Connect`, `Info`) can take as long as it likes between two requests, for
+example because it works on a message. It need not send `Ping` in the meantime. The broker only closes
+the connection of a silent client in these cases:
+
+| Why | When |
+| --- | --- |
+| The client has not connected yet, or has sent only a part of a request. | after 30 seconds without another byte |
+| It does not read an answer that is larger than the buffers of the network. | after 30 seconds |
+| Others have to wait for it: it shares messages by key with other consumers of its group, or it is the only consumer that a broadcast group can have. | after the visibility timeout (`--visibility-timeout-ms`), and at least 30 seconds |
+| There are as many connections as `--max-connections` or the limit of its tenant allows, and another one was refused. Then a client makes room that is silent and holds no message, or only messages whose visibility timeout is over. | after 30 seconds |
+| Its machine is gone, or cannot be reached any more. | after 2 minutes: the broker's system asks after 1 minute, and then every 15 seconds (TCP keepalive). If an answer was still on its way, the system tries to send that for longer: about 16 minutes on Linux, unless `net.ipv4.tcp_retries2` was changed |
+
+The broker looks after a silent client every 30 seconds, so it can take that much longer.
+
+This is so on Linux and macOS. On other systems, the broker closes every connection after 30 seconds
+without a request, and so does a broker of version 0.1.0.
+
 ### ConnectBody / InfoBody (wire bodies of `Connect` / `Info`, #292)
 
 Source: `message.rs`. The handshake bodies were EMPTY before #292; they now carry the per-consumer
@@ -1077,6 +1096,7 @@ counterpart for a throwaway/monitoring reader that should never pin broker state
   consumer); a reaped one pins NOTHING — no live entry, no ghost, no checkpoint — so an
   ephemeral consumer can never wedge retention after it is gone. This is deliberately asymmetric
   with durable groups, whose checkpoints (and #432 ghosts) keep pinning while disconnected.
+  A [silent](#how-long-a-client-can-be-silent) client is still connected.
   The pin also survives when the stream is closed to stay within `--max-open-streams` (#565): the
   group stays in memory until its last member leaves, because its checkpoint writes are suppressed
   and nothing on the disk could stand in.

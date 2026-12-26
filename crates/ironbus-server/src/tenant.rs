@@ -44,6 +44,7 @@
 //! ceilings sit ABOVE the per-connection #633 `DoS` controls: a single greedy connection still hits its
 //! own #633 limit first, while the tenant ceiling caps the whole fleet.
 
+use crate::places::Places;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -207,7 +208,8 @@ pub struct TenantQuotas {
     /// deleted, with its header of 44 bytes. Dead letters and the messages of transactions count, too, from
     /// the start of the broker on.
     pub max_storage_bytes: Option<u64>,
-    /// The maximum number of concurrent connections the tenant may hold across the whole fleet.
+    /// The maximum number of concurrent connections the tenant may hold across the whole fleet. If another one is
+    /// refused, a client of the tenant makes room that does nothing ([`ConnGuard::is_needed`]).
     pub max_connections: Option<u64>,
 }
 
@@ -218,7 +220,7 @@ pub struct TenantQuotas {
 pub struct TenantRegistry {
     quotas: HashMap<TenantId, TenantQuotas>,
     /// One lock for the check and the increment, so that two connections cannot take the same slot.
-    connections: Mutex<HashMap<TenantId, u64>>,
+    connections: Mutex<HashMap<TenantId, Places>>,
 }
 
 impl TenantRegistry {
@@ -238,7 +240,7 @@ impl TenantRegistry {
         &self.quotas
     }
 
-    fn connections(&self) -> MutexGuard<'_, HashMap<TenantId, u64>> {
+    fn connections(&self) -> MutexGuard<'_, HashMap<TenantId, Places>> {
         self.connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -251,27 +253,23 @@ impl TenantRegistry {
     pub fn acquire_connection(self: &Arc<Self>, tenant: &TenantId) -> Option<ConnGuard> {
         let max = self.quotas.get(tenant).and_then(|q| q.max_connections);
         let mut connections = self.connections();
-        let count = connections.entry(tenant.clone()).or_default();
-        if max.is_some_and(|max| *count >= max) {
-            return None;
-        }
-        *count += 1;
-        Some(ConnGuard {
+        let places = connections.entry(tenant.clone()).or_default();
+        places.take(max).then(|| ConnGuard {
             registry: Arc::clone(self),
             tenant: tenant.clone(),
         })
     }
 
     fn release_connection(&self, tenant: &TenantId) {
-        if let Some(count) = self.connections().get_mut(tenant) {
-            *count = count.saturating_sub(1);
+        if let Some(places) = self.connections().get_mut(tenant) {
+            places.leave();
         }
     }
 
     /// The tenant's current concurrent-connection count (test/introspection helper).
     #[must_use]
     pub fn connection_count(&self, tenant: &TenantId) -> u64 {
-        self.connections().get(tenant).copied().unwrap_or(0)
+        self.connections().get(tenant).map_or(0, Places::taken)
     }
 }
 
@@ -281,6 +279,18 @@ impl TenantRegistry {
 pub struct ConnGuard {
     registry: Arc<TenantRegistry>,
     tenant: TenantId,
+}
+
+impl ConnGuard {
+    /// Whether another client of the tenant was refused because of the limit, so that this one has to leave if it does
+    /// nothing. This is said only once for each refused client.
+    #[must_use]
+    pub fn is_needed(&self) -> bool {
+        let mut connections = self.registry.connections();
+        connections
+            .get_mut(&self.tenant)
+            .is_some_and(Places::is_needed)
+    }
 }
 
 impl Drop for ConnGuard {
@@ -825,7 +835,11 @@ mod tests {
         let g1 = reg.acquire_connection(&t).unwrap();
         let g2 = reg.acquire_connection(&t).unwrap();
         assert_eq!(reg.connection_count(&t), 2);
+        assert!(!g1.is_needed());
         assert!(reg.acquire_connection(&t).is_none());
+        // One of them has to leave for the refused one, if it does nothing.
+        assert!(g1.is_needed());
+        assert!(!g2.is_needed());
         drop(g1);
         assert_eq!(reg.connection_count(&t), 1);
         // A slot freed by a closed connection is reusable.

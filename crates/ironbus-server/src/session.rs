@@ -178,6 +178,21 @@ impl std::fmt::Debug for SpliceDirective {
     }
 }
 
+/// Why a client may not have sent anything for a while ([`Session::why_silent`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Silence {
+    /// It has not logged in yet.
+    NotLoggedIn,
+    /// It should have sent something, because others have to wait for it ([`Engine::patience_with`]).
+    ///
+    /// [`Engine::patience_with`]: crate::engine::Engine::patience_with
+    HoldsUpOthers,
+    /// It is working on messages, and still has time left for at least one of them.
+    AtWork,
+    /// It has nothing to do.
+    Idle,
+}
+
 /// One entry in a session's connection-scoped in-flight set (#175, #275): the generation the lease
 /// was granted under (the fencing token half) and the message's byte size (its key plus headers plus
 /// payload length, matching the engine's produced-bytes accounting). The generation fences acks to
@@ -2709,6 +2724,51 @@ impl Session {
             leased
         })?;
         Ok(())
+    }
+
+    /// Whether another client of the same tenant needs the place of this one ([`crate::tenant::ConnGuard::is_needed`]).
+    pub(crate) fn is_place_needed(&self) -> bool {
+        self.conn_guard
+            .as_ref()
+            .is_some_and(crate::tenant::ConnGuard::is_needed)
+    }
+
+    /// Why the client may not have sent anything for `silence`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::ActorGone`] if the actor exited.
+    pub(crate) fn why_silent<F, C, E>(
+        &mut self,
+        engine: &E,
+        silence: Duration,
+    ) -> Result<Silence, SessionError>
+    where
+        F: Filesystem + 'static,
+        C: Clock + Clone + 'static,
+        E: EngineAccess<F, C>,
+    {
+        if !self.connected {
+            return Ok(Silence::NotLoggedIn);
+        }
+        if self.joined_key_shared || self.registered_subscription {
+            let (stream, name) = (self.stream.clone(), self.subscription.clone());
+            let part = self.stream_part();
+            let shard = crate::actor::shard_of(&stream, engine.shard_count());
+            let patience = engine.with_on_shard(shard, move |e| {
+                let (stream, name) = (&*stream, &*name);
+                e.patience_with(&GroupRef { stream, part, name })
+            })?;
+            if patience.is_some_and(|patience| silence >= patience) {
+                return Ok(Silence::HoldsUpOthers);
+            }
+        }
+        self.check_leases(engine)?;
+        let is_at_work = self.in_flight() > 0;
+        Ok(if is_at_work {
+            Silence::AtWork
+        } else {
+            Silence::Idle
+        })
     }
 
     /// Whether THIS Flow/Fetch drain takes the batched + zero-copy Tier-W path (#546, M1-I8): the
@@ -7386,7 +7446,7 @@ fn write_pub_reply(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::actor::DirectEngine;
     use crate::engine::{DiskFullPolicy, Engine, EngineConfig, Poll};
@@ -7456,6 +7516,7 @@ mod tests {
             "ack_in_stream",
             "settle",
             "hold",
+            "patience_with",
             "poll_group",
             "poll_in_stream",
             "poll_in_stream_member",
@@ -7506,11 +7567,15 @@ mod tests {
         ];
         let mut violations: Vec<String> = Vec::new();
         for &(fname, src) in FILES {
-            // Everything from the `mod tests {` declaration on is test-only (a verb list + the fixtures'
-            // direct `&mut Engine` calls), so scan ONLY the production prefix before it.
-            let prod = src
-                .split_once("\nmod tests {")
-                .map_or(src, |(head, _)| head);
+            // Everything from the declaration of the module `tests` on is test-only (a verb list + the fixtures'
+            // direct `&mut Engine` calls), so scan ONLY the production prefix before it. On Windows, the lines
+            // can end with a carriage return.
+            let is_before_tests =
+                |line: &&str| !matches!(line.trim_end(), "mod tests {" | "pub(crate) mod tests {");
+            let prod: String = src
+                .split_inclusive('\n')
+                .take_while(is_before_tests)
+                .collect();
             for verb in PER_STREAM_VERBS {
                 let needle = format!(".{verb}(");
                 let mut from = 0usize;
@@ -19792,7 +19857,7 @@ mod tests {
     /// Builds an auth config whose identities each carry a tenant (`token`, `scopes`, `tenant`), plus an
     /// optional per-tenant quota table. The tenant is a property of the credential — the client never
     /// supplies it — so it is non-spoofable.
-    fn mt_auth(
+    pub(crate) fn mt_auth(
         specs: &[(&[u8], &[Scope], &str)],
         quotas: &[(&str, crate::tenant::TenantQuotas)],
     ) -> Arc<AuthConfig> {
@@ -19829,7 +19894,7 @@ mod tests {
 
     /// A `Connect` frame carrying a bearer credential, optionally advertising the stream/subject
     /// capabilities (needed for the `SubTo`/`PubTo`/`BindSubject`/`SubSubject` verbs).
-    fn mt_connect(token: &[u8], streams: bool) -> Vec<u8> {
+    pub(crate) fn mt_connect(token: &[u8], streams: bool) -> Vec<u8> {
         let mut body = Vec::new();
         encode_connect(
             &ConnectBody {
@@ -20229,6 +20294,8 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
         // Free a slot; a new connection now succeeds.
+        assert!(c1.is_place_needed());
+        assert!(!c1.is_place_needed());
         drop(c1);
         let _c4 = mt_session(&e, &auth, 4, b"tok-c-555555555555555555555555555", false);
     }

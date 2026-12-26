@@ -299,7 +299,7 @@ At most one disposition applies to the whole fetched batch:
 
 | Disposition | Effect |
 |-------------|--------|
-| (none) | Peek: print only, do not commit. The messages stay leased and redeliver after the visibility timeout (30 seconds; not flag-configurable). A peek still claims a lease, so it counts as a delivery attempt: repeatedly peeking without acking eventually parks the message at `MaxDeliver`. |
+| (none) | Peek: print only, do not commit. The messages stay leased and redeliver after the visibility timeout (30 seconds, or what `serve --visibility-timeout-ms` says). A peek still claims a lease, so it counts as a delivery attempt: repeatedly peeking without acking eventually parks the message at `MaxDeliver`. |
 | `--ack` | Commit each message; it never redelivers. |
 | `--nack [--delay-ms <n>]` | Requeue each message for redelivery. With `--delay-ms`, defer by that many milliseconds; without it, the broker applies its escalating backoff schedule (100 ms, 500 ms, 2 s, 10 s, 30 s by attempt). |
 | `--term` | Drop each message without dead-lettering (an intentional discard). |
@@ -307,6 +307,11 @@ At most one disposition applies to the whole fetched batch:
 The wire protocol also supports `progress` (extend a lease while a consumer is still
 working) and a keepalive `ping`, but those are library-only and not yet surfaced as
 `sub` flags.
+
+A consumer has the visibility timeout for each message. After that, another consumer of its group can
+get the message. If it needs longer, it asks for more time with `progress`, for up to 5 minutes in all.
+While it works, it need not send anything else to keep its connection
+([CONTRACTS.md](CONTRACTS.md#how-long-a-client-can-be-silent)).
 
 Acknowledgement is at-least-once: a message is redelivered until it is acked or termed,
 and a stale token (the message already redelivered) is fenced, so a late ack cannot
