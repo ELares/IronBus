@@ -7723,6 +7723,53 @@ toYtkjmdU2eQ2pK/3gM=
     }
 
     #[test]
+    fn messages_can_be_settled_on_every_kind_of_stream() {
+        let (addr, shutdown, handle) = start_server();
+        for stream in ["", "orders", "alerts"] {
+            let mut c = Client::connect_with(addr, &config_understanding_streams()).unwrap();
+            if stream == "alerts" {
+                c.declare_priority_stream(stream, 2).unwrap();
+            }
+            for payload in [&b"give back"[..], b"reject", b"take longer"] {
+                let message = PubBody {
+                    flags: 0,
+                    timestamp_ms: 0,
+                    key: b"",
+                    headers: b"",
+                    dedup: None,
+                    fire_and_forget: false,
+                    payload,
+                };
+                c.publish_to_with_priority(stream, 1, &message).unwrap();
+            }
+            c.subscribe_to(stream, "workers").unwrap();
+            let batch = c.fetch_batch(10, 0, Duration::ZERO, true).unwrap();
+            let [back, reject, longer] = &batch.messages[..] else {
+                panic!("{stream}: {batch:?}");
+            };
+            assert!(c.nack(back.offset, back.generation, None).unwrap());
+            assert!(c.term(reject.offset, reject.generation).unwrap());
+            assert_eq!(
+                c.progress(longer.offset, longer.generation).unwrap(),
+                ProgressOutcome::Extended
+            );
+            assert!(!c.ack(back.offset, back.generation).unwrap());
+
+            let batch = c.fetch(10).unwrap();
+            let [again] = &batch.messages[..] else {
+                panic!("{stream}: {batch:?}");
+            };
+            assert_eq!(again.payload, b"give back");
+            for message in [again, longer] {
+                assert!(c.ack(message.offset, message.generation).unwrap());
+            }
+            assert!(c.fetch(10).unwrap().messages.is_empty());
+        }
+        shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn term_drops_a_message_and_progress_extends_a_lease() {
         let (addr, shutdown, handle) = start_server();
         let mut c = Client::connect(addr).unwrap();

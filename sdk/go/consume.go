@@ -121,9 +121,10 @@ func (c *Client) Unsubscribe(ctx context.Context) error {
 //
 // On a default-stream subscription this is the batch-pull Fetch verb (tag 23).
 // A connection bound to a NAMED stream (SubscribeTo / SubscribeSubject) is
-// drained with the per-record Flow verb (tag 10) instead — the broker's batch
-// Fetch polls the default stream only — so opts.MaxBytes, opts.Expires, and
-// opts.NoWait do not apply there (a Flow drain is a single immediate pass).
+// drained with the per-record Flow verb (tag 10) instead, because a broker of
+// version 0.1.0 answers the batch Fetch with messages of the default stream.
+// So opts.MaxBytes, opts.Expires, and opts.NoWait do not apply there (a Flow
+// drain is a single immediate pass).
 func (c *Client) Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, error) {
 	maxRecords := opts.MaxRecords
 	if c.info.NegotiatedCredit != nil && maxRecords > *c.info.NegotiatedCredit {

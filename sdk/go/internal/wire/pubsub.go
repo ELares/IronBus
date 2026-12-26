@@ -327,7 +327,8 @@ func AppendPubAck(dst []byte, offset uint64) []byte {
 // the credit grant as a fixed 4-byte LE u32. The response is a run of Deliver
 // frames plus advisories terminated by one FlowEnd, byte-for-byte the Fetch
 // response shape. Flow is the consume verb that routes through a named-stream
-// binding (the batch Fetch polls the default stream only).
+// binding with every version of the broker (in 0.1.0, the batch Fetch polls the
+// default stream only).
 func AppendFlow(dst []byte, credit uint32) []byte {
 	return binary.LittleEndian.AppendUint32(dst, credit)
 }

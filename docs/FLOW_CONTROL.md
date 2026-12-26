@@ -191,22 +191,24 @@ per ack. The accounting is exactly the implemented per-connection model
   `Connect` time (read LOCALLY off the engine handle, no actor round-trip, so the handshake
   cannot head-of-line-block behind a stalled produce), and an old client that sends an empty
   `Connect` simply gets the server default. The connection's `leased` set IS the in-flight
-  accounting: its size is the messages in flight, and the sum of its entries' payload bytes is
-  the bytes in flight.
+  accounting: the messages in it whose time is not over are the messages in flight, and the sum
+  of their payload bytes is the bytes in flight.
 - **Decrement on send.** Each `Deliver` the broker streams for a `Flow` inserts the
   message into `leased`, occupying one message slot and its payload bytes. The
-  remaining message credit at any instant is `ceiling - leased.len()`; the remaining
+  remaining message credit at any instant is `ceiling - in_flight`; the remaining
   byte budget is `consumer_credit_bytes - in_flight_bytes` (when the budget is set).
   A single `Flow` fetch delivers at most
   `min(requested_credits, ceiling - already_held, byte_budget_remaining, what the
   group makes available)`, with a **hard floor of one message** so a single
   over-budget message never wedges the consumer.
-- **Restore on ack.** An `Ack` (commit), a successful `Nack`/`Term`, the per-batch
-  prune of committed offsets, and the expiry-and-redelivery accounting each remove
+- **Restore on ack.** An `Ack` (commit) and a successful `Nack`/`Term` each remove
   the offset from `leased`, restoring BOTH the message slot and the message's bytes
   to the connection's available credit. A `Nack` that requeues frees the slot for a
-  later redelivery; the redelivered copy is recounted against whichever connection
-  next claims it (#65 redelivery accounting, `Session::release_stale_leases`).
+  later redelivery. A message whose time is over does not count any more either, so a
+  consumer that lets as many messages expire as it may hold gets them again. It can still
+  settle such a message until somebody has got it again. The redelivered copy is recounted
+  against whichever connection next claims it (#65 redelivery accounting,
+  `Session::check_leases`). All of this is the same for every kind of stream.
 - **The grant is additive, not a level.** A `Flow` requests `credits` MORE messages;
   it does not set the absolute in-flight level. The effective batch is bounded by
   the remaining credit, so a consumer that requests more than it can hold simply
@@ -525,7 +527,7 @@ deliverable); the **bytes on the wire and the broker/producer logic are the #11 
   held zero-credit window backs onto and that every PFLOW shed funnels into.
 - `crates/ironbus-server/src/session.rs`: `Session::handle_flow` (the implemented
   consumer-credit accounting), the per-connection `leased` set, and
-  `release_stale_leases` (#65 redelivery accounting).
+  `check_leases` (#65 redelivery accounting).
 - `crates/ironbus-server/src/engine.rs`: `DEFAULT_CONSUMER_CREDIT` (2048, the
   auto-tune ceiling) and `DEFAULT_CONSUMER_CREDIT_BYTES` (8 MiB), the standing
   per-connection ceilings.

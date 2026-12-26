@@ -34,9 +34,7 @@ use ironbus_core::cursor::{AckCursor, BoundedAck};
 use ironbus_core::delivery::{DeliveryConfig, Disposition};
 use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
 use ironbus_core::keyshared::{KeyOrdering, KeyRouter, MemberId, RouteDecision};
-use ironbus_core::lease::{
-    AckOutcome, Claim, ExtendOutcome, LeaseConfig, LeaseTable, LeaseToken, NackOutcome,
-};
+use ironbus_core::lease::{AckOutcome, Claim, LeaseConfig, LeaseTable, LeaseToken};
 use ironbus_core::partition::{PartitionCount, PartitionIndex};
 use ironbus_core::producer_seq::{
     decode_seq_snapshot, encode_seq_snapshot, ProducerSeqRegistry, SeqConfig, SeqDecision,
@@ -72,7 +70,10 @@ use ironbus_storage::txn::{TxnStore, TxnStoreError};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+mod consumer;
 mod tenant_limits;
+
+pub use consumer::{GroupRef, Hold, Settled, StreamPart};
 
 /// What the engine does with a message for which a stream has no room, because its log is at its size limit
 /// ([`LogConfig::max_total_bytes`]) or the disk is full: the overflow policy (#82). It counts for every kind of
@@ -329,8 +330,7 @@ pub struct EngineConfig {
     ///
     /// Like the message credit, it is enforced per session and DERIVED from the connection-scoped
     /// in-flight set's total bytes (not a separately mutated counter, so it cannot drift): a delivery
-    /// occupies its bytes; an ack, a successful nack/term, the per-batch prune of committed offsets,
-    /// and the start-of-Flow prune of leases the engine no longer holds all restore them. A
+    /// occupies its bytes; an ack, a successful nack/term, and the end of its time all restore them. A
     /// redelivered message re-occupies its bytes exactly once. A message's byte size is its key plus
     /// headers plus payload length, matching the produced-bytes accounting.
     ///
@@ -3815,7 +3815,7 @@ impl WorkGroup {
 
     /// The instant at which lease EXPIRY should be observed for this group at wall instant `now`
     /// (#771), for IMMUTABLE readers that cannot settle a pause window themselves (e.g. the
-    /// per-consumer credit seam [`Engine::holds_active_lease_in`]): while MID-pause the lease
+    /// per-consumer credit seam [`Engine::hold`]): while MID-pause the lease
     /// clock is stopped, so expiry is observed as of the pause instant (`paused_at` — nothing can
     /// have expired since); after an ELAPSED-but-unsettled window the pending settlement will
     /// shift every deadline forward by the paused span, which is exactly equivalent to observing
@@ -9974,37 +9974,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         attempt: u32,
         record: OwnedRecord,
     ) -> Result<Poll, EngineError> {
-        // FAN OUT to every dead-letter target of THIS stream (#551, closing the #1110-review gap:
-        // a configured exchange now applies to named streams instead of being ignored), each rooted
-        // at `streams/<hex(name)>/<target>/` — the fixed per-stream `dlq/` when no exchange is
-        // configured, byte-identical to before. APPEND+FSYNC each target BEFORE committing the
-        // source cursor, each guarded by its OWN exact-offset idempotency set (#800): a crash
-        // anywhere mid-fan-out leaves the source uncommitted, so the redelivered re-poison appends
-        // only the missing targets — exactly the `fan_out_dead_letter` argument, per stream. A
-        // storage error propagates WITHOUT committing the source, so the move simply did not happen
-        // and the message redelivers, never lost and never half-moved. A configured exchange records
-        // the reason (max-deliver); with none this is the reason-less v1 append, so a named stream's
-        // fixed-DLQ record is byte-identical to the default stream's.
-        let versioned = self.dead_letter_exchange.is_some();
-        for slot in 0..self.dead_letter_targets.len() {
-            let sink = self.named_dlq_slot(id, slot)?;
-            if sink.already_dead_lettered(group, &record) {
-                continue;
-            }
-            let bytes_before = sink.log().durable_record_bytes();
-            if versioned {
-                sink.append_dead_letter(
-                    group,
-                    &record,
-                    attempt,
-                    DeadLetterReason::MaxDeliverExceeded,
-                )?;
-            } else {
-                sink.append_poison(group, &record, attempt)?;
-            }
-            let bytes = sink.log().durable_record_bytes();
-            self.count_side_bytes(id, bytes.saturating_sub(bytes_before));
-        }
+        // FAN OUT to every dead-letter target of THIS stream (#551), each rooted at
+        // `streams/<hex(name)>/<target>/`, BEFORE committing the source cursor.
+        let reason = DeadLetterReason::MaxDeliverExceeded;
+        self.fan_out_dead_letter(id, group, attempt, &record, reason)?;
         // Every target's record is now durable (or already was), so commit the source cursor past the
         // poison: drop nothing, never redeliver. In-memory here (the named cursor's durability is the
         // lagging #681 checkpoint), the idempotent sets covering the crash window as described above.
@@ -10023,11 +9996,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // #800: prune this stream's every open target sink's dedup set below the group's committed
         // watermark — those source offsets can never redeliver or re-poison, bounding the per-group
         // set by the in-flight window.
-        if let Some(slots) = self.named_dlq.get_mut(id) {
-            for sink in slots.iter_mut().flatten() {
-                sink.prune_below(group, committed);
-            }
-        }
+        self.prune_dead_letters(id, group, committed);
         Ok(Poll::Parked {
             offset: off,
             record,
@@ -12961,12 +12930,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // source cursor, each target guarded by its OWN exact-offset idempotency set (#800). See
         // `fan_out_dead_letter` for the crash-resume argument. With no exchange this is the single
         // fixed `dlq/` target via the reason-less v1 append, byte-identical to before #551.
-        self.fan_out_dead_letter(
-            group,
-            attempt,
-            &record,
-            DeadLetterReason::MaxDeliverExceeded,
-        )?;
+        let id = StreamId::default_stream();
+        let reason = DeadLetterReason::MaxDeliverExceeded;
+        self.fan_out_dead_letter(&id, group, attempt, &record, reason)?;
         // Every target's record is now durable (or already was), so commit the source cursor past
         // the poison message: drop nothing, never redeliver. This is the second, ordered durability
         // step; only after the appends' fsyncs does the source advance. The shared commit also fires
@@ -12996,8 +12962,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// The record version is the exchange switch: a configured exchange writes the reason-carrying
     /// v2 record to every target; no exchange writes the reason-less v1 to the single fixed `dlq/`,
     /// byte-identical to the pre-#551 broker.
+    ///
+    /// Each stream has targets of its own. The default stream has the id [`StreamId::default_stream`].
     fn fan_out_dead_letter(
         &mut self,
+        id: &StreamId,
         group: &str,
         attempt: u32,
         record: &OwnedRecord,
@@ -13005,7 +12974,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ) -> Result<(), EngineError> {
         let versioned = self.dead_letter_exchange.is_some();
         for slot in 0..self.dead_letter_targets.len() {
-            let sink = self.dlq_sink_slot(slot)?;
+            let sink = if id.is_default() {
+                self.dlq_sink_slot(slot)?
+            } else {
+                self.named_dlq_slot(id, slot)?
+            };
             // Idempotency per target: if this EXACT (group, source offset) is already durably in
             // THIS target, do NOT append a second copy (#800). This is the path a redelivered-then-
             // re-poisoned message takes after a crash between an append and the cursor commit — the
@@ -13014,13 +12987,29 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             if sink.already_dead_lettered(group, record) {
                 continue;
             }
+            let bytes_before = sink.log().durable_record_bytes();
             if versioned {
                 sink.append_dead_letter(group, record, attempt, reason)?;
             } else {
                 sink.append_poison(group, record, attempt)?;
             }
+            let bytes = sink.log().durable_record_bytes();
+            self.count_side_bytes(id, bytes.saturating_sub(bytes_before));
         }
         Ok(())
+    }
+
+    /// Forgets which messages below `committed` are among the dead letters of `group` (#800). It cannot get them again,
+    /// so only those that it is working on have to be remembered.
+    fn prune_dead_letters(&mut self, id: &StreamId, group: &str, committed: u64) {
+        let sinks = if id.is_default() {
+            Some(&mut self.dlq)
+        } else {
+            self.named_dlq.get_mut(id)
+        };
+        for sink in sinks.into_iter().flatten().flatten() {
+            sink.prune_below(group, committed);
+        }
     }
 
     /// Lazily opens (recovering its per-group dead-lettered offset set) the durable DLQ sink for
@@ -13136,7 +13125,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // each, BEFORE committing the source cursor: the same crash-safety + per-target idempotency
         // contract as the max-deliver path (see `fan_out_dead_letter`). A re-expired message whose
         // EXACT source offset is already durable in a target skips that target (#800).
-        self.fan_out_dead_letter(group, attempt, &record, DeadLetterReason::TtlExpired)?;
+        let id = StreamId::default_stream();
+        let reason = DeadLetterReason::TtlExpired;
+        self.fan_out_dead_letter(&id, group, attempt, &record, reason)?;
         self.commit_dead_letter_past(group, off);
         Ok(Poll::Parked {
             offset: off,
@@ -13174,9 +13165,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // the group's committed watermark — those source offsets can never redeliver or re-poison,
         // so their exact-membership entries are no longer needed. This bounds each per-group set by
         // the in-flight/ahead window. Only already-open slots (never lazily create one to prune).
-        for sink in self.dlq.iter_mut().flatten() {
-            sink.prune_below(group, committed);
-        }
+        self.prune_dead_letters(&StreamId::default_stream(), group, committed);
     }
 
     /// Like [`Engine::poll`] but reads the current monotonic time from the engine's own
@@ -15571,25 +15560,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         token: &LeaseToken,
         delay_ms: u64,
     ) -> Result<NackResult, EngineError> {
-        let now = self.log.now_monotonic();
-        // u64::MAX is the wire sentinel for "no explicit delay": fall back to the configured
-        // backoff schedule. Any other value is an explicit delay in milliseconds (0 = retry
-        // immediately), converted to nanoseconds and saturated rather than overflowed.
-        let explicit_nanos = (delay_ms != u64::MAX).then(|| delay_ms.saturating_mul(1_000_000));
-        // Never create a group on nack (see `ack_in`): unknown group is a fence.
-        let Some(g) = self.groups.get_mut(group) else {
-            return Ok(NackResult::Fenced);
-        };
-        // The nack marks the group active (#277): a consumer requeueing work is still using it.
-        g.last_activity = now;
-        g.touched = true;
-        let attempt = g.leases.deliveries(token).unwrap_or(0);
-        let delay_nanos = self.delivery.effective_nack_delay(attempt, explicit_nanos);
-        Ok(match g.leases.nack(token, now, delay_nanos) {
-            NackOutcome::Requeued { .. } => NackResult::Requeued,
-            NackOutcome::Fenced => NackResult::Fenced,
-            NackOutcome::Exhausted => return Err(EngineError::GenerationExhausted),
-        })
+        self.give_back(&GroupRef::of_stream("", group), token, delay_ms)
     }
 
     /// Terminates delivery of the message named by `token`: an intentional drop that commits
@@ -15624,51 +15595,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// NOTHING is committed (the lease is untouched), so the message redelivers and a retried
     /// `Term` resumes idempotently — never lost, never half-moved.
     pub fn term_in(&mut self, group: &str, token: &LeaseToken) -> Result<AckResult, EngineError> {
-        if self.dead_letter_exchange.is_some() {
-            // The attempt count for the forensic record, doubling as the NON-mutating validity
-            // check: `deliveries` is `Some` only while this exact token generation still owns the
-            // lease, so a stale/unknown token fences here with NO append and NO commit.
-            let Some(attempt) = self
-                .groups
-                .get(group)
-                .and_then(|g| g.leases.deliveries(token))
-            else {
-                return Ok(AckResult::Fenced);
-            };
-            // Read the record for the forensic copy. A read at a compacted-away offset returns the
-            // next survivor; the filter drops it so a compacted message terms as a plain drop. So does
-            // one that was damaged after it was delivered.
-            let record = match self.log.read_from(token.offset, 1) {
-                Ok(records) => records
-                    .into_iter()
-                    .next()
-                    .filter(|r| r.offset == token.offset),
-                Err(StorageError::Damaged(_)) => None,
-                Err(e) => return Err(e.into()),
-            };
-            if let Some(record) = record {
-                // FAN OUT with reason Rejected, append+fsync BEFORE the commit below — the same
-                // ordering + per-target idempotency contract as `dead_letter_in`. An error
-                // propagates with the lease intact, so the message redelivers, never half-moved.
-                self.fan_out_dead_letter(group, attempt, &record, DeadLetterReason::Rejected)?;
-                // A recorded rejection IS a dead-letter: account it (the commit itself runs through
-                // the plain ack path below, which does not know it is a reject).
-                self.counters.dead_lettered += 1;
-                self.last_dead_lettered = Some(token.offset);
-            }
-        }
-        let result = self.ack_in(group, token);
-        // #800 hygiene: the commit advanced the group's watermark, so prune every open target
-        // sink's dedup set below it (mirroring `commit_dead_letter_past`; a plain ack path does
-        // not otherwise prune). Only already-open slots — never create one to prune.
-        if matches!(result, AckResult::Acked) {
-            if let Some(committed) = self.groups.get(group).map(|g| g.cursor.committed().get()) {
-                for sink in self.dlq.iter_mut().flatten() {
-                    sink.prune_below(group, committed);
-                }
-            }
-        }
-        Ok(result)
+        self.reject(&GroupRef::of_stream("", group), token)
     }
 
     /// Extends the lease named by `token` by one visibility window (the consumer is still
@@ -15681,19 +15608,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Extends the lease named by `token` in a named work-group (#9) by one visibility
     /// window. See [`Engine::progress`].
     pub fn progress_in(&mut self, group: &str, token: &LeaseToken) -> ProgressResult {
-        let now = self.log.now_monotonic();
-        // Never create a group on progress (see `ack_in`): unknown group is a fence.
-        let Some(g) = self.groups.get_mut(group) else {
-            return ProgressResult::Fenced;
-        };
-        // Extending a lease marks the group active (#277): a consumer reporting progress is working.
-        g.last_activity = now;
-        g.touched = true;
-        match g.leases.extend(token, now) {
-            ExtendOutcome::Extended(_) => ProgressResult::Extended,
-            ExtendOutcome::CapReached => ProgressResult::CapReached,
-            ExtendOutcome::Fenced => ProgressResult::Fenced,
-        }
+        self.extend(&GroupRef::of_stream("", group), token)
     }
 
     /// The committed offset: every offset below it is acked, and where a restart resumes.
@@ -16042,34 +15957,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.consume_longpoll_ms
     }
 
-    /// Whether `token` still names an ACTIVE (live and NOT yet expired) lease in `group` owned by
-    /// exactly this `(offset, generation)` at the engine's current monotonic time (refs #65, #175):
-    /// `true` only if the offset is currently leased, its generation matches the token, AND its
-    /// visibility window has not elapsed. It is `false` once the lease was acked, nacked, termed, or
-    /// redelivered under a new generation (a generation mismatch), AND also once the lease has merely
-    /// EXPIRED (the deadline has passed) even though its generation still matches, because an expired
-    /// lease is reclaimable and no longer actively held by its current holder. It is `false` for an
-    /// unknown group.
-    ///
-    /// A [`crate::session::Session`] uses this to keep its per-consumer credit consistent with true,
-    /// ACTIVE ownership: a `leased` entry the engine no longer holds actively is a slot the session
-    /// must free, because the message it once held has been committed, redelivered elsewhere, or has
-    /// expired (so it is about to be redelivered to whoever next polls, possibly the same consumer).
-    /// This is the redelivery-accounting seam that frees the original consumer's slot the moment one
-    /// of its leases expires, so the redelivery is recounted against whoever next claims it. It reads
-    /// the engine clock seam and never mutates engine state.
-    #[must_use]
-    pub fn holds_active_lease_in(&self, group: &str, token: &LeaseToken) -> bool {
-        let now = self.log.now_monotonic();
-        // Observe expiry through the group's PAUSE lens (#771): while the group is paused the
-        // lease clock is stopped, so a generation-matching lease stays ACTIVE for the whole window
-        // (its slot is not freed, and no redelivery can occur while delivery is gated) — this
-        // reader agrees exactly with what the delivery paths observe after the window settles.
-        self.groups
-            .get(group)
-            .is_some_and(|g| g.leases.holds_active(token, g.lease_observe_now(now)))
-    }
-
     /// Per-work-group consumer stats for the metrics endpoint (#16): committed offset and
     /// in-flight depth for each group, so an operator sees lag broken down by cursor (#15).
     /// The lag itself is derived against the durable head ([`Engine::flushed_offset`]).
@@ -16157,6 +16044,7 @@ mod tests {
     use ironbus_storage::io::Reservation::{Kept, Nothing, Unsure};
     use ironbus_storage::limited::{Disk, LimitedFs};
 
+    mod consumer;
     mod tenant_limits;
 
     #[test]
@@ -27312,7 +27200,7 @@ mod tests {
     }
 
     #[test]
-    fn holds_active_lease_in_sees_a_paused_lease_as_active_for_the_whole_window() {
+    fn a_message_does_not_get_overdue_while_its_group_is_paused() {
         // The per-consumer credit seam (#65) reads lease liveness OUTSIDE the gated delivery
         // paths, so it must observe expiry through the pause lens: while the clock is stopped,
         // nothing can have expired — otherwise a consumer's slot would be freed mid-pause and the
@@ -27329,19 +27217,21 @@ mod tests {
         .unwrap();
         let d = message(e.poll_in("g", 0).unwrap()); // deadline 30 on the engine clock
         e.pause_group_in("g", 1).unwrap(); // until 1 * MS
-                                           // Far past the un-shifted deadline but inside the window: still ACTIVE.
+        let g = GroupRef::of_stream("", "g");
+        // Far past the un-shifted deadline but inside the window: still ACTIVE.
         clock.advance_monotonic_nanos(500_000);
-        assert!(
-            e.holds_active_lease_in("g", &d.token),
+        assert_eq!(
+            e.hold(&g, &d.token),
+            Hold::InTime,
             "active for the whole pause"
         );
         // Just past the window the pending shift is accounted (deadline effectively 30 + 1 ms):
         // still active until the REMAINING visibility elapses...
         clock.advance_monotonic_nanos(500_010); // now = 1 ms + 10 ns
-        assert!(e.holds_active_lease_in("g", &d.token));
+        assert_eq!(e.hold(&g, &d.token), Hold::InTime);
         // ...and expired exactly once it does.
         clock.advance_monotonic_nanos(30); // now = 1 ms + 40 ns > 1 ms + 30 ns
-        assert!(!e.holds_active_lease_in("g", &d.token));
+        assert_eq!(e.hold(&g, &d.token), Hold::Overdue);
     }
 
     // ---- Ghost checkpoints and the retention protect floor (#432) ----

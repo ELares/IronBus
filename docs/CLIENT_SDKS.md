@@ -126,14 +126,19 @@ Two consume models over the same log:
 Subscribe to a named group; each record is **leased** to one consumer as an
 `(offset, generation)` fencing token. Settle every lease exactly one way:
 
-- **ack** — done; the group commits past it.
-- **nack** — failed here, redeliver (optionally after a delay); after
-  `max_deliver` attempts the record is dead-lettered (poison quarantine).
-- **term** — intentional drop; commit past it without dead-lettering.
+- **ack**: done; the group commits past it.
+- **nack**: failed here, redeliver (optionally after a delay); after
+  `max_deliver` attempts the record is dead-lettered (poison quarantine). A partition
+  or a priority lane has no dead letters yet: there, the record is dropped.
+- **term**: intentional drop; commit past it without dead-lettering.
+
+This is the same for every kind of stream. A consumer that needs more time for a record
+says so with **progress**, up to a limit for each delivery.
 
 An unsettled lease redelivers after the visibility timeout, so a crashed consumer
-loses nothing. `ack` returning `false` means the lease was *fenced* (it already
-redelivered elsewhere) — process idempotently.
+loses nothing. Until somebody else has got the record, a late `ack` still counts. `ack`
+returning `false` means the lease was *fenced* (it already redelivered elsewhere), so
+process idempotently.
 
 ```rust
 // Rust
