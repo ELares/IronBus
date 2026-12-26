@@ -47,6 +47,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 - CI and release builds use one exact Rust release, named by `RUST_STABLE` in every workflow, instead of whatever stable is newest that day. A new Rust release had turned every CI lane red with no change in this repository (refs #142).
 - CI builds and tests the Iceberg sink, against a broker from the same commit. No CI job had built it before (refs #793).
 - The nightly checks can pass: none of the 190 scheduled runs so far did, and nobody was told. The Miri job stays within its time limit, the coverage check has a baseline to compare with, and a job that does not pass opens an issue (refs #21, #385).
+- Two tests of `stream rm` and `admin consumer-reset` no longer fail when the machine is slow for a moment (refs #586).
 
 ### Fixed
 
