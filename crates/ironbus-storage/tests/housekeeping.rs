@@ -492,6 +492,28 @@ fn a_restart_after_a_kill_completes_the_pass() {
     panic!("a pass has too many steps");
 }
 
+/// Whatever step a power loss interrupts, and whatever the disk has written without a sync, a restart can go on from
+/// there.
+#[test]
+fn a_restart_after_a_power_loss_completes_the_pass() {
+    let (before, after) = before_and_after(true);
+    for changes in 0..MANY {
+        for written in 0..8 {
+            let Some(disk) = killed_after(changes) else {
+                return;
+            };
+            disk.simulate_power_loss_with(written);
+            let context = format!("power lost after {changes} changes, {written:b} written");
+            let (mut log, _clock) = open(FaultFs::new(disk).0);
+            assert_between(&log, &before, &after, &context);
+            let done = housekeep(&mut log, true);
+            assert!(done.failed.is_none(), "{context}, then {done:?}");
+            assert_settled(log, &after, &context);
+        }
+    }
+    panic!("a pass has too many steps");
+}
+
 /// A restarted broker deletes what a finished compaction has replaced. If the one before it was killed, that
 /// may not have been durable yet.
 #[test]

@@ -48,6 +48,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 - CI builds and tests the Iceberg sink, against a broker from the same commit. No CI job had built it before (refs #793).
 - The nightly checks can pass: none of the 190 scheduled runs so far did, and nobody was told. The Miri job stays within its time limit, the coverage check has a baseline to compare with, and a job that does not pass opens an issue (refs #21, #385).
 - Two tests of `stream rm` and `admin consumer-reset` no longer fail when the machine is slow for a moment (refs #586).
+- The in-memory file system that the tests use treats directories as a disk does: a sync makes the entries of one directory durable, and no longer those of all others, and a test can say which of the changes that were not synced survive a power loss. So a test can find out that a directory was not synced, or the wrong one, or too late (refs #21).
 
 ### Fixed
 

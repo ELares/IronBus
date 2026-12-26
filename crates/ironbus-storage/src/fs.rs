@@ -8,7 +8,7 @@
 //! (a created-but-not-dir-synced segment vanishes; a not-yet-durable removal is undone).
 
 use crate::io::{DiskSpace, EphemeralFile, InMemoryFile, RandomAccessFile};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -183,17 +183,19 @@ fn remove_flat_subdir(fs: &impl Filesystem, name: &str) -> io::Result<()> {
 struct DirState {
     /// The current directory entries.
     live: BTreeMap<String, Arc<InMemoryFile>>,
-    /// The entries as of the last `sync_dir`: the only entries that survive a power
-    /// loss. An entry created but not dir-synced vanishes; a removal not dir-synced is
+    /// The entries as of the last `sync_dir` of their directory: the only entries that survive a
+    /// power loss. An entry created but not dir-synced vanishes; a removal not dir-synced is
     /// undone.
     durable: BTreeMap<String, Arc<InMemoryFile>>,
+    /// The directories that were removed since the last `sync_dir` of the one that they were in.
+    removed_dirs: BTreeSet<String>,
 }
 
 /// An in-memory [`Filesystem`] for tests and the deterministic simulation.
 ///
 /// It models directory-entry durability the way a real filesystem does: a created or
-/// removed entry becomes durable only at [`Filesystem::sync_dir`], and
-/// [`InMemoryFs::simulate_power_loss`] reverts the directory to its last-synced entry
+/// removed entry becomes durable only at the [`Filesystem::sync_dir`] of its own directory, and
+/// [`InMemoryFs::simulate_power_loss`] reverts each directory to its last-synced entry
 /// set and reverts every surviving file to its own last-synced content. With this the
 /// simulation can prove recovery never resurrects a half-created segment and never
 /// loses a durably created one.
@@ -224,13 +226,21 @@ impl InMemoryFs {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Discards every directory change since the last `sync_dir` and reverts each
+    /// Discards every change to a directory since its last `sync_dir` and reverts each
     /// surviving file to its last-synced content, modelling a power loss. This is a
     /// disk-wide event: it reverts EVERY key in the store, including those under a
     /// [`InMemoryFs::subdir`] prefix, since they share one backing image.
     pub fn simulate_power_loss(&self) {
+        self.simulate_power_loss_with(0);
+    }
+
+    /// Like [`InMemoryFs::simulate_power_loss`], but the disk has already written some of the changes to its directories
+    /// that were not synced: files that were created, removed or replaced. The bits of `written` say which ones, the lowest
+    /// one for the first path in alphabetical order.
+    pub fn simulate_power_loss_with(&self, written: u64) {
         let mut g = self.lock();
-        g.live = g.durable.clone();
+        g.write_some(written);
+        g.revert();
         for f in g.live.values() {
             f.simulate_power_loss();
         }
@@ -253,7 +263,7 @@ impl InMemoryFs {
     #[must_use]
     pub fn simulate_power_loss_reorder(&self, active_name: &str, seed: u64) -> u64 {
         let mut g = self.lock();
-        g.live = g.durable.clone();
+        g.revert();
         let active_key = format!("{}{}", self.prefix, active_name);
         let mut kept = 0u64;
         for (key, f) in &g.live {
@@ -269,6 +279,68 @@ impl InMemoryFs {
     /// Maps a caller-visible name to its backing-store key by prepending this handle's prefix.
     fn key(&self, name: &str) -> String {
         format!("{}{}", self.prefix, name)
+    }
+}
+
+impl DirState {
+    /// Makes the entries of the directory with the prefix `dir` durable, and no others, as on a real disk. What is in a
+    /// subdirectory needs a sync of its own. But if that was removed, its files are gone, too.
+    fn sync(&mut self, dir: &str) {
+        let is_here = |path: &str| {
+            path.strip_prefix(dir)
+                .is_some_and(|name| !name.contains('/'))
+        };
+        self.forget_removed(|removed| is_here(removed));
+        self.durable.retain(|path, _| !is_here(path));
+        let entries = self.live.iter().filter(|(path, _)| is_here(path));
+        self.durable
+            .extend(entries.map(|(path, file)| (path.clone(), Arc::clone(file))));
+    }
+
+    /// The directories for which `is_meant` returns `true` do not come back after a power loss.
+    fn forget_removed(&mut self, is_meant: impl Fn(&String) -> bool) {
+        let DirState {
+            durable,
+            removed_dirs,
+            ..
+        } = self;
+        removed_dirs.retain(|dir| {
+            if is_meant(dir) {
+                let prefix = format!("{dir}/");
+                durable.retain(|path, _| !path.starts_with(&prefix));
+            }
+            !is_meant(dir)
+        });
+    }
+
+    /// Makes the changes durable for which a bit is set in `written`.
+    fn write_some(&mut self, mut written: u64) {
+        let paths: BTreeSet<_> = self.live.keys().chain(self.durable.keys()).collect();
+        let mut is_written = |path: &&String| {
+            let is_same = match (self.live.get(*path), self.durable.get(*path)) {
+                (Some(live), Some(durable)) => Arc::ptr_eq(live, durable),
+                _ => false,
+            };
+            if is_same {
+                return false;
+            }
+            let is_written = written & 1 == 1;
+            written >>= 1;
+            is_written
+        };
+        let paths = paths.into_iter().filter(|path| is_written(path));
+        for path in paths.cloned().collect::<Vec<_>>() {
+            match self.live.get(&path) {
+                Some(file) => self.durable.insert(path, Arc::clone(file)),
+                None => self.durable.remove(&path),
+            };
+        }
+    }
+
+    /// Goes back to what is durable.
+    fn revert(&mut self) {
+        self.live.clone_from(&self.durable);
+        self.removed_dirs.clear();
     }
 }
 
@@ -324,8 +396,7 @@ impl Filesystem for InMemoryFs {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        let mut g = self.lock();
-        g.durable = g.live.clone();
+        self.lock().sync(&self.prefix);
         Ok(())
     }
 
@@ -336,12 +407,15 @@ impl Filesystem for InMemoryFs {
                 "subdirectory name must be a single path component",
             ));
         }
-        // A subdirectory is a deeper key prefix over the SAME shared store, so the subdir's
-        // segment files share the parent's power-loss and durability image. No backing entry
-        // needs creating: the flat store materializes a directory lazily as its files appear.
+        // A subdirectory is a deeper key prefix over the SAME shared store, so a power loss hits its
+        // segment files too. No backing entry needs creating: the flat store materializes a
+        // directory lazily as its files appear.
+        let dir = self.key(name);
+        // Like `StdFs`, which syncs this directory if it has to create the other one.
+        self.lock().forget_removed(|removed| *removed == dir);
         Ok(InMemoryFs {
             state: Arc::clone(&self.state),
-            prefix: format!("{}{name}/", self.prefix),
+            prefix: format!("{dir}/"),
         })
     }
 
@@ -368,7 +442,7 @@ impl Filesystem for InMemoryFs {
         // `list`'s deterministic ordering. A subdir "exists" iff it holds at least one live key,
         // consistent with `subdir_exists`.
         let g = self.lock();
-        let mut dirs = std::collections::BTreeSet::new();
+        let mut dirs = BTreeSet::new();
         for k in g.live.keys() {
             if let Some(rest) = k.strip_prefix(&self.prefix) {
                 if let Some((head, _)) = rest.split_once('/') {
@@ -382,7 +456,9 @@ impl Filesystem for InMemoryFs {
     }
 
     fn remove_subdir(&self, name: &str) -> io::Result<()> {
-        remove_flat_subdir(self, name)
+        remove_flat_subdir(self, name)?;
+        self.lock().removed_dirs.insert(self.key(name));
+        Ok(())
     }
 }
 
@@ -523,7 +599,7 @@ impl Filesystem for EphemeralFs {
         // first path components of the keys under this handle's prefix whose remainder still holds a
         // `/`, deduped and sorted.
         let g = self.lock();
-        let mut dirs = std::collections::BTreeSet::new();
+        let mut dirs = BTreeSet::new();
         for k in g.keys() {
             if let Some(rest) = k.strip_prefix(&self.prefix) {
                 if let Some((head, _)) = rest.split_once('/') {
@@ -982,9 +1058,9 @@ mod tests {
         let f = dlq.create_new("seg-0.log").unwrap();
         f.write_all_at(b"durable", 0).unwrap();
         f.sync_all().unwrap();
-        fs.sync_dir().unwrap(); // the subdir's directory entry is durable through the shared store
-                                // An unsynced overwrite is reverted by a power loss driven through the PARENT handle, since
-                                // the subdir shares the one backing image.
+        dlq.sync_dir().unwrap();
+        // An unsynced overwrite is reverted by a power loss driven through the PARENT handle, since
+        // the subdir shares the one backing image.
         f.write_all_at(b"X", 0).unwrap();
         fs.simulate_power_loss();
         let mut buf = [0u8; 7];
@@ -1005,6 +1081,120 @@ mod tests {
                 "subdir name {bad:?} should be rejected"
             );
         }
+    }
+
+    /// As on a real disk, so that a test can find out that the wrong directory was synced.
+    #[test]
+    fn a_sync_makes_only_the_entries_of_its_own_directory_durable() {
+        let fs = InMemoryFs::new();
+        let child = fs.subdir("child").unwrap();
+        let sibling = fs.subdir("child2").unwrap();
+        let grandchild = child.subdir("child").unwrap();
+        let dirs = [&fs, &child, &sibling, &grandchild];
+        let files = || dirs.map(|dir| dir.exists("file").unwrap());
+        for synced in 0..dirs.len() {
+            let mut expected = [false; 4];
+            for dir in dirs {
+                dir.create_new("file").unwrap();
+            }
+            dirs[synced].sync_dir().unwrap();
+            fs.simulate_power_loss();
+            expected[synced] = true;
+            assert_eq!(files(), expected);
+
+            for (dir, exists) in dirs.iter().zip(files()) {
+                if !exists {
+                    dir.create_new("file").unwrap();
+                }
+                dir.sync_dir().unwrap();
+            }
+            for dir in dirs {
+                dir.remove("file").unwrap();
+            }
+            dirs[synced].sync_dir().unwrap();
+            fs.simulate_power_loss();
+            assert_eq!(files(), expected.map(|is_synced| !is_synced));
+
+            for (dir, exists) in dirs.iter().zip(files()) {
+                if exists {
+                    dir.remove("file").unwrap();
+                }
+                dir.sync_dir().unwrap();
+            }
+        }
+    }
+
+    /// Without a sync, nobody knows what the disk has written, and what it has not.
+    #[test]
+    fn a_disk_can_write_any_of_the_changes_that_were_not_synced() {
+        let content = |fs: &InMemoryFs, name: &str| {
+            let file = fs.open(name).ok()?;
+            let mut content = [0];
+            file.read_exact_at(&mut content, 0).unwrap();
+            Some(content[0])
+        };
+        for written in 0..8 {
+            let fs = InMemoryFs::new();
+            let create = |name: &str, content: u8| {
+                let file = fs.create_new(name).unwrap();
+                file.write_all_at(&[content], 0).unwrap();
+                file.sync_all().unwrap();
+            };
+            for name in ["intact", "removed", "replaced"] {
+                create(name, 1);
+            }
+            fs.sync_dir().unwrap();
+            for name in ["removed", "replaced"] {
+                fs.remove(name).unwrap();
+            }
+            create("created", 2);
+            create("replaced", 2);
+
+            fs.simulate_power_loss_with(written);
+            let is_written = [0, 1, 2].map(|change| written >> change & 1 == 1);
+            assert_eq!(content(&fs, "created"), is_written[0].then_some(2));
+            assert_eq!(content(&fs, "removed"), (!is_written[1]).then_some(1));
+            let replaced = if is_written[2] { 2 } else { 1 };
+            assert_eq!(content(&fs, "replaced"), Some(replaced));
+            assert_eq!(content(&fs, "intact"), Some(1));
+            // What is there when the power is back is durable.
+            let names = fs.list().unwrap();
+            fs.simulate_power_loss();
+            assert_eq!(fs.list().unwrap(), names);
+        }
+    }
+
+    #[test]
+    fn a_removed_directory_can_come_back_until_its_parent_is_synced() {
+        let fs = InMemoryFs::new();
+        let child = fs.subdir("child").unwrap();
+        for is_synced in [false, true] {
+            child.create_new("file").unwrap();
+            child.sync_dir().unwrap();
+            // Its removal is only known in the directory that is removed.
+            child.remove("file").unwrap();
+            fs.remove_subdir("child").unwrap();
+            if is_synced {
+                fs.sync_dir().unwrap();
+            }
+            fs.simulate_power_loss();
+            assert_eq!(fs.subdir_exists("child").unwrap(), !is_synced);
+            if !is_synced {
+                // Now it is there again, as if it had never been removed.
+                fs.sync_dir().unwrap();
+                fs.simulate_power_loss();
+                child.remove("file").unwrap();
+                child.sync_dir().unwrap();
+            }
+        }
+        // `StdFs::subdir` syncs the parent, too, when it creates a directory.
+        child.create_new("file").unwrap();
+        child.sync_dir().unwrap();
+        child.remove("file").unwrap();
+        fs.remove_subdir("child").unwrap();
+        let child = fs.subdir("child").unwrap();
+        fs.simulate_power_loss();
+        assert!(!child.exists("file").unwrap());
     }
 
     #[test]
