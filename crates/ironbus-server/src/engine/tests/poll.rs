@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests for how consumers get their messages. This is the same for every kind of stream.
 
-use super::consumer::{group_of, kinds_with_dead_letters, with_targets, Fs, Rig, GROUP, TARGETS};
+use super::consumer::{group_of, kinds_with_key_order, with_targets, Fs, Rig, GROUP, TARGETS};
 use super::*;
 use ironbus_core::delay::{encode_delay_headers, Delay};
 use ironbus_core::format::SEGMENT_HEADER_LEN;
@@ -70,12 +70,11 @@ impl<F: Filesystem + Clone> Rig<F> {
 }
 
 /// A message that is too old is not delivered, whatever stream it is in. It goes to the dead letters if the settings say
-/// so and the stream has some.
+/// so.
 #[test]
 fn a_message_that_is_too_old_is_not_delivered() {
     for has_targets in [false, true] {
         for kind in kinds() {
-            let is_kept = has_targets && group_of(&kind).part == StreamPart::Whole;
             let config = EngineConfig {
                 default_message_ttl_ms: 1000,
                 dead_letter_expired: true,
@@ -97,7 +96,7 @@ fn a_message_that_is_too_old_is_not_delivered() {
             // The first one is too old as well when its time is over.
             rig.clock.advance_monotonic_nanos(30);
             for offset in [0, 1] {
-                if is_kept {
+                if has_targets {
                     let poll = rig.poll();
                     let is_parked =
                         matches!(&poll, Poll::Parked { offset: o, .. } if o.get() == offset);
@@ -106,18 +105,18 @@ fn a_message_that_is_too_old_is_not_delivered() {
             }
             let token = rig.take(2, 1);
             rig.settles(&token, AckOp::Ack);
-            if is_kept {
+            if has_targets {
                 assert!(matches!(rig.poll(), Poll::Parked { .. }), "{name}");
             }
             assert!(rig.is_idle(), "{name}");
             assert_eq!(rig.position(), 4, "{name}");
 
             let counts = (rig.e.counters().expired, rig.e.counters().dead_lettered);
-            let expected = if is_kept { (0, 3) } else { (3, 0) };
+            let expected = if has_targets { (0, 3) } else { (3, 0) };
             assert_eq!(counts, expected, "{name}");
             let reason = DeadLetterReason::TtlExpired;
             let expected = [(0, 0, 2, reason), (1, 1, 1, reason), (3, 3, 1, reason)];
-            let expected = if is_kept { &expected[..] } else { &[] };
+            let expected = if has_targets { &expected[..] } else { &[] };
             for target in TARGETS {
                 assert_eq!(rig.dead_letters(&fs, target), expected, "{name}, {target}");
             }
@@ -227,7 +226,7 @@ fn a_message_that_cannot_be_read_was_not_delivered() {
 /// is tried again when a consumer's time for it would be over.
 #[test]
 fn a_message_that_cannot_be_kept_holds_up_no_others() {
-    for kind in kinds_with_dead_letters() {
+    for kind in kinds() {
         let (fs, disk) = LimitedFs::new(Fs::new(), PLENTY);
         disk.set_reservation(Nothing);
         let mut rig = Rig::open(kind, fs.clone(), config(10, 1));
@@ -260,7 +259,7 @@ fn a_message_that_cannot_be_kept_holds_up_no_others() {
             let count = u64::from(round) + 1;
             assert_eq!(rig.e.dlq_records(), count, "{name}");
             // Nobody can get it again, so there is nothing to remember.
-            assert_eq!(rig.remembered(), [None], "{name}");
+            assert_eq!(rig.remembered([DLQ_SUBDIR]), [None], "{name}");
             assert_eq!(rig.e.counters().dead_lettered, count, "{name}");
             assert_eq!(rig.e.counters().delivered, 2 * count, "{name}");
         }
@@ -530,7 +529,7 @@ fn a_key_shared_group_can_have_a_filter() {
 /// on that one, or once it is too old.
 #[test]
 fn a_message_does_not_wait_for_one_that_nobody_gets_any_more() {
-    for kind in kinds_with_dead_letters() {
+    for kind in kinds_with_key_order() {
         let mut rig = Rig::open(kind, Fs::new(), config(10, 1));
         let name = rig.kind.name;
         rig.shares_keys();

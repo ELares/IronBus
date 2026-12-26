@@ -354,7 +354,7 @@ fn closed_streams_count() {
     // In the open stream, a consumer still needs a message.
     let first = message(e.poll_in_stream("s/b", "g", 0).unwrap());
     e.ack_in_stream("s/b", "g", &first.token);
-    e.checkpoint_in_stream("s/b", "g").unwrap();
+    e.save_group(&GroupRef::of_stream("s/b", "g")).unwrap();
     assert!(!e.is_named_stream_resident("s/a"));
     assert!(!try_publish(&mut e, "s/b"));
     drop(e);
@@ -553,7 +553,7 @@ fn a_message_that_is_not_stored_does_not_count() {
 /// Nothing is deleted from the dead letters, so they count until the next start.
 #[test]
 fn dead_letters_count() {
-    for kind in tenant_kinds().filter(counts_deliveries) {
+    for kind in tenant_kinds() {
         let one = size_of_one(&kind);
         let config = EngineConfig {
             max_messages: 1,
@@ -566,7 +566,7 @@ fn dead_letters_count() {
         let _ = message((kind.poll)(&mut e, "g", 0).unwrap());
         let poll = (kind.poll)(&mut e, "g", 1000).unwrap();
         assert!(matches!(poll, Poll::Parked { .. }), "{poll:?}");
-        let sink = e.named_dlq[&sid("s")][0].as_ref().unwrap();
+        let sink = e.dead_letters.get(&kind.log_id(), DLQ_SUBDIR).unwrap();
         let dead = sink.log().durable_record_bytes();
         assert!(dead > one, "{}", kind.name);
         assert_eq!(e.tenant_limits["s"].side_bytes, dead);

@@ -5,7 +5,7 @@ use super::*;
 use ironbus_core::format::SEGMENT_HEADER_LEN;
 use ironbus_proto::message::AckOp;
 use ironbus_storage::compaction::CompactionConfig;
-use ironbus_storage::dlq::read_dead_letter_entries;
+use ironbus_storage::dlq::{read_dead_letter_entries, DlqSink};
 
 pub(super) type Fs = InMemoryFs;
 
@@ -15,20 +15,14 @@ const OPS: [AckOp; 4] = [AckOp::Ack, AckOp::Nack, AckOp::Term, AckOp::Progress];
 pub(super) const TARGETS: [&str; 2] = ["first", "second"];
 
 /// The group that reads the messages of [`Kind::publish`].
-pub(super) fn group_of<F: Filesystem>(kind: &Kind<F>) -> GroupRef<'static> {
-    let part = match kind.name {
-        "partitioned" => StreamPart::Partition(1),
-        "priority" => StreamPart::Levels,
-        _ => StreamPart::Whole,
-    };
-    let (stream, name) = (kind.stream, GROUP);
-    GroupRef { stream, part, name }
+pub(super) fn group_of<F: Filesystem + Clone>(kind: &Kind<F>) -> GroupRef<'static> {
+    kind.group(GROUP)
 }
 
-/// The kinds of streams that have dead letters.
-pub(super) fn kinds_with_dead_letters<F: Filesystem + Clone>() -> impl Iterator<Item = Kind<F>> {
-    let has_some = |kind: &Kind<F>| group_of(kind).part == StreamPart::Whole;
-    kinds().into_iter().filter(has_some)
+/// The kinds of streams whose groups can be key-shared.
+pub(super) fn kinds_with_key_order<F: Filesystem + Clone>() -> impl Iterator<Item = Kind<F>> {
+    let is_whole = |kind: &Kind<F>| group_of(kind).part == StreamPart::Whole;
+    kinds().into_iter().filter(is_whole)
 }
 
 pub(super) fn with_targets(config: EngineConfig) -> EngineConfig {
@@ -132,15 +126,20 @@ impl<F: Filesystem + Clone> Rig<F> {
         fs: &F,
         target: &str,
     ) -> Vec<(u32, u64, u32, DeadLetterReason)> {
-        let entries = match StreamId::named(self.kind.stream) {
-            Ok(id) => {
-                let streams = fs.subdir(STREAMS_SUBDIR).unwrap();
-                let stream = streams.subdir(&stream_subdir_name(id.name())).unwrap();
-                read_dead_letter_entries(&stream, target)
-            }
-            Err(_) => read_dead_letter_entries(fs, target),
+        let stream = |streams: &str| {
+            let streams = fs.subdir(streams).unwrap();
+            streams
+                .subdir(&stream_subdir_name(self.kind.stream))
+                .unwrap()
         };
-        let entries = entries.unwrap().into_iter().map(|entry| {
+        let dir = match self.kind.name {
+            "default" => fs.clone(),
+            "partitioned" => stream("pstreams").subdir("p-00000001").unwrap(),
+            "priority" => stream("prstreams").subdir("p-00000000").unwrap(),
+            _ => stream("streams"),
+        };
+        let entries = read_dead_letter_entries(&dir, target).unwrap();
+        let entries = entries.into_iter().map(|entry| {
             assert_eq!((&entry.group[..], &entry.key[..]), (GROUP, &b"key"[..]));
             let number = u32::from_le_bytes(entry.payload[..].try_into().unwrap());
             (number, entry.source_offset, entry.attempt, entry.reason)
@@ -157,14 +156,12 @@ impl<F: Filesystem + Clone> Rig<F> {
         }
     }
 
-    /// The highest offset in each target that is open for which it is remembered that the message has a copy there.
-    pub(super) fn remembered(&self) -> Vec<Option<u64>> {
-        let sinks = match StreamId::named(self.kind.stream) {
-            Ok(id) => self.e.named_dlq.get(&id),
-            Err(_) => Some(&self.e.dlq),
-        };
-        let sinks = sinks.into_iter().flatten().flatten();
-        sinks.map(|sink| sink.highest_for_group(GROUP)).collect()
+    /// The highest offset in each of these targets for which it is remembered that the message has a copy there.
+    pub(super) fn remembered<const N: usize>(&self, targets: [&str; N]) -> [Option<u64>; N] {
+        targets.map(|target| {
+            let sink = self.e.dead_letters.get(&self.kind.log_id(), target);
+            sink.unwrap().highest_for_group(GROUP)
+        })
     }
 }
 
@@ -223,11 +220,10 @@ fn a_message_can_be_given_back_for_ever() {
     }
 }
 
-/// A message that is given back as often as it may be delivered goes to the dead letters, if the stream has some.
+/// A message that is given back as often as it may be delivered goes to the dead letters.
 #[test]
 fn a_message_that_is_given_back_too_often_is_given_up() {
     for kind in kinds() {
-        let has_dead_letters = group_of(&kind).part == StreamPart::Whole;
         let fs = Fs::new();
         let mut rig = Rig::new(kind, fs.clone(), config(10, 3));
         for attempt in 1..=3 {
@@ -238,10 +234,9 @@ fn a_message_that_is_given_back_too_often_is_given_up() {
         let is_parked = matches!(poll, Poll::Parked { .. });
         assert!(is_parked, "{}: {poll:?}", rig.kind.name);
         assert_eq!(rig.position(), 1, "{}", rig.kind.name);
-        let reason = DeadLetterReason::MaxDeliverExceeded;
-        let expected = has_dead_letters.then_some((0, 0, 4, reason));
+        let expected = [(0, 0, 4, DeadLetterReason::MaxDeliverExceeded)];
         let found = rig.dead_letters(&fs, DLQ_SUBDIR);
-        assert_eq!(found, Vec::from_iter(expected), "{}", rig.kind.name);
+        assert_eq!(found, expected, "{}", rig.kind.name);
         rig.take(1, 1);
     }
 }
@@ -251,7 +246,6 @@ fn a_message_that_is_given_back_too_often_is_given_up() {
 fn a_rejected_message_does_not_come_again() {
     for has_targets in [false, true] {
         for kind in kinds() {
-            let is_kept = has_targets && group_of(&kind).part == StreamPart::Whole;
             let fs = Fs::new();
             let config = config(10, 5);
             let config = if has_targets {
@@ -271,10 +265,10 @@ fn a_rejected_message_does_not_come_again() {
             rig.settles(&next, AckOp::Ack);
             assert!(rig.is_idle());
 
-            if is_kept {
+            if has_targets {
                 rig.is_copied_once(&fs, 2);
                 // Nobody can get it again, so there is nothing to remember.
-                assert_eq!(rig.remembered(), [None; 2], "{}", rig.kind.name);
+                assert_eq!(rig.remembered(TARGETS), [None; 2], "{}", rig.kind.name);
             } else {
                 for target in TARGETS {
                     assert_eq!(rig.dead_letters(&fs, target), [], "{}", rig.kind.name);
@@ -282,9 +276,9 @@ fn a_rejected_message_does_not_come_again() {
             }
             assert_eq!(rig.dead_letters(&fs, DLQ_SUBDIR), [], "{}", rig.kind.name);
             assert_eq!(rig.e.known_named_streams, streams, "{}", rig.kind.name);
-            let count = u64::from(is_kept);
+            let count = u64::from(has_targets);
             assert_eq!(rig.e.counters().dead_lettered, count, "{}", rig.kind.name);
-            let last = is_kept.then_some(Offset::new(0));
+            let last = has_targets.then_some(Offset::new(0));
             let name = rig.kind.name;
             assert_eq!(rig.e.last_dead_lettered_offset(), last, "{name}");
             // Only the streams that have a name count for themselves, too.
@@ -304,16 +298,16 @@ fn a_rejected_message_does_not_come_again() {
 /// second copy.
 #[test]
 fn a_copy_is_remembered_as_long_as_its_message_can_come_again() {
-    for kind in kinds_with_dead_letters::<Fs>() {
+    for kind in kinds::<Fs>() {
         let mut rig = Rig::new(kind, Fs::new(), with_targets(config(10, 5)));
         let first = rig.take(0, 1);
         let second = rig.take(1, 1);
         rig.settles(&second, AckOp::Term);
         assert_eq!(rig.position(), 0, "{}", rig.kind.name);
-        assert_eq!(rig.remembered(), [Some(1); 2], "{}", rig.kind.name);
+        assert_eq!(rig.remembered(TARGETS), [Some(1); 2], "{}", rig.kind.name);
         rig.settles(&first, AckOp::Term);
         assert_eq!(rig.position(), 2, "{}", rig.kind.name);
-        assert_eq!(rig.remembered(), [None; 2], "{}", rig.kind.name);
+        assert_eq!(rig.remembered(TARGETS), [None; 2], "{}", rig.kind.name);
     }
 }
 
@@ -484,7 +478,7 @@ fn a_rejected_message_is_copied_from_a_closed_stream() {
 #[test]
 fn a_message_that_is_gone_can_be_rejected() {
     for cause in ["damage", "deletion", "compaction"] {
-        for kind in kinds_with_dead_letters::<Fs>() {
+        for kind in kinds::<Fs>() {
             if (cause, kind.name) == ("compaction", "shared") {
                 // A log that streams share is not compacted.
                 continue;
@@ -532,7 +526,7 @@ fn a_message_that_is_gone_can_be_rejected() {
 /// If a message cannot be read, there is nothing to copy yet. So the consumer keeps it and can try again.
 #[test]
 fn a_message_is_not_rejected_while_it_cannot_be_read() {
-    for kind in kinds_with_dead_letters() {
+    for kind in kinds() {
         let (fs, control) = FaultFs::new(Fs::new());
         let mut rig = Rig::new(kind, fs.clone(), with_targets(config(10, 5)));
         let token = rig.take(0, 1);
@@ -552,7 +546,7 @@ fn a_message_is_not_rejected_while_it_cannot_be_read() {
 /// On a full disk, there is no space for the copy of a rejected message. So the consumer keeps it and can try again.
 #[test]
 fn a_message_is_not_rejected_without_space_for_the_copy() {
-    for kind in kinds_with_dead_letters() {
+    for kind in kinds() {
         let (fs, disk) = LimitedFs::new(Fs::new(), PLENTY);
         let mut rig = Rig::new(kind, fs.clone(), with_targets(config(10, 5)));
         let token = rig.take(0, 1);
@@ -573,15 +567,15 @@ fn a_message_is_not_rejected_without_space_for_the_copy() {
     }
 }
 
-/// If a copy cannot be stored, the consumer still holds the message. After a restart, it comes again, and in the end,
-/// each target has it once.
+/// If a copy cannot be stored, the consumer still holds the message, and can try again. If that fails, too, the message
+/// comes again after a restart. In the end, each target has it once, and it counts once.
 #[test]
 fn a_message_is_not_rejected_before_each_target_has_it() {
-    for index in 0..kinds_with_dead_letters::<Fs>().count() {
-        let mut failures = 0;
+    for index in 0..kinds::<Fs>().len() {
+        let (mut failures, mut again) = (0, 0);
         let mut is_through = false;
         for step in 1..100 {
-            let kind = kinds_with_dead_letters().nth(index).unwrap();
+            let kind = kinds().into_iter().nth(index).unwrap();
             let name = kind.name;
             let config = || with_targets(config(10, 5));
             let (fs, control) = FaultFs::new(Fs::new());
@@ -601,16 +595,24 @@ fn a_message_is_not_rejected_before_each_target_has_it() {
                 assert_eq!(rig.hold(&token), Hold::InTime, "{context}");
                 assert_eq!(rig.position(), 0, "{context}");
                 assert_eq!(rig.e.counters().dead_lettered, 0, "{context}");
-                let Rig { kind, e, .. } = rig;
-                drop(e);
-                rig = Rig::open(kind, fs.clone(), config());
-                let token = rig.take(0, 1);
-                rig.settles(&token, AckOp::Term);
+                if rig.e.settle(&group, &token, AckOp::Term, 0).is_ok() {
+                    again += 1;
+                } else {
+                    let Rig { kind, e, .. } = rig;
+                    drop(e);
+                    rig = Rig::open(kind, fs.clone(), config());
+                    let token = rig.take(0, 1);
+                    rig.settles(&token, AckOp::Term);
+                }
             }
             assert_eq!(rig.position(), 1, "{name}, step {step}");
+            assert_eq!(rig.e.counters().dead_lettered, 1, "{name}, step {step}");
             rig.is_copied_once(&fs, 1);
         }
-        assert!(is_through && failures > 4, "{failures} failures");
+        assert!(
+            is_through && again > 2 && failures > again + 2,
+            "{again} of {failures}"
+        );
     }
 }
 
@@ -642,8 +644,7 @@ fn what_consumers_do_moves_the_egress_limit() {
 /// key. A rejected one makes room for that.
 #[test]
 fn a_message_that_is_given_back_keeps_its_place() {
-    // Only these kinds can keep the order.
-    for kind in kinds_with_dead_letters::<Fs>() {
+    for kind in kinds_with_key_order::<Fs>() {
         let mut rig = Rig::new(kind, Fs::new(), config(10, 5));
         let (stream, member) = (rig.kind.stream, MemberId::new(1));
         rig.e
@@ -677,8 +678,7 @@ fn a_message_that_is_given_back_keeps_its_place() {
 /// While a group is paused, the time for its messages does not run.
 #[test]
 fn no_message_is_overdue_while_its_group_is_paused() {
-    // Only these kinds can be paused.
-    for kind in kinds_with_dead_letters::<Fs>() {
+    for kind in kinds::<Fs>() {
         let mut rig = Rig::new(kind, Fs::new(), config(10, 5));
         let token = rig.take(0, 1);
         rig.e
@@ -714,5 +714,192 @@ fn a_message_that_does_not_get_to_the_disk_is_not_delivered() {
         rig.take(0, 1);
         rig.take(1, 1);
         rig.take(3, 1);
+    }
+}
+
+/// A group that lasts as long as its connection often has another name each time. So nothing about it may stay in memory,
+/// and that includes which messages it has given up.
+#[test]
+fn an_ephemeral_group_is_forgotten() {
+    // The others have no such groups.
+    for kind in kinds::<Fs>().into_iter().take(3) {
+        let mut rig = Rig::new(kind, Fs::new(), config(10, 1));
+        let (name, stream, log) = (rig.kind.name, rig.kind.stream, rig.kind.log_id());
+        let member = MemberId::new(1);
+        let subscribed = rig.e.subscribe_ephemeral_in_stream(stream, GROUP, member);
+        subscribed.unwrap();
+        let first = rig.take(0, 1);
+        rig.take(1, 1);
+        // It gives up the second message while it still works on the first one, so its position stays.
+        rig.clock.advance_monotonic_nanos(20);
+        rig.settles(&first, AckOp::Progress);
+        rig.clock.advance_monotonic_nanos(10);
+        let parked = rig.poll();
+        assert!(matches!(parked, Poll::Parked { .. }), "{name}: {parked:?}");
+        assert_eq!(rig.remembered(["dlq"]), [Some(1)], "{name}");
+        rig.e.unsubscribe_in_stream(stream, GROUP, member);
+        assert_eq!(rig.remembered(["dlq"]), [None], "{name}");
+        assert!(rig.e.group_at(&log, GROUP).is_none(), "{name}");
+        let (_, saved) = rig.e.groups_of(&log).unwrap();
+        assert!(!saved.contains_key(GROUP), "{name}");
+    }
+}
+
+/// A stream that is closed because others are used more has no open files, so its dead letters are closed, too. Those of
+/// the other streams stay open.
+#[test]
+fn the_dead_letters_of_a_closed_stream_are_closed_with_it() {
+    let clock = Arc::new(ManualClock::new());
+    let one_stream = EngineConfig {
+        max_open_streams: 1,
+        ..config(10, 1)
+    };
+    let mut e = open_with_clock(one_stream, Arc::clone(&clock));
+    e.declare_partitioned_stream("jobs", 2).unwrap();
+    let key = key_for_partition(1, PartitionCount::new(2).unwrap());
+    let partition = GroupRef {
+        stream: "jobs",
+        part: StreamPart::Partition(1),
+        name: GROUP,
+    };
+    let groups = [
+        GroupRef::of_stream("", GROUP),
+        partition,
+        GroupRef::of_stream("a", GROUP),
+    ];
+    let logs = [
+        LogId::root(),
+        LogId {
+            stream: sid("jobs"),
+            part: Some(1),
+        },
+        LogId::whole("a").unwrap(),
+    ];
+    let give_up_one = |e: &mut TestEngine<Fs>, group: &GroupRef<'_>| {
+        e.produce_in_stream(group.stream, &part_keyed(&key, b"x"))
+            .unwrap();
+        message(e.poll_group(group, MemberId::default()).unwrap());
+        clock.advance_monotonic_nanos(30);
+        let parked = e.poll_group(group, MemberId::default()).unwrap();
+        assert!(
+            matches!(parked, Poll::Parked { .. }),
+            "{group:?}: {parked:?}"
+        );
+    };
+    let kept = |e: &TestEngine<Fs>| {
+        let sinks = logs.each_ref().map(|log| e.dead_letters.get(log, "dlq"));
+        sinks.map(|sink| sink.map(DlqSink::records))
+    };
+
+    for group in &groups {
+        give_up_one(&mut e, group);
+    }
+    assert_eq!(kept(&e), [Some(1), Some(1), Some(1)]);
+    e.produce_in_stream("b", &part_keyed(&key, b"x")).unwrap();
+    assert!(!e.is_named_stream_resident("a"));
+    assert_eq!(kept(&e), [Some(1), Some(1), None]);
+    give_up_one(&mut e, &groups[2]);
+    assert_eq!(kept(&e), [Some(1), Some(1), Some(2)]);
+}
+
+/// For another stream, the one is closed that nobody has used for the longest time. Whoever confirms a message uses its
+/// stream.
+#[test]
+fn a_stream_is_in_use_while_its_messages_are_confirmed() {
+    let two_streams = EngineConfig {
+        max_open_streams: 2,
+        ..config(10, 5)
+    };
+    let mut e = open(two_streams);
+    let group = GroupRef::of_stream("a", GROUP);
+    produce_to(&mut e, "a", b"x");
+    let held = message(e.poll_group(&group, MemberId::default()).unwrap());
+    produce_to(&mut e, "b", b"x");
+    let settled = e.settle(&group, &held.token, AckOp::Ack, 0).unwrap();
+    assert_eq!(settled, Settled::Done);
+    produce_to(&mut e, "c", b"x");
+    let open = ["a", "b", "c"].map(|stream| e.is_named_stream_resident(stream));
+    assert_eq!(open, [true, false, true]);
+}
+
+/// Checks how many confirmed messages have been counted: for the broker, for the group, and for the stream if that has a
+/// name. The time that it took is measured as often.
+fn assert_confirmed(rig: &Rig<Fs>, count: u64) {
+    let (e, name, stream) = (&rig.e, rig.kind.name, rig.kind.stream);
+    let mut of_group = 0;
+    let throughput = e.registry().throughput();
+    throughput.for_each_series(|label, _, confirmed| {
+        if label == GROUP {
+            of_group = confirmed;
+        }
+    });
+    let of_stream = stream_metric_counts(e).get(stream).map(|counts| counts.1);
+    let measured = e.registry().consume_latency().count();
+    let counts = (e.counters().acks, of_group, measured, of_stream);
+    let has_name = !stream.is_empty();
+    let expected = (count, count, count, has_name.then_some(count));
+    assert_eq!(counts, expected, "{name}");
+}
+
+/// Each message that is confirmed counts once. What else a consumer does with a message does not count there.
+#[test]
+fn a_confirmed_message_counts_once() {
+    for kind in kinds::<Fs>() {
+        let mut rig = Rig::new(kind, Fs::new(), config(10, 5));
+        let first = rig.take(0, 1);
+        let second = rig.take(1, 1);
+        rig.settles(&second, AckOp::Progress);
+        rig.settles(&second, AckOp::Nack);
+        assert_confirmed(&rig, 0);
+        rig.settles(&first, AckOp::Ack);
+        rig.is_over(&first);
+        assert_confirmed(&rig, 1);
+    }
+}
+
+/// A group remembers only so many messages that it has confirmed out of order (#543). One more comes again, and does not
+/// count until the group can remember it.
+#[test]
+fn a_message_that_is_not_remembered_comes_again() {
+    for kind in kinds::<Fs>() {
+        let config = EngineConfig {
+            max_acked_ahead_runs: 1,
+            ..config(10, 5)
+        };
+        let mut rig = Rig::new(kind, Fs::new(), config);
+        for number in 2..5 {
+            rig.kind.publish(&mut rig.e, number).unwrap();
+        }
+        let held: Vec<_> = (0..5).map(|number| rig.take(number, 1)).collect();
+        // One after the other would be one run, but there is a gap between these two.
+        rig.settles(&held[1], AckOp::Ack);
+        rig.settles(&held[3], AckOp::Ack);
+        assert_confirmed(&rig, 1);
+        assert_eq!(rig.e.backpressure_snapshot().ack_ahead_shed, 1);
+        let again = rig.take(3, 1);
+        for token in [&held[0], &held[2], &again] {
+            rig.settles(token, AckOp::Ack);
+        }
+        assert_eq!(rig.position(), 4, "{}", rig.kind.name);
+        assert_confirmed(&rig, 4);
+    }
+}
+
+/// A group is idle if it has neither asked for messages nor confirmed any for a while. One that needs long for each
+/// message is not.
+#[test]
+fn a_group_is_in_use_while_it_confirms_messages() {
+    let clock = Arc::new(ManualClock::new());
+    let mut e = open_with_clock(config_with_idle_evict_ms(50), Arc::clone(&clock));
+    e.produce(&part_keyed(b"", b"x")).unwrap();
+    let group = GroupRef::of_stream("", GROUP);
+    let held = message(e.poll_group(&group, MemberId::default()).unwrap());
+    clock.advance_monotonic_nanos(60 * MS);
+    let settled = e.settle(&group, &held.token, AckOp::Ack, 0).unwrap();
+    assert_eq!(settled, Settled::Done);
+    for (wait, is_there) in [(0, true), (40, true), (20, false)] {
+        clock.advance_monotonic_nanos(wait * MS);
+        e.sweep_idle_groups(clock.now_monotonic_nanos());
+        assert_eq!(e.has_group(GROUP), is_there, "after {wait} ms more");
     }
 }

@@ -226,6 +226,29 @@ impl<F: Filesystem + Clone + 'static> Consumer<'_, F> {
     }
 }
 
+/// A group can be paused, whatever it reads. Then its consumers get nothing until it goes on.
+#[test]
+fn a_consumer_of_a_paused_group_gets_nothing() {
+    use ironbus_proto::message::{encode_pause_group, PauseGroupBody};
+    for kind in ["named", "shared", "partitioned", "priority"] {
+        let broker = Broker::new(kind, 1);
+        let mut consumer = broker.consumer();
+        for (pause_ms, messages) in [(1000, 0), (0, 1)] {
+            let mut body = Vec::new();
+            let (stream_id, group) = (b"orders", b"w");
+            let pause = PauseGroupBody {
+                stream_id,
+                group,
+                pause_ms,
+            };
+            encode_pause_group(&pause, &mut body).unwrap();
+            let reply = consumer.send(&frame(FrameType::PauseGroup, &body));
+            assert_eq!(one_response(&reply).0, FrameType::Ok, "{kind}");
+            assert_eq!(consumer.get(1).len(), messages, "{kind}");
+        }
+    }
+}
+
 /// Both ways to ask for messages give the same ones, from whatever the consumer reads.
 #[test]
 fn there_are_two_ways_to_get_the_messages() {

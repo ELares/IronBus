@@ -127,6 +127,11 @@ fn key(number: u64) -> [u8; 1] {
     [b'a' + u8::try_from(number * number % 5).unwrap()]
 }
 
+/// Which of two partitions the message goes to.
+fn partition_of(number: u64) -> u32 {
+    partition_for_key(&key(number), PartitionCount::new(2).unwrap()).get()
+}
+
 fn message<'a>(number: u64, key: &'a [u8], payload: &'a [u8]) -> Append<'a> {
     Append {
         timestamp_ms: number,
@@ -755,6 +760,43 @@ fn use_stream(engine: &mut Engine<InMemoryFs, ManualClock>) -> Vec<(&str, Option
     ]
 }
 
+/// Makes message `number` a dead letter: nobody confirms it, and it may only be delivered once. `parent` says what kind of
+/// stream it is.
+fn give_up(engine: &mut Engine<InMemoryFs, ManualClock>, parent: &str, number: u64) {
+    let now = 2 * number * VISIBILITY_NANOS;
+    for now in [now, now + VISIBILITY_NANOS] {
+        let polled = match parent {
+            "pstreams" => engine.poll_partition(STREAM, partition_of(number), GROUP, now),
+            "prstreams" => engine.poll_priority(STREAM, GROUP, now),
+            _ => engine.poll_in_stream(STREAM, GROUP, now),
+        };
+        polled.unwrap();
+    }
+}
+
+/// Nothing is wrong with a file that needs a key, so a broker without one does not go on without the file, but does not
+/// start.
+fn check_that_a_key_is_needed(
+    disk: &InMemoryFs,
+    config: &EngineConfig,
+    file: &<InMemoryFs as Filesystem>::File,
+) {
+    let mut header = [0; 64];
+    file.read_exact_at(&mut header, 0).unwrap();
+    let encrypted = SegmentHeader::decode(&header).unwrap();
+    let encrypted = encrypted.encode_encrypted(1, 7);
+    file.write_all_at(&encrypted, 0).unwrap();
+    let error = Engine::open(disk.clone(), ManualClock::new(), config.clone()).err();
+    let needs_key = matches!(
+        error,
+        Some(EngineError::Storage(
+            StorageError::EncryptedSegmentNoKey { .. }
+        ))
+    );
+    assert!(needs_key, "{error:?}");
+    file.write_all_at(&header, 0).unwrap();
+}
+
 /// Damage in the files of a named stream only concerns that stream. Whoever uses it is told why it is not there, and
 /// above all nobody creates an empty one in its place.
 #[test]
@@ -763,7 +805,9 @@ fn a_broker_starts_without_a_stream_that_is_damaged() {
         ("streams", ""),
         ("streams", "dlq"),
         ("pstreams", ""),
+        ("pstreams", "dlq"),
         ("prstreams", ""),
+        ("prstreams", "dlq"),
     ] {
         let disk = InMemoryFs::new();
         let mut config = config(StorageMode::PerStreamLogs);
@@ -785,37 +829,25 @@ fn a_broker_starts_without_a_stream_that_is_damaged() {
             produce(&mut engine, STREAM, number).unwrap();
             produce(&mut engine, "other", 100 + number).unwrap();
             if log == "dlq" {
-                // Nobody acks it, so instead of being delivered again it becomes a dead letter.
-                let now = 2 * number * VISIBILITY_NANOS;
-                for now in [now, now + VISIBILITY_NANOS] {
-                    engine.poll_in_stream(STREAM, GROUP, now).unwrap();
-                }
+                give_up(&mut engine, parent, number);
             }
         }
         drop(engine);
         let dir = disk.subdir(parent).unwrap();
         let dir = dir.subdir("6f7264657273").unwrap();
-        let log = if log.is_empty() {
-            dir.clone()
-        } else {
-            dir.subdir(log).unwrap()
+        // Message 4 will be damaged.
+        let part = match parent {
+            "pstreams" => dir.subdir(&format!("p-{:08x}", partition_of(4))).unwrap(),
+            "prstreams" => dir.subdir("p-00000000").unwrap(),
+            _ => dir.clone(),
         };
-        // Nothing is wrong with files that need a key, so the broker does not go on without them.
+        let log = if log.is_empty() {
+            part
+        } else {
+            part.subdir(log).unwrap()
+        };
         let (newest, _) = segments(&log).pop().unwrap();
-        let mut header = [0; 64];
-        newest.read_exact_at(&mut header, 0).unwrap();
-        let encrypted = SegmentHeader::decode(&header).unwrap();
-        let encrypted = encrypted.encode_encrypted(1, 7);
-        newest.write_all_at(&encrypted, 0).unwrap();
-        let error = Engine::open(disk.clone(), ManualClock::new(), config.clone()).err();
-        let needs_key = matches!(
-            error,
-            Some(EngineError::Storage(
-                StorageError::EncryptedSegmentNoKey { .. }
-            ))
-        );
-        assert!(needs_key, "{parent}: {error:?}");
-        newest.write_all_at(&header, 0).unwrap();
+        check_that_a_key_is_needed(&disk, &config, &newest);
 
         assert!(find(&log, &payload(4)).2, "{parent}: not finished");
         flip(&log, &payload(4), 3, 0);
@@ -825,6 +857,8 @@ fn a_broker_starts_without_a_stream_that_is_damaged() {
         let mut engine = Engine::open(disk.clone(), ManualClock::new(), config.clone()).unwrap();
         assert_eq!(engine.unavailable_streams(), 1, "{parent}");
         assert!(engine.stream_exists(STREAM));
+        // Nor does it keep any dead letters of the stream open, such as those of a partition without damage.
+        assert_eq!(engine.dlq_records(), 0, "{parent}");
         // It counts as one stream for the limit. That the limit is reached is not why it cannot be used.
         assert_eq!(engine.named_stream_count(), 1, "{parent}");
         engine.declare_stream("third").unwrap();

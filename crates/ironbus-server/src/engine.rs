@@ -30,11 +30,11 @@ use ironbus_core::compress::{
     compress_payload, Codec, CompressConfig, DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
 use ironbus_core::confirm::{ConfirmConfig, ConfirmRegistry, ConfirmStatus, ReadyConfirm};
-use ironbus_core::cursor::{AckCursor, BoundedAck};
+use ironbus_core::cursor::AckCursor;
 use ironbus_core::delivery::DeliveryConfig;
 use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
 use ironbus_core::keyshared::{KeyOrdering, KeyRouter, MemberId, RouteDecision};
-use ironbus_core::lease::{AckOutcome, LeaseConfig, LeaseTable, LeaseToken};
+use ironbus_core::lease::{LeaseConfig, LeaseTable, LeaseToken};
 use ironbus_core::partition::{PartitionCount, PartitionIndex};
 use ironbus_core::producer_seq::{
     decode_seq_snapshot, encode_seq_snapshot, ProducerSeqRegistry, SeqConfig, SeqDecision,
@@ -49,7 +49,7 @@ use ironbus_storage::checkpoint::{
     SlotCheckpoint, ATTEMPTS_PAYLOAD, BINDINGS_PAYLOAD, MAX_PAYLOAD, PRODUCER_SEQ_PAYLOAD,
 };
 use ironbus_storage::damage::DamagedRange;
-use ironbus_storage::dlq::{DeadLetterExchange, DeadLetterReason, DlqSink, DLQ_SUBDIR};
+use ironbus_storage::dlq::DeadLetterExchange;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::layout::{
     PARTITIONED_STREAMS_SUBDIR, PRIORITY_STREAMS_SUBDIR, SHARED_WAL_SUBDIR, STREAMS_SUBDIR,
@@ -71,11 +71,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 mod consumer;
+mod dead_letters;
+mod logs;
 mod poll;
+mod saving;
 mod tenant_limits;
 
 pub use consumer::{GroupRef, Hold, Settled, StreamPart};
-use poll::LogId;
+use dead_letters::DeadLetters;
+use logs::LogId;
 
 /// What the engine does with a message for which a stream has no room, because its log is at its size limit
 /// ([`LogConfig::max_total_bytes`]) or the disk is full: the overflow policy (#82). It counts for every kind of
@@ -3248,6 +3252,7 @@ fn recover_partitioned_streams<F, C>(
     subdir: &str,
     lease: LeaseConfig,
     opened_at: u64,
+    dead_letters: &mut DeadLetters<F, C>,
     unavailable: &mut UnavailableStreams,
 ) -> Result<PartitionedRecovery<F, C>, EngineError>
 where
@@ -3269,7 +3274,8 @@ where
         let Ok(id) = StreamId::named(&name) else {
             continue;
         };
-        let recovered = recover_partitions(&pfs.subdir(&dir)?, root_log, lease, opened_at);
+        let dir = pfs.subdir(&dir)?;
+        let recovered = recover_partitions(&id, &dir, root_log, lease, opened_at, dead_letters);
         if let Err(EngineError::Storage(StorageError::DiskFull(e))) = &recovered {
             tracing::error!(
                 stream = name,
@@ -3284,6 +3290,7 @@ where
         let Some(Some((stream, groups, partition_recoveries))) =
             without_damaged(&id, recovered, unavailable)?
         else {
+            dead_letters.close(&id);
             continue;
         };
         // The per-partition recovery summaries are COLLECTED (not discarded, #575/#1130) so `open`
@@ -3304,13 +3311,15 @@ type RecoveredPartitions<F, C> = (
     Vec<PartitionRecovery>,
 );
 
-/// Opens the stream in the directory `dir` with as many partitions as it has ([`partition_count_in`]), or
-/// returns `None` if it has none yet.
+/// Opens the stream `id` in the directory `dir` with as many partitions as it has ([`partition_count_in`]), and with the
+/// dead letters of each of them. Returns `None` if it has none yet.
 fn recover_partitions<F, C>(
+    id: &StreamId,
     dir: &F,
     root_log: &Log<F, C>,
     lease: LeaseConfig,
     opened_at: u64,
+    dead_letters: &mut DeadLetters<F, C>,
 ) -> Result<Option<RecoveredPartitions<F, C>>, EngineError>
 where
     F: Filesystem + Clone,
@@ -3324,6 +3333,9 @@ where
     let mut consumers = Vec::new();
     for i in 0..count.get() {
         if let Some(log) = stream.partition(PartitionIndex::new(i)) {
+            let (stream, part) = (id.clone(), Some(i));
+            let (dir, clock) = (log.filesystem(), root_log.clock_clone());
+            dead_letters.open_existing(&LogId { stream, part }, dir, &clock)?;
             let ns = recover_one_named_stream(log, lease, opened_at)?;
             if !ns.groups.is_empty() || !ns.group_last_checkpointed.is_empty() {
                 consumers.push((i, ns));
@@ -3550,11 +3562,13 @@ struct WorkGroup {
     /// Whether ANY consumer interaction has EVER been observed for this group (#424): a poll,
     /// ack, nack, term, progress, cumulative ack, or an explicit subscribe in this process, or
     /// any durable consumer state (a cursor or attempts checkpoint) found at open. Every group
-    /// except the boot-created default group starts `true`: a NAMED group comes to exist through
-    /// a consumer op, a durable-state resume, or a serve-time declaration (`set_broadcast_in` /
-    /// `set_key_ordering_in` create their groups before any consumer exists, and a DECLARED
-    /// group deliberately keeps the conservative pre-#424 pinning until its consumers arrive).
-    /// The boot-created default group (`""`) starts `false` when it carries NO durable state,
+    /// except the boot-created default group and one that a pause creates starts `true`: a NAMED
+    /// group comes to exist through a consumer op, a durable-state resume, or a serve-time
+    /// declaration (`set_broadcast_in` / `set_key_ordering_in` create their groups before any
+    /// consumer exists, and a DECLARED group deliberately keeps the conservative pre-#424 pinning
+    /// until its consumers arrive). A pause is not reading ([`Engine::pause_group_in_stream`]), so
+    /// it creates a group with `false`, and nothing about such a group is saved. The boot-created
+    /// default group (`""`) starts `false` when it carries NO durable state,
     /// because it exists structurally (it is the wire's unnamed group) whether or not anyone
     /// consumes through it. The retention protect floor ([`Engine::min_committed_offset`]) skips
     /// a group that is still untouched, so a deployment that only consumes through named groups
@@ -4382,39 +4396,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// or `None` if none has been dead-lettered. A gauge-style companion to the
     /// `dead_lettered` counter.
     last_dead_lettered: Option<Offset>,
-    /// The durable dead-letter SINKS (#63, fan-out #551): one slot per dead-letter TARGET, in
-    /// [`Engine::dead_letter_targets`] order (`dlq[i]` is the sink for `dead_letter_targets[i]`).
-    /// One slot rooted at the fixed `dlq/` when no exchange is configured (byte-identical to the
-    /// pre-#551 single sink), or one per exchange target. Each slot is opened LAZILY on the first
-    /// dead-letter (so a broker that never dead-letters never creates any sink subdirectory), or
-    /// eagerly by [`Engine::open`] when its subdirectory already exists, so every target's
-    /// per-group dead-lettered offset set (the idempotency key) is rebuilt before the first
-    /// poison redelivers.
-    dlq: Vec<Option<DlqSink<F, C>>>,
-    /// The resolved dead-letter TARGET subdirs (#551), fixed at open: the configured exchange's
-    /// ordered target list, or the single fixed [`DLQ_SUBDIR`] when no exchange is configured. A
-    /// dead message is appended+fsynced to EVERY target (in this order) BEFORE its source cursor
-    /// commits, each target guarded by its OWN exact-offset idempotency set — so a crash anywhere
-    /// mid-fan-out resumes exactly (never a lost copy, never a doubled one). Never empty.
-    dead_letter_targets: Vec<String>,
-    /// The [`LogConfig`] the DLQ sink's log is opened with: the same segment sizing as the main
-    /// log, but with NO total-byte cap (a poison record must never be shed, it is the durable
-    /// evidence of a dropped message).
-    dlq_config: LogConfig,
-    /// The per-NAMED-stream durable dead-letter SINKS (#681 follow-up, fan-out #551), the
-    /// per-stream twin of `dlq` above: each named stream's poison records route to sinks rooted in
-    /// THAT stream's OWN subdirectory — one slot per [`Engine::dead_letter_targets`] entry, at
-    /// `streams/<hex(name)>/<target>/` (the fixed `streams/<hex(name)>/dlq/` when no exchange is
-    /// configured) — co-located with, and recovered beside, its log. A configured exchange thus
-    /// applies to NAMED streams too (closing the #1110-review gap where a named stream always
-    /// hard-coded its `dlq/`), while per-stream isolation is preserved: targets are subdirs of the
-    /// stream's own tree, so two streams sharing a group name can never collide in one idempotency
-    /// set. Keyed by [`StreamId`]; the group is the key WITHIN a stream's per-target sink. Each slot
-    /// is opened LAZILY on that stream's first dead-letter (so a stream that never poisons never
-    /// creates a sink subdir), or EAGERLY by [`Engine::open`] when the subdir already exists, so the
-    /// idempotency set is rebuilt before the first poison redelivers after a crash. Empty for a
-    /// deployment that never dead-letters a named stream.
-    named_dlq: BTreeMap<StreamId, Vec<Option<DlqSink<F, C>>>>,
+    /// The dead letters of all streams.
+    dead_letters: DeadLetters<F, C>,
     /// The per-PARTITIONED-stream storage (#693, V2-M2-I11b): each entry is a
     /// [`PartitionedStream`] of `P > 1` independent, key-routed sub-logs rooted under
     /// `pstreams/<hex(name)>/` (the `PartitionedStream` #591 primitive, threaded through the engine).
@@ -4496,16 +4479,10 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// REJECTED fail-closed ([`EngineError::DelayTooLong`]) at the produce chokepoints, before the
     /// broker anchors the due-time to its own wall clock. `0` means unbounded.
     max_delay_ms: u64,
-    /// The configured dead-letter EXCHANGE (V2-M4, #551), or `None` for the default fixed `dlq/`
-    /// sink. When set, EVERY dead-letter (max-deliver, TTL-expired, rejected via `Term`) FANS OUT
-    /// to all its targets via the reason-carrying append; `None` keeps the existing fixed-DLQ path
-    /// byte-identical. The resolved target list lives in [`Engine::dead_letter_targets`]; this
-    /// `Option` remains the v1-vs-v2 record switch and the expired/rejected routing gate. See
-    /// [`EngineConfig::dead_letter_exchange`].
-    dead_letter_exchange: Option<DeadLetterExchange>,
     /// Whether a TTL-EXPIRED message is DEAD-LETTERED (to the configured exchange, with reason
-    /// [`DeadLetterReason::TtlExpired`]) rather than reclaimed by retention (V2-M4, #549/#551). Has
-    /// effect only when `dead_letter_exchange` is `Some`; with no exchange an expired message is
+    /// [`DeadLetterReason::TtlExpired`](ironbus_storage::dlq::DeadLetterReason)) rather than reclaimed
+    /// by retention (V2-M4, #549/#551). Has
+    /// effect only with a [`EngineConfig::dead_letter_exchange`]; with no exchange an expired message is
     /// always reclaimed by the reap (still bounded, never delivered, counted in `expired`). See
     /// [`EngineConfig::dead_letter_expired`].
     dead_letter_expired: bool,
@@ -5095,50 +5072,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // A consumer can only go on once its poison message is stored here.
             min_free_bytes: Some(0),
         };
-        // The dead-letter TARGET subdirs (#551): the configured dead-letter EXCHANGE's ordered
-        // target list, or the single default fixed `dlq/` (byte-identical to today) when none is
-        // configured. Fixed for the engine's life; `dlq[i]` below is the sink for target `i`.
-        let dead_letter_targets: Vec<String> = match &config.dead_letter_exchange {
-            Some(exchange) => exchange.targets().to_vec(),
-            None => vec![DLQ_SUBDIR.to_string()],
-        };
-        // Eagerly open (recovering its dead-lettered offset set) EACH dead-letter target sink whose
-        // subdirectory already exists from a prior run, so the idempotency key is present before the
-        // first poison redelivers after a crash — per TARGET, because a crash mid-fan-out leaves a
-        // strict prefix-by-order (in general: an arbitrary subset) of the targets durable, and each
-        // must recognize its own already-appended offsets independently. A fresh data directory has
-        // no sink subdirs yet, so every slot stays unopened (lazy) and the no-dead-letter path never
-        // creates them.
-        let dlq: Vec<Option<DlqSink<F, C>>> = dead_letter_targets
-            .iter()
-            .map(|subdir| {
-                if Self::dlq_dir_exists(&log, subdir) {
-                    Ok(Some(DlqSink::open_at(
-                        log.filesystem(),
-                        subdir,
-                        log.clock_clone(),
-                        dlq_config,
-                    )?))
-                } else {
-                    Ok(None)
-                }
-            })
-            .collect::<Result<_, EngineError>>()?;
-        // Eagerly open (recovering its per-group idempotency set) EACH named stream's own dead-letter
-        // sinks — one PER dead-letter target (#551) — whose `streams/<hex(name)>/<target>/` subdir
-        // already exists from a prior run (#681 follow-up), the per-stream twin of the default eager
-        // open above: a named-stream poison that was fsynced to a sink but whose (lagging) cursor
-        // commit was lost to a crash must be recognized as already-dead-lettered on its redelivery,
-        // so each target's exact-offset set is present before the first re-poison (and a crash
-        // MID-fan-out resumes with only the missing targets appended). Iterate EVERY recovered
-        // stream (not just those with a consumer cursor): a stream that dead-lettered but never
-        // checkpointed a cursor/attempts file is absent from `named_streams` yet still has a durable
-        // sink, and its record must be reopened so the depth metric and the idempotency set are
-        // correct. A stream that never dead-lettered has no sink subdirs and its slots stay unopened
-        // (lazy), so a no-poison deployment never materializes one.
-        // The sinks are in the stream's own `streams/<hex(name)>/` directory in both storage modes, also if
-        // its LOG is in the shared WAL (#597).
-        let mut named_dlq: BTreeMap<StreamId, Vec<Option<DlqSink<F, C>>>> = BTreeMap::new();
+        // The dead letters that there are already are opened now, those of a stream without any when the first one
+        // comes. They know which messages they have, so none is copied twice if its group gets it again.
+        let mut dead_letters = DeadLetters::new(config.dead_letter_exchange.as_ref(), dlq_config);
+        let clock = log.clock_clone();
+        dead_letters.open_existing(&LogId::root(), log.filesystem(), &clock)?;
+        // Those of a named stream are in its own directory in both storage modes, also if its log is in the shared
+        // WAL (#597). They are there even if no group of the stream has been saved yet.
         let named_ids: Vec<StreamId> = match &shared_known {
             Some(known) => known.iter().cloned().collect(),
             None => streams.stream_ids(),
@@ -5146,12 +5086,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         for id in named_ids {
             let dir = log.filesystem().subdir(STREAMS_SUBDIR)?;
             let dir = dir.subdir(&stream_subdir_name(id.name()))?;
-            let sinks = Self::open_named_dlq(&dir, &log, &dead_letter_targets, dlq_config);
-            if let Some(sinks) = without_damaged(&id, sinks, &mut unavailable)? {
-                if sinks.iter().any(Option::is_some) {
-                    named_dlq.insert(id, sinks);
-                }
-            } else if shared_known.is_none() {
+            let opened = dead_letters.open_existing(&LogId::of(id.clone()), &dir, &clock);
+            let opened = without_damaged(&id, opened, &mut unavailable)?;
+            if opened.is_none() && shared_known.is_none() {
                 streams.close(&id);
                 named_streams.remove(&id);
             }
@@ -5186,6 +5123,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 PARTITIONED_STREAMS_SUBDIR,
                 config.lease,
                 opened_at,
+                &mut dead_letters,
                 &mut unavailable,
             )?;
         // Recover each PRIORITY-LANE stream (#553) from its SEPARATE `prstreams/<hex(name)>/` subtree,
@@ -5200,6 +5138,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 PRIORITY_STREAMS_SUBDIR,
                 config.lease,
                 opened_at,
+                &mut dead_letters,
                 &mut unavailable,
             )?;
         let priority_streams = priority_partitioned.keys().cloned().collect();
@@ -5417,12 +5356,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 config.max_metric_streams,
             ),
             last_dead_lettered: None,
-            dlq,
-            dead_letter_targets,
-            dlq_config,
-            // The per-named-stream dead-letter sinks (#681 follow-up), eagerly opened above for every
-            // recovered stream whose `dlq/` subdir already exists; the rest open lazily on first poison.
-            named_dlq,
+            dead_letters,
             // The per-partitioned-stream storage + per-partition consumer state (#693), recovered above
             // from `pstreams/`, plus every priority-lane stream (#553) merged in from `prstreams/`.
             // Empty for a deployment that never declared `P > 1`.
@@ -5522,9 +5456,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // The max accepted per-message delivery delay (V2-M4, #555); `0` = unbounded. Enforced
             // at the produce chokepoints, where the `DLY1` request is broker-clock resolved.
             max_delay_ms: config.max_delay_ms,
-            // The configurable dead-letter exchange + the expired-routing flag (#551), inert by
-            // default (`None` keeps the fixed `dlq/` sink byte-identical).
-            dead_letter_exchange: config.dead_letter_exchange,
             dead_letter_expired: config.dead_letter_expired,
             consume_longpoll_ms: config.consume_longpoll_ms,
             // The `sendfile(2)` min-splice threshold (#1198): a spliceable run below this many bytes
@@ -5810,37 +5741,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.registry
                 .set_consumer_committed(name.as_bytes(), g.cursor.committed().get());
         }
-    }
-
-    /// Whether the dead-letter sink's `subdir` already exists, so a prior run dead-lettered at least
-    /// one message there. `subdir` is the configured dead-letter EXCHANGE target (#551), or the
-    /// default `dlq/`. Used by [`Engine::open`] to decide whether to eagerly open the sink (rebuilding
-    /// the idempotency offset set) versus deferring to the lazy open on the first dead-letter.
-    /// This is a non-creating probe ([`Filesystem::subdir_exists`]), so `Engine::open` on a fresh
-    /// data directory never materializes the sink subdirectory.
-    fn dlq_dir_exists(log: &Log<F, C>, subdir: &str) -> bool {
-        log.filesystem().subdir_exists(subdir).unwrap_or(false)
-    }
-
-    /// Opens the dead-letter sinks that a prior run has created in the directory `dir` of a named stream, one
-    /// slot for each of the `targets`.
-    fn open_named_dlq(
-        dir: &F,
-        root_log: &Log<F, C>,
-        targets: &[String],
-        config: LogConfig,
-    ) -> Result<Vec<Option<DlqSink<F, C>>>, EngineError> {
-        let mut sinks = Vec::new();
-        for subdir in targets {
-            let is_there = dir.subdir_exists(subdir).unwrap_or(false);
-            sinks.push(if is_there {
-                let clock = root_log.clock_clone();
-                Some(DlqSink::open_at(dir, subdir, clock, config)?)
-            } else {
-                None
-            });
-        }
-        Ok(sinks)
     }
 
     /// Whether the transactional half-message store's `txn/` subdirectory already exists, so a prior
@@ -6220,46 +6120,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(())
     }
 
-    /// Durably writes a NAMED group's attempt-count snapshot to its `attempts-<hex>.ckpt` (#358),
-    /// the companion to [`Engine::write_group_checkpoint`]. Like
-    /// [`Engine::checkpoint_default_attempts`] it persists the FULL attempt state (live leases
-    /// UNION carried, [`LeaseTable::all_attempt_counts`], #565/#547) so a snapshot written while
-    /// some recovered counts are still carried never regresses them. The file is reopened per
-    /// write so the crash-safe two-slot sequence continues correctly, exactly as the named cursor
-    /// checkpoint. Notes the flush on the lease table (#547).
-    ///
-    /// # Errors
-    /// Propagates a storage error from opening or writing the checkpoint file.
-    fn write_group_attempts(&mut self, group: &str) -> Result<(), EngineError> {
-        let pairs = match self.groups.get(group) {
-            // The EPHEMERAL writer gate (#771): an ephemeral group's per-message attempt counts are
-            // NEVER durable, on any cadence — including the #547 redelivery-driven trigger and the
-            // disconnect/shutdown flushes, which all funnel through here. `MaxDeliver` still holds
-            // in memory for the subscription's lifetime; only the durability is suppressed.
-            Some(g) if g.ephemeral => return Ok(()),
-            Some(g) => g.leases.all_attempt_counts(),
-            None => return Ok(()),
-        };
-        let payload = attempts_snapshot_payload(&pairs);
-        let name = group_attempts_name(group);
-        let file = {
-            let fs = self.log.filesystem();
-            if fs.exists(&name)? {
-                fs.open(&name)?
-            } else {
-                let f = fs.create_new(&name)?;
-                fs.sync_dir()?; // the new file's directory entry must be durable
-                f
-            }
-        };
-        let (mut cp, _) = AttemptsCheckpoint::open(file)?;
-        cp.write(&payload)?;
-        if let Some(g) = self.groups.get_mut(group) {
-            g.note_attempts_saved();
-        }
-        Ok(())
-    }
-
     /// Builds the CRC-protected idempotent-producer SEQUENCE snapshot payload (V2-M8), capped to a
     /// checkpoint slot. The high-waters come from the registry SORTED by `producer_id`; if the snapshot
     /// would overflow a slot (more active producers than fit), only the leading entries that fit are
@@ -6441,98 +6301,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(())
     }
 
-    /// Durably records a work-group's committed cursor (#60), so a later [`Engine::open`]
-    /// resumes that group from here. The default group writes `cursor.ckpt` (delegating to
-    /// [`Engine::checkpoint_cursor`]); a named group writes its own `cursor-<hex>.ckpt`. Like the
-    /// default, it is a lagging optimization: a crash redelivers a few already-processed
-    /// messages (at-least-once), never an offset that was not committed. The clean-disconnect
-    /// flush is the right caller.
-    ///
-    /// # Errors
-    /// Propagates a storage error from writing the checkpoint.
-    pub fn checkpoint_group(&mut self, group: &str) -> Result<(), EngineError> {
-        if group == DEFAULT_GROUP {
-            return self.checkpoint_cursor();
-        }
-        let Some(g) = self.groups.get(group) else {
-            return Ok(());
-        };
-        // EPHEMERAL (#771): no durable cursor or attempts, on any cadence. The low-level writers
-        // are gated too (belt-and-suspenders); returning here keeps the bookkeeping honest.
-        if g.ephemeral {
-            return Ok(());
-        }
-        let must_save = g.must_save;
-        let committed = g.cursor.committed().get();
-        let has_ahead = !g.cursor.ahead_ranges().is_empty();
-        let has_in_flight = g.leases.in_flight() > 0;
-        let last = self
-            .group_last_checkpointed
-            .get(group)
-            .copied()
-            .unwrap_or(0);
-        if committed > last || has_ahead || must_save {
-            self.write_group_checkpoint(group, committed)?;
-        }
-        // Persist this named group's durable attempt counts (#358) when the cursor advanced or any
-        // lease is in flight (a redelivery escalates a count without moving the cursor), exactly as
-        // the default group does, so MaxDeliver survives a restart in every group.
-        if committed > last || has_in_flight || must_save {
-            self.write_group_attempts(group)?;
-        }
-        Ok(())
-    }
-
-    /// Like [`Engine::maybe_checkpoint`] but for a named work-group (#60): checkpoints it if its
-    /// committed cursor advanced at least `checkpoint_interval` since its last checkpoint, so a
-    /// crash redelivers a bounded tail per group. Also flushes just the group's attempt snapshot
-    /// when the redelivery-driven trigger is due (#547), exactly as the default group does. The
-    /// default group delegates to [`Engine::maybe_checkpoint`].
-    ///
-    /// # Errors
-    /// Propagates a storage error from writing the checkpoint.
-    pub fn maybe_checkpoint_group(&mut self, group: &str) -> Result<bool, EngineError> {
-        if group == DEFAULT_GROUP {
-            return self.maybe_checkpoint();
-        }
-        let Some(g) = self.groups.get(group) else {
-            return Ok(false);
-        };
-        // EPHEMERAL (#771): no durable cursor or attempts, on any cadence — including the #547
-        // redelivery-driven attempts trigger this function owns. Honest `false`: nothing written.
-        if g.ephemeral {
-            return Ok(false);
-        }
-        let must_save = g.must_save;
-        let committed = g.cursor.committed().get();
-        let attempts_due = self.attempts_flush_due(&g.leases);
-        let last = self
-            .group_last_checkpointed
-            .get(group)
-            .copied()
-            .unwrap_or(0);
-        if must_save || committed.saturating_sub(last) >= self.checkpoint_interval.max(1) {
-            self.write_group_checkpoint(group, committed)?;
-            // Persist the named group's attempt counts on the same interval cadence (#358).
-            self.write_group_attempts(group)?;
-            Ok(true)
-        } else if attempts_due {
-            // The redelivery-driven attempts flush (#547): see `maybe_checkpoint`.
-            self.write_group_attempts(group)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// Forces a durable checkpoint of EVERY live work-group's committed cursor (the default group
-    /// and every named group), so a clean operator shutdown persists all cursors before exit and a
-    /// restart does not redeliver acked messages (refs #195). Each group is checkpointed via
-    /// [`Engine::checkpoint_group`], which is a no-op for a group whose watermark has not advanced
-    /// since its last checkpoint (and skips the in-memory-only named groups whose durable per-group
-    /// state is #60). Unlike [`Engine::maybe_checkpoint_group`] this is not interval-gated: it is the
-    /// final flush a SIGTERM/SIGINT handler triggers, where a few extra checkpoint writes are cheap
-    /// against the cost of redelivering already-acked messages.
+    /// Saves every group of every stream as [`Engine::save_group`] does, so that a clean stop of the broker makes no
+    /// group get a message again that it has confirmed (refs #195).
     ///
     /// It is also the graceful-shutdown flush point for the resilience COUNTERS (#98): the final
     /// counters snapshot is written here AFTER every cursor is flushed, so a restart after a clean
@@ -6558,45 +6328,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // head the checkpoints clamp against is already advanced.
         done(self.force_sync());
         let failures = self.housekeeping_failures.positions;
-        // Snapshot the names first so the checkpoint calls (which take `&mut self`) do not borrow
-        // the live `groups` map across the loop.
-        let names: Vec<String> = self.groups.keys().cloned().collect();
-        for name in names {
-            let saved = self.checkpoint_group(&name);
-            done(self.note_failure("", &name, saved));
-        }
-        // Flush every NAMED stream's per-group consumer cursor (#681), the per-stream twin of the
-        // default-stream loop above: a clean operator shutdown persists every named-stream consumer's
-        // committed position so a restart resumes it instead of redelivering the whole stream. Snapshot
-        // the (stream, group) pairs first so the `&mut self` checkpoint calls do not borrow
-        // `named_streams` across the loop. Each `checkpoint_named_group` is a no-op for a group whose
-        // watermark has not advanced (and carries no acked-ahead set) since its last checkpoint.
-        let mut stream_groups: Vec<(StreamId, String)> = Vec::new();
-        for (id, ns) in &self.named_streams {
-            for group in ns.groups.keys() {
-                stream_groups.push((id.clone(), group.clone()));
+        let mut groups = Vec::new();
+        for log in self.logs_with_groups() {
+            if let Some((in_memory, _)) = self.groups_of(&log) {
+                groups.extend(in_memory.keys().map(|name| (log.clone(), name.clone())));
             }
         }
-        for (id, group) in stream_groups {
-            let saved = self.checkpoint_named_group(&id, &group);
-            done(self.note_failure(id.name(), &group, saved));
-        }
-        // Flush every PARTITION's per-group consumer cursor (#693), the per-partition twin of the
-        // named-stream loop above: a clean shutdown persists each partition-addressed consumer's
-        // committed position (to `pstreams/<hex(name)>/p-<08x(i)>/cursor-<hex(group)>.ckpt`) so a restart
-        // resumes it instead of redelivering the partition. Snapshot the `(stream, partition, group)`
-        // triples first so the `&mut self` checkpoint calls do not borrow `partition_consumers` across
-        // the loop. A no-op for a deployment that never consumed a partitioned stream.
-        let mut partition_groups: Vec<(StreamId, u32, String)> = Vec::new();
-        for ((id, partition), ns) in &self.partition_consumers {
-            for group in ns.groups.keys() {
-                partition_groups.push((id.clone(), *partition, group.clone()));
-            }
-        }
-        for (id, partition, group) in partition_groups {
-            let partition = PartitionIndex::new(partition);
-            let saved = self.checkpoint_partition_group(&id, partition, &group);
-            done(self.note_failure(id.name(), &group, saved));
+        for (log, name) in groups {
+            let saved = self.save(&log, &name);
+            done(self.note_failure(log.stream.name(), &name, saved));
         }
         let unsaved = self.housekeeping_failures.positions - failures;
         if unsaved > 0 {
@@ -6615,269 +6355,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // counts (#98).
         done(self.checkpoint_counters());
         first_error.map_or(Ok(()), Err)
-    }
-
-    /// Writes a named work-group's cursor snapshot to its `cursor-<hex>.ckpt`, creating the file
-    /// (and syncing the directory) on first use. The checkpoint file is reopened per write so
-    /// the crash-safe two-slot sequence continues correctly.
-    fn write_group_checkpoint(&mut self, group: &str, committed: u64) -> Result<(), EngineError> {
-        let payload = match self.groups.get(group) {
-            // The EPHEMERAL writer gate (#771): an ephemeral group's cursor is NEVER durable, on
-            // any cadence — this funnel covers every caller (interval, disconnect flush, shutdown
-            // `checkpoint_all_groups`, and the #277 eviction step, which `is_evictable` already
-            // refuses for an ephemeral group). Skipping here also never touches
-            // `group_last_checkpointed`, so an ephemeral group never grows a ghost floor entry.
-            Some(g) if g.ephemeral => return Ok(()),
-            Some(g) => snapshot_payload(&g.cursor),
-            None => return Ok(()),
-        };
-        let name = group_checkpoint_name(group);
-        let file = {
-            let fs = self.log.filesystem();
-            if fs.exists(&name)? {
-                fs.open(&name)?
-            } else {
-                let f = fs.create_new(&name)?;
-                fs.sync_dir()?; // the new file's directory entry must be durable
-                f
-            }
-        };
-        let (mut cp, _) = Checkpoint::open(file)?;
-        cp.write(&payload)?;
-        self.group_last_checkpointed
-            .insert(group.to_string(), committed);
-        Ok(())
-    }
-
-    /// Writes a NAMED stream's work-group cursor snapshot to `streams/<hex(name)>/cursor-<hex(group)>.ckpt`
-    /// (#681), the per-stream twin of [`Engine::write_group_checkpoint`]. The checkpoint lives in the
-    /// STREAM's OWN subdirectory ([`Engine::named_stream_dir`]), so a named stream's consumer cursors are
-    /// co-located with its own log and recover beside it, mirroring the DLQ-subdir pattern. Same `AckCursor` snapshot payload and same dual-slot [`Checkpoint`] as the
-    /// default stream: no parallel format, only a different location. Creates the file (and syncs the
-    /// directory) on first use, and reopens it per write so the crash-safe two-slot sequence continues.
-    ///
-    /// A no-op (`Ok(())`) if the group is not in memory. The stream itself may be closed.
-    fn write_named_group_checkpoint(
-        &mut self,
-        id: &StreamId,
-        group: &str,
-        committed: u64,
-    ) -> Result<(), EngineError> {
-        // Snapshot the cursor payload from the per-stream consumer state (short immutable borrow).
-        let payload = match self.named_streams.get(id).and_then(|s| s.groups.get(group)) {
-            // The EPHEMERAL writer gate (#771), the named-stream twin: this funnel covers every
-            // caller — interval, disconnect flush, shutdown, AND the #565 stream LRU eviction
-            // (`evict_named_stream`), which flushes every group of the closing stream and must
-            // skip an ephemeral one (its position is deliberately connection-lifetime state).
-            Some(g) if g.ephemeral => return Ok(()),
-            Some(g) => snapshot_payload(&g.cursor),
-            None => return Ok(()),
-        };
-        let Some(dir) = self.named_stream_dir(id)? else {
-            return Ok(());
-        };
-        let file = open_or_create_checkpoint_file(&dir, &group_checkpoint_name(group))?;
-        let (mut cp, _) = Checkpoint::open(file)?;
-        cp.write(&payload)?;
-        if let Some(s) = self.named_streams.get_mut(id) {
-            s.group_last_checkpointed
-                .insert(group.to_string(), committed);
-        }
-        Ok(())
-    }
-
-    /// Durably writes a NAMED stream's work-group in-flight attempt-count snapshot to
-    /// `streams/<hex(name)>/attempts-<hex(group)>.ckpt` (#681 DLQ follow-up), the per-stream twin of
-    /// [`Engine::write_group_attempts`] and the companion to [`Engine::write_named_group_checkpoint`].
-    /// The file lives in the STREAM's OWN subdirectory ([`Engine::named_stream_dir`]), so a named-stream
-    /// consumer's poison-cap state is co-located with its own log and cursor and recovers beside them,
-    /// the `dlq/` subdir pattern generalized. Same [`AttemptsCheckpoint`] snapshot as
-    /// the default stream: no parallel format, only a different location. Like every attempt-snapshot
-    /// writer it persists the FULL attempt state (live leases UNION carried,
-    /// [`LeaseTable::all_attempt_counts`], #565/#547), so a write in ANY recovery state — including
-    /// the eviction of a recovered-but-never-re-polled stream, the original #565 clobber, and the
-    /// partially re-claimed state the periodic/disconnect writers can hit — never lowers a durable
-    /// count. Reopened per write so the crash-safe two-slot sequence continues correctly. Notes the
-    /// flush on the lease table (#547). A no-op for an absent stream/group.
-    ///
-    /// # Errors
-    /// Propagates a storage error from opening or writing the checkpoint file.
-    fn write_named_group_attempts(
-        &mut self,
-        id: &StreamId,
-        group: &str,
-    ) -> Result<(), EngineError> {
-        let pairs = match self.named_streams.get(id).and_then(|s| s.groups.get(group)) {
-            // The EPHEMERAL writer gate (#771), the named-stream attempts twin: covers the
-            // interval, disconnect, shutdown, #547 redelivery-driven, and #565 stream-eviction
-            // flushes, which all funnel through here (the only `write_named_group_attempt_pairs`
-            // caller besides this one is this same function).
-            Some(g) if g.ephemeral => return Ok(()),
-            Some(g) => g.leases.all_attempt_counts(),
-            None => return Ok(()),
-        };
-        self.write_named_group_attempt_pairs(id, group, &pairs)?;
-        if let Some(g) = self
-            .named_streams
-            .get_mut(id)
-            .and_then(|s| s.groups.get_mut(group))
-        {
-            g.note_attempts_saved();
-        }
-        Ok(())
-    }
-
-    /// Durably writes `pairs` as NAMED stream `id`'s work-group `group` attempt snapshot to
-    /// `streams/<hex(name)>/attempts-<hex(group)>.ckpt` — the shared file-write behind
-    /// [`write_named_group_attempts`](Self::write_named_group_attempts) (leases ∪ carried, every
-    /// cadence: periodic, disconnect, eviction, and the #547 redelivery-driven trigger). Reopened
-    /// per write so the crash-safe two-slot sequence continues. The stream itself may be closed.
-    ///
-    /// # Errors
-    /// Propagates a storage error from opening or writing the checkpoint file.
-    fn write_named_group_attempt_pairs(
-        &mut self,
-        id: &StreamId,
-        group: &str,
-        pairs: &[(u64, u32)],
-    ) -> Result<(), EngineError> {
-        let payload = attempts_snapshot_payload(pairs);
-        let Some(dir) = self.named_stream_dir(id)? else {
-            return Ok(());
-        };
-        let file = open_or_create_checkpoint_file(&dir, &group_attempts_name(group))?;
-        let (mut cp, _) = AttemptsCheckpoint::open(file)?;
-        cp.write(&payload)?;
-        Ok(())
-    }
-
-    /// Durably records a NAMED stream's work-group committed cursor (#681), the per-stream twin of
-    /// [`Engine::checkpoint_group`]: writes the cursor iff its watermark advanced since the last
-    /// checkpoint OR it carries an acked-ahead set (so an out-of-order ack that has not yet moved the
-    /// watermark is still made durable). Like the default, it is a lagging at-least-once optimization
-    /// — a crash redelivers only a bounded tail, never an acked offset. No per-stream attempt
-    /// checkpoint this slice (the #681 DLQ/MaxDeliver follow-up). A no-op for an absent stream/group.
-    ///
-    /// # Errors
-    /// Propagates a storage error from writing the checkpoint.
-    fn checkpoint_named_group(&mut self, id: &StreamId, group: &str) -> Result<(), EngineError> {
-        let Some(g) = self.named_streams.get(id).and_then(|s| s.groups.get(group)) else {
-            return Ok(());
-        };
-        // EPHEMERAL (#771): the named-stream twin of the `checkpoint_group` gate.
-        if g.ephemeral {
-            return Ok(());
-        }
-        let must_save = g.must_save;
-        let committed = g.cursor.committed().get();
-        let has_ahead = !g.cursor.ahead_ranges().is_empty();
-        let has_in_flight = g.leases.in_flight() > 0;
-        let last = self
-            .named_streams
-            .get(id)
-            .and_then(|s| s.group_last_checkpointed.get(group))
-            .copied()
-            .unwrap_or(0);
-        if committed > last || has_ahead || must_save {
-            self.write_named_group_checkpoint(id, group, committed)?;
-        }
-        // Persist this named-stream group's durable attempt counts (#681 DLQ follow-up) when the cursor
-        // advanced OR any lease is in flight — a redelivery escalates a poison's attempt count WITHOUT
-        // moving the cursor, so a retried poison must still record its rising count, exactly as the
-        // default stream's `checkpoint_group` does (#358). This is what makes the attempt-count-resume
-        // (a poison in flight resumes its attempt number after a restart) hold on the named path.
-        if committed > last || has_in_flight || must_save {
-            self.write_named_group_attempts(id, group)?;
-        }
-        Ok(())
-    }
-
-    /// Like [`Engine::maybe_checkpoint_group`] but for a NAMED stream's work-group (#681): checkpoints
-    /// it only if its committed cursor advanced at least `checkpoint_interval` since its last
-    /// checkpoint, so a hot named-stream consumer writes its cursor on a bounded cadence rather than
-    /// per ack. Also flushes just the group's attempt snapshot when the redelivery-driven trigger is
-    /// due (#547), exactly as the default stream does. A no-op for an absent stream/group.
-    ///
-    /// # Errors
-    /// Propagates a storage error from writing the checkpoint.
-    fn maybe_checkpoint_named_group(
-        &mut self,
-        id: &StreamId,
-        group: &str,
-    ) -> Result<bool, EngineError> {
-        let Some(g) = self.named_streams.get(id).and_then(|s| s.groups.get(group)) else {
-            return Ok(false);
-        };
-        // EPHEMERAL (#771): the named-stream twin of the `maybe_checkpoint_group` gate.
-        if g.ephemeral {
-            return Ok(false);
-        }
-        let must_save = g.must_save;
-        let committed = g.cursor.committed().get();
-        let attempts_due = self.attempts_flush_due(&g.leases);
-        let last = self
-            .named_streams
-            .get(id)
-            .and_then(|s| s.group_last_checkpointed.get(group))
-            .copied()
-            .unwrap_or(0);
-        if must_save || committed.saturating_sub(last) >= self.checkpoint_interval.max(1) {
-            self.write_named_group_checkpoint(id, group, committed)?;
-            // Persist the named-stream group's attempt counts on the same interval cadence (#681 DLQ
-            // follow-up), exactly as `maybe_checkpoint_group` does for the default stream (#358).
-            self.write_named_group_attempts(id, group)?;
-            Ok(true)
-        } else if attempts_due {
-            // The redelivery-driven attempts flush (#547): see `maybe_checkpoint`.
-            self.write_named_group_attempts(id, group)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// The STREAM-AWARE durable cursor flush (#681): routes the default stream (`""`) to
-    /// [`Engine::checkpoint_group`] BYTE-FOR-BYTE, and a NAMED stream to its per-stream
-    /// [`Engine::checkpoint_named_group`]. This is the entry point the server's connection-close flush
-    /// calls with the session's `(stream, group)`, so a named-stream consumer's committed position is
-    /// made durable on a clean disconnect exactly as the default stream's is. A malformed named-stream
-    /// name is a no-op (it can never have been a resident stream).
-    ///
-    /// # Errors
-    /// Propagates a storage error from writing the checkpoint.
-    pub fn checkpoint_in_stream(&mut self, stream: &str, group: &str) -> Result<(), EngineError> {
-        let saved = if stream.is_empty() {
-            self.checkpoint_group(group)
-        } else {
-            let id = StreamId::named(stream);
-            id.map_or(Ok(()), |id| self.checkpoint_named_group(&id, group))
-        };
-        self.note_failure(stream, group, saved)
-    }
-
-    /// The STREAM-AWARE interval-gated cursor flush (#681): routes the default stream (`""`) to
-    /// [`Engine::maybe_checkpoint_group`] BYTE-FOR-BYTE, and a NAMED stream to its per-stream
-    /// [`Engine::maybe_checkpoint_named_group`]. This is the entry point the server's per-pass
-    /// committed-progress checkpoint calls with the session's `(stream, group)`, so a hot named-stream
-    /// consumer persists its cursor on the same bounded cadence as the default stream. A malformed
-    /// named-stream name is a no-op.
-    ///
-    /// # Errors
-    /// Propagates a storage error from writing the checkpoint.
-    pub fn maybe_checkpoint_in_stream(
-        &mut self,
-        stream: &str,
-        group: &str,
-    ) -> Result<bool, EngineError> {
-        let saved = if stream.is_empty() {
-            self.maybe_checkpoint_group(group)
-        } else {
-            let id = StreamId::named(stream);
-            id.map_or(Ok(false), |id| {
-                self.maybe_checkpoint_named_group(&id, group)
-            })
-        };
-        self.note_failure(stream, group, saved)
     }
 
     /// Ensures a NAMED work-group is live in memory, RESUMING it from its durable `cursor-<hex>.ckpt`
@@ -6912,8 +6389,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // (`set_key_ordering_in`, `set_broadcast_in`) create an absent group fresh at offset 0
         // without resuming, which supersedes the ghost with a LOWER (more conservative) pin
         // until the declared group drains; the floor can move down there, never up.
-        self.group_last_checkpointed
-            .insert(group.to_string(), g.cursor.committed().get());
+        //
+        // A new group gets no entry, because nothing about it is on the disk. The entry would be a ghost once the group
+        // is evicted, and keep all messages for a group that has only been paused.
+        let committed = g.cursor.committed().get();
+        if committed > 0 {
+            self.group_last_checkpointed
+                .insert(group.to_string(), committed);
+        }
         self.groups.insert(group.to_string(), g);
         Ok(())
     }
@@ -7438,24 +6921,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     // ===================================================================================
-    // PARTITIONED-STREAM WIRING (#693, V2-M2-I11b): thread the `PartitionedStream` (#591) storage
-    // primitive through the engine. A stream declared with `P > 1` is backed by a `PartitionedStream`
-    // of `P` independent, key-routed sub-logs under `pstreams/<hex(name)>/`. A produce ROUTES BY KEY to
-    // `xxh3_64(key) % P` (#591's stable hash), so every record sharing a key lands in — and keeps its
-    // order within — one partition; a keyless produce spreads by the stream's round-robin selector. A
-    // partition-addressed consume drains ONE partition's sub-log on its OWN competing work-group + its
-    // OWN durable per-partition cursor (#681, checkpointed under the partition subdir), so `P`
-    // partitions consume `P`-way in parallel with fully isolated cursors.
+    // PARTITIONED STREAMS (#693). A stream that is declared with more than one partition has a log for each of them, under
+    // `pstreams/<hex(name)>/` (a `PartitionedStream`, #591). The key of a message says which one it goes to
+    // (`xxh3_64(key) % P`), so messages with the same key keep their order. Those without a key go to one partition after
+    // the other. A consumer names the partition that it reads. Its group has a position, delivery counts and dead letters
+    // in each partition, so the partitions can be worked on in parallel.
     //
-    // SCOPE (this PR = the CORE wiring): declare-P, produce-route-by-key (+ the stream's own
-    // `PartitionedStream::commit_tick` group-commit barrier + froze->WriterFrozen), per-partition
-    // retention, and partition-addressed competing consume with a durable per-partition cursor. The
-    // ASSIGNMENT is SIMPLE/STATIC — a consumer names ONE explicit partition. DEFERRED follow-ups (never
-    // removed from a single-log named stream): cooperative rebalance / dynamic partition->consumer
-    // assignment, a per-partition DLQ (#1110-style; a poison is committed-past + `Poll::Parked` here),
-    // per-partition subject filters / key-shared routing / Tier-S streaming, and per-partition metric
-    // labels. `P == 1` is NEVER a `PartitionedStream`: it is today's single-log named stream, byte-for-
-    // byte on the wire AND on disk.
+    // What there is not yet: consumers that share the partitions among themselves, subject filters, key-shared groups,
+    // streaming consumers, and metrics for each partition. A stream with one partition is a plain named stream.
     // ===================================================================================
 
     /// Declares a stream with `partition_count` partitions (#693): the engine-side of the additive
@@ -7722,19 +7195,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.first_needed(id, consumers, head)
     }
 
-    /// Acks a partition-addressed delivery (#693): commits partition `(stream, partition)`'s work-group
-    /// `group` cursor past `token.offset` (the per-partition twin of [`Engine::ack_in_stream`]). A stale
-    /// token (already acked or redelivered) is a [`AckResult::Fenced`] no-op, exactly as the default ack.
-    ///
-    /// The durable cursor checkpoint is INTERVAL-GATED (#545), exactly like the default stream's
-    /// [`Engine::maybe_checkpoint`] and a named stream's `maybe_checkpoint_named_group`: it writes
-    /// (and fsyncs) only after the partition cursor advanced at least `checkpoint_interval` offsets
-    /// since its last checkpoint, so a hot partition consumer's per-ack cost is O(1) in-memory (the
-    /// pre-#545 per-ack `Checkpoint::write` was a file reopen + `sync_all` per ack). The at-least-once
-    /// contract is unchanged: a crash redelivers at most ~`checkpoint_interval` already-acked messages
-    /// per partition group, and the clean-shutdown flush ([`Engine::checkpoint_all_groups`]) remains
-    /// the guaranteed barrier. The checkpoint write stays best-effort (a failure loses only a lagging
-    /// optimization).
+    /// Confirms a message that [`Engine::poll_partition`] has delivered (#693). A token that is not valid any more
+    /// changes nothing ([`AckResult::Fenced`]).
     #[must_use]
     pub fn ack_partition(
         &mut self,
@@ -7743,49 +7205,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         group: &str,
         token: &LeaseToken,
     ) -> AckResult {
-        let Ok(id) = StreamId::named(stream) else {
-            return AckResult::Fenced;
-        };
-        let key = (id.clone(), partition);
-        let now = self.log.now_monotonic();
-        // Read the acked-ahead range cap (#543) before the mutable consumer-state borrows.
-        let cap = self.max_acked_ahead_runs;
-        let Some(ns) = self.partition_consumers.get_mut(&key) else {
-            return AckResult::Fenced;
-        };
-        // The interval gate's floor (#545): this partition group's last durably-checkpointed
-        // committed offset. Read before the group borrow below.
-        let last = ns.group_last_checkpointed.get(group).copied().unwrap_or(0);
-        let Some(g) = ns.groups.get_mut(group) else {
-            return AckResult::Fenced;
-        };
-        g.last_activity = now;
-        g.touched = true;
-        let committed = match g.leases.ack(token) {
-            AckOutcome::Acked => {
-                // The acked-ahead range cap (#543), exactly as [`Engine::ack_in`]: a shed keeps
-                // the offset unacked in the cursor (its lease is already freed), so it redelivers
-                // later — a duplicate, never a loss — while the wire reply stays `Acked` and the
-                // commit bookkeeping (and any checkpoint) is skipped because nothing committed.
-                if g.cursor.ack_bounded(token.offset, cap) == BoundedAck::Shed {
-                    self.acked_ahead_shed = self.acked_ahead_shed.saturating_add(1);
-                    return AckResult::Acked;
-                }
-                self.counters.acks = self.counters.acks.saturating_add(1);
-                self.registry.record_group_consumed(group.as_bytes());
-                g.cursor.committed().get()
-            }
-            AckOutcome::Fenced => return AckResult::Fenced,
-        };
-        // Interval-gated durable checkpoint (#545): write only after `checkpoint_interval` newly
-        // committed offsets, so the ack hot path never pays a per-ack fsync. Best-effort: a write
-        // failure only loses a lagging optimization, never correctness.
-        if g.must_save || committed.saturating_sub(last) >= self.checkpoint_interval.max(1) {
-            let partition = PartitionIndex::new(partition);
-            let saved = self.checkpoint_partition_group(&id, partition, group);
-            let _ = self.note_failure(stream, group, saved);
-        }
-        AckResult::Acked
+        let part = StreamPart::Partition(partition);
+        self.confirm(
+            &GroupRef {
+                stream,
+                part,
+                name: group,
+            },
+            token,
+        )
     }
 
     /// The current committed offset of partition `(stream, partition)`'s work-group `group` (#693): the
@@ -7806,57 +7234,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .get(&(id, partition))
             .and_then(|ns| ns.groups.get(group))
             .map_or(Offset::ZERO, |g| g.cursor.committed())
-    }
-
-    /// Durably writes partition `(id, idx)`'s work-group cursor snapshot to
-    /// `pstreams/<hex(name)>/p-<08x(idx)>/cursor-<hex(group)>.ckpt` (#693), the per-partition twin of
-    /// [`Engine::write_named_group_checkpoint`]: the checkpoint lives in the PARTITION's own subdir
-    /// (resolved via that partition's sub-log filesystem), so a partition-addressed consumer's cursor is
-    /// co-located with — and recovers beside — its own records. Same `AckCursor` snapshot payload and
-    /// dual-slot [`Checkpoint`] as every other cursor; only the location differs. A no-op for an absent
-    /// stream/partition/group.
-    ///
-    /// # Errors
-    /// Propagates a storage error from opening or writing the checkpoint file.
-    fn checkpoint_partition_group(
-        &mut self,
-        id: &StreamId,
-        idx: PartitionIndex,
-        group: &str,
-    ) -> Result<(), EngineError> {
-        let key = (id.clone(), idx.get());
-        let (payload, committed) = match self
-            .partition_consumers
-            .get(&key)
-            .and_then(|s| s.groups.get(group))
-        {
-            Some(g) => (snapshot_payload(&g.cursor), g.cursor.committed().get()),
-            None => return Ok(()),
-        };
-        let name = group_checkpoint_name(group);
-        let file = {
-            let Some(log) = self.partitioned.get(id).and_then(|ps| ps.partition(idx)) else {
-                return Ok(());
-            };
-            let fs = log.filesystem();
-            if fs.exists(&name)? {
-                fs.open(&name)?
-            } else {
-                let f = fs.create_new(&name)?;
-                fs.sync_dir()?; // the new file's directory entry must be durable
-                f
-            }
-        };
-        let (mut cp, _) = Checkpoint::open(file)?;
-        cp.write(&payload)?;
-        if let Some(s) = self.partition_consumers.get_mut(&key) {
-            s.group_last_checkpointed
-                .insert(group.to_string(), committed);
-            if let Some(g) = s.groups.get_mut(group) {
-                g.must_save = false;
-            }
-        }
-        Ok(())
     }
 
     // ===================================================================================
@@ -8037,26 +7414,22 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok((idx, offset))
     }
 
-    /// Acks a priority-stream delivery (#553): decomposes the COMPOSITE offset the consumer echoed back
-    /// into `(lane, lane offset)` and commits that lane's work-group cursor past it, reusing
-    /// [`Engine::ack_partition`] verbatim (a priority lane IS a partition sub-log). A stale token
-    /// (already acked or redelivered) is a [`AckResult::Fenced`] no-op, and the durable per-lane cursor
-    /// checkpoint is interval-gated exactly as the partition ack. `stream` must be a priority stream (a
-    /// composite offset on any other stream fences).
+    /// Confirms a message that [`Engine::poll_priority`] has delivered (#553). Its offset says which priority level it
+    /// has. A token that is not valid any more changes nothing ([`AckResult::Fenced`]), nor does one for a stream
+    /// without priority levels.
     #[must_use]
     pub fn ack_priority(&mut self, stream: &str, group: &str, token: &LeaseToken) -> AckResult {
         if !self.is_priority_stream(stream) {
             return AckResult::Fenced;
         }
-        let (lane, raw) = decompose_priority_offset(token.offset.get());
-        self.ack_partition(
-            stream,
-            lane,
-            group,
-            &LeaseToken {
-                offset: raw,
-                generation: token.generation,
+        let part = StreamPart::Levels;
+        self.confirm(
+            &GroupRef {
+                stream,
+                part,
+                name: group,
             },
+            token,
         )
     }
 
@@ -8964,117 +8337,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         stream.group(group, self.max_groups, self.lease_config, now)
     }
 
-    /// Lazily opens (recovering its per-group dead-lettered offset set) a NAMED stream's own durable
-    /// DLQ sink for dead-letter target `slot` on first use, returning a mutable borrow (#681 DLQ
-    /// follow-up, target-generalized by #551). The sink is rooted at that stream's
-    /// `streams/<hex(name)>/<target>/` subdir (its log's own filesystem) — `streams/<hex(name)>/dlq/`
-    /// when no exchange is configured — so a named stream's dead-letters are ISOLATED per stream and
-    /// co-located with its log: the per-stream twin of [`Engine::dlq_sink_slot`]. Created on the
-    /// stream's first dead-letter (so a stream that never poisons never creates a sink subdir), or
-    /// eagerly by [`Engine::open`] when the subdir already exists. Opening rebuilds the exact
-    /// dead-lettered offset set from the durable records, so the idempotency key is present before
-    /// the first (re-)append regardless of whether the eager open ran.
-    ///
-    /// # Errors
-    /// Propagates a storage error from opening the sink, or a missing-stream surface (unreachable: the
-    /// poll path read a record off this stream's log immediately before capturing the poison).
-    fn named_dlq_slot(
-        &mut self,
-        id: &StreamId,
-        slot: usize,
-    ) -> Result<&mut DlqSink<F, C>, EngineError> {
-        // At-rest encryption FAIL-CLOSED (#780 phase 3): the per-stream twin of the guard in
-        // [`Engine::dlq_sink_slot`] — a named stream's DLQ sink is likewise a plaintext-scanned `Log`,
-        // so refuse to dead-letter under encryption rather than leak the confidential body in plaintext.
-        if self.log.is_at_rest_encrypted() {
-            return Err(EngineError::EncryptedDeadLetterUnsupported);
-        }
-        if slot >= self.dead_letter_targets.len() {
-            // Unreachable: every caller iterates 0..dead_letter_targets.len(). Surface loudly
-            // rather than panic if the invariant ever breaks.
-            return Err(EngineError::MissingRecord { offset: 0 });
-        }
-        if !self.named_dlq.contains_key(id) {
-            let slots: Vec<Option<DlqSink<F, C>>> =
-                (0..self.dead_letter_targets.len()).map(|_| None).collect();
-            self.named_dlq.insert(id.clone(), slots);
-        }
-        let open = self
-            .named_dlq
-            .get(id)
-            .is_some_and(|slots| slots.get(slot).is_some_and(Option::is_some));
-        if !open {
-            // Each target sink roots at the stream's own `streams/<hex(name)>/<target>/` in BOTH
-            // modes (#1110 layout, target-generalized by #551): the same on-disk location and format.
-            let Some(dir) = self.named_stream_dir(id)? else {
-                // Unreachable: the poll captured the poison from a record just read off this stream.
-                return Err(EngineError::MissingRecord { offset: 0 });
-            };
-            let target = &self.dead_letter_targets[slot];
-            let sink = DlqSink::open_at(&dir, target, self.log.clock_clone(), self.dlq_config)?;
-            if let Some(slots) = self.named_dlq.get_mut(id) {
-                slots[slot] = Some(sink);
-            }
-        }
-        // Just-inserted above when absent, so this is always Some.
-        self.named_dlq
-            .get_mut(id)
-            .and_then(|slots| slots.get_mut(slot))
-            .and_then(Option::as_mut)
-            .ok_or(EngineError::MissingRecord { offset: 0 })
-    }
-
     /// Acks `token` in work-group `group` of the stream named `stream` (#676): the default stream
     /// routes to today's [`Engine::ack_in`] BYTE-FOR-BYTE; a NAMED stream commits in its OWN
     /// per-stream group cursor and frees its lease slot, independent of every other stream and of the
     /// default stream. An ack on an unknown stream or group is a fence, never a new allocation.
     pub fn ack_in_stream(&mut self, stream: &str, group: &str, token: &LeaseToken) -> AckResult {
-        if stream.is_empty() {
-            return self.ack_in(group, token);
-        }
-        let Ok(id) = StreamId::named(stream) else {
-            return AckResult::Fenced;
-        };
-        // An ack IS an access: keep an actively-acked OPEN stream hot in the hot-set LRU (#565). A closed one stays
-        // closed, because the ack does not need its log. Its groups are in memory as long as one has a lease.
-        if self.streams.is_open(&id) {
-            self.streams.touch(&id);
-        }
-        let now = self.log.now_monotonic();
-        // Read the acked-ahead range cap (#543) before the mutable stream/group borrows.
-        let cap = self.max_acked_ahead_runs;
-        let Some(named) = self.named_streams.get_mut(&id) else {
-            return AckResult::Fenced;
-        };
-        let Some(g) = named.groups.get_mut(group) else {
-            return AckResult::Fenced;
-        };
-        g.last_activity = now;
-        g.touched = true;
-        match g.leases.ack(token) {
-            AckOutcome::Acked => {
-                // The acked-ahead range cap (#543), exactly as [`Engine::ack_in`]: a shed keeps
-                // the offset unacked in the cursor (its lease is already freed), so it redelivers
-                // later — a duplicate, never a loss — while the wire reply stays `Acked` and the
-                // commit bookkeeping below is skipped because nothing committed.
-                if g.cursor.ack_bounded(token.offset, cap) == BoundedAck::Shed {
-                    self.acked_ahead_shed = self.acked_ahead_shed.saturating_add(1);
-                    return AckResult::Acked;
-                }
-                // key_shared (#64 follow-up): the key this offset held is now free, so its next record
-                // may route. A no-op for a plain competing named group (no router). A nack does NOT
-                // clear it (the same offset redelivers), so the key stays busy and per-key order holds.
-                if let Some(r) = g.router.as_mut() {
-                    r.clear_offset(token.offset);
-                }
-                self.counters.acks += 1;
-                // Per-stream metric parity (#600): this NAMED stream's own acked count (the default
-                // stream returned early above, so this only ever records a named stream).
-                self.registry.record_stream_acked(id.name().as_bytes());
-                AckResult::Acked
-            }
-            AckOutcome::Fenced => AckResult::Fenced,
-        }
+        self.confirm(&GroupRef::of_stream(stream, group), token)
     }
 
     /// The committed offset of work-group `group` in the stream named `stream` (#676): the default
@@ -9295,7 +8563,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.streams.touch(id);
         // At once, as at the start: others get the offsets of the lost messages with the next request.
         for group in wrong {
-            let saved = self.checkpoint_named_group(id, &group);
+            let saved = self.save(&LogId::of(id.clone()), &group);
             let _ = self.note_failure(id.name(), &group, saved);
         }
         // #566 composes with the #565 hot-set LRU: a KNOWN stream reopened after eviction may hold
@@ -9470,15 +8738,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.reap_named_for_retention(id);
         // 2) The checkpoints. If they cannot be written, for example because the disk is full, the groups stay in
         //    memory and nothing is lost. The request that needs the room is about another stream, and must not fail.
-        let positions: Vec<(String, u64)> = self.named_streams.get(id).map_or_else(Vec::new, |s| {
-            let positions = s.groups.iter();
-            let positions = positions.map(|(name, g)| (name.clone(), g.cursor.committed().get()));
-            positions.collect()
-        });
+        let log = LogId::of(id.clone());
+        let groups = self.groups_of(&log);
+        let groups: Vec<String> =
+            groups.map_or_else(Vec::new, |(groups, _)| groups.keys().cloned().collect());
         let mut is_saved = true;
-        for (group, committed) in &positions {
-            let written = self.write_named_group_checkpoint(id, group, *committed);
-            let written = written.and_then(|()| self.write_named_group_attempts(id, group));
+        for group in &groups {
+            let written = self.write_position(&log, group);
+            let written = written.and_then(|()| self.write_counts(&log, group));
             is_saved &= self.note_failure(id.name(), group, written).is_ok();
         }
         // 3) What the disk holds can go.
@@ -9486,7 +8753,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if is_saved && stream.is_some_and(NamedStream::is_all_in_checkpoints) {
             self.named_streams.remove(id);
         }
-        self.named_dlq.remove(id);
+        self.dead_letters.close(id);
         // 4) Close the log (release fd + buffers); the on-disk subtree is untouched, so a reopen recovers.
         self.streams.close(id);
         Ok(())
@@ -11190,11 +10457,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// The per-NAMED-stream retention protect floor (#566): the minimum committed offset across every
     /// TOUCHED work-group of stream `id`, the per-stream twin of [`Engine::min_committed_offset`]. A
-    /// live touched group sitting at offset 0 keeps the floor at 0 (reaping nothing) — exactly the
-    /// consumer-safe pin the default stream applies to a real slow consumer. Every named group is
-    /// touched by construction (a lazily-created group is a consumer op; a durable-resumed group
-    /// carried state), so unlike the default there is no untouched structural group to skip; the
-    /// `touched` filter is kept for parity and is a no-op here. A GHOST `group_last_checkpointed`
+    /// live touched group sitting at offset 0 keeps the floor at 0 (reaping nothing), exactly the
+    /// consumer-safe pin the default stream applies to a real slow consumer. A group that has only
+    /// been paused so far is not touched and pins nothing. A GHOST `group_last_checkpointed`
     /// entry whose group is NOT currently live ALSO pins (an idle-checkpointed group's durable
     /// position), so retention never deletes data a checkpointed-but-not-live group still needs.
     ///
@@ -11347,35 +10612,26 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// # Errors
     /// Propagates a storage error from writing the group's checkpoint.
     fn evict_group(&mut self, group: &str, ghost: GhostPolicy) -> Result<(), EngineError> {
-        let (committed, must_save) = match self.groups.get(group) {
-            Some(g) => (g.cursor.committed().get(), g.must_save),
-            None => return Ok(()),
+        let Some(must_save) = self.groups.get(group).map(|g| g.must_save) else {
+            return Ok(());
         };
-        // Persist the cursor at the head BEFORE removing the group. `write_group_checkpoint` is
-        // unconditional (unlike the interval/has-advanced gate of `checkpoint_group`), so the
-        // checkpoint is durably at the head even if no interval checkpoint had fired since the group
-        // caught up. Only after this succeeds do we drop the in-memory state. The
-        // `write_group_checkpoint` call also refreshes `group_last_checkpointed`, so a kept ghost
-        // pins at exactly the eviction-point head.
-        self.write_group_checkpoint(group, committed)?;
+        // Persist the cursor at the head BEFORE removing the group. `write_position` is unconditional (unlike
+        // `save`), so the checkpoint is durably at the head even if no interval checkpoint had fired since the group
+        // caught up. Only after this succeeds do we drop the in-memory state. The call also refreshes
+        // `group_last_checkpointed`, so a kept ghost pins at exactly the eviction-point head. A group that has only
+        // been paused leaves neither a file nor a ghost.
+        let log = LogId::root();
+        self.write_position(&log, group)?;
         // The saved delivery counts are of messages before that position and do no harm, unless they could not be
         // corrected at the start.
         if must_save {
-            self.write_group_attempts(group)?;
+            self.write_counts(&log, group)?;
         }
         self.groups.remove(group);
         if ghost == GhostPolicy::Release {
             self.group_last_checkpointed.remove(group);
         }
-        // Free the evicted group's DLQ dedup entry in EVERY target sink (#905). Only slots that are
-        // ALREADY open — never force one open here, so a broker that never dead-lettered still never
-        // creates a sink subdir. The evicted group's cursor is gone, so nothing re-poisons under it
-        // in-process; a reopen rebuilds any still-durable entries from the DLQ records regardless.
-        // Without this, the per-group key (an empty-after-pruning `BTreeSet` plus the group-name
-        // `String`) leaks once per evicted group that ever dead-lettered, reclaimed only on reopen.
-        for sink in self.dlq.iter_mut().flatten() {
-            sink.forget_group(group);
-        }
+        self.dead_letters.forget_group(&log, group);
         Ok(())
     }
 
@@ -11487,110 +10743,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// storage error from reading the record.
     pub fn poll(&mut self, now: u64) -> Result<Poll, EngineError> {
         self.poll_in(DEFAULT_GROUP, now)
-    }
-
-    /// Crash-atomically appends the forensic dead-letter copy of `record` to EVERY dead-letter
-    /// target (#551 fan-out), in the fixed [`Engine::dead_letter_targets`] order, fsyncing each
-    /// append. The caller commits the source cursor past the record ONLY after this returns `Ok`: the
-    /// commit-past is strictly LAST, which is the whole crash-safety design:
-    ///
-    /// - A crash (or storage error) anywhere MID-fan-out leaves some targets durable and some not,
-    ///   with the source cursor uncommitted, so the message REDELIVERS and re-dead-letters. On that
-    ///   resume, each target's OWN exact-offset `(group, source_offset)` idempotency set (#800,
-    ///   rebuilt from the target's durable records at open) makes the already-appended targets a
-    ///   no-op and appends ONLY the missing ones — so across any number of crashes every target ends
-    ///   with EXACTLY ONE copy: never lost (the commit-past waited for all), never doubled (the
-    ///   per-target exact set). The fixed order is for determinism; correctness never depends on it.
-    /// - A storage error propagates WITHOUT committing the source, so the move simply has not
-    ///   happened yet and the message redelivers — never lost and never half-moved.
-    ///
-    /// The record version is the exchange switch: a configured exchange writes the reason-carrying
-    /// v2 record to every target; no exchange writes the reason-less v1 to the single fixed `dlq/`,
-    /// byte-identical to the pre-#551 broker.
-    ///
-    /// Each stream has targets of its own. The default stream has the id [`StreamId::default_stream`].
-    fn fan_out_dead_letter(
-        &mut self,
-        id: &StreamId,
-        group: &str,
-        attempt: u32,
-        record: &OwnedRecord,
-        reason: DeadLetterReason,
-    ) -> Result<(), EngineError> {
-        let versioned = self.dead_letter_exchange.is_some();
-        for slot in 0..self.dead_letter_targets.len() {
-            let sink = if id.is_default() {
-                self.dlq_sink_slot(slot)?
-            } else {
-                self.named_dlq_slot(id, slot)?
-            };
-            // Idempotency per target: if this EXACT (group, source offset) is already durably in
-            // THIS target, do NOT append a second copy (#800). This is the path a redelivered-then-
-            // re-poisoned message takes after a crash between an append and the cursor commit — the
-            // targets appended before the crash skip, the rest append. A different (e.g. lower)
-            // offset is appended, never suppressed by a higher one.
-            if sink.already_dead_lettered(group, record) {
-                continue;
-            }
-            let bytes_before = sink.log().durable_record_bytes();
-            if versioned {
-                sink.append_dead_letter(group, record, attempt, reason)?;
-            } else {
-                sink.append_poison(group, record, attempt)?;
-            }
-            let bytes = sink.log().durable_record_bytes();
-            self.count_side_bytes(id, bytes.saturating_sub(bytes_before));
-        }
-        Ok(())
-    }
-
-    /// Forgets which messages below `committed` are among the dead letters of `group` (#800). It cannot get them again,
-    /// so only those that it is working on have to be remembered.
-    fn prune_dead_letters(&mut self, id: &StreamId, group: &str, committed: u64) {
-        let sinks = if id.is_default() {
-            Some(&mut self.dlq)
-        } else {
-            self.named_dlq.get_mut(id)
-        };
-        for sink in sinks.into_iter().flatten().flatten() {
-            sink.prune_below(group, committed);
-        }
-    }
-
-    /// Lazily opens (recovering its per-group dead-lettered offset set) the durable DLQ sink for
-    /// dead-letter target `slot` on first use, returning a mutable borrow. A sink is created on the
-    /// first dead-letter, so a broker that never dead-letters never creates any sink subdirectory
-    /// (the no-poison path never touches them). After a restart that already has a target's
-    /// directory, [`Engine::open`] eagerly opens that slot so the dead-lettered offset set is
-    /// present before the first poison redelivers.
-    fn dlq_sink_slot(&mut self, slot: usize) -> Result<&mut DlqSink<F, C>, EngineError> {
-        // At-rest encryption FAIL-CLOSED (#780 phase 3): the DLQ sink is a separate on-disk `Log` whose
-        // recovery rebuild reads with the PLAINTEXT scanner, so it is not yet threaded through the
-        // at-rest crypto seam. Refuse to dead-letter under encryption rather than write the confidential
-        // record body to the DLQ in plaintext — the whole point of at-rest encryption. Reached only from
-        // the poison/expiry fan-out, so a broker that never dead-letters never trips it; encrypting the
-        // DLQ end-to-end is a phase-4 follow-up.
-        if self.log.is_at_rest_encrypted() {
-            return Err(EngineError::EncryptedDeadLetterUnsupported);
-        }
-        if self.dlq.get(slot).is_none() {
-            // Unreachable: every caller iterates 0..dead_letter_targets.len() and `dlq` is sized
-            // to it at open. Surface loudly rather than panic if the invariant ever breaks.
-            return Err(EngineError::MissingRecord { offset: 0 });
-        }
-        if self.dlq[slot].is_none() {
-            let sink = DlqSink::open_at(
-                self.log.filesystem(),
-                &self.dead_letter_targets[slot],
-                self.log.clock_clone(),
-                self.dlq_config,
-            )?;
-            self.dlq[slot] = Some(sink);
-        }
-        // Just-assigned above when None, so this is always Some.
-        self.dlq[slot]
-            .as_mut()
-            .ok_or(EngineError::MissingRecord { offset: 0 })
     }
 
     /// Like [`Engine::poll`] but reads the current monotonic time from the engine's own
@@ -11834,7 +10986,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         g.subscribers.remove(&member);
         // #771: if this was an EPHEMERAL subscription and `member` was its last holder, reap the group in full.
         if g.ephemeral && g.subscribers.is_empty() {
-            self.reap_ephemeral_group(group);
+            self.drop_ephemeral_group(&LogId::root(), group);
         }
     }
 
@@ -11845,7 +10997,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// removal is written generically so a future registered durable named subscribe composes. An
     /// empty `stream` routes to the default stream's [`Engine::unsubscribe_in`]. Idempotent and a
     /// no-op for an unknown stream/group/member. If `member` was the LAST holder of an ephemeral
-    /// subscription, the group is REAPED in full ([`Engine::reap_ephemeral_group_named`]), also if the stream is
+    /// subscription, the group is REAPED in full ([`Engine::drop_ephemeral_group`]), also if the stream is
     /// closed at the moment (#565).
     pub fn unsubscribe_in_stream(&mut self, stream: &str, group: &str, member: MemberId) {
         if stream.is_empty() {
@@ -11854,14 +11006,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Ok(id) = StreamId::named(stream) else {
             return;
         };
-        let (stream, part) = (id, None);
-        let log = LogId { stream, part };
+        let log = LogId::of(id);
         let Some(g) = self.group_at_mut(&log, group) else {
             return;
         };
         g.subscribers.remove(&member);
         if g.ephemeral && g.subscribers.is_empty() {
-            self.reap_ephemeral_group_named(&log.stream, group);
+            self.drop_ephemeral_group(&log, group);
         }
     }
 
@@ -11896,7 +11047,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// checkpoint writer ever fires for it. The ephemeral contract this establishes:
     ///
     /// - NO durable artifacts, ever: every cursor/attempts checkpoint writer is suppressed for the
-    ///   group ([`Engine::write_group_checkpoint`] and company), so the data directory's file set
+    ///   group ([`Engine::write_position`] and company), so the data directory's file set
     ///   is untouched by the group's whole lifecycle.
     /// - REAPED on last departure: when the last subscribed member unsubscribes, switches away, or
     ///   disconnects, [`Engine::unsubscribe_in`] removes the in-memory state, releases the
@@ -11949,15 +11100,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             });
         }
         // Fail-closed durable-state probe: any on-disk checkpoint under the name is a conflict.
-        {
-            let fs = self.log.filesystem();
-            if fs.exists(&group_checkpoint_name(group))?
-                || fs.exists(&group_attempts_name(group))?
-            {
-                return Err(EngineError::EphemeralGroupConflict {
-                    group: group.to_string(),
-                });
-            }
+        if self.is_saved(&LogId::root(), group)? {
+            return Err(EngineError::EphemeralGroupConflict {
+                group: group.to_string(),
+            });
         }
         // Sweep idle groups first so a reclaimable durable slot frees for this subscribe, exactly
         // as the poll-side creation gate does (#277), then enforce the cap (#240): an ephemeral
@@ -11980,11 +11126,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Binds `member` to NAMED stream `stream`'s work-group `group` as an EPHEMERAL subscription
     /// (#771), the per-stream twin of [`Engine::subscribe_ephemeral_in`] (see there for the full
     /// contract). The stream must already exist (a consume never creates a stream); it is made
-    /// resident first, so its durable groups are loaded and the conflict checks see them. Works in
-    /// BOTH storage modes: per-stream logs and the shared WAL (#597) — the durable-state probe and
-    /// the reap resolve the same mode-aware filesystem the checkpoint writers use. An empty
-    /// `stream` routes to the default stream. The cap is the PER-STREAM `max_groups` budget,
-    /// matching the poll-side creation gate (#676).
+    /// resident first, so its durable groups are loaded and the conflict check sees them. Works in
+    /// BOTH storage modes: per-stream logs and the shared WAL (#597). An empty `stream` routes to the
+    /// default stream. The cap is the PER-STREAM `max_groups` budget, matching the poll-side creation
+    /// gate (#676).
     ///
     /// # Errors
     /// As [`Engine::subscribe_ephemeral_in`], plus [`EngineError::UnknownStream`] /
@@ -12021,99 +11166,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             g.subscribers.insert(member);
             return Ok(());
         }
-        // Ghost floor entry (#432) on this stream: durable state by proxy, refuse.
-        if self
-            .named_streams
-            .get(&id)
-            .is_some_and(|s| s.group_last_checkpointed.contains_key(group))
-        {
-            return Err(EngineError::EphemeralGroupConflict {
-                group: group.to_string(),
-            });
-        }
-        // Fail-closed durable-state probe on the stream's own (mode-aware) filesystem: a resident
-        // stream loads its durable groups at recovery, so this is belt-and-suspenders for the
-        // crash-of-an-older-server edge; a probe failure fails the subscribe closed.
-        if self.named_group_durable_state_exists(&id, group)? {
-            return Err(EngineError::EphemeralGroupConflict {
-                group: group.to_string(),
-            });
-        }
+        // The stream is open, so every group that is on the disk is in memory, and has been found above.
         let g = self.named_group(&id, group, now)?;
         g.ephemeral = true;
         g.subscribers.insert(member);
         Ok(())
-    }
-
-    /// Whether NAMED stream `id` has a durable `cursor-<hex>.ckpt` or `attempts-<hex>.ckpt` for `group` on disk
-    /// (#771).
-    fn named_group_durable_state_exists(
-        &self,
-        id: &StreamId,
-        group: &str,
-    ) -> Result<bool, EngineError> {
-        let Some(dir) = self.named_stream_dir(id)? else {
-            return Ok(false);
-        };
-        Ok(
-            dir.exists(&group_checkpoint_name(group))?
-                || dir.exists(&group_attempts_name(group))?,
-        )
-    }
-
-    /// REAPS a DEFAULT-stream ephemeral group whose last subscriber left (#771): drops the
-    /// in-memory [`WorkGroup`] (cursor, leases, router, subscriptions — all of it), removes any
-    /// `group_last_checkpointed` entry so no ghost pins the retention floor (there should be none:
-    /// the suppressed writers never insert one), frees the group's DLQ dedup slots exactly as the
-    /// #277 eviction does, and — belt-and-suspenders — DELETES any `cursor-<hex>.ckpt` /
-    /// `attempts-<hex>.ckpt` under the name. The delete is best-effort by design: the writer gates
-    /// mean no such file should exist, and the one edge it covers (state persisted under the name
-    /// by an OLDER, flag-ignorant server before a crash) is already fail-closed refused at
-    /// subscribe time, so a failed unlink can only re-surface as that same subscribe-time
-    /// conflict, never as silent state.
-    fn reap_ephemeral_group(&mut self, group: &str) {
-        self.groups.remove(group);
-        self.group_last_checkpointed.remove(group);
-        for sink in self.dlq.iter_mut().flatten() {
-            sink.forget_group(group);
-        }
-        let fs = self.log.filesystem();
-        let mut removed = false;
-        for name in [group_checkpoint_name(group), group_attempts_name(group)] {
-            if fs.exists(&name).unwrap_or(false) && fs.remove(&name).is_ok() {
-                removed = true;
-            }
-        }
-        if removed {
-            let _ = fs.sync_dir();
-        }
-    }
-
-    /// REAPS a NAMED stream's ephemeral group whose last subscriber left (#771), the per-stream
-    /// twin of [`Engine::reap_ephemeral_group`]: in-memory group + floor entry + per-stream DLQ
-    /// dedup slots, then the best-effort stray-file delete in the stream's own directory.
-    fn reap_ephemeral_group_named(&mut self, id: &StreamId, group: &str) {
-        if let Some(ns) = self.named_streams.get_mut(id) {
-            ns.groups.remove(group);
-            ns.group_last_checkpointed.remove(group);
-        }
-        if let Some(sinks) = self.named_dlq.get_mut(id) {
-            for sink in sinks.iter_mut().flatten() {
-                sink.forget_group(group);
-            }
-        }
-        let Ok(Some(fs)) = self.named_stream_dir(id) else {
-            return;
-        };
-        let mut removed = false;
-        for name in [group_checkpoint_name(group), group_attempts_name(group)] {
-            if fs.exists(&name).unwrap_or(false) && fs.remove(&name).is_ok() {
-                removed = true;
-            }
-        }
-        if removed {
-            let _ = fs.sync_dir();
-        }
     }
 
     /// The number of ACTIVE subscribers currently registered on `group` (#288), or `0` for an
@@ -12475,67 +11532,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// its lease slot, independent of every other group. The token must be one delivered by
     /// [`Engine::poll_in`] for the same `group` (generations are per-group).
     pub fn ack_in(&mut self, group: &str, token: &LeaseToken) -> AckResult {
-        // The ack marks the group active (#277), so a group being drained is never reclaimed by
-        // the idle sweep mid-stream. Read the clock seam before the mutable group borrow.
-        let now = self.log.now_monotonic();
-        // Read the acked-ahead range cap (#543) before the mutable group borrow.
-        let cap = self.max_acked_ahead_runs;
-        // Never create a group on ack: a consumer must `poll_in` (which is capped) before
-        // it can ack, so an ack on an unknown group is a fence, not a new allocation.
-        let Some(g) = self.groups.get_mut(group) else {
-            return AckResult::Fenced;
-        };
-        g.last_activity = now;
-        g.touched = true;
-        match g.leases.ack(token) {
-            AckOutcome::Acked => {
-                // Record the ack in the cursor UNDER the acked-ahead range cap (#543). A shed
-                // (the fragmenting out-of-order ack would open a range past the cap) keeps the
-                // offset UNACKED in the cursor: its lease is already freed above, so the poll
-                // scan simply REDELIVERS it later — a duplicate, never a loss, and the committed
-                // watermark is never forced past an unacked gap. The wire reply stays `Acked`
-                // (at-least-once permits redelivery of an acked message); only the cursor
-                // bookkeeping is skipped, and the shed is counted for the operator. The key is
-                // NOT cleared (mirroring nack: the same offset redelivers, so the key stays busy
-                // and per-key order holds), and the ack/lag/confirm bookkeeping is skipped
-                // because nothing committed.
-                if g.cursor.ack_bounded(token.offset, cap) == BoundedAck::Shed {
-                    self.acked_ahead_shed = self.acked_ahead_shed.saturating_add(1);
-                    return AckResult::Acked;
-                }
-                // key_shared (#64): the key this offset held is now free, so its next record may
-                // route. A no-op for a plain competing group (no router). A nack does NOT clear
-                // it: the same offset redelivers, so the key stays busy and per-key order holds.
-                if let Some(router) = g.router.as_mut() {
-                    router.clear_offset(token.offset);
-                }
-                self.counters.acks += 1;
-                // Maintain this consumer's lag INCREMENTALLY on commit (#97): push the new committed
-                // offset (a record count) to the registry so the scrape reads `head - committed`
-                // without ever walking the log. Read it before the borrow ends.
-                let committed = g.cursor.committed().get();
-                self.sync_consumer_lag(group, committed);
-                // The Level-2 cursor-commit hook (#497): if THIS is the designated confirm group and
-                // its watermark just advanced past a pending L2 produce, fire its `Consumed`
-                // `ProduceConfirm`. ADDITIVE — a no-op unless `group` is the designated group AND a
-                // confirm is pending below the new watermark, so the consume/ack path is otherwise
-                // byte-for-byte unchanged. The `g` borrow has ended (`sync_consumer_lag` above took
-                // `&mut self`), so this re-borrows `self` safely.
-                self.confirm_designated_commit(group, committed);
-                // The consume (ack) request-path latency (#570): the engine time to service this ack
-                // that committed (lease ack + cursor commit + lag maintenance). One clock-seam read,
-                // allocation-free, recorded only on a real commit (a fenced ack records nothing).
-                let consume_nanos = self.log.now_monotonic().saturating_sub(now);
-                self.registry.observe_consume_nanos(consume_nanos);
-                // Per-group CONSUME throughput (#571): one record consumed (acked) by this group.
-                // Bounded + overflow-folded, keyed by the group name, allocation-free for an existing
-                // label. Recorded only on a real commit (a fenced ack records nothing), mirroring the
-                // lag-maintenance point above.
-                self.registry.record_group_consumed(group.as_bytes());
-                AckResult::Acked
-            }
-            AckOutcome::Fenced => AckResult::Fenced,
-        }
+        self.confirm(&GroupRef::of_stream("", group), token)
     }
 
     /// Cumulative ack (ack-all-up-to-`up_to`) in a named work-group (#288, the broadcast half of
@@ -12661,76 +11658,54 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.groups.get(group).is_some_and(|g| g.streaming)
     }
 
-    /// PAUSES (or RESUMES) delivery for the named work-group `group` (#771, V2-M1, the `PauseGroup`
-    /// verb): `pause_ms > 0` suspends every delivery path — the Tier-W [`Engine::poll_in`] /
-    /// [`Engine::poll_in_member`] scan AND the Tier-S [`Engine::stream_fetch_in`] read — until
-    /// `now + pause_ms` (the AUTO-RESUME deadline), then delivery continues by itself; `pause_ms ==
-    /// 0` resumes a paused group immediately. Returns the monotonic instant delivery (re)starts.
-    ///
-    /// The pause is a delivery GATE on the group, not flow control on a connection: the group's
-    /// committed cursor, acked-ahead set, in-flight leases, and subscriptions are all untouched,
-    /// acks/nacks/progress on already-delivered messages still apply, and the gate survives
-    /// consumer reconnects (it is group state). The in-flight LEASE CLOCK IS STOPPED for the
-    /// paused span: no lease can be observed to expire while paused (expiry is only observed on
-    /// the gated delivery paths), and on resume every lease's deadline — and its per-attempt
-    /// hard-cap budget — is shifted by exactly the paused span, so a lease with 10 s of visibility
-    /// left before the pause has 10 s left after it. Re-issuing a pause MID-pause re-arms the
-    /// deadline (extend or shorten) without restarting the clock accounting. In-memory only, like
-    /// the other group modes (`broadcast`/`key_shared`/`streaming`/`filter`): re-apply after a
-    /// broker restart. Distinct from `Flow` credit (#292, the deliberately dropped draft
-    /// `Flow.pause` field): credit is per-connection and dies with it; this is the explicit typed
-    /// per-group control.
-    ///
-    /// An absent group is CREATED (validated name, under the group cap), mirroring the other mode
-    /// setters — an operator may pause a group BEFORE its consumers arrive, and the pause is
-    /// then already in force at their first poll. The default/empty group is refused (it is the
-    /// wire's implicit unnamed group; pausing it would gate every bare-`Flow` consumer at once —
-    /// name a group to pause it), via the same [`EngineError::InvalidGroupName`] every empty-name
-    /// consumer op maps to.
+    /// Pauses the group `group` of the default stream. See [`Engine::pause_group_in_stream`].
     ///
     /// # Errors
-    /// [`EngineError::InvalidGroupName`] for the default/empty or a malformed group name,
-    /// [`EngineError::TooManyGroups`] if creating the group would exceed the cap, or a storage
-    /// error resuming a durable cursor for a re-created group.
+    /// As [`Engine::pause_group_in_stream`].
     pub fn pause_group_in(&mut self, group: &str, pause_ms: u64) -> Result<u64, EngineError> {
-        // Validate FIRST and unconditionally: the empty (default) group is refused even though it
-        // always exists, and a malformed name never creates anything.
-        validate_group_name(group)?;
-        let now = self.log.now_monotonic();
-        let g = self.default_stream_group(group, now)?;
-        // A pause/resume is an operator interaction: refresh the idle stamp so the sweep never
-        // reaps the group between the verb and its window (#277). The pause itself also blocks
-        // eviction while in force (see `is_evictable`).
-        g.last_activity = now;
-        Ok(g.apply_pause(now, pause_ms))
+        self.pause_group_in_stream("", group, pause_ms)
     }
 
-    /// The NAMED-stream twin of [`Engine::pause_group_in`] (#771): pauses/resumes `group` OF the
-    /// named `stream`, gating that stream's Tier-W poll ([`Engine::poll_in_stream`] /
-    /// [`Engine::poll_in_stream_member`]) and Tier-S fetch ([`Engine::stream_fetch_in_stream`])
-    /// paths. It lives on that stream's own [`WorkGroup`], so the same group name in two streams
-    /// pauses independently. Mirrors [`Engine::set_streaming_in_stream`]: the named `stream` must
-    /// already be resident (declared via produce/bind — a pause never creates a stream), the
-    /// stream's group is created if absent (validated name, under the PER-STREAM group cap), and
-    /// the default stream (`""`) routes to [`Engine::pause_group_in`] BYTE-FOR-BYTE.
+    /// Pauses the group `group` of `stream` for `pause_ms` milliseconds (#771), in all partitions or priority levels if
+    /// the stream has some. Until then, none of its consumers gets a message. 0 ends a pause at once, and a new pause
+    /// replaces the one before. Returns the monotonic time at which the group goes on.
+    ///
+    /// Only the delivery stops. Consumers can still settle the messages that they hold, and their time for them does not
+    /// run on: each lease gets longer by the pause. A pause is not on the disk, so a restart ends it.
+    ///
+    /// The group is created if there is none, so it can be paused before its first consumer comes. But a pause is not
+    /// reading. If the group has not read a stream or a partition yet, retention does not keep any messages there for
+    /// it. Otherwise a wrong name would be enough to keep all of them from being deleted.
     ///
     /// # Errors
-    /// [`EngineError::InvalidStreamName`] for a malformed stream name, [`EngineError::UnknownStream`]
-    /// for a never-declared stream, or as [`Engine::pause_group_in`].
+    /// - [`EngineError::InvalidGroupName`], also for the group without a name: all consumers that have not said which
+    ///   group they are in would stop.
+    /// - [`EngineError::InvalidStreamName`], or [`EngineError::UnknownStream`] if there is no such stream.
+    /// - [`EngineError::TooManyGroups`] if the group would be one too many. Then nothing is paused.
+    /// - A storage error from reading what the disk says about the group.
     pub fn pause_group_in_stream(
         &mut self,
         stream: &str,
         group: &str,
         pause_ms: u64,
     ) -> Result<u64, EngineError> {
-        if stream.is_empty() {
-            return self.pause_group_in(group, pause_ms);
-        }
-        let id = StreamId::named(stream)?;
+        validate_group_name(group)?;
         let now = self.log.now_monotonic();
-        let g = self.named_group(&id, group, now)?;
-        g.last_activity = now;
-        Ok(g.apply_pause(now, pause_ms))
+        let logs = self.logs_in(&LogId::whole(stream)?.stream);
+        // Only a new group can fail. So first all of them are created, and then they are paused.
+        for log in &logs {
+            let is_known = self.group_at(log, group).is_some() || self.is_saved(log, group)?;
+            let g = self.group_in(log, group, now)?;
+            g.touched &= is_known;
+        }
+        let mut goes_on = now;
+        for log in &logs {
+            if let Some(g) = self.group_at_mut(log, group) {
+                g.last_activity = now;
+                goes_on = g.apply_pause(now, pause_ms);
+            }
+        }
+        Ok(goes_on)
     }
 
     /// The NAMED-stream twin of [`Engine::set_streaming_in`] (#681 follow-up, Tier-S for named streams):
@@ -13691,7 +12666,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// dead-lettered — mechanically a commit, like [`Engine::ack`], byte-identical to the
     /// historical drop. With an exchange configured, a `Term` is the explicit REJECT trigger
     /// (V2-M4, #551 — `RabbitMQ` `basic.reject(requeue=false)` parity): the forensic copy fans out
-    /// to every exchange target with [`DeadLetterReason::Rejected`] BEFORE the commit. See
+    /// to every exchange target with
+    /// [`DeadLetterReason::Rejected`](ironbus_storage::dlq::DeadLetterReason) BEFORE the commit. See
     /// [`Engine::term_in`].
     ///
     /// # Errors
@@ -13704,7 +12680,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// that group. This was always "distinct from ack only in the caller's intent, so a future
     /// dead-letter-policy split can diverge them" — #551 is that split: with a dead-letter EXCHANGE
     /// configured, the terminated (rejected) message is FANNED OUT to every exchange target with
-    /// [`DeadLetterReason::Rejected`], append+fsync BEFORE the commit, under the same per-target
+    /// [`DeadLetterReason::Rejected`](ironbus_storage::dlq::DeadLetterReason), append+fsync BEFORE
+    /// the commit, under the same per-target
     /// exact-offset idempotency as every other dead-letter (a crash or error before the commit
     /// redelivers; the re-`Term` appends only the missing targets). With no exchange the historical
     /// no-dead-letter drop is byte-identical, and no sink directory is ever created.
@@ -13989,28 +12966,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.last_dead_lettered
     }
 
-    /// The number of records durably written to the DLQ sink(s) (the dead-letter depth, #63): the
-    /// records present when the sink was opened plus every poison record appended since. Zero when
-    /// nothing has been dead-lettered (a sink is then never even opened). Exposed on `/metrics`
-    /// as `ironbus_dlq_records_total`. Unlike `dead_lettered` (an in-memory counter reset on
-    /// restart), this is reconstructed from the durable sink, so it survives a restart. Sums EVERY
-    /// dead-letter target sink of the default stream AND of every NAMED stream (#681 DLQ follow-up,
-    /// #551 fan-out), so the operator's dead-letter depth accounts for poison in every stream — and
-    /// counts one RECORD per target: a dead letter fanned out to an N-target exchange contributes N
-    /// (it IS N durable forensic records).
+    /// How many dead letters all streams have (#63). If there are several targets, a message counts once for each of them,
+    /// because each has a copy (#551). Those from before a restart count, too, but not those of a stream that is closed
+    /// (#565) until its next one. `/metrics` has this as `ironbus_dlq_records_total`.
     #[must_use]
     pub fn dlq_records(&self) -> u64 {
-        let default = self
-            .dlq
-            .iter()
-            .flatten()
-            .map(DlqSink::records)
-            .fold(0, u64::saturating_add);
-        self.named_dlq
-            .values()
-            .flat_map(|slots| slots.iter().flatten())
-            .map(DlqSink::records)
-            .fold(default, u64::saturating_add)
+        self.dead_letters.count()
     }
 
     /// The highest source offset the DLQ dedup set CURRENTLY tracks for `group`, or `None` if the
@@ -14018,9 +12979,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// map used to prove the evicted-group entry is dropped (#905).
     #[cfg(test)]
     fn dlq_dedup_highest_for_group(&self, group: &str) -> Option<u64> {
-        self.dlq
-            .first()
-            .and_then(Option::as_ref)
+        self.dead_letters
+            .get(&LogId::root(), ironbus_storage::dlq::DLQ_SUBDIR)
             .and_then(|s| s.highest_for_group(group))
     }
 
@@ -14168,6 +13128,7 @@ mod tests {
     use ironbus_storage::limited::{Disk, LimitedFs};
 
     mod consumer;
+    mod pause;
     mod poll;
     mod tenant_limits;
 
@@ -16735,7 +15696,7 @@ mod tests {
                 let d = message(e.poll_in(group, 0).unwrap());
                 e.ack_in(group, &d.token);
             }
-            e.checkpoint_group(group).unwrap();
+            e.save_group(&GroupRef::of_stream("", group)).unwrap();
         }
         assert_eq!(e.committed_offset_in("g-a"), Offset::new(1));
         assert_eq!(e.committed_offset_in("g-b"), Offset::new(2));
@@ -16819,7 +15780,7 @@ mod tests {
 
         // Persist the cursor and REOPEN: the filtered advance must survive the restart (the default
         // cursor is durable, D-note in the plan).
-        e.checkpoint_group("w").unwrap();
+        e.save_group(&GroupRef::of_stream("", "w")).unwrap();
         let fs = e.into_filesystem();
         let mut e = Engine::open(fs, ManualClock::new(), config(100, 5)).unwrap();
         assert_eq!(
@@ -17008,7 +15969,7 @@ mod tests {
 
         // Persist the named cursor and REOPEN: the filtered advance must survive the restart, leaning
         // on the #681 durable per-stream cursor.
-        e.checkpoint_in_stream("orders", "w").unwrap();
+        e.save_group(&GroupRef::of_stream("orders", "w")).unwrap();
         let fs = e.into_filesystem();
         let mut e = Engine::open(fs, ManualClock::new(), config(100, 5)).unwrap();
         assert_eq!(
@@ -17161,7 +16122,7 @@ mod tests {
             assert_eq!(e.ack_in("orders", &d.token), AckResult::Acked);
         }
         assert_eq!(e.committed_offset_in("orders"), Offset::new(2));
-        e.checkpoint_group("orders").unwrap();
+        e.save_group(&GroupRef::of_stream("", "orders")).unwrap();
         let fs = e.into_filesystem();
 
         let mut e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
@@ -17187,8 +16148,8 @@ mod tests {
         }
         let d = message(e.poll_in("slow", 0).unwrap());
         e.ack_in("slow", &d.token);
-        e.checkpoint_group("fast").unwrap();
-        e.checkpoint_group("slow").unwrap();
+        e.save_group(&GroupRef::of_stream("", "fast")).unwrap();
+        e.save_group(&GroupRef::of_stream("", "slow")).unwrap();
         let fs = e.into_filesystem();
 
         let e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
@@ -17212,7 +16173,7 @@ mod tests {
         assert_eq!(e.ack_in("g", &tokens[1]), AckResult::Acked);
         assert_eq!(e.ack_in("g", &tokens[2]), AckResult::Acked);
         assert_eq!(e.committed_offset_in("g"), Offset::new(0));
-        e.checkpoint_group("g").unwrap();
+        e.save_group(&GroupRef::of_stream("", "g")).unwrap();
         let fs = e.into_filesystem();
 
         let mut e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
@@ -17322,7 +16283,7 @@ mod tests {
         put(&mut e, b"b");
         let d0 = message(e.poll_in(group, 0).unwrap());
         e.ack_in(group, &d0.token);
-        e.checkpoint_group(group).unwrap();
+        e.save_group(&GroupRef::of_stream("", group)).unwrap();
         drop(e);
 
         let mut e = Engine::open(StdFs::new(root), ManualClock::new(), config(10, 5)).unwrap();
@@ -19564,6 +18525,28 @@ mod tests {
             }
         }
 
+        /// The group `name` that reads its messages.
+        fn group<'a>(&self, name: &'a str) -> GroupRef<'a> {
+            let part = match self.name {
+                "partitioned" => StreamPart::Partition(1),
+                "priority" => StreamPart::Levels,
+                _ => StreamPart::Whole,
+            };
+            let stream = self.stream;
+            GroupRef { stream, part, name }
+        }
+
+        /// Which log its messages are in.
+        fn log_id(&self) -> LogId {
+            let part = match self.name {
+                "partitioned" => Some(1),
+                "priority" => Some(0),
+                _ => None,
+            };
+            let LogId { stream, .. } = LogId::whole(self.stream).unwrap();
+            LogId { stream, part }
+        }
+
         /// The log that its messages are in.
         fn log<'a>(&self, e: &'a TestEngine<F>) -> &'a Log<F, Arc<ManualClock>> {
             let id = || StreamId::named(self.stream).unwrap();
@@ -21141,7 +20124,7 @@ mod tests {
 
     // ----- The durable dead-letter (DLQ) sink and the crash-atomic, exactly-once move (#63) -----
 
-    use ironbus_storage::dlq::{read_dlq_entries, DlqEntry, DLQ_SUBDIR};
+    use ironbus_storage::dlq::{read_dlq_entries, DeadLetterReason, DlqEntry, DLQ_SUBDIR};
 
     /// Produces one poison message, drives it past `max_deliver` (1) so the next poll dead-letters
     /// it, and returns the engine (the poison is now parked). Uses an `Arc<ManualClock>` the caller
@@ -23017,7 +22000,7 @@ mod tests {
     #[test]
     fn a_named_group_redelivery_schedules_its_attempts_flush() {
         // The named-GROUP leg of #547 (default stream, `cursor-<hex>`/`attempts-<hex>` files): the
-        // per-pass `maybe_checkpoint_group` flushes the group's attempt snapshot on the redelivery
+        // per-pass `save_group_if_due` flushes the group's attempt snapshot on the redelivery
         // trigger with no cursor advance and no clean flush, and the count survives an unclean kill.
         let clock = std::sync::Arc::new(ManualClock::new());
         let fs = InMemoryFs::new();
@@ -23034,14 +22017,16 @@ mod tests {
         let d = message(e.poll_now_in("workers").unwrap());
         assert_eq!(d.deliveries, 1);
         assert!(
-            !e.maybe_checkpoint_group("workers").unwrap(),
+            !e.save_group_if_due(&GroupRef::of_stream("", "workers"))
+                .unwrap(),
             "a first delivery schedules nothing for a named group either"
         );
         clock.advance_monotonic_nanos(40);
         let d = message(e.poll_now_in("workers").unwrap());
         assert_eq!(d.deliveries, 2);
         assert!(
-            e.maybe_checkpoint_group("workers").unwrap(),
+            e.save_group_if_due(&GroupRef::of_stream("", "workers"))
+                .unwrap(),
             "the redelivery scheduled the named group's attempts flush"
         );
         drop(e); // unclean kill
@@ -23083,17 +22068,19 @@ mod tests {
         let d = message(e.poll_in_stream("orders", "g", e.now_monotonic()).unwrap());
         assert_eq!(d.deliveries, 1);
         assert!(
-            !e.maybe_checkpoint_in_stream("orders", "g").unwrap(),
+            !e.save_group_if_due(&GroupRef::of_stream("orders", "g"))
+                .unwrap(),
             "a first delivery schedules nothing for a named stream either"
         );
         clock.advance_monotonic_nanos(40);
         let d = message(e.poll_in_stream("orders", "g", e.now_monotonic()).unwrap());
         assert_eq!(d.deliveries, 2);
         assert!(
-            e.maybe_checkpoint_in_stream("orders", "g").unwrap(),
+            e.save_group_if_due(&GroupRef::of_stream("orders", "g"))
+                .unwrap(),
             "the redelivery scheduled the named stream's attempts flush"
         );
-        drop(e); // unclean kill: no checkpoint_in_stream, no shutdown flush
+        drop(e); // unclean kill: no save_group, no shutdown flush
 
         let clock2 = std::sync::Arc::new(ManualClock::new());
         let mut e =
@@ -23293,7 +22280,7 @@ mod tests {
             clock.advance_monotonic_nanos(40);
         }
         // Flush the named group's cursor AND attempt counts.
-        e.checkpoint_group("work").unwrap();
+        e.save_group(&GroupRef::of_stream("", "work")).unwrap();
         drop(e);
 
         // Reopen: the named group resumes its attempt count, so the next delivery is attempt 3.
@@ -24872,6 +23859,36 @@ mod tests {
             "resumes at head; redelivers only the new record, nothing it had acked"
         );
         assert_eq!(d.record.payload.as_ref(), b"c");
+    }
+
+    /// A group that comes back is on the disk already, so it is not written again before there is anything new about it.
+    /// That is so whether nobody has used it for a while, or its last consumer has left it.
+    #[test]
+    fn a_group_that_comes_back_is_not_saved_again() {
+        for is_left in [false, true] {
+            let (mut e, control, _) = open_faulty(config_with_idle_evict_ms(10));
+            let group = GroupRef::of_stream("", "g");
+            publish_to(&mut e, "", b"");
+            let first = message(e.poll_in("g", 0).unwrap());
+            assert_eq!(e.ack_in("g", &first.token), AckResult::Acked);
+            if is_left {
+                assert!(e.evict_group_if_idle("g"));
+            } else {
+                e.sweep_idle_groups(20 * MS);
+            }
+            assert!(!e.has_group("g"));
+            assert!(matches!(e.poll_in("g", 20 * MS).unwrap(), Poll::Idle));
+            let before = control.change_count();
+            e.save_group(&group).unwrap();
+            assert_eq!(control.change_count(), before, "{is_left}");
+
+            publish_to(&mut e, "", b"");
+            let second = message(e.poll_in("g", 20 * MS).unwrap());
+            assert_eq!(e.ack_in("g", &second.token), AckResult::Acked);
+            let before = control.change_count();
+            e.save_group(&group).unwrap();
+            assert!(control.change_count() > before, "{is_left}");
+        }
     }
 
     #[test]
@@ -28749,6 +27766,32 @@ mod tests {
         e.poll_in_stream("a", "g", e.now_monotonic()).unwrap()
     }
 
+    /// What is known about a group gets to the disk when its stream is closed, also if the group stays in memory because it
+    /// works on a message. So a crash after that does not forget how often it got the message.
+    #[test]
+    fn delivery_counts_are_saved_when_their_stream_is_closed() {
+        let fs = InMemoryFs::new();
+        let config = EngineConfig {
+            max_open_streams: 1,
+            ..config(25, 5)
+        };
+        let open = || {
+            let clock = Arc::new(ManualClock::new());
+            let e = Engine::open(fs.clone(), Arc::clone(&clock), config.clone());
+            (e.unwrap(), clock)
+        };
+        let (mut e, clock) = open();
+        publish_to(&mut e, "a", b"");
+        for deliveries in 1..3 {
+            assert_eq!(message(poll_a(&mut e)).deliveries, deliveries);
+            clock.advance_monotonic_nanos(30);
+        }
+        close_a(&mut e);
+        drop(e);
+        let (mut e, _) = open();
+        assert_eq!(message(poll_a(&mut e)).deliveries, 3);
+    }
+
     /// A consumer has as much time as its lease gives it, also if its stream is closed in the meantime.
     #[test]
     fn a_lease_goes_on_while_its_stream_is_closed() {
@@ -29068,12 +28111,6 @@ mod tests {
         kinds().into_iter().map(|kind| (kind, "g")).chain(unnamed)
     }
 
-    /// Whether the broker saves how often a group got a message, and has dead letters. It does neither for the
-    /// groups of partitions and priority lanes.
-    fn counts_deliveries<F: Filesystem>(kind: &Kind<F>) -> bool {
-        !matches!(kind.name, "partitioned" | "priority")
-    }
-
     /// The file of the newest segment that the messages of `kind` are in, and where its last record ends.
     fn newest_segment<F: Filesystem + Clone>(kind: &Kind<F>, e: &TestEngine<F>) -> (F::File, u64) {
         use ironbus_storage::segment::SegmentReader;
@@ -29165,13 +28202,12 @@ mod tests {
                 let mut unread = 5..8;
                 if !is_stopped {
                     assert_eq!(kind.read(&mut e, group), unread.next(), "{}", kind.name);
-                    // The confirmation itself saves the position in a partition. For others, the connection does it.
-                    let mut save = || e.maybe_checkpoint_in_stream(kind.stream, group).unwrap();
-                    assert_eq!(save(), counts_deliveries(&kind), "{}", kind.name);
+                    let mut save = || e.save_group_if_due(&kind.group(group)).unwrap();
+                    assert!(save(), "{}", kind.name);
                     assert!(!save(), "{}", kind.name);
-                    let groups = e.partition_consumers.values().flat_map(|s| &s.groups);
-                    for (_, g) in groups {
-                        assert!(!g.must_save, "{}", kind.name);
+                    for log in e.logs_with_groups() {
+                        let (groups, _) = e.groups_of(&log).unwrap();
+                        assert!(groups.values().all(|g| !g.must_save), "{log:?}");
                     }
                 }
                 drop(e);
@@ -29208,16 +28244,12 @@ mod tests {
             control.set_fail_write(true);
             let events = logged(|| {
                 let mut e = open();
-                let groups = e.groups.values();
-                let named = e.named_streams.values().flat_map(|s| s.groups.values());
-                let partitions = e.partition_consumers.values();
-                let groups = groups
-                    .chain(named)
-                    .chain(partitions.flat_map(|s| s.groups.values()));
-                assert!(groups.into_iter().all(|g| !g.must_save), "{}", kind.name);
+                for log in e.logs_with_groups() {
+                    let (groups, _) = e.groups_of(&log).unwrap();
+                    assert!(groups.values().all(|g| !g.must_save), "{log:?}");
+                }
                 let next = message((kind.poll)(&mut e, group, 0).unwrap());
-                let deliveries = 1 + u32::from(counts_deliveries(&kind));
-                assert_eq!((next.offset, next.deliveries), (last.offset, deliveries));
+                assert_eq!((next.offset, next.deliveries), (last.offset, 2));
             });
             assert_eq!(events, [""; 0], "{}", kind.name);
         }
@@ -29226,7 +28258,7 @@ mod tests {
     /// Otherwise a new message could be dead-lettered before the group had all its attempts.
     #[test]
     fn a_new_message_does_not_have_the_delivery_count_of_a_lost_one() {
-        for (kind, group) in kinds_and_groups().filter(|(kind, _)| counts_deliveries(kind)) {
+        for (kind, group) in kinds_and_groups() {
             // If the count cannot be corrected at the start, that happens when the group is saved or evicted.
             for when in [
                 "at the start",
@@ -29269,7 +28301,7 @@ mod tests {
                 match when {
                     "at the stop" => e.checkpoint_all_groups().unwrap(),
                     "after a request" => {
-                        let is_saved = e.maybe_checkpoint_in_stream(kind.stream, group);
+                        let is_saved = e.save_group_if_due(&kind.group(group));
                         assert!(is_saved.unwrap(), "{}", kind.name);
                     }
                     "at eviction" => {
@@ -29291,7 +28323,7 @@ mod tests {
     /// to the same end, and nobody would find that one if it was taken for the first.
     #[test]
     fn a_new_message_is_dead_lettered_like_the_lost_one_before_it() {
-        for (kind, group) in kinds_and_groups().filter(|(kind, _)| counts_deliveries(kind)) {
+        for (kind, group) in kinds_and_groups() {
             let fs = InMemoryFs::new();
             let config = EngineConfig {
                 storage_mode: kind.storage_mode,
@@ -29319,6 +28351,7 @@ mod tests {
             segment.set_len(end).unwrap();
 
             let mut e = open();
+            assert_eq!(e.dlq_records(), 1, "{}", kind.name);
             kind.publish(&mut e, 2).unwrap();
             give_up(&mut e);
             assert_eq!(e.dlq_records(), 2, "{}", kind.name);
@@ -29339,35 +28372,76 @@ mod tests {
                 kind.publish(&mut e, number).unwrap();
             }
             control.set_fail_write(true);
-            let mut failures = 1;
             let events = logged(|| {
                 assert_eq!(kind.read(&mut e, group), Some(0));
-                // The confirmation itself saves the position in a partition. For others, the connection does it.
-                if counts_deliveries(&kind) {
-                    let saved = e.maybe_checkpoint_in_stream(kind.stream, group);
-                    assert!(saved.is_err(), "{}", kind.name);
-                    assert_eq!(e.housekeeping_failures().positions, 1);
-                    let saved = e.checkpoint_in_stream(kind.stream, group);
-                    assert!(saved.is_err(), "{}", kind.name);
-                    failures += 1;
-                }
-                assert_eq!(e.housekeeping_failures().positions, failures);
+                assert_eq!(e.housekeeping_failures().positions, 0);
+                let saved = e.save_group_if_due(&kind.group(group));
+                assert!(saved.is_err(), "{}", kind.name);
+                assert_eq!(e.housekeeping_failures().positions, 1);
+                let saved = e.save_group(&kind.group(group));
+                assert!(saved.is_err(), "{}", kind.name);
+                assert_eq!(e.housekeeping_failures().positions, 2);
                 assert!(e.checkpoint_all_groups().is_err(), "{}", kind.name);
             });
-            // Whoever reads a stream with priority lanes has a position in each lane.
-            let groups = if kind.name == "priority" { 2 } else { 1 };
-            failures += groups;
-            assert_eq!(e.housekeeping_failures().positions, failures);
+            assert_eq!(e.housekeeping_failures().positions, 3, "{}", kind.name);
             // The first one, and how many there are at the stop.
             assert_eq!(events.len(), 2, "{events:?}");
             let fields = format!(r#""stream":"{}","group":"{group}""#, kind.stream);
             assert!(events[0].contains(&fields), "{events:?}");
-            let lost = format!(r#""groups":{groups}"#);
-            assert!(events[1].contains(&lost), "{events:?}");
+            assert!(events[1].contains(r#""groups":1"#), "{events:?}");
 
             control.set_fail_write(false);
             e.checkpoint_all_groups().unwrap();
-            assert_eq!(e.housekeeping_failures().positions, failures);
+            assert_eq!(e.housekeeping_failures().positions, 3);
+        }
+    }
+
+    /// The groups of a stream with several logs are saved in each of them, whatever happens in the others.
+    #[test]
+    fn a_failure_in_one_level_keeps_no_other_level_from_being_saved() {
+        let group = GroupRef {
+            stream: "s",
+            part: StreamPart::Levels,
+            name: "w",
+        };
+        for only_if_due in [false, true] {
+            let (mut e, control, _clock) = open_faulty(EngineConfig {
+                checkpoint_interval: 1,
+                ..config(10, 5)
+            });
+            e.declare_priority_stream("s", 2).unwrap();
+            for level in 0..2 {
+                let message = prio_append(b"message");
+                let produced = e.produce_in_stream_prioritized("s", &message, level);
+                produced.unwrap();
+            }
+            for _ in 0..2 {
+                let d = message(e.poll_priority("s", "w", 0).unwrap());
+                assert_eq!(e.ack_priority("s", "w", &d.token), AckResult::Acked);
+            }
+            let save = |e: &mut FaultyEngine| {
+                if only_if_due {
+                    e.save_group_if_due(&group)
+                } else {
+                    e.save_group(&group).map(|()| true)
+                }
+            };
+            let is_saved = |e: &FaultyEngine| {
+                let log = |level| LogId {
+                    stream: sid("s"),
+                    part: Some(level),
+                };
+                [0, 1].map(|level| e.is_saved(&log(level), "w").unwrap())
+            };
+            // The first of the files cannot be created.
+            control.fail_change_on(1);
+            assert!(save(&mut e).is_err());
+            assert!(!control.is_failure_pending());
+            assert_eq!(is_saved(&e), [false, true]);
+            // Now only the first level is left.
+            assert!(save(&mut e).unwrap());
+            assert_eq!(is_saved(&e), [true, true]);
+            assert!(!e.save_group_if_due(&group).unwrap());
         }
     }
 
@@ -29412,28 +28486,10 @@ mod tests {
         // Now it can be a group that stays.
         let delivery = message(poll_a(&mut e));
         assert_eq!(e.ack_in_stream("a", "g", &delivery.token), AckResult::Acked);
-        e.checkpoint_in_stream("a", "g").unwrap();
+        e.save_group(&GroupRef::of_stream("a", "g")).unwrap();
         let position = group_checkpoint_name("g");
         let dir = e.named_stream_dir(&sid("a")).unwrap().unwrap();
         assert!(dir.exists(&position).unwrap());
-    }
-
-    /// The pause begins when it is asked for, and not when the broker was started.
-    #[test]
-    fn a_group_of_any_stream_is_paused_from_now_on() {
-        for storage_mode in [StorageMode::PerStreamLogs, StorageMode::SharedWal] {
-            let (mut e, _, clock) = open_faulty(EngineConfig {
-                storage_mode,
-                ..config(25, 5)
-            });
-            clock.advance_millis(5_000);
-            publish_to(&mut e, "a", b"");
-            e.pause_group_in_stream("a", "g", 1_000).unwrap();
-            clock.advance_millis(999);
-            assert!(matches!(poll_a(&mut e), Poll::Idle), "{storage_mode:?}");
-            clock.advance_millis(1);
-            message(poll_a(&mut e));
-        }
     }
 
     /// A poison already dead-lettered + committed-past on a stream is NEVER re-dead-lettered or
@@ -29714,7 +28770,7 @@ mod tests {
             clock.advance_monotonic_nanos(40);
         }
         // Flush the named stream's cursor AND attempt counts (a clean-shutdown flush).
-        e.checkpoint_in_stream("orders", "g").unwrap();
+        e.save_group(&GroupRef::of_stream("orders", "g")).unwrap();
         drop(e);
 
         // CRASH+RESTART: the lease table is empty, but the durable per-stream attempt count carries 2.
@@ -29796,7 +28852,7 @@ mod tests {
                 clock.advance_monotonic_nanos(40);
             }
             // Clean-shutdown flush: durable attempts-<g>.ckpt for `a` now carries {offset 0 -> 3}.
-            e.checkpoint_in_stream("a", "g").unwrap();
+            e.save_group(&GroupRef::of_stream("a", "g")).unwrap();
             drop(e);
         }
 
@@ -30092,14 +29148,14 @@ mod tests {
 
     #[test]
     fn a_named_stream_cursor_is_durable_via_the_interval_and_disconnect_flush() {
-        // The interval-gated + explicit named-stream checkpoint paths (`maybe_checkpoint_in_stream` /
-        // `checkpoint_in_stream`) both make the cursor durable, mirroring the default stream's
+        // The interval-gated + explicit named-stream checkpoint paths (`save_group_if_due` /
+        // `save_group`) both make the cursor durable, mirroring the default stream's
         // per-pass and connection-close hooks (#60/#681). Here a tiny checkpoint interval forces the
         // interval path to fire mid-consume, so the cursor is durable WITHOUT relying on the shutdown
         // flush.
         let fs = InMemoryFs::new();
         // checkpoint_interval = 1: every committed offset crosses the interval, so the per-pass
-        // `maybe_checkpoint_in_stream` writes the cursor as it advances.
+        // `save_group_if_due` writes the cursor as it advances.
         let cfg = EngineConfig {
             checkpoint_interval: 1,
             max_acked_ahead_runs: DEFAULT_MAX_ACKED_AHEAD_RUNS,
@@ -30114,7 +29170,9 @@ mod tests {
                 let d = message(e.poll_in_stream("orders", "g", 0).unwrap());
                 e.ack_in_stream("orders", "g", &d.token);
                 // The stream-aware interval flush (what the server drives on committed_progress).
-                assert!(e.maybe_checkpoint_in_stream("orders", "g").unwrap());
+                assert!(e
+                    .save_group_if_due(&GroupRef::of_stream("orders", "g"))
+                    .unwrap());
             }
             // Deliberately DO NOT call checkpoint_all_groups: the interval writes must stand alone.
         }
@@ -31938,13 +30996,16 @@ mod tests {
         }
     }
 
-    /// #545: the partition ack path's durable cursor checkpoint is INTERVAL-GATED, not per ack.
-    /// Below the interval an ack writes (and fsyncs) nothing — a crash simply redelivers the
-    /// acked tail (a duplicate, never a loss) — while an interval of 1 makes the very first ack
-    /// durable, and the clean-shutdown flush remains the guaranteed barrier (covered by
-    /// `partition_addressed_consume_has_a_durable_cursor_across_restart` above).
+    /// Confirming a message of a partition writes nothing to the disk. The server asks after each request whether the
+    /// position has to be saved, and that is only once `checkpoint_interval` messages are confirmed (#545). After a crash,
+    /// the group gets the others again.
     #[test]
-    fn partition_ack_checkpoint_is_interval_gated_not_per_ack() {
+    fn the_position_in_a_partition_is_saved_once_that_is_due() {
+        let group = GroupRef {
+            stream: "orders",
+            part: StreamPart::Partition(0),
+            name: "w",
+        };
         let fs = InMemoryFs::new();
         let pc = PartitionCount::new(2).unwrap();
         let k0 = key_for_partition(0, pc);
@@ -31964,6 +31025,7 @@ mod tests {
                     e.ack_partition("orders", 0, "w", &d.token),
                     AckResult::Acked
                 );
+                assert!(!e.save_group_if_due(&group).unwrap());
             }
             assert_eq!(e.committed_offset_in_partition("orders", 0, "w").get(), 3);
         }
@@ -31983,8 +31045,7 @@ mod tests {
                 "redelivery resumes at the durable cursor"
             );
         }
-        // Leg 2: interval 1 — the very first ack reaches the gate and checkpoints durably, so a
-        // crash right after it resumes past the acked offset.
+        // Leg 2: with an interval of 1, that is after the first ack. So a crash after that does not bring it back.
         {
             let cfg = EngineConfig {
                 checkpoint_interval: 1,
@@ -31997,13 +31058,14 @@ mod tests {
                 e.ack_partition("orders", 0, "w", &d.token),
                 AckResult::Acked
             );
+            assert!(e.save_group_if_due(&group).unwrap());
         }
         {
             let e = Engine::open(fs, ManualClock::new(), config(64, 5)).unwrap();
             assert_eq!(
                 e.committed_offset_in_partition("orders", 0, "w").get(),
                 1,
-                "at interval 1 the first ack checkpointed the partition cursor durably"
+                "at interval 1 the first ack made the position durable"
             );
         }
     }
@@ -32426,8 +31488,10 @@ mod tests {
         assert_eq!(e.committed_offset_in("eph"), Offset::new(3));
         // Fire EVERY checkpoint cadence a durable group has: the disconnect flush, the
         // interval/#547 gate, and the graceful-shutdown flush — none may write for it.
-        e.checkpoint_group("eph").unwrap();
-        assert!(!e.maybe_checkpoint_group("eph").unwrap());
+        e.save_group(&GroupRef::of_stream("", "eph")).unwrap();
+        assert!(!e
+            .save_group_if_due(&GroupRef::of_stream("", "eph"))
+            .unwrap());
         e.checkpoint_all_groups().unwrap();
         assert_eq!(
             root_files(&e),
@@ -32536,7 +31600,7 @@ mod tests {
         ));
         // (2) A GHOST floor entry (the group's memory dropped, its durable position still pinning,
         // #432) refuses too: the name still belongs to a durable consumer.
-        e.checkpoint_group("work").unwrap();
+        e.save_group(&GroupRef::of_stream("", "work")).unwrap();
         e.groups.remove("work");
         assert!(matches!(
             e.subscribe_ephemeral_in("work", m1),
@@ -32561,6 +31625,29 @@ mod tests {
         assert!(e.is_ephemeral_in("eph"), "one member still holds the group");
         e.unsubscribe_in("eph", m2);
         assert!(!e.is_ephemeral_in("eph"), "the last departure reaps");
+    }
+
+    /// A group that is saved stays what it is, also if its stream was closed and it was only on the disk.
+    #[test]
+    fn a_saved_group_does_not_become_an_ephemeral_one() {
+        let (mut e, _, _) = one_open_stream();
+        let config = EngineConfig {
+            max_open_streams: 1,
+            ..config(25, 5)
+        };
+        publish_to(&mut e, "a", b"");
+        let token = message(poll_a(&mut e)).token;
+        assert_eq!(e.ack_in_stream("a", "g", &token), AckResult::Acked);
+        close_a(&mut e);
+        let fs = e.into_filesystem();
+        let mut e = Engine::open(fs, Arc::new(ManualClock::new()), config).unwrap();
+        assert!(!e.is_named_stream_resident("a"));
+        let member = MemberId::new(1);
+        let refused = e.subscribe_ephemeral_in_stream("a", "g", member);
+        let is_refused = matches!(refused, Err(EngineError::EphemeralGroupConflict { .. }));
+        assert!(is_refused, "{refused:?}");
+        e.subscribe_ephemeral_in_stream("a", "other", member)
+            .unwrap();
     }
 
     #[test]
@@ -32599,8 +31686,10 @@ mod tests {
             assert_eq!(d.offset.get(), expect);
             assert_eq!(e.ack_in_stream("orders", "eph", &d.token), AckResult::Acked);
         }
-        e.checkpoint_in_stream("orders", "eph").unwrap();
-        assert!(!e.maybe_checkpoint_in_stream("orders", "eph").unwrap());
+        e.save_group(&GroupRef::of_stream("orders", "eph")).unwrap();
+        assert!(!e
+            .save_group_if_due(&GroupRef::of_stream("orders", "eph"))
+            .unwrap());
         e.checkpoint_all_groups().unwrap();
         assert_eq!(
             stream_files(&e, "orders"),
@@ -32610,7 +31699,7 @@ mod tests {
         // A durable sibling on the SAME stream checkpoints normally (untouched by the mode).
         let d = message(e.poll_in_stream("orders", "dur", 0).unwrap());
         assert_eq!(e.ack_in_stream("orders", "dur", &d.token), AckResult::Acked);
-        e.checkpoint_in_stream("orders", "dur").unwrap();
+        e.save_group(&GroupRef::of_stream("orders", "dur")).unwrap();
         assert!(stream_files(&e, "orders")
             .iter()
             .any(|f| *f == group_checkpoint_name("dur")));
@@ -32660,7 +31749,7 @@ mod tests {
             e.is_ephemeral_in_stream("alpha", "eph"),
             "the group is still ephemeral"
         );
-        e.checkpoint_in_stream("alpha", "eph").unwrap();
+        e.save_group(&GroupRef::of_stream("alpha", "eph")).unwrap();
         e.checkpoint_all_groups().unwrap();
         assert_eq!(
             stream_files(&e, "alpha"),
@@ -32683,8 +31772,11 @@ mod tests {
         e.subscribe_ephemeral_in("eph", m).unwrap();
         let planted = group_checkpoint_name("eph");
         e.log.filesystem().create_new(&planted).unwrap();
+        e.log.filesystem().sync_dir().unwrap();
         assert!(e.log.filesystem().exists(&planted).unwrap());
         e.unsubscribe_in("eph", m);
+        // It does not come back after a power loss either.
+        e.log.filesystem().simulate_power_loss();
         assert!(
             !e.log.filesystem().exists(&planted).unwrap(),
             "the reap deletes the stray file"

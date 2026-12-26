@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! How many files the broker can have open at the same time, and what it uses them for.
 //!
-//! Each connection takes one, and so does each open log: that of the default stream, of a named stream, of its dead
-//! letters, and of a partition. Finished segments stay open for a while after they have been read.
+//! Each connection takes one, and so does each open log: that of the default stream, of a named stream, of a partition,
+//! and those of their dead letters. Finished segments stay open for a while after they have been read.
 
 use crate::{ServeConfig, StorageArg, StorageModeArg};
 use std::io::Write as _;

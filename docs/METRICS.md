@@ -90,7 +90,7 @@ snapshot already dominates the replay increments nothing).
 | `ironbus_produce_rejected_total` | A `produce` to any stream is rejected because its durable log is at or over its byte cap (`max_total_bytes`) or the disk is full, and deleting old messages is not allowed or does not help, or because the daily write budget is used up. Nothing is written and no offset advances. | **Shed** (drop-new backpressure): the broker refuses the *new* write to protect the disk. The producer is told; nothing already durable is lost. |
 | `ironbus_delivered_total` | A delivery is handed out by `poll` (a redelivery counts again). | Delivery baseline. |
 | `ironbus_redelivered_total` | A delivery whose lease had expired and the message was redelivered. | **Redelivery**: at-least-once retry, not loss. The signal that consumers are not acking in time. |
-| `ironbus_dead_lettered_total` | A message is dead-lettered: it exceeds `MaxDeliver`, or (with a dead-letter exchange configured) a TTL-expired/rejected message is routed to it. The message is committed past and moved to the dead-letter sink, recording the reason. The partitions of a stream and the levels of a priority stream have no such sink, so there the message is only committed past. | **Dead-letter**: a poison/expired/rejected message is removed from the main flow into the (default or configured) dead-letter sink rather than looping forever or vanishing. |
+| `ironbus_dead_lettered_total` | A message is dead-lettered: it exceeds `MaxDeliver`, or (with a dead-letter exchange configured) a TTL-expired/rejected message is routed to it. The message is committed past and moved to the dead-letter sink, recording the reason. Each partition and each priority level has a sink of its own. | **Dead-letter**: a poison/expired/rejected message is removed from the main flow into the (default or configured) dead-letter sink rather than looping forever or vanishing. |
 | `ironbus_expired_total` | A message's per-message/per-stream TTL has passed when a consumer reaches it, so it is skipped on read (never delivered) and committed past — its bytes reclaimed by the segment retention reap. Counts only the **reclaimed** (not dead-lettered) expiries; a TTL expiry routed to a dead-letter exchange increments `dead_lettered` instead. | **Expire-and-reclaim**: a perishable message ages out without delivery. Bounded (no per-message timer; piggybacks the reap) and **accounted** (every expiry is in exactly one of `expired` or `dead_lettered`, never a silent drop). |
 | `ironbus_dlq_records_total` | A record is durably written to the dead-letter sink. | DLQ depth (survives restart): the durable complement of `dead_lettered`. |
 | `ironbus_acks_total` | A commit via `ack` (a `term` commits through the same path). | Commit baseline. |
@@ -614,8 +614,8 @@ Over the **same** fixed registry bucket set as `ironbus_fsync_duration_seconds`:
 - `ironbus_deliver_duration_seconds`: the deliver request-path latency (a poll
   that handed out a delivery, on every kind of stream). A poll that delivered
   nothing records nothing.
-- `ironbus_consume_duration_seconds` — the consume (ack) request-path latency (an
-  ack that committed). A fenced/no-op ack records nothing.
+- `ironbus_consume_duration_seconds`: the consume (ack) request-path latency (an
+  ack that committed, on every kind of stream). A fenced/no-op ack records nothing.
 
 ### Per-stream / per-group throughput + per-ack-level counters (#571)
 
@@ -625,6 +625,9 @@ ironbus_group_consumed_total{group=...}               records consumed (acked) p
 ironbus_throughput_labels_dropped_total               distinct stream/group labels refused at the cap (a cardinality-pressure signal)
 ironbus_produce_ack_level_total{level="c0|c1|c2"}     records produced at each ack level (no-ack / server-ack / server+client-ack)
 ```
+
+Groups with the same name in different streams, partitions or priority levels share a
+series.
 
 The `stream` / `group` labels are bounded + overflow-folded NAMES (the same hard
 1024-series cap and `__overflow__` fold as `ironbus_consumer_lag_records`), tracked
@@ -648,7 +651,8 @@ The per-stream parity of the counters the **default** stream emits globally
 (`ironbus_delivered_total` / `ironbus_acks_total` / `ironbus_dead_lettered_total` /
 `ironbus_filtered_total`), keyed by the NAMED stream. The **DEFAULT stream is never
 labelled here** — its global counters stay byte-for-byte unchanged, and every stream
-still contributes to those globals exactly as before.
+still contributes to those globals exactly as before. The partitions or priority levels of
+a stream count together.
 
 **Bounded cardinality (the #600 crux).** Adding a per-stream label must not let an
 unbounded number of stream names explode the series count and OOM the node. Two nested

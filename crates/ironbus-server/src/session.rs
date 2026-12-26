@@ -2415,7 +2415,7 @@ impl Session {
     }
 
     /// What this connection reads of its stream.
-    fn stream_part(&self) -> StreamPart {
+    pub(crate) fn stream_part(&self) -> StreamPart {
         match self.partition {
             Some(partition) => StreamPart::Partition(partition),
             None if self.priority_bound => StreamPart::Levels,
@@ -7446,8 +7446,8 @@ mod tests {
             "produce_in_stream_with_subject",
             "produce_in_stream_prioritized",
             // Durable work-group cursor checkpoints (the #1177 blocking miss lived here).
-            "checkpoint_in_stream",
-            "maybe_checkpoint_in_stream",
+            "save_group",
+            "save_group_if_due",
             // Stream lifecycle — materializes the stream's own log / partition sub-logs / priority lanes.
             "declare_stream",
             "declare_partitioned_stream",
