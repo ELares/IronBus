@@ -68,9 +68,9 @@
 //!   broker's one default-stream read plane, and a `LeafPush` is applied to the one configured hub
 //!   receive log. Mapping named streams to distinct served read planes / receive logs is the
 //!   multi-partition follow-up (#693).
-//! * **Auth / TLS is minimal (loopback / trusted).** The accept loop trusts the transport; per-puller
-//!   authn/z + TLS for a cross-cluster link is the hardening follow-up (the same posture the geo /
-//!   leaf / federation pull side and the data-plane peer transport ship today).
+//! * **There is no login and no encryption.** Whoever reaches the port can pull the served stream and push
+//!   to the hub. So the CLI opens the port only on loopback, and only if clients need no login either, or
+//!   with `--insecure-plaintext-peers`. A login for these links is the hardening follow-up (#766).
 //! * **Two-OS-PROCESS `ironbus serve`-to-`ironbus serve` validation is the #636 t4g hardware run.** The
 //!   accept loop is proven over a REAL loopback `TcpStream` IN-PROCESS (a client socket connects to the
 //!   spawned listener and exercises the real accept + serve path); the multi-process run stalls on the
@@ -82,7 +82,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironbus_proto::frame::{
     decode_frame_with_cap, encode_frame, FrameDecode, FrameError, FrameType,
@@ -94,6 +94,7 @@ use super::geo::{
     MirrorPullRequest, MirrorPullResponse, OriginServer, MAX_GEO_PULL_BYTES, MAX_ORIGIN_STREAM_LEN,
 };
 use super::leaf::{HubPushReceiver, LeafPushRequest, LeafPushResponse, MAX_LEAF_PUSH_BYTES};
+use crate::obs::Throttle;
 use ironbus_core::clock::Clock;
 
 /// How long the cross-cluster serve threads (the accept loop, a per-connection reader) sleep / block
@@ -137,6 +138,8 @@ pub struct CrossClusterServeConfig<F: Filesystem, C: Clock> {
     /// accept path entirely. Behind a `Mutex` so the per-connection readers serialize their appends
     /// through the receiver's one writer (the single-writer invariant across connections).
     pub hub_receiver: Option<Arc<Mutex<HubPushReceiver<F, C>>>>,
+    /// How many connections can be open at a time. Any more are closed at once.
+    pub max_connections: usize,
 }
 
 impl<F: Filesystem, C: Clock> CrossClusterServeConfig<F, C> {
@@ -239,9 +242,25 @@ fn run_serve_listener<F, C>(
     // episode rather than once per refused link (#870): under thread/fd exhaustion a per-link warn would
     // itself be a log-volume vector. Reset by the next successful spawn (see `on_reader_spawn_result`).
     let mut spawn_warned = false;
+    // Every reader holds a clone until it ends, so the number of clones is the number of open connections.
+    let open = Arc::new(());
+    let started = Instant::now();
+    let mut full = Throttle::default();
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _addr)) => {
+                if Arc::strong_count(&open) > config.max_connections {
+                    let now = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    if let Some(held_back) = full.admit(now) {
+                        let limit = config.max_connections;
+                        tracing::warn!(
+                            limit,
+                            held_back,
+                            "refusing a link from another cluster: too many are open"
+                        );
+                    }
+                    continue;
+                }
                 // The listener is NON-BLOCKING so the accept loop can poll shutdown; on BSD/macOS an
                 // accepted stream INHERITS the listener's `O_NONBLOCK`, which would make a blocking read
                 // return `WouldBlock` instantly and hot-spin instead of parking on an idle link (the
@@ -258,6 +277,7 @@ fn run_serve_listener<F, C>(
                 let serve_plane = config.serve_plane.clone();
                 let hub_receiver = config.hub_receiver.clone();
                 let sd = Arc::clone(shutdown);
+                let open = Arc::clone(&open);
                 // Spawn a detached reader for this cross-cluster link. Previously the spawn `Result` was
                 // discarded with `let _ =`, silently dropping the accepted link (and tight-looping
                 // accept-then-drop) on an EAGAIN/ENOMEM spawn failure (#870). Now surface it via tracing
@@ -266,6 +286,7 @@ fn run_serve_listener<F, C>(
                     .name("ib-xcluster-read".to_string())
                     .spawn(move || {
                         run_serve_reader(stream, serve_plane.as_ref(), hub_receiver.as_ref(), &sd);
+                        drop(open);
                     });
                 if super::on_reader_spawn_result(
                     &spawn_result,
@@ -537,7 +558,6 @@ mod tests {
     use ironbus_storage::fs::StdFs;
     use ironbus_storage::log::{Append, Log, LogConfig};
     use std::net::{Ipv4Addr, TcpStream};
-    use std::time::Instant;
 
     /// The per-pull budgets the client uses (the geo plane's own pull max constants are private; a
     /// generous request makes a multi-round catch-up over the real socket).
@@ -671,6 +691,7 @@ mod tests {
         CrossClusterServeConfig {
             serve_plane: Some(Arc::new(origin.read_plane().expect("read plane"))),
             hub_receiver: None,
+            max_connections: 4,
         }
     }
 
@@ -765,6 +786,7 @@ mod tests {
         let config = CrossClusterServeConfig {
             serve_plane: None,
             hub_receiver: Some(Arc::clone(&receiver)),
+            max_connections: 4,
         };
 
         let addr = free_addr();
@@ -825,6 +847,54 @@ mod tests {
         runtime.stop();
     }
 
+    /// Whether the listener closes a new connection at once, instead of waiting for a request.
+    fn is_refused(addr: SocketAddr) -> (bool, TcpStream) {
+        let mut stream = TcpStream::connect(addr).expect("connects");
+        let patience = host_scaled(Duration::from_millis(300));
+        stream.set_read_timeout(Some(patience)).unwrap();
+        let refused = match stream.read(&mut [0]) {
+            Ok(count) => count == 0,
+            Err(error) => error.kind() == io::ErrorKind::ConnectionReset,
+        };
+        (refused, stream)
+    }
+
+    /// Links cannot use up the threads and the memory of the broker: there is a limit, and a link that ends makes
+    /// room for another one.
+    #[test]
+    fn only_so_many_links_are_open_at_a_time() {
+        let _guard = crate::cluster::heavy_cluster_test_guard();
+        let dir = tempfile::tempdir().expect("dir");
+        let (origin, _) = leaked_log_with_served_end(dir.path(), "m", 4);
+        let addr = free_addr();
+        let config = serve_only(origin);
+        let limit = config.max_connections;
+        let mut runtime =
+            CrossClusterServeRuntime::start(addr, config).expect("serve-accept binds");
+
+        let mut links = Vec::new();
+        for number in 0..limit {
+            let (refused, link) = is_refused(addr);
+            assert!(!refused, "link {number} of {limit}");
+            links.push(link);
+        }
+        for _ in 0..3 {
+            assert!(is_refused(addr).0, "more than {limit} links");
+        }
+        // Its reader has to notice first that the link has ended.
+        links.pop();
+        let mut link = None;
+        assert!(wait_until(Duration::from_secs(10), || {
+            let (refused, stream) = is_refused(addr);
+            link = Some(stream);
+            !refused
+        }));
+        assert!(is_refused(addr).0, "the new link took the free place");
+        drop(link);
+
+        runtime.stop();
+    }
+
     // ---- GATING: no cross-cluster config spawns nothing ----
 
     /// With NO cross-cluster serve configured, the config is `is_empty()` and the CLI never starts the
@@ -835,6 +905,7 @@ mod tests {
         let empty: CrossClusterServeConfig<StdFs, ManualClock> = CrossClusterServeConfig {
             serve_plane: None,
             hub_receiver: None,
+            max_connections: 4,
         };
         assert!(
             empty.is_empty(),

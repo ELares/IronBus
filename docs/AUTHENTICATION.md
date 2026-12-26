@@ -230,16 +230,20 @@ Violation, indistinguishable on the wire from an authentication failure.
 or consumer state.** No produce/consume path is in the admin set, and no admin
 action is reachable from `publish` or `subscribe`.
 
-Today the only diagnostics surface that exists in the binary is the read-only
-`/admin` HTTP endpoint on the embedded health server (off by default behind
-`serve --enable-admin`), which is currently **UNAUTHENTICATED** and shares the
-loopback/trusted-network trust model of `/metrics` (#99, #105). This spec brings
-that surface, and the larger #15 / #136 diagnostic command tree, under the `admin`
-scope when connection-scoped auth is enabled. The following require `admin`:
+**The HTTP port (`serve --health-addr`) is not covered yet: it has no login for
+anybody, also if clients of the broker need one.** Whoever reaches it can read
+`/metrics`, which names streams and groups, and the read-only `/admin` snapshot if
+`serve --enable-admin` turns it on (#99, #105). So the broker refuses to open this port
+where other hosts can reach it, unless `--health-allow-public` accepts that. To let
+others in, put a proxy with a login in front of it.
+
+This spec is to bring `/admin`, and the larger #15 / #136 diagnostic command tree, under
+the `admin` scope. The following require `admin`, or will once they can be reached over a
+connection:
 
 - **Stored-data introspection.** The read-only `/admin` operational snapshot
   (durable head, cursors, lag, per-group state, DLQ depth, the config echo). It
-  exposes stored offsets and operational state, so it is `admin`-gated. The liveness
+  exposes stored offsets and operational state, so it belongs behind `admin`. The liveness
   probes `GET /healthz` and `GET /readyz` carry no stored data and stay ungated; the
   `GET /metrics` exposure decision is owned by #107 (the endpoint hardening issue)
   and is cross-referenced, not redefined here.
@@ -526,20 +530,20 @@ matter who has created or published it, and also after a restart.
 
 Most of the connection-scoped auth model below SHIPS today (#631 / #633 / #635). Auth is opt-in: a broker
 with no configured auth table is unauthenticated (the dev default, unchanged), and a broker with an auth
-table pins the identity and scope set at the `Connect` handshake. What remains is the TLS transport (#766).
-A row is only present if it says **IMPLEMENTED**.
+table pins the identity and scope set at the `Connect` handshake. TLS needs a build with the `tls` Cargo
+feature (#766), see [TRANSPORT.md](TRANSPORT.md).
 
 | Item | Status | Owner |
 | --- | --- | --- |
 | Populated `Connect`/`Info` handshake bodies carrying the mechanism + credential (`parse_connect_auth`) | **IMPLEMENTED** | #631 |
 | Bearer token (SHA-256 storage, constant-time compare) | **IMPLEMENTED** | #631 |
 | Username/password (Argon2id m=19 MiB, t=2, p=1) | **IMPLEMENTED** | #631 |
-| mTLS SAN identity (URI-then-DNS, CN excluded, no-match rejected) | Verification **IMPLEMENTED** (#631), but **inert until the TLS transport lands** (#766) | #631, #766 |
+| mTLS SAN identity (URI-then-DNS, CN excluded, no-match rejected) | **IMPLEMENTED** in builds with the `tls` feature | #631, #766 |
 | The three scopes (publish/subscribe/admin, no implication) | **IMPLEMENTED** | #631 |
-| Admin scope on `/admin` and the #15/#136 diagnostics | Admin scope **IMPLEMENTED** (#631); mutating admin verbs remain open (#299) | #631, #299 |
+| Admin scope on `/admin` and the #15/#136 diagnostics | **NOT implemented**: the HTTP port has no login. The scope itself exists (#631), for example for declaring streams; mutating admin verbs remain open (#299) | #631, #299 |
 | Additive credential-set rotation (no expiry timer; add-then-remove) | **IMPLEMENTED** | #631 |
 | Uniform Authorization Violation `Err` (no oracle) | **IMPLEMENTED** (constant-time, one `AuthError::Violation`) | #631 |
-| TLS 1.3 transport that carries the credential on a non-loopback bind | Specified, **NOT implemented** — the wire is plaintext today | #766 |
+| TLS 1.3 transport that carries the credential on a non-loopback bind | **IMPLEMENTED** in builds with the `tls` feature. Without it, a non-loopback bind takes `--insecure-plaintext-wire` | #766 |
 | Failed-auth lockout and per-source pre-auth DoS defenses (per-IP rate limit, half-open cap, lockout) | **IMPLEMENTED** | #633 |
 | Secret-file fail-closed permissions; security audit events | **IMPLEMENTED** (secret-file perms + the structured audit-event stream) | #109, #635 |
 
@@ -587,5 +591,5 @@ ironbus passwd --auth-config <path> --user <name> [--scopes publish,subscribe,ad
 - [INVARIANTS.md](INVARIANTS.md): I6 (ordering never consults the wall clock),
   whose clock-seam discipline the no-expiry-timer rotation honors.
 - [CLI.md](CLI.md): the `serve --enable-admin` flag and the `/admin`, `/healthz`,
-  `/readyz`, `/metrics` endpoints this spec scope-gates.
+  `/readyz`, `/metrics` endpoints.
 - The README "Secure by default" section and the security epic #18.

@@ -879,6 +879,7 @@ These events go with the metrics above and say where and why. The names are the 
 | `the position of a consumer group cannot be saved; …` | warn | `stream`, `group`, `error`, `held_back` | No request fails because of this. The broker tries again later. If it crashes before that works, the group gets messages again that it has confirmed. |
 | `consumer groups whose position could not be saved at the stop get messages again that they have confirmed` | error | `groups` | The number of these groups. The broker ends with exit code 70 then. |
 | `cannot accept a connection` | warn | `error`, `held_back` | If too many files are open, the connection waits until there is a free one, but macOS closes it ([CONFIG.md](CONFIG.md#open-files)). |
+| `refusing a link from another cluster: too many are open` | warn | `limit`, `held_back` | The port for links between clusters has as many connections as `--max-connections` allows ([TRANSPORT.md](TRANSPORT.md#26-the-port-for-links-between-clusters)). |
 | `a replica cannot store what its leader has sent; trying again` | warn | `partition`, `error`, `held_back` | A cluster node cannot keep up with the leader of the partition, for example because its disk is full. It tries again every second. Until it succeeds, messages that need its confirmation (quorum) wait. |
 
 `log` is the directory of the log concerned; `stream` is empty for the default stream. An event

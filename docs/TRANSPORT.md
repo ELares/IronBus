@@ -20,7 +20,8 @@ specified separately in #106.
 > - **The default loopback bind stays zero-config** (no TLS, no auth, no flag) —
 >   byte-for-byte the historical dev path.
 > - **`--features tls` build, `--tls-cert` + `--tls-key`: HONORED.** The wire is
->   TLS 1.3-encrypted; a non-loopback bind is allowed with no plaintext opt-in.
+>   TLS 1.3-encrypted; a non-loopback bind is allowed with no plaintext opt-in, if
+>   clients need a login (`--auth-config`) or a certificate (`--tls-client-ca`).
 >   Exactly ONE of the pair is incomplete material and is REFUSED fail-closed; the
 >   private key is `StrictModes`-checked (owner-only) before it is read.
 > - **DEFAULT (non-`tls`) build, any `--tls-cert`/`--tls-key` (flag OR
@@ -42,8 +43,8 @@ specified separately in #106.
 >   TLS-terminated-upstream pattern (a mesh / proxy / VPN encrypts the wire; the
 >   broker terminates plaintext + auth behind it) — and always emits a LOUD startup
 >   WARNING that the broker wire is plaintext.
-> - **`--insecure-plaintext-wire` WITHOUT auth is REFUSED** — never plaintext AND
->   anonymous off loopback.
+> - **A non-loopback bind WITHOUT auth is REFUSED**, encrypted or not: off loopback,
+>   nobody connects anonymously.
 >
 > The precondition is checked pre-listen on the resolved address, so there is no
 > window where an unprotected non-loopback socket accepts a connection. The
@@ -62,9 +63,8 @@ specified separately in #106.
 > once blocked all of this is RESOLVED (aws-lc-rs behind the `tls` feature,
 > ADR-0004, a documented `deny.toml` C-FFI exception like `zstd-sys`; the default
 > and `edge-min` builds stay byte-for-byte pure-Rust). The
-> pre-auth DoS knobs (section 3) are parsed, validated, and surfaced with safe
-> defaults, but their accept-loop *enforcement* (the per-IP token bucket + half-open
-> cap + `connections_rejected_total{reason}`) is the next PR. The at-rest
+> pre-auth DoS defenses (section 3) are enforced on every non-loopback bind, encrypted
+> or not (#633). The at-rest
 > encryption (#108) and the audit-event export stream (#109/#635) remain
 > specified-only. See [THREAT_MODEL.md](THREAT_MODEL.md) for the honest posture.
 > Where this document constrains the handshake it cites #11 (the wire protocol and
@@ -82,9 +82,9 @@ away thinking IronBus can be put on a hostile network with a config that only
 > cert is REFUSED there rather than accepted as a false promise of encryption. In
 > either build a non-loopback plaintext bind is REFUSED unless the operator
 > EXPLICITLY passes `--insecure-plaintext-wire` together with an auth identity, the
-> honest, loudly-warned opt-in for a plaintext wire with TLS terminated upstream. A
-> plaintext wire is never anonymous off loopback, and the broker refuses to start —
-> before the listener opens, with an actionable error — in every other case.
+> honest, loudly-warned opt-in for a plaintext wire with TLS terminated upstream. No
+> wire, encrypted or not, is anonymous off loopback, and the broker refuses to start,
+> before the listener opens, with an actionable error, in every other case.
 > Zero-config plaintext exists only on the loopback interface, where the trust
 > boundary is the host itself.
 
@@ -227,88 +227,62 @@ non-loopback). The classification is made on the resolved bind address, not on
 the literal string the operator typed, so a hostname that resolves to a routable
 address is non-loopback.
 
-### 2.2 The precondition: the honest non-loopback matrix (refuse until native TLS)
+### 2.2 The precondition: encryption and a login
 
-The intended end-state is that a non-loopback bind requires BOTH TLS material AND
-an auth identity. But the native TLS 1.3 handshake is **not yet implemented**
-(#107: there is no allowed pure-Rust crypto provider on the `deny.toml` allowlist,
-so rustls cannot run a handshake). A `--tls-*` cert therefore **cannot encrypt the
-wire in this build**, and accepting one would falsely imply encryption that is not
-delivered — the single defect this posture removes. Until #107 lands, the
-non-loopback matrix is:
+A build without the `tls` Cargo feature has no TLS stack, so it cannot encrypt the
+wire itself. Apart from that, the rules are the same for every build:
 
-1. **Any `--tls-*` material set** (`--tls-cert`, `--tls-key`, or
-   `--tls-client-ca`, by flag OR `IRONBUS_TLS_*` env) → **REFUSED** with a typed
-   usage error naming the flag. Reserved/not-yet-honored: a cert cannot encrypt
-   today, so it must never be accepted as a promise of encryption. This is checked
-   FIRST and on **any** bind — even loopback — so a stray cert never creates a
-   false impression of safety anywhere. (The loopback zero-config path is
-   unaffected because it passes no `--tls-*`.)
-2. **Non-loopback, no opt-in** → **REFUSED**. There is no silent plaintext: bind a
-   loopback address and terminate TLS upstream, pass `--insecure-plaintext-wire`,
-   or wait for native TLS (#107).
-3. **Non-loopback, `--insecure-plaintext-wire`, WITH an auth identity** →
+1. **Files for TLS that cannot encrypt** → **REFUSED** on any bind, even loopback:
+   any `--tls-*` value (flag or `IRONBUS_TLS_*`) in a build without TLS, and in a build
+   with TLS only a part of the files (`--tls-cert` and `--tls-key` go together, and
+   `--tls-client-ca` needs both). They would imply an encryption that is not delivered.
+2. **Loopback** → **ALLOWED** with zero config (no TLS, no auth, no opt-in).
+3. **Non-loopback, not encrypted, no opt-in** → **REFUSED**. There is no silent
+   plaintext: set `--tls-cert` and `--tls-key`, bind a loopback address and terminate
+   TLS upstream, or pass `--insecure-plaintext-wire`.
+4. **Non-loopback, NO auth identity** → **REFUSED**, encrypted or not. Encryption keeps
+   others from listening in, but it does not say who may connect. An auth identity is a
+   login (`--auth-config`, #106) or a certificate that every client must show
+   (`--tls-client-ca`).
+5. **Non-loopback, encrypted, WITH an auth identity** → **ALLOWED**.
+6. **Non-loopback, `--insecure-plaintext-wire`, WITH an auth identity** →
    **ALLOWED** as an explicit plaintext opt-in. This is the legitimate
    TLS-terminated-upstream pattern: a mesh / proxy / VPN encrypts the wire and the
    broker terminates plaintext + auth behind it. A **loud startup WARNING** is
-   always emitted stating the broker wire is plaintext. An auth identity (#106: a
-   bearer token, a username and password) is still required, so the wire is
-   authenticated, never anonymous.
-4. **Non-loopback, `--insecure-plaintext-wire`, NO auth identity** → **REFUSED**.
-   The opt-in accepts a plaintext WIRE, never anonymous network access; plaintext
-   AND anonymous off loopback is the worst case and is refused by construction.
-5. **Loopback** → **ALLOWED** with zero config (no TLS, no auth, no opt-in).
+   always emitted stating the broker wire is plaintext.
 
-The accidental-public-broker mistake the first draft allowed (bind a routable
-address, no TLS, no auth) and the misleading-cert mistake (a `--tls-cert` that
-implied encryption while the wire was served plaintext) are exactly the states
-this matrix makes unreachable. When native TLS lands (#107), the `--tls-*` path is
-re-enabled to actually encrypt and rejoins this decision (restoring the intended
-TLS-material-AND-auth precondition, with `--tls-client-ca` again satisfying both
-halves for mTLS).
+Every non-loopback bind, encrypted or not, has the limits of section 3 for clients that
+have not logged in yet.
+
+The accidental-public-broker mistake (bind a routable address, no TLS, no auth) and the
+misleading-cert mistake (a `--tls-cert` that implies encryption while the wire is served
+plaintext) are exactly the states this matrix makes unreachable.
 
 ### 2.3 Validated at startup, before the listener opens, fail-closed
 
 The matrix is evaluated **during startup configuration validation, before the
-broker binds the listening socket**. The ordering is normative: the broker first
-refuses any `--tls-*` material (reserved/not-yet-honored), then resolves and
-classifies the bind address, and for a non-loopback bind confirms the explicit
-`--insecure-plaintext-wire` opt-in and at least one auth identity are present, and
-only then opens the listener. In every refusing case the broker **exits non-zero
+broker binds the listening socket**. In every refusing case the broker **exits non-zero
 with an actionable error and never opens a network listener**. No partial state is
 exposed: there is no window where a non-loopback socket is accepting connections
-before the check runs.
+before the check runs. `ironbus serve --check-only` and `ironbus config validate` run the
+same check.
 
 The error messages are actionable: each names the offending flag or bind address
-and points at the honest way forward. Representative forms:
+and points at the honest way forward. In a build with TLS, for example:
 
 ```
-error: --tls-cert is not yet honored: the TLS 1.3 handshake is the flagged
-  follow-up #107 (no allowed pure-Rust crypto provider is on the deny.toml
-  allowlist yet), so a TLS cert CANNOT encrypt the wire in this build — accepting
-  it would falsely imply encryption that is not delivered. To bind a non-loopback
-  address today, terminate TLS upstream (mesh / proxy / VPN) and bind a loopback
-  address, or pass --insecure-plaintext-wire to explicitly accept a plaintext wire
-  WITH auth, or wait for native TLS (#107).
+error: refusing to listen on `0.0.0.0:7777` without encryption: other hosts can reach
+  this address. Set --tls-cert and --tls-key, or listen on a loopback address (the
+  default is 127.0.0.1:7777). If something in front of the broker encrypts the
+  connections (a mesh, a proxy, a VPN), pass --insecure-plaintext-wire.
 ```
 
 ```
-error: non-loopback bind `0.0.0.0:7777` refused: the TLS 1.3 handshake is not yet
-  implemented (#107), so the wire cannot be encrypted; bind a loopback address and
-  terminate TLS upstream, pass --insecure-plaintext-wire to explicitly accept a
-  plaintext wire with auth, or wait for native TLS. There is NO --tls-* path today.
-  To run with zero config, bind a loopback address (the default 127.0.0.1:7777).
+error: refusing to listen on `0.0.0.0:7777` without a login: other hosts can reach this
+  address, and encryption does not say who may connect. Set --auth-config <file>, or
+  --tls-client-ca to let in only clients with a certificate, or listen on a loopback
+  address (the default is 127.0.0.1:7777).
 ```
-
-```
-error: --insecure-plaintext-wire on non-loopback `0.0.0.0:7777` requires an auth
-  identity: the opt-in accepts a PLAINTEXT wire (with TLS terminated upstream), but
-  NEVER anonymous network access. Set --auth-config <identity-table> so network
-  clients are authenticated.
-```
-
-(The flag names are the #14 / #106 keys; the `--tls-*` spellings are reserved now
-and re-enabled when native TLS lands.)
 
 ### 2.4 No override into network-anonymous; the only plaintext opt-in is explicit, authenticated, and loud
 
@@ -322,15 +296,13 @@ it).
 
 There is exactly **one** opt-in, and it is intentionally narrow: a
 **plaintext WIRE** (never plaintext + anonymous) via `--insecure-plaintext-wire`
-**with an auth identity**. It exists because the native TLS 1.3 handshake is not
-yet wired (#107), so without it a non-loopback bind would be impossible even for
-the legitimate, common deployment where a mesh / proxy / VPN already encrypts the
-wire and the broker terminates plaintext + auth behind it. Three properties keep
-it honest: (a) it never permits anonymous access — an auth identity is still
-required; (b) it is `insecure`-named and emits a LOUD startup warning every boot,
-so it cannot be set-and-forgotten silently; and (c) it is the *only* way to bind
-non-loopback, so an operator cannot stumble onto plaintext by misconfiguring TLS —
-a `--tls-*` cert is refused outright, never silently downgraded to plaintext.
+**with an auth identity**. It exists for the legitimate, common deployment where a
+mesh / proxy / VPN already encrypts the wire and the broker terminates plaintext + auth
+behind it. Two properties keep it honest: (a) it never permits anonymous access, an auth
+identity is still required; and (b) it is `insecure`-named and emits a LOUD startup
+warning every boot, so it cannot be set-and-forgotten silently. An operator cannot
+stumble onto plaintext by misconfiguring TLS either: incomplete files are refused
+outright, never silently downgraded to plaintext.
 
 Zero-config plaintext otherwise exists only on loopback. A loopback bind MAY run
 without TLS, without auth, and without the opt-in, silently (no warning), because
@@ -354,17 +326,20 @@ the same fail-closed bind invariant applies, enforced pre-listen by
   inert (byte-for-byte the standalone broker).
 - **Loopback peer bind** (`127.0.0.0/8` / `::1`) → ALLOWED silently: the trust
   boundary is the host (dev, CI, a single-host or loopback-harness cluster).
+- **Loopback peer bind, but clients need a login** (`--auth-config` or `--tls-client-ca`)
+  → REFUSED, because any program on the host could read all messages through the peer
+  wire without one. Set `--cluster-secret-file` with `--cluster-peer-auth required` (the
+  default), or pass `--insecure-plaintext-peers` to accept that, with the same warning.
 - **Non-loopback peer bind, no opt-in** → REFUSED before the listener opens.
 - **Non-loopback peer bind, `--insecure-plaintext-peers`** → ALLOWED as an explicit
   opt-in; a loud startup WARNING is always emitted.
 
-`--cluster-secret-file` does **not** change this bind decision (see the scope note
-below): it HMAC-hardens **both** the metadata wire (#1067 Inc 2) and the data-plane
-wire (#1067 Inc 3), but enforcement is only downgrade-proof once
-`--cluster-peer-auth` reaches `required` — at the default/off (or the `permissive`/
-`signed` migration rungs) the wire still accepts plaintext, so a non-loopback bind
-still needs `--insecure-plaintext-peers`. The two are **complementary**, not mutually
-exclusive.
+`--cluster-secret-file` does **not** change the decision on a non-loopback bind (see the
+scope note below): it HMAC-hardens **both** the metadata wire (#1067 Inc 2) and the
+data-plane wire (#1067 Inc 3), but it encrypts neither, so such a bind still needs
+`--insecure-plaintext-peers`. The two are **complementary**, not mutually exclusive. With
+the secret, a node takes only signed frames, unless `--cluster-peer-auth` names one of the
+migration rungs `permissive` and `signed`.
 
 **Interim HMAC peer authentication — the raft METADATA wire.** A cluster-wide
 `--cluster-secret-file` (a file of ≥ 32 random bytes, `head -c 32 /dev/urandom > f`,
@@ -400,11 +375,11 @@ per-node identity (one symmetric key — a compromised secret-holder can still f
 captured valid frame can be re-injected; raft term/index idempotence and the ISR's
 monotonic frontier blunt it, but there is no per-connection nonce yet — the `ver`
 byte leaves room for a future MAC version to add one). Per-node identity +
-confidentiality + anti-replay is native mTLS on the peer wire, #766. Enforcement is
-also only downgrade-proof at `--cluster-peer-auth required`; the pre-`required` rungs
-still accept plaintext, which is why `--cluster-secret-file` alone does not satisfy a
-non-loopback bind (the operator accepts a possibly-plaintext wire with
-`--insecure-plaintext-peers` until the fleet reaches `required`).
+confidentiality + anti-replay is native mTLS on the peer wire, #766. Because
+the frames are cleartext on every rung, `--cluster-secret-file` alone does not satisfy a
+non-loopback bind: the operator accepts that with `--insecure-plaintext-peers`. Enforcement
+is also only downgrade-proof at `--cluster-peer-auth required` (the default with a secret);
+the rungs before it still accept unsigned frames.
 
 **Rollout ladder (`--cluster-peer-auth off|permissive|signed|required`).** A
 frame-format change cannot be flipped on a live cluster at once — a node that both
@@ -440,16 +415,27 @@ members of one cluster (`--cluster-id` / `--cluster-peer`, #717/#718). The guard
 enforced at the **CLI boundary** (`ironbus serve`), pre-listen; the server crate's
 `ClusterRuntime::start` / `DataPlaneRuntime::start` do not themselves enforce it, so
 a library embedder that opens a peer listener without the CLI must apply its own
-bind policy. Two wires are explicitly **out of this increment's scope** and tracked
-separately: (a) the **cross-cluster serve** / leaf-hub / federation listeners
-(bound at `--addr` + 2, #738/#766), which carry `LeafPush` appends between distinct
-clusters and are not covered by `--insecure-plaintext-peers` — today they ride the
-client-wire opt-in, so enabling `--insecure-plaintext-wire` also exposes that
-cross-cluster append endpoint, and hardening it is a follow-up alongside the
-leaf/federation auth work (#766); and (b) cryptographic **peer authenticity**
-itself (the interim HMAC, #1067 Increments 2–3, and ultimately mTLS #766). This
-increment closes the "silently plaintext, unguarded non-loopback peer bind" hole;
-it does not yet make a peer's claimed identity trustworthy.
+bind policy. Cryptographic **peer authenticity** itself (the interim HMAC, #1067
+Increments 2 and 3, and ultimately mTLS #766) is out of its scope: it closes the
+"silently plaintext, unguarded non-loopback peer bind" hole, but it does not make a
+peer's claimed identity trustworthy.
+
+### 2.6 The port for links between clusters
+
+A broker with a `--federate` stream of its own or with `--leaf-hub-serve` listens for
+other clusters on one more port, the one of `--addr` plus 2 (#738). This port has **no
+login and no encryption**: whoever reaches it can read the default stream (`--federate`)
+or write to the leaf hub (`--leaf-hub-serve`). `--insecure-plaintext-wire` does not open
+it, and `--cluster-secret-file` does not protect it. A login for it is tracked with the
+rest of the link authentication (#766). Until then:
+
+- **Loopback, and clients need no login** → ALLOWED silently.
+- **Non-loopback, or clients need a login** (`--auth-config` or `--tls-client-ca`) →
+  REFUSED before anything opens.
+- **`--insecure-plaintext-peers`** → ALLOWED as an explicit opt-in; a loud startup
+  WARNING is always emitted. Only do this in a private network.
+
+It has as many connections as `--max-connections` allows, counted on their own.
 
 ---
 

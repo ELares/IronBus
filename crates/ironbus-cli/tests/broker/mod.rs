@@ -33,6 +33,8 @@ pub fn write_behind_records(data: &Path, bytes: &[u8]) {
 pub struct Broker {
     process: Child,
     addr: String,
+    /// What standard output says before the broker listens, for example warnings.
+    pub first_lines: Vec<String>,
     /// Standard error, line by line.
     pub log: Receiver<String>,
 }
@@ -120,7 +122,7 @@ impl Broker {
         Broker::with_health(serve_with_files(files, data_dir, &extra))
     }
 
-    /// Reads the first line of the output and then closes it, as a supervisor may.
+    /// Reads the output until the broker listens and then closes it, as a supervisor may.
     pub fn start_with_output(
         stdout: Stdio,
         stderr: Stdio,
@@ -145,14 +147,28 @@ impl Broker {
             });
         }
         let mut stdout = process.stdout.take().map(BufReader::new);
+        let mut first_lines = Vec::new();
         let addr = if let Some(stdout) = &mut stdout {
-            let mut started = String::new();
-            stdout.read_line(&mut started).unwrap();
-            after(&started, "ironbus listening on ").to_string()
+            let listening = "ironbus listening on ";
+            loop {
+                let mut line = String::new();
+                let length = stdout.read_line(&mut line).unwrap();
+                if line.starts_with(listening) {
+                    break after(&line, listening).to_string();
+                }
+                assert!(length > 0, "the broker gave up: {first_lines:?}");
+                first_lines.push(line);
+            }
         } else {
             after(&log.recv_timeout(PATIENCE).unwrap(), " addr=").to_string()
         };
-        (Broker { process, addr, log }, stdout)
+        let broker = Broker {
+            process,
+            addr,
+            first_lines,
+            log,
+        };
+        (broker, stdout)
     }
 
     pub fn addr(&self) -> &str {
