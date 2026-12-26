@@ -904,7 +904,7 @@ fn produce_gate_l0_fold_never_consumes_an_l1_fast_reject_delta() {
 // Real symbol cross-reference: `ironbus_storage::streamset::StreamSet::commit_tick`
 // (`crates/ironbus-storage/src/streamset.rs:638`) generalizes the single-log group-commit ACROSS the
 // per-stream logs. In ONE tick over the DIRTIED streams it runs three passes:
-//   - PASS 1 flush (`streamset.rs:659`, `Log::flush_no_sync` `log.rs:3110`): drain each dirtied
+//   - PASS 1 flush (`streamset.rs`, `Log::flush_pending`): drain each dirtied
 //     stream's pending bytes to the page cache;
 //   - PASS 2 barrier FAN-OUT (`streamset.rs:698`, `log.rs:1061` `par_sync_data_only`): issue the K
 //     covering `fdatasync`s (`Log::sync_data_only` `log.rs:3172`) CONCURRENTLY across a bounded
@@ -940,7 +940,7 @@ const DIRTIED_STREAMS: usize = 2;
 /// so a cross-map (advancing stream X's head from stream Y's barrier/data) is representable — and
 /// asserted against.
 struct TwoStreamCommit {
-    /// PASS-1 flushed record bytes per stream (`Log::flush_no_sync`, `streamset.rs:659`). Written
+    /// PASS-1 flushed record bytes per stream (`Log::flush_pending`, `streamset.rs`). Written
     /// Relaxed BEFORE the barrier; each stream's own head, when advanced, must cover THESE bytes.
     data: [AtomicUsize; DIRTIED_STREAMS],
     /// The SHARED barrier work-queue claim cursor: the atomic stand-in for the `Mutex<Vec<(usize,

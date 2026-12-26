@@ -103,7 +103,9 @@ covering fsync. A failed fsync is treated as fatal: it freezes the writer
 read-only (the active segment is dropped) and surfaces `WriterFrozen` rather than
 acking, so a record is never acked on a failed durability barrier (under every
 level: even a relaxed level surfaces the fatal `WriterFrozen` rather than acking a
-record the writer can no longer own).
+record the writer can no longer own). Under `sync`, consumers do not get such a record
+either, on any kind of stream: the visible end of a log moves only once the fsync has
+returned.
 
 **The relaxed levels' weaker guarantee (I2 waived, by opt-in).** Under
 `interval` the ack follows the page-cache `write()` and a background window forces
