@@ -1477,7 +1477,7 @@ fn check_failed_partitions<F: Filesystem + Clone>(
         // The index is too high for a partition, so this does not count, and it must stay.
         let other = fs.subdir("p-00001000").unwrap();
         other.create_new("file").unwrap();
-        fs.sync_dir().unwrap();
+        other.sync_dir().unwrap();
 
         let (faulty, control) = FaultFs::new(fs.clone());
         control.fail_change_on(step);
