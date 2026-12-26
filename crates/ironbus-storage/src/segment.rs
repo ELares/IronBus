@@ -1477,9 +1477,11 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         // (`precomputed`) does not apply — the CRC is recomputed over the ciphertext.
         #[cfg(feature = "encryption")]
         let encoded = if let Some(crypto) = self.crypto.clone() {
+            // Such a record is stored without its subject, so the engine refuses to filter by subject. The shared log,
+            // whose records need their stream tag, is never encrypted.
             debug_assert!(
-                subject.is_empty() && stream_tag.is_empty(),
-                "at-rest encryption carries no subject/stream-tag slot in v1 (#780)"
+                stream_tag.is_empty(),
+                "at-rest encryption carries no stream-tag slot in v1 (#780)"
             );
             encrypt_and_frame(
                 record,

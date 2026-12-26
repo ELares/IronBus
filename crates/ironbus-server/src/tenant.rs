@@ -19,9 +19,15 @@
 //!   can never descend into another tenant's subtree (subject matching is token-by-token and the
 //!   tenant id is a whole leading token) — [`TenantId::scope_subject`];
 //! * a consumer-group name is scoped by the stream it is paired with (group state is keyed by
-//!   `(stream, group)`), so scoping the stream already isolates the group; the one group-only
-//!   routing seam (the transaction back-check listener group) is scoped explicitly via
-//!   [`TenantId::scope_group`].
+//!   `(stream, group)`), so scoping the stream already isolates the group. [`TenantId::scope_group`]
+//!   scopes a group where that is not enough: on a stream that another tenant exports, for the
+//!   listeners to transaction back-checks, and for the default group of the tenant's default stream,
+//!   which is a named stream, so that every group there needs a name.
+//!
+//! The empty stream name is the root log, which belongs to no tenant. Everything that reads or
+//! confirms messages goes by the stream that the connection is on, so a tenant's connection must
+//! never be on that one: from `Connect` on it is on the tenant's default stream, and it goes back
+//! there when it unsubscribes.
 //!
 //! Because the tenant id is drawn from a charset that excludes both delimiters (`/` and `.`) — and
 //! every reserved rune — a client can never inject a delimiter to escape its own prefix: the map
@@ -165,6 +171,13 @@ impl TenantId {
     #[must_use]
     pub fn scope_group(&self, client_group: &str) -> String {
         format!("{}{}{}", self.0, STREAM_DELIM, client_group)
+    }
+
+    /// Whether the stream `scoped_name` belongs to this tenant, so whether [`TenantId::scope_stream`] can give it.
+    #[must_use]
+    pub fn owns_stream(&self, scoped_name: &str) -> bool {
+        let rest = scoped_name.strip_prefix(self.as_str());
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(STREAM_DELIM))
     }
 }
 
@@ -931,6 +944,13 @@ mod tests {
         let ab = TenantId::parse("ab").unwrap();
         assert_ne!(a.scope_subject("x"), ab.scope_subject("x")); // "a.x" != "ab.x"
         assert_ne!(a.scope_stream("x"), ab.scope_stream("x")); // "a/x" != "ab/x"
+        for name in ["", "x", "b/x", "/"] {
+            assert!(a.owns_stream(&a.scope_stream(name)), "{name}");
+            assert!(!a.owns_stream(&ab.scope_stream(name)), "{name}");
+            assert!(!ab.owns_stream(&a.scope_stream(name)), "{name}");
+        }
+        // The root log belongs to no tenant.
+        assert!(!a.owns_stream(""));
     }
 
     #[test]

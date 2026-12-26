@@ -971,6 +971,9 @@ pub enum EngineError {
     /// segments would be written PLAINTEXT. REFUSED fail-closed rather than leak a confidential record
     /// body — per-partition `segment_id`/nonce continuity under encryption is a phase-4 crypto feature.
     EncryptedPartitionedStreamUnsupported,
+    /// A subscription asked for the messages of some subjects only (#594) while at-rest encryption is on (#780 phase
+    /// 3). Encrypted messages are stored without their subject, so the consumer would never get one.
+    EncryptedSubjectFilterUnsupported,
 }
 
 impl core::fmt::Display for EngineError {
@@ -1118,6 +1121,11 @@ impl core::fmt::Display for EngineError {
                  at-rest encryption is on (#780 phase 3): their PartitionedStream sub-logs are not yet \
                  threaded through the at-rest crypto seam, so a declare/produce is refused fail-closed \
                  rather than writing a confidential body in plaintext"
+            ),
+            EngineError::EncryptedSubjectFilterUnsupported => write!(
+                f,
+                "a subscription cannot be filtered by subject while at-rest encryption is on (#780 phase 3): \
+                 encrypted messages are stored without their subject"
             ),
         }
     }
@@ -2657,14 +2665,15 @@ fn validate_group_name(name: &str) -> Result<(), EngineError> {
 /// open. Because the classification is purely by NAME it also holds across a restart (a ghost
 /// `<importer>/…` checkpoint on the exporter's stream is excluded too), with no new durable state.
 ///
-/// Under the active-sharing gate a SAME-tenant own group is a bare client name with NO `/` (a client
-/// group name may not carry `/`, enforced at the wire ingress — ITEM 4), so it can never be mistaken
+/// Under the active-sharing gate, a group of the same tenant is a bare client name with NO `/` (a client
+/// group name may not carry `/`, enforced at the wire ingress, ITEM 4), or it is `<tenant>/`, the group of the
+/// tenant's default stream that needs no name. So it can never be mistaken
 /// for a foreign `<importer>/…` cursor. Fail-closed toward DATA-SAFETY: when the group carries no `/`
-/// tenant token (an own group), or its token MATCHES the stream owner's (a pathological self-import
-/// stays same-tenant), it PINS — never wrongly reaped. Only the server-applied cross-tenant importer
+/// tenant token, or its token MATCHES the stream owner's (as it also does if a tenant imports from
+/// itself), it PINS, so it is never wrongly reaped. Only the server-applied cross-tenant importer
 /// group is ever excluded, and only on a sharing-active broker.
 fn is_foreign_importer_group(stream_id: &str, group: &str) -> bool {
-    // An own group is a bare client name (no `/`, guaranteed by the ITEM-4 ingress guard): it pins.
+    // A bare client name (no `/`, guaranteed by the ITEM-4 ingress guard) is an own group: it pins.
     let Some((group_owner, _)) = group.split_once(crate::tenant::STREAM_DELIM) else {
         return false;
     };
@@ -14614,17 +14623,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// # Errors
     /// [`EngineError::InvalidGroupName`] for a malformed name, [`EngineError::TooManyGroups`] if a new
-    /// group would exceed the per-engine cap, or [`EngineError::InvalidSubject`] for a malformed
-    /// pattern.
+    /// group would exceed the per-engine cap, [`EngineError::InvalidSubject`] for a malformed
+    /// pattern, or [`EngineError::EncryptedSubjectFilterUnsupported`].
     pub fn set_subject_filter_in(
         &mut self,
         group: &str,
         pattern: Option<&str>,
     ) -> Result<(), EngineError> {
-        // Validate the pattern BEFORE creating the group, so a bad pattern never mints a group.
-        if let Some(p) = pattern {
-            SubjectPattern::parse(p).map_err(EngineError::InvalidSubject)?;
-        }
+        self.check_subject_filter(pattern)?;
         if !self.groups.contains_key(group) {
             validate_group_name(group)?;
             if self.max_groups != 0 && self.groups.len() >= self.max_groups {
@@ -14640,6 +14646,18 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .entry(group.to_string())
             .or_insert_with(|| WorkGroup::new(lease_config, now));
         g.filter = pattern.map(str::to_string);
+        Ok(())
+    }
+
+    /// Whether a group can have the filter `pattern`. This is asked first, so that a refusal never creates a group.
+    fn check_subject_filter(&self, pattern: Option<&str>) -> Result<(), EngineError> {
+        let Some(pattern) = pattern else {
+            return Ok(());
+        };
+        SubjectPattern::parse(pattern).map_err(EngineError::InvalidSubject)?;
+        if self.log.is_at_rest_encrypted() {
+            return Err(EngineError::EncryptedSubjectFilterUnsupported);
+        }
         Ok(())
     }
 
@@ -14664,8 +14682,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// # Errors
     /// [`EngineError::InvalidStreamName`] for a malformed named name, [`EngineError::UnknownStream`] for
     /// a never-declared stream, [`EngineError::InvalidGroupName`] for a malformed group name,
-    /// [`EngineError::TooManyGroups`] if a new group would exceed the per-stream cap, or
-    /// [`EngineError::InvalidSubject`] for a malformed pattern.
+    /// [`EngineError::TooManyGroups`] if a new group would exceed the per-stream cap,
+    /// [`EngineError::InvalidSubject`] for a malformed pattern, or
+    /// [`EngineError::EncryptedSubjectFilterUnsupported`].
     pub fn set_subject_filter_in_stream(
         &mut self,
         stream: &str,
@@ -14677,10 +14696,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if stream.is_empty() {
             return self.set_subject_filter_in(group, pattern);
         }
-        // Validate the pattern BEFORE creating the group, so a bad pattern never mints a group.
-        if let Some(p) = pattern {
-            SubjectPattern::parse(p).map_err(EngineError::InvalidSubject)?;
-        }
+        self.check_subject_filter(pattern)?;
         let id = StreamId::named(stream)?;
         // SHARED-WAL mode (#597): a per-subject FILTER on a named stream is fail-closed rejected —
         // a shared-mode record physically CANNOT carry a stored subject (the subject and the stream
@@ -14875,13 +14891,23 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// matches also matches `bp` (a pattern-subset test, [`filter_covered_by_binding`]). Distinct
     /// covering streams are single-home reduced — exactly one NAMED stream routes there, otherwise the
     /// default path is kept (conservative: zero/ambiguous/default all fall back, never a wrong divert).
+    ///
+    /// For a pattern of the tenant `owner`, only bindings to streams of this tenant count. Another one can cover the
+    /// pattern too, for example `>`, which the operator has bound to a stream of its own.
     #[must_use]
-    pub fn covering_named_stream_for_filter(&self, pattern: &str) -> Option<StreamId> {
+    pub fn covering_named_stream_for_filter(
+        &self,
+        pattern: &str,
+        owner: Option<&crate::tenant::TenantId>,
+    ) -> Option<StreamId> {
         let filter = SubjectPattern::parse(pattern).ok()?;
         // Collect the DISTINCT streams whose bound pattern covers the filter (a stream may cover it via
         // several of its own patterns — count it once, so its own overlap is not spuriously ambiguous).
         let mut covering: Vec<StreamId> = Vec::new();
         for (bp, stream) in &self.bindings.entries {
+            if owner.is_some_and(|tenant| !tenant.owns_stream(stream.name())) {
+                continue;
+            }
             let Ok(binding) = SubjectPattern::parse(bp) else {
                 continue;
             };
@@ -18943,6 +18969,27 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_filter_is_refused() {
+        let mut e = open(config(100, 5));
+        e.declare_stream("orders").unwrap();
+        for stream in ["", "orders"] {
+            for pattern in ["", "a..b", "a.>.b", "a*", "a\n"] {
+                let refused = e.set_subject_filter_in_stream(stream, "g", Some(pattern));
+                assert!(
+                    matches!(refused, Err(EngineError::InvalidSubject(_))),
+                    "{stream}, {pattern}: {refused:?}"
+                );
+            }
+            e.set_subject_filter_in_stream(stream, "g", Some("a.*"))
+                .unwrap();
+            let refused = e.set_subject_filter_in_stream(stream, "g", Some("a..b"));
+            assert!(refused.is_err(), "{stream}: {refused:?}");
+            let filter = e.subject_filter_in_stream(stream, "g");
+            assert_eq!(filter, Some("a.*"), "{stream}: the filter has changed");
+        }
+    }
+
+    #[test]
     fn filter_covered_by_binding_is_the_pattern_subset_relation() {
         // #594-B: the covering-stream resolver's pattern-subset test — every subject the FILTER matches
         // is also matched by the BINDING. Drives which named stream a filtered subscribe routes to.
@@ -18976,24 +19023,24 @@ mod tests {
         // the #594-A default-stream path (returns `None`).
         let mut e = open(config(100, 5));
         // No bindings yet: unresolvable -> default path.
-        assert_eq!(e.covering_named_stream_for_filter("orders.*"), None);
+        assert_eq!(e.covering_named_stream_for_filter("orders.*", None), None);
         // Bind `orders.>` to the NAMED stream "orders": `orders.*` is now covered by exactly it.
         e.bind_subject("orders", "orders.>").unwrap();
         assert_eq!(
-            e.covering_named_stream_for_filter("orders.*")
+            e.covering_named_stream_for_filter("orders.*", None)
                 .as_ref()
                 .map(StreamId::name),
             Some("orders")
         );
         // A filter no named binding covers -> default path.
-        assert_eq!(e.covering_named_stream_for_filter("billing.*"), None);
+        assert_eq!(e.covering_named_stream_for_filter("billing.*", None), None);
         // Bind the SAME subtree to a SECOND named stream: now `orders.*` is ambiguous -> default path.
         e.bind_subject("orders-mirror", "orders.>").unwrap();
-        assert_eq!(e.covering_named_stream_for_filter("orders.*"), None);
+        assert_eq!(e.covering_named_stream_for_filter("orders.*", None), None);
         // A filter covered ONLY by a DEFAULT-stream binding stays on the default path (byte-identical to
         // #594-A): bind `audit.>` to the default stream `""`.
         e.bind_subject("", "audit.>").unwrap();
-        assert_eq!(e.covering_named_stream_for_filter("audit.*"), None);
+        assert_eq!(e.covering_named_stream_for_filter("audit.*", None), None);
     }
 
     #[test]

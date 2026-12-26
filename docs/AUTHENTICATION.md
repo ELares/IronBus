@@ -456,6 +456,40 @@ Two things are allowed, but the broker warns about them when it starts: an ident
 without a tenant in a file that has tenants, and a table of a tenant that no identity
 belongs to and that exports nothing. In both cases, a name may be missing or misspelled.
 
+### Tenants
+
+Tenants share a broker without seeing or changing anything of each other, for example
+the customers of a service. Each has streams, subjects, groups and transactions of its
+own. The broker puts the name of the tenant in front of every name that one of its
+connections uses, so a connection cannot even ask for something outside:
+
+| A connection of `acme` uses | In the broker, this is |
+| --- | --- |
+| the stream `orders` | `acme/orders` |
+| the default stream | `acme` |
+| the subject `orders.new` | `acme.orders.new` |
+| all subjects, `>` | `acme.>` |
+
+The full names are in the logs and metrics, and the offline commands take them, for
+example `ironbus stream info`. An identity without a tenant uses them, too: it is an
+operator of the whole broker, as far as its scopes allow. The default stream of the broker
+belongs to no tenant.
+
+- **The login alone decides which tenant a connection belongs to**, and that does not
+  change. A second `Connect` with the login of another tenant closes the connection.
+- The default stream of a tenant is a named stream. What only the default stream of the
+  broker can do, for example broadcast groups, a tenant does not have.
+- The subjects of a tenant lead only to streams of the tenant. What an operator binds to a
+  stream, for example `>`, does not count for tenants.
+- With an export and an import, a tenant can use a stream or a subject of another one.
+  Its consumers have groups of their own there: the group `billing` of `globex` is
+  `globex/billing` on the stream `acme/orders`. They do not move the groups of `acme`,
+  and retention does not wait for them. What `globex` publishes there counts toward the
+  limits of `acme`.
+- Whoever imports a subject gets the messages that were published with it, not the others in
+  the same stream. The consumers of a group share this choice, so they should all subscribe to
+  the same subject: the last one decides for all of them.
+
 ---
 
 ## Authentication status (implemented vs still-specified)

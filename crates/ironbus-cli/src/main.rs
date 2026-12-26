@@ -15900,6 +15900,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Encrypted messages are stored without their subject. So a filtered subscription is refused, or else it would skip
+    /// every message. Consumers of the whole stream get the messages.
+    #[cfg(all(unix, feature = "encryption"))]
+    #[test]
+    fn a_filter_by_subject_is_refused_under_encryption() {
+        use ironbus_server::engine::{EngineError, Poll};
+        let dir = tempfile::tempdir().unwrap();
+        let config = encryption_test_config(&dir.path().join("at-rest.key"));
+        let mut engine = open_disk_engine(&dir.path().join("data"), &config, &[], &[]).unwrap();
+        for stream in ["", "orders"] {
+            let message = Append {
+                timestamp_ms: 1,
+                flags: RecordFlags::EMPTY,
+                key: b"",
+                headers: b"",
+                payload: b"payload",
+            };
+            engine
+                .produce_in_stream_with_subject(stream, &message, b"orders.new")
+                .unwrap();
+            let refused = engine.set_subject_filter_in_stream(stream, "g", Some("orders.>"));
+            assert!(
+                matches!(refused, Err(EngineError::EncryptedSubjectFilterUnsupported)),
+                "{stream:?}: {refused:?}"
+            );
+            engine
+                .set_subject_filter_in_stream(stream, "g", None)
+                .unwrap();
+            let Poll::Message(got) = engine.poll_in_stream(stream, "g", 0).unwrap() else {
+                panic!("{stream:?}: no message");
+            };
+            assert_eq!(&got.record.payload[..], b"payload");
+        }
+    }
+
     /// #780 phase 3 (the reviewer-found LEAK, fail-closed): declaring a partitioned (#693) OR a
     /// priority-lane (#553) stream on an encrypted broker is REFUSED with
     /// `EncryptedPartitionedStreamUnsupported`, and NO confidential body lands anywhere under the data
