@@ -529,6 +529,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "opens real files")]
     fn resolve_for_dir_on_non_linux_is_buffered() {
         // On this build's host: direct/auto degrade to buffered unless it is Linux (where the probe
         // may still say buffered). The point: never a panic, always a resolution.
