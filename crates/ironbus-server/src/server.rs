@@ -16,23 +16,26 @@ use crate::auth::AuthConfig;
 use crate::connz::ConnectionMetrics;
 use crate::engine::GroupRef;
 use crate::obs::Throttle;
-use crate::session::Session;
+use crate::places::Places;
+use crate::session::{Session, Silence};
 use ironbus_core::clock::Clock;
 use ironbus_core::keyshared::MemberId;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::io::is_too_many_files;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// How long the accept loop blocks before re-checking the shutdown flag.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
 
-/// Idle timeout on an accepted connection: a client must make progress (a ping suffices)
-/// within this window or the connection is closed, bounding slow-client (slowloris) holds
-/// on the connection cap.
+/// How long the broker waits for the next bytes of a client that has not logged in yet or is in the middle of a request,
+/// and for one that takes nothing of an answer. Then it closes the connection, so that nobody can fill all places for
+/// connections without doing anything (slowloris).
+///
+/// Between two requests, a client that is logged in can be silent for longer ([`can_stay`]).
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Sets `TCP_NODELAY` on a broker-side socket, BEST-EFFORT (#1028).
@@ -51,6 +54,48 @@ pub(crate) fn set_nodelay_best_effort(stream: &TcpStream) {
     if let Err(e) = stream.set_nodelay(true) {
         tracing::debug!(error = %e, "TCP_NODELAY setsockopt failed; continuing without it");
     }
+}
+
+/// The option for how long nothing has to come from the other end before the system asks whether it is still there.
+#[cfg(target_os = "linux")]
+const KEEPALIVE_IDLE: libc::c_int = libc::TCP_KEEPIDLE;
+#[cfg(target_vendor = "apple")]
+const KEEPALIVE_IDLE: libc::c_int = libc::TCP_KEEPALIVE;
+
+/// Has the system find out whether the machine at the other end is still there while nobody sends anything. It asks after a
+/// minute without a packet, and then every 15 seconds. After four questions without an answer, reading from `stream` fails.
+///
+/// # Errors
+/// An IO error if it cannot do that.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn watch_peer(stream: &TcpStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    for (level, name, value) in [
+        (libc::IPPROTO_TCP, KEEPALIVE_IDLE, 60),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4),
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+    ] {
+        let value: libc::c_int = value;
+        // These are 4 bytes.
+        #[allow(clippy::cast_possible_truncation)]
+        let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let value = std::ptr::addr_of!(value).cast();
+        // SAFETY: `value` points to an integer of `len` bytes that is there until the call returns. The descriptor is open,
+        // because `stream` is.
+        #[allow(unsafe_code)]
+        let result = unsafe { libc::setsockopt(stream.as_raw_fd(), level, name, value, len) };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Not done on other systems, so there no client can be silent for longer than [`CONNECTION_TIMEOUT`].
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn watch_peer(_: &TcpStream) -> std::io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
 }
 
 /// The per-connection byte stream: plaintext TCP, or — behind `--features tls` (ADR-0004, #766) — a
@@ -200,20 +245,44 @@ impl TlsTermination {
     }
 }
 
+/// The limits for connections, and who has a place.
+#[derive(Debug)]
+struct Limits {
+    /// How many connections there can be (`--max-connections`).
+    max_connections: u64,
+    /// [`CONNECTION_TIMEOUT`], except in tests.
+    timeout: Duration,
+    places: Mutex<Places>,
+}
+
+impl Limits {
+    fn new(max_connections: usize) -> Limits {
+        Limits {
+            max_connections: u64::try_from(max_connections).unwrap_or(u64::MAX),
+            timeout: CONNECTION_TIMEOUT,
+            places: Mutex::default(),
+        }
+    }
+
+    fn places(&self) -> MutexGuard<'_, Places> {
+        self.places.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Decrements the active-connection count on drop, so the count is released on both a
 /// normal handler return and a panic unwind. Also records the connection CLOSE on the shared connz
 /// metric (#572), so the close is accounted on every exit path (normal return AND panic unwind),
 /// exactly like the cap slot it releases.
 struct ConnectionSlot {
     /// The connection-cap slot to release on drop.
-    active: Arc<AtomicUsize>,
+    limits: Arc<Limits>,
     /// The shared connz metric to record the close on (#572).
     connz: Arc<ConnectionMetrics>,
 }
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.limits.places().leave();
         // The connection's life ended (handler returned or unwound): record the close off the engine
         // lock, the close half of the accept recorded at admission.
         self.connz.record_close();
@@ -330,7 +399,7 @@ where
         listener,
         engine,
         shutdown,
-        max_connections,
+        Limits::new(max_connections),
         clock,
         progress,
         auth,
@@ -372,7 +441,7 @@ where
         listener,
         engine,
         shutdown,
-        max_connections,
+        Limits::new(max_connections),
         clock,
         progress,
         auth,
@@ -415,7 +484,7 @@ where
         listener,
         engine,
         shutdown,
-        max_connections,
+        Limits::new(max_connections),
         clock,
         progress,
         auth,
@@ -460,7 +529,7 @@ where
         listener,
         engine,
         shutdown,
-        max_connections,
+        Limits::new(max_connections),
         clock,
         progress,
         auth,
@@ -481,7 +550,7 @@ fn serve_inner<F, C>(
     listener: &TcpListener,
     engine: &EngineHandle<F, C>,
     shutdown: &AtomicBool,
-    max_connections: usize,
+    limits: Limits,
     clock: &C,
     progress: &crate::liveness::LivenessBeacon,
     auth: Option<Arc<AuthConfig>>,
@@ -495,13 +564,14 @@ where
     C: Clock + Clone + 'static,
 {
     listener.set_nonblocking(true)?;
-    let active = Arc::new(AtomicUsize::new(0));
+    let limits = Arc::new(limits);
     // A monotonic per-connection counter that mints a distinct key_shared member id (#64) for each
     // accepted connection, so two concurrently-live members never collide in the rendezvous hash.
     // It only needs to be unique among the live connections; wraparound after 2^64 connections is
     // unreachable in any real deployment.
     let next_member = Arc::new(AtomicU64::new(0));
     let mut throttle = Throttle::default();
+    let mut refused = Throttle::default();
     while !shutdown.load(Ordering::Acquire) {
         // Tick the liveness beacon at the TOP of every iteration, before the (possibly blocking)
         // accept. A connection accepted, a connection refused at the cap, AND the idle would-block
@@ -547,7 +617,7 @@ where
                     },
                     None => None,
                 };
-                if active.load(Ordering::Acquire) >= max_connections {
+                if !limits.places().take(Some(limits.max_connections)) {
                     // At capacity: REFUSE by dropping the stream (it closes). Record the refusal on
                     // connz (#572): it never became a live handler, so it counts only as refused, not
                     // accepted/open. Off the engine lock, a single relaxed atomic. Dropping
@@ -555,10 +625,17 @@ where
                     // connection never reached a handler), so the half-open count never leaks.
                     drop(half_open_slot);
                     connz.record_refused();
+                    if let Some(held_back) = refused.admit(clock.now_monotonic_nanos()) {
+                        let max_connections = limits.max_connections;
+                        tracing::warn!(
+                            max_connections,
+                            held_back,
+                            "refused a connection, because there are too many"
+                        );
+                    }
                     drop(stream);
                     continue;
                 }
-                active.fetch_add(1, Ordering::AcqRel);
                 // The source IP, captured for the per-IP failed-auth lockout (#633). It is passed to the
                 // session for the auth-outcome callback ONLY; it is NEVER a metric label (the guard keeps
                 // it internal), so the metric surface stays low-cardinality.
@@ -566,10 +643,9 @@ where
                 // Each handler gets its own cheap clone of the actor handle (a `SyncSender` clone);
                 // they all fan into the same single actor, preserving the single-writer rule.
                 let engine = engine.clone();
-                // The cap slot the handler's `ConnectionSlot` releases on its drop (the matching
-                // `fetch_sub` for the admission `fetch_add` above). The loop keeps the original `active`
-                // handle to UNDO the pre-increment if the spawn itself fails (#866).
-                let slot_active = Arc::clone(&active);
+                // The handler's `ConnectionSlot` gives the place back on its drop. If there is no handler, because
+                // the spawn itself fails, the loop does that (#866).
+                let limits_for_conn = Arc::clone(&limits);
                 let member_id = MemberId::new(next_member.fetch_add(1, Ordering::Relaxed));
                 // A cheap `Arc` clone of the shared, immutable auth table (or `None` on a no-auth
                 // broker), so the handler can pin the connection's scope set at `Connect` time.
@@ -604,7 +680,7 @@ where
                     // The guard decrements the cap slot AND records the connz close on return OR a
                     // panic unwind, so a panicking handler can never leak a slot nor miss a close.
                     let _slot = ConnectionSlot {
-                        active: slot_active,
+                        limits: Arc::clone(&limits_for_conn),
                         connz: Arc::clone(&connz_for_conn),
                     };
                     // Hand the half-open slot (#633) to the session so it is released when the `Connect`
@@ -624,16 +700,17 @@ where
                         peer_ip,
                         audit_for_conn,
                         half_open_slot,
+                        &limits_for_conn,
                     );
                 });
                 if spawn_outcome.is_err() {
                     // The OS refused thread creation (EAGAIN under a cgroup `pids.max`, `RLIMIT_NPROC`,
                     // or stack/address-space exhaustion): #866. The failed closure was dropped, which
                     // released the half-open slot and closed the stream; `record_accept` never ran (it is
-                    // the closure's first line), so the `ConnectionSlot` was never built either. UNDO the
-                    // admission cap pre-increment and record the REFUSAL — shedding exactly like the
-                    // at-capacity branch — then keep serving, instead of aborting the whole broker.
-                    active.fetch_sub(1, Ordering::AcqRel);
+                    // the closure's first line), so the `ConnectionSlot` was never built either. Give the
+                    // place back and record the REFUSAL, exactly like the at-capacity branch, then keep
+                    // serving, instead of aborting the whole broker.
+                    limits.places().leave();
                     connz.record_refused();
                 }
             }
@@ -674,17 +751,27 @@ fn handle_connection<F, C>(
     peer_ip: std::net::IpAddr,
     audit: Option<crate::audit::AuditEmitter>,
     half_open_slot: Option<crate::preauth::HalfOpenSlot>,
+    limits: &Limits,
 ) -> std::io::Result<()>
 where
     F: Filesystem + Clone + 'static,
     C: Clock + Clone + 'static,
 {
-    stream.set_nonblocking(false)?; // the handler reads blocking (and the TLS handshake needs it)
-                                    // Bound how long a stalled client can hold this slot (slowloris defense): a read or
-                                    // write that makes no progress within the window errors out and closes the connection.
-                                    // Set on the raw socket BEFORE the TLS handshake so a slow handshake is bounded too.
-    stream.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
-    stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
+    // The handler reads blocking, and the TLS handshake needs that, too.
+    stream.set_nonblocking(false)?;
+    // Bound how long a stalled client can hold this slot (slowloris defense): a write that makes no progress within the
+    // window closes the connection, and after a read without any, the loop decides whether the client can stay. Set on the
+    // raw socket BEFORE the TLS handshake so a slow handshake is bounded too.
+    stream.set_read_timeout(Some(limits.timeout))?;
+    stream.set_write_timeout(Some(limits.timeout))?;
+    // If the system does not notice when the machine of the client is gone, no client can be silent for longer than that.
+    let is_watched = match watch_peer(&stream) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::debug!(%error, "cannot set TCP keepalive");
+            false
+        }
+    };
     // Disable Nagle on the accepted data-plane connection (#1028): small-frame request-response
     // traffic (acks, single-in-flight produces) must not wait out delayed-ACK. Best-effort — a
     // failed setsockopt costs latency, never correctness, so it does not close the connection.
@@ -747,7 +834,7 @@ where
     // The read/dispatch loop, run to completion so the cleanup below ALWAYS executes on exit:
     // whether the client closed cleanly, a read/write timed out, or a malformed frame ended the
     // session, this connection must leave any key_shared group it joined (#64) and flush its cursor.
-    let outcome = connection_loop(&mut wire, engine, &mut session);
+    let outcome = connection_loop(&mut wire, engine, &mut session, limits, is_watched);
     // Leave any key_shared group (#64) so this member's keys re-route to their new owners (its
     // in-flight records drain or expire, the drain-or-expire guard), then flush its work-group's
     // committed cursor so a clean reconnect resumes past acked messages. Both go through the actor
@@ -840,10 +927,18 @@ where
 /// every read, so it stays in the read+submit+release cycle and its fsyncs overlap; the drain-one path
 /// is reached only when the socket momentarily empties. With an EMPTY window the loop reads BLOCKING
 /// (with the slowloris read timeout), so an idle connection sleeps on the socket instead of spinning.
+///
+/// # Silent clients
+///
+/// Each time that nothing has come for the read timeout of `stream`, the loop decides whether the client can stay. It
+/// cannot if it has sent only a part of a request, or if the system does not notice when its machine is gone (`is_watched`
+/// is `false`). Otherwise, [`can_stay`] says it. The client is not silent as long as the broker has not answered yet.
 fn connection_loop<F, C>(
     stream: &mut Wire,
     engine: &EngineHandle<F, C>,
     session: &mut Session,
+    limits: &Limits,
+    is_watched: bool,
 ) -> std::io::Result<()>
 where
     F: Filesystem + Clone + 'static,
@@ -872,6 +967,8 @@ where
     // buffer warm instead of re-growing it from zero every poll. `Vec::new()` stays lazy, so an
     // idle/ping-only connection whose passes leave `out` empty never allocates.
     let mut out: Vec<u8> = Vec::new();
+    // Since when nothing has come, if that is for longer than one read.
+    let mut waiting_since = None;
     loop {
         // Read NON-BLOCKING exactly while the session has an un-acked pipelined window to overlap or
         // drain (#1045); read BLOCKING (with the slowloris timeout) when the window is empty, so an
@@ -884,6 +981,7 @@ where
         if want_nonblocking {
             stream.set_nonblocking(true)?;
         }
+        let silent_since = waiting_since.take().unwrap_or_else(Instant::now);
         let read_result = stream.read(&mut chunk[..]);
         if want_nonblocking {
             stream.set_nonblocking(false)?;
@@ -971,10 +1069,58 @@ where
                     write_response(stream, &out, session)?;
                 }
             }
-            // A real IO error, or a BLOCKING-mode read timeout (the slowloris defense with nothing
-            // parked): close the connection, exactly as the original blocking `read()?` did.
-            Err(e) => return Err(e),
+            // A signal for the process can interrupt any of its threads.
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => {
+                waiting_since = Some(silent_since);
+            }
+            // A real IO error, or nothing has come for a while (see "Silent clients" above).
+            Err(e) => {
+                let is_between_requests = is_silence(&e) && inbuf.is_empty() && is_watched;
+                if !(is_between_requests
+                    && can_stay(session, engine, limits, silent_since.elapsed()))
+                {
+                    return Err(e);
+                }
+                waiting_since = Some(silent_since);
+            }
         }
+    }
+}
+
+/// Whether reading failed only because nothing has come for the read timeout.
+///
+/// On Windows, that is [`ErrorKind::TimedOut`]. Elsewhere, this one means that the system has given up on the other end
+/// ([`watch_peer`]).
+fn is_silence(error: &std::io::Error) -> bool {
+    let kind = if cfg!(windows) {
+        ErrorKind::TimedOut
+    } else {
+        ErrorKind::WouldBlock
+    };
+    error.kind() == kind
+}
+
+/// Whether a client can stay that has not sent anything for `silence`:
+///
+/// - It has to log in first.
+/// - It cannot if others have to wait for it ([`Silence::HoldsUpOthers`]).
+/// - If another client was refused, because the broker or the tenant has as many connections as it can have, one has to
+///   leave that is doing nothing. A client that is working on a message still has to confirm it.
+fn can_stay<F, C>(
+    session: &mut Session,
+    engine: &EngineHandle<F, C>,
+    limits: &Limits,
+    silence: Duration,
+) -> bool
+where
+    F: Filesystem + Clone + 'static,
+    C: Clock + Clone + 'static,
+{
+    match session.why_silent(engine, silence) {
+        // The engine is gone if this fails.
+        Ok(Silence::NotLoggedIn | Silence::HoldsUpOthers) | Err(_) => false,
+        Ok(Silence::AtWork) => true,
+        Ok(Silence::Idle) => !(session.is_place_needed() || limits.places().is_needed()),
     }
 }
 
@@ -1491,23 +1637,23 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         // The drop-guard must release the slot AND record the connz close on a panic unwind, not just
         // a normal return, so a panicking handler can never permanently leak a connection-cap slot nor
         // miss a close (#572).
-        let active = Arc::new(AtomicUsize::new(0));
-        active.fetch_add(1, Ordering::AcqRel);
+        let limits = Arc::new(Limits::new(1));
+        assert!(limits.places().take(None));
         let connz = Arc::new(ConnectionMetrics::new());
         // Mirror the accept the slot's close pairs with, so currently_open returns to 0 on the close.
         connz.record_accept();
-        let a = Arc::clone(&active);
+        let l = Arc::clone(&limits);
         let cz = Arc::clone(&connz);
         let handle = std::thread::spawn(move || {
             let _slot = ConnectionSlot {
-                active: a,
+                limits: l,
                 connz: cz,
             };
             panic!("simulate a handler panic");
         });
         assert!(handle.join().is_err(), "the handler panicked");
         assert_eq!(
-            active.load(Ordering::Acquire),
+            limits.places().taken(),
             0,
             "the connection slot was released on unwind"
         );
@@ -1697,7 +1843,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
                     &listener,
                     &engine,
                     &shutdown,
-                    max_connections,
+                    Limits::new(max_connections),
                     &clock,
                     &beacon,
                     None,
@@ -2114,6 +2260,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
                     peer.ip(),
                     None,
                     None,
+                    &Limits::new(1),
                 )
             }
         });
@@ -2180,9 +2327,413 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
                 peer.ip(),
                 None,
                 None,
+                &Limits::new(1),
             )
         });
         (addr, server)
+    }
+
+    /// How often the broker looks after a silent client in these tests.
+    const TICK: Duration = Duration::from_millis(20);
+
+    struct Client {
+        stream: TcpStream,
+        unread: Vec<u8>,
+    }
+
+    impl Client {
+        /// It sends its login at once, which can be empty. That fails if the broker has already hung up.
+        fn new(addr: std::net::SocketAddr, login: &[u8]) -> Client {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let patience = Some(Duration::from_secs(60));
+            stream.set_read_timeout(patience).unwrap();
+            let _ = stream.write_all(login);
+            let unread = Vec::new();
+            Client { stream, unread }
+        }
+
+        fn answer(&mut self) -> (FrameType, Vec<u8>) {
+            read_one_frame(&mut self.stream, &mut self.unread)
+        }
+
+        fn ask(&mut self, ty: FrameType, body: &[u8]) -> (FrameType, Vec<u8>) {
+            self.stream.write_all(&frame(ty, body)).unwrap();
+            self.answer()
+        }
+
+        /// It says nothing for many ticks, and is still served then.
+        fn can_be_silent(&mut self) {
+            std::thread::sleep(10 * TICK);
+            assert_eq!(self.ask(FrameType::Ping, b"").0, FrameType::Pong);
+        }
+
+        /// The broker hangs up on it, without any other message.
+        fn expect_end(mut self) {
+            let mut rest = Vec::new();
+            self.stream.read_to_end(&mut rest).unwrap();
+            assert_eq!((rest, self.unread), (vec![], vec![]));
+        }
+    }
+
+    /// Serves a client that sends this login, if it is not empty. The handle gives what became of the connection.
+    fn serve_silent(
+        engine: &EngineHandle<InMemoryFs, SystemClock>,
+        mut session: Session,
+        login: &[u8],
+        is_watched: bool,
+    ) -> (Client, std::thread::JoinHandle<std::io::Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // The login is there before the broker begins to read, so it is never too late.
+        let mut client = Client::new(listener.local_addr().unwrap(), login);
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(TICK)).unwrap();
+        let engine = engine.clone();
+        let server = std::thread::spawn(move || {
+            let (mut wire, limits) = (Wire::Plain(stream), Limits::new(1));
+            connection_loop(&mut wire, &engine, &mut session, &limits, is_watched)
+        });
+        if !login.is_empty() {
+            assert_eq!(client.answer().0, FrameType::Info);
+        }
+        (client, server)
+    }
+
+    fn connect_frame() -> Vec<u8> {
+        frame(FrameType::Connect, b"")
+    }
+
+    /// Between two requests, a client can take its time, because it may work on a message for long, or have nothing to
+    /// send. Before it has logged in, and in the middle of a request, it cannot. Nor can it if nobody would notice that its
+    /// machine is gone.
+    #[test]
+    fn a_client_can_be_silent_between_requests() {
+        let (engine, actor) = spawn_inmem();
+        let serve =
+            |login: &[u8], is_watched| serve_silent(&engine, Session::new(), login, is_watched);
+        let is_silent = |result: std::io::Result<()>| is_silence(&result.unwrap_err());
+
+        let (client, server) = serve(b"", true);
+        client.expect_end();
+        assert!(is_silent(server.join().unwrap()));
+
+        let (mut client, server) = serve(&connect_frame(), true);
+        client.can_be_silent();
+        let part = &frame(FrameType::Ping, b"")[..3];
+        client.stream.write_all(part).unwrap();
+        client.expect_end();
+        assert!(is_silent(server.join().unwrap()));
+
+        let (mut client, server) = serve(&connect_frame(), true);
+        client.can_be_silent();
+        drop(client);
+        server.join().unwrap().unwrap();
+
+        let (client, server) = serve(&connect_frame(), false);
+        client.expect_end();
+        assert!(is_silent(server.join().unwrap()));
+        drop(recover_engine(engine, actor));
+    }
+
+    /// The messages with the keys of a consumer in a key-shared group wait for this consumer. If it is silent for longer
+    /// than it has for a message, others get them. Without any others, it can stay.
+    #[test]
+    fn a_silent_consumer_does_not_hold_up_others() {
+        // The broker looks after it more often than that.
+        let visibility_nanos = u64::try_from(4 * TICK.as_nanos()).unwrap();
+        let config = EngineConfig {
+            lease: LeaseConfig {
+                visibility_nanos,
+                hard_cap_nanos: visibility_nanos,
+            },
+            ..config()
+        };
+        let engine = Engine::open(InMemoryFs::new(), SystemClock::new(), config).unwrap();
+        let (engine, actor) = spawn_actor(engine, DEFAULT_CHANNEL_BOUND);
+        let groups = ["shared".to_string()];
+        let configured = engine.with(|e| e.set_configured_key_shared_groups(groups));
+        configured.unwrap();
+        let session = Session::with_member_id(MemberId::new(0));
+        let (mut client, server) = serve_silent(&engine, session, &connect_frame(), true);
+        assert_eq!(client.ask(FrameType::Sub, b"shared").0, FrameType::Ok);
+        client.can_be_silent();
+        let joined = engine.with(|e| e.join_member_in("shared", MemberId::new(1)));
+        assert!(joined.unwrap());
+        client.expect_end();
+        assert!(server.join().unwrap().is_err());
+        drop(recover_engine(engine, actor));
+    }
+
+    /// The broker can wait for a message before it answers. That time does not count, although the consumer has sent
+    /// nothing meanwhile.
+    #[test]
+    fn a_client_is_not_silent_before_it_has_an_answer() {
+        let config = EngineConfig {
+            lease: LeaseConfig::from_millis(2_000, 2_000),
+            ..config()
+        };
+        let engine = Engine::open(InMemoryFs::new(), SystemClock::new(), config).unwrap();
+        let (engine, actor) = spawn_actor(engine, DEFAULT_CHANNEL_BOUND);
+        let groups = ["shared".to_string()];
+        let configured = engine.with(|e| e.set_configured_key_shared_groups(groups));
+        configured.unwrap();
+        let session = Session::with_member_id(MemberId::new(0)).with_consume_longpoll_ms(2_000);
+        let (mut client, server) = serve_silent(&engine, session, &connect_frame(), true);
+        assert_eq!(client.ask(FrameType::Sub, b"shared").0, FrameType::Ok);
+        let joined = engine.with(|e| e.join_member_in("shared", MemberId::new(1)));
+        assert!(joined.unwrap());
+
+        let asked = Instant::now();
+        let answer = client.ask(FrameType::Flow, &1u32.to_le_bytes());
+        assert_eq!(answer.0, FrameType::FlowEnd);
+        assert!(asked.elapsed() >= Duration::from_secs(2));
+        client.can_be_silent();
+        drop(client);
+        server.join().unwrap().unwrap();
+        drop(recover_engine(engine, actor));
+    }
+
+    /// A tenant can have fewer places than the broker. If they are taken, its silent clients make room for others.
+    #[test]
+    fn a_silent_client_makes_room_for_its_tenant() {
+        use crate::auth::Scope;
+        use crate::session::tests::{mt_auth, mt_connect};
+        use crate::tenant::{TenantId, TenantQuotas};
+        let token = b"the token of a client of acme";
+        let quotas = TenantQuotas {
+            max_connections: Some(1),
+            ..TenantQuotas::default()
+        };
+        let auth = mt_auth(&[(token, &[Scope::Subscribe], "acme")], &[("acme", quotas)]);
+        let (engine, actor) = spawn_inmem();
+        let session = Session::with_member_id_and_auth(MemberId::new(0), Arc::clone(&auth), None);
+        let login = mt_connect(token, false);
+        let (mut client, server) = serve_silent(&engine, session, &login, true);
+        client.can_be_silent();
+        let (tenants, acme) = (auth.tenants().unwrap(), TenantId::parse("acme").unwrap());
+        assert!(tenants.acquire_connection(&acme).is_none());
+        client.expect_end();
+        assert!(server.join().unwrap().is_err());
+        assert!(tenants.acquire_connection(&acme).is_some());
+        drop(recover_engine(engine, actor));
+    }
+
+    /// Accepts clients until `shutdown` is set.
+    fn accept_all(
+        listener: &TcpListener,
+        engine: &EngineHandle<InMemoryFs, SystemClock>,
+        shutdown: &AtomicBool,
+        limits: Limits,
+        connz: &Arc<ConnectionMetrics>,
+    ) {
+        let clock = SystemClock::new();
+        let beacon = crate::liveness::LivenessBeacon::new(clock.now_monotonic_nanos());
+        let tls = TlsTermination::default();
+        serve_inner(
+            listener, engine, shutdown, limits, &clock, &beacon, None, connz, None, None, tls,
+        )
+        .unwrap();
+    }
+
+    /// The log says when clients are refused, but not for each one.
+    #[test]
+    fn refused_clients_are_logged() {
+        let (engine, actor) = spawn_inmem();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown, connz) = (AtomicBool::new(false), Arc::default());
+        let events = std::thread::scope(|scope| {
+            let clients = scope.spawn(|| {
+                // The loop below has to end in any case.
+                let result = std::panic::catch_unwind(|| {
+                    let mut first = Client::new(addr, &connect_frame());
+                    assert_eq!(first.answer().0, FrameType::Info);
+                    for _ in 0..3 {
+                        Client::new(addr, b"").expect_end();
+                    }
+                });
+                shutdown.store(true, Ordering::Release);
+                result
+            });
+            let events = crate::obs::tests::logged(|| {
+                accept_all(&listener, &engine, &shutdown, Limits::new(1), &connz);
+            });
+            clients.join().unwrap().unwrap();
+            events
+        });
+        assert_eq!(connz.snapshot().refused, 3);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let expected = r#""refused a connection, because there are too many","max_connections":1,"#;
+        assert!(events[0].contains(expected), "{events:?}");
+        drop(recover_engine(engine, actor));
+    }
+
+    /// A broker that looks after its clients often.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    struct Served {
+        addr: std::net::SocketAddr,
+        shutdown: Arc<AtomicBool>,
+        connz: Arc<ConnectionMetrics>,
+        server: std::thread::JoinHandle<()>,
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    impl Served {
+        fn new(engine: &EngineHandle<InMemoryFs, SystemClock>, max_connections: usize) -> Served {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (shutdown, connz) = (Arc::<AtomicBool>::default(), Arc::default());
+            let server = std::thread::spawn({
+                let (engine, shutdown) = (engine.clone(), Arc::clone(&shutdown));
+                let connz = Arc::clone(&connz);
+                let limits = Limits {
+                    timeout: TICK,
+                    ..Limits::new(max_connections)
+                };
+                move || accept_all(&listener, &engine, &shutdown, limits, &connz)
+            });
+            Served {
+                addr,
+                shutdown,
+                connz,
+                server,
+            }
+        }
+
+        /// On a busy machine, a login can come too late. Then the broker has hung up, and the client tries it again.
+        fn log_in(&self) -> Client {
+            let mut tries = (0..1_000).map(|_| Client::new(self.addr, &connect_frame()));
+            let mut client = tries
+                .find(|client| client.stream.peek(&mut [0]).is_ok_and(|bytes| bytes > 0))
+                .unwrap();
+            assert_eq!(client.answer().0, FrameType::Info);
+            client
+        }
+
+        /// Waits until there are so many connections. A client gives its place back a moment after its connection has ended.
+        fn wait_for_connections(&self, expected: u64) {
+            for _ in 0..6_000 {
+                if self.connz.snapshot().currently_open == expected {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("{:?}", self.connz.snapshot());
+        }
+
+        fn stop(self) {
+            self.shutdown.store(true, Ordering::Release);
+            self.server.join().unwrap();
+        }
+    }
+
+    /// A client that asks for messages and does not take them cannot keep its place for longer than the limit either.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn a_client_has_to_take_its_answers() {
+        let mut e = Engine::open(InMemoryFs::new(), SystemClock::new(), config()).unwrap();
+        let message = Append {
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: &vec![b'x'; 1 << 20],
+        };
+        for _ in 0..16 {
+            e.produce_in_stream("", &message).unwrap();
+        }
+        let (engine, actor) = spawn_actor(e, DEFAULT_CHANNEL_BOUND);
+        let served = Served::new(&engine, 1);
+        let mut client = served.log_in();
+        // Together, they are more than the system keeps for a client that reads nothing.
+        let request = frame(FrameType::Flow, &16u32.to_le_bytes());
+        client.stream.write_all(&request).unwrap();
+        served.wait_for_connections(0);
+        served.stop();
+        drop(recover_engine(engine, actor));
+    }
+
+    /// There are two places. One client works on a message, and the other one does nothing, so only that one has to make
+    /// room for a third.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn an_idle_client_makes_room_for_a_new_one() {
+        let (engine, actor) = spawn_inmem();
+        let served = Served::new(&engine, 2);
+
+        let mut working = served.log_in();
+        let mut message = Vec::new();
+        encode_pub(
+            &PubBody {
+                flags: 0,
+                timestamp_ms: 0,
+                key: b"",
+                headers: b"",
+                dedup: None,
+                fire_and_forget: false,
+                payload: b"x",
+            },
+            &mut message,
+        )
+        .unwrap();
+        assert_eq!(working.ask(FrameType::Pub, &message).0, FrameType::PubAck);
+        let (ty, message) = working.ask(FrameType::Flow, &1u32.to_le_bytes());
+        assert_eq!(
+            (ty, working.answer().0),
+            (FrameType::Deliver, FrameType::FlowEnd)
+        );
+        let mut idle = served.log_in();
+        idle.can_be_silent();
+        working.can_be_silent();
+
+        let refused = served.connz.snapshot().refused;
+        Client::new(served.addr, b"").expect_end();
+        assert_eq!(served.connz.snapshot().refused, refused + 1);
+        idle.expect_end();
+        served.wait_for_connections(1);
+        let mut new = served.log_in();
+        new.can_be_silent();
+        let message = decode_deliver(&message).unwrap();
+        let mut confirmation = Vec::new();
+        encode_ack(
+            &AckBody {
+                op: AckOp::Ack,
+                offset: message.offset,
+                generation: message.generation,
+                delay_ms: 0,
+            },
+            &mut confirmation,
+        );
+        let (ty, status) = working.ask(FrameType::Ack, &confirmation);
+        assert_eq!((ty, status), (FrameType::AckStatus, vec![1]));
+
+        served.stop();
+        drop((working, new));
+        drop(recover_engine(engine, actor));
+    }
+
+    /// The system asks for itself whether a silent client is still there.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn a_silent_client_is_watched() {
+        use std::os::fd::AsRawFd as _;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let option = |level, name| {
+            let mut value: libc::c_int = 0;
+            let mut len: libc::socklen_t = 4;
+            let (to, fd) = (std::ptr::addr_of_mut!(value), stream.as_raw_fd());
+            // SAFETY: both pointers are to variables of this closure, and `len` says how long `value` is.
+            #[allow(unsafe_code)]
+            let result = unsafe { libc::getsockopt(fd, level, name, to.cast(), &mut len) };
+            assert_eq!((result, len), (0, 4));
+            value
+        };
+        assert_eq!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+        watch_peer(&stream).unwrap();
+        assert_ne!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+        let times = [KEEPALIVE_IDLE, libc::TCP_KEEPINTVL, libc::TCP_KEEPCNT];
+        let times = times.map(|name| option(libc::IPPROTO_TCP, name));
+        assert_eq!(times, [60, 15, 4]);
     }
 
     /// The position of a consumer's group is saved when that is due, and when the consumer leaves, whatever it reads. So

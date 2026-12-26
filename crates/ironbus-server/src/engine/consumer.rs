@@ -15,6 +15,7 @@ use ironbus_proto::message::AckOp;
 use ironbus_storage::dlq::DeadLetterReason;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::segment::OwnedRecord;
+use std::time::Duration;
 
 /// What a group reads of its stream. Each part has groups of its own, with positions and leases of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +90,20 @@ pub enum Hold {
 }
 
 impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
+    /// How long a consumer of `group` can do nothing before it has to make room, because others have to wait for it. That is
+    /// the time that it has for a message. `None` if nobody has to wait for it.
+    ///
+    /// - In a key-shared group (#64), the messages with its keys go to no other member.
+    /// - A broadcast group (#288) has only one consumer at a time.
+    #[must_use]
+    pub fn patience_with(&self, group: &GroupRef<'_>) -> Option<Duration> {
+        let log = LogId::whole(group.stream).ok()?;
+        let g = self.group_at(&log, group.name)?;
+        let shares_keys = g.router.as_ref().is_some_and(|r| r.member_count() > 1);
+        let holds_up_others = shares_keys || g.broadcast;
+        holds_up_others.then(|| Duration::from_nanos(self.lease_config.visibility_nanos))
+    }
+
     /// Gets the next message for the consumer `member` of `group`, or what it has to know instead.
     ///
     /// # Errors

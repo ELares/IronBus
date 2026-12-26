@@ -227,7 +227,9 @@ the defending mechanism and a test cited to the source.
   frame length to force a giant allocation.
 - **Mitigation:** a connection cap (`max_connections`, `serve --max-connections`)
   refuses connections past the bound; a 30 s `CONNECTION_TIMEOUT` read/write
-  deadline bounds slowloris holds (`server.rs`); and `MAX_FRAME_LEN` (16 MiB + 64
+  deadline bounds slowloris holds before the login, in the middle of a request and
+  while an answer is written, and once a connection was refused, clients that do
+  nothing make room (`server.rs`); and `MAX_FRAME_LEN` (16 MiB + 64
   KiB) caps the declared frame length so an oversized declaration is the typed
   `FrameTooLarge`, never an allocation (`frame.rs`). These are the implemented DoS
   controls catalogued in [THREAT_MODEL.md](THREAT_MODEL.md) (#105).

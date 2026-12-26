@@ -15,6 +15,7 @@ pub mod health;
 pub mod liveness;
 pub mod metrics;
 pub mod obs;
+pub(crate) mod places;
 pub mod preauth;
 pub mod produce_gate;
 pub mod registry;

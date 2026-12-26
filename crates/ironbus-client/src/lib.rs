@@ -1401,8 +1401,9 @@ impl TxnDecision {
 /// client grow without bound.
 const MAX_NOTICES: usize = 1024;
 
-/// How long answers to transaction checks are held back to go out together. The broker hangs up on a client
-/// it has not heard from for 30 seconds, so a slow callback must not hold back the answers before it.
+/// How long answers to transaction checks are held back to go out together. A broker of version 0.1.0 hangs up
+/// on a client it has not heard from for 30 seconds, so a slow callback must not hold back the answers before
+/// it.
 const TXN_ANSWER_DELAY: Duration = Duration::from_millis(100);
 
 const MORE_REPLIES: ClientError =
@@ -2438,8 +2439,8 @@ impl Client {
     /// after every prior reply) tells the reader the drain is complete, with no read timeout
     /// and no protocol change.
     ///
-    /// The messages may come slowly: a pause is not taken for a broker that does not answer. But the broker
-    /// hangs up after 30 seconds without a request, which ends the call with an error.
+    /// The messages may come slowly: a pause is not taken for a broker that does not answer. But a broker of
+    /// version 0.1.0 hangs up after 30 seconds without a request, which ends the call with an error.
     ///
     /// On success the connection is fully reusable (the reader's leftover bytes are restored
     /// to this client's buffer). Any error closes the client.
