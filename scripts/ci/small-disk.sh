@@ -7,8 +7,7 @@ fs=$1
 dir=$2
 img=$dir.img
 install() {
-  sudo apt-get update > /dev/null
-  sudo apt-get install -y "$1" > /dev/null
+  sh "$(dirname "$0")/apt-install.sh" "$1" > /dev/null
 }
 # Not all of them can be as small as ext4.
 case $fs in
