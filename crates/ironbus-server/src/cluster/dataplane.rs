@@ -1548,12 +1548,7 @@ pub enum FollowerReadOutcome {
 /// leader-lease read has an exhausted range). Mirrors the read plane's own empty-run shape.
 fn empty_raw_read(from: Offset) -> RawSealedRead {
     RawSealedRead {
-        run: RawByteRun {
-            bytes: bytes::Bytes::new(),
-            first_offset: from,
-            record_count: 0,
-            next_offset: from,
-        },
+        run: RawByteRun::empty(from),
         fallback_from: None,
     }
 }

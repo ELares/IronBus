@@ -536,12 +536,7 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
         max_bytes: Option<usize>,
     ) -> Result<RawSealedRead, StorageError> {
         let empty = |fallback_from| RawSealedRead {
-            run: RawByteRun {
-                bytes: bytes::Bytes::new(),
-                first_offset: Offset::new(start),
-                record_count: 0,
-                next_offset: Offset::new(start),
-            },
+            run: RawByteRun::empty(Offset::new(start)),
             fallback_from,
         };
         // The flushed frontier is the HARD bound (mirrors `read_range`). Clamp sealed coverage to it.
@@ -598,7 +593,7 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
         // `gap` frames so the returned run begins exactly at `seg_start`, then re-bound to
         // `max_records` and `max_bytes` over the trimmed run. Trimming walks frame headers only (no
         // body decode), preserving the zero-copy property.
-        let trimmed = trim_raw_run(&run, seg_start, max_records, max_bytes);
+        let trimmed = run.starting_at(seg_start, max_records, max_bytes);
         let run_end = trimmed.next_offset.get();
         // Resume reporting: if this single-segment run stopped strictly below the visible frontier
         // without hitting `max`/`max_bytes`, the caller resumes at `run_end` (the next segment or the
@@ -614,60 +609,6 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
             run: trimmed,
             fallback_from,
         })
-    }
-}
-
-/// Trims a [`RawByteRun`] to begin at `seg_start` (dropping the leading frames a sparse anchor
-/// preceded it by) and re-bounds it to `max_records` / `max_bytes` over the trimmed run — a
-/// HEADER-ONLY walk (no body decode), so it preserves the zero-copy property. Returns a run that is a
-/// sub-slice of the input's `bytes` (a refcount re-slice, never a copy).
-fn trim_raw_run(
-    run: &RawByteRun,
-    seg_start: u64,
-    max_records: usize,
-    max_bytes: Option<usize>,
-) -> RawByteRun {
-    let mut cursor = 0usize;
-    let mut offset = run.first_offset.get();
-    let bytes = &run.bytes;
-    // Drop the leading frames below `seg_start` by walking their header lengths.
-    while offset < seg_start && cursor < bytes.len() {
-        let Ok(consumed) = ironbus_core::codec::decoded_len(&bytes[cursor..]) else {
-            break;
-        };
-        if cursor.saturating_add(consumed) > bytes.len() {
-            break;
-        }
-        cursor += consumed;
-        offset = offset.saturating_add(1);
-    }
-    let run_start_byte = cursor;
-    let first_offset = offset;
-    // Admit up to `max_records` / `max_bytes` frames from `seg_start`, "at least one" honored.
-    let mut count = 0usize;
-    let mut byte_total = 0usize;
-    while cursor < bytes.len() && count < max_records {
-        let Ok(consumed) = ironbus_core::codec::decoded_len(&bytes[cursor..]) else {
-            break;
-        };
-        if cursor.saturating_add(consumed) > bytes.len() {
-            break;
-        }
-        if let Some(cap) = max_bytes {
-            if count != 0 && byte_total.saturating_add(consumed) > cap {
-                break;
-            }
-        }
-        byte_total = byte_total.saturating_add(consumed);
-        count += 1;
-        offset = offset.saturating_add(1);
-        cursor += consumed;
-    }
-    RawByteRun {
-        bytes: bytes.slice(run_start_byte..run_start_byte + byte_total),
-        first_offset: Offset::new(first_offset),
-        record_count: count as u64,
-        next_offset: Offset::new(offset),
     }
 }
 
@@ -1454,6 +1395,8 @@ mod tests {
             run.record_count,
             "decoded frame count must equal record_count"
         );
+        let flags = out.iter().map(|(view, _)| view.flags);
+        assert_eq!(flags.fold(RecordFlags::EMPTY, RecordFlags::with), run.flags);
         out
     }
 

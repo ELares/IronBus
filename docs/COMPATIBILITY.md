@@ -157,14 +157,19 @@ The result: a normal broker-first upgrade is safe even with released pre-#430 cl
 (2026.0609.2 – 2026.0610.7) still connected — they transparently receive uncompressed deliveries.
 Running the broker with `--compression none` is therefore no longer REQUIRED for the transition
 (it remains available as a blanket opt-out). The gate mirrors the `GapMarker` (#292/#346) and
-`DeliverBatch` (#541) capability mechanism. A consumer that advertises `DeliverBatch` is
-compression-capable by construction (decoding a raw batch means decoding the on-disk record layout,
-including `COMPRESSED` records), so the raw-batch path ships verbatim without a separate gate.
+`DeliverBatch` (#541) capability mechanism. The two capabilities are independent of each other: a
+consumer that advertises `DeliverBatch` but not compressed delivery gets batches only of records that
+are not compressed. The others come one by one in `Deliver` frames, decompressed.
 
-Note (opt-in `zstd` builds): the broker's per-delivery decompression for a non-capable consumer uses
-the dictionary-free resolver, which covers every default `lz4` (and dict-less `zstd`) record. A
-`zstd`-with-trained-dictionary record delivered to a non-capable consumer FAILS LOUD (the record is
-dropped from that batch) rather than shipping undecodable bytes — never silent corruption.
+Some records cannot be decompressed by the broker: those of a codec that its build does not have
+(`zstd` is opt-in), those that need a trained dictionary, and those whose producer has sent a corrupt
+stream, which is not checked at produce. A non-capable consumer never gets the undecodable bytes:
+
+- In a consumer group, the consumer does not get the message and is not told about it. The message
+  keeps its lease and is delivered again when that is over, perhaps to a consumer that can read it.
+  After `--max-deliver` deliveries, it goes to the dead letters.
+- A streaming consumer gets everything before the message. If it asks for messages from there on, the
+  answer is an `Err` that names the message, and the consumer can go on after it.
 
 ### The Connect/Info handshake bodies are an ADDITIVE, version-prefixed change (#292)
 

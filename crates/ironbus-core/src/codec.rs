@@ -626,6 +626,14 @@ fn encode_impl(
 /// ([`DecodeError::BadMagic`], [`DecodeError::UnsupportedVersion`], [`DecodeError::BadHeaderCrc`],
 /// [`DecodeError::TooLarge`]) for a bad or oversize header.
 pub fn decoded_len(header: &[u8]) -> Result<usize, DecodeError> {
+    decoded_len_and_flags(header).map(|(len, _)| len)
+}
+
+/// The length of a record frame like [`decoded_len`], and the flags of the record.
+///
+/// # Errors
+/// The same as [`decoded_len`].
+pub fn decoded_len_and_flags(header: &[u8]) -> Result<(usize, RecordFlags), DecodeError> {
     if header.len() < RECORD_HEADER_LEN {
         return Err(DecodeError::Truncated);
     }
@@ -706,7 +714,8 @@ pub fn decoded_len(header: &[u8]) -> Result<usize, DecodeError> {
     if total64 > u64::from(MAX_RECORD_BYTES_CEILING) {
         return Err(DecodeError::TooLarge);
     }
-    usize::try_from(total64).map_err(|_| DecodeError::TooLarge)
+    let len = usize::try_from(total64).map_err(|_| DecodeError::TooLarge)?;
+    Ok((len, flags))
 }
 
 /// Decodes one record frame from the front of `input`.
