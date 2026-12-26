@@ -359,6 +359,13 @@ impl LeaseTable {
             .is_some_and(|lease| lease.generation == token.generation && lease.holder == member)
     }
 
+    /// The consumer that holds the message `offset` ([`LeaseTable::holds`]).
+    #[must_use]
+    pub fn holder_of(&self, offset: Offset) -> Option<MemberId> {
+        let holder = self.leases.get(&offset.get())?.holder;
+        (holder != NOBODY).then_some(holder)
+    }
+
     /// Forgets the leases and the delivery counts of the messages from `from` up to but not including `to`, because the
     /// group is done with them. A consumer that still holds one of them cannot confirm it any more. Returns whether there
     /// was anything to forget.
@@ -701,6 +708,13 @@ impl LeaseTable {
             lease.uncount(&mut self.held);
         }
         Some(Offset::new(offset))
+    }
+
+    /// When the next message can be claimed again because its lease is over: the first deadline of the messages that
+    /// [`LeaseTable::take_expired`] has not returned.
+    #[must_use]
+    pub fn first_deadline(&self) -> Option<u64> {
+        self.running.first().map(|&(deadline, _)| deadline)
     }
 }
 
@@ -1301,6 +1315,47 @@ mod tests {
                             // At now=50: offsets 1 and 3 are expired, 2 is not.
         assert_eq!(expired(&t, 50), vec![off(1), off(3)]);
         assert_eq!(expired(&t, 0), Vec::<Offset>::new());
+    }
+
+    #[test]
+    fn the_first_lease_to_end_is_known() {
+        let mut t = LeaseTable::new(cfg());
+        assert_eq!(t.first_deadline(), None);
+        let [first, second] =
+            [(1, 10), (2, 0)].map(|(offset, now)| token(t.claim(off(offset), now)));
+        assert_eq!(t.first_deadline(), Some(30));
+        t.extend(&second, 20);
+        assert_eq!(t.first_deadline(), Some(40));
+        t.nack(&second, 20, 5);
+        assert_eq!(t.first_deadline(), Some(25));
+        t.shift_deadlines(100);
+        assert_eq!(t.first_deadline(), Some(125));
+        assert_eq!(t.take_expired(125), Some(off(2)));
+        assert_eq!(t.first_deadline(), Some(140));
+        t.ack(&first);
+        assert_eq!(t.first_deadline(), None, "the second one is over already");
+    }
+
+    #[test]
+    fn a_message_has_a_holder_until_it_is_settled_or_goes_to_somebody_else() {
+        let mut t = LeaseTable::new(cfg());
+        let [a, b] = [1, 2].map(MemberId::new);
+        assert_eq!(t.holder_of(off(0)), None);
+        t.claim(off(0), 0);
+        assert_eq!(t.holder_of(off(0)), None, "nobody has got it yet");
+        t.mark_delivered(a, off(0), 1);
+        assert_eq!(t.holder_of(off(0)), Some(a));
+        assert_eq!(expired(&t, 30), [off(0)]);
+        t.take_expired(30);
+        assert_eq!(t.holder_of(off(0)), Some(a), "it can still settle it");
+        let second = deliver(&mut t, b, 0, 30);
+        assert_eq!(t.holder_of(off(0)), Some(b));
+        t.nack(&second, 31, 0);
+        assert_eq!(t.holder_of(off(0)), None);
+        let third = deliver(&mut t, a, 0, 31);
+        assert_eq!(t.holder_of(off(0)), Some(a));
+        t.ack(&third);
+        assert_eq!(t.holder_of(off(0)), None);
     }
 
     #[test]

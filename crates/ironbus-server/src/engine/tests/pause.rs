@@ -7,7 +7,7 @@ use ironbus_proto::message::AckOp;
 
 impl Rig<Fs> {
     /// Pauses the group and checks when it goes on.
-    fn pause(&mut self, pause_ms: u64) {
+    pub(super) fn pause(&mut self, pause_ms: u64) {
         let now = self.clock.now_monotonic_nanos();
         let paused = self
             .e

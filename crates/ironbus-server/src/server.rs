@@ -801,9 +801,6 @@ where
         None => Session::with_member_id(member_id),
     }
     .with_connz(Arc::clone(connz))
-    // Seed the event-driven consume long-poll budget (push delivery) from the engine config via a
-    // LOCAL handle read (no actor round-trip), exactly like the credit-cap negotiation. `0` (the
-    // default) keeps the byte-identical empty-and-return consume path.
     .with_consume_longpoll_ms(engine.consume_longpoll_ms())
     // Seed the zero-copy `sendfile(2)` eligibility (#1034): a no-op on a non-Linux build.
     .with_splice_enabled(splice_enabled);

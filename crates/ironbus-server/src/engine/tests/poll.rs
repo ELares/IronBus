@@ -12,19 +12,20 @@ use ironbus_proto::message::AckOp;
 use ironbus_storage::compaction::CompactionConfig;
 use proptest::prelude::*;
 use proptest::sample::Index;
+use std::time::Duration;
 
 /// Whether this kind of stream stores the subject of a message.
 fn has_subjects<F: Filesystem + Clone>(kind: &Kind<F>) -> bool {
     ["default", "named"].contains(&kind.name)
 }
 
-fn kinds_with_subjects<F: Filesystem + Clone>() -> impl Iterator<Item = Kind<F>> {
+pub(super) fn kinds_with_subjects<F: Filesystem + Clone>() -> impl Iterator<Item = Kind<F>> {
     kinds().into_iter().filter(has_subjects)
 }
 
 impl<F: Filesystem + Clone> Rig<F> {
     /// Publishes the message `number`, which has this subject, or none if that is empty.
-    fn publish(&mut self, number: u32, key: &[u8], subject: &str, headers: &[u8]) {
+    pub(super) fn publish(&mut self, number: u32, key: &[u8], subject: &str, headers: &[u8]) {
         let message = Append {
             timestamp_ms: self.clock.now_unix_millis(),
             flags: RecordFlags::EMPTY,
@@ -38,14 +39,14 @@ impl<F: Filesystem + Clone> Rig<F> {
             .unwrap();
     }
 
-    fn wants(&mut self, pattern: &str) {
+    pub(super) fn wants(&mut self, pattern: &str) {
         self.e
             .set_subject_filter_in_stream(self.kind.stream, GROUP, Some(pattern))
             .unwrap();
     }
 
     /// Makes the group key-shared. Its consumer gets all keys.
-    fn shares_keys(&mut self) {
+    pub(super) fn shares_keys(&mut self) {
         let (stream, ordering) = (self.kind.stream, KeyOrdering::KeyShared);
         self.e
             .set_key_ordering_in_stream(stream, GROUP, ordering)
@@ -55,7 +56,7 @@ impl<F: Filesystem + Clone> Rig<F> {
     }
 
     /// Checks that the next poll moves the group past these messages, because of its filter.
-    fn passes(&mut self, first: u64, end: u64) {
+    pub(super) fn passes(&mut self, first: u64, end: u64) {
         let name = self.kind.name;
         match self.poll() {
             Poll::Filtered { from, to } => {
@@ -1115,6 +1116,7 @@ enum State {
     Done,
 }
 
+#[derive(Clone)]
 struct Expected {
     shape: Shape,
     bytes: usize,
@@ -1143,7 +1145,7 @@ struct Delivered {
 }
 
 /// The delivery of messages in its simplest form: a list of messages, and what each of them is doing.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Model {
     messages: Vec<Expected>,
     deliveries: Vec<Delivered>,
@@ -1302,6 +1304,39 @@ impl Model {
             (messages + 1, bytes + size as u64)
         })
     }
+
+    /// How much time the consumer has left until it loses a message that it is working on. `None` if there is none.
+    fn time_left(&self, member: u64, now: u64) -> Option<u64> {
+        let is_its_own = |delivery: usize| self.deliveries[delivery].member == Some(member);
+        let times = self
+            .messages
+            .iter()
+            .filter_map(|message| match message.state {
+                State::Held {
+                    delivery, until, ..
+                } if is_its_own(delivery) => until.checked_sub(now),
+                _ => None,
+            });
+        times.filter(|&left| left > 0).min()
+    }
+
+    /// Whether nobody gets anything new until this consumer has settled a message: there is no room for more messages, and
+    /// it has the first one.
+    fn is_its_move(&self, member: u64) -> bool {
+        let first = self.position();
+        let is_full = first + Model::WINDOW < self.messages.len();
+        is_full
+            && matches!(self.messages[first].state, State::Held { delivery, .. }
+                if self.deliveries[delivery].member == Some(member))
+    }
+}
+
+/// A consumer that waits, since a poll has found nothing for it.
+struct Waiting {
+    waiter: Waiter,
+    /// The time and the date at which it began.
+    since: u64,
+    since_ms: u64,
 }
 
 /// A stream and the model of it.
@@ -1309,6 +1344,8 @@ struct Pair {
     rig: Rig<Fs>,
     model: Model,
     tokens: Vec<LeaseToken>,
+    /// The consumers that wait. They cannot do anything else meanwhile.
+    waiting: BTreeMap<u64, Waiting>,
 }
 
 impl Pair {
@@ -1325,6 +1362,7 @@ impl Pair {
             rig,
             model: Model::default(),
             tokens: Vec::new(),
+            waiting: BTreeMap::new(),
         };
         pair.step(Step::Filter(true));
         if shares_keys {
@@ -1359,12 +1397,22 @@ impl Pair {
         });
     }
 
-    fn poll(&mut self, member: u64) -> bool {
-        let name = self.rig.kind.name;
+    /// The first message that has not been deleted, the time, and the date.
+    fn earliest_and_now(&self) -> (usize, u64, u64) {
         let earliest = self.rig.kind.log(&self.rig.e).earliest_offset().get();
-        let earliest = usize::try_from(earliest).unwrap();
-        let now = self.rig.clock.now_monotonic_nanos();
-        let now_ms = self.rig.clock.now_unix_millis();
+        let clock = &self.rig.clock;
+        (
+            usize::try_from(earliest).unwrap(),
+            clock.now_monotonic_nanos(),
+            clock.now_unix_millis(),
+        )
+    }
+
+    /// Whether this consumer has found something. If not, it waits.
+    fn poll(&mut self, member: u64) -> bool {
+        self.waiting.remove(&member);
+        let name = self.rig.kind.name;
+        let (earliest, now, now_ms) = self.earliest_and_now();
         let expected = self.model.poll(member, earliest, now, now_ms);
         let group = group_of(&self.rig.kind);
         let found = self.rig.e.poll_group(&group, MemberId::new(member));
@@ -1389,7 +1437,49 @@ impl Pair {
             other => panic!("{name}: {other:?}"),
         };
         assert_eq!(found, expected, "{name}");
+        if found == Finds::Nothing {
+            self.wait(member);
+        }
         found != Finds::Nothing
+    }
+
+    /// Lets this consumer wait after a poll that has found nothing, if there is something to wait for.
+    fn wait(&mut self, member: u64) {
+        let name = self.rig.kind.name;
+        let (_, since, since_ms) = self.earliest_and_now();
+        let group = group_of(&self.rig.kind);
+        let waiter = self.rig.e.wait_for(&group, MemberId::new(member));
+        assert_eq!(waiter.is_none(), self.model.is_its_move(member), "{name}");
+        let Some(waiter) = waiter else {
+            return;
+        };
+        let has_time = match self.model.time_left(member, since) {
+            Some(left) => waiter.limit() < Duration::from_nanos(left),
+            None => waiter.limit() == Duration::from_nanos(u64::MAX),
+        };
+        assert!(has_time, "{name}: {waiter:?}");
+        let waiting = Waiting {
+            waiter,
+            since,
+            since_ms,
+        };
+        self.waiting.insert(member, waiting);
+    }
+
+    /// Checks that nobody waits in vain: a consumer that has no signal, and does not look again by itself yet, would still
+    /// get nothing.
+    fn check_waiting(&mut self) {
+        let (earliest, now, now_ms) = self.earliest_and_now();
+        self.waiting.retain(|_, waiting| {
+            let passed = Duration::from_nanos(now - waiting.since);
+            let passed = passed.max(Duration::from_millis(now_ms - waiting.since_ms));
+            !waiting.waiter.is_woken() && passed < waiting.waiter.look_again
+        });
+        for (&member, waiting) in &self.waiting {
+            let found = self.model.clone().poll(member, earliest, now, now_ms);
+            let (name, waiter) = (self.rig.kind.name, &waiting.waiter);
+            assert_eq!(found, Finds::Nothing, "{name}, {member}: {waiter:?}");
+        }
     }
 
     /// The consumer that got the message answers it, or `member`.
@@ -1397,6 +1487,7 @@ impl Pair {
         let now = self.rig.clock.now_monotonic_nanos();
         let member = member.or(self.model.deliveries[delivery].member);
         let member = member.unwrap_or(0);
+        self.waiting.remove(&member);
         let answer = (op, delay_ms);
         let expected = self.model.settle(member, delivery, answer, now);
         let (member, token) = (MemberId::new(member), self.tokens[delivery]);
@@ -1414,6 +1505,7 @@ impl Pair {
     }
 
     fn join(&mut self, member: u64) {
+        self.waiting.remove(&member);
         if let Some(members) = &mut self.model.members {
             let member = MemberId::new(member);
             let (stream, e) = (self.rig.kind.stream, &mut self.rig.e);
@@ -1423,6 +1515,7 @@ impl Pair {
     }
 
     fn leave(&mut self, member: u64) {
+        self.waiting.remove(&member);
         if let Some(members) = &mut self.model.members {
             let member = MemberId::new(member);
             let (stream, e) = (self.rig.kind.stream, &mut self.rig.e);
@@ -1448,7 +1541,9 @@ impl Pair {
                 let delivery = index.index(self.tokens.len());
                 let (group, token) = (group_of(&self.rig.kind), self.tokens[delivery]);
                 self.rig.e.mark_undelivered(&group, &token);
-                self.model.deliveries[delivery].member = None;
+                if let Some(member) = self.model.deliveries[delivery].member.take() {
+                    self.waiting.remove(&member);
+                }
             }
             Step::Count => self.count(),
             Step::Join(member) => self.join(member),
@@ -1477,6 +1572,7 @@ impl Pair {
                 assert_eq!(found, expected, "{name}, {member}: {token:?}");
             }
         }
+        self.check_waiting();
     }
 
     /// This consumer confirms all messages that it can get.
@@ -1490,6 +1586,7 @@ impl Pair {
             if self.tokens.len() > before {
                 self.settle(None, before, AckOp::Ack, 0);
             }
+            self.check_waiting();
         }
     }
 

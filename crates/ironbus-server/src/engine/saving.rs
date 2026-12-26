@@ -153,6 +153,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             groups.remove(name);
         }
         self.dead_letters.forget_group(log, name);
+        self.wake(log, name);
         let _ = self.in_dir_of(log, |dir| {
             let mut is_removed = false;
             for file in [group_checkpoint_name(name), group_attempts_name(name)] {

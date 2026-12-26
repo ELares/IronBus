@@ -42,7 +42,7 @@ use ironbus_core::producer_seq::{
 };
 use ironbus_core::subject::{Subject, SubjectError, SubjectPattern};
 use ironbus_core::sublist::{Sublist, SublistBuilder, SublistError, SublistSnapshot};
-use ironbus_core::ttl::Ttl;
+use ironbus_core::ttl::{Deadline, Ttl};
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::checkpoint::{
     record_checkpoint_damage, AttemptsCheckpoint, BindingsCheckpoint, Checkpoint,
@@ -77,10 +77,13 @@ mod logs;
 mod poll;
 mod saving;
 mod tenant_limits;
+mod waiting;
 
 pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
 use logs::LogId;
+pub(crate) use waiting::Waiter;
+use waiting::Waiting;
 
 /// What the engine does with a message for which a stream has no room, because its log is at its size limit
 /// ([`LogConfig::max_total_bytes`]) or the disk is full: the overflow policy (#82). It counts for every kind of
@@ -654,15 +657,9 @@ pub struct EngineConfig {
     /// recorded event. Has effect only when a [`dead_letter_exchange`](Self::dead_letter_exchange)
     /// is configured; with no DLX an expired message is always reclaimed by retention.
     pub dead_letter_expired: bool,
-    /// The event-driven consume LONG-POLL budget in MILLISECONDS (push delivery). `0` (the default)
-    /// is OFF — an idle consumer that polls an empty group returns an empty batch immediately, exactly
-    /// today's behavior. A non-zero value lets an idle Flow/Fetch BLOCK up to this budget on the
-    /// broker's [`crate::commit_notify::CommitNotify`] and re-poll the instant a record commits (or the
-    /// budget elapses), turning the client's poll-interval latency floor into a commit-driven wakeup.
-    /// A purely OPT-IN tunable (the tunability principle): the safe default preserves the historical
-    /// empty-and-return path byte-for-byte, and no wire/client/format change is involved — a consumer
-    /// against a long-poll-enabled broker simply gets its empty batches later (once a commit or the
-    /// budget wakes it) instead of instantly.
+    /// How long the broker can hold back its answer if there are no messages for a consumer, in milliseconds (long polling,
+    /// #1100). As soon as there is one, the consumer gets it. So it need not ask again and again. With 0 (the default), it
+    /// gets the empty answer at once. The engine itself never waits: a [`Session`](crate::session::Session) does.
     pub consume_longpoll_ms: u64,
     /// The MINIMUM spliceable-run size in BYTES for the Linux `sendfile(2)` zero-copy consume path
     /// (#1198, the tunability principle): a spliceable run whose on-disk byte length is BELOW this
@@ -3614,6 +3611,8 @@ struct WorkGroup {
     /// The message after some that the filter does not match, which was read to find out where they end. The consumer is
     /// told about those first (#594), and the next poll need not read this one again.
     read_ahead: Option<OwnedRecord>,
+    /// The last search has stopped at a message that is not due yet (#555). This is when it is, or when it is too old.
+    due_at: Option<Deadline>,
     /// The group's PAUSE window (#771, V2-M1): `Some` while an operator `PauseGroup` is in force,
     /// `None` otherwise (the default: delivery gated by nothing). While paused, every delivery
     /// path ([`Engine::poll_in`], [`Engine::poll_in_member`], the named-stream twin, and the
@@ -3708,6 +3707,7 @@ impl WorkGroup {
             // after open exactly like `broadcast`/`router`/`streaming` (never restored from disk).
             filter: None,
             read_ahead: None,
+            due_at: None,
             // Not paused (#771): a fresh/resumed group delivers. Like the other group modes the
             // pause window is in-memory only, never restored from disk.
             paused: None,
@@ -3738,6 +3738,7 @@ impl WorkGroup {
             streaming,
             filter,
             read_ahead: _,
+            due_at: _,
             paused,
             ephemeral,
             must_save: _,
@@ -4483,12 +4484,10 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// always reclaimed by the reap (still bounded, never delivered, counted in `expired`). See
     /// [`EngineConfig::dead_letter_expired`].
     dead_letter_expired: bool,
-    /// The event-driven consume long-poll budget in MILLISECONDS (push delivery), snapshotted from
-    /// [`EngineConfig::consume_longpoll_ms`] at open. `0` (the default) is OFF. Read once and handed to
-    /// each session (via the [`crate::actor::EngineHandle`] snapshot) so an idle Flow/Fetch can block up
-    /// to this budget on the commit-notify seam instead of returning empty immediately. Fixed for the
-    /// engine's life (a `serve` flag sets it once), like the per-consumer credit caps.
+    /// [`EngineConfig::consume_longpoll_ms`].
     consume_longpoll_ms: u64,
+    /// The consumers that wait for a message.
+    waiting: Waiting,
     /// The minimum spliceable-run size in BYTES for the `sendfile(2)` zero-copy consume path (#1198),
     /// from [`EngineConfig::min_splice_bytes`] at open: a spliceable run below this is served through
     /// the copy path (byte-identical on the wire), because the splice's fixed per-run costs only pay
@@ -5455,6 +5454,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             max_delay_ms: config.max_delay_ms,
             dead_letter_expired: config.dead_letter_expired,
             consume_longpoll_ms: config.consume_longpoll_ms,
+            waiting: Waiting::new(),
             // The `sendfile(2)` min-splice threshold (#1198): a spliceable run below this many bytes
             // routes to the copy path (byte-identical wire), because the splice's fixed per-run costs
             // only pay above it. `0` = splice every non-empty run.
@@ -6625,38 +6625,40 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let id = StreamId::named(stream)?;
         self.check_available(stream)?;
         self.reserve_tenant_bytes(&id, message, subject)?;
-        // #553: a PRIORITY-mode stream routes the produce to the LANE of its priority (higher =
-        // delivered first), NOT by key hash. Checked BEFORE the key-partition branch because a priority
-        // stream lives in the SAME `partitioned` map (so the next branch would otherwise key-route it),
-        // distinguished only by `priority_streams` membership. A no-op for the common case (no priority
-        // streams declared): one set lookup.
-        if self.priority_streams.contains(&id) {
-            return self
-                .produce_priority(&id, message, priority)
-                .map(|(_, offset)| offset);
-        }
-        // #693: a PARTITIONED stream (declared with `P > 1`) routes the produce BY KEY to its partition
-        // sub-log (`xxh3_64(key) % P`, #591), NOT to a single named-stream log. This runs BEFORE the
-        // single-stream path below so a partitioned name never materializes a plain `streams/<hex>/`
-        // log. A no-op for the common case (no partitioned streams declared): one map lookup.
-        if self.partitioned.contains_key(&id) {
-            return self
-                .produce_partitioned(&id, message)
-                .map(|(_, offset)| offset);
-        }
-        // SHARED-WAL mode (#597): route the named append into the ONE tagged commit log. Runs after
-        // the mirror/partitioned guards above (partitioned streams cannot exist in shared mode, so
-        // that map lookup is a no-op) and carries the same cap/declare/registry/retention steps.
-        if self.shared_wal.is_some() {
-            return self.produce_in_shared_stream(&id, message, subject);
-        }
+        // A priority stream is in the map of the partitioned ones, too, so it comes first (#553).
+        let (part, offset) = if self.priority_streams.contains(&id) {
+            let (level, offset) = self.produce_priority(&id, message, priority)?;
+            (Some(level.get()), offset)
+        } else if self.partitioned.contains_key(&id) {
+            // The key decides which partition gets it (#693).
+            let (partition, offset) = self.produce_partitioned(&id, message)?;
+            (Some(partition.get()), offset)
+        } else if self.shared_wal.is_some() {
+            (None, self.produce_in_shared_stream(&id, message, subject)?)
+        } else {
+            (None, self.produce_in_single_stream(&id, message, subject)?)
+        };
+        self.wake_all(&LogId { stream: id, part });
+        Ok(offset)
+    }
+
+    /// Publishes to a named stream that has a log of its own and neither partitions nor priority levels.
+    fn produce_in_single_stream(
+        &mut self,
+        id: &StreamId,
+        message: &Append<'_>,
+        subject: &[u8],
+    ) -> Result<Offset, EngineError>
+    where
+        F: Clone,
+    {
         // #863: cap the DISTINCT-stream count before materializing a NEW stream (inode/dir bound).
-        self.check_stream_cap(&id)?;
+        self.check_stream_cap(id)?;
         // Declare-on-first-produce THROUGH the hot-set LRU (#565): open (or lazily REOPEN + per-stream
         // recover) this named stream's independent log under `streams/<hex>/`, evicting the
         // least-recently-used open stream first if opening one more would exceed `max_open_streams`, and
         // mark it most-recently-used. Idempotent for an already-open stream (just refreshes its recency).
-        self.ensure_named_stream_open(&id)?;
+        self.ensure_named_stream_open(id)?;
         // Append to THIS stream's log (a single-`Log` append; appending to X never touches Y, so
         // per-record cost stays flat as streams grow), PERSISTING the subject (#594-B) so a filtered
         // consumer on this named stream can match it, then make it durable with the cross-stream
@@ -6665,15 +6667,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // stream's durability is entirely unaffected. An empty `subject` is byte-for-byte the
         // historical subject-less named append.
         let offset = self
-            .append_making_room(Target::Named(&id), message, |engine| {
-                engine.streams.append_to_with_subject(&id, message, subject)
+            .append_making_room(Target::Named(id), message, |engine| {
+                engine.streams.append_to_with_subject(id, message, subject)
             })
-            .map_err(|e| self.append_failed(stream, e))?;
+            .map_err(|e| self.append_failed(&LogId::of(id.clone()), e))?;
         // Per-stream PRODUCE throughput (#571): one record produced to THIS named stream, keyed by its
         // name (bounded + overflow-folded so an unbounded stream cardinality cannot OOM the node). The
         // default stream is counted in `append_no_sync` under the empty label; a named produce never
         // reaches `append_no_sync` (it routes through the StreamSet), so the two paths never double-count.
-        self.accepted(stream);
+        self.accepted(id.name());
         // ONE coordinated commit tick (#678): K dirtied named streams => K fdatasync barriers,
         // amortized over the batch; a clean stream costs nothing. The default `""` slot is never
         // dirtied here, so this never syncs the root a second time.
@@ -6685,7 +6687,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // does. Acking here would violate I2 (ack-implies-durable, per stream): the producer would be
         // told the record is durable while the disk barrier faulted, and a power cut would lose it from
         // the torn tail. This also covers the txn-commit-to-a-named-stream path, which routes here.
-        if outcome.froze.contains(&id) {
+        if outcome.froze.contains(id) {
             return Err(EngineError::Storage(StorageError::WriterFrozen));
         }
         // Per-stream RETENTION + COMPACTION (#566): now that this record is durable and acked, reclaim
@@ -6695,7 +6697,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // per stream. Runs AFTER the durable commit, exactly as the default stream's
         // `reap_for_retention` runs after `commit_batch`. A no-op unless retention or compaction is
         // configured, so an unconfigured broker's named produce is byte-for-byte unchanged.
-        self.reap_named_for_retention(&id);
+        self.reap_named_for_retention(id);
         Ok(offset)
     }
 
@@ -6741,7 +6743,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .append_making_room(Target::Shared, message, |engine| {
                 engine.append_to_shared_wal(id, message)
             })
-            .map_err(|e| self.append_failed(id.name(), e))?;
+            .map_err(|e| self.append_failed(&LogId::of(id.clone()), e))?;
         // Per-stream PRODUCE throughput (#571), keyed by the stream name exactly as the per-stream
         // mode counts it (bounded + overflow-folded).
         self.accepted(id.name());
@@ -6828,6 +6830,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         if done.reaped.bytes_reaped > 0 {
             self.end_tenant_pause(stream);
+            if self.cross_tenant_sharing_active {
+                // Consumers from other tenants can lose messages that they still need, and go on after them.
+                self.waiting.clear();
+            }
         }
         done.reaped.bytes_reaped
     }
@@ -7153,7 +7159,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 ))),
             }
         })
-        .map_err(|e| self.append_failed(id.name(), e))
+        .map_err(|e| {
+            let (stream, part) = (id.clone(), Some(idx.get()));
+            self.append_failed(&LogId { stream, part }, e)
+        })
     }
 
     fn partition_log_mut(&mut self, id: &StreamId, idx: PartitionIndex) -> Option<&mut Log<F, C>> {
@@ -8403,26 +8412,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .map_or(Offset::ZERO, Log::flushed_offset)
     }
 
-    /// Visit the durable poll frontier (`flushed_offset`) of the DEFAULT stream AND every open NAMED
-    /// stream (#1100 L2): calls `f("", head)` first (the ROOT log's authoritative head, exactly what
-    /// [`Engine::flushed_offset`] reports and what a default-stream consumer polls), then `f(name, head)`
-    /// for each named stream in deterministic order. A pure read used by the append actor's PER-STREAM
-    /// commit-notify to bump only the cells whose frontier advanced. O(open streams); a default-only
-    /// deployment visits exactly one entry, so the common path stays a single atomic head read.
-    pub fn for_each_poll_frontier<G: FnMut(&str, u64)>(&self, mut f: G) {
-        f("", self.log.flushed_offset().get());
-        // SHARED-WAL mode (#597): each stream's frontier is its durable POSITION length in the one
-        // shared log (advanced by the covering sync each shared produce issues), in the wal's
-        // deterministic id order — the same shape the per-stream frontier walk reports.
-        if let Some(wal) = self.shared_wal.as_ref() {
-            for id in wal.stream_ids() {
-                f(id.name(), wal.stream_durable_len(&id));
-            }
-            return;
-        }
-        self.streams.for_each_named_frontier(f);
-    }
-
     /// The number of OPEN named streams (#676), EXCLUDING the always-present default stream: `0` for
     /// a deployment that never named a stream.
     #[must_use]
@@ -9104,7 +9093,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .append_making_room(Target::Default, to_append, |engine| {
                 engine.log_append(to_append, effective_precomputed, subject)
             })
-            .map_err(|e| self.append_failed("", e))?;
+            .map_err(|e| self.append_failed(&LogId::root(), e))?;
         // The record bytes are counted at append time (the bytes are committed to the active
         // segment), but the durable head and the fsync histogram advance only in `commit_batch`.
         // Deliberately measured on the ORIGINAL `message`, not the compressed `to_append` (#430):
@@ -9472,7 +9461,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// The error for a message that could not be appended. It is logged if the cause is the broker or its
     /// disk, and not the message. A frozen writer has said so already.
-    fn append_failed(&mut self, stream: &str, error: StorageError) -> EngineError {
+    fn append_failed(&mut self, log: &LogId, error: StorageError) -> EngineError {
+        // The log can have finished its segment first. This makes the messages before this one visible, and there is no
+        // commit after it if they are durable now. Messages can also have been deleted to make room for this one.
+        self.wake_all(log);
         // Refusals by either limit are counted, on every stream. (The daily budget's own
         // `daily_budget_sheds` counter is bumped inside `Log::append`.)
         let is_over_limit = error.is_at_capacity() || error.is_daily_write_budget_exceeded();
@@ -9487,7 +9479,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.refused_for_space_at = Some(self.log.now_monotonic());
         }
         if is_over_limit || matches!(error, StorageError::Io(_)) {
-            self.log_refused(stream, &error);
+            self.log_refused(log.stream.name(), &error);
         }
         EngineError::Storage(error)
     }
@@ -9801,6 +9793,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// The bookkeeping that follows a barrier, once per group commit.
     fn commit_tail(&mut self) {
+        self.wake_all(&LogId::root());
         // Consumer-safe retention (refs #13, #80): after the records are durable, reclaim disk by the
         // size, age, or count bound, by deleting whole old SEALED segments while the log is over the
         // retention bound, but never one any consumer still needs. Run once per group commit so space
@@ -10313,6 +10306,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 "deleted the oldest messages to make room, whether or not they were read"
             );
         }
+        if matches!(target, Target::Shared) {
+            // The messages can be from any stream, and its consumers go on after them.
+            self.waiting.clear();
+        }
         if matches!(target, Target::Default) {
             // The Level-2 force-reap terminal (#497): a record below the NEW earliest-retained offset can
             // never be consumed (acked) by the designated group. Fire a `DeadLettered` `ProduceConfirm` for
@@ -10629,6 +10626,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.group_last_checkpointed.remove(group);
         }
         self.dead_letters.forget_group(&log, group);
+        self.wake(&log, group);
         Ok(())
     }
 
@@ -11218,9 +11216,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// frees, which is the drain-or-expire guard. A no-op for a non-`key_shared` group. Returns
     /// `true` if the live-member set changed.
     pub fn leave_member_in(&mut self, group: &str, member: MemberId) -> bool {
-        self.groups
-            .get_mut(group)
-            .is_some_and(|g| g.backlog.leave(member))
+        let g = self.groups.get_mut(group);
+        let has_left = g.is_some_and(|g| g.backlog.leave(member));
+        if has_left {
+            self.wake(&LogId::root(), group);
+        }
+        has_left
     }
 
     /// The number of busy keys (delivered-but-unacked, one per key) in a `key_shared` group (#64),
@@ -11485,6 +11486,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.counters.acks = self.counters.acks.saturating_add(count);
         self.sync_consumer_lag(group, committed);
         self.confirm_designated_commit(group, committed);
+        self.wake(&LogId::root(), group);
     }
 
     /// Terminates every pending Level-2 confirm below `floor` with `status` (#497): the disk-full
@@ -11698,6 +11700,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             if let Some(g) = self.group_at_mut(log, group) {
                 g.last_activity = now;
                 goes_on = g.apply_pause(now, pause_ms);
+                self.wake(log, group);
             }
         }
         Ok(goes_on)
@@ -11800,6 +11803,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .entry(group.to_string())
             .or_insert_with(|| WorkGroup::new(lease_config, now));
         g.set_filter(pattern);
+        self.wake(&LogId::root(), group);
         Ok(())
     }
 
@@ -11865,6 +11869,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         let now = self.log.now_monotonic();
         self.named_group(&id, group, now)?.set_filter(pattern);
+        self.wake(&LogId::of(id), group);
         Ok(())
     }
 
@@ -11978,10 +11983,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Ok(id) = StreamId::named(stream) else {
             return false;
         };
-        self.named_streams
+        let has_left = self
+            .named_streams
             .get_mut(&id)
             .and_then(|s| s.groups.get_mut(group))
-            .is_some_and(|g| g.backlog.leave(member))
+            .is_some_and(|g| g.backlog.leave(member));
+        if has_left {
+            self.wake(&LogId::of(id), group);
+        }
+        has_left
     }
 
     /// The number of busy keys (delivered-but-unacked, one per key) in `group` OF the named `stream`
@@ -12621,6 +12631,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Count each newly-committed offset as an ack on the SAME counter the named per-message ack drives
         // (`ack_in_stream`), so the resilience taxonomy is unchanged (no new counter).
         self.counters.acks = self.counters.acks.saturating_add(advanced);
+        self.wake(&LogId::of(id), group);
         Ok(())
     }
 
@@ -13024,10 +13035,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.consumer_credit_bytes
     }
 
-    /// The event-driven consume long-poll budget in MILLISECONDS (push delivery), snapshotted from
-    /// [`EngineConfig::consume_longpoll_ms`] at open. `0` = OFF (the default). Read once at
-    /// [`crate::actor::spawn_actor`] time into the [`crate::actor::EngineHandle`] so an idle Flow/Fetch
-    /// can consult it WITHOUT an actor round-trip, exactly like [`Engine::consumer_credit`].
+    /// How long the answer to a consumer can wait for messages ([`EngineConfig::consume_longpoll_ms`]).
     #[must_use]
     pub fn consume_longpoll_ms(&self) -> u64 {
         self.consume_longpoll_ms
@@ -13124,6 +13132,7 @@ mod tests {
     mod pause;
     mod poll;
     mod tenant_limits;
+    mod waiting;
 
     #[test]
     fn an_error_behind_damage_does_not_hide_the_damage() {

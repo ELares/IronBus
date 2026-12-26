@@ -189,6 +189,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub(super) fn confirm(&mut self, group: &GroupRef<'_>, token: &LeaseToken) -> AckResult {
         let now = self.log.now_monotonic();
         let max_runs = self.max_acked_ahead_runs;
+        let is_awaited = !self.waiting.is_empty();
         let Some((log, token)) = group.locate(token) else {
             return AckResult::Fenced;
         };
@@ -202,7 +203,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return AckResult::Fenced;
         };
         g.last_activity = now;
-        match g.backlog.confirm(&token, max_runs) {
+        let before = g.backlog.committed();
+        // The next message with this key can be for a consumer that waits.
+        let is_key_of_another = is_awaited && g.backlog.is_key_of_another(token.offset);
+        let ack = g.backlog.confirm(&token, max_runs);
+        let committed = g.backlog.committed();
+        if is_key_of_another || ack == Some(BoundedAck::Shed) {
+            self.wake(&log, group.name);
+        } else if committed != before {
+            self.wake_if_full(&log, group.name);
+        }
+        match ack {
             None => return AckResult::Fenced,
             Some(BoundedAck::Shed) => {
                 // The group has confirmed too many messages out of order to remember this one as well (#543). So it comes
@@ -212,7 +223,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
             Some(BoundedAck::Recorded | BoundedAck::Duplicate) => {}
         }
-        let committed = g.backlog.committed().get();
+        let committed = committed.get();
         self.counters.acks = self.counters.acks.saturating_add(1);
         self.registry.record_group_consumed(group.name.as_bytes());
         if log.stream.is_default() {
@@ -242,11 +253,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let delay_nanos = self
             .delivery
             .effective_nack_delay(attempt.unwrap_or(0), asked_nanos);
-        let Some((g, token)) = self.group_with_mut(group, token) else {
+        let Some((log, token)) = group.locate(token) else {
+            return Ok(NackResult::Fenced);
+        };
+        let Some(g) = self.group_at_mut(&log, group.name) else {
             return Ok(NackResult::Fenced);
         };
         match g.backlog.nack(&token, now, delay_nanos) {
-            NackOutcome::Requeued { .. } => Ok(NackResult::Requeued),
+            NackOutcome::Requeued { .. } => {
+                self.wake(&log, group.name);
+                Ok(NackResult::Requeued)
+            }
             NackOutcome::Fenced => Ok(NackResult::Fenced),
             NackOutcome::Exhausted => Err(EngineError::GenerationExhausted),
         }

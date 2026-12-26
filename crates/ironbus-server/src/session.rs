@@ -23,7 +23,7 @@ use crate::cluster::dataplane::FollowerReadOutcome;
 use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
     DamageGap, Engine, EngineError, GroupRef, Poll, Settled, StreamBatch, StreamPart,
-    StreamRawBatch,
+    StreamRawBatch, Waiter,
 };
 // The Linux `sendfile(2)` zero-copy Tier-S types (#1034 / #658). Gated on `target_os = "linux"` — the
 // only target the splice path compiles on; every other target takes the userspace copy path and never
@@ -310,8 +310,8 @@ struct Grant {
 
 /// Why a search for messages has ended.
 enum Drained {
-    /// There is nothing more. The next commit can change that.
-    Empty,
+    /// There is nothing, and this is how the client can wait for something.
+    Nothing(Waiter),
     /// The client gets no more with this answer, although there can be more.
     Enough,
     /// The messages cannot be read. The client has been told, so its answer is complete.
@@ -705,14 +705,8 @@ pub struct Session {
     /// long-lived ones. `None` when no half-open cap is wired, or once the handshake has resolved. A
     /// slowloris that never sends a well-formed `Connect` keeps it until the connection times out.
     half_open_slot: Option<crate::preauth::HalfOpenSlot>,
-    /// The event-driven consume LONG-POLL budget in MILLISECONDS (push delivery), seeded once at
-    /// connection setup from [`crate::actor::EngineHandle::consume_longpoll_ms`] (a local read, no
-    /// round-trip). `0` (the default) is OFF: an idle `Flow`/`Fetch` on an empty group returns
-    /// `FlowEnd(0)` immediately, byte-for-byte today's behavior. When non-zero AND the engine exposes a
-    /// [`crate::commit_notify::CommitNotify`], a `Flow`/`Fetch` that drew NOTHING blocks up to this
-    /// budget on that seam and re-polls ONCE the instant a record commits (or the budget elapses),
-    /// turning the client's poll-interval latency floor into a commit-driven wakeup. Purely opt-in — the
-    /// wire, the client, and the response framing are unchanged.
+    /// How long the answer to a `Flow` or a `Fetch` can wait if there are no messages, in milliseconds
+    /// ([`crate::engine::EngineConfig::consume_longpoll_ms`]). With 0, it does not wait. See [`Session::deliver`].
     consume_longpoll_ms: u64,
     /// Whether this connection may use the Linux `sendfile(2)` zero-copy Tier-S delivery path (#1034 /
     /// #658): set once at connection setup to a plaintext wire on a Linux build with the operator's
@@ -1008,11 +1002,8 @@ impl Session {
         Ok(())
     }
 
-    /// Seeds the event-driven consume LONG-POLL budget in MILLISECONDS (push delivery) from the engine
-    /// config (via [`crate::actor::EngineHandle::consume_longpoll_ms`]). A builder-style setter (like
-    /// [`with_connz`](Session::with_connz)) so every existing call site is unchanged and only the
-    /// server's live accept path opts in. `0` (the default when never called) keeps the byte-identical
-    /// empty-and-return consume path.
+    /// Lets the answer to a `Flow` or a `Fetch` wait up to this many milliseconds if there are no messages
+    /// ([`crate::engine::EngineConfig::consume_longpoll_ms`]). Without this, it does not wait.
     #[must_use]
     pub fn with_consume_longpoll_ms(mut self, consume_longpoll_ms: u64) -> Session {
         self.consume_longpoll_ms = consume_longpoll_ms;
@@ -2406,17 +2397,26 @@ impl Session {
     /// [`Poll::Passed`], and the consumer's next request goes on there. `None` stands for [`MAX_QUIET_NANOS`] from
     /// the first of these polls on.
     ///
+    /// If there is nothing and the consumer `can_wait`, it also learns how ([`Engine::wait_for`]).
+    ///
     /// # Errors
     /// Returns [`SessionError::ActorGone`] if the actor exited before the poll.
     fn poll_next<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &self,
         engine: &E,
         quiet_until: &mut Option<u64>,
-    ) -> Result<Result<Poll, EngineError>, SessionError> {
+        can_wait: bool,
+    ) -> Result<(Result<Poll, EngineError>, Option<Waiter>), SessionError> {
         let member = self.member_id.0;
         loop {
-            let (poll, now) = self.with_group(engine, move |e, group| {
-                (e.poll_group(group, member), e.now_monotonic())
+            let (poll, waiter, now) = self.with_group(engine, move |e, group| {
+                let poll = e.poll_group(group, member);
+                // In the same step, so that nothing can change in between.
+                let waiter = match poll {
+                    Ok(Poll::Idle) if can_wait => e.wait_for(group, member),
+                    _ => None,
+                };
+                (poll, waiter, e.now_monotonic())
             })?;
             let is_quiet = match &poll {
                 Ok(Poll::Passed) => true,
@@ -2425,10 +2425,10 @@ impl Session {
                 _ => false,
             };
             if !is_quiet {
-                return Ok(poll);
+                return Ok((poll, waiter));
             }
             if now >= *quiet_until.get_or_insert(now.saturating_add(MAX_QUIET_NANOS)) {
-                return Ok(Ok(Poll::Passed));
+                return Ok((Ok(Poll::Passed), None));
             }
         }
     }
@@ -3019,9 +3019,12 @@ impl Session {
     /// Answers a Flow or a Fetch: with the messages that are ready, with notices about messages that nobody gets any more,
     /// and with a `FlowEnd` at the end, which says how many messages there are. [`Session::grant`] limits both together.
     ///
-    /// If there is nothing, the answer waits for new messages as long as the client has the patience (#1100). It does not
-    /// wait if the client could not get them anyway, because it holds too many already: it can only settle those once it
-    /// has its answer.
+    /// If there is nothing, the answer waits for messages as long as the client has the patience (#1100). Meanwhile, the
+    /// client can do nothing else on this connection. So the answer does not wait
+    ///
+    /// - if the client has to settle messages first, because it holds too many,
+    /// - so long that the client runs out of time for the messages that it holds,
+    /// - while the answers to earlier requests are not sent yet.
     ///
     /// # Errors
     /// [`SessionError::EngineFatal`] or [`SessionError::ActorGone`]. If the messages cannot be read for another reason, an
@@ -3033,25 +3036,20 @@ impl Session {
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
         let grant = self.grant(engine, wanted)?;
-        // Only commits to this stream end the wait. It is a wait in real time, not by the clock of the engine.
-        let commits = engine.commit_notify().map(|n| n.cell(&self.stream));
-        let (started, start) = (std::time::Instant::now(), out.len());
+        // This is real time, not that of the engine's clock.
+        let started = Instant::now();
+        let mut patience = wanted.patience;
         let mut delivered = 0u32;
         loop {
-            // Read before the search, so that a commit during the search ends the wait at once.
-            let seen = commits.as_ref().map(|cell| (cell, cell.seq()));
-            let end = self.drain(engine, wanted, &grant, &mut delivered, out)?;
-            if matches!(end, Drained::Failed) {
-                return Ok(());
-            }
-            let left = wanted.patience.saturating_sub(started.elapsed());
-            match (end, seen) {
-                // A notice does not wait, either.
-                (Drained::Empty, Some((cell, seen))) if out.len() == start && !left.is_zero() => {
-                    // Another consumer of the group can be faster. Then there is nothing again after this.
-                    cell.wait_for_change(seen, left, engine.consume_wait_spin());
+            let can_wait = started.elapsed() < patience;
+            match self.drain(engine, wanted, &grant, can_wait, &mut delivered, out)? {
+                Drained::Failed => return Ok(()),
+                Drained::Enough => break,
+                Drained::Nothing(waiter) => {
+                    let elapsed = started.elapsed();
+                    patience = patience.min(elapsed.saturating_add(waiter.limit()));
+                    waiter.sleep(patience.saturating_sub(elapsed), engine.consume_wait_spin());
                 }
-                _ => break,
             }
         }
         if grant.fills_window && delivered == grant.messages {
@@ -3099,12 +3097,14 @@ impl Session {
         Ok(grant)
     }
 
-    /// Sends what is ready, up to the limits, and adds the number of messages to `delivered`.
+    /// Sends what is ready, up to the limits, and adds the number of messages to `delivered`. If there is nothing, not even
+    /// a notice, the client `can_wait` for something.
     fn drain<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &mut self,
         engine: &E,
         wanted: &Wanted,
         grant: &Grant,
+        can_wait: bool,
         delivered: &mut u32,
         out: &mut Vec<u8>,
     ) -> Result<Drained, SessionError> {
@@ -3121,7 +3121,6 @@ impl Session {
         let mut scratch = Vec::new();
         let mut quiet_until = wanted.deadline;
         let mut bytes = 0u64;
-        let mut end = Drained::Enough;
         for _ in 0..grant.messages {
             if let Some(deadline) = wanted.deadline {
                 if engine.with(|e| e.now_monotonic())? >= deadline {
@@ -3133,7 +3132,9 @@ impl Session {
             if bytes >= grant.bytes {
                 break;
             }
-            let found = match self.poll_next(engine, &mut quiet_until)? {
+            let can_wait = can_wait && out.is_empty() && run.is_empty();
+            let (found, waiter) = self.poll_next(engine, &mut quiet_until, can_wait)?;
+            let found = match found {
                 Ok(found) => found,
                 Err(e) if e.is_fatal() => {
                     reply_err(out, "fatal storage error");
@@ -3182,10 +3183,10 @@ impl Session {
                         run.push(record, generation);
                     }
                 }
-                Poll::Idle => {
-                    end = Drained::Empty;
-                    break;
-                }
+                Poll::Idle => match waiter {
+                    Some(waiter) => return Ok(Drained::Nothing(waiter)),
+                    None => break,
+                },
                 // There is more to look at, but the client should not wait any longer for its answer.
                 Poll::Passed => break,
                 notice => self.send_notice(&notice, &mut scratch, out),
@@ -3193,7 +3194,7 @@ impl Session {
         }
         let sent = self.flush_run(engine, &mut run, out)?;
         *delivered = delivered.saturating_add(sent);
-        Ok(end)
+        Ok(Drained::Enough)
     }
 
     /// Tells the client about messages that it does not get, and that its group does not wait for any more.
@@ -6882,6 +6883,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     mod consumer;
+    mod waiting;
 
     /// #811 C2 ROUTE-COMPLETENESS LINT — the safety net for the future owner-gated K > 1 append-shard flip.
     ///
@@ -18148,11 +18150,8 @@ pub(crate) mod tests {
         assert_eq!(one_response(&out).0, FrameType::Err);
     }
 
-    // ---- Event-driven consume long-poll (push delivery) ---------------------------------------
-    // These drive a REAL spawned append actor (so `EngineHandle::commit_notify` is `Some` and the
-    // actor bumps the seam on every durable-frontier advance), the only `EngineAccess` that carries a
-    // commit-notify seam — the in-process `DirectEngine` returns `None`, so it always takes the
-    // byte-for-byte empty-and-return path even with a budget set.
+    // ---- Long polling (`waiting.rs` has more) --------------------------------------------------
+    // The engine has a thread of its own here, so that something can happen while a consumer waits.
 
     /// A spawned-actor engine whose config carries `consume_longpoll_ms`, returning the handle + the
     /// actor's join handle. Reuses `test_config()` via struct-update for the one new field.
@@ -18247,48 +18246,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn longpoll_wakes_on_a_concurrent_produce() {
-        // A generous budget the wakeup should beat by an order of magnitude.
-        let budget_ms = 2_000u64;
-        let (handle, actor) = longpoll_rig(budget_ms);
-        let mut s = longpoll_consumer(&handle);
-        let mut out = Vec::new();
-        // A producer that publishes shortly AFTER the consumer begins long-polling the empty group.
-        let producer = handle.clone();
-        let jh = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            producer
-                .produce(longpoll_append(b"hello"))
-                .expect("a clean produce");
-        });
-        let start = std::time::Instant::now();
-        s.process(
-            &handle,
-            &frame(FrameType::Flow, &10u32.to_le_bytes()),
-            &mut out,
-        )
-        .unwrap();
-        let elapsed = start.elapsed();
-        jh.join().unwrap();
-        assert_eq!(
-            flow_end_count(&out),
-            1,
-            "the committed record is delivered on the commit-notify wakeup"
-        );
-        // A commit-driven wakeup lands far below the 2 s budget; a broken bump would only free the
-        // consumer at the ~2 s timeout. The 1.5 s bound clears that timeout with room to spare while
-        // leaving generous slack for Windows Condvar-wakeup + scheduler jitter (real wakeup is ~tens of
-        // ms), so it proves the event path fired without being timing-fragile.
-        assert!(
-            elapsed < std::time::Duration::from_millis(1_500),
-            "delivery must arrive well before the budget, took {elapsed:?}"
-        );
-        drop(s);
-        drop(handle);
-        actor.join().unwrap();
-    }
-
-    #[test]
     fn longpoll_does_not_hold_back_the_notice_about_a_lost_message() {
         use ironbus_storage::io::RandomAccessFile;
         for request in [
@@ -18342,70 +18299,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn longpoll_times_out_to_empty_without_a_producer() {
-        // A budget large enough that a lower-bound assertion has a wide margin below the timeout, so
-        // Windows' ~15 ms timer granularity on `wait_timeout` can never dip the measured wait under it.
-        let budget_ms = 400u64;
-        let (handle, actor) = longpoll_rig(budget_ms);
-        let mut s = longpoll_consumer(&handle);
-        let mut out = Vec::new();
-        let start = std::time::Instant::now();
-        s.process(
-            &handle,
-            &frame(FrameType::Flow, &10u32.to_le_bytes()),
-            &mut out,
-        )
-        .unwrap();
-        let elapsed = start.elapsed();
-        assert_eq!(
-            flow_end_count(&out),
-            0,
-            "no producer: the batch ends empty after waiting out the budget"
-        );
-        // It must have actually blocked out most of the budget, proving the wait ran rather than
-        // returning empty immediately. The 200 ms floor (half the 400 ms budget) is a wide margin that
-        // no timer-granularity slack can breach, so the assertion is deterministic on Windows.
-        assert!(
-            elapsed >= std::time::Duration::from_millis(200),
-            "the consumer must wait out ~the budget, took {elapsed:?}"
-        );
-        drop(s);
-        drop(handle);
-        actor.join().unwrap();
-    }
-
-    // ---- Per-stream commit-notify (#1100 L2): fan-out + named-stream early wake -----------------
-
-    /// A streams-capable consumer: connects advertising `understands_streams` so it may `SubTo` a
-    /// named stream, its long-poll budget seeded from the engine-config snapshot as the serve path does.
-    fn longpoll_streams_consumer(
-        handle: &crate::actor::EngineHandle<InMemoryFs, ManualClock>,
-    ) -> Session {
-        let mut s = Session::new().with_consume_longpoll_ms(handle.consume_longpoll_ms());
-        let mut body = Vec::new();
-        ironbus_proto::message::encode_connect(
-            &ironbus_proto::message::ConnectBody {
-                wants_ephemeral_groups: false,
-                requested_credit: None,
-                requested_credit_bytes: None,
-                wants_gap_marker: false,
-                default_ack_level: None,
-                understands_streaming: false,
-                default_tier: None,
-                understands_deliver_batch: false,
-                understands_streams: true,
-                understands_compressed_delivery: false,
-                wants_subject_filter: false,
-            },
-            &mut body,
-        );
-        let mut out = Vec::new();
-        s.process(handle, &frame(FrameType::Connect, &body), &mut out)
-            .unwrap();
-        s
-    }
-
     /// A `SubTo(stream, group)` wire frame.
     fn sub_to_frame(stream: &[u8], group: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
@@ -18420,244 +18313,6 @@ pub(crate) mod tests {
         )
         .unwrap();
         frame(FrameType::SubTo, &body)
-    }
-
-    /// A Level-1 owned produce to a NAMED stream through the actor's `with` job, mirroring
-    /// `longpoll_append` but routed to the named stream's own log. Returns once the produce commits.
-    fn produce_to_named_stream(
-        handle: &crate::actor::EngineHandle<InMemoryFs, ManualClock>,
-        stream: &'static str,
-        payload: &'static [u8],
-    ) {
-        handle
-            .with(move |e| {
-                e.produce_in_stream(
-                    stream,
-                    &ironbus_storage::log::Append {
-                        timestamp_ms: 0,
-                        flags: ironbus_core::types::RecordFlags::EMPTY,
-                        key: b"",
-                        headers: b"",
-                        payload,
-                    },
-                )
-            })
-            .expect("actor alive")
-            .expect("a clean named-stream produce");
-    }
-
-    #[test]
-    fn longpoll_named_stream_wakes_early_on_its_own_commit() {
-        // #1100 L2: a consumer long-polling a NAMED stream wakes on a commit to THAT stream, far below
-        // its budget — where L1 (which bumped only on the root log's frontier) stranded it to the full
-        // timeout. Proves the actor now observes per-stream frontiers and bumps the named stream's cell.
-        let budget_ms = 2_000u64;
-        let (handle, actor) = longpoll_rig(budget_ms);
-        // Declare the named stream (empty) so the consumer can bind + poll it before any record exists.
-        handle
-            .with(|e| e.declare_stream("orders"))
-            .expect("actor alive")
-            .expect("declare");
-        let mut s = longpoll_streams_consumer(&handle);
-        let mut out = Vec::new();
-        // Bind the consumer to the named stream's work-group; SubTo replies Ok.
-        s.process(&handle, &sub_to_frame(b"orders", b"g"), &mut out)
-            .unwrap();
-        assert_eq!(one_response(&out).0, FrameType::Ok, "SubTo is accepted");
-        out.clear();
-        // A producer publishes to "orders" shortly after the consumer begins long-polling it empty.
-        let producer = handle.clone();
-        let jh = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            produce_to_named_stream(&producer, "orders", b"hello");
-        });
-        let start = std::time::Instant::now();
-        s.process(
-            &handle,
-            &frame(FrameType::Flow, &10u32.to_le_bytes()),
-            &mut out,
-        )
-        .unwrap();
-        let elapsed = start.elapsed();
-        jh.join().unwrap();
-        assert_eq!(
-            flow_end_count(&out),
-            1,
-            "the named-stream record is delivered on the per-stream commit-notify wakeup"
-        );
-        // Well below the 2 s budget: a broken per-stream bump would only free it at the ~2 s timeout.
-        assert!(
-            elapsed < std::time::Duration::from_millis(1_500),
-            "the named-stream delivery must arrive well before the budget, took {elapsed:?}"
-        );
-        drop(s);
-        drop(handle);
-        actor.join().unwrap();
-    }
-
-    #[test]
-    fn longpoll_named_stream_waiter_is_not_woken_by_a_default_stream_commit() {
-        // #1100 L2 THUNDERING-HERD FIX, end-to-end: a consumer long-polling the named stream "orders"
-        // is NOT woken by a produce to the DEFAULT stream — that commit bumps only the default cell, so
-        // the "orders" waiter sleeps on its own cell and times out empty. Under L1's single global
-        // counter this default produce would have woken every idle consumer (the herd L2 kills).
-        let budget_ms = 400u64;
-        let (handle, actor) = longpoll_rig(budget_ms);
-        handle
-            .with(|e| e.declare_stream("orders"))
-            .expect("actor alive")
-            .expect("declare");
-        let mut s = longpoll_streams_consumer(&handle);
-        let mut out = Vec::new();
-        s.process(&handle, &sub_to_frame(b"orders", b"g"), &mut out)
-            .unwrap();
-        assert_eq!(one_response(&out).0, FrameType::Ok, "SubTo is accepted");
-        out.clear();
-        // A producer commits to the DEFAULT stream while the "orders" consumer long-polls.
-        let producer = handle.clone();
-        let jh = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            producer
-                .produce(longpoll_append(b"on-default"))
-                .expect("a clean default-stream produce");
-        });
-        let start = std::time::Instant::now();
-        s.process(
-            &handle,
-            &frame(FrameType::Flow, &10u32.to_le_bytes()),
-            &mut out,
-        )
-        .unwrap();
-        let elapsed = start.elapsed();
-        jh.join().unwrap();
-        assert_eq!(
-            flow_end_count(&out),
-            0,
-            "a default-stream commit must NOT deliver to a named-stream long-poller"
-        );
-        // It must have waited out ~the budget rather than being spuriously woken by the default commit.
-        // The 200 ms floor (half the 400 ms budget) is a wide, timer-granularity-safe margin.
-        assert!(
-            elapsed >= std::time::Duration::from_millis(200),
-            "a named-stream waiter must NOT wake on a default-stream commit; it must wait out its \
-             budget, took {elapsed:?}"
-        );
-        drop(s);
-        drop(handle);
-        actor.join().unwrap();
-    }
-
-    // ---- Remaining-budget re-wait loop (#1100 L3) -----------------------------------------------
-
-    #[test]
-    fn longpoll_total_wait_is_bounded_by_the_budget_across_the_rewait_loop() {
-        // #1100 L3 remaining-budget recompute: with NO producer the re-wait loop must return FlowEnd(0)
-        // after ~ONE budget, never accumulating multiple full-budget waits. Each pass recomputes the
-        // REMAINING budget from a single start instant, so once the first (timed-out) wait has spent the
-        // whole budget the next pass sees `remaining == 0` and breaks. A naive loop that re-passed the
-        // FULL budget every pass would instead wait ~2x (or spin forever), which the upper bound catches.
-        let budget_ms = 500u64;
-        let (handle, actor) = longpoll_rig(budget_ms);
-        let mut s = longpoll_consumer(&handle);
-        let mut out = Vec::new();
-        let start = std::time::Instant::now();
-        s.process(
-            &handle,
-            &frame(FrameType::Flow, &10u32.to_le_bytes()),
-            &mut out,
-        )
-        .unwrap();
-        let elapsed = start.elapsed();
-        assert_eq!(
-            flow_end_count(&out),
-            0,
-            "no producer: the batch ends empty after the budget"
-        );
-        // LOWER bound: it actually waited ~the budget (half is a wide, timer-granularity-safe floor).
-        assert!(
-            elapsed >= std::time::Duration::from_millis(250),
-            "the consumer must wait ~the budget, took {elapsed:?}"
-        );
-        // UPPER bound: the TOTAL wait is capped at ~ONE budget (plus generous scheduler slack). A broken
-        // recompute that re-passed the full budget each pass would land at ~2x (~1000 ms) or hang; this
-        // 800 ms ceiling clears the correct ~500 ms wait with 300 ms of slack and still fails a 2x bug.
-        assert!(
-            elapsed < std::time::Duration::from_millis(800),
-            "the TOTAL wait must stay within ~one budget (remaining-budget recompute), took {elapsed:?}"
-        );
-        drop(s);
-        drop(handle);
-        actor.join().unwrap();
-    }
-
-    #[test]
-    fn longpoll_re_waits_after_a_competing_peer_drains_the_woken_record() {
-        // #1100 L3 headline case: TWO consumers share the default COMPETING group and both long-poll it
-        // empty. A first produce wakes BOTH; exactly one (competing) wins the record, so the OTHER's own
-        // re-poll draws NOTHING — a spurious wake. Under the old fixed 2-attempt cap that loser returned
-        // FlowEnd(0) at the first wake; the remaining-budget re-wait loop instead RE-WAITS its remaining
-        // budget and delivers a SECOND record that lands later within the same budget. Net: BOTH consumers
-        // deliver exactly one record, both well within the budget (neither times out empty). The assertion
-        // is symmetric, so it does not depend on WHICH consumer wins the first record (an inherent
-        // competing-group race). R2 is produced only well AFTER the R1 winner has returned, so the winner's
-        // single batch cannot sweep both records and strand the loser at the timeout.
-        let budget_ms = 4_000u64;
-        let (handle, actor) = longpoll_rig(budget_ms);
-        let mut a = longpoll_consumer(&handle);
-        let mut b = longpoll_consumer(&handle);
-        // Both consumers long-poll the empty default (competing) group, each on its own thread, returning
-        // its delivered count + how long its Flow took.
-        let ha = handle.clone();
-        let hb = handle.clone();
-        let ta = std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let start = std::time::Instant::now();
-            a.process(&ha, &frame(FrameType::Flow, &10u32.to_le_bytes()), &mut out)
-                .unwrap();
-            (flow_end_count(&out), start.elapsed())
-        });
-        let tb = std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let start = std::time::Instant::now();
-            b.process(&hb, &frame(FrameType::Flow, &10u32.to_le_bytes()), &mut out)
-                .unwrap();
-            (flow_end_count(&out), start.elapsed())
-        });
-        // Let both reach their park, then commit R1 (wakes both; one wins it, the other re-polls empty and
-        // re-waits). Well after the R1 winner has returned, commit R2 for the re-waiting loser.
-        let producer = handle.clone();
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        producer
-            .produce(longpoll_append(b"first"))
-            .expect("a clean produce of R1");
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        producer
-            .produce(longpoll_append(b"second"))
-            .expect("a clean produce of R2");
-        let (count_a, elapsed_a) = ta.join().unwrap();
-        let (count_b, elapsed_b) = tb.join().unwrap();
-        // Both delivered exactly one record: the R1 winner promptly, the loser after re-waiting for R2.
-        // Under the old cap the loser would be FlowEnd(0) (it returned empty at the spurious wake).
-        assert_eq!(
-            count_a, 1,
-            "consumer A must deliver exactly one record (took {elapsed_a:?})"
-        );
-        assert_eq!(
-            count_b, 1,
-            "consumer B must deliver exactly one record (took {elapsed_b:?})"
-        );
-        // Both returned FAR below the 4 s budget — proving the loser RE-WAITED and delivered R2 rather
-        // than timing out empty at ~budget.
-        assert!(
-            elapsed_a < std::time::Duration::from_secs(2)
-                && elapsed_b < std::time::Duration::from_secs(2),
-            "both consumers must deliver well within the budget (a: {elapsed_a:?}, b: {elapsed_b:?})"
-        );
-        // Drop EVERY handle clone (the thread-owned `ha`/`hb` already dropped on join) so the actor's
-        // last sender closes and it can shut down; otherwise `actor.join()` would block forever.
-        drop(producer);
-        drop(handle);
-        actor.join().unwrap();
     }
 
     // ===================== EPHEMERAL CONSUMER GROUPS (#771, V2-M1) OVER THE WIRE ==============
