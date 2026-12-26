@@ -319,51 +319,44 @@ mod tests {
     use ironbus_storage::segment::StorageError;
 
     #[test]
-    // #883: the wire `Err` frame now carries the frozen `ErrorCode` token, which the client decodes to
-    // a typed `ironbus_proto::err::ServerErrorCode`. The token spellings are duplicated in the proto
-    // crate's `from_token` map (the client cannot depend on this crate); this test PINS the two together
-    // so a rename here that the proto map misses fails CI. Every code the server places on an `Err`
-    // frame — the `EngineError` rejections plus the `AppendOutcome` signals (`ERR_AT_CAPACITY`,
-    // `ERR_PRODUCER_FENCED`, `ERR_OUT_OF_ORDER_SEQUENCE`) plus the `AckDisposition` gate reject
-    // (`ERR_NOT_ENOUGH_ISR`) — must round-trip through the proto enum.
-    fn every_wire_code_is_recognized_by_the_proto_decoder() {
+    // #883: an `Err` frame carries the code of the error, and a client needs a name for it to act on it. The
+    // clients cannot depend on this crate, so the names are in the proto crate and in the Go SDK, and
+    // CONTRACTS.md says what each code means. This takes the codes from the constants above, so that none of
+    // these places can lack a new or renamed one.
+    fn the_clients_and_the_docs_know_every_code() {
         use ironbus_proto::err::ServerErrorCode;
-        let wire_codes = [
-            ErrorCode::ERR_CUMULATIVE_ACK_NOT_ALLOWED,
-            ErrorCode::ERR_CUMULATIVE_ACK_OUT_OF_RANGE,
-            ErrorCode::ERR_BROADCAST_GROUP_BUSY,
-            ErrorCode::ERR_BROADCAST_GROUP_NOT_NAMED,
-            ErrorCode::ERR_EPHEMERAL_GROUP_CONFLICT,
-            ErrorCode::ERR_TOO_MANY_GROUPS,
-            ErrorCode::ERR_TOO_MANY_STREAMS,
-            ErrorCode::ERR_INVALID_GROUP_NAME,
-            ErrorCode::ERR_INVALID_STREAM_NAME,
-            ErrorCode::ERR_UNKNOWN_STREAM,
-            ErrorCode::ERR_MIRROR_READ_ONLY,
-            ErrorCode::ERR_INVALID_SUBJECT,
-            ErrorCode::ERR_BIND_REJECTED,
-            ErrorCode::ERR_BINDING_TABLE_FULL,
-            ErrorCode::ERR_NO_STREAM_FOR_SUBJECT,
-            ErrorCode::ERR_AMBIGUOUS_SUBJECT,
-            ErrorCode::ERR_GENERATION_EXHAUSTED,
-            ErrorCode::ERR_MISSING_RECORD,
-            ErrorCode::ERR_ZERO_MAX_IN_FLIGHT,
-            ErrorCode::ERR_STORAGE,
-            ErrorCode::ERR_TXN,
-            ErrorCode::ERR_TXN_CHECK_UNAUTHORIZED,
-            ErrorCode::ERR_DELAY_TOO_LONG,
-            ErrorCode::ERR_INVALID_DELAY_HEADER,
-            ErrorCode::ERR_AT_CAPACITY,
-            ErrorCode::ERR_NOT_ENOUGH_ISR,
-            ErrorCode::ERR_PRODUCER_FENCED,
-            ErrorCode::ERR_OUT_OF_ORDER_SEQUENCE,
-            ErrorCode::ERR_IMPORT_NOT_GRANTED,
-        ];
-        for code in wire_codes {
+        let read = |path: &str| {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            std::fs::read_to_string(root.join(path)).unwrap()
+        };
+        let go = read("sdk/go/errors.go");
+        let contracts = read("docs/CONTRACTS.md");
+        let codes: Vec<_> = include_str!("codes.rs")
+            .split("ErrorCode(\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert!(
+            codes.contains(&ErrorCode::ERR_STORAGE.as_str()),
+            "{codes:?}"
+        );
+        for code in codes {
             assert!(
-                ServerErrorCode::from_token(code.as_str()).is_some(),
-                "the proto decoder does not recognize the wire code `{}`",
-                code.as_str()
+                contracts.contains(&format!("\n| `{code}` ")),
+                "CONTRACTS.md does not describe {code}"
+            );
+            // What is not an error has no `Err` frame, and the answer to an ack is an `AckStatus`.
+            if !code.starts_with("ERR_") || code == ErrorCode::ERR_ACK_NOT_OWNED.as_str() {
+                continue;
+            }
+            assert_eq!(
+                ServerErrorCode::from_token(code).map(ServerErrorCode::as_token),
+                Some(code),
+                "the Rust clients do not know {code}"
+            );
+            assert!(
+                go.contains(&format!("= \"{code}\"")),
+                "the Go SDK does not know {code}"
             );
         }
     }

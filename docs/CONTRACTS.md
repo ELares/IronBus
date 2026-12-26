@@ -1447,10 +1447,12 @@ The engine names a small set of OBSERVABLE outcomes the behavioral contract pins
 engine refuses, or a non-error signal a consumer must react to. `ErrorCode` formalizes them as
 STABLE, NORMATIVE string tokens. The spelling is FROZEN: the conformance vectors (below) and any
 external client assert against exactly these strings. The mapping from the engine's typed outcomes
-to a code is the single source of truth (`ErrorCode::of_engine_error` plus `EngineError::code`), and
-it is ADDITIVE: it does not change the existing `EngineError` Display text, the wire `Err` bodies, or
-the `AckStatus` byte, so the frozen wire is byte-for-byte unchanged. A later wire error-code scheme
-(a numeric tag on the `Err` frame) can adopt the same constants without a second taxonomy.
+to a code is the single source of truth (`ErrorCode::of_engine_error` plus `EngineError::code`).
+
+An `Err` frame carries the code in front of its message (#883), so that a client can act on it. Some
+refusals have only a message, for example a malformed request, a failed login, a failed fetch and a
+fatal storage error. The Rust clients have a name for each code in `ServerErrorCode`, the Go SDK in
+`sdk/go/errors.go`.
 
 | code                              | observable outcome | source |
 |-----------------------------------|--------------------|--------|
@@ -1467,7 +1469,17 @@ the `AckStatus` byte, so the frozen wire is byte-for-byte unchanged. A later wir
 | `ERR_TOO_MANY_GROUPS`             | a new named group exceeded the per-engine group cap | `EngineError::TooManyGroups` |
 | `ERR_EPHEMERAL_GROUP_CONFLICT`    | an ephemeral/durable mode conflict on a work-group name (#771): an ephemeral subscribe named a group that is live as durable or carries durable state (a checkpoint on disk, or a ghost retention-floor entry), or a durable subscribe named a group that is live as ephemeral | `EngineError::EphemeralGroupConflict` |
 | `ERR_INVALID_GROUP_NAME`          | a group name was empty, too long, or non-graphic ASCII | `EngineError::InvalidGroupName` |
+| `ERR_TOO_MANY_STREAMS`            | a request needs a new stream, but the broker has as many as it may have (`max_streams`), or a new stream has more partitions than there is room for. Each partition or priority level counts as one | `EngineError::TooManyStreams` and `EngineError::TooManyPartitions` |
+| `ERR_INVALID_STREAM_NAME`         | a stream name was empty, too long, or non-graphic ASCII, or the stream exists with another number of partitions or priority levels | `EngineError::InvalidStreamName` and `EngineError::StreamExists` |
+| `ERR_UNKNOWN_STREAM`              | a consumer named a stream that does not exist | `EngineError::UnknownStream` |
+| `ERR_MIRROR_READ_ONLY`            | a produce to the mirror of another cluster's stream, which only takes messages from there | `EngineError::MirrorReadOnly` |
+| `ERR_INVALID_SUBJECT`             | a subject or a pattern breaks the grammar | `EngineError::InvalidSubject` |
+| `ERR_BIND_REJECTED`               | with this pattern, looking up a subject could take too long (the fork bound, #568); the bindings stay as they are | `EngineError::BindRejected` |
+| `ERR_BINDING_TABLE_FULL`          | with this pattern, the table of all bindings would no longer fit in its file (#1106); the bindings stay as they are | `EngineError::BindingTableFull` |
+| `ERR_NO_STREAM_FOR_SUBJECT`       | a publish has a subject that no stream is bound to; nothing was stored | `EngineError::NoStreamForSubject` |
+| `ERR_AMBIGUOUS_SUBJECT`           | a publish has a subject that several streams are bound to; nothing was stored | `EngineError::AmbiguousSubject` |
 | `ERR_PRODUCER_FENCED`             | a produce presented a STALE producer epoch (a zombie session) | `AppendOutcome::Fenced` |
+| `ERR_OUT_OF_ORDER_SEQUENCE`       | a numbered produce skipped a number; nothing was stored | `AppendOutcome::OutOfOrder` |
 | `ERR_AT_CAPACITY`                 | a produce was shed at the durable-log byte cap (drop-new), or the disk is full | at-capacity `EngineError::Storage` |
 | `ERR_NOT_ENOUGH_ISR`              | a clustered `C2-fsync` produce that too few replicas confirmed within ten seconds, or that came while too many others waited for that. Retryable, but the message stays in the leader's log and may still be delivered, so a retry can duplicate it unless it carries a `msg_id` or a sequence | the cluster's ack gate (`release_front` and `AckDisposition::Rejected`) |
 | `ERR_GENERATION_EXHAUSTED`        | the lease generation space is exhausted (unreachable in practice) | `EngineError::GenerationExhausted` |
@@ -1476,6 +1488,12 @@ the `AckStatus` byte, so the frozen wire is byte-for-byte unchanged. A later wir
 | `ERR_STORAGE`                     | a residual storage error (neither the byte-cap shed nor a full disk) | `EngineError::Storage` |
 | `ERR_DELAY_TOO_LONG`              | a publish carried a `DLY1` delayed-delivery request over the broker's `max_delay_ms` (#555): rejected fail-closed, nothing appended, never silently clamped | `EngineError::DelayTooLong` |
 | `ERR_INVALID_DELAY_HEADER`        | a publish carried a raw broker-only `DUE1` due-instant block in its wire headers (#555 injection hardening): only the broker mints `DUE1`; send a `DLY1` relative request | `EngineError::DueTimeInjected` |
+| `ERR_TXN`                         | a transaction cannot be prepared, committed or rolled back: its id is unknown, too long or used already, it ended the other way, or too many are open | `EngineError::Txn` |
+| `ERR_TXN_CHECK_UNAUTHORIZED`      | the answer to a check of a transaction came from a connection that does not listen for its group | `EngineError::TxnCheckUnauthorized` |
+| `ERR_TENANT_MAX_CONNECTIONS`      | the tenant of the user has as many connections as it may have (#765); the broker closes this one | the login of the session |
+| `ERR_TENANT_MAX_STREAMS`          | a request needs a new stream, but the tenant has as many as it may have (#765). At the login this is the default stream of the tenant, and the broker closes the connection | `QuotaError::MaxStreams` |
+| `ERR_TENANT_MAX_STORAGE_BYTES`    | the tenant may not store more bytes (#765); nothing was stored | `QuotaError::MaxStorageBytes` |
+| `ERR_IMPORT_NOT_GRANTED`          | the tenant imports a stream or subject that the other tenant does not export to it, or not for this use (#1163) | the session |
 
 ## Semantics conformance vectors (the executable spec)
 

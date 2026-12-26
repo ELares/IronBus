@@ -108,6 +108,14 @@ pub enum ServerErrorCode {
     /// authorizes it for the requested direction (#1163, multi-tenant phase-2). A PERMANENT reject
     /// until BOTH sides allowlist the crossing — never retry-able as-is.
     ImportNotGranted,
+    /// `ERR_TENANT_MAX_CONNECTIONS`: the tenant of this user has as many connections as it may have, so the
+    /// broker closes this one. It accepts a new one as soon as another one of the tenant is closed.
+    TenantMaxConnections,
+    /// `ERR_TENANT_MAX_STREAMS`: the tenant has as many streams as it may have, and this request needs a new
+    /// one. Each partition or priority level counts as one.
+    TenantMaxStreams,
+    /// `ERR_TENANT_MAX_STORAGE_BYTES`: the tenant may not store more bytes. Nothing was stored.
+    TenantMaxStorageBytes,
 }
 
 impl ServerErrorCode {
@@ -146,6 +154,9 @@ impl ServerErrorCode {
             "ERR_DELAY_TOO_LONG" => Self::DelayTooLong,
             "ERR_INVALID_DELAY_HEADER" => Self::InvalidDelayHeader,
             "ERR_IMPORT_NOT_GRANTED" => Self::ImportNotGranted,
+            "ERR_TENANT_MAX_CONNECTIONS" => Self::TenantMaxConnections,
+            "ERR_TENANT_MAX_STREAMS" => Self::TenantMaxStreams,
+            "ERR_TENANT_MAX_STORAGE_BYTES" => Self::TenantMaxStorageBytes,
             _ => return None,
         };
         Some(code)
@@ -184,6 +195,9 @@ impl ServerErrorCode {
             Self::DelayTooLong => "ERR_DELAY_TOO_LONG",
             Self::InvalidDelayHeader => "ERR_INVALID_DELAY_HEADER",
             Self::ImportNotGranted => "ERR_IMPORT_NOT_GRANTED",
+            Self::TenantMaxConnections => "ERR_TENANT_MAX_CONNECTIONS",
+            Self::TenantMaxStreams => "ERR_TENANT_MAX_STREAMS",
+            Self::TenantMaxStorageBytes => "ERR_TENANT_MAX_STORAGE_BYTES",
         }
     }
 }
@@ -330,6 +344,9 @@ mod tests {
             ServerErrorCode::DelayTooLong,
             ServerErrorCode::InvalidDelayHeader,
             ServerErrorCode::ImportNotGranted,
+            ServerErrorCode::TenantMaxConnections,
+            ServerErrorCode::TenantMaxStreams,
+            ServerErrorCode::TenantMaxStorageBytes,
         ] {
             assert_eq!(ServerErrorCode::from_token(code.as_token()), Some(code));
         }

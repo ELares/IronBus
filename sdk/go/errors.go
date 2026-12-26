@@ -24,6 +24,7 @@ const (
 	ErrCodeCumulativeAckOutOfRange = "ERR_CUMULATIVE_ACK_OUT_OF_RANGE"
 	ErrCodeBroadcastGroupBusy      = "ERR_BROADCAST_GROUP_BUSY"
 	ErrCodeBroadcastGroupNotNamed  = "ERR_BROADCAST_GROUP_NOT_NAMED"
+	ErrCodeEphemeralGroupConflict  = "ERR_EPHEMERAL_GROUP_CONFLICT"
 	ErrCodeTooManyGroups           = "ERR_TOO_MANY_GROUPS"
 	ErrCodeTooManyStreams          = "ERR_TOO_MANY_STREAMS"
 	ErrCodeInvalidGroupName        = "ERR_INVALID_GROUP_NAME"
@@ -40,6 +41,14 @@ const (
 	ErrCodeZeroMaxInFlight         = "ERR_ZERO_MAX_IN_FLIGHT"
 	ErrCodeTxn                     = "ERR_TXN"
 	ErrCodeTxnCheckUnauthorized    = "ERR_TXN_CHECK_UNAUTHORIZED"
+	ErrCodeDelayTooLong            = "ERR_DELAY_TOO_LONG"
+	ErrCodeInvalidDelayHeader      = "ERR_INVALID_DELAY_HEADER"
+	ErrCodeImportNotGranted        = "ERR_IMPORT_NOT_GRANTED"
+	// The tenant of the user is at one of its limits. The first one closes the
+	// connection.
+	ErrCodeTenantMaxConnections  = "ERR_TENANT_MAX_CONNECTIONS"
+	ErrCodeTenantMaxStreams      = "ERR_TENANT_MAX_STREAMS"
+	ErrCodeTenantMaxStorageBytes = "ERR_TENANT_MAX_STORAGE_BYTES"
 )
 
 // ServerError is a typed broker rejection decoded from an Err (tag 12) frame:
