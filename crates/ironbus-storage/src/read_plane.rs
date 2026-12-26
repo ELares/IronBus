@@ -1276,6 +1276,10 @@ mod tests {
         /// Cap the multiplier so a pathologically wedged host still fails in bounded time rather than
         /// hanging the suite — a genuinely never-serving plane (a real bug) must still surface.
         const MAX_SCALE: u32 = 12;
+        // Miri is slower than any host that this is for, and it would take minutes to find that out.
+        if cfg!(miri) {
+            return base.saturating_mul(MAX_SCALE);
+        }
         // The ratio is clamped to `[1, MAX_SCALE]`, so it always fits a `u32` (MAX_SCALE is small).
         let factor =
             u32::try_from((probe_busy_nanos() / REFERENCE_BUSY_NANOS).min(u128::from(MAX_SCALE)))
@@ -1302,11 +1306,10 @@ mod tests {
     /// flaked — a pure scheduling race, NOT a correctness bug (the never-beyond-frontier check below
     /// and the loom memory-ordering models still hold). The fix makes the positive case DETERMINISTIC:
     /// the priming seals visible segments BEFORE the readers spawn (asserted from the main thread), and
-    /// each reader POLLS until it serves at least one record off-actor, exiting early the instant it
-    /// does; the writer runs until every reader has confirmed a serve OR a GENEROUS, host-tolerant
-    /// deadline elapses. So an off-actor read is GUARANTEED to be exercised regardless of the scheduler
-    /// interleaving, while the writer still races against the readers and EVERY correctness assertion
-    /// (no record at/past the observed frontier) runs unchanged on every iteration.
+    /// the writer runs until every reader has served a record that was not there when it started, OR a
+    /// GENEROUS, host-tolerant deadline elapses. So the two are GUARANTEED to meet regardless of the
+    /// scheduler interleaving, and EVERY correctness assertion (no record at/past the observed frontier,
+    /// and each with its own payload) runs on every iteration.
     #[test]
     fn concurrent_readers_and_a_writer_race_safely() {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as O};
@@ -1315,11 +1318,13 @@ mod tests {
         use std::time::{Duration, Instant};
 
         const READERS: u32 = 4;
+        /// The records that are there before the readers start.
+        const PRIMED: u32 = 40;
 
         let mut log = small_log();
         // Prime a few sealed segments so readers have a non-empty snapshot from the start, then
         // build the plane and hand clones to the readers.
-        for i in 0..40u32 {
+        for i in 0..PRIMED {
             log.append(&rec(&i.to_le_bytes())).unwrap();
             if i % 5 == 0 {
                 log.sync().unwrap();
@@ -1338,9 +1343,9 @@ mod tests {
         );
 
         let stop = StdArc::new(AtomicBool::new(false));
-        // How many readers have served at least one record off-actor. The writer waits for all of them
-        // (or a generous host-scaled deadline) before stopping, so the off-actor path is GUARANTEED to
-        // be exercised concurrently with the writer regardless of scheduling.
+        // How many readers have served at least one record off-actor that the writer has written meanwhile.
+        // The writer waits for all of them (or a generous host-scaled deadline) before stopping, so the
+        // off-actor path is GUARANTEED to be exercised concurrently with the writer regardless of scheduling.
         let served_at_least_once = StdArc::new(AtomicU32::new(0));
 
         let readers: Vec<_> = (0..READERS)
@@ -1352,23 +1357,26 @@ mod tests {
                     let mut total_served = 0u64;
                     let mut announced = false;
                     while !stop.load(O::Acquire) {
-                        // One Acquire frontier load, one wait-free snapshot load, then a lock-free
-                        // read. The bound the reader OBSERVES is `plane.flushed()`.
+                        // The segments that the writer has finished last. The read loads the frontier once
+                        // more, and the writer may have moved on by then. So the records are compared with
+                        // the frontier after the read.
+                        let start = Offset::new(plane.flushed().saturating_sub(64));
+                        let sealed = plane.read_range(start, 64, None).unwrap();
                         let frontier = plane.flushed();
-                        let sealed = plane.read_range(Offset::ZERO, 64, None).unwrap();
                         for r in &sealed.records {
-                            // The record's payload was written as its offset's LE bytes (offset < 40
-                            // primed records all fit u32); every served record is below the frontier.
+                            let offset = r.offset.get();
                             assert!(
-                                r.offset.get() < frontier,
-                                "served {} at/past observed frontier {frontier}",
-                                r.offset.get()
+                                offset < frontier,
+                                "served {offset} at/past observed frontier {frontier}"
                             );
+                            let written = u32::try_from(offset).unwrap().to_le_bytes();
+                            assert_eq!(r.payload.as_ref(), written, "at {offset}");
                         }
                         total_served += sealed.records.len() as u64;
-                        // The first time this reader actually serves a record off-actor, announce it so
-                        // the writer knows the off-actor path has been exercised on this thread.
-                        if !announced && total_served > 0 {
+                        // The first time this reader serves a record that was not there when it started,
+                        // announce it so the writer knows that the two have met.
+                        let is_new = |r: &OwnedRecord| r.offset.get() >= u64::from(PRIMED);
+                        if !announced && sealed.records.iter().any(is_new) {
                             announced = true;
                             served_at_least_once.fetch_add(1, O::Release);
                         }
@@ -1380,23 +1388,22 @@ mod tests {
 
         // The writer keeps appending + syncing + rolling (the small cap rolls often), publishing the
         // frontier and new snapshots, while the readers run. Don't stop until EVERY reader has served a
-        // record off-actor (the off-actor path is exercised) or a GENEROUS, host-tolerant deadline has
+        // new record off-actor (the off-actor path is exercised) or a GENEROUS, host-tolerant deadline has
         // passed — so a starved reader thread on a contended CI runner still gets enough wall-clock to
         // complete a serving read before the writer stops (#671). The deadline only bounds a wedged
         // host; the wait is otherwise governed by the readers all serving, which happens fast on a
         // healthy host. `host_scaled` keeps the off-actor read GUARANTEED to be exercised without a
         // brittle fixed timing window.
         let deadline = Instant::now() + host_scaled(Duration::from_secs(10));
-        let mut i = 40u32;
+        let mut i = PRIMED;
         loop {
             // Keep the writer busy (append + frequent sync/roll) so readers always have fresh frontiers
-            // and snapshots to race against. Cycle the offsets once the priming range is exhausted so
-            // the writer never idles while waiting on a starved reader.
+            // and snapshots to race against.
             log.append(&rec(&i.to_le_bytes())).unwrap();
             if i % 3 == 0 {
                 log.sync().unwrap();
             }
-            i = if i >= 599 { 40 } else { i + 1 };
+            i += 1;
             if served_at_least_once.load(O::Acquire) >= READERS || Instant::now() >= deadline {
                 break;
             }

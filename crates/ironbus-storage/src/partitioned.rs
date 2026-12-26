@@ -663,6 +663,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn the_highest_index_tells_the_number_of_partitions() {
         for (indices, expected) in [
             (&[][..], None),

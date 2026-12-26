@@ -625,6 +625,7 @@ mod tests {
 
     /// Dead letters go back into the stream that they come from, each message once, and with everything that it had.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn dead_letters_go_back_into_their_stream() {
         for time in [MessageTime::Now, MessageTime::Original] {
             for rig in rigs(InMemoryFs::new) {
@@ -699,6 +700,7 @@ mod tests {
 
     /// After a loss, a message can have the offset of another one, and two messages can have the same content.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_message_is_known_by_its_offset_and_its_content() {
         for rig in rigs(InMemoryFs::new) {
             let first = rig.message(3);
@@ -793,6 +795,7 @@ mod tests {
     /// Damaged dead letters are only skipped once somebody has given them up. The others keep their positions, so each
     /// one is put back once.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn putting_back_goes_on_after_a_damaged_dead_letter() {
         let config = LogConfig {
             max_segment_bytes: 500,
@@ -833,6 +836,7 @@ mod tests {
 
     /// If the stream takes only some of the messages, these are not put back again later.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn messages_that_do_not_fit_are_put_back_later() {
         for rig in rigs(InMemoryFs::new) {
             for offset in 1..7 {
@@ -903,6 +907,7 @@ mod tests {
     /// The newest file of the stream still has space that was reserved for messages. So they could go back, but there
     /// would be no note of that. (The disk says that it has space, as one does if only a quota is used up.)
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn no_message_goes_back_without_space_for_the_note() {
         for kind in 0..KINDS {
             let plenty = 1 << 20;
@@ -1013,6 +1018,7 @@ mod tests {
 
     /// Deleted dead letters are gone, and those that come later are not taken for ones that were put back.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn deleted_dead_letters_are_gone() {
         for rig in rigs(InMemoryFs::new) {
             for offset in 1..4 {
@@ -1181,6 +1187,7 @@ mod tests {
 
     /// If somebody has removed the files by hand, the new dead letters are not taken for those that were put back.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn new_files_do_not_count_as_put_back() {
         for rig in rigs(InMemoryFs::new) {
             for offset in 1..4 {
