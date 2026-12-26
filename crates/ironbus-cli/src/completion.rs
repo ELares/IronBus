@@ -87,8 +87,8 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
         subs: &[
             Cmd {
                 name: "consumer-reset",
-                about: "Reset a group's committed offset",
-                flags: &["--data-dir", "--group", "--to"],
+                about: "The same as group reset",
+                flags: &["--data-dir", "--group", "--to", "--stream", "--partition"],
                 subs: &[],
             },
             Cmd {
@@ -101,6 +101,86 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
                     "--exchange",
                     "--keep-timestamps",
                 ],
+                subs: &[],
+            },
+        ],
+    },
+    Cmd {
+        name: "group",
+        about: "Work groups in a data dir (offline)",
+        flags: &[],
+        subs: &[
+            Cmd {
+                name: "ls",
+                about: "List the groups of every stream",
+                flags: &["--data-dir", "--stream", "--partition"],
+                subs: &[],
+            },
+            Cmd {
+                name: "info",
+                about: "Show where a group is",
+                flags: &["--data-dir", "--stream", "--partition"],
+                subs: &[],
+            },
+            Cmd {
+                name: "reset",
+                about: "Move a group to an offset",
+                flags: &["--data-dir", "--to", "--stream", "--partition"],
+                subs: &[],
+            },
+            Cmd {
+                name: "purge",
+                about: "Delete what is saved about a group",
+                flags: &["--data-dir", "--stream", "--partition", "--force", "--yes"],
+                subs: &[],
+            },
+            Cmd {
+                name: "rm",
+                about: "The same as group purge",
+                flags: &["--data-dir", "--stream", "--partition", "--force", "--yes"],
+                subs: &[],
+            },
+        ],
+    },
+    Cmd {
+        name: "stream",
+        about: "Streams in a data dir (offline)",
+        flags: &[],
+        subs: &[
+            Cmd {
+                name: "ls",
+                about: "List the streams with their messages",
+                flags: &["--data-dir"],
+                subs: &[],
+            },
+            Cmd {
+                name: "info",
+                about: "Show which messages a stream has",
+                flags: &["--data-dir", "--partition"],
+                subs: &[],
+            },
+            Cmd {
+                name: "create",
+                about: "Create a stream",
+                flags: &["--data-dir"],
+                subs: &[],
+            },
+            Cmd {
+                name: "bind",
+                about: "Create the stream for a subject",
+                flags: &["--data-dir"],
+                subs: &[],
+            },
+            Cmd {
+                name: "purge",
+                about: "Delete the messages of a stream",
+                flags: &["--data-dir", "--partition", "--force", "--yes"],
+                subs: &[],
+            },
+            Cmd {
+                name: "rm",
+                about: "Delete a stream",
+                flags: &["--data-dir", "--force", "--yes"],
                 subs: &[],
             },
         ],
@@ -672,6 +752,8 @@ mod tests {
             "cumulative-ack",
             "serve",
             "admin",
+            "group",
+            "stream",
             "dlq",
             "peek",
             "dump",

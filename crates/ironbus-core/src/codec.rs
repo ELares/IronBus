@@ -77,11 +77,11 @@ impl BodyChecksums {
     }
 }
 
-/// The full result of [`decode_inner`]: the CRC-validated [`RecordView`], the stored subject slice
-/// (empty when the record carries none, #594), the stored stream-tag slice (empty when none, #597 —
+/// The result of [`decode_with_names`]: the CRC-validated [`RecordView`], the stored subject slice
+/// (empty when the record carries none, #594), the stored stream-tag slice (empty when none, #597,
 /// mutually exclusive with the subject), and the consumed byte count. Aliased so the four-tuple does
 /// not trip the `type_complexity` lint at the shared decoder's signature.
-type DecodedFrame<'a> = (RecordView<'a>, &'a [u8], &'a [u8], usize);
+pub type DecodedFrame<'a> = (RecordView<'a>, &'a [u8], &'a [u8], usize);
 
 /// A borrowed view of a record, used both as the input to [`encode`] and the
 /// output of [`decode`]. It owns no memory; slices borrow the caller's buffer.
@@ -723,7 +723,7 @@ pub fn decoded_len(header: &[u8]) -> Result<usize, DecodeError> {
 /// [`DecodeError::Truncated`] means more bytes may complete the frame; the other
 /// variants mean the frame is corrupt and must be skipped by recovery.
 pub fn decode(input: &[u8]) -> Result<(RecordView<'_>, usize), DecodeError> {
-    let (view, _subject, _tag, total) = decode_inner(input)?;
+    let (view, _subject, _tag, total) = decode_with_names(input)?;
     Ok((view, total))
 }
 
@@ -736,7 +736,7 @@ pub fn decode(input: &[u8]) -> Result<(RecordView<'_>, usize), DecodeError> {
 /// # Errors
 /// Same as [`decode`], plus [`DecodeError::BadSubjectCrc`] if the stored subject's own CRC fails.
 pub fn decode_with_subject(input: &[u8]) -> Result<(RecordView<'_>, &[u8], usize), DecodeError> {
-    let (view, subject, _tag, total) = decode_inner(input)?;
+    let (view, subject, _tag, total) = decode_with_names(input)?;
     Ok((view, subject, total))
 }
 
@@ -749,7 +749,7 @@ pub fn decode_with_subject(input: &[u8]) -> Result<(RecordView<'_>, &[u8], usize
 /// # Errors
 /// Same as [`decode`], plus [`DecodeError::BadStreamTagCrc`] if the stored tag's own CRC fails.
 pub fn decode_with_stream_tag(input: &[u8]) -> Result<(RecordView<'_>, &[u8], usize), DecodeError> {
-    let (view, _subject, tag, total) = decode_inner(input)?;
+    let (view, _subject, tag, total) = decode_with_names(input)?;
     Ok((view, tag, total))
 }
 
@@ -856,14 +856,19 @@ pub fn decode_encrypted(input: &[u8]) -> Result<(EncryptedRecordView<'_>, usize)
     Ok((view, total))
 }
 
-/// The shared decoder behind [`decode`], [`decode_with_subject`], and [`decode_with_stream_tag`].
+/// Decodes one record frame like [`decode`] and returns both names that it can have. This is the shared decoder
+/// behind [`decode`], [`decode_with_subject`], and [`decode_with_stream_tag`].
+///
 /// Validates the whole frame (header CRC, stream-tag CRC if present, subject CRC if present, body CRC,
 /// xxh3 if present) and returns the view, the stored subject slice (empty when the record carries
 /// none), the stored stream-tag slice (empty when the record carries none), and the consumed byte
 /// count. The stream tag and subject are mutually exclusive, so at most one of the two returned slices
 /// is non-empty.
+///
+/// # Errors
+/// Same as [`decode`], [`decode_with_subject`] and [`decode_with_stream_tag`].
 #[allow(clippy::too_many_lines)]
-fn decode_inner(input: &[u8]) -> Result<DecodedFrame<'_>, DecodeError> {
+pub fn decode_with_names(input: &[u8]) -> Result<DecodedFrame<'_>, DecodeError> {
     if input.len() < RECORD_HEADER_LEN {
         return Err(DecodeError::Truncated);
     }

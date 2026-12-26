@@ -3,40 +3,14 @@
 #![cfg(unix)]
 
 mod broker;
+mod commands;
 
 use broker::{message, Broker};
-use ironbus_client::{Client, ClientConfig, Fetch};
-use std::path::Path;
-use std::process::{Command, Output};
+use commands::{connect, fails, ironbus, ORDERS};
+use ironbus_client::Fetch;
 
-/// The directory of the stream `orders`.
-const ORDERS: &str = "streams/6f7264657273";
 /// What the files of the group `workers` have in their names.
 const WORKERS: &str = "776f726b657273";
-
-/// Runs an offline command.
-fn try_ironbus(data: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ironbus"))
-        .args(arguments)
-        .arg("--data-dir")
-        .arg(data)
-        .output()
-        .unwrap()
-}
-
-/// Runs an offline command, and returns what it prints.
-fn ironbus(data: &Path, arguments: &[&str]) -> String {
-    let output = try_ironbus(data, arguments);
-    assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap()
-}
-
-fn connect(broker: &Broker) -> Client {
-    broker.connect_with(ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    })
-}
 
 /// Publishes some messages to `stream`, and returns their offsets.
 fn publish(broker: &Broker, stream: &str, payloads: &[&str]) -> Vec<u64> {
@@ -67,12 +41,12 @@ fn consumers_get_what_is_published_after_a_purge() {
     assert_eq!(consume(&broker, "orders", 4).len(), 5);
     broker.stop();
 
-    let said = ironbus(data, &["stream", "purge", "orders", "--force"]);
+    let said = ironbus(data, "stream purge orders --force");
     assert!(said.contains("5 record(s)"), "{said}");
-    let info = ironbus(data, &["stream", "info", "orders"]);
+    let info = ironbus(data, "stream info orders");
     assert!(info.contains("records=0"), "{info}");
     // The group had not confirmed one of the deleted messages, which is no damage.
-    let report = ironbus(data, &["verify"]);
+    let report = ironbus(data, "verify");
     let is_told = report.contains("0 cursor(s) in range") && report.contains("note: 1 cursor(s)");
     assert!(is_told, "{report}");
     let broker = Broker::start(data, &[]);
@@ -103,15 +77,14 @@ fn a_removed_stream_is_gone() {
     broker.stop();
     assert!(data.join(ORDERS).join("dlq").is_dir());
 
-    let said = ironbus(data, &["stream", "rm", "orders", "--force"]);
+    let said = ironbus(data, "stream rm orders --force");
     assert!(said.contains("3 record(s)"), "{said}");
     assert!(!data.join(ORDERS).exists());
-    let streams = ironbus(data, &["stream", "ls"]);
+    let streams = ironbus(data, "stream ls");
     assert!(!streams.contains("orders"), "{streams}");
     assert!(streams.contains("others"), "{streams}");
-    ironbus(data, &["verify"]);
-    let again = try_ironbus(data, &["stream", "rm", "orders", "--force"]);
-    assert_eq!(again.status.code(), Some(2), "{again:?}");
+    ironbus(data, "verify");
+    fails(data, "stream rm orders --force", 2);
 
     // The subject still belongs to it, so the next message with that subject creates it again.
     let broker = Broker::start(data, &options);
@@ -135,13 +108,10 @@ fn a_stream_that_cannot_be_opened_can_be_removed() {
     let segment = data.join(ORDERS).join("seg-0000000000000001.log");
     std::fs::remove_file(segment).unwrap();
 
-    let unconfirmed = try_ironbus(data, &["stream", "rm", "orders"]);
-    assert_eq!(unconfirmed.status.code(), Some(1), "{unconfirmed:?}");
-    let text = String::from_utf8(unconfirmed.stderr).unwrap();
+    let (_, text) = fails(data, "stream rm orders", 1);
     assert!(text.contains("an unknown number of records"), "{text}");
-    let purged = try_ironbus(data, &["stream", "purge", "orders", "--force"]);
-    assert_eq!(purged.status.code(), Some(4), "{purged:?}");
-    let said = ironbus(data, &["stream", "rm", "orders", "--force", "--json"]);
+    fails(data, "stream purge orders --force", 4);
+    let said = ironbus(data, "stream rm orders --force --json");
     let is_told = said.contains(r#""records_dropped":0,"#) && said.contains(r#","unreadable":""#);
     assert!(is_told, "{said}");
 
@@ -161,7 +131,7 @@ fn a_removed_group_keeps_no_messages() {
     assert_eq!(consume(&broker, "", 3).len(), 5);
     broker.stop();
 
-    ironbus(data, &["group", "rm", "workers", "--force"]);
+    ironbus(data, "group rm workers --force");
     let files = std::fs::read_dir(data).unwrap();
     let mut names = files.map(|file| file.unwrap().file_name());
     let left = names.find(|name| name.to_string_lossy().contains(WORKERS));
@@ -183,17 +153,7 @@ fn a_reset_group_gets_a_message_as_often_as_a_new_one() {
     assert_eq!(consume(&broker, "", 0), ["a"]);
     broker.stop();
 
-    ironbus(
-        data,
-        &[
-            "admin",
-            "consumer-reset",
-            "--group",
-            "workers",
-            "--to",
-            "earliest",
-        ],
-    );
+    ironbus(data, "admin consumer-reset --group workers --to earliest");
     for expected in [&["a"][..], &["a"], &[]] {
         let broker = Broker::start(data, &options);
         assert_eq!(consume(&broker, "", 0), expected);
@@ -211,9 +171,7 @@ fn a_stream_in_a_shared_log_is_not_said_to_be_deleted() {
     publish(&broker, "orders", &["a"]);
     broker.stop();
     for verb in ["purge", "rm"] {
-        let output = try_ironbus(data, &["stream", verb, "orders", "--force"]);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        let text = String::from_utf8(output.stderr).unwrap();
+        let (_, text) = fails(data, &format!("stream {verb} orders --force"), 1);
         assert!(text.contains("share"), "{text}");
     }
     let broker = Broker::start(data, &options);

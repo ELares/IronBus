@@ -217,6 +217,9 @@ pub enum StorageError {
     /// an undecodable manifest is a fail-closed open — the log refuses rather than silently dropping
     /// remote pointers and then tripping [`StorageError::SegmentChainBroken`] on the offloaded holes.
     ColdManifestCorrupt,
+    /// The log that all named streams share (#597) does not fit what is saved about it, or that cannot be understood. So
+    /// nobody knows the offsets of the messages in these streams. The text says what is wrong.
+    SharedLogCorrupt(String),
     /// An offload could not be recorded because the cold-segment manifest is at its slot payload cap
     /// ([`crate::checkpoint::COLD_MANIFEST_PAYLOAD`]). Fail-closed: the prior manifest is left intact
     /// and the offload simply does not advance, so a segment is never local-deleted without a durable
@@ -318,7 +321,8 @@ impl StorageError {
             | StorageError::RecoveredSequenceMismatch { .. }
             | StorageError::CorruptCompacted { .. }
             | StorageError::ExcessiveRecoveryLoss(_)
-            | StorageError::ColdManifestCorrupt => true,
+            | StorageError::ColdManifestCorrupt
+            | StorageError::SharedLogCorrupt(_) => true,
             // The disk cannot read a sector (EIO on every Unix), or the file ends too early.
             StorageError::Io(e) => {
                 cfg!(unix) && e.raw_os_error() == Some(5)
@@ -448,6 +452,7 @@ impl core::fmt::Display for StorageError {
                 f,
                 "cold-segment manifest is CRC-valid but structurally invalid; refusing to open"
             ),
+            StorageError::SharedLogCorrupt(reason) => f.write_str(reason),
             StorageError::ColdManifestFull => write!(
                 f,
                 "cold-segment manifest is at its payload cap; offload refused fail-closed"
@@ -604,19 +609,19 @@ pub struct OwnedRecord {
     pub payload: Bytes,
     /// The stored SUBJECT this record was published on (#594), or EMPTY when the record carries no
     /// subject (a plain `Pub`/`PubTo`). A refcounted slice of the shared read buffer, populated by
-    /// the materializing read path via [`ironbus_core::codec::decode_with_subject`]. The
+    /// the materializing read path via [`ironbus_core::codec::decode_with_names`]. The
     /// subject-filtered consumer tests each record's subject against the group's pattern; a record
     /// with no stored subject is treated as non-matching (never swallowed by a `>` catch-all).
     pub subject: Bytes,
     /// The stored STREAM TAG this record was framed with in a SHARED WAL (#597, the #1123
     /// `encoded_len` follow-up), or EMPTY for every per-stream-log record (the default mode never
-    /// writes a tag). Populated ONLY by the shared-WAL demux read
-    /// ([`crate::shared_wal::SharedWal`]), which also CLEARS the `HAS_STREAM_TAG` flag bit on the
-    /// materialized record — the tag is storage-internal demux state, never a consumer-visible
-    /// field, and a downstream re-encode (the per-stream DLQ sink's forensic copy) must not claim a
-    /// tag field it does not carry. It exists here so [`OwnedRecord::encoded_len`] can account the
-    /// tag field's STORED bytes exactly on the byte-capped read paths. A refcounted slice of the
-    /// shared read buffer.
+    /// writes a tag). The demux read ([`crate::shared_wal::SharedWal`]) CLEARS the `HAS_STREAM_TAG`
+    /// flag bit on the materialized record: the tag is storage-internal demux state, never a
+    /// consumer-visible field, and a downstream re-encode (the per-stream DLQ sink's forensic copy)
+    /// must not claim a tag field it does not carry. With the tag, [`OwnedRecord::encoded_len`] can
+    /// account the tag field's STORED bytes exactly on the byte-capped read paths, and whoever reads the
+    /// shared log as a whole knows which stream a record belongs to. A refcounted slice of the shared
+    /// read buffer.
     pub stream_tag: Bytes,
 }
 
@@ -820,7 +825,13 @@ impl OwnedRecord {
     /// record built from it (its bytes are freed when the last slice drops). The view's slices were
     /// produced by `codec::decode`, which validates the whole frame's header and body CRC first, so a
     /// slice is only ever taken over an already-validated frame — never a window into a torn frame.
-    fn from_view(offset: Offset, buf: &Bytes, v: &RecordView<'_>, subject: &[u8]) -> OwnedRecord {
+    fn from_view(
+        offset: Offset,
+        buf: &Bytes,
+        v: &RecordView<'_>,
+        subject: &[u8],
+        stream_tag: &[u8],
+    ) -> OwnedRecord {
         OwnedRecord {
             offset,
             seq: v.seq,
@@ -829,13 +840,11 @@ impl OwnedRecord {
             key: buf.slice_ref(v.key),
             headers: buf.slice_ref(v.headers),
             payload: buf.slice_ref(v.payload),
-            // The subject (#594) is a slice of the SAME shared read buffer the view borrows (it was
-            // decoded by `decode_with_subject` from `buf`), so this is one more refcount bump, no
-            // copy. Empty for a record with no stored subject.
+            // The subject (#594) and the stream tag (#597) are slices of the SAME shared read buffer the
+            // view borrows (they were decoded by `decode_with_names` from `buf`), so this is one more
+            // refcount bump, no copy. Empty for a record without them.
             subject: buf.slice_ref(subject),
-            // A stream tag (#597) is only ever materialized by the shared-WAL demux read, which
-            // constructs its records directly; every per-stream materializing path carries none.
-            stream_tag: Bytes::new(),
+            stream_tag: buf.slice_ref(stream_tag),
         }
     }
 
@@ -2436,7 +2445,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             }
             // A torn or corrupt frame ends the valid prefix; recovery skips the rest.
             // The bounded-loss report is produced by a later layer.
-            let Ok((view, subject, consumed)) = codec::decode_with_subject(&body[cursor..]) else {
+            let Ok((view, subject, tag, consumed)) = codec::decode_with_names(&body[cursor..])
+            else {
                 clean = false;
                 break;
             };
@@ -2449,7 +2459,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             // The decode above validated the whole frame's CRC, so the view's slices are over an
             // already-validated frame; `from_view` then refcount-slices them (and the subject, #594)
             // out of `body`.
-            records.push(OwnedRecord::from_view(offset, &body, &view, subject));
+            records.push(OwnedRecord::from_view(offset, &body, &view, subject, tag));
             cursor += consumed;
         }
         Ok((records, cursor as u64, clean))
@@ -2636,7 +2646,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let mut next_offset = start_offset.get();
         while cursor < body.len() && records.len() < max {
             // The SAME CRC-gated decode `scan_body` uses: a torn or corrupt frame ends the prefix.
-            let Ok((view, subject, consumed)) = codec::decode_with_subject(&body[cursor..]) else {
+            let Ok((view, subject, tag, consumed)) = codec::decode_with_names(&body[cursor..])
+            else {
                 break;
             };
             // Byte cap: stop BEFORE a record that would push the accumulated encoded frame bytes
@@ -2654,6 +2665,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                 &body,
                 &view,
                 subject,
+                tag,
             ));
             next_offset = next_offset.saturating_add(1);
             cursor += consumed;
@@ -3042,7 +3054,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let mut max_timestamp_ms = 0u64;
         let mut prev_seq: Option<u64> = None;
         while cursor < body.len() {
-            let Ok((view, subject, consumed)) = codec::decode_with_subject(&body[cursor..]) else {
+            let Ok((view, subject, tag, consumed)) = codec::decode_with_names(&body[cursor..])
+            else {
                 // A torn or corrupt frame inside a COMMITTED compacted segment is bit-rot of acked
                 // data, NOT a crash-before-commit torn tail: the trailing footer AND meta block both
                 // decoded CRC-VALID above (~line 1663-1670), which PROVES this segment reached its
@@ -3074,7 +3087,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             let offset = Offset::new(base_off.wrapping_add(seq.wrapping_sub(base_seq)));
             max_timestamp_ms = max_timestamp_ms.max(view.timestamp_ms);
             // Frame CRC-validated by the decode above before the slice is taken.
-            records.push(OwnedRecord::from_view(offset, &body, &view, subject));
+            records.push(OwnedRecord::from_view(offset, &body, &view, subject, tag));
             cursor += consumed;
         }
         // The footer must describe THIS body and bind to THIS segment id.
@@ -3274,7 +3287,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let mut byte_total = 0usize;
         while cursor < body.len() && records.len() < max {
             // The SAME CRC-gated decode `scan_compacted` uses: a torn or corrupt frame ends the read.
-            let Ok((view, subject, consumed)) = codec::decode_with_subject(&body[cursor..]) else {
+            let Ok((view, subject, tag, consumed)) = codec::decode_with_names(&body[cursor..])
+            else {
                 break;
             };
             // Byte cap: stop BEFORE a survivor that would exceed `max_bytes`, but always admit the
@@ -3290,7 +3304,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             let seq = view.seq.get();
             let offset = Offset::new(base_off.wrapping_add(seq.wrapping_sub(base_seq)));
             // Frame CRC-validated by the decode above before the slice is taken.
-            records.push(OwnedRecord::from_view(offset, &body, &view, subject));
+            records.push(OwnedRecord::from_view(offset, &body, &view, subject, tag));
             cursor += consumed;
         }
         Ok(records)
@@ -3631,6 +3645,7 @@ mod tests {
                 cap: 1,
             }),
             StorageError::ColdManifestCorrupt,
+            StorageError::SharedLogCorrupt(String::new()),
             io(io::ErrorKind::UnexpectedEof),
         ] {
             assert!(damage.is_damage(), "{damage}");

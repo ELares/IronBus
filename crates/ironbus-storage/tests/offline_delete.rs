@@ -5,8 +5,7 @@ use ironbus_core::clock::ManualClock;
 use ironbus_core::format::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN};
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::admin::{
-    drop_group, inspect_cursors, purge_stream, remove_stream, reset_consumer, ResetTarget,
-    StreamPurgeOutcome,
+    cursors_of, drop_group, purge_log, remove_stream, reset_consumer, LogPurgeOutcome, ResetTarget,
 };
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fault::FaultFs;
@@ -21,6 +20,7 @@ use ironbus_storage::naming::{
 };
 use ironbus_storage::quarantine::QUARANTINE_SUBDIR;
 use ironbus_storage::segment::StorageError;
+use ironbus_storage::stream_logs::{LogRange, StreamLog};
 
 const STREAM: &str = "orders";
 /// Enough for several segments.
@@ -66,17 +66,25 @@ fn write_file<F: Filesystem>(dir: &F, name: &str) {
 
 /// Creates the stream with `records` messages, dead letters, and a consumer that has confirmed all messages.
 fn create_stream<F: Filesystem>(fs: &F, records: u64) {
-    let mut log = open(fs);
+    fill(&mut open(fs), records);
+}
+
+/// Appends `records` messages to a new log, and creates dead letters and a consumer that has confirmed all messages.
+fn fill<F: Filesystem>(log: &mut Log<F, ManualClock>, records: u64) {
     for number in 0..records {
-        append(&mut log, number);
+        append(log, number);
     }
-    let dir = dir_of(fs);
-    write_file(&dir, POSITION);
+    let dir = log.filesystem();
+    write_file(dir, POSITION);
     write_file(&dir.subdir("dlq").unwrap(), &segment_file_name(0));
 }
 
-fn purge<F: Filesystem + Clone>(fs: &F) -> Result<StreamPurgeOutcome, StorageError> {
-    purge_stream(fs, ManualClock::new(), STREAM)
+fn purge<F: Filesystem + Clone>(fs: &F) -> Result<LogPurgeOutcome, StorageError> {
+    purge_log(
+        fs,
+        ManualClock::new(),
+        &StreamLog::Named(STREAM.to_string()),
+    )
 }
 
 /// Checks that the stream has no messages, and that the next one gets the offset `next`.
@@ -133,13 +141,15 @@ fn a_purged_stream_goes_on_with_the_next_offset() {
 fn a_purge_may_delete_what_a_group_has_not_confirmed() {
     let fs = InMemoryFs::new();
     create_stream(&fs, RECORDS);
-    let mut dir = dir_of(&fs);
+    let log = StreamLog::Named(STREAM.to_string());
+    let range = || LogRange::read(dir_of(&fs)).unwrap();
     for (group, position) in [("behind", RECORDS - 1), ("done", RECORDS)] {
-        (_, dir) = reset_consumer(dir, group, ResetTarget::Offset(position)).unwrap();
+        let target = ResetTarget::Offset(position);
+        reset_consumer(&fs, &log, &range(), group, target).unwrap();
     }
     purge(&fs).unwrap();
 
-    let (cursors, _) = inspect_cursors(dir).unwrap();
+    let cursors = cursors_of(&dir_of(&fs), &range()).unwrap();
     let found = cursors
         .iter()
         .map(|c| (&*c.group, c.in_range, c.is_past_end));
@@ -317,30 +327,74 @@ fn a_stream_in_a_shared_log_cannot_be_deleted() {
     assert_eq!(dir_of(&fs).list().unwrap(), [POSITION]);
 }
 
-/// Interrupts the removal of a stream at every step.
-fn check_interrupted_removal<F: Filesystem + Clone>(disk: impl Fn() -> F, crash: impl Fn(&F)) {
-    for step in 0..100 {
+/// The logs of the stream if it is an ordinary one, a partitioned one, and one with priority levels.
+fn kinds() -> [Vec<StreamLog>; 3] {
+    let name = || STREAM.to_string();
+    [
+        vec![StreamLog::Named(name())],
+        (0..3).map(|i| StreamLog::Partition(name(), i)).collect(),
+        (0..3).map(|i| StreamLog::Level(name(), i)).collect(),
+    ]
+}
+
+/// The logs of the stream that the broker would find.
+fn logs_in<F: Filesystem>(fs: &F) -> Vec<StreamLog> {
+    let logs = StreamLog::all(fs).unwrap().into_iter();
+    logs.filter(|log| log.stream() == STREAM).collect()
+}
+
+/// Opens a log, and creates it if there is none.
+fn open_log<F: Filesystem + Clone>(fs: &F, log: &StreamLog) -> Log<F, ManualClock> {
+    let path = log.path();
+    let mut names = path.split('/');
+    let dir = names.try_fold(fs.clone(), |dir, name| dir.subdir(name));
+    Log::open(dir.unwrap(), ManualClock::new(), config()).unwrap()
+}
+
+/// Interrupts the removal of a stream with `records` messages in each log at every step.
+fn check_interrupted_removal<F: Filesystem + Clone>(
+    logs: &[StreamLog],
+    records: u64,
+    disk: impl Fn() -> F,
+    crash: impl Fn(&F),
+) {
+    for step in 0..200 {
         let fs = disk();
-        create_stream(&fs, RECORDS);
+        // One for each segment, two for the position and the dead letters, one for the directory of the log, and one for
+        // that of a stream with several logs.
+        let mut syncs = u64::from(logs.len() > 1);
+        for log in logs {
+            let mut log = open_log(&fs, log);
+            fill(&mut log, records);
+            syncs += log.segment_count() as u64 + 3;
+        }
         let (faulty, control) = FaultFs::new(fs.clone());
         control.stop_after(step);
         let removed = remove_stream(&faulty, STREAM);
         crash(&fs);
 
-        let streams = fs.subdir(STREAMS_SUBDIR).unwrap();
-        let exists = || streams.subdir_exists(&stream_subdir_name(STREAM)).unwrap();
+        let left = logs_in(&fs);
         if removed.is_ok() {
-            assert!(!exists());
-            assert!(step > 10, "{step} steps are too few");
+            assert_eq!(left, []);
+            assert!(step > 10 * logs.len() as u64, "{step} steps are too few");
+            // The disk may write changes in any order, except across these.
+            assert_eq!(control.sync_dir_count(), syncs);
             return;
         }
-        if exists() {
-            // Either a consumer starts anew, or its position is right.
-            let has_position = dir_of(&fs).exists(POSITION).unwrap();
-            let next = open(&fs).next_offset().get();
-            assert!(!has_position || next == RECORDS, "step {step}: {next}");
+        // The broker knows from the last partition how many there are.
+        assert!(left.is_empty() || left.last() == logs.last(), "step {step}");
+        for log in &left {
+            // The log is empty and new, or it ends where it did. If its last messages were gone, others could get their
+            // offsets. A consumer starts anew, or its position is right.
+            let log = open_log(&fs, log);
+            let has_position = log.filesystem().exists(POSITION).unwrap();
+            let next = log.next_offset().get();
+            let is_new = next == 0 && !has_position;
+            assert!(is_new || next == records, "step {step}: {next}");
+        }
+        if !left.is_empty() {
             remove_stream(&fs, STREAM).unwrap();
-            assert!(!exists());
+            assert_eq!(logs_in(&fs), []);
         }
     }
     panic!("removing a stream takes too many steps");
@@ -348,11 +402,40 @@ fn check_interrupted_removal<F: Filesystem + Clone>(disk: impl Fn() -> F, crash:
 
 #[test]
 fn an_interrupted_removal_can_be_finished() {
-    check_interrupted_removal(InMemoryFs::new, |_| {});
-    check_interrupted_removal(InMemoryFs::new, InMemoryFs::simulate_power_loss);
+    for logs in kinds() {
+        check_interrupted_removal(&logs, RECORDS, InMemoryFs::new, |_| {});
+        // The disk may have written some of the changes, and in any order.
+        for written in 0..8 {
+            let crash = |fs: &InMemoryFs| fs.simulate_power_loss_with(written);
+            check_interrupted_removal(&logs, RECORDS, InMemoryFs::new, crash);
+        }
+    }
 }
 
-/// Real directories do not vanish with the last file in them.
+/// Each partition and each level is a log with offsets of its own.
+#[test]
+fn a_partition_can_be_purged_alone() {
+    for logs in &kinds()[1..] {
+        let fs = InMemoryFs::new();
+        for (records, log) in (1..).zip(logs) {
+            fill(&mut open_log(&fs, log), records);
+        }
+        let purged = purge_log(&fs, ManualClock::new(), &logs[1]).unwrap();
+        assert_eq!(purged.records, 2);
+        let ranges = StreamLog::with_ranges(&fs, Some(STREAM), None).unwrap();
+        let ranges = ranges.into_iter().map(|(_, range)| range.unwrap());
+        let ranges = ranges.map(|range| (range.earliest_retained, range.durable_head));
+        assert_eq!(ranges.collect::<Vec<_>>(), [(0, 1), (2, 2), (0, 3)]);
+        assert_empty(&mut open_log(&fs, &logs[1]), 2);
+
+        let removed = remove_stream(&fs, STREAM).unwrap();
+        assert_eq!(removed.records.unwrap(), 5);
+        assert_eq!(fs.list_subdirs().unwrap(), [""; 0]);
+    }
+}
+
+/// Real directories do not vanish with the last file in them. Real disks are slow, so this has only two segments in each
+/// log, and at most two partitions. Levels are like partitions.
 #[cfg(unix)]
 #[test]
 fn an_interrupted_removal_of_real_files_can_be_finished() {
@@ -365,7 +448,10 @@ fn an_interrupted_removal_of_real_files_can_be_finished() {
         std::fs::create_dir(&disk).unwrap();
         StdFs::new(disk)
     };
-    check_interrupted_removal(disk, |_| {});
+    let [plain, partitions, _] = kinds();
+    for logs in [&plain[..], &partitions[..2]] {
+        check_interrupted_removal(logs, 4, disk, |_| {});
+    }
 }
 
 /// The broker cannot open it, so there is no other way to get rid of it.
@@ -437,7 +523,9 @@ fn a_reset_group_forgets_how_often_it_got_a_message() {
     let fs = log.into_filesystem();
     let [position, counts] = group_files();
     write_file(&fs, &counts);
-    let (reset, fs) = reset_consumer(fs, "workers", ResetTarget::Earliest).unwrap();
+    let range = LogRange::read(fs.clone()).unwrap();
+    let target = ResetTarget::Earliest;
+    let reset = reset_consumer(&fs, &StreamLog::Default, &range, "workers", target).unwrap();
     assert_eq!(reset.committed, 0);
     assert!(fs.exists(&position).unwrap());
     assert!(!fs.exists(&counts).unwrap());

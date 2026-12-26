@@ -107,7 +107,9 @@ use crate::log::{
     RetentionBounds,
 };
 use crate::loss::LossReport;
+use crate::offline::OfflineReader;
 use crate::segment::{OwnedRecord, StorageError};
+use crate::stream_logs::LogRange;
 use crate::streamset::{StreamError, StreamId};
 use bytes::Bytes;
 use ironbus_core::clock::Clock;
@@ -280,7 +282,7 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     ///
     /// # Errors
     /// Propagates a [`StorageError`] from creating the `shared-wal/` subdir, opening/recovering the
-    /// shared log, or reading it during the demux scan. Fails CLOSED (`InvalidData`) when the reap
+    /// shared log, or reading it during the demux scan. Fails CLOSED ([`StorageError::SharedLogCorrupt`]) when the reap
     /// checkpoint is present but undecodable, or when the physical log starts AHEAD of the
     /// checkpointed logical earliest — either would silently mis-number per-stream positions, which
     /// this mode must never do.
@@ -299,51 +301,12 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             ..config
         };
         let log = Log::open(log_fs, clock, config)?;
-        // Recover the demux-floor checkpoint (see the module docs). Its payload is LOAD-BEARING for
-        // position exactness, so unlike the tolerant cursor checkpoints a valid-slot-but-undecodable
-        // payload is a fail-closed refusal, never a silent bases-of-zero fallback (which would
-        // renumber every reaped stream's positions). A missing file (or one with no completed write)
-        // means no reap ever completed its checkpoint — and therefore, by the write-then-unlink
-        // discipline, no reap ever unlinked a segment — which the physical-earliest check pins.
-        let (reap_checkpoint, recovered) = if shared_fs.exists(REAP_CHECKPOINT)? {
-            let (cp, state) = SharedWalReapCheckpoint::open(shared_fs.open(REAP_CHECKPOINT)?)?;
-            if state.is_damaged() {
-                // Both slots carry a nonzero sequence yet both fail CRC — impossible from any crash,
-                // so provable external damage (#1142). Surface it via the metric (this is the storage
-                // crate; the loud `warn!` rides the server-side observer). Correctness is unaffected:
-                // the DAMAGED checkpoint recovers as "no reap floor" and the physical-earliest
-                // cross-check below still fail-closes if any segment was already unlinked, so the
-                // "leave reap's fail-close intact" policy holds.
-                crate::checkpoint::record_checkpoint_damage(
-                    crate::checkpoint::CheckpointArtifact::SharedWalReap,
-                );
-            }
-            (Some(cp), state.into_option())
-        } else {
-            (None, None)
-        };
-        let (logical_earliest, bases) = match recovered {
-            Some(payload) => decode_reap_snapshot(&payload).ok_or_else(|| {
-                StorageError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "the shared-WAL reap checkpoint is undecodable; refusing to open rather than \
-                     mis-number per-stream positions (fail-closed)",
-                ))
-            })?,
-            None => (0, BTreeMap::new()),
-        };
-        let physical_earliest = log.earliest_offset().get();
-        if physical_earliest > logical_earliest {
-            return Err(StorageError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "the shared commit log starts at offset {physical_earliest} but the reap \
-                     checkpoint records logical earliest {logical_earliest}: segments were removed \
-                     without the checkpointed write-then-unlink discipline, so per-stream positions \
-                     cannot be reconstructed exactly; refusing to open (fail-closed)"
-                ),
-            )));
-        }
+        let (reap_checkpoint, reaped) = read_reap_checkpoint(&shared_fs)?;
+        reaped.check(log.earliest_offset())?;
+        let Reaped {
+            logical_earliest,
+            bases,
+        } = reaped;
         let mut wal = SharedWal {
             log,
             index: BTreeMap::new(),
@@ -381,22 +344,11 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     /// A stream present in `bases` but with NO surviving record still gets a slot (its base alone):
     /// its position space must continue where it left off, so a fully-reaped stream's next append is
     /// `base`, never a renumbered `0`.
-    fn rebuild_index(&mut self, bases: &BTreeMap<String, u64>) -> Result<u64, StorageError> {
+    fn rebuild_index(&mut self, bases: &BTreeMap<StreamId, u64>) -> Result<u64, StorageError> {
         self.index.clear();
-        for (name, &base) in bases {
-            // A checkpointed name that no longer parses as a stream name is corrupt state the CRC
-            // did not catch conceptually — refuse rather than drop a stream's position base.
-            let id = StreamId::named(name).map_err(|_| {
-                StorageError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "the shared-WAL reap checkpoint names an invalid stream {name:?}; \
-                         refusing to open (fail-closed)"
-                    ),
-                ))
-            })?;
+        for (id, &base) in bases {
             self.index.insert(
-                id,
+                id.clone(),
                 StreamSlot {
                     base,
                     ..StreamSlot::default()
@@ -417,13 +369,10 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
                 // hole here would mean the index under-counts a stream's records — a silent
                 // position shift — so it is a fail-closed error, never a skipped span (#1123 item 3,
                 // the `record_count == 0` hardening).
-                return Err(StorageError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "the shared commit log has no readable run at offset {cursor} inside its \
-                         durable range (flushed {flushed}); the per-stream index cannot be rebuilt \
-                         exactly, refusing to open (fail-closed)"
-                    ),
+                return Err(StorageError::SharedLogCorrupt(format!(
+                    "the shared commit log has no readable run at offset {cursor} inside its \
+                     durable range (flushed {flushed}); the per-stream index cannot be rebuilt \
+                     exactly, refusing to open (fail-closed)"
                 )));
             }
             let bytes: &[u8] = &run.bytes;
@@ -923,6 +872,128 @@ fn not_declared(id: &StreamId) -> StorageError {
         std::io::ErrorKind::NotFound,
         format!("stream {:?} is not declared in the shared WAL", id.name()),
     ))
+}
+
+/// What the reap (demux-floor) checkpoint says: which records no longer count, although some of them can still be there.
+#[derive(Default)]
+struct Reaped {
+    /// The offset of the first record that counts.
+    logical_earliest: u64,
+    /// How many records each stream had before that.
+    bases: BTreeMap<StreamId, u64>,
+}
+
+impl Reaped {
+    /// Fails if the log begins at `physical_earliest` and that is too late.
+    fn check(&self, physical_earliest: Offset) -> Result<(), StorageError> {
+        let logical_earliest = self.logical_earliest;
+        if physical_earliest.get() > logical_earliest {
+            return Err(StorageError::SharedLogCorrupt(format!(
+                "the shared commit log starts at offset {physical_earliest} but the reap \
+                 checkpoint records logical earliest {logical_earliest}: segments were removed \
+                 without the checkpointed write-then-unlink discipline, so per-stream positions \
+                 cannot be reconstructed exactly; refusing to open (fail-closed)"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The open reap checkpoint, if there is one, and what it says.
+type RecoveredReap<File> = (Option<SharedWalReapCheckpoint<File>>, Reaped);
+
+/// Recovers the demux-floor checkpoint in the directory of the shared log (see the module docs).
+///
+/// Its payload is LOAD-BEARING for position exactness, so unlike the tolerant cursor checkpoints a
+/// valid-slot-but-undecodable payload is a fail-closed refusal, never a silent bases-of-zero fallback (which
+/// would renumber every reaped stream's positions). A missing file (or one with no completed write) means no
+/// reap ever completed its checkpoint and therefore, by the write-then-unlink discipline, no reap ever
+/// unlinked a segment, which [`Reaped::check`] pins.
+fn read_reap_checkpoint<F: Filesystem>(
+    shared_fs: &F,
+) -> Result<RecoveredReap<F::File>, StorageError> {
+    if !shared_fs.exists(REAP_CHECKPOINT)? {
+        return Ok((None, Reaped::default()));
+    }
+    let (checkpoint, state) = SharedWalReapCheckpoint::open(shared_fs.open(REAP_CHECKPOINT)?)?;
+    if state.is_damaged() {
+        // Both slots carry a nonzero sequence yet both fail CRC, which is impossible from any crash, so provable
+        // external damage (#1142). Surface it via the metric (this is the storage crate; the loud `warn!`
+        // rides the server-side observer). Correctness is unaffected: the DAMAGED checkpoint recovers as
+        // "no reap floor", and `Reaped::check` still fail-closes if any segment was already unlinked.
+        crate::checkpoint::record_checkpoint_damage(
+            crate::checkpoint::CheckpointArtifact::SharedWalReap,
+        );
+    }
+    let Some(payload) = state.into_option() else {
+        return Ok((Some(checkpoint), Reaped::default()));
+    };
+    let (logical_earliest, names) = decode_reap_snapshot(&payload).ok_or_else(|| {
+        StorageError::SharedLogCorrupt(
+            "the shared-WAL reap checkpoint is undecodable; refusing to open rather than \
+             mis-number per-stream positions (fail-closed)"
+                .to_string(),
+        )
+    })?;
+    let mut bases = BTreeMap::new();
+    for (name, base) in names {
+        // A checkpointed name that no longer parses as a stream name is corrupt state the CRC did not
+        // catch: refuse rather than drop a stream's position base.
+        let id = StreamId::named(&name).map_err(|_| {
+            StorageError::SharedLogCorrupt(format!(
+                "the shared-WAL reap checkpoint names an invalid stream {name:?}; \
+                 refusing to open (fail-closed)"
+            ))
+        })?;
+        bases.insert(id, base);
+    }
+    let reaped = Reaped {
+        logical_earliest,
+        bases,
+    };
+    Ok((Some(checkpoint), reaped))
+}
+
+/// Finds out which messages each stream has in the shared log in the data directory `data`. Changes nothing.
+///
+/// This reads all of them, one segment at a time, as [`SharedWal::open`] does.
+///
+/// # Errors
+/// If the broker would not open the shared log either. In particular, that is so if messages are damaged: nobody knows
+/// which stream they belong to, so the positions of the later ones cannot be known.
+pub(crate) fn ranges_of_streams<F: Filesystem>(
+    data: &F,
+) -> Result<BTreeMap<String, LogRange>, StorageError> {
+    let reader = OfflineReader::open_as(data.subdir(SHARED_WAL_SUBDIR)?, true)?;
+    reader.refuse_new_damage()?;
+    // A running broker writes this before it deletes segments. So read after the names of the segments, it fits them.
+    let (_, reaped) = read_reap_checkpoint(reader.filesystem())?;
+    reaped.check(reader.earliest_retained())?;
+    let has_loss = !reader.loss_report().is_empty();
+    let after = |base| LogRange {
+        earliest_retained: base,
+        durable_head: base,
+        records: 0,
+        has_loss,
+    };
+    let bases = reaped.bases.iter();
+    let mut ranges: BTreeMap<_, _> = bases
+        .map(|(id, &base)| (id.name().to_string(), after(base)))
+        .collect();
+    for &segment in reader.segment_ids() {
+        for record in reader.read_segment(segment)? {
+            if record.offset.get() < reaped.logical_earliest {
+                continue;
+            }
+            if let Some(id) = tag_to_stream_id(&record.stream_tag) {
+                let name = id.name().to_string();
+                let range = ranges.entry(name).or_insert_with(|| after(0));
+                range.durable_head += 1;
+                range.records += 1;
+            }
+        }
+    }
+    Ok(ranges)
 }
 
 /// Encodes the reap (demux-floor) snapshot: `[version u8][logical earliest u64 le][count u32 le]`
@@ -1681,6 +1752,133 @@ mod tests {
             assert_eq!(got.payload.as_ref(), payload.as_slice(), "position {pos}");
         }
         assert!(wal.read_at(&a, 0).is_err(), "below-earliest fails closed");
+    }
+
+    /// The commands for a stopped broker find the same messages in each stream as the broker does.
+    #[test]
+    fn the_ranges_of_the_streams_are_those_of_the_open_log() {
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
+        let config = LogConfig::new(256).unwrap();
+        let open = || SharedWal::open(&fs, ManualClock::new(), config).unwrap().0;
+        let compare = |wal: &SharedWal<_, _>| {
+            let range = |id: StreamId| {
+                let (first, end) = (wal.stream_earliest(&id), wal.stream_durable_len(&id));
+                let range = LogRange {
+                    earliest_retained: first,
+                    durable_head: end,
+                    records: end - first,
+                    has_loss: false,
+                };
+                (id.name().to_string(), range)
+            };
+            let expected: BTreeMap<_, _> = wal.stream_ids().into_iter().map(range).collect();
+            assert_eq!(ranges_of_streams(&fs).unwrap(), expected);
+            expected
+        };
+        let mut wal = open();
+        assert!(compare(&wal).is_empty());
+        for round in 0..6u8 {
+            // The first stream gets nothing more after a while, and the last one only then.
+            let streams = if round < 3 { ["a", "b"] } else { ["b", "c"] };
+            for number in 0..12 {
+                let id = named(streams[usize::from(number % 3 == 0)]);
+                wal.declare(&id).unwrap();
+                wal.append_to(&id, &rec(&[round, number])).unwrap();
+            }
+            wal.sync().unwrap();
+            compare(&wal);
+            // Some of the messages that are given up are still there after every other round.
+            control.fail_remove_on(u64::from(round % 2 * 2));
+            let bounds = RetentionBounds {
+                max_messages: 5,
+                ..RetentionBounds::default()
+            };
+            let done = wal.housekeep(bounds, wal.synced_offset());
+            assert_eq!(done.failed.is_some(), round % 2 == 1);
+            control.fail_remove_on(0);
+            compare(&wal);
+            wal = open();
+            compare(&wal);
+        }
+        let ranges = compare(&wal);
+        assert_eq!(ranges["a"].records, 0);
+        assert!(ranges["a"].durable_head > 0 && ranges["c"].records > 0);
+    }
+
+    /// The broker would not open the log either, or it would cut it off at the damage.
+    #[test]
+    fn the_ranges_of_the_streams_end_at_damage_in_the_newest_segment() {
+        let fs = InMemoryFs::new();
+        let (mut wal, _) = open(&fs);
+        wal.declare(&named("alpha")).unwrap();
+        for number in 0..8 {
+            wal.append_to(&named("alpha"), &rec(&[number])).unwrap();
+            if number == 3 {
+                wal.log.seal_active_segment().unwrap();
+            }
+        }
+        wal.sync().unwrap();
+        drop(wal);
+        let dir = fs.subdir(SHARED_WAL_SUBDIR).unwrap();
+        let first_payload = 64 + 36 + 2 + 5 + 4;
+        let damage = |segment| {
+            let file = dir.open(&segment_file_name(segment)).unwrap();
+            file.write_all_at(&[0xFF], first_payload).unwrap();
+        };
+        damage(1);
+        let range = ranges_of_streams(&fs).unwrap()["alpha"];
+        assert_eq!((range.records, range.durable_head), (4, 4));
+        assert!(range.has_loss);
+        assert_eq!(open(&fs).0.stream_durable_len(&named("alpha")), 4);
+
+        damage(0);
+        assert!(ranges_of_streams(&fs).is_err_and(|error| error.is_damage()));
+        assert!(SharedWal::open(&fs, ManualClock::new(), cfg()).is_err_and(|e| e.is_damage()));
+    }
+
+    /// If nobody knows which offsets the messages have, neither the broker nor the commands for a stopped one guess.
+    #[test]
+    fn a_log_with_unknown_offsets_is_refused() {
+        let config = LogConfig::new(256).unwrap();
+        for case in ["another version", "no stream name", "no checkpoint"] {
+            let (fs, control) = FaultFs::new(InMemoryFs::new());
+            let (mut wal, _) = SharedWal::open(&fs, ManualClock::new(), config).unwrap();
+            wal.declare(&named("alpha")).unwrap();
+            for number in 0..30 {
+                wal.append_to(&named("alpha"), &rec(&[number])).unwrap();
+            }
+            wal.sync().unwrap();
+            let bounds = RetentionBounds {
+                max_messages: 4,
+                ..RetentionBounds::default()
+            };
+            // If the messages that were given up are still there, only the checkpoint says that they do not count.
+            let are_deleted = case == "no checkpoint";
+            control.fail_remove_on(u64::from(!are_deleted));
+            let done = wal.housekeep(bounds, wal.synced_offset());
+            assert_eq!(done.reaped.segments_reaped > 0, are_deleted);
+            drop(wal);
+            let ranges = ranges_of_streams(&fs).unwrap();
+            assert!(ranges["alpha"].earliest_retained > 0, "{case}");
+
+            let dir = fs.subdir(SHARED_WAL_SUBDIR).unwrap();
+            let snapshot = match case {
+                "another version" => vec![REAP_SNAPSHOT_VERSION + 1],
+                "no stream name" => encode_reap_snapshot(100, &BTreeMap::from([("a b", 1)])),
+                _ => Vec::new(),
+            };
+            if snapshot.is_empty() {
+                dir.remove(REAP_CHECKPOINT).unwrap();
+            } else {
+                let file = dir.open(REAP_CHECKPOINT).unwrap();
+                let (mut checkpoint, _) = SharedWalReapCheckpoint::open(file).unwrap();
+                checkpoint.write(&snapshot).unwrap();
+            }
+            let opened = SharedWal::open(&fs, ManualClock::new(), config);
+            let is_refused = |error| matches!(error, StorageError::SharedLogCorrupt(_));
+            assert!(opened.is_err_and(is_refused), "{case}");
+            assert!(ranges_of_streams(&fs).is_err_and(is_refused), "{case}");
+        }
     }
 
     /// What was given up stays given up, even if the messages are still there because a deletion has failed,

@@ -303,16 +303,24 @@ fn a_position_that_was_never_saved_is_not_damaged() {
     let unused = data.join("cursor.ckpt");
     // The broker has only reserved its space.
     assert_eq!(std::fs::read(&unused).unwrap(), [0; 156]);
-    let torn = "[{\"group\":\"\",\"damaged\":false}]";
-    for (content, listed) in [(vec![0; 156], "[]"), (vec![], "[]"), (vec![1; 20], torn)] {
+    for (content, is_torn) in [(vec![0; 156], false), (vec![], false), (vec![1; 20], true)] {
         std::fs::write(&unused, content).unwrap();
-        for (command, list) in [
-            ("verify --json", "unreadable_cursors"),
-            ("group ls --json", "unreadable"),
+        for (command, list, torn) in [
+            (
+                "verify --json",
+                "unreadable_cursors",
+                "{\"group\":\"\",\"damaged\":false}",
+            ),
+            (
+                "group ls --json",
+                "unreadable",
+                "{\"stream\":\"\",\"partition\":null,\"group\":\"\",\"damaged\":false}",
+            ),
         ] {
             let (code, json, _) = ironbus(command, data);
             assert_eq!(code, 0, "{json}");
-            assert_all_in(&json, &[&format!("\"{list}\":{listed},")]);
+            let listed = if is_torn { torn } else { "" };
+            assert_all_in(&json, &[&format!("\"{list}\":[{listed}],")]);
         }
     }
 }
@@ -350,17 +358,16 @@ fn a_damaged_position_is_reported() {
 
     flip(1);
     let before = files(data);
-    let lost = "is damaged: its position is lost, and it gets all messages again";
+    let lost = "is damaged: its position is lost, and it gets all messages again unless \
+                `ironbus admin consumer-reset` sets one\n";
     let (code, human, error) = ironbus("verify", data);
     assert_eq!(code, 3, "{human}");
     assert_all_in(
         &human,
         &[
             "0 cursor mismatch(es), 2 damaged cursor(s)\n",
-            &format!(
-                "\n  cursor group=workers {lost} unless `ironbus admin consumer-reset` sets one\n"
-            ),
-            &format!("\n  stream \"orders\" in {ORDERS}: cursor group=workers {lost}\n"),
+            &format!("\n  cursor group=workers {lost}"),
+            &format!("\n  stream \"orders\" in {ORDERS}: cursor group=workers {lost}"),
         ],
     );
     assert!(!human.contains("ironbus repair"), "{human}");
@@ -378,19 +385,22 @@ fn a_damaged_position_is_reported() {
     );
     let (code, human, _) = ironbus("group ls", data);
     assert_eq!(code, 3, "{human}");
-    assert_all_in(&human, &[&format!("group \"workers\" {lost}")]);
+    let expected = format!("group \"workers\" {lost}stream=\"orders\" group \"workers\" {lost}");
+    assert_eq!(human, expected);
     let (code, json, _) = ironbus("group ls --json", data);
     assert_eq!(code, 3, "{json}");
     assert_all_in(
         &json,
-        &[
-            "\"groups\":[],\"count\":0,\"unreadable\":[{\"group\":\"workers\",\"damaged\":true}],\
-           \"ok\":false,\"exit_code\":3}",
-        ],
+        &["\"groups\":[],\"unreadable\":[\
+             {\"stream\":\"\",\"partition\":null,\"group\":\"workers\",\"damaged\":true},\
+             {\"stream\":\"orders\",\"partition\":null,\"group\":\"workers\",\"damaged\":true}],\
+             \"unreadable_logs\":[],\"ok\":false,\"exit_code\":3}"],
     );
-    let (code, _, error) = ironbus("group info workers", data);
+    let (code, human, error) = ironbus("group info workers", data);
     assert_eq!(code, 3, "{error}");
-    assert_all_in(&error, &[&format!("work-group \"workers\" {lost}")]);
+    assert_eq!(human, format!("group \"workers\" {lost}"));
+    let expected = "the saved position of 1 work-group(s) is damaged";
+    assert_all_in(&error, &[expected]);
     let (code, _, error) = ironbus("group info others", data);
     assert_eq!(code, 2, "{error}");
     assert_unchanged(data, &before);
@@ -939,6 +949,12 @@ fn what_is_missing_is_said() {
         let (code, json, _) = ironbus("stream ls --json", dir);
         assert_eq!(code, 0, "{json}");
         assert_all_in(&json, &["\"records\":36,\"has_loss\":true"]);
+        let (code, human, _) = ironbus("stream ls", dir);
+        assert_eq!(code, 0, "{human}");
+        assert_all_in(
+            &human,
+            &["stream (default) records=36 range=[0, ", ") LOSS\n"],
+        );
         if !repaired {
             assert_eq!(ironbus("repair --apply --force", dir).0, 3);
         }

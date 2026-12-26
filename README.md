@@ -471,12 +471,12 @@ ironbus dump --data-dir /var/lib/ironbus --dlq      # the dead-letter sink
 
 ### Group and stream management + offline consumer reset
 
-Offline management verbs over a stopped broker's data dir (they take the same exclusive lock `serve` holds, so they can never race a live writer): list/inspect/reset/purge/rm work-groups and streams, rewrite a durable cursor, put dead letters back or delete them. Destructive verbs refuse without `--force`.
+Offline management verbs over a stopped broker's data dir (those that change something take the same exclusive lock `serve` holds, so they can never race a live writer): list/inspect/purge/rm the work-groups and streams, move a group to an offset, put dead letters back or delete them. They know every kind of stream, also with partitions or priority levels. Destructive verbs refuse without `--force`.
 
 ```sh
 ironbus group ls --data-dir /var/lib/ironbus
-ironbus group reset orders --data-dir /var/lib/ironbus --to earliest
-ironbus admin consumer-reset --data-dir /var/lib/ironbus --group orders --to latest
+ironbus group reset workers --data-dir /var/lib/ironbus --stream orders --to earliest
+ironbus stream info orders --data-dir /var/lib/ironbus
 ```
 
 ### Config file, profiles, and hot reload

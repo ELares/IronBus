@@ -4749,7 +4749,7 @@ fn open_or_create_checkpoint<Fs: Filesystem, const CAP: usize>(
 }
 
 /// A typed MODE-vs-LAYOUT mismatch refusal (#597): surfaced through the Storage error channel
-/// (`InvalidData`, matching the shared WAL's own fail-closed refusals) rather than minting a wire
+/// (`InvalidData`) rather than minting a wire
 /// error code for an open-time-only rejection.
 fn storage_mode_mismatch(message: String) -> EngineError {
     EngineError::Storage(StorageError::Io(std::io::Error::new(
@@ -8959,7 +8959,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// publish arriving over the wire) passes through UNCHANGED, so a stored object is never
     /// double-wrapped. The DLQ redrive also preserves the flag on the records it re-injects, but
     /// NOT via this guard: it re-appends through `Log::append` directly and never reaches this
-    /// seam (the flag is carried verbatim there, see `ironbus_storage::admin::redrive_dlq`).
+    /// seam (the flag is carried verbatim there, see `DeadLetterPlace::redrive` in `ironbus_storage`).
     /// `produced_bytes` deliberately counts the ORIGINAL
     /// logical payload bytes, never the stored bytes (see [`Counters::produced_bytes`]).
     ///

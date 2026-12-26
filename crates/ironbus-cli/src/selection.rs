@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What the commands `group`, `stream` and `dlq` have in common, which can be about any stream in the data directory of a
+//! stopped broker: how they are told which one is meant, and what it is called in their output.
+
+#[cfg(unix)]
+use crate::{escape_json, map_offline_err, StdFs};
+use crate::{parse_reset_target, take_number, take_value, CliError};
+use ironbus_storage::admin::ResetTarget;
+use ironbus_storage::dlq::DeadLetterExchange;
+use ironbus_storage::naming::is_valid_stream_name;
+#[cfg(unix)]
+use ironbus_storage::{
+    fs::Filesystem as _,
+    layout::SHARED_WAL_SUBDIR,
+    segment::StorageError,
+    stream_logs::{FoundLog, StreamLog},
+};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+
+/// Which logs of a data directory a command is about.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct Selection {
+    /// The stream. Empty for the default stream, and `None` if there was no `--stream`.
+    pub(crate) stream: Option<String>,
+    /// The partition, or the level of a priority stream. `None` for all of them.
+    pub(crate) partition: Option<u32>,
+    /// The target of a dead-letter exchange, if the command is about dead letters. `None` for the directory that is used
+    /// without one.
+    pub(crate) exchange: Option<String>,
+}
+
+/// What follows the name of a command.
+#[derive(Debug, Default)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct Flags {
+    pub(crate) data_dir: PathBuf,
+    /// What stands there without a flag, such as the name of a group.
+    pub(crate) names: Vec<String>,
+    pub(crate) selection: Selection,
+    pub(crate) json: bool,
+    pub(crate) group: Option<String>,
+    pub(crate) to: Option<ResetTarget>,
+    pub(crate) limit: Option<u64>,
+    pub(crate) keeps_timestamps: bool,
+    pub(crate) is_forced: bool,
+}
+
+impl Selection {
+    /// Takes the flag at `args[*i]` with its value if it says what a command is about. Returns whether it does.
+    ///
+    /// # Errors
+    /// [`CliError::Usage`] if the value is missing or wrong.
+    pub(crate) fn take(&mut self, args: &[String], i: &mut usize) -> Result<bool, CliError> {
+        match args[*i].as_str() {
+            "--stream" => {
+                let name = take_value("--stream", args, i)?;
+                if !name.is_empty() && !is_valid_stream_name(&name) {
+                    return Err(CliError::Usage(format!(
+                        "`--stream` needs a stream name (1 to 128 graphic-ASCII bytes, or \"\" for the default \
+                         stream), got {name:?}"
+                    )));
+                }
+                self.stream = Some(name);
+            }
+            "--partition" => self.partition = Some(take_number("--partition", args, i)?),
+            "--exchange" => {
+                let name = take_value("--exchange", args, i)?;
+                if !DeadLetterExchange::can_be_target(&name) {
+                    return Err(CliError::Usage(format!(
+                        "`--exchange` needs the name of a dead-letter target, got `{name}`"
+                    )));
+                }
+                self.exchange = Some(name);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+impl Flags {
+    /// `more` has the flags that `verb` takes besides `--data-dir` and `--json`, and `names` is how many names it takes.
+    pub(crate) fn parse(
+        verb: &str,
+        args: &[String],
+        names: usize,
+        more: &[&str],
+    ) -> Result<Flags, CliError> {
+        let mut flags = Flags::default();
+        let mut data_dir = None;
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if !arg.starts_with("--") {
+                flags.names.push(arg.to_string());
+                i += 1;
+                continue;
+            }
+            let flag = if arg == "--yes" { "--force" } else { arg };
+            let unknown = || CliError::Usage(format!("unknown flag `{arg}` for {verb}"));
+            if !["--data-dir", "--json"].contains(&flag) && !more.contains(&flag) {
+                return Err(unknown());
+            }
+            if flags.selection.take(args, &mut i)? {
+                continue;
+            }
+            match flag {
+                "--data-dir" => data_dir = Some(take_value(flag, args, &mut i)?),
+                "--group" => flags.group = Some(take_value(flag, args, &mut i)?),
+                "--to" => flags.to = Some(parse_reset_target(&take_value(flag, args, &mut i)?)?),
+                "--limit" => flags.limit = Some(take_number(flag, args, &mut i)?),
+                _ => {
+                    match flag {
+                        "--json" => flags.json = true,
+                        "--keep-timestamps" => flags.keeps_timestamps = true,
+                        "--force" => flags.is_forced = true,
+                        _ => return Err(unknown()),
+                    }
+                    i += 1;
+                }
+            }
+        }
+        if flags.names.len() != names {
+            let got = flags.names.len();
+            return Err(CliError::Usage(match flags.names.first() {
+                Some(name) if names == 0 => {
+                    format!("{verb} takes no positional arguments, got `{name}`")
+                }
+                _ => format!("{verb} takes {names} positional argument(s), got {got}"),
+            }));
+        }
+        let data_dir = data_dir
+            .ok_or_else(|| CliError::Usage(format!("{verb} requires `--data-dir <dir>`")))?;
+        flags.data_dir = PathBuf::from(data_dir);
+        Ok(flags)
+    }
+}
+
+/// What a log is called in a message, such as `stream "orders", partition 2`.
+#[cfg(unix)]
+pub(crate) fn name_of(log: &StreamLog) -> String {
+    let kind = match log {
+        StreamLog::Level(..) => "level",
+        _ => "partition",
+    };
+    name(log.stream(), kind, log.part())
+}
+
+#[cfg(unix)]
+fn name(stream: &str, kind_of_part: &str, part: Option<u32>) -> String {
+    let stream = if stream.is_empty() {
+        "default stream".to_string()
+    } else {
+        format!("stream {stream:?}")
+    };
+    let part = part.map_or(String::new(), |part| format!(", {kind_of_part} {part}"));
+    stream + &part
+}
+
+/// What a line about something in a log begins with, such as `stream="orders" partition=2 `. The lines for the default
+/// stream say nothing about it, as they always did.
+#[cfg(unix)]
+pub(crate) fn prefix_of(log: &StreamLog) -> String {
+    match (log.stream(), log.part()) {
+        ("", _) => String::new(),
+        (stream, None) => format!("stream={stream:?} "),
+        (stream, Some(part)) => format!("stream={stream:?} partition={part} "),
+    }
+}
+
+/// Which log it is, as members of a JSON object with a comma behind each.
+#[cfg(unix)]
+pub(crate) fn members_of(stream: &str, part: Option<u32>) -> String {
+    format!(
+        "\"stream\":\"{}\",\"partition\":{},",
+        escape_json(stream),
+        part.map_or("null".to_string(), |part| part.to_string()),
+    )
+}
+
+/// What a group is called in a message.
+#[cfg(unix)]
+pub(crate) fn name_of_group(group: &str) -> String {
+    match group {
+        "" => "(default)".to_string(),
+        group => format!("{group:?}"),
+    }
+}
+
+#[cfg(unix)]
+impl Selection {
+    /// The name of the stream. Without `--stream`, that is the default one.
+    pub(crate) fn stream(&self) -> &str {
+        self.stream.as_deref().unwrap_or("")
+    }
+
+    /// What the logs are called in a message.
+    pub(crate) fn name(&self) -> String {
+        name(self.stream(), "partition", self.partition)
+    }
+
+    pub(crate) fn not_found(&self, data_dir: &Path) -> CliError {
+        CliError::NotFound(format!(
+            "there is no {} in {}",
+            self.name(),
+            data_dir.display()
+        ))
+    }
+
+    /// The logs of the stream, each with its messages.
+    ///
+    /// # Errors
+    /// [`CliError::NotFound`] if there is no such data directory, stream or partition.
+    pub(crate) fn logs(&self, data_dir: &Path) -> Result<Vec<FoundLog>, CliError> {
+        let logs = find_logs(data_dir, Some(self.stream()), self.partition)?;
+        if logs.is_empty() {
+            return Err(self.not_found(data_dir));
+        }
+        Ok(logs)
+    }
+
+    /// The logs of the stream that have a directory. This reads no messages, so they can be damaged.
+    ///
+    /// # Errors
+    /// As [`Selection::logs`]. But if all streams share one log, it is no error if there is no directory. A backup leaves
+    /// out empty ones, so after a restore, a stream without groups and dead letters has none.
+    pub(crate) fn dirs(&self, data_dir: &Path) -> Result<Vec<StreamLog>, CliError> {
+        let data = open_data_dir(data_dir)?;
+        let mut logs = StreamLog::all(&data)?;
+        logs.retain(|log| {
+            log.stream() == self.stream()
+                && (self.partition.is_none() || log.part() == self.partition)
+        });
+        if logs.is_empty() && !data.subdir_exists(SHARED_WAL_SUBDIR)? {
+            return Err(self.not_found(data_dir));
+        }
+        Ok(logs)
+    }
+}
+
+/// The logs of `stream`, or only the one with the number `partition`, each with its messages. Without `stream`, those of
+/// all streams.
+///
+/// # Errors
+/// [`CliError::NotFound`] if there is no such data directory. [`CliError::Corrupt`] if all named streams share one log
+/// and that is damaged. An error in any other log is in the place of its messages.
+#[cfg(unix)]
+pub(crate) fn find_logs(
+    data_dir: &Path,
+    stream: Option<&str>,
+    partition: Option<u32>,
+) -> Result<Vec<FoundLog>, CliError> {
+    let logs = StreamLog::with_ranges(&open_data_dir(data_dir)?, stream, partition);
+    logs.map_err(|error| match data_dir.join(SHARED_WAL_SUBDIR) {
+        shared if error.is_damage() && shared.is_dir() => map_offline_err(&shared, &error),
+        _ => map_offline_err(data_dir, &error),
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn open_data_dir(data_dir: &Path) -> Result<StdFs, CliError> {
+    if data_dir.is_dir() {
+        return Ok(StdFs::new(data_dir.to_path_buf()));
+    }
+    Err(CliError::NotFound(format!(
+        "no data directory at {}",
+        data_dir.display()
+    )))
+}
+
+/// Says which log an error is about.
+#[cfg(unix)]
+pub(crate) fn map_log_err(data_dir: &Path, log: &StreamLog, error: &StorageError) -> CliError {
+    match log.path() {
+        path if path.is_empty() => map_offline_err(data_dir, error),
+        path => map_offline_err(&data_dir.join(path), error),
+    }
+}
+
+/// All of these commands need Unix in v1, because the storage on the disk does.
+#[cfg(not(unix))]
+pub(crate) fn unix_only(verb: &str) -> CliError {
+    CliError::Internal(format!(
+        "ironbus {verb} requires a Unix host in v1: on-disk storage is Unix-only"
+    ))
+}
