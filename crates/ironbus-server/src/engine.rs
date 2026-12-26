@@ -5293,7 +5293,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // The per-consumer BYTE budget (#275) is NOT floored: `0` means unlimited (the byte
             // budget is off, only the message credit binds), matching the other byte bounds. A
             // non-zero budget never wedges a consumer because the session always delivers at least
-            // ONE message even if it exceeds the budget (the floor-of-one in `handle_flow`).
+            // ONE message even if it exceeds the budget (the floor-of-one in `Session::drain`).
             consumer_credit_bytes: config.consumer_credit_bytes,
             checkpoint,
             checkpoint_interval: config.checkpoint_interval,

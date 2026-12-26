@@ -91,7 +91,7 @@ and the effective bound is the smaller of the two:
 
 A Flow delivers at most `min(message credits remaining, byte credits
 remaining)`, with a hard floor of ONE message so a single over-budget message
-never wedges the consumer (`Session::handle_flow`). So the worst-case in-flight
+never wedges the consumer (`Session::drain`). So the worst-case in-flight
 RAM for ONE connection is:
 
 ```
@@ -605,7 +605,7 @@ dedup caps whose ~269 GiB worst case the guard charges) pushes it over and is re
 
 | Mechanism | Status in code |
 | --- | --- |
-| `consumer_credit` message cap | ENFORCED (`Session::handle_flow`, #65) |
+| `consumer_credit` message cap | ENFORCED (`Session::grant`, #65) |
 | `consumer_credit_bytes` byte budget | ENFORCED (`Session::in_flight_bytes`, #275) |
 | `max_connections` connection cap | ENFORCED (`serve` accept loop, #105) |
 | `max_groups` group cap | ENFORCED (`EngineError::TooManyGroups`, #240) |
