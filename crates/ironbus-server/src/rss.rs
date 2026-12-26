@@ -183,6 +183,11 @@ pub const PER_CONNECTION_STACK_BYTES: u64 = 64 * 1024;
 /// full. A message that was confirmed out of order takes less.
 pub const PER_LEASE_BYTES: u64 = 128;
 
+/// What such a message takes in addition if the consumers of its group share keys: its key, and its places among the
+/// messages that wait for their turn. It takes most when its lease has ended and another consumer has come across it, up to
+/// 265 bytes with the lease.
+pub const PER_SHARED_KEY_BYTES: u64 = 160;
+
 /// How many full byte IMAGES of the store the in-memory PRODUCTION backend retains at steady state,
 /// the multiplier the #445 footprint proof charges per stored byte under `--storage memory`. After
 /// #492, production `--storage memory` uses the single-image `EphemeralFile` / `EphemeralFs`
@@ -258,6 +263,9 @@ pub struct RamFootprintConfig {
     pub max_groups: u64,
     /// `--max-in-flight`: the per-group delivery window. Bounds the per-group lease/cursor state.
     pub max_in_flight: u64,
+    /// Whether there is a `--key-shared-group`. Any stream can have a group with this name, so all groups are counted as
+    /// such ones ([`PER_SHARED_KEY_BYTES`]).
+    pub shares_keys: bool,
     /// The STORE's RAM bound (#445): `--max-total-bytes` when the storage backend is the in-memory
     /// store (`--storage memory`, #443), and `0` when the store is on disk. On disk the store is
     /// file-backed (the active segment is ~0 in RSS, `docs/RAM_BUDGET.md` term 4), so it is not a
@@ -323,7 +331,8 @@ pub struct RamFootprintConfig {
 ///   no-byte-budget config HONESTLY refuse under a small ceiling rather than silently grow its
 ///   worst-case RAM. Either way the guard's term remains an upper bound on the true in-flight RAM (it
 ///   is drift-tested below: `the_worst_case_is_monotonic_in_the_caps` and the byte-budget-off refusal).
-/// - **Term 3, per-group cursor + lease state.** `max_groups * max_in_flight * PER_LEASE_BYTES`.
+/// - **Term 3, per-group cursor + lease state.** `max_groups * max_in_flight * PER_LEASE_BYTES`, and
+///   `PER_SHARED_KEY_BYTES` more for each message if there are groups that share keys.
 /// - **Term 5, fixed overhead + thread stacks.** [`FIXED_OVERHEAD_BYTES`] plus
 ///   `max_connections * PER_CONNECTION_STACK_BYTES` (one OS thread per connection).
 /// - **Term 6, the opt-in per-producer dedup windows (#878).** `dedup_max_producers` *
@@ -399,10 +408,15 @@ pub fn worst_case_buffer_bytes(config: &RamFootprintConfig) -> u64 {
     let term1 = config.max_connections.saturating_mul(per_conn_inflight);
 
     // Term 3: per-group cursor + lease state.
+    let per_message = if config.shares_keys {
+        PER_LEASE_BYTES + PER_SHARED_KEY_BYTES
+    } else {
+        PER_LEASE_BYTES
+    };
     let term3 = config
         .max_groups
         .saturating_mul(config.max_in_flight)
-        .saturating_mul(PER_LEASE_BYTES);
+        .saturating_mul(per_message);
 
     // Term 4, the IN-MEMORY store (#445): zero on disk (file-backed, ~0 RSS); under `--storage
     // memory` the byte cap times the SINGLE byte image the production `EphemeralFile` backend holds
@@ -526,7 +540,9 @@ mod tests {
     use crate::registry::tests::bytes_kept;
     use ironbus_core::backlog::Backlog;
     use ironbus_core::cursor::AckCursor;
+    use ironbus_core::keyshared::MemberId;
     use ironbus_core::lease::{Claim, LeaseConfig, LeaseTable};
+    use ironbus_core::ttl::Deadline;
     use ironbus_core::types::Offset;
 
     /// The edge-tiny preset (`docs/EDGE_CONSTRAINTS.md` / `docs/RAM_BUDGET.md`): 32 connections,
@@ -539,6 +555,7 @@ mod tests {
             consumer_credit_bytes: 256 * 1024,
             max_groups: 64,
             max_in_flight: 256,
+            shares_keys: false,
             // The edge-tiny preset is the DISK backend: the store is file-backed, not charged.
             in_memory_store_bytes: 0,
             // The edge-tiny preset LOWERS the dedup caps (#878) so term 6 is bounded well under the
@@ -556,22 +573,70 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_held_message_takes_no_more_than_the_budget_counts() {
+    /// Checks that a group with so many messages takes no more than the budget counts for each, and not much less either.
+    fn check_group(fill: impl FnOnce(&mut Backlog, u64), per_message: u64) {
         const HELD: u64 = 1024;
         let (group, bytes) = bytes_kept(|| {
             let leases = LeaseTable::new(LeaseConfig::from_millis(30_000, 300_000));
             let mut group = Backlog::new(AckCursor::new(), leases);
-            for now in 0..HELD {
-                let offset = group.next_free(Offset::ZERO, now);
-                assert!(matches!(group.claim(offset, now), Claim::Granted { .. }));
-            }
+            fill(&mut group, HELD);
             group
         });
         assert_eq!(group.leases().in_flight(), 1024);
-        let (bytes, counted) = (u64::try_from(bytes).unwrap(), HELD * PER_LEASE_BYTES);
+        let (bytes, counted) = (u64::try_from(bytes).unwrap(), HELD * per_message);
         assert!(bytes <= counted, "{bytes} bytes for {HELD} messages");
         assert!(bytes > counted / 2, "{bytes} bytes for {HELD} messages");
+    }
+
+    #[test]
+    fn a_held_message_takes_no_more_than_the_budget_counts() {
+        let fill = |group: &mut Backlog, messages| {
+            for now in 0..messages {
+                let offset = group.next_free(MemberId::default(), Offset::ZERO, now, 0);
+                assert!(matches!(group.claim(offset, now), Claim::Granted { .. }));
+            }
+        };
+        check_group(fill, PER_LEASE_BYTES);
+    }
+
+    /// Each message has a key of its own. It was delivered, its lease has ended, and somebody else has looked at it.
+    #[test]
+    fn a_message_with_a_shared_key_takes_no_more_than_the_budget_counts() {
+        let (owner, other) = (MemberId::new(1), MemberId::new(2));
+        let deadline = Some(Deadline::at_unix_millis(1));
+        let fill = |group: &mut Backlog, messages: u64| {
+            group.share_keys();
+            group.join(owner);
+            for number in 0..messages {
+                let key = number.to_le_bytes();
+                let offset = group.next_free(owner, Offset::ZERO, 0, 0);
+                assert!(group.admit(owner, offset, &key, deadline));
+                assert!(matches!(group.claim(offset, 0), Claim::Granted { .. }));
+                group.mark_delivered(offset, &key);
+            }
+            for number in 0..messages {
+                let offset = group.next_free(other, Offset::new(number), u64::MAX, 0);
+                assert_eq!(offset.get(), number);
+                assert!(!group.admit(other, offset, &number.to_le_bytes(), deadline));
+            }
+        };
+        check_group(fill, PER_LEASE_BYTES + PER_SHARED_KEY_BYTES);
+    }
+
+    #[test]
+    fn groups_that_share_keys_are_counted_with_more() {
+        let plain = edge_tiny_footprint();
+        let sharing = RamFootprintConfig {
+            shares_keys: true,
+            ..plain
+        };
+        let more = 64 * 256 * PER_SHARED_KEY_BYTES;
+        assert_eq!(
+            worst_case_buffer_bytes(&sharing),
+            worst_case_buffer_bytes(&plain) + more
+        );
+        let verdict = fits_under_ram_ceiling(&sharing);
+        assert!(matches!(verdict, RamCeilingVerdict::Fits { .. }));
     }
 
     #[test]
@@ -640,6 +705,7 @@ mod tests {
             consumer_credit_bytes: 0,
             max_groups: 64,
             max_in_flight: 256,
+            shares_keys: false,
             in_memory_store_bytes: 0,
             dedup_max_producers: 64,
             dedup_max_ids: 1024,
@@ -668,6 +734,7 @@ mod tests {
             consumer_credit_bytes: 0, // byte budget OFF -> the COUNT ceiling binds term 1
             max_groups: 0,
             max_in_flight: 0,
+            shares_keys: false,
             in_memory_store_bytes: 0,
             dedup_max_producers: 0, // dedup off: this test isolates the term-1 count charge
             dedup_max_ids: 0,
@@ -700,6 +767,7 @@ mod tests {
             consumer_credit_bytes: 8 * 1024 * 1024, // byte budget SET -> the firm bound binds term 1
             max_groups: 16,
             max_in_flight: 256,
+            shares_keys: false,
             in_memory_store_bytes: 0,
             dedup_max_producers: 64,
             dedup_max_ids: 1024,

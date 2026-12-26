@@ -185,6 +185,14 @@ The estimate is 128 (`PER_LEASE_BYTES`), and a test compares it with what is
 really allocated. This term is small compared to term 1 unless both `max_groups`
 and `max_in_flight` are large.
 
+If the consumers of a group share keys (`--key-shared-group`), the broker also
+remembers the key of each message that is held or waits for its turn. It keeps 8
+bytes of each key (a hash), however long the key is. Such a message takes up to
+265 bytes, most of all when its lease has ended and another consumer has come
+across it. The estimate for it is 160 bytes higher (`PER_SHARED_KEY_BYTES`). If
+there is one such group, the estimate counts all groups like that, because each
+stream can have a group with this name.
+
 ### 4. Active segment and page cache (mostly NOT process RSS)
 
 The log keeps one active segment open for append. Crucially, the active segment
@@ -510,6 +518,7 @@ term1 (per-connection in-flight payloads, the firm RAM bound)
                             consumer_credit * MAX_FRAME_LEN     if it is 0 (UNLIMITED)
 term3 (per-group cursor + lease state)
      = max_groups * max_in_flight * PER_LEASE_BYTES (128 bytes)
+  and with a --key-shared-group, PER_SHARED_KEY_BYTES (160 bytes) more for each message
 term4mem (the store, ONLY under --storage memory; 0 on disk)
      = IN_MEMORY_STORE_IMAGES (1, post-#492) * max_total_bytes
 term5 (fixed overhead + one OS-thread stack per connection)

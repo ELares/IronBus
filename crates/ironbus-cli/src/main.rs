@@ -3764,6 +3764,7 @@ fn parse_serve_flags_with_env_and_reader(
             // changelog policy), so it resolves from the `--compact` flag / `IRONBUS_COMPACT` env only.
             compact: resolve_bool("--compact", f.compact, env)?,
             max_groups: resolve_number("--max-groups", f.max_groups, env, preset.max_groups)?,
+            shares_keys: !f.key_shared_groups.is_empty(),
             max_streams: resolve_number("--max-streams", f.max_streams, env, preset.max_streams)?,
             max_open_streams: resolve_number(
                 "--max-open-streams",
@@ -5544,6 +5545,7 @@ fn validate_ram_ceiling(config: &ServeConfig) -> Result<(), CliError> {
         consumer_credit_bytes: config.consumer_credit_bytes,
         max_groups: u64::try_from(config.max_groups).unwrap_or(u64::MAX),
         max_in_flight: u64::from(config.max_in_flight),
+        shares_keys: config.shares_keys,
         // The #445 store fold: in memory mode the store is RAM and is charged at its byte cap
         // (a single live image after #492; the model applies the multiplier); on disk it is
         // file-backed and stays uncharged, keeping the historical disk verdict bit-for-bit.
@@ -5700,6 +5702,8 @@ struct ServeConfig {
     /// cannot exhaust memory by naming endless groups. `0` = unlimited (the cap is off); the
     /// default is non-zero (1024). A new named group past the cap is rejected by the engine.
     max_groups: usize,
+    /// Whether there is a `--key-shared-group`. The messages of such a group take more memory (#115).
+    shares_keys: bool,
     /// The cap on the number of resident NAMED streams (refs #863): each named stream pins its own
     /// log (an fd, an inode/directory entry, and per-stream buffers), so an unauthenticated client
     /// that can name streams could otherwise exhaust fds/inodes/RAM and abort the broker. `0` =
@@ -6062,6 +6066,7 @@ impl ServeConfig {
             // Key compaction (#337) is OFF by default.
             compact: false,
             max_groups: DEFAULT_MAX_GROUPS,
+            shares_keys: false,
             max_streams: DEFAULT_MAX_STREAMS,
             max_open_streams: DEFAULT_MAX_OPEN_STREAMS,
             group_idle_evict_ms: DEFAULT_GROUP_IDLE_EVICT_MS,
@@ -13663,6 +13668,7 @@ mod tests {
             // Key compaction (#337) is OFF by default.
             compact: false,
             max_groups: DEFAULT_MAX_GROUPS,
+            shares_keys: false,
             max_streams: DEFAULT_MAX_STREAMS,
             max_open_streams: DEFAULT_MAX_OPEN_STREAMS,
             group_idle_evict_ms: DEFAULT_GROUP_IDLE_EVICT_MS,
@@ -18037,6 +18043,7 @@ mod tests {
             // Key compaction (#337) is OFF by default.
             compact: false,
             max_groups: DEFAULT_MAX_GROUPS,
+            shares_keys: false,
             max_streams: DEFAULT_MAX_STREAMS,
             max_open_streams: DEFAULT_MAX_OPEN_STREAMS,
             group_idle_evict_ms: DEFAULT_GROUP_IDLE_EVICT_MS,
@@ -18173,6 +18180,22 @@ mod tests {
             "edge-tiny caps (with lowered dedup + prepared) fit under the 64 MiB ceiling, so the broker \
              must boot"
         );
+    }
+
+    /// A message takes more memory if the consumers of its group share keys. The small profile has room for that, but a
+    /// ceiling can be too low only because of such a group.
+    #[test]
+    fn a_key_shared_group_counts_for_the_ram_ceiling() {
+        let is_accepted = |more: &[&str]| {
+            let args = [&["--profile", "edge-tiny"], more].concat();
+            let parsed = parse_serve_flags(&serve_args(&args)).unwrap();
+            validate_serve_config(&parsed.config).is_ok()
+        };
+        let group = ["--key-shared-group", "orders"];
+        let ceiling = ["--ram-ceiling-bytes", "63000000"];
+        assert!(is_accepted(&group));
+        assert!(is_accepted(&ceiling));
+        assert!(!is_accepted(&[group, ceiling].concat()));
     }
 
     #[test]
