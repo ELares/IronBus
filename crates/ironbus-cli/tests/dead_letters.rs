@@ -4,52 +4,22 @@
 #![cfg(unix)]
 
 mod broker;
+mod commands;
 
 use broker::{message, Broker};
 use bytes::Bytes;
-use ironbus_client::{Client, ClientConfig};
+use commands::{connect, files, ironbus, try_ironbus, ORDERS};
 use ironbus_core::clock::ManualClock;
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use ironbus_storage::dlq::DlqSink;
 use ironbus_storage::fs::StdFs;
 use ironbus_storage::log::{Append, Log, LogConfig};
 use ironbus_storage::segment::OwnedRecord;
-use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// The directory of the stream `orders`.
-const ORDERS: &str = "streams/6f7264657273";
 /// A message that has to be delivered a second time becomes a dead letter.
 const ONCE: [&str; 2] = ["--max-deliver", "1"];
-
-/// Runs an offline command. Returns its exit code, what it prints, and what it complains about.
-fn try_ironbus(data: &Path, command: &str) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_ironbus"))
-        .args(command.split_whitespace())
-        .arg("--data-dir")
-        .arg(data)
-        .output()
-        .unwrap();
-    let text = |bytes| String::from_utf8(bytes).unwrap();
-    let code = output.status.code().unwrap();
-    (code, text(output.stdout), text(output.stderr))
-}
-
-/// Runs an offline command that has to work, and returns what it prints.
-fn ironbus(data: &Path, command: &str) -> String {
-    let (code, printed, complaint) = try_ironbus(data, command);
-    assert_eq!(code, 0, "{command}: {printed}{complaint}");
-    printed
-}
-
-fn connect(broker: &Broker) -> Client {
-    broker.connect_with(ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    })
-}
 
 /// What the group `workers` gets from `stream` now. It confirms everything or nothing.
 fn consume(broker: &Broker, stream: &str, confirms: bool) -> Vec<String> {
@@ -78,20 +48,6 @@ fn give_up(broker: Broker, data: &Path, options: &[&str], streams: &[&str]) {
         assert!(consume(&broker, stream, false).is_empty(), "{stream}");
     }
     broker.stop();
-}
-
-/// All files below `dir`, with what is in them.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut found = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            found.extend(files(&path));
-        } else {
-            found.insert(path.clone(), std::fs::read(&path).unwrap());
-        }
-    }
-    found
 }
 
 /// Makes dead letters of the default stream, of `orders`, which has a subject, and of both levels of `jobs`.

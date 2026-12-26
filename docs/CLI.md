@@ -22,7 +22,7 @@ flag and code does.
 > versioned `--json` schemas (`ironbus.cli.scrub.v1` / `ironbus.cli.repair.v1`), the
 > `top` verb (#93) with its `ironbus.cli.top.v1` `--json` schema, and the OFFLINE mutating
 > `admin consumer-reset` / `admin dlq-redrive` verbs (#299) with their
-> `ironbus.cli.admin-consumer-reset.v1` / `ironbus.cli.admin-dlq-redrive.v1` schemas, ARE
+> `ironbus.cli.admin-consumer-reset.v2` / `ironbus.cli.admin-dlq-redrive.v1` schemas, ARE
 > implemented and documented below (the MUTATING WIRE admin verbs and `force-reap` remain
 > deferred to the authed admin surface #380/#106). This reference enumerates only what
 > `main.rs` actually parses and runs.
@@ -42,16 +42,16 @@ flag and code does.
 | `repair` | offline (reads `--data-dir`) | Unix only in v1 | Default the same read-only plan as `scrub`; `--apply` quarantines and truncates under the exclusive lock (recovery made explicit). |
 | `backup` | OFFLINE (reads `--data-dir`, writes `--out`) | Unix only in v1 | Point-consistent snapshot of the log + cursors + DLQ into a backup directory tree (`MANIFEST` + `data/` copy + per-file CRC32C), under the exclusive lock on the source (exit 5 if a broker is running). (#607) |
 | `restore` | OFFLINE (reads `--from`, writes `--data-dir`) | Unix only in v1 | Validate a backup WHOLE (version + every file's CRC) and materialize a data dir from it, fail-closed. Refuses a corrupt/wrong-version backup (nothing written) and a non-empty target without `--force`. A restored dir passes `verify`. (#607) |
-| `admin consumer-reset` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Rewrite a work-group's durable cursor checkpoint to `--to <offset\|earliest\|latest>`, clamped to the durable range, under the exclusive lock (broker stopped). An out-of-range explicit offset is rejected. (#299) |
+| `admin consumer-reset` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Another name for `group reset`. (#299) |
 | `admin dlq-redrive` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Another name for `dlq redrive`. (#299) |
-| `group ls` / `group info <name>` | OFFLINE read-only (reads `--data-dir`) | Unix only in v1 | List every work-group's committed offset, lag, and in-range bit / one group's. A missing group is not-found (exit 2), and one whose saved position is damaged is exit 3. No lock (read-only). (#586) |
-| `group reset <name> --to <…>` | OFFLINE MUTATING | Unix only in v1 | Convenience alias for `admin consumer-reset` (the identical cursor rewrite). (#586) |
-| `group purge <name>` / `group rm <name>` | OFFLINE MUTATING | Unix only in v1 | DROP a work-group: its position and its delivery counts. Retention no longer keeps messages for it, and if somebody uses it again, it starts with the oldest message. DESTRUCTIVE: requires `--force` (or `--yes`); a missing group is not-found (exit 2). Under the exclusive lock. (#586) |
-| `stream ls` / `stream info <name>` | OFFLINE read-only | Unix only in v1 | List every stream's durable range, record count, and recovery loss bit / one stream's (the default stream is the root log). A missing named stream is not-found (exit 2). No lock. (#586) |
-| `stream create <name>` | OFFLINE MUTATING | Unix only in v1 | Declare a named stream's durable log (idempotent). Under the exclusive lock. (#586) |
-| `stream bind <subject> <stream>` | OFFLINE MUTATING (declares the target) | Unix only in v1 | Declare the binding's target stream offline; the subject→stream ROUTE itself is applied at broker runtime over the wire (`BindSubject`, admin scope) and is NOT persisted in the data directory. (#586) |
-| `stream purge <name>` | OFFLINE MUTATING | Unix only in v1 | DROP a named stream's records. The next one gets the offset that it would have got anyway, so the positions of consumers stay right. Dead letters stay. DESTRUCTIVE: requires `--force`; a missing stream is not-found (exit 2). Not for the default stream, nor with `--storage-mode shared-wal`, where all streams share one log. Under the exclusive lock. (#586) |
-| `stream rm <name>` | OFFLINE MUTATING | Unix only in v1 | REMOVE a named stream with its records, its dead letters, and the positions of its groups. This also works if the stream is so damaged that the broker cannot open it. Subjects stay bound to it, so a message with such a subject creates the stream again. The rest is as with `stream purge`. (#586) |
+| `group ls` / `group info <name>` | OFFLINE read-only (reads `--data-dir`) | Unix only in v1 | List the work-groups of every stream with their committed offset, their lag, and whether the offset is in range / those of one name. No lock. (#586) |
+| `group reset <name> --to <…>` | OFFLINE MUTATING | Unix only in v1 | Move a work-group to an offset, or to the beginning or end of the stream. Under the exclusive lock. (#586) |
+| `group purge <name>` / `group rm <name>` | OFFLINE MUTATING | Unix only in v1 | DROP a work-group: its position and its delivery counts. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#586) |
+| `stream ls` / `stream info <name>` | OFFLINE read-only | Unix only in v1 | List which messages every stream has, or each of its partitions or levels / those of one stream. No lock. (#586) |
+| `stream create <name>` | OFFLINE MUTATING | Unix only in v1 | Create a stream (idempotent). Under the exclusive lock. (#586) |
+| `stream bind <subject> <stream>` | OFFLINE MUTATING (creates the stream) | Unix only in v1 | Make sure that there is the stream to which a subject is to be bound. A client binds it while the broker runs. Under the exclusive lock. (#586) |
+| `stream purge <name>` | OFFLINE MUTATING | Unix only in v1 | DROP the messages of a stream. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#586) |
+| `stream rm <name>` | OFFLINE MUTATING | Unix only in v1 | REMOVE a stream with its messages, its dead letters, and the positions of its groups. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#586) |
 | `dlq ls` | OFFLINE read-only | Unix only in v1 | Count the dead letters of every stream, by group, and say how many were not put back yet. No lock. (#595) |
 | `dlq peek` | OFFLINE read-only | Unix only in v1 | Show the dead letters of a stream, one per line, as `dump --dlq` does. No lock. (#595) |
 | `dlq redrive` | OFFLINE MUTATING | Unix only in v1 | Put the dead letters of a stream back into it. Can be repeated: another run only takes those that are new. Under the exclusive lock. (#595) |
@@ -802,45 +802,143 @@ redrive), so a crash mid-operation leaves a recoverable data directory, never a 
 
 ### `admin consumer-reset`
 
-Rewrites a work-group's durable cursor checkpoint to a chosen offset, so the broker resumes the
-group from there on its next start (re-reading or skipping records as the operator intends).
-
-| Flag | Type | Default | Values | Meaning |
-|------|------|---------|--------|---------|
-| `--data-dir <dir>` | path | required | path | The stopped broker's data directory. |
-| `--group <name>` | string | required | any name (`""` = the default group) | The work-group whose cursor is rewritten. Required even for the default group, so a reset is never applied to the wrong cursor by omission. |
-| `--to <target>` | string | required | a `u64` offset, or `earliest` / `latest` | The committed offset to rewrite to. `earliest` is the oldest retained offset; `latest` is the durable head. |
-| `--json` | flag | off (human text) | n/a | Emit the versioned `ironbus.cli.admin-consumer-reset.v1` result object. |
-
-The target is clamped to the durable range `[earliest_retained, head]`: `earliest`/`latest` resolve
-to the range ends; an explicit `--to <offset>` OUTSIDE the range is REJECTED with exit `1` (rather
-than silently snapped), so an operator who names an offset that does not exist sees the mistake. The
-rewritten cursor is the `AckCursor::resume(target)` snapshot (the committed watermark, no
-acked-ahead set) written through the same crash-safe dual-slot CRC checkpoint the broker writes, to
-`cursor.ckpt` (the default group) or `cursor-<hex(name)>.ckpt` (a named group). The group's delivery
-counts (`attempts.ckpt` or `attempts-<hex(name)>.ckpt`) are removed, so a message that it gets again
-counts as new and is not dead-lettered early.
-
-Exit codes: `0` success, `1` usage (bad flag, missing `--data-dir`/`--group`/`--to`, or an
-out-of-range explicit offset), `2` data dir not found, `4` structurally corrupt/blocked, `5` a
-broker holds the lock, `70` IO fault.
-
-Human form:
-
-```
-admin consumer-reset: group "orders" cursor 12 -> 4 (durable range [0, 10])
-```
-
-`--json` form (the single versioned result object, `ironbus.cli.admin-consumer-reset.v1`):
-
-```json
-{"schema":"ironbus.cli.admin-consumer-reset.v1","data_dir":"<dir>","group":"<name>","committed":<n>,"previous_committed":<n|null>,"earliest_retained":<e>,"head":<h>,"ok":true,"exit_code":0}
-```
+Another name for [`group reset`](#group-offline-unix-only-in-v1). The group is not a positional argument here,
+but follows `--group`, which is required. The default group is `--group ""`, so a reset never moves the wrong
+group because its name was forgotten.
 
 ### `admin dlq-redrive`
 
 Another name for [`dlq redrive`](#dlq-offline-unix-only-in-v1), with the same flags. Only the first
 word of what it prints is different.
+
+## `group` (offline; Unix only in v1)
+
+The work-groups in the data directory of a STOPPED broker (#586). A group has a position in each stream that it
+reads. In a stream with partitions or priority levels, it has one in each of them.
+
+- `group ls` lists the groups of all streams, or of one: how far they have confirmed, how many messages are left
+  (the lag), and whether that offset is still in the stream.
+- `group info <name>` does the same for one group in one stream.
+- `group reset <name> --to <target>` moves a group, so that it gets messages again or leaves some out.
+  `admin consumer-reset --group <name>` does the same.
+- `group purge <name>` and `group rm <name>` delete the position of a group and its delivery counts. Retention
+  no longer keeps messages for it, and if somebody uses it again, it starts with the oldest message.
+
+`ls` and `info` only read, and take no lock. The others take the exclusive lock on the data directory, so a
+running broker blocks them (exit `5`).
+
+| Flag | Type | Default | For | Meaning |
+|------|------|---------|-----|---------|
+| `--data-dir <dir>` | path | required | all | The data directory. |
+| `--stream <name>` | string | `ls`: all streams. Otherwise `""`, the default stream | all | The stream that the group reads. |
+| `--partition <n>` | u32 | all of them | all | Only the position in one partition, or in one level of a priority stream. `ls` needs `--stream` with it. |
+| `--to <target>` | string | required | `reset` | A `u64` offset, `earliest` (the oldest message that is left), or `latest` (the end, so that only new messages come). |
+| `--force`, `--yes` | flag | off | `purge`, `rm` | Really delete it. |
+| `--json` | flag | off (human text) | all | One JSON object instead of text. |
+
+What to know before a **reset**:
+
+- An offset outside the stream is refused (exit `1`) instead of taking the nearest one, so whoever mistypes it
+  sees the mistake. If the stream has several partitions or levels, one has to be picked for an offset, because
+  each has its own. `earliest` and `latest` work for all of them at once. If one of them cannot be read, none
+  is changed.
+- The group does not need to exist. It then has a position from now on, and retention keeps messages for it.
+- The position is written as the broker does it, so a crash in between leaves the old one or the new one. It goes
+  to `cursor.ckpt` for the default group and to `cursor-<hex(name)>.ckpt` for any other, in the directory of the
+  stream. The delivery counts of the group are removed, so a message that it gets again counts as new and does
+  not become a dead letter early.
+
+Exit codes: `0` success; `1` usage, and `purge` or `rm` without `--force`; `2` no such data directory, stream,
+partition or group; `3` `ls` or `info` has found a saved position that is damaged, so the group will get all
+messages again unless `reset` sets one; `4` the messages of a stream are too damaged to be read, so nobody knows
+how far behind its groups are, and `reset` changes nothing; `5` a broker holds the lock; `70` IO fault. If `ls`
+or `info` ends with `3` or `4`, it has still told about all the others.
+
+Human form. A line that names no stream is about the default stream:
+
+```
+group "workers" committed=12 lag=3 (in-range)
+stream="orders" group "workers" committed=7 lag=0 (in-range)
+stream="jobs" partition=1 group "workers" committed=2 lag=5 (in-range)
+
+group reset: stream="orders" group "workers" cursor 7 -> 4 (durable range [0, 7])
+
+group rm: removed the position of group "workers" in the stream "orders"
+```
+
+`--json` forms. `partition` is `null` for a stream without partitions or levels, and in the last one also if all
+of them were meant. The object of `group info` has the same members as that of `group ls`, and that of `group
+purge` the same as that of `group rm`:
+
+```json
+{"schema":"ironbus.cli.group-ls.v2","groups":[{"stream":"<name>","partition":<p|null>,"group":"<name>","committed":<n>,"lag":<n>,"in_range":<bool>}],"unreadable":[{"stream":"<name>","partition":<p|null>,"group":"<name>","damaged":<bool>}],"unreadable_logs":[{"stream":"<name>","partition":<p|null>,"unreadable":"<why>"}],"ok":<bool>,"exit_code":<code>}
+{"schema":"ironbus.cli.admin-consumer-reset.v2","data_dir":"<dir>","group":"<name>","logs":[{"stream":"<name>","partition":<p|null>,"committed":<n>,"previous_committed":<n|null>,"earliest_retained":<e>,"head":<h>}],"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.group-rm.v1","stream":"<name>","partition":<p|null>,"group":"<name>","removed":true,"ok":true,"exit_code":0}
+```
+
+## `stream` (offline; Unix only in v1)
+
+The streams in the data directory of a STOPPED broker (#586).
+
+- `stream ls` lists all streams, and `stream info <name>` shows one: the offsets of its messages, how many there
+  are, and whether some were lost. A stream with partitions or priority levels has a line for each of them. The
+  default stream is `(default)`, and its name is `""`.
+- `stream create <name>` creates a stream without partitions, so that a client can use it as soon as the broker
+  runs. If there is one with that name, also with partitions or levels, nothing changes.
+- `stream bind <subject> <stream>` only makes sure that there is a stream to which the subject can be bound. A
+  client with the scope `admin` binds it while the broker runs (`BindSubject`), and the broker keeps that from
+  then on.
+- `stream purge <name>` deletes the messages of a stream. The next message gets the offset that it would have got
+  anyway, so the positions of its groups stay right. Dead letters stay, too.
+- `stream rm <name>` removes a stream with its messages, its dead letters, and the positions of its groups. That
+  also works if the stream is so damaged that the broker cannot open it. Subjects stay bound to it, so a message
+  with such a subject creates the stream again.
+
+`ls` and `info` only read, and take no lock. The others take the exclusive lock on the data directory, so a
+running broker blocks them (exit `5`).
+
+| Flag | Type | Default | For | Meaning |
+|------|------|---------|-----|---------|
+| `--data-dir <dir>` | path | required | all | The data directory. |
+| `--partition <n>` | u32 | all of them | `info`, `purge` | Only one partition, or one level of a priority stream. |
+| `--force`, `--yes` | flag | off | `purge`, `rm` | Really delete it. Without the flag, the command says how many messages that would be, and exits `1`. |
+| `--json` | flag | off (human text) | all | One JSON object instead of text. |
+
+With `serve --storage-mode shared-wal`, all named streams share one log. `ls` and `info` read all of it to find
+the messages of each stream. `purge` and `rm` are refused there (exit `1`), as they are for the default stream.
+
+Exit codes: `0` success; `1` usage, and `purge` or `rm` without `--force`; `2` no such data directory, stream or
+partition; `4` the messages of a stream are too damaged to be read (`ls` and `info` still list the others, and
+`purge` stops there, so what comes before is deleted); `5` a broker holds the lock; `70` IO fault. Damaged
+messages between others are no error: the line then ends with `LOSS`, and `scrub` tells more.
+
+Human form:
+
+```
+stream (default) records=15 range=[0, 15)
+stream "orders" records=3 range=[4, 7)
+stream "jobs" level=0 records=1 range=[0, 1)
+stream "jobs" level=1 records=7 range=[0, 7) LOSS
+
+stream purge: dropped 7 record(s) from the stream "jobs", partition 1 (1 segment file(s) removed)
+
+stream rm: removed the stream "jobs" with 1 record(s) (2 segment file(s) removed)
+```
+
+`--json` forms. `partition` is `null` for a stream without partitions or levels, and for `stream purge` also if
+all of them were meant. `kind` is `stream`, `partition` or `level`. The object of `stream info` has the same
+members as that of `stream ls`, and that of `stream purge` the same as that of `stream rm`:
+
+```json
+{"schema":"ironbus.cli.stream-ls.v2","logs":[{"stream":"<name>","partition":<p|null>,"kind":"<kind>","earliest_retained":<e>,"durable_head":<h>,"records":<n>,"has_loss":<bool>}],"ok":<bool>,"exit_code":<code>}
+{"schema":"ironbus.cli.stream-create.v1","stream":"<name>","created":<bool>,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.stream-bind.v1","subject":"<subject>","stream":"<name>","target_declared":<bool>,"route_persisted":false,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.stream-rm.v1","stream":"<name>","partition":null,"records_dropped":<n>,"segments_removed":<s>,"ok":true,"exit_code":0}
+```
+
+If the messages of a log cannot be read, its entry in `logs` is
+`{"stream":"<name>","partition":<p|null>,"kind":"<kind>","unreadable":"<why>"}`. If `stream rm` has removed
+such a stream, its object also has `unreadable`, and `records_dropped` is `0`.
 
 ## `dlq` (offline; Unix only in v1)
 

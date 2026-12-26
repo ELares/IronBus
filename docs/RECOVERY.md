@@ -792,8 +792,10 @@ every byte.
   group that has unsubscribed. Such a group is told so when it comes back. A cursor is damaged if neither of its two slots can be read, or if
   this version does not understand what is in them (#1206): the group's position is lost, and
   the broker gives it all messages again, unless `ironbus admin consumer-reset` sets a
-  position first, which it can for the default stream. One damaged slot alone is no finding,
-  because the other one counts. A log in a subdirectory that has compacted segments cannot be
+  position first. One damaged slot alone is no finding, because the other one counts. With
+  `--storage-mode shared-wal`, the cursors of all named streams are compared with the messages
+  that each of them has in the shared log. If that log is too damaged to be read, they cannot
+  be compared. A log in a subdirectory that has compacted segments cannot be
   read yet; the report says so. After a power loss with a relaxed durability level, a cursor
   can be beyond the end of its log; the next start of the broker corrects that. It **MUTATES
   NOTHING**: a torn tail or corruption is

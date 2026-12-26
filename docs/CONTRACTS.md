@@ -399,8 +399,9 @@ committed cursor. It is the committed watermark plus a run-length acked-ahead se
 this is read as the legacy committed-only format (its leading 8 LE bytes the committed
 offset). The default work-group's checkpoint file is `cursor.ckpt`; a named group's is
 `cursor-<hex(name)>.ckpt`, where the group name is lowercase-hex-encoded so a path-unsafe
-name is a safe, reversible filename. The OFFLINE `admin consumer-reset` verb (#299) rewrites
-this exact file: it writes the `AckCursor::resume(target)` snapshot (committed watermark, no
+name is a safe, reversible filename. The OFFLINE `group reset` verb (#299, #586; also
+`admin consumer-reset`) rewrites this exact file, or for another stream the one in that
+stream's directory: it writes the `AckCursor::resume(target)` snapshot (committed watermark, no
 ahead set) through the same dual-slot CRC checkpoint, so the broker's recovery reads it
 natively. It also removes the group's delivery counts, `attempts.ckpt` or
 `attempts-<hex(name)>.ckpt`. The canonical filename helpers are

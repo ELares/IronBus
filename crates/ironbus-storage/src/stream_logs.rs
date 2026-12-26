@@ -7,11 +7,17 @@
 //! named streams share one log (#597), only the messages are elsewhere.
 
 use crate::fs::Filesystem;
-use crate::layout::{PARTITIONED_STREAMS_SUBDIR, PRIORITY_STREAMS_SUBDIR, STREAMS_SUBDIR};
+use crate::layout::{
+    PARTITIONED_STREAMS_SUBDIR, PRIORITY_STREAMS_SUBDIR, SHARED_WAL_SUBDIR, STREAMS_SUBDIR,
+};
 use crate::naming::{
     parse_partition_subdir_name, parse_stream_subdir_name, partition_subdir_name,
     stream_subdir_name,
 };
+use crate::offline::OfflineReader;
+use crate::segment::StorageError;
+use crate::shared_wal::ranges_of_streams;
+use std::collections::BTreeMap;
 use std::io;
 
 /// A log that consumers read.
@@ -29,6 +35,49 @@ pub enum StreamLog {
 
 /// Makes the log of a partition or a priority level from the name of its stream and its number.
 type LogOfPart = fn(String, u32) -> StreamLog;
+
+/// Which messages a log has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogRange {
+    /// The offset of the oldest one, or of the next one if there is none.
+    pub earliest_retained: u64,
+    /// The offset that the next one gets.
+    pub durable_head: u64,
+    /// How many there are, without the damaged ones.
+    pub records: u64,
+    /// Whether some are damaged, or the log ends in something that is not a message. For a stream in a shared log, that
+    /// is about the shared log.
+    pub has_loss: bool,
+}
+
+/// A log with its messages, or why they cannot be read.
+pub type FoundLog = (StreamLog, Result<LogRange, StorageError>);
+
+impl LogRange {
+    /// Finds out which messages the log in `dir` has. Changes nothing.
+    ///
+    /// # Errors
+    /// As [`OfflineReader::open`].
+    pub fn read<F: Filesystem>(dir: F) -> Result<LogRange, StorageError> {
+        OfflineReader::open(dir).map(|reader| LogRange::from(&reader))
+    }
+}
+
+impl<F: Filesystem> From<&OfflineReader<F>> for LogRange {
+    fn from(reader: &OfflineReader<F>) -> LogRange {
+        let (earliest, head) = (
+            reader.earliest_retained().get(),
+            reader.durable_head().get(),
+        );
+        let damaged = reader.damaged_records();
+        LogRange {
+            earliest_retained: earliest,
+            durable_head: head,
+            records: head.saturating_sub(earliest).saturating_sub(damaged),
+            has_loss: damaged > 0 || !reader.loss_report().is_empty(),
+        }
+    }
+}
 
 impl StreamLog {
     /// All that there are, sorted. Creates nothing. Directories with other names are left out, as the broker does it.
@@ -55,6 +104,63 @@ impl StreamLog {
         }
         // They are sorted, because the directories are listed that way, and their names sort like those of the streams.
         Ok(logs)
+    }
+
+    /// The named streams that share one log, each with its messages. `None` if they do not. Creates nothing.
+    ///
+    /// The broker knows a stream by its messages, or by its directory if it has none.
+    ///
+    /// # Errors
+    /// An IO error, or if the broker would not open the shared log either.
+    pub fn in_shared_log<F: Filesystem>(
+        data: &F,
+    ) -> Result<Option<BTreeMap<StreamLog, LogRange>>, StorageError> {
+        if !data.subdir_exists(SHARED_WAL_SUBDIR)? {
+            return Ok(None);
+        }
+        let mut ranges = ranges_of_streams(data)?;
+        for (stream, _) in streams_in(data, STREAMS_SUBDIR)? {
+            ranges.entry(stream).or_default();
+        }
+        let ranges = ranges.into_iter();
+        let ranges = ranges.map(|(stream, range)| (StreamLog::Named(stream), range));
+        Ok(Some(ranges.collect()))
+    }
+
+    /// The logs of `stream`, or only the one with the number `part`, each with its messages. Without `stream`, all that
+    /// there are, in the order of [`StreamLog::all`]. Creates nothing.
+    ///
+    /// Unlike that, this also finds a stream that is only in a shared log.
+    ///
+    /// # Errors
+    /// An IO error from listing a directory, or as [`StreamLog::in_shared_log`]. An error in another log is in the place
+    /// of its messages.
+    pub fn with_ranges<F: Filesystem + Clone>(
+        data: &F,
+        stream: Option<&str>,
+        part: Option<u32>,
+    ) -> Result<Vec<FoundLog>, StorageError> {
+        let is_meant = |log: &StreamLog| {
+            stream.map_or(true, |stream| log.stream() == stream)
+                && (part.is_none() || log.part() == part)
+        };
+        // The default stream has a log of its own in any case.
+        let shared = match stream {
+            Some("") => None,
+            _ => StreamLog::in_shared_log(data)?,
+        };
+        let mut logs = StreamLog::all(data)?;
+        logs.retain(|log| shared.is_none() || !matches!(log, StreamLog::Named(_)));
+        let mut found = Vec::new();
+        for log in logs.into_iter().filter(is_meant) {
+            if let Some(dir) = log.dir(data)? {
+                found.push((log, LogRange::read(dir)));
+            }
+        }
+        let shared = shared.unwrap_or_default().into_iter();
+        let shared = shared.filter(|(log, _)| is_meant(log));
+        found.extend(shared.map(|(log, range)| (log, Ok(range))));
+        Ok(found)
     }
 
     /// The name of its stream. Empty for the default stream.
@@ -109,18 +215,40 @@ impl StreamLog {
     }
 
     /// Its directory, which is created if there is none.
+    pub(crate) fn dir_or_create<F: Filesystem + Clone>(&self, data: &F) -> io::Result<F> {
+        create_dir(data, &self.path())
+    }
+
+    /// Deletes its directory, which must be there and be empty, and also that of its stream if this was the last
+    /// partition or level.
+    pub(crate) fn remove_dir<F: Filesystem + Clone>(&self, data: &F) -> io::Result<()> {
+        let path = self.path();
+        let mut parents = path.split('/');
+        let (Some(kind), Some(stream)) = (parents.next(), parents.next()) else {
+            return Ok(());
+        };
+        let streams = data.subdir(kind)?;
+        if let Some(part) = parents.next() {
+            let parts = streams.subdir(stream)?;
+            parts.remove_subdir(part)?;
+            parts.sync_dir()?;
+            if !parts.list_subdirs()?.is_empty() {
+                return Ok(());
+            }
+        }
+        streams.remove_subdir(stream)?;
+        streams.sync_dir()
+    }
+
     #[cfg(test)]
     pub(crate) fn create_dir<F: Filesystem + Clone>(&self, data: &F) -> F {
-        create_dir(data, &self.path())
+        self.dir_or_create(data).unwrap()
     }
 }
 
-#[cfg(test)]
-fn create_dir<F: Filesystem + Clone>(data: &F, path: &str) -> F {
+fn create_dir<F: Filesystem + Clone>(data: &F, path: &str) -> io::Result<F> {
     let mut names = path.split('/').filter(|name| !name.is_empty());
-    names
-        .try_fold(data.clone(), |dir, name| dir.subdir(name))
-        .unwrap()
+    names.try_fold(data.clone(), |dir, name| dir.subdir(name))
 }
 
 /// The names of the streams with a directory in `parent`, and these directories.
@@ -142,6 +270,43 @@ fn streams_in<F: Filesystem>(data: &F, parent: &str) -> io::Result<Vec<(String, 
 mod tests {
     use super::*;
     use crate::fs::InMemoryFs;
+    use crate::io::RandomAccessFile;
+    use crate::log::{Append, Log, LogConfig};
+    use crate::naming::segment_file_name;
+    use crate::shared_wal::SharedWal;
+    use crate::streamset::StreamId;
+    use ironbus_core::clock::ManualClock;
+    use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SEGMENT_HEADER_LEN};
+    use ironbus_core::types::RecordFlags;
+
+    const RECORD: Append<'static> = Append {
+        timestamp_ms: 0,
+        flags: RecordFlags::EMPTY,
+        key: b"",
+        headers: b"",
+        payload: b"payload",
+    };
+
+    /// The range of a log that has had `records` messages from the start.
+    fn first(records: u64) -> LogRange {
+        LogRange {
+            earliest_retained: 0,
+            durable_head: records,
+            records,
+            has_loss: false,
+        }
+    }
+
+    /// What is found, without the errors.
+    fn found(
+        data: &InMemoryFs,
+        stream: Option<&str>,
+        part: Option<u32>,
+    ) -> Vec<(StreamLog, Option<LogRange>)> {
+        let found = StreamLog::with_ranges(data, stream, part).unwrap();
+        let found = found.into_iter().map(|(log, range)| (log, range.ok()));
+        found.collect()
+    }
 
     /// Every log is found, in the directory that the broker uses, and nothing is created by looking for it.
     #[test]
@@ -168,14 +333,16 @@ mod tests {
         ];
         let others = ["streams/x", "pstreams/6f7264657273/x", "other"];
         for path in paths.iter().chain(&others) {
-            create_dir(&data, path).create_new("file").unwrap();
+            let dir = create_dir(&data, path).unwrap();
+            dir.create_new("file").unwrap();
         }
         assert_eq!(StreamLog::all(&data).unwrap(), logs);
         for (log, path) in logs.iter().zip(paths) {
             assert_eq!(log.path(), path);
             let dir = log.dir(&data).unwrap().unwrap();
             dir.create_new("found").unwrap();
-            assert!(create_dir(&data, path).exists("found").unwrap(), "{path}");
+            let dir = create_dir(&data, path).unwrap();
+            assert!(dir.exists("found").unwrap(), "{path}");
         }
         let names: Vec<_> = logs.iter().map(|log| (log.stream(), log.part())).collect();
         let orders = [("orders", None), ("orders", Some(0)), ("orders", Some(11))];
@@ -193,5 +360,107 @@ mod tests {
             assert!(log.dir(&data).unwrap().is_none(), "{log:?}");
         }
         assert_eq!(StreamLog::all(&data).unwrap(), logs);
+    }
+
+    /// Every log tells which messages it has. One that cannot be read does not keep the others from telling.
+    #[test]
+    fn every_log_tells_its_messages() {
+        let data = InMemoryFs::new();
+        let orders = |part| StreamLog::Partition("orders".to_string(), part);
+        let logs = [
+            StreamLog::Default,
+            StreamLog::Named("jobs".to_string()),
+            orders(0),
+            orders(1),
+            StreamLog::Level("alarms".to_string(), 1),
+        ];
+        let mut expected = Vec::new();
+        for (records, log) in (1..).zip(&logs) {
+            let (dir, config) = (log.create_dir(&data), LogConfig::default());
+            let mut opened = Log::open(dir, ManualClock::new(), config).unwrap();
+            for _ in 0..records {
+                opened.append(&RECORD).unwrap();
+            }
+            opened.sync().unwrap();
+            expected.push((log.clone(), Some(first(records))));
+        }
+        assert_eq!(found(&data, None, None), expected);
+        assert_eq!(found(&data, Some(""), None), expected[..1]);
+        assert_eq!(found(&data, Some("orders"), None), expected[2..4]);
+        assert_eq!(found(&data, Some("orders"), Some(1)), expected[3..4]);
+        assert_eq!(found(&data, Some("alarms"), None), expected[4..]);
+        for (stream, part) in [("orders", 2), ("jobs", 0), ("", 0)] {
+            assert_eq!(found(&data, Some(stream), Some(part)), []);
+        }
+        assert_eq!(found(&data, Some("others"), None), []);
+
+        // The last of its five messages is cut off.
+        let dir = logs[4].create_dir(&data);
+        let message = RECORD_HEADER_LEN + RECORD.payload.len() + RECORD_TRAILER_LEN;
+        let end = SEGMENT_HEADER_LEN + 5 * message;
+        let segment = dir.open(&segment_file_name(0)).unwrap();
+        segment.set_len(end as u64 - 1).unwrap();
+        expected[4].1 = Some(LogRange {
+            has_loss: true,
+            ..first(4)
+        });
+        assert_eq!(found(&data, Some("alarms"), None), expected[4..]);
+
+        // The only segment has the name of another one now, so nobody knows what is missing.
+        let dir = orders(0).create_dir(&data);
+        let segment = dir.open(&segment_file_name(0)).unwrap().snapshot();
+        let renamed = dir.create_new(&segment_file_name(1)).unwrap();
+        renamed.write_all_at(&segment, 0).unwrap();
+        dir.remove(&segment_file_name(0)).unwrap();
+        expected[2].1 = None;
+        assert_eq!(found(&data, None, None), expected);
+        let mut logs = StreamLog::with_ranges(&data, Some("orders"), Some(0)).unwrap();
+        assert!(logs.remove(0).1.is_err_and(|error| error.is_damage()));
+    }
+
+    /// Without messages, a stream only has a directory. After a restore, one without groups and dead letters only has
+    /// messages, because a backup leaves out empty directories.
+    #[test]
+    fn the_streams_in_a_shared_log_are_found() {
+        let data = InMemoryFs::new();
+        assert!(StreamLog::in_shared_log(&data).unwrap().is_none());
+        let (clock, config) = (ManualClock::new(), LogConfig::default());
+        Log::open(data.clone(), clock.clone(), config).unwrap();
+        let (mut shared, _) = SharedWal::open(&data, clock, config).unwrap();
+        let named = |stream: &str| StreamLog::Named(stream.to_string());
+        for (stream, records) in [("jobs", 2), ("orders", 3)] {
+            let id = StreamId::named(stream).unwrap();
+            shared.declare(&id).unwrap();
+            for _ in 0..records {
+                shared.append_to(&id, &RECORD).unwrap();
+            }
+        }
+        shared.sync().unwrap();
+        for stream in ["idle", "orders"] {
+            let dir = named(stream).create_dir(&data);
+            dir.create_new("file").unwrap();
+        }
+        let expected = [
+            (StreamLog::Default, Some(first(0))),
+            (named("idle"), Some(first(0))),
+            (named("jobs"), Some(first(2))),
+            (named("orders"), Some(first(3))),
+        ];
+        assert_eq!(found(&data, None, None), expected);
+        for (log, range) in &expected {
+            let expected = [(log.clone(), *range)];
+            assert_eq!(found(&data, Some(log.stream()), None), expected);
+        }
+        assert_eq!(found(&data, Some("others"), None), []);
+        assert_eq!(found(&data, Some("orders"), Some(0)), []);
+        assert!(named("jobs").dir(&data).unwrap().is_none());
+
+        // The messages of the default stream are not in there.
+        let dir = data.subdir(SHARED_WAL_SUBDIR).unwrap();
+        let segment = dir.open(&segment_file_name(0)).unwrap();
+        segment.write_all_at(&[b'?'; 80], 0).unwrap();
+        let unreadable = StreamLog::with_ranges(&data, None, None);
+        assert!(unreadable.is_err_and(|error| error.is_damage()));
+        assert_eq!(found(&data, Some(""), None), expected[..1]);
     }
 }

@@ -16,7 +16,7 @@ for a structured-but-degraded result.
 > (`scrub`/`repair` [#92](https://github.com/ELares/IronBus/issues/92), `top`
 > [#93](https://github.com/ELares/IronBus/issues/93), the offline `admin consumer-reset`/
 > `admin dlq-redrive` [#299](https://github.com/ELares/IronBus/issues/299) with
-> `ironbus.cli.admin-consumer-reset.v1` / `ironbus.cli.admin-dlq-redrive.v1`, and the
+> `ironbus.cli.admin-consumer-reset.v2` / `ironbus.cli.admin-dlq-redrive.v1`, and the
 > `dict` subcommands, which exist only on an opt-in `--features zstd` build). The
 > GLOBAL mode flags (`--config`/`--offline`/`--online` as global, every-verb flags;
 > the shipped `--config` is a `serve` flag, #382) and the remaining verb
@@ -276,7 +276,7 @@ and a torn/corrupt tail) is its own schema, the promotion of [`CLI.md`](CLI.md)'
 reason), so the CLI loss object and the recovery loss report agree on every field name. Damaged
 records have `first_offset` and `last_offset` too, which the tail does not.
 
-#### `admin-consumer-reset` (offline MUTATING; the `admin consumer-reset` result, #299)
+#### `admin-consumer-reset` (offline MUTATING; the `group reset` and `admin consumer-reset` result, #299)
 
 The single result object of the OFFLINE consumer reset. The verb operates on a STOPPED
 broker's `--data-dir` under the exclusive data-dir lock, so it is never a wire surface and
@@ -284,24 +284,31 @@ needs no auth (the MUTATING WIRE form is deferred to the authed admin surface #3
 
 ```json
 {
-  "schema": "ironbus.cli.admin-consumer-reset.v1",
+  "schema": "ironbus.cli.admin-consumer-reset.v2",
   "data_dir": "<dir>",
   "group": "<name>",
-  "committed": 4,
-  "previous_committed": 12,
-  "earliest_retained": 0,
-  "head": 10,
+  "logs": [
+    {
+      "stream": "",
+      "partition": null,
+      "committed": 4,
+      "previous_committed": 12,
+      "earliest_retained": 0,
+      "head": 10
+    }
+  ],
   "ok": true,
   "exit_code": 0
 }
 ```
 
-`committed` is the resolved, range-clamped offset the cursor was rewritten to;
-`previous_committed` is the prior durable committed offset, or `null` if the group had no
-durable cursor before. `earliest_retained`/`head` are the durable range the target was
-clamped against. An explicit `--to <offset>` outside `[earliest_retained, head]` is REJECTED
-(exit `1`, the `ironbus.cli.result.v1` envelope, not this object); `earliest`/`latest`
-resolve to the range ends.
+`logs` has an entry for each position that was changed: one, or one for each partition or level of the stream
+(`partition` is `null` if it has none). `committed` is the offset that the group goes on from now.
+`previous_committed` is the one before, or `null` if the group had none. `earliest_retained`/`head` are the
+durable range of the stream. An explicit `--to <offset>` outside `[earliest_retained, head]` is REJECTED (exit
+`1`, the `ironbus.cli.result.v1` envelope, not this object); `earliest`/`latest` resolve to the range ends.
+(`ironbus.cli.admin-consumer-reset.v1` was about the default stream only, and had the members of the one entry
+itself.)
 
 #### `admin-dlq-redrive` (offline MUTATING; the `dlq redrive` and `admin dlq-redrive` result, #299)
 
@@ -342,36 +349,50 @@ under `--json` the flag is mandatory (no interactive prompt). A missing group/st
 verbs take the same exclusive data-dir lock as `admin consumer-reset` (exit 5 if a broker is running).
 
 ```json
-{"schema":"ironbus.cli.group-ls.v1","groups":[{"group":"<name>","committed":7,"lag":3,"in_range":true}],"count":1,"unreadable":[],"ok":true,"exit_code":0}
-{"schema":"ironbus.cli.group-info.v1","group":"<name>","committed":7,"lag":3,"in_range":true,"ok":true,"exit_code":0}
-{"schema":"ironbus.cli.group-rm.v1","group":"<name>","removed":true,"ok":true,"exit_code":0}
-{"schema":"ironbus.cli.stream-ls.v1","streams":[{"stream":"","earliest_retained":0,"durable_head":4,"records":4,"has_loss":false}],"count":1,"ok":true,"exit_code":0}
-{"schema":"ironbus.cli.stream-info.v1","stream":"<name>","earliest_retained":0,"durable_head":0,"records":0,"has_loss":false,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.group-ls.v2","groups":[{"stream":"<name>","partition":null,"group":"<name>","committed":7,"lag":3,"in_range":true}],"unreadable":[],"unreadable_logs":[],"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.group-info.v2","groups":[{"stream":"<name>","partition":null,"group":"<name>","committed":7,"lag":3,"in_range":true}],"unreadable":[],"unreadable_logs":[],"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.group-rm.v1","stream":"<name>","partition":null,"group":"<name>","removed":true,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.stream-ls.v2","logs":[{"stream":"","partition":null,"kind":"stream","earliest_retained":0,"durable_head":4,"records":4,"has_loss":false}],"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.stream-info.v2","logs":[{"stream":"<name>","partition":0,"kind":"partition","earliest_retained":0,"durable_head":0,"records":0,"has_loss":false}],"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.stream-create.v1","stream":"<name>","created":true,"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.stream-bind.v1","subject":"order.>","stream":"<name>","target_declared":true,"route_persisted":false,"ok":true,"exit_code":0}
-{"schema":"ironbus.cli.stream-rm.v1","stream":"<name>","records_dropped":5,"segments_removed":1,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.stream-rm.v1","stream":"<name>","partition":null,"records_dropped":5,"segments_removed":1,"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.dlq-ls.v2","records":4,"damaged_records":0,"logs":[{"stream":"<name>","partition":null,"exchange":"dlq","records":4,"not_redriven":1,"by_group":[{"group":"<name>","records":4}],"damaged_records":0}],"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.dlq-purge.v1","stream":"<name>","partition":null,"exchange":"dlq","records_dropped":4,"not_redriven":1,"segments_removed":1,"ok":true,"exit_code":0}
 ```
 
-`unreadable` lists the groups whose saved position cannot be read, as `{"group":"<name>","damaged":true}`.
-If one is `damaged`, its position is lost, and `group ls` returns exit 3. `false` means that a crash
-has torn the very first write, so there was no position to lose. `group info` of a damaged group
-is exit 3 too, with the message on stderr.
+A group has a position in each stream that it reads, and in each partition or priority level of such a stream.
+`groups` has an entry for each of them, and `stream` and `partition` say which one it is: `""` is the default
+stream, and `partition` is `null` for a stream without partitions or levels. In `group-rm` and `stream-purge`,
+`null` also stands for all of them.
 
-`logs` has an entry for each place with dead letters: one for each target of a dead-letter exchange in each
+`unreadable` lists the groups whose saved position cannot be read, as
+`{"stream":"<name>","partition":null,"group":"<name>","damaged":true}`. If one is `damaged`, its position is
+lost, and `group ls` and `group info` return exit 3. `false` means that a crash has torn the very first write,
+so there was no position to lose. `unreadable_logs` lists where the messages are too damaged to be read, so
+that nobody knows how far behind the groups there are, as
+`{"stream":"<name>","partition":null,"unreadable":"<why>"}`. That is exit 4, also if positions are lost.
+
+In `stream-ls` and `stream-info`, `logs` has an entry for each stream, or for each partition or level of a
+stream that has some. `kind` is `stream`, `partition` or `level`. If the messages cannot be read, the entry has
+only `stream`, `partition`, `kind`, and `unreadable`, a text that says why, and the exit code is 4.
+(`ironbus.cli.stream-ls.v1` had `streams` and `count` instead and left streams with partitions or levels out,
+`ironbus.cli.group-ls.v1` was about the default stream only, and the `info` objects had the members of the one
+entry themselves.)
+
+In `dlq-ls`, `logs` has an entry for each place with dead letters: one for each target of a dead-letter exchange in each
 stream, partition or priority level. `partition` is `null` for a stream without partitions or levels. If the
 dead letters in one place cannot be read, its entry has only `stream`, `partition`, `exchange`, and
 `unreadable`, a text that says why, and `dlq ls` returns exit 4. (`ironbus.cli.dlq-ls.v1` was about the
 default stream only, and had its `by_group` instead of `logs`.)
 
-`group reset` reuses `ironbus.cli.admin-consumer-reset.v1`; `dlq peek` reuses the `dump --dlq`
+`group reset` reuses `ironbus.cli.admin-consumer-reset.v2`; `dlq peek` reuses the `dump --dlq`
 record stream; `dlq redrive` reuses `ironbus.cli.admin-dlq-redrive.v1`. The `group-purge` and
 `stream-purge` objects have the same fields as those of `-rm`. If `stream rm` removes a stream whose
 log cannot be read, its object also has `unreadable`, a text that says why, and `records_dropped` is `0`.
-`stream bind`'s `route_persisted` is always `false`: the subject→stream route is applied at broker
-runtime over the wire (`BindSubject`, admin scope) and is not stored in the data directory, so the
-verb only declares the target stream's log (`target_declared`).
+`stream bind`'s `route_persisted` is always `false`: this verb only makes sure that the target stream
+exists (`target_declared` says whether it was created). A client binds the subject over the wire while
+the broker runs (`BindSubject`, admin scope), and the broker saves that.
 
 #### The error/result object (every command; emitted on a non-zero exit)
 

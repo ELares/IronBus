@@ -2,21 +2,20 @@
 //! The commands for the dead letters in the data directory of a stopped broker (#63, #299, #595): `dlq ls`, `peek`,
 //! `redrive` and `purge`. `dump --dlq` is the same as `dlq peek`, and `admin dlq-redrive` the same as `dlq redrive`.
 
+use crate::selection::{Flags, Selection};
+use crate::CliError;
 #[cfg(unix)]
 use crate::{
-    escape_json, lock_stopped_broker, map_offline_err, write_loss, Missing, StdFs, SystemClock,
+    escape_json, lock_stopped_broker, map_offline_err,
+    selection::{map_log_err, members_of, name_of, name_of_group, open_data_dir, prefix_of},
+    write_loss, Missing, StdFs, SystemClock,
 };
-use crate::{take_number, take_value, CliError};
-use ironbus_storage::dlq::DeadLetterExchange;
-use ironbus_storage::naming::is_valid_stream_name;
 #[cfg(unix)]
 use ironbus_storage::{
     dead_letter_tools::{
         DeadLetterPlace, DeadLetterPurge, MessageTime, RedriveError, RedriveOutcome,
     },
     dlq::{DlqEntry, DLQ_SUBDIR},
-    fs::Filesystem as _,
-    layout::SHARED_WAL_SUBDIR,
     log::LogConfig,
     segment::StorageError,
     stream_logs::StreamLog,
@@ -39,29 +38,8 @@ const ADMIN_DLQ_REDRIVE_SCHEMA_VERSION: u32 = 1;
 #[cfg(unix)]
 const DLQ_PURGE_SCHEMA_VERSION: u32 = 1;
 
-/// Which dead letters a command is about.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) struct Selection {
-    /// The stream that they come from. Empty for the default stream.
-    stream: String,
-    /// The partition, or the level of a priority stream. `None` for all of them.
-    partition: Option<u32>,
-    /// The target of a dead-letter exchange. `None` for the directory that is used without one.
-    exchange: Option<String>,
-}
-
-/// What follows the name of a command.
-#[derive(Debug, Default)]
-#[cfg_attr(not(unix), allow(dead_code))]
-struct Flags {
-    data_dir: String,
-    json: bool,
-    selection: Selection,
-    limit: Option<u64>,
-    keeps_timestamps: bool,
-    is_forced: bool,
-}
+/// The flags that say which dead letters are meant.
+const SELECTION: [&str; 3] = ["--stream", "--partition", "--exchange"];
 
 /// Runs `dlq`.
 ///
@@ -71,23 +49,22 @@ pub(crate) fn run_dlq(args: &[String], out: &mut impl Write) -> Result<(), CliEr
     let (sub, rest) = args.split_first().ok_or_else(|| {
         CliError::Usage("dlq needs a subcommand (ls|peek|redrive|purge)".to_string())
     })?;
+    let parse = |more: &[&str]| Flags::parse(&format!("dlq {sub}"), rest, 0, more);
     match sub.as_str() {
-        "ls" => ls(&Flags::parse("dlq ls", rest, &[])?, out),
+        "ls" => ls(&parse(&[])?, out),
         "peek" => {
-            let flags = Flags::parse("dlq peek", rest, &["--stream", "--limit"])?;
+            let flags = parse(&[&SELECTION[..], &["--limit"]].concat())?;
             let Flags {
+                data_dir,
                 selection,
                 limit,
                 json,
                 ..
             } = &flags;
-            peek(Path::new(&flags.data_dir), selection, *limit, *json, out)
+            peek(data_dir, selection, *limit, *json, out)
         }
         "redrive" => run_redrive("dlq redrive", rest, out),
-        "purge" => purge(
-            &Flags::parse("dlq purge", rest, &["--stream", "--force"])?,
-            out,
-        ),
+        "purge" => purge(&parse(&[&SELECTION[..], &["--force"]].concat())?, out),
         other => Err(CliError::Usage(format!(
             "unknown dlq subcommand `{other}` (expected ls|peek|redrive|purge)"
         ))),
@@ -105,85 +82,8 @@ pub(crate) fn run_redrive(
     args: &[String],
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let flags = Flags::parse(verb, args, &["--stream", "--keep-timestamps"])?;
-    redrive(verb, &flags, out)
-}
-
-impl Selection {
-    /// Takes the flag at `args[*i]` with its value if it says which dead letters are meant. Returns whether it does.
-    ///
-    /// # Errors
-    /// [`CliError::Usage`] if the value is missing or wrong.
-    pub(crate) fn take(&mut self, args: &[String], i: &mut usize) -> Result<bool, CliError> {
-        match args[*i].as_str() {
-            "--stream" => {
-                let name = take_value("--stream", args, i)?;
-                if !name.is_empty() && !is_valid_stream_name(&name) {
-                    return Err(CliError::Usage(format!(
-                        "`--stream` needs a stream name (1 to 128 graphic-ASCII bytes, or \"\" for the default \
-                         stream), got {name:?}"
-                    )));
-                }
-                self.stream = name;
-            }
-            "--partition" => self.partition = Some(take_number("--partition", args, i)?),
-            "--exchange" => {
-                let name = take_value("--exchange", args, i)?;
-                if !DeadLetterExchange::can_be_target(&name) {
-                    return Err(CliError::Usage(format!(
-                        "`--exchange` needs the name of a dead-letter target, got `{name}`"
-                    )));
-                }
-                self.exchange = Some(name);
-            }
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-}
-
-impl Flags {
-    /// `more` has the flags that `verb` takes besides `--data-dir` and `--json`. `--stream` stands for all those of a
-    /// [`Selection`].
-    fn parse(verb: &str, args: &[String], more: &[&str]) -> Result<Flags, CliError> {
-        let mut flags = Flags::default();
-        let mut data_dir = None;
-        let mut i = 0;
-        while i < args.len() {
-            if more.contains(&"--stream") && flags.selection.take(args, &mut i)? {
-                continue;
-            }
-            match args[i].as_str() {
-                "--data-dir" => data_dir = Some(take_value("--data-dir", args, &mut i)?),
-                "--limit" if more.contains(&"--limit") => {
-                    flags.limit = Some(take_number("--limit", args, &mut i)?);
-                }
-                "--json" => {
-                    flags.json = true;
-                    i += 1;
-                }
-                "--keep-timestamps" if more.contains(&"--keep-timestamps") => {
-                    flags.keeps_timestamps = true;
-                    i += 1;
-                }
-                "--force" | "--yes" if more.contains(&"--force") => {
-                    flags.is_forced = true;
-                    i += 1;
-                }
-                flag if flag.starts_with("--") => {
-                    return Err(CliError::Usage(format!("unknown flag `{flag}` for {verb}")));
-                }
-                other => {
-                    return Err(CliError::Usage(format!(
-                        "{verb} takes no positional arguments, got `{other}`"
-                    )));
-                }
-            }
-        }
-        flags.data_dir = data_dir
-            .ok_or_else(|| CliError::Usage(format!("{verb} requires `--data-dir <dir>`")))?;
-        Ok(flags)
-    }
+    let more = [&SELECTION[..], &["--keep-timestamps"]].concat();
+    redrive(verb, &Flags::parse(verb, args, 0, &more)?, out)
 }
 
 /// What is said about the dead letters in one place, for people and for programs.
@@ -197,33 +97,24 @@ struct Names {
 
 #[cfg(unix)]
 impl Names {
-    fn of(stream: &str, part: Option<u32>, is_level: bool, target: &str) -> Names {
+    /// `log` is what the log of the stream is called.
+    fn of(log: String, stream: &str, part: Option<u32>, target: &str) -> Names {
         let members = format!(
-            "\"stream\":\"{}\",\"partition\":{},\"exchange\":\"{}\",",
-            escape_json(stream),
-            part.map_or("null".to_string(), |part| part.to_string()),
-            escape_json(target),
+            "{}\"exchange\":\"{}\",",
+            members_of(stream, part),
+            escape_json(target)
         );
-        let stream = if stream.is_empty() {
-            "default stream".to_string()
+        let text = if target == DLQ_SUBDIR {
+            log
         } else {
-            format!("stream {stream:?}")
+            format!("{log}, exchange {target:?}")
         };
-        let kind = if is_level { "level" } else { "partition" };
-        let part = part.map_or(String::new(), |part| format!(", {kind} {part}"));
-        let target = if target == DLQ_SUBDIR {
-            String::new()
-        } else {
-            format!(", exchange {target:?}")
-        };
-        let text = format!("{stream}{part}{target}");
         Names { text, members }
     }
 
     fn of_place(place: &DeadLetterPlace) -> Names {
         let log = place.log();
-        let is_level = matches!(log, StreamLog::Level(..));
-        Names::of(log.stream(), log.part(), is_level, place.target())
+        Names::of(name_of(log), log.stream(), log.part(), place.target())
     }
 }
 
@@ -234,7 +125,7 @@ impl Selection {
     }
 
     fn names(&self) -> Names {
-        Names::of(&self.stream, self.partition, false, self.target())
+        Names::of(self.name(), self.stream(), self.partition, self.target())
     }
 
     /// The places that are meant, whether there are dead letters in them or not.
@@ -242,37 +133,10 @@ impl Selection {
     /// # Errors
     /// [`CliError::NotFound`] if there is no such data directory, stream or partition.
     fn places(&self, data_dir: &Path) -> Result<Vec<DeadLetterPlace>, CliError> {
-        let data = open_data_dir(data_dir)?;
-        let logs = StreamLog::all(&data)?;
-        let is_meant = |log: &StreamLog| {
-            log.stream() == self.stream
-                && (self.partition.is_none() || log.part() == self.partition)
-        };
-        let logs = logs.into_iter().filter(is_meant);
+        let logs = self.dirs(data_dir)?.into_iter();
         let places = logs.filter_map(|log| DeadLetterPlace::new(log, self.target()));
-        let places: Vec<_> = places.collect();
-        // If all streams share one log, a stream without dead letters can have no directory.
-        if places.is_empty() && !data.subdir_exists(SHARED_WAL_SUBDIR)? {
-            let names = Names::of(&self.stream, self.partition, false, DLQ_SUBDIR);
-            return Err(CliError::NotFound(format!(
-                "there is no {} in {}",
-                names.text,
-                data_dir.display()
-            )));
-        }
-        Ok(places)
+        Ok(places.collect())
     }
-}
-
-#[cfg(unix)]
-fn open_data_dir(data_dir: &Path) -> Result<StdFs, CliError> {
-    if data_dir.is_dir() {
-        return Ok(StdFs::new(data_dir.to_path_buf()));
-    }
-    Err(CliError::NotFound(format!(
-        "no data directory at {}",
-        data_dir.display()
-    )))
 }
 
 /// Says which dead letters an error is about.
@@ -291,12 +155,9 @@ fn map_err(data_dir: &Path, place: &DeadLetterPlace, error: &StorageError) -> Cl
 /// Says which dead letters or which stream an error is about.
 #[cfg(unix)]
 fn map_redrive_err(data_dir: &Path, place: &DeadLetterPlace, error: &RedriveError) -> CliError {
-    match (error, place.log().path()) {
-        (RedriveError::DeadLetters(error), _) => map_err(data_dir, place, error),
-        (RedriveError::Stream(error), stream) if stream.is_empty() => {
-            map_offline_err(data_dir, error)
-        }
-        (RedriveError::Stream(error), stream) => map_offline_err(&data_dir.join(stream), error),
+    match error {
+        RedriveError::DeadLetters(error) => map_err(data_dir, place, error),
+        RedriveError::Stream(error) => map_log_err(data_dir, place.log(), error),
     }
 }
 
@@ -336,7 +197,7 @@ impl Summary {
 /// If some of them are damaged or cannot be read, the others are still listed, and the exit code tells about it.
 #[cfg(unix)]
 fn ls(flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
-    let data_dir = Path::new(&flags.data_dir);
+    let data_dir = &*flags.data_dir;
     let data = open_data_dir(data_dir)?;
     let places = DeadLetterPlace::all(&data).map_err(|e| map_offline_err(data_dir, &e))?;
     let (mut result, mut damage) = (Ok(()), Ok(()));
@@ -391,10 +252,7 @@ fn ls(flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
             names.text, summary.records, summary.not_redriven
         )?;
         for (group, records) in &summary.by_group {
-            let group = match group.as_str() {
-                "" => "(default)".to_string(),
-                group => format!("{group:?}"),
-            };
+            let group = name_of_group(group);
             writeln!(out, "    group {group}: {records} record(s)")?;
         }
         let damaged = summary.missing.damaged_records();
@@ -458,19 +316,14 @@ pub(crate) fn peek(
                 continue;
             }
         };
-        // The lines for the default stream say nothing about it, as they always did.
-        let (log, mut names) = (place.log(), String::new());
-        if *log != StreamLog::Default {
-            names = match log.part() {
-                Some(part) if json => format!(
-                    "\"stream\":\"{}\",\"partition\":{part},",
-                    escape_json(log.stream())
-                ),
-                None if json => format!("\"stream\":\"{}\",", escape_json(log.stream())),
-                Some(part) => format!("stream={:?} partition={part} ", log.stream()),
-                None => format!("stream={:?} ", log.stream()),
-            };
-        }
+        let log = place.log();
+        let names = match log.part() {
+            _ if !json => prefix_of(log),
+            // The lines for the default stream say nothing about it, as they always did.
+            _ if *log == StreamLog::Default => String::new(),
+            None => format!("\"stream\":\"{}\",", escape_json(log.stream())),
+            part => members_of(log.stream(), part),
+        };
         for letter in letters.read() {
             if left == 0 {
                 break;
@@ -541,7 +394,7 @@ fn write_letter(
 /// ([`DeadLetterPlace::redrive`]).
 #[cfg(unix)]
 fn redrive(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
-    let (data_dir, selection) = (Path::new(&flags.data_dir), &flags.selection);
+    let (data_dir, selection) = (&*flags.data_dir, &flags.selection);
     let _lock = lock_stopped_broker(data_dir, "redrive the dead letters in")?;
     let time = if flags.keeps_timestamps {
         MessageTime::Original
@@ -572,7 +425,7 @@ fn redrive(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliErr
         writeln!(
             out,
             "{{\"schema\":\"ironbus.cli.admin-dlq-redrive.v{ADMIN_DLQ_REDRIVE_SCHEMA_VERSION}\",\"data_dir\":\"{}\",{}\"redriven\":{redriven},\"messages\":{messages},\"dlq_records\":{dlq_records},\"already_redriven\":{already_redriven},\"damaged_records\":{damaged_records},\"ok\":true,\"exit_code\":0}}",
-            escape_json(&flags.data_dir),
+            escape_json(&data_dir.display().to_string()),
             names.members,
         )?;
         return Ok(());
@@ -604,7 +457,7 @@ fn redrive(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliErr
 /// only says how many there are.
 #[cfg(unix)]
 fn purge(flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
-    let (data_dir, selection) = (Path::new(&flags.data_dir), &flags.selection);
+    let (data_dir, selection) = (&*flags.data_dir, &flags.selection);
     let names = selection.names();
     if !flags.is_forced {
         let data = open_data_dir(data_dir)?;
@@ -659,13 +512,8 @@ fn purge(flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
     Ok(())
 }
 
-/// All of this needs Unix in v1, because the storage on the disk does.
 #[cfg(not(unix))]
-fn unix_only(verb: &str) -> CliError {
-    CliError::Internal(format!(
-        "ironbus {verb} requires a Unix host in v1: on-disk storage is Unix-only"
-    ))
-}
+use crate::selection::unix_only;
 #[cfg(not(unix))]
 fn ls(_: &Flags, _: &mut impl Write) -> Result<(), CliError> {
     Err(unix_only("dlq ls"))
