@@ -1158,8 +1158,7 @@ seeds its carried attempt counts so a redelivered message resumes at its true at
 instead of resetting to 1. A NAMED stream now carries this the same way — its per-group attempt
 counts persist to `streams/<hex(stream)>/attempts-<hex(group)>.ckpt` and its poison messages
 dead-letter to its own `streams/<hex(stream)>/dlq/` sink (#681 DLQ follow-up), bringing named
-streams to full DLQ/`MaxDeliver` parity with the default stream. (Key-shared routing, the Tier-S
-streaming mode, and per-stream metric labels remain the flagged named-stream follow-ups.)
+streams to full DLQ/`MaxDeliver` parity with the default stream.
 
 ### LeaseToken (in-memory fencing token)
 
@@ -1186,7 +1185,8 @@ A tagged enum: `Message(Delivery)`, `Parked { offset, record }` (poison, dead-le
 `Truncated { earliest_retained, skipped }` (cursor fell below the oldest retained record),
 `Damaged { from, to, bytes }` (the next messages are damaged on disk and the group was moved past them),
 `Compacted` and `Filtered` (the group was moved past records that compaction removed, or that its filter
-does not let through), or `Idle` (nothing deliverable now). `Truncated` and `Damaged` are engine-internal
+does not let through), `Passed` (the group was moved past expired records, and more records follow, so the
+session polls again), or `Idle` (nothing deliverable now). `Truncated` and `Damaged` are engine-internal
 and consumer capability-agnostic: the SESSION maps them to the wire `Truncated` frame (tag 18) for a legacy consumer,
 or to the richer `GapMarker` frame (tag 21) for a consumer that negotiated gap-marker support (#346),
 so the choice of wire frame is a session concern, not an engine one.

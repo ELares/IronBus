@@ -5275,6 +5275,7 @@ mod tests {
                         Poll::Parked { .. } => {}
                         Poll::Truncated { .. } => panic!("unexpected truncation"),
                         Poll::Compacted { .. } => panic!("unexpected compaction"),
+                        Poll::Passed => panic!("unexpected expiry"),
                         Poll::Filtered { .. } => panic!("unexpected filtered"),
                         Poll::Damaged(_) => panic!("unexpected damage"),
                         Poll::Idle => break,
@@ -5331,6 +5332,7 @@ mod tests {
                         Poll::Parked { .. } => {}
                         Poll::Truncated { .. } => panic!("unexpected truncation"),
                         Poll::Compacted { .. } => panic!("unexpected compaction"),
+                        Poll::Passed => panic!("unexpected expiry"),
                         Poll::Filtered { .. } => panic!("unexpected filtered"),
                         Poll::Damaged(_) => panic!("unexpected damage"),
                         Poll::Idle => break,

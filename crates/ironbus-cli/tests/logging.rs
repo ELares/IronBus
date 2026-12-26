@@ -4,6 +4,8 @@
 
 mod broker;
 
+#[cfg(feature = "encryption")]
+use broker::refused;
 use broker::{message, Broker, PATIENCE};
 use ironbus_client::{Client, ClientError};
 use std::io::Write;
@@ -143,4 +145,28 @@ fn a_broker_whose_output_is_closed_keeps_running() {
         drop(client);
         broker.stop();
     }
+}
+
+/// With at-rest encryption, there are no dead letters. The broker says when it starts what becomes of the messages that
+/// would go there, and it refuses a setting that asks for more of them.
+#[cfg(feature = "encryption")]
+#[test]
+fn the_broker_says_that_there_are_no_encrypted_dead_letters() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, [7; 32]).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let key = key.to_str().unwrap();
+    let key = ["--encryption-key-file", key, "--encryption-key-id", "7"];
+    for (name, extra, expected) in [("encrypted", &key[..], 1), ("plain", &[], 0)] {
+        let broker = Broker::start(&dir.path().join(name), extra);
+        broker.connect().ping().unwrap();
+        let log = broker.stop();
+        let is_warning = |line: &&String| line.contains("there are no dead letters");
+        assert_eq!(log.iter().filter(is_warning).count(), expected, "{log:?}");
+    }
+    let with_targets = [&key[..], &["--dead-letter-exchange", "audit"]].concat();
+    let why = refused(&dir.path().join("refused"), &with_targets);
+    assert!(why.contains("would not be encrypted"), "{why}");
 }

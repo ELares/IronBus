@@ -3,9 +3,12 @@
 //! every kind of stream, also for those of a tenant.
 
 use super::*;
+use crate::engine::{AckResult, NackResult};
 use ironbus_core::backpressure::CreditAutotuner;
 use ironbus_core::partition::{partition_for_key, PartitionCount};
+use ironbus_core::ttl::{encode_ttl_headers, Ttl};
 use ironbus_proto::err::{decode_err_body, ServerErrorCode};
+use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::dlq::DeadLetterExchange;
 use ironbus_storage::fault::FaultFs;
 use ironbus_storage::limited::LimitedFs;
@@ -80,6 +83,10 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
 
     /// Publishes to this partition of a partitioned stream, and to level 1 of a priority stream.
     fn publish(&self, number: u8, partition: u32) {
+        self.publish_with(number, partition, b"");
+    }
+
+    fn publish_with(&self, number: u8, partition: u32, headers: &[u8]) {
         let partitions = PartitionCount::new(2).unwrap();
         let mut keys = (0..u32::MAX).map(u32::to_le_bytes);
         let key = keys.find(|key| partition_for_key(key, partitions).get() == partition);
@@ -87,7 +94,7 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
             timestamp_ms: 0,
             flags: RecordFlags::EMPTY,
             key: &key.unwrap(),
-            headers: b"",
+            headers,
             payload: &[number],
         };
         let mut e = self.e.engine_mut();
@@ -330,6 +337,224 @@ fn a_consumer_is_free_again_when_others_have_got_its_messages() {
             let next = slow.get_by(verb, 10);
             assert_eq!(next.len(), 2, "{kind}, {verb:?}");
             assert!(next[0].0 > first[1].0, "{kind}, {verb:?}");
+        }
+    }
+}
+
+/// A consumer gets a message with its first request, although there are many before it that nobody gets any more. An
+/// empty answer would mean that there is none.
+#[test]
+fn a_consumer_gets_a_message_behind_many_expired_ones() {
+    let headers = encode_ttl_headers(Ttl::from_millis(1), b"");
+    for kind in KINDS {
+        for verb in [FrameType::Flow, FrameType::Fetch] {
+            let broker = Broker::new(kind, 0);
+            for _ in 0..1_000 {
+                broker.publish_with(0, 1, &headers);
+            }
+            broker.publish(1, 1);
+            broker.clock.set_unix_millis(1);
+            let count = broker.consumer().get_by(verb, 1).len();
+            assert_eq!(count, 1, "{kind}, {verb:?}");
+        }
+    }
+}
+
+/// A clock on which every look at it takes a second.
+#[derive(Clone)]
+struct SlowClock(Arc<ManualClock>);
+
+impl Clock for SlowClock {
+    fn now_unix_millis(&self) -> u64 {
+        self.0.now_unix_millis()
+    }
+
+    fn now_monotonic_nanos(&self) -> u64 {
+        self.0.advance_monotonic_nanos(1_000_000_000);
+        self.0.now_monotonic_nanos()
+    }
+}
+
+/// A slow broker with 45 expired messages, and then a good one. Each poll looks at 10 messages. An empty answer can be
+/// held up for 20 seconds, to wait for new messages.
+fn slow_engine() -> Engine<InMemoryFs, SlowClock> {
+    let clock = SlowClock(Arc::new(ManualClock::new()));
+    let config = EngineConfig {
+        consume_longpoll_ms: 20_000,
+        ..test_config()
+    };
+    let mut e = Engine::open(InMemoryFs::new(), clock.clone(), config).unwrap();
+    let headers = encode_ttl_headers(Ttl::from_millis(1), b"");
+    let headers = std::iter::repeat(&headers[..]).take(45).chain([&b""[..]]);
+    for headers in headers {
+        let message = Append {
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers,
+            payload: b"",
+        };
+        e.produce(&message).unwrap();
+    }
+    clock.0.set_unix_millis(1);
+    e
+}
+
+/// Messages that nobody gets cannot hold up an answer for more than a second, unless the client gives more or less time.
+#[test]
+fn an_answer_does_not_take_too_long() {
+    let flow = frame(FrameType::Flow, &1u32.to_le_bytes());
+    let fetch = |expires_ms| fetch_frame(1, 0, expires_ms, false);
+    let requests = [
+        (flow, 20),
+        (fetch(0), 20),
+        (fetch(2_500), 10),
+        (fetch(100_000), 45),
+    ];
+    for (request, position) in requests {
+        let e = DirectEngine::new(slow_engine());
+        let mut session = Session::new();
+        let mut out = Vec::new();
+        let connect = frame(FrameType::Connect, b"");
+        session.process(&e, &connect, &mut out).unwrap();
+        for at in (position..45).step_by(position).chain([45]) {
+            out.clear();
+            session.process(&e, &request, &mut out).unwrap();
+            let count = delivered_tokens(&out).len();
+            assert_eq!(count, usize::from(at == 45), "{request:?}");
+            let committed = e.engine_mut().committed_offset_in("");
+            assert_eq!(committed.get(), at as u64, "{request:?}");
+        }
+    }
+}
+
+/// If an answer has taken long enough, the consumer gets the messages that have been found so far.
+#[test]
+fn an_answer_that_took_too_long_has_what_was_found() {
+    let flow = frame(FrameType::Flow, &5u32.to_le_bytes());
+    for request in [flow, fetch_frame(5, 0, 0, false)] {
+        for takes_batches in [false, true] {
+            let clock = SlowClock(Arc::new(ManualClock::new()));
+            let config = EngineConfig {
+                lease: LeaseConfig::from_millis(u64::MAX, u64::MAX),
+                ..test_config()
+            };
+            let mut e = Engine::open(InMemoryFs::new(), clock, config).unwrap();
+            for number in 0..6 {
+                let message = Append {
+                    timestamp_ms: 0,
+                    flags: RecordFlags::EMPTY,
+                    key: b"",
+                    headers: b"",
+                    payload: b"",
+                };
+                let subject = if number == 0 { "new" } else { "old" };
+                e.produce_with_subject(&message, subject.as_bytes())
+                    .unwrap();
+            }
+            // The unwanted messages are not next to each other, so each of them takes a poll.
+            let tokens = [(); 6].map(|()| match e.poll_now().unwrap() {
+                Poll::Message(delivery) => delivery.token,
+                other => panic!("{other:?}"),
+            });
+            for (number, token) in tokens.iter().enumerate() {
+                if [2, 4].contains(&number) {
+                    assert_eq!(e.ack(token), AckResult::Acked);
+                } else {
+                    assert_eq!(e.nack(token, 0).unwrap(), NackResult::Requeued);
+                }
+            }
+            e.set_subject_filter_in("", Some("new")).unwrap();
+
+            let e = DirectEngine::new(e);
+            let mut session = Session::new();
+            let mut out = Vec::new();
+            let connect = batch_connect_body(false, takes_batches);
+            let connect = frame(FrameType::Connect, &connect);
+            session.process(&e, &connect, &mut out).unwrap();
+            assert_eq!(session.tierw_batchable(), takes_batches);
+            out.clear();
+            session.process(&e, &request, &mut out).unwrap();
+            let offsets: Vec<_> = delivered_tokens(&out).iter().map(|t| t.0).collect();
+            assert_eq!(offsets, [0], "{request:?}, {takes_batches}");
+            assert_eq!(flow_end_count(&out), 1, "{request:?}, {takes_batches}");
+            assert_eq!(e.engine_mut().counters().filtered, 2);
+        }
+    }
+}
+
+/// If a consumer gets an empty answer although there is more to look at, it gets that at once. The broker does not wait
+/// for a new message.
+#[test]
+fn an_empty_answer_is_not_held_up_when_there_is_more_to_look_at() {
+    let flow = frame(FrameType::Flow, &1u32.to_le_bytes());
+    for request in [flow, fetch_frame(1, 0, 0, false)] {
+        let bound = crate::actor::DEFAULT_CHANNEL_BOUND;
+        let (handle, actor) = crate::actor::spawn_actor(slow_engine(), bound);
+        let budget = handle.consume_longpoll_ms();
+        let mut session = Session::new().with_consume_longpoll_ms(budget);
+        let mut out = Vec::new();
+        let connect = frame(FrameType::Connect, b"");
+        session.process(&handle, &connect, &mut out).unwrap();
+        for count in [0, 0, 1] {
+            out.clear();
+            let start = std::time::Instant::now();
+            session.process(&handle, &request, &mut out).unwrap();
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(10), "{took:?}");
+            assert_eq!(delivered_tokens(&out).len(), count);
+        }
+        drop(handle);
+        actor.join().unwrap();
+    }
+}
+
+/// Some consumers do not know the notices about messages that they do not get. So they need not ask again after one.
+#[test]
+fn a_consumer_only_asks_again_after_a_notice_that_it_knows() {
+    let clients = [(false, false), (false, true), (true, false), (true, true)];
+    for cause in ["filter", "compaction"] {
+        for (knows_gaps, knows_filters) in clients {
+            let is_told = knows_gaps && (knows_filters || cause == "compaction");
+            for verb in [FrameType::Flow, FrameType::Fetch] {
+                let case = format!("{cause}, {knows_gaps}, {knows_filters}, {verb:?}");
+                let mut config = test_config();
+                config.log.max_segment_bytes = 160;
+                let broker = Broker::open("named", InMemoryFs::new(), config, 0);
+                let mut consumer = broker.consumer();
+                consumer.session.gap_marker_enabled = knows_gaps;
+                consumer.session.subject_filter_enabled = knows_filters;
+                if cause == "compaction" {
+                    let compaction = CompactionConfig::enabled();
+                    broker.e.engine_mut().set_compaction_config(compaction);
+                }
+                // They have the same key, and no subject.
+                for number in 0..10 {
+                    broker.publish(number, 1);
+                }
+                if cause == "filter" {
+                    let mut e = broker.e.engine_mut();
+                    e.set_subject_filter_in_stream("orders", "w", Some("new"))
+                        .unwrap();
+                    let message = Append {
+                        timestamp_ms: 0,
+                        flags: RecordFlags::EMPTY,
+                        key: b"",
+                        headers: b"",
+                        payload: b"",
+                    };
+                    e.produce_in_stream_with_subject("orders", &message, b"new")
+                        .unwrap();
+                }
+                let answer = consumer.ask(verb, 1);
+                let is_notice = decode_all(&answer)[0].0 == FrameType::GapMarker;
+                assert_eq!(is_notice, is_told, "{case}");
+                let count = delivered_tokens(&answer).len();
+                assert_eq!(count, usize::from(!is_told), "{case}");
+                if is_told {
+                    assert_eq!(consumer.get_by(verb, 1).len(), 1, "{case}");
+                }
+            }
         }
     }
 }

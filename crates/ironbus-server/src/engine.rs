@@ -31,17 +31,17 @@ use ironbus_core::compress::{
 };
 use ironbus_core::confirm::{ConfirmConfig, ConfirmRegistry, ConfirmStatus, ReadyConfirm};
 use ironbus_core::cursor::{AckCursor, BoundedAck};
-use ironbus_core::delivery::{DeliveryConfig, Disposition};
+use ironbus_core::delivery::DeliveryConfig;
 use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
 use ironbus_core::keyshared::{KeyOrdering, KeyRouter, MemberId, RouteDecision};
-use ironbus_core::lease::{AckOutcome, Claim, LeaseConfig, LeaseTable, LeaseToken};
+use ironbus_core::lease::{AckOutcome, LeaseConfig, LeaseTable, LeaseToken};
 use ironbus_core::partition::{PartitionCount, PartitionIndex};
 use ironbus_core::producer_seq::{
     decode_seq_snapshot, encode_seq_snapshot, ProducerSeqRegistry, SeqConfig, SeqDecision,
 };
 use ironbus_core::subject::{Subject, SubjectError, SubjectPattern};
 use ironbus_core::sublist::{Sublist, SublistBuilder, SublistError, SublistSnapshot};
-use ironbus_core::ttl::{decode_ttl_headers, is_expired, Ttl};
+use ironbus_core::ttl::Ttl;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::checkpoint::{
     record_checkpoint_damage, AttemptsCheckpoint, BindingsCheckpoint, Checkpoint,
@@ -71,9 +71,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 mod consumer;
+mod poll;
 mod tenant_limits;
 
 pub use consumer::{GroupRef, Hold, Settled, StreamPart};
+use poll::LogId;
 
 /// What the engine does with a message for which a stream has no room, because its log is at its size limit
 /// ([`LogConfig::max_total_bytes`]) or the disk is full: the overflow policy (#82). It counts for every kind of
@@ -961,7 +963,7 @@ pub enum EngineError {
     /// wired through the at-rest crypto seam, so encrypting it is a phase-4 item. REFUSED fail-closed
     /// at open rather than silently writing the shared commit log in PLAINTEXT.
     EncryptedSharedWalUnsupported,
-    /// A message would be DEAD-LETTERED while at-rest encryption is on (#780 phase 3). The DLQ sink is
+    /// A message would go to the dead-letter exchange while at-rest encryption is on (#780 phase 3). The DLQ sink is
     /// a separate on-disk `Log` whose recovery rebuild reads with the plaintext scanner, so it is NOT
     /// yet threaded through the at-rest crypto seam; dead-lettering under encryption is a phase-4 item.
     /// REFUSED fail-closed rather than writing the confidential record body to the DLQ in PLAINTEXT.
@@ -1321,6 +1323,9 @@ pub enum Poll {
         /// delivery-window end). Delivery resumes here on the next poll.
         to: Offset,
     },
+    /// Nothing yet, but there is more to look at: the group has been moved past messages whose time was over, and
+    /// more messages follow. So the caller polls again.
+    Passed,
     /// Nothing is deliverable right now (all caught up, or the in-flight window is full).
     Idle,
 }
@@ -3592,15 +3597,9 @@ struct WorkGroup {
     /// the durable CURSOR, however, does survive a restart, so a resumed group resumes past the
     /// offsets it already filtered.
     filter: Option<String>,
-    /// A matched record STASHED by a filtered scan that had to flush a coalesced `Poll::Filtered`
-    /// gap BEFORE delivering it (#594). Because the gap marker must precede the match at its `to`
-    /// offset, and one poll yields one `Poll`, the scan returns the gap and parks the already-read,
-    /// already-leased match here; the NEXT poll delivers it from the stash with NO second read of
-    /// its frame. This is what keeps a filtered consumer's per-record READ cost equal to an
-    /// unfiltered one (no re-scan cliff) even on a densely interleaved stream — each record is read
-    /// exactly once. The stashed lease stays in-flight (at-least-once unaffected), and a stash is
-    /// only ever set for a `Deliver` disposition, so it never bypasses dead-lettering.
-    pending_match: Option<Delivery>,
+    /// The message after some that the filter does not match, which was read to find out where they end. The consumer is
+    /// told about those first (#594), and the next poll need not read this one again.
+    read_ahead: Option<OwnedRecord>,
     /// The group's PAUSE window (#771, V2-M1): `Some` while an operator `PauseGroup` is in force,
     /// `None` otherwise (the default: delivery gated by nothing). While paused, every delivery
     /// path ([`Engine::poll_in`], [`Engine::poll_in_member`], the named-stream twin, and the
@@ -3695,8 +3694,7 @@ impl WorkGroup {
             // filtered `SubSubject` sets this server-side via `set_subject_filter_in`, re-applied
             // after open exactly like `broadcast`/`router`/`streaming` (never restored from disk).
             filter: None,
-            // No stashed filtered match on a fresh/resumed group.
-            pending_match: None,
+            read_ahead: None,
             // Not paused (#771): a fresh/resumed group delivers. Like the other group modes the
             // pause window is in-memory only, never restored from disk.
             paused: None,
@@ -3728,14 +3726,14 @@ impl WorkGroup {
             touched: _,
             streaming,
             filter,
-            pending_match,
+            read_ahead: _,
             paused,
             ephemeral,
             must_save: _,
         } = self;
         let is_plain =
             router.is_none() && !broadcast && !streaming && filter.is_none() && !ephemeral;
-        let is_idle = leases.in_flight() == 0 && subscribers.is_empty() && pending_match.is_none();
+        let is_idle = leases.in_flight() == 0 && subscribers.is_empty();
         let fits = cursor.ahead_ranges().len() <= MAX_SAVED_RUNS;
         is_plain && is_idle && paused.is_none() && fits
     }
@@ -3752,9 +3750,9 @@ impl WorkGroup {
                 self.must_save = true;
             }
         }
-        let is_gone = |next: &Delivery| next.offset.get() >= head;
-        if self.pending_match.as_ref().is_some_and(is_gone) {
-            self.pending_match = None;
+        let is_gone = |record: &OwnedRecord| record.offset.get() >= head;
+        if self.read_ahead.as_ref().is_some_and(is_gone) {
+            self.read_ahead = None;
         }
         if let Some(router) = self.router.as_mut() {
             router.clear_range(Offset::new(head), Offset::new(u64::MAX));
@@ -3784,33 +3782,6 @@ impl WorkGroup {
             .shift_deadlines(p.until.saturating_sub(p.paused_at));
         self.paused = None;
         false
-    }
-
-    /// Moves the group past damaged messages, from the offset a poll came to, whose lease the poll has
-    /// released if it took one. Returns the offset where the group goes on.
-    ///
-    /// It stops early at a message that was acked or is still held: a consumer got that one intact. If
-    /// compaction removed the messages before the damaged ones, it moves the group past those alone.
-    fn give_up(&mut self, from: Offset, range: &DamagedRange, now: u64) -> Offset {
-        let mut next = from.get();
-        let end = if next < range.from {
-            range.from
-        } else {
-            range.to
-        };
-        while next < end {
-            let offset = Offset::new(next);
-            if self.cursor.is_acked(offset) || !self.leases.forget(offset, now) {
-                break;
-            }
-            self.cursor.ack(offset);
-            next += 1;
-        }
-        let to = Offset::new(next);
-        if let Some(router) = self.router.as_mut() {
-            router.clear_range(from, to);
-        }
-        to
     }
 
     /// The instant at which lease EXPIRY should be observed for this group at wall instant `now`
@@ -4203,6 +4174,30 @@ impl NamedStream {
             groups: BTreeMap::new(),
             group_last_checkpointed: BTreeMap::new(),
         }
+    }
+
+    /// The group `name`. It is created if there is none, but there can be only `max` of them, unless that is 0.
+    ///
+    /// # Errors
+    /// [`EngineError::InvalidGroupName`] or [`EngineError::TooManyGroups`].
+    fn group(
+        &mut self,
+        name: &str,
+        max: usize,
+        config: LeaseConfig,
+        now: u64,
+    ) -> Result<&mut WorkGroup, EngineError> {
+        validate_group_name(name)?;
+        if !self.groups.contains_key(name) {
+            if max != 0 && self.groups.len() >= max {
+                return Err(EngineError::TooManyGroups { max });
+            }
+            let new = WorkGroup::new(config, now);
+            self.groups.insert(name.to_string(), new);
+        }
+        // It is there now, so this is never an error.
+        let group = self.groups.get_mut(name);
+        group.ok_or(EngineError::InvalidGroupName)
     }
 
     /// Whether the checkpoints of the groups say everything about them, if they have just been written.
@@ -4889,10 +4884,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// [`Engine::open`].
     ///
     /// The deferred-under-encryption paths fail CLOSED rather than leak: the shared-WAL storage mode is
-    /// refused at open ([`EngineError::EncryptedSharedWalUnsupported`]); dead-lettering and transactional
-    /// prepares are refused at their seams ([`EngineError::EncryptedDeadLetterUnsupported`] /
-    /// [`EngineError::EncryptedTxnUnsupported`]); the off-actor zero-copy plane and verbatim replication
-    /// stay refused by the always-compiled storage guards.
+    /// refused at open ([`EngineError::EncryptedSharedWalUnsupported`]); transactional prepares are refused
+    /// at their seam ([`EngineError::EncryptedTxnUnsupported`]); the off-actor zero-copy plane and verbatim
+    /// replication stay refused by the always-compiled storage guards. There are no dead letters: a message is
+    /// delivered again until a consumer confirms it, and a copy for a dead-letter exchange is refused
+    /// ([`EngineError::EncryptedDeadLetterUnsupported`]).
     ///
     /// # Errors
     /// As [`Engine::open`], plus [`EngineError::EncryptedSharedWalUnsupported`] on a shared-WAL +
@@ -5277,6 +5273,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // evaluated in source order (a later read of `config` would then be a
         // borrow-after-partial-move). All knobs default to inert.
         let backpressure = Backpressure::from_engine_config(&config);
+        // With encryption, there are no dead letters yet. So no message is given up. It is delivered again until a consumer
+        // confirms it.
+        let delivery = match config.delivery {
+            delivery if log.is_at_rest_encrypted() => delivery.without_limit(),
+            delivery => delivery,
+        };
         // Seed the "which named streams EXIST" set (#565) from every recovered named stream, so the
         // existence cap (`max_streams`) and the reopen-vs-reject decision are correct BEFORE any client
         // touches a stream. This survives a hot-set LRU eviction (which drops the open `Log`), so an
@@ -5355,7 +5357,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             groups,
             group_last_checkpointed,
             lease_config: config.lease,
-            delivery: config.delivery,
+            delivery,
             max_in_flight: config.max_in_flight,
             // Resolve the acked-ahead range cap's `0 = no explicit cap` convention once at open
             // (#543), so the ack hot path is a single comparison.
@@ -6916,6 +6918,30 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(())
     }
 
+    /// The group `group` of the default stream. It is created if there is none, and goes on where it was if it had been
+    /// evicted (#277).
+    ///
+    /// # Errors
+    /// [`EngineError::InvalidGroupName`], [`EngineError::TooManyGroups`], or a storage error from reading its checkpoints.
+    fn default_stream_group(
+        &mut self,
+        group: &str,
+        now: u64,
+    ) -> Result<&mut WorkGroup, EngineError> {
+        // The group with the empty name is always there.
+        if !self.groups.contains_key(group) {
+            validate_group_name(group)?;
+            let max = self.max_groups;
+            if max != 0 && self.groups.len() >= max {
+                return Err(EngineError::TooManyGroups { max });
+            }
+            self.ensure_group(group, now)?;
+        }
+        // It is there now, so this is never an error.
+        let group = self.groups.get_mut(group);
+        group.ok_or(EngineError::InvalidGroupName)
+    }
+
     /// Appends a message and makes it durable before returning its offset (so a producer's
     /// ack is post-fsync).
     ///
@@ -7696,240 +7722,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.first_needed(id, consumers, head)
     }
 
-    /// Polls PARTITION `partition` of the partitioned stream `stream` in competing work-group `group`
-    /// (#693): delivers the next in-order record off THAT partition's OWN sub-log, on its OWN durable
-    /// cursor + lease table, isolated from every other partition (so `P` consumers drain `P` partitions
-    /// in parallel). The SIMPLE/STATIC assignment — one consumer names one explicit partition.
-    ///
-    /// The delivery loop is the plain-competing claim/lease/disposition core the default stream uses,
-    /// scoped to one partition; a poison over `max_deliver` is committed-past and surfaced as
-    /// [`Poll::Parked`] (a per-partition DLQ is a deferred follow-up). A below-earliest cursor (a
-    /// partition reaped past it) resets up and surfaces [`Poll::Truncated`] once, exactly as the default
-    /// path.
-    ///
-    /// # Errors
-    /// [`EngineError::InvalidStreamName`] for a malformed name, [`EngineError::UnknownStream`] for a
-    /// stream that is not partitioned or a `partition` out of range, [`EngineError::InvalidGroupName`] /
-    /// [`EngineError::TooManyGroups`] from the group gate, else a storage error from the read.
-    pub fn poll_partition(
-        &mut self,
-        stream: &str,
-        partition: u32,
-        group: &str,
-        now: u64,
-    ) -> Result<Poll, EngineError> {
-        let id = StreamId::named(stream)?;
-        self.check_available(stream)?;
-        let idx = PartitionIndex::new(partition);
-        // Resolve the partition's durable head, rejecting an unknown stream or out-of-range partition.
-        let flushed = match self.partitioned.get(&id) {
-            Some(ps) if partition < ps.count().get() => ps
-                .partition(idx)
-                .map_or(0, |log| log.flushed_offset().get()),
-            _ => {
-                return Err(EngineError::UnknownStream {
-                    name: stream.to_string(),
-                })
-            }
-        };
-        validate_group_name(group)?;
-        // Ensure the partition's work-group exists, under the per-partition group cap.
-        let lease_config = self.lease_config;
-        let max_groups = self.max_groups;
-        let ns = self
-            .partition_consumers
-            .entry((id.clone(), partition))
-            .or_insert_with(NamedStream::new);
-        if !ns.groups.contains_key(group) {
-            if max_groups != 0 && ns.groups.len() >= max_groups {
-                return Err(EngineError::TooManyGroups { max: max_groups });
-            }
-            ns.groups
-                .insert(group.to_string(), WorkGroup::new(lease_config, now));
-        }
-        self.deliver_from_partition(&id, idx, group, now, flushed)
-    }
-
-    /// The plain-competing claim/deliver loop for ONE partition (#693), factored out of
-    /// [`Engine::poll_partition`]. The work-group `group` of partition `(id, idx)` is already present
-    /// and `flushed` is the partition's durable head. Re-instantiates the SAME competing primitives the
-    /// default stream uses — the [`AckCursor`], the [`LeaseTable`] claim/ack, the 0/1/2-ack disposition
-    /// — scoped to this partition's sub-log, so per-partition order + a durable per-partition cursor
-    /// hold with no cross-partition contention.
-    // One cohesive competing scan (below-earliest trim, claim, compaction-hole, disposition) scoped to
-    // one partition — splitting it would scatter the single in-flight-window walk, exactly as the
-    // default stream's `poll_in_timed` keeps its scan whole.
-    #[allow(clippy::too_many_lines)]
-    fn deliver_from_partition(
-        &mut self,
-        id: &StreamId,
-        idx: PartitionIndex,
-        group: &str,
-        now: u64,
-        flushed: u64,
-    ) -> Result<Poll, EngineError> {
-        let key = (id.clone(), idx.get());
-        // The wall-clock seam instant the DELAYED-delivery hold below compares due-instants against
-        // (V2-M4, #555), read once per poll exactly as the other scans do.
-        let now_unix_millis = self.log.now_unix_millis();
-        // The oldest record still retained in this partition (rises above 0 only after a retention reap).
-        let earliest = self
-            .partitioned
-            .get(id)
-            .and_then(|ps| ps.partition(idx))
-            .map_or(0, |log| log.earliest_offset().get());
-        let lease_config = self.lease_config;
-        // Stamp the group active and read its committed cursor in a short scoped borrow.
-        let committed = match self
-            .partition_consumers
-            .get_mut(&key)
-            .and_then(|ns| ns.groups.get_mut(group))
-        {
-            None => return Ok(Poll::Idle),
-            Some(g) => {
-                g.last_activity = now;
-                g.touched = true;
-                g.cursor.committed().get()
-            }
-        };
-        // BELOW-EARLIEST truncation (the per-partition twin of the default `poll_in` #84 path): if this
-        // group's cursor fell below the oldest retained record (a retention reap ran past it), reset UP
-        // to `earliest` and surface the truncation ONCE, so a consumer never silently skips records.
-        if committed < earliest {
-            if let Some(g) = self
-                .partition_consumers
-                .get_mut(&key)
-                .and_then(|ns| ns.groups.get_mut(group))
-            {
-                g.cursor = AckCursor::resume(Offset::new(earliest));
-                g.leases = LeaseTable::new(lease_config);
-            }
-            return Ok(self.truncated(id.name(), group, committed, earliest));
-        }
-        // The delivery window: at most `max_in_flight` offsets above the committed cursor, never past
-        // the partition's durable end.
-        let window_end = committed
-            .saturating_add(u64::from(self.max_in_flight))
-            .min(flushed);
-        let mut offset = committed;
-        while offset < window_end {
-            let off = Offset::new(offset);
-            // Resolve the group and try to claim `off` (scoped borrow of `partition_consumers`).
-            let claim = match self
-                .partition_consumers
-                .get_mut(&key)
-                .and_then(|ns| ns.groups.get_mut(group))
-            {
-                None => return Ok(Poll::Idle),
-                Some(g) => {
-                    if g.cursor.is_acked(off) {
-                        offset += 1;
-                        continue;
-                    }
-                    g.leases.claim(off, now)
-                }
-            };
-            match claim {
-                Claim::InFlight => {
-                    offset += 1;
-                }
-                Claim::Exhausted => return Err(EngineError::GenerationExhausted),
-                Claim::Granted { token, deliveries } => {
-                    // Read the record off this partition's sub-log (immutable `partitioned` borrow,
-                    // DISJOINT from the `partition_consumers` field borrowed above).
-                    let read = match self.partitioned.get(id).and_then(|ps| ps.partition(idx)) {
-                        Some(log) => read_one(log.read_from(off, 1), off)?,
-                        None => return Ok(Poll::Idle),
-                    };
-                    let record = match read {
-                        Ok(record) => record,
-                        Err(range) => {
-                            let Some(g) = self
-                                .partition_consumers
-                                .get_mut(&key)
-                                .and_then(|ns| ns.groups.get_mut(group))
-                            else {
-                                return Ok(Poll::Idle);
-                            };
-                            g.leases.ack(&token);
-                            let to = g.give_up(off, &range, now);
-                            return Ok(self.given_up(id.name(), group, off, to, &range));
-                        }
-                    };
-                    // A compacted hole (a later record superseded `off`): ack the group cursor past the
-                    // whole absent run and surface `Poll::Compacted`. A dense partition never takes this.
-                    if record.offset != off {
-                        if let Some(g) = self
-                            .partition_consumers
-                            .get_mut(&key)
-                            .and_then(|ns| ns.groups.get_mut(group))
-                        {
-                            g.leases.ack(&token);
-                            let mut hole = offset;
-                            while hole < record.offset.get() {
-                                g.cursor.ack(Offset::new(hole));
-                                hole += 1;
-                            }
-                        }
-                        return Ok(Poll::Compacted {
-                            from: off,
-                            to: record.offset,
-                        });
-                    }
-                    // DELAYED-delivery HOLD (V2-M4, #555), partition path: an un-due record is
-                    // INVISIBLE — release the just-claimed lease (removing it whole, so the un-due
-                    // claim never counts toward MaxDeliver) and STOP without advancing this
-                    // partition's cursor, holding the partition group at the un-due record; due
-                    // records release in per-partition log-sequence order (see `record_is_undue`).
-                    if Self::record_is_undue(now_unix_millis, &record) {
-                        if let Some(g) = self
-                            .partition_consumers
-                            .get_mut(&key)
-                            .and_then(|ns| ns.groups.get_mut(group))
-                        {
-                            g.leases.ack(&token);
-                        }
-                        break;
-                    }
-                    match self.delivery.disposition(deliveries) {
-                        Disposition::Deliver => {
-                            self.counters.delivered = self.counters.delivered.saturating_add(1);
-                            if deliveries > 1 {
-                                self.counters.redelivered =
-                                    self.counters.redelivered.saturating_add(1);
-                            }
-                            self.registry.record_stream_delivered(id.name().as_bytes());
-                            return Ok(Poll::Message(Delivery {
-                                offset: off,
-                                token,
-                                deliveries,
-                                record,
-                            }));
-                        }
-                        Disposition::DeadLetter => {
-                            // A per-partition DLQ is a deferred follow-up: commit the poison PAST (so it
-                            // never redelivers forever) and surface `Poll::Parked`, the same shape the
-                            // default stream's dead-letter returns. The lease is released here.
-                            if let Some(g) = self
-                                .partition_consumers
-                                .get_mut(&key)
-                                .and_then(|ns| ns.groups.get_mut(group))
-                            {
-                                g.leases.ack(&token);
-                                g.cursor.ack(off);
-                            }
-                            return Ok(Poll::Parked {
-                                offset: off,
-                                record,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        Ok(Poll::Idle)
-    }
-
     /// Acks a partition-addressed delivery (#693): commits partition `(stream, partition)`'s work-group
     /// `group` cursor past `token.offset` (the per-partition twin of [`Engine::ack_in_stream`]). A stale
     /// token (already acked or redelivered) is a [`AckResult::Fenced`] no-op, exactly as the default ack.
@@ -8077,8 +7869,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     //      so there is no re-prioritization race and, within a lane, records stay STRICT FIFO-by-offset.
     //   2. CONSUME drains the HIGHEST-priority non-empty lane FIRST (lanes scanned `P-1 .. 0`), so a
     //      higher-priority record is delivered ahead of a lower-priority one. Each lane keeps its OWN
-    //      durable per-lane cursor + lease table (`ack_partition`/`deliver_from_partition`, reused
-    //      VERBATIM), so at-least-once + MaxDeliver->park + delayed-delivery + per-lane retention all
+    //      durable per-lane cursor + lease table (`ack_partition` and the one delivery loop of all streams
+    //      in `poll.rs`), so at-least-once + MaxDeliver->park + delayed-delivery + per-lane retention all
     //      compose per lane exactly as for a partition.
     //
     // STARVATION POLICY: STRICT priority (RabbitMQ-style, the documented Phase-1 behavior). A sustained
@@ -8107,47 +7899,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// A wire `priority` byte is a `u8` (`0..=255`), so this also matches the produce field's range —
     /// every representable priority maps to a lane (saturating at the top when `priority >= P`).
     const MAX_PRIORITY_LEVELS: u32 = 256;
-
-    /// Rewrites every offset a lane's [`Poll`] surfaces into the COMPOSITE lane-tagged offset (#553), so
-    /// a priority consumer's leases, acks, and in-band advisories all carry the globally-unique offset.
-    /// `Poll::Idle` never reaches here (the scan continues past an idle lane); every other variant has
-    /// its `Offset` fields tagged with `lane`.
-    #[must_use]
-    fn compose_priority_poll(lane: PartitionIndex, poll: Poll) -> Poll {
-        let tag = |o: Offset| Offset::new(compose_priority_offset(lane, o));
-        match poll {
-            Poll::Message(mut d) => {
-                d.token.offset = tag(d.token.offset);
-                d.offset = tag(d.offset);
-                Poll::Message(d)
-            }
-            Poll::Parked { offset, record } => Poll::Parked {
-                offset: tag(offset),
-                record,
-            },
-            Poll::Truncated {
-                earliest_retained,
-                skipped,
-            } => Poll::Truncated {
-                earliest_retained: tag(earliest_retained),
-                skipped,
-            },
-            Poll::Compacted { from, to } => Poll::Compacted {
-                from: tag(from),
-                to: tag(to),
-            },
-            Poll::Filtered { from, to } => Poll::Filtered {
-                from: tag(from),
-                to: tag(to),
-            },
-            Poll::Damaged(gap) => Poll::Damaged(DamageGap {
-                from: tag(gap.from),
-                to: tag(gap.to),
-                ..gap
-            }),
-            Poll::Idle => Poll::Idle,
-        }
-    }
 
     /// Whether `stream` is an OPT-IN PRIORITY-LANE stream (#553): declared via
     /// [`Engine::declare_priority_stream`], so a produce routes by priority and a consume drains the
@@ -8284,78 +8035,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // reaped. A no-op unless retention/compaction is configured.
         self.reap_partition_for_retention(id, idx);
         Ok((idx, offset))
-    }
-
-    /// Polls the priority stream `stream` in competing work-group `group` (#553), delivering the next
-    /// record off the HIGHEST-priority non-empty lane. It scans the lanes `P-1 .. 0` (highest priority
-    /// first) and returns the first lane's delivery, so a higher-priority record is always delivered
-    /// ahead of a lower-priority one (STRICT priority — a sustained high-priority load can starve lower
-    /// lanes, the documented Phase-1 tradeoff). Each lane drains on its OWN durable per-lane cursor +
-    /// lease table via the reused [`Engine::deliver_from_partition`], so at-least-once, MaxDeliver->park,
-    /// delayed-delivery, and per-lane retention all hold per lane. The delivered offset is a COMPOSITE
-    /// (lane in the top 8 bits, lane offset in the low 56) so it is globally unique across lanes for one
-    /// consumer; the consumer echoes it verbatim and [`Engine::ack_priority`] routes the ack back to the
-    /// right lane.
-    ///
-    /// # Errors
-    /// [`EngineError::InvalidStreamName`] for a malformed name, [`EngineError::UnknownStream`] if
-    /// `stream` is not a priority stream, [`EngineError::InvalidGroupName`] /
-    /// [`EngineError::TooManyGroups`] from the per-lane group gate, else a storage error from a read.
-    pub fn poll_priority(
-        &mut self,
-        stream: &str,
-        group: &str,
-        now: u64,
-    ) -> Result<Poll, EngineError> {
-        let id = StreamId::named(stream)?;
-        self.check_available(stream)?;
-        // Resolve the lane count, rejecting a stream that is not priority-mode (a key-partitioned or
-        // single stream is consumed through its own path, never here).
-        let count = match self.partitioned.get(&id) {
-            Some(ps) if self.priority_streams.contains(&id) => ps.count(),
-            _ => {
-                return Err(EngineError::UnknownStream {
-                    name: stream.to_string(),
-                })
-            }
-        };
-        validate_group_name(group)?;
-        // Ensure the group's work-group exists in EVERY lane (idempotent, under the per-lane group cap),
-        // so a lane the scan has not yet reached still has a tracked cursor — which the per-lane
-        // retention floor reads to PROTECT that lane's undelivered records from a reap (a starved low
-        // lane must not be reaped out from under a consumer that has simply not drained down to it yet).
-        let lease_config = self.lease_config;
-        let max_groups = self.max_groups;
-        for i in 0..count.get() {
-            let ns = self
-                .partition_consumers
-                .entry((id.clone(), i))
-                .or_insert_with(NamedStream::new);
-            if !ns.groups.contains_key(group) {
-                if max_groups != 0 && ns.groups.len() >= max_groups {
-                    return Err(EngineError::TooManyGroups { max: max_groups });
-                }
-                ns.groups
-                    .insert(group.to_string(), WorkGroup::new(lease_config, now));
-            }
-        }
-        // Scan lanes HIGH -> LOW: deliver from the highest-priority lane that yields anything but
-        // `Poll::Idle`. An idle lane (nothing deliverable now — caught up, window full, or holding an
-        // un-due delayed record) falls through to the next lower priority; a Message/Parked/Truncated/
-        // Compacted is returned immediately with its offsets tagged to the lane (strict priority).
-        for lane_i in (0..count.get()).rev() {
-            let idx = PartitionIndex::new(lane_i);
-            let flushed = self
-                .partitioned
-                .get(&id)
-                .and_then(|ps| ps.partition(idx))
-                .map_or(0, |log| log.flushed_offset().get());
-            match self.deliver_from_partition(&id, idx, group, now, flushed)? {
-                Poll::Idle => {}
-                other => return Ok(Self::compose_priority_poll(idx, other)),
-            }
-        }
-        Ok(Poll::Idle)
     }
 
     /// Acks a priority-stream delivery (#553): decomposes the COMPOSITE offset the consumer echoed back
@@ -9259,97 +8938,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.streams.is_open(&id)
     }
 
-    /// Polls the stream named `stream` in work-group `group` (#676): the default stream routes to
-    /// today's [`Engine::poll_in`] BYTE-FOR-BYTE; a NAMED stream delivers off its OWN log + its own
-    /// per-stream work-group (the same competing lease/cursor machinery, independent per stream, so
-    /// the same group name in two streams is two unrelated cursors).
-    ///
-    /// This is the PLAIN-COMPETING (member-agnostic) entry: it passes the default [`MemberId`] to the
-    /// deliver loop, which a plain competing group ignores. A `key_shared` named group (#64 follow-up)
-    /// needs the member-aware [`Engine::poll_in_stream_member`] so a record routes to its stable owner;
-    /// polling one through here would deliver by the default member and misroute, so callers that may
-    /// hit a `key_shared` named group use the member-aware entry.
-    ///
-    /// # Errors
-    /// [`EngineError::InvalidStreamName`] / [`EngineError::UnknownStream`] for a bad or never-declared
-    /// named stream, [`EngineError::InvalidGroupName`] / [`EngineError::TooManyGroups`] from the group
-    /// gate, else a storage error from the read.
-    pub fn poll_in_stream(
-        &mut self,
-        stream: &str,
-        group: &str,
-        now: u64,
-    ) -> Result<Poll, EngineError> {
-        if stream.is_empty() {
-            return self.poll_in(group, now);
-        }
-        let (id, flushed) = self.resolve_named_poll(stream, group, now)?;
-        self.deliver_from_named_stream(&id, group, MemberId::default(), now, flushed)
-    }
-
-    /// Member-aware twin of [`Engine::poll_in_stream`] (#64 follow-up), for a `key_shared` named-stream
-    /// group: the default stream routes to [`Engine::poll_in_member`] BYTE-FOR-BYTE; a NAMED stream
-    /// delivers off its own log with per-key ROUTING — a record's key maps to one live member by
-    /// rendezvous hash (the DEFAULT stream's exact [`KeyRouter`] mechanism, reused on the per-stream
-    /// [`WorkGroup`]), so every record sharing a key reaches the SAME member and per-key order is
-    /// preserved across the group's members. A `KeyOrdering::None` named group ignores `member` and is
-    /// byte-for-byte the plain competing [`Engine::poll_in_stream`] scan.
-    ///
-    /// # Errors
-    /// As [`Engine::poll_in_stream`].
-    pub fn poll_in_stream_member(
-        &mut self,
-        stream: &str,
-        group: &str,
-        member: MemberId,
-        now: u64,
-    ) -> Result<Poll, EngineError> {
-        if stream.is_empty() {
-            return self.poll_in_member(group, member, now);
-        }
-        let (id, flushed) = self.resolve_named_poll(stream, group, now)?;
-        self.deliver_from_named_stream(&id, group, member, now, flushed)
-    }
-
-    /// Resolves the named `stream` for a poll and ENSURES its work-group `group` exists (under the
-    /// per-stream group cap), returning the stream id + its durable head (#676). Shared by the plain
-    /// [`Engine::poll_in_stream`] and the member-aware [`Engine::poll_in_stream_member`] so the
-    /// existence + cap gate is written once. A named stream must be produced-to (declared) before it
-    /// can be consumed: an unknown stream is a typed rejection, never a silent empty read (matching
-    /// `StreamSet::read_range`). The cap is PER STREAM (each named stream gets its own `max_groups`
-    /// budget), so a noisy stream cannot starve a sibling's group slots.
-    ///
-    /// # Errors
-    /// [`EngineError::UnknownStream`] for a never-declared stream, [`EngineError::InvalidStreamName`]
-    /// for a malformed name, [`EngineError::InvalidGroupName`] for a malformed group, or
-    /// [`EngineError::TooManyGroups`] if a new group would exceed the per-stream cap.
-    fn resolve_named_poll(
-        &mut self,
-        stream: &str,
-        group: &str,
-        now: u64,
-    ) -> Result<(StreamId, u64), EngineError> {
-        let id = StreamId::named(stream)?;
-        self.named_group(&id, group, now)?;
-        // The stream's durable head in ITS consumer-visible offset space: the per-stream log's
-        // flushed offset, or — in SHARED-WAL mode (#597) — its durable stream-relative POSITION
-        // length in the one shared log (the same dense per-stream shape, so the window math below
-        // is identical).
-        let flushed = if let Some(wal) = self.shared_wal.as_ref() {
-            wal.stream_durable_len(&id)
-        } else {
-            match self.streams.get(&id).map(|log| log.flushed_offset().get()) {
-                Some(flushed) => flushed,
-                None => {
-                    return Err(EngineError::UnknownStream {
-                        name: stream.to_string(),
-                    })
-                }
-            }
-        };
-        Ok((id, flushed))
-    }
-
     /// The group `group` of the NAMED stream `id`, for a request about this group. The stream is opened again if it was
     /// closed (#565), and the group is created if there is none. The stream itself is never created here: only a
     /// produce, a declaration, or a bind does that.
@@ -9369,518 +8957,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 name: id.name().to_string(),
             });
         }
-        validate_group_name(group)?;
         let stream = self
             .named_streams
             .entry(id.clone())
             .or_insert_with(NamedStream::new);
-        if !stream.groups.contains_key(group) {
-            if self.max_groups != 0 && stream.groups.len() >= self.max_groups {
-                return Err(EngineError::TooManyGroups {
-                    max: self.max_groups,
-                });
-            }
-            let new = WorkGroup::new(self.lease_config, now);
-            stream.groups.insert(group.to_string(), new);
-        }
-        // It is there now, so this is never an error.
-        let group = stream.groups.get_mut(group);
-        group.ok_or(EngineError::InvalidGroupName)
-    }
-
-    /// The competing claim/deliver loop for a NAMED stream (#676), factored out of
-    /// [`Engine::poll_in_stream`] so the public entry point stays small. The work-group `group` of
-    /// stream `id` is already present (the caller created it under the per-stream cap), and `flushed`
-    /// is that stream's durable head. Re-instantiates the SAME primitives the default stream uses —
-    /// the [`AckCursor`], the [`LeaseTable`] claim/ack, the 0/1/2-ack disposition — per stream.
-    ///
-    /// PER-SUBJECT FILTER (#594-B): when the group carries a subject filter (bound via
-    /// [`Engine::set_subject_filter_in_stream`]) this applies the SAME mechanism the default stream's
-    /// [`Engine::poll_in`] uses — a non-matching record is committed PAST without delivery (its lease
-    /// released, the DURABLE per-stream cursor advanced, #681), each run of skips coalesced into ONE
-    /// `Poll::Filtered`, and the match that ends a run STASHED so the next poll delivers it with no
-    /// second read (`WorkGroup::pending_match`). An unfiltered group takes none of these branches, so
-    /// the historical named-stream scan is byte-for-byte unchanged.
-    ///
-    /// KEY-SHARED ROUTING (#64 follow-up): when the group carries a [`KeyRouter`] (bound via
-    /// [`Engine::set_key_ordering_in_stream`]) delivery is MEMBER-AWARE — the SAME rendezvous-hash
-    /// routing + per-key serialization the default stream's [`Engine::poll_in_member`] applies, over
-    /// the per-stream [`WorkGroup`]'s own router. Only a record whose key routes to `member` (or an
-    /// empty-keyed record, plain competing) is claimed and delivered to it, so every record sharing a
-    /// key reaches the same member and per-key order holds across the group. A record owned by ANOTHER
-    /// member is skipped WITHOUT a claim (never bumping its delivery count), left for its owner. A
-    /// `KeyOrdering::None` group has no router and takes NONE of the `key_shared` branches, so `member`
-    /// is ignored and the historical plain competing scan is byte-for-byte unchanged. The `key_shared`
-    /// path composes with the filter (a non-matching record is committed past regardless of member) and
-    /// the per-stream DLQ (a poison that routes to `member` dead-letters exactly as the plain path).
-    ///
-    /// Each iteration resolves the group in its OWN scoped borrow: the per-record log read borrows
-    /// `&self.streams` (a field DISJOINT from `self.named_streams`), so a persistent group borrow held
-    /// across the read would be a borrow conflict; resolving the group fresh per use keeps the borrows
-    /// non-overlapping. `id`/`group` are guaranteed present by the caller, so the lookups never miss.
-    #[allow(clippy::too_many_lines)]
-    fn deliver_from_named_stream(
-        &mut self,
-        id: &StreamId,
-        group: &str,
-        member: MemberId,
-        now: u64,
-        flushed: u64,
-    ) -> Result<Poll, EngineError> {
-        // Stamp the polled group active, DRAIN any stashed filtered match (#594-B), and read its
-        // committed cursor + clone its filter, all in a SHORT scoped borrow so the borrow ends before
-        // the loop re-borrows `self.named_streams` / `self.streams` per iteration. A stashed match sits
-        // at (or above) `committed`, so it is drained BEFORE anything else, exactly as `poll_in` does.
-        // A key_shared group ALSO prunes its router's in-flight key map to the committed watermark here
-        // (mirrors `poll_in_member`), so a key whose record was committed elsewhere is no longer busy.
-        enum Setup {
-            Stashed(Delivery),
-            Scan {
-                committed: u64,
-                filter: Option<String>,
-                key_shared: bool,
-            },
-        }
-        let setup = match self.named_group_mut(id, group) {
-            None => return Ok(Poll::Idle),
-            Some(g) => {
-                g.last_activity = now;
-                g.touched = true;
-                // The PAUSE gate (#771), the named-stream twin of the `poll_in` gate — one gate
-                // here covers BOTH named poll entries (plain and member-aware): a paused named
-                // group's poll is Idle without scanning, claiming, or observing lease expiry.
-                if g.pause_active(now) {
-                    return Ok(Poll::Idle);
-                }
-                if let Some(d) = g.pending_match.take() {
-                    Setup::Stashed(d)
-                } else {
-                    let committed = g.cursor.committed().get();
-                    // Prune the router's in-flight key map to the committed window (#64): only an offset
-                    // strictly below committed is acked, so its key is no longer busy. A no-op for a
-                    // plain competing group (no router). Bounds the per-key map to the in-flight window.
-                    if let Some(router) = g.router.as_mut() {
-                        router.retain_above(Offset::new(committed));
-                    }
-                    Setup::Scan {
-                        committed,
-                        filter: g.filter.clone(),
-                        key_shared: g.router.is_some(),
-                    }
-                }
-            }
-        };
-        let (committed, filter_str, key_shared) = match setup {
-            Setup::Stashed(d) => {
-                // Zero-read delivery of the match a prior filtered scan parked after flushing its gap.
-                self.counters.delivered = self.counters.delivered.saturating_add(1);
-                if d.deliveries > 1 {
-                    self.counters.redelivered = self.counters.redelivered.saturating_add(1);
-                }
-                // Per-stream metric parity (#600): mirror the global delivered bump onto this NAMED
-                // stream's own bounded series (the default stream never reaches this path).
-                self.registry.record_stream_delivered(id.name().as_bytes());
-                return Ok(Poll::Message(d));
-            }
-            Setup::Scan {
-                committed,
-                filter,
-                key_shared,
-            } => (committed, filter, key_shared),
-        };
-        // BELOW-EARLIEST TRUNCATION (#566, the per-stream twin of the default `poll_in` #82/#84 path):
-        // if per-stream retention reaped past this group's committed cursor — or a NEW group joined a
-        // stream whose prefix was already reaped, so it starts at 0 below a raised `earliest` — its
-        // records were reclaimed out from under it. Reset the cursor UP to `earliest` (dropping the
-        // now-meaningless leases that referenced reaped offsets) and surface the truncation ONCE, so a
-        // named consumer never SILENTLY skips records and never reads a reaped offset. After the reset
-        // `committed == earliest`, so a subsequent poll is no longer below earliest and never
-        // re-truncates the same gap. A stashed match (drained above) sits at/above committed, so it is
-        // never lost to this reset — exactly the `poll_in` ordering. (No `sync_consumer_lag`: the
-        // default-stream lag registry is not keyed by named-stream groups, matching the filtered-run
-        // and DLQ named paths.)
-        let earliest = if let Some(wal) = self.shared_wal.as_ref() {
-            // SHARED-WAL mode (#597): the stream's earliest retained POSITION (its reap base) — the
-            // global reap's per-stream face, feeding the identical truncation contract below.
-            wal.stream_earliest(id)
-        } else {
-            self.streams
-                .get(id)
-                .map_or(0, |log| log.earliest_offset().get())
-        };
-        if committed < earliest {
-            let lease_config = self.lease_config;
-            if let Some(g) = self.named_group_mut(id, group) {
-                g.cursor = AckCursor::resume(Offset::new(earliest));
-                g.leases = LeaseTable::new(lease_config);
-            }
-            return Ok(self.truncated(id.name(), group, committed, earliest));
-        }
-        // The group's subject pattern, PARSED once (the clone above is a short pattern string, once per
-        // poll). `None` (unfiltered) leaves the scan byte-for-byte the historical named path.
-        // `filtered_from` accumulates the START of the current run of skipped (non-matching) offsets,
-        // coalesced into ONE `Poll::Filtered` at the next match or the window end.
-        let filter = filter_str
-            .as_deref()
-            .and_then(|p| SubjectPattern::parse(p).ok());
-        // The wall-clock seam instant the DELAYED-delivery holds below compare due-instants against
-        // (V2-M4, #555), read ONCE per poll exactly as `poll_in` reads its TTL instant — seam-
-        // anchored and `ManualClock`-deterministic, never a per-record host-clock read.
-        let now_unix_millis = self.log.now_unix_millis();
-        let mut filtered_from: Option<u64> = None;
-        // A poison message (claimed but over max-deliver) to DEAD-LETTER to this stream's own DLQ,
-        // captured so the crash-atomic per-stream DLQ move runs OUTSIDE the per-record group borrow —
-        // the sink append needs `&mut self`, the same reason the default stream captures-and-breaks
-        // (#681 DLQ follow-up). Its lease is released the moment it is captured, so the in-flight
-        // bookkeeping is correct regardless of the move's result.
-        let mut dead_letter: Option<(Offset, u32, OwnedRecord)> = None;
-        // The delivery window: at most `max_in_flight` offsets above the committed cursor, never past
-        // the durable end — the SAME window as the default-stream poll.
-        let window_end = committed
-            .saturating_add(u64::from(self.max_in_flight))
-            .min(flushed);
-        let mut offset = committed;
-        while offset < window_end {
-            let off = Offset::new(offset);
-            // KEY_SHARED (#64 follow-up): a member-aware sub-scan that mirrors `poll_in_member`'s
-            // peek -> read -> route -> claim-on-deliver discipline, so an offset owned by ANOTHER member
-            // is never claimed (claiming would bump its delivery count for a record it never delivered).
-            // Every path here diverges (continue / return / break), so control NEVER falls through to the
-            // plain competing body below; a `KeyOrdering::None` group has `key_shared == false` and takes
-            // the unchanged plain path.
-            if key_shared {
-                // 1. PEEK claimability without claiming: skip an acked or actively-leased offset.
-                let claimable = match self.named_group_mut(id, group) {
-                    None => return Ok(Poll::Idle),
-                    Some(g) => !g.cursor.is_acked(off) && g.leases.is_claimable(off, now),
-                };
-                if !claimable {
-                    offset += 1;
-                    continue;
-                }
-                // 2. Read the record to learn its subject + key (immutable storage borrow): the
-                //    stream's own log, or the SHARED-WAL demux read at this position (#597 —
-                //    tag-verified, offset already remapped to the position, so the arms below are
-                //    mode-agnostic).
-                let read = if let Some(wal) = self.shared_wal.as_ref() {
-                    read_one(wal.read_at(id, offset), off)?
-                } else {
-                    match self.streams.get(id) {
-                        Some(log) => read_one(log.read_from(off, 1), off)?,
-                        None => return Ok(Poll::Idle),
-                    }
-                };
-                let record = match read {
-                    Ok(record) => record,
-                    Err(range) => {
-                        // Which member they were meant for is lost with their keys.
-                        let Some(g) = self.named_group_mut(id, group) else {
-                            return Ok(Poll::Idle);
-                        };
-                        let to = g.give_up(off, &range, now);
-                        return Ok(self.given_up(id.name(), group, off, to, &range));
-                    }
-                };
-                // COMPACTION HOLE (#337/#566): the read returned a record ABOVE `off`, so `off` was
-                // compacted away (a later record for its key superseded it) and the whole run
-                // `[off, record.offset)` is absent. Ack the group cursor past it (no lease was claimed
-                // in the key_shared peek-first path) and surface `Poll::Compacted` — the interior,
-                // sparse-offset twin of the below-earliest trim above. A compacted hole is member-
-                // agnostic (those offsets are gone for every member), so advancing the shared cursor is
-                // correct, exactly like the member-agnostic filter arm below. A dense (non-compacted)
-                // named log never takes this branch.
-                if record.offset != off {
-                    if let Some(g) = self.named_group_mut(id, group) {
-                        let mut hole = offset;
-                        while hole < record.offset.get() {
-                            g.cursor.ack(Offset::new(hole));
-                            hole += 1;
-                        }
-                    }
-                    return Ok(Poll::Compacted {
-                        from: off,
-                        to: record.offset,
-                    });
-                }
-                // 3. FILTER (#594-B) composes FIRST: a non-matching record is committed PAST for the
-                //    whole group (its subject never matches for any member) and the scan CONTINUES to
-                //    this member's next candidate. Silent (no `Poll::Filtered`): a key_shared member
-                //    already receives only a sparse per-key subset with no marker for not-its-key
-                //    offsets, so a filtered offset is the same shape. Claim+ack keeps the lease table
-                //    clean exactly as the plain filter path; claiming a non-matching record is
-                //    member-agnostic (it is filtered for every member), so it never mis-routes, and its
-                //    bumped delivery count is discarded with the committed-past record.
-                if let Some(pattern) = filter.as_ref() {
-                    if !Self::record_matches_subject_filter(pattern, &record) {
-                        if let Some(g) = self.named_group_mut(id, group) {
-                            if let Claim::Granted { token, .. } = g.leases.claim(off, now) {
-                                g.leases.ack(&token);
-                            }
-                            g.cursor.ack(off);
-                        }
-                        self.counters.filtered = self.counters.filtered.saturating_add(1);
-                        // Per-stream metric parity (#600): this NAMED stream's own filtered count.
-                        self.registry.record_stream_filtered(id.name().as_bytes());
-                        offset += 1;
-                        continue;
-                    }
-                }
-                // DELAYED-delivery HOLD (V2-M4, #555), named key_shared path: an un-due record is
-                // INVISIBLE to every member — stop the scan here (no lease is held on this
-                // peek-first path) without advancing the cursor or routing, holding the whole
-                // group at the un-due record; due records release in log-sequence order (see
-                // `record_is_undue`). After the filter (a record this group never delivers must
-                // not hold it), before the route/claim.
-                if Self::record_is_undue(now_unix_millis, &record) {
-                    break;
-                }
-                // 4. ROUTE: this member takes the record only if its key rendezvous-routes to it and the
-                //    key is free. A not-owner / busy offset is skipped WITHOUT a claim, left for its owner
-                //    (or until the key's earlier in-flight record drains). A vanished router (mode
-                //    reverted mid-poll) is treated as not-deliverable-here and skipped.
-                let decision = self.named_group_mut(id, group).and_then(|g| {
-                    g.router
-                        .as_ref()
-                        .map(|r| r.decide(member, &record.key, off))
-                });
-                if decision != Some(RouteDecision::Deliver) {
-                    offset += 1;
-                    continue;
-                }
-                // 5. Routed here and the key is free: claim now (bumping the delivery count) and resolve
-                //    the 0/1/2-ack disposition, exactly as `poll_in_member` does.
-                let claim = self
-                    .named_group_mut(id, group)
-                    .map(|g| g.leases.claim(off, now));
-                let (token, deliveries) = match claim {
-                    None | Some(Claim::InFlight) => {
-                        offset += 1;
-                        continue;
-                    }
-                    Some(Claim::Exhausted) => return Err(EngineError::GenerationExhausted),
-                    Some(Claim::Granted { token, deliveries }) => (token, deliveries),
-                };
-                match self.delivery.disposition(deliveries) {
-                    Disposition::Deliver => {
-                        // Mark the key busy so its NEXT record does not route until this one drains,
-                        // preserving per-key order across the group's members.
-                        if let Some(g) = self.named_group_mut(id, group) {
-                            if let Some(r) = g.router.as_mut() {
-                                r.mark_in_flight(&record.key, off);
-                            }
-                        }
-                        self.counters.delivered += 1;
-                        if deliveries > 1 {
-                            self.counters.redelivered += 1;
-                        }
-                        // Per-stream metric parity (#600): this NAMED stream's own delivered count.
-                        self.registry.record_stream_delivered(id.name().as_bytes());
-                        return Ok(Poll::Message(Delivery {
-                            offset: off,
-                            token,
-                            deliveries,
-                            record,
-                        }));
-                    }
-                    Disposition::DeadLetter => {
-                        // Drop the lease and FREE the key, then dead-letter OUTSIDE the borrow (per-stream
-                        // DLQ, #1110) below, exactly as the plain path; clearing the key mirrors
-                        // `poll_in_member`'s DeadLetter arm so the poisoned key is not left busy forever.
-                        if let Some(g) = self.named_group_mut(id, group) {
-                            g.leases.ack(&token);
-                            if let Some(r) = g.router.as_mut() {
-                                r.clear_offset(off);
-                            }
-                        }
-                        dead_letter = Some((off, deliveries, record));
-                        break;
-                    }
-                }
-            }
-            // Skip an already-acked offset and claim the next deliverable lease (scoped group borrow).
-            let Some(claim) = self.named_group_mut(id, group).map(|g| {
-                if g.cursor.is_acked(off) {
-                    None
-                } else {
-                    Some(g.leases.claim(off, now))
-                }
-            }) else {
-                return Ok(Poll::Idle);
-            };
-            let (token, deliveries) = match claim {
-                None | Some(Claim::InFlight) => {
-                    offset += 1;
-                    continue;
-                }
-                Some(Claim::Exhausted) => return Err(EngineError::GenerationExhausted),
-                Some(Claim::Granted { token, deliveries }) => (token, deliveries),
-            };
-            // Read the leased record off THIS stream's storage, now that the group borrow above has
-            // ended: its own log, or the SHARED-WAL demux read at this position (#597 — the stored
-            // tag is re-verified and the offset remapped to the position, so everything below is
-            // mode-agnostic; a shared read never returns a sparse offset, positions are dense).
-            let read = if let Some(wal) = self.shared_wal.as_ref() {
-                read_one(wal.read_at(id, offset), off)?
-            } else {
-                match self.streams.get(id) {
-                    Some(log) => read_one(log.read_from(off, 1), off)?,
-                    None => return Ok(Poll::Idle),
-                }
-            };
-            let record = match read {
-                Ok(record) => record,
-                Err(range) => {
-                    let Some(g) = self.named_group_mut(id, group) else {
-                        return Ok(Poll::Idle);
-                    };
-                    g.leases.ack(&token);
-                    if filtered_from.is_some() {
-                        // The notice about the messages filtered out so far goes first.
-                        break;
-                    }
-                    let to = g.give_up(off, &range, now);
-                    return Ok(self.given_up(id.name(), group, off, to, &range));
-                }
-            };
-            // COMPACTION HOLE (#337/#566): the read returned a record ABOVE the leased `off`, so `off`
-            // was compacted away and the whole run `[off, record.offset)` is absent. Release the lease
-            // just claimed at `off`, ack the group cursor across the entire hole (nothing to deliver
-            // there), and surface `Poll::Compacted` — byte-for-byte the default `poll_in` sparse-offset
-            // handling, mapped by the session to `GapMarker(reason=COMPACTED)`. A dense (non-compacted)
-            // named log always matches `record.offset == off`, so this branch is never taken and the
-            // hot path is unchanged.
-            if record.offset != off {
-                if let Some(g) = self.named_group_mut(id, group) {
-                    g.leases.ack(&token);
-                    let mut hole = offset;
-                    while hole < record.offset.get() {
-                        g.cursor.ack(Offset::new(hole));
-                        hole += 1;
-                    }
-                }
-                return Ok(Poll::Compacted {
-                    from: off,
-                    to: record.offset,
-                });
-            }
-            // PER-SUBJECT FILTER (#594-B): a filtered group delivers ONLY records whose stored subject
-            // matches. A non-match (or a subject-less record, D2) is committed past WITHOUT delivery
-            // (release the lease, advance the DURABLE cursor, #681) and its skip accumulated; a MATCH
-            // that ends a pending run flushes ONE coalesced `Poll::Filtered` and STASHES the match for
-            // the next poll — reusing the exact `poll_in` machinery so the named path never re-reads a
-            // record (no re-scan cliff). An unfiltered group skips this whole block.
-            if let Some(pattern) = filter.as_ref() {
-                if !Self::record_matches_subject_filter(pattern, &record) {
-                    if let Some(g) = self.named_group_mut(id, group) {
-                        g.leases.ack(&token);
-                        g.cursor.ack(off);
-                    }
-                    self.counters.filtered = self.counters.filtered.saturating_add(1);
-                    // Per-stream metric parity (#600): this NAMED stream's own filtered count.
-                    self.registry.record_stream_filtered(id.name().as_bytes());
-                    if filtered_from.is_none() {
-                        filtered_from = Some(offset);
-                    }
-                    offset += 1;
-                    continue;
-                }
-            }
-            // DELAYED-delivery HOLD (V2-M4, #555), named plain path: an un-due record is INVISIBLE
-            // — release the just-claimed lease (removing it whole, so the un-due claim never counts
-            // toward MaxDeliver) and STOP without advancing the durable cursor, holding the group
-            // at the un-due record; due records release in log-sequence order (FIFO-with-delays,
-            // see `record_is_undue`). After the filter non-match skip (a record this group never
-            // delivers must not hold it) and BEFORE the filter match-stash below (a stashed match
-            // delivers zero-read on the NEXT poll, which must never smuggle out an un-due record).
-            // The un-advanced durable cursor is also what pins this stream's reap protect floor
-            // (`min_committed_offset_named`), keeping the un-due record retention-safe (#566).
-            if Self::record_is_undue(now_unix_millis, &record) {
-                if let Some(g) = self.named_group_mut(id, group) {
-                    g.leases.ack(&token);
-                }
-                break;
-            }
-            // (Reached only under a filter: `filtered_from` accumulates only in the non-match arm.)
-            if let Some(from) = filtered_from.take() {
-                // Flush the coalesced skip run BEFORE delivering this match. STASH the already-read,
-                // already-leased match for the next poll (a `Deliver` disposition) so it is not read
-                // twice; a rare `DeadLetter` match releases its lease and is re-derived after the gap
-                // (the poison path stays the normal named DeadLetter arm below). Either way surface
-                // the gap span `[from, off)` now.
-                match self.delivery.disposition(deliveries) {
-                    Disposition::Deliver => {
-                        if let Some(g) = self.named_group_mut(id, group) {
-                            g.pending_match = Some(Delivery {
-                                offset: off,
-                                token,
-                                deliveries,
-                                record,
-                            });
-                        }
-                    }
-                    Disposition::DeadLetter => {
-                        if let Some(g) = self.named_group_mut(id, group) {
-                            g.leases.ack(&token);
-                        }
-                    }
-                }
-                return Ok(Poll::Filtered {
-                    from: Offset::new(from),
-                    to: off,
-                });
-            }
-            match self.delivery.disposition(deliveries) {
-                Disposition::Deliver => {
-                    self.counters.delivered += 1;
-                    if deliveries > 1 {
-                        self.counters.redelivered += 1;
-                    }
-                    // Per-stream metric parity (#600): this NAMED stream's own delivered count.
-                    self.registry.record_stream_delivered(id.name().as_bytes());
-                    return Ok(Poll::Message(Delivery {
-                        offset: off,
-                        token,
-                        deliveries,
-                        record,
-                    }));
-                }
-                Disposition::DeadLetter => {
-                    // CAPTURE the poison and break: the crash-atomic per-stream DLQ move (forensic
-                    // copy + the `DeadLetter` advisory via `Poll::Parked`) and the cursor commit happen
-                    // BELOW, after this scoped group borrow is released (the sink append needs
-                    // `&mut self`), exactly as the default stream's poll does (#681 DLQ follow-up). The
-                    // lease is dropped HERE so the in-flight bookkeeping is correct regardless of the
-                    // move's result. `dead_lettered` is bumped by the move (once, after the durable
-                    // append), never here, so the count is never double-charged.
-                    if let Some(g) = self.named_group_mut(id, group) {
-                        g.leases.ack(&token);
-                    }
-                    dead_letter = Some((off, deliveries, record));
-                    break;
-                }
-            }
-        }
-        // Flush a coalesced FILTERED-skip run that reached the window end (#594-B): the durable per-
-        // stream cursor was already advanced past `[filtered_from, offset)`, so surface ONE
-        // `Poll::Filtered` for the whole run. (No `sync_consumer_lag` here: the default-stream lag
-        // registry is not keyed by named-stream groups; the named cursor's durability is #681's.) A
-        // terminal dead-letter capture always leaves `filtered_from` None (the filtered-match path
-        // returns its gap inline), so a gap run and a poison capture never coexist here.
-        if let Some(from) = filtered_from {
-            return Ok(Poll::Filtered {
-                from: Offset::new(from),
-                to: Offset::new(offset),
-            });
-        }
-        // A poison captured above: run the crash-atomic per-stream DLQ move OUTSIDE the group borrow —
-        // APPEND+FSYNC the forensic copy to every one of this stream's own target sinks (#551 fan-out;
-        // the fixed per-stream `dlq/` when no exchange is configured), THEN commit the cursor past
-        // it and return `Poll::Parked` (the session maps it to the `DeadLetter` advisory). Byte-for-byte
-        // the default stream's `dead_letter_in`, keyed to this stream's own sinks (#681 DLQ follow-up).
-        if let Some((off, deliveries, record)) = dead_letter {
-            return self.named_dead_letter_in(id, group, off, deliveries, record);
-        }
-        Ok(Poll::Idle)
+        stream.group(group, self.max_groups, self.lease_config, now)
     }
 
     /// Lazily opens (recovering its per-group dead-lettered offset set) a NAMED stream's own durable
@@ -9941,75 +9022,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .and_then(|slots| slots.get_mut(slot))
             .and_then(Option::as_mut)
             .ok_or(EngineError::MissingRecord { offset: 0 })
-    }
-
-    /// Performs the crash-atomic, EXACTLY-ONCE-PER-TARGET dead-letter move for a poison message of
-    /// NAMED stream `id`'s work-group `group` at source offset `off` after `attempt` deliveries
-    /// (#681 DLQ follow-up, #551 fan-out), then commits that group's cursor past it and returns
-    /// [`Poll::Parked`]. The per-stream twin of [`Engine::dead_letter_in`], keyed to this stream's
-    /// OWN sinks.
-    ///
-    /// The ordering is the SAME crash-safety contract as the default stream: APPEND the poison record
-    /// to EVERY per-stream target sink and FSYNC each, THEN commit the source cursor (in memory; the
-    /// named cursor's durability is the lagging #681 checkpoint). A crash anywhere before the commit
-    /// leaves the source uncommitted (it redelivers and is re-poisoned) with any already-appended
-    /// targets durable; on reopen each target's eagerly-/lazily-rebuilt per-group EXACT dead-lettered
-    /// set makes its re-poison a no-op append and appends only the missing targets, so the message is
-    /// committed-past with EXACTLY ONE copy per target. A configured dead-letter EXCHANGE routes to
-    /// its targets under this stream's own tree and records the reason (the #1110 gap closed); with
-    /// none this is the reason-less v1 append to the fixed per-stream `dlq/`, byte-identical to the
-    /// default stream's fixed-DLQ max-deliver path.
-    ///
-    /// The lease was already dropped by the caller, so on success the message holds no lease and never
-    /// redelivers.
-    ///
-    /// # Errors
-    /// Propagates a storage error from the DLQ append or its fsync; on any error the source cursor is
-    /// NOT committed, so the poison redelivers rather than being lost or half-moved.
-    fn named_dead_letter_in(
-        &mut self,
-        id: &StreamId,
-        group: &str,
-        off: Offset,
-        attempt: u32,
-        record: OwnedRecord,
-    ) -> Result<Poll, EngineError> {
-        // FAN OUT to every dead-letter target of THIS stream (#551), each rooted at
-        // `streams/<hex(name)>/<target>/`, BEFORE committing the source cursor.
-        let reason = DeadLetterReason::MaxDeliverExceeded;
-        self.fan_out_dead_letter(id, group, attempt, &record, reason)?;
-        // Every target's record is now durable (or already was), so commit the source cursor past the
-        // poison: drop nothing, never redeliver. In-memory here (the named cursor's durability is the
-        // lagging #681 checkpoint), the idempotent sets covering the crash window as described above.
-        let committed = if let Some(g) = self.named_group_mut(id, group) {
-            g.cursor.ack(off);
-            g.cursor.committed().get()
-        } else {
-            // Unreachable: the poll path resolved this group immediately before capturing the poison.
-            off.get().saturating_add(1)
-        };
-        self.counters.dead_lettered = self.counters.dead_lettered.saturating_add(1);
-        self.last_dead_lettered = Some(off);
-        // Per-stream metric parity (#600): this NAMED stream's own dead-lettered (poison) count.
-        self.registry
-            .record_stream_dead_lettered(id.name().as_bytes());
-        // #800: prune this stream's every open target sink's dedup set below the group's committed
-        // watermark — those source offsets can never redeliver or re-poison, bounding the per-group
-        // set by the in-flight window.
-        self.prune_dead_letters(id, group, committed);
-        Ok(Poll::Parked {
-            offset: off,
-            record,
-        })
-    }
-
-    /// Mutably borrows work-group `group` of NAMED stream `id`, or `None` if the stream or group is
-    /// not present (#676). The single resolution point for the per-stream consume/ack paths, so they
-    /// never `.expect()` (the missing case is handled, not a panic).
-    fn named_group_mut(&mut self, id: &StreamId, group: &str) -> Option<&mut WorkGroup> {
-        self.named_streams
-            .get_mut(id)
-            .and_then(|s| s.groups.get_mut(group))
     }
 
     /// Acks `token` in work-group `group` of the stream named `stream` (#676): the default stream
@@ -11253,22 +10265,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
-    /// What to tell the consumer of a group that [`WorkGroup::give_up`] moved from `from` to `to`.
-    fn given_up(
-        &mut self,
-        stream: &str,
-        group: &str,
-        from: Offset,
-        to: Offset,
-        range: &DamagedRange,
-    ) -> Poll {
-        if from.get() < range.from {
-            // Compaction removed these messages. The next poll finds the damaged ones.
-            return Poll::Compacted { from, to };
-        }
-        Poll::Damaged(self.damage_gap(stream, group, from, to, range))
-    }
-
     /// Accounts for damaged messages that `group` is moved past, and describes them for its consumer. The
     /// log reports the damage itself when it finds it.
     fn damage_gap(
@@ -11351,43 +10347,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             backpressure.retry_shed = backpressure.retry_shed.saturating_add(1);
         }
         throttle
-    }
-
-    /// The retry-throttle redelivery decision (#402), as an ASSOCIATED function over the disjoint
-    /// fields (`backpressure`, `delivery`, `lease_config`) plus the polled group's `leases`, so the
-    /// `poll` loops can call it while holding a `&mut WorkGroup` borrow. Returns `true` if the offset
-    /// is a REDELIVERY (an expired lease, so the next claim would be attempt >= 2) AND the broker-side
-    /// retry budget is exhausted, in which case it DEFERS the redelivery (pushes the lease deadline
-    /// out by the next attempt's backoff, floored to one visibility window) WITHOUT bumping the
-    /// attempt count or the generation: the redelivery is SPACED OUT, never dropped, so the
-    /// at-least-once message still redelivers on a later poll until `MaxDeliver` routes it to the DLQ
-    /// (no data loss). A FIRST delivery (no lease) returns `false` and is never throttled. When the
-    /// budget is disabled (the default), it returns `false` and the redelivery path is unchanged. The
-    /// throttle counts in `ironbus_retry_shed_total{side="broker"}` (a throttle is never silent).
-    fn retry_throttle_defer(
-        backpressure: &mut Backpressure,
-        delivery: &DeliveryConfig,
-        lease_config: LeaseConfig,
-        leases: &mut LeaseTable,
-        off: Offset,
-        now: u64,
-    ) -> bool {
-        let Some(prior_attempt) = leases.pending_redelivery_attempt(off, now) else {
-            // Not a redelivery candidate (no lease, or the lease is still active): never throttled.
-            return false;
-        };
-        if !Self::retry_budget_throttle(backpressure, now) {
-            return false;
-        }
-        // The deferral delay: the configured backoff for the NEXT attempt, floored to one visibility
-        // window, so the storm is spaced out by at least a real interval (a deferral always makes
-        // progress in time).
-        let next_attempt = prior_attempt.saturating_add(1);
-        let defer = delivery
-            .nack_backoff(next_attempt)
-            .max(lease_config.visibility_nanos.max(1));
-        leases.defer_redelivery(off, now, defer);
-        true
     }
 
     /// Accounts `n` LEVEL-0 (no-ack / fire-and-forget) byte-cap sheds that the CONNECTION-THREAD
@@ -12505,7 +11464,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         // Settle an ELAPSED pause window first (#771), exactly as the sweep does, so the predicate
         // below never judges the group through an un-settled window. A group still MID-pause is
-        // refused by `is_evictable` (the pause is an operator hold that outlives the subscriber —
+        // refused by `is_evictable` (the pause is an operator hold that outlives the subscriber:
         // that is the point of a pause surviving reconnects), and the natural sweep reclaims it
         // after the window elapses if it stays idle.
         let _ = g.pause_active(now);
@@ -12528,420 +11487,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// storage error from reading the record.
     pub fn poll(&mut self, now: u64) -> Result<Poll, EngineError> {
         self.poll_in(DEFAULT_GROUP, now)
-    }
-
-    /// Like [`Engine::poll`] but for a named work-group (#9): the group has its own committed
-    /// cursor and in-flight lease set over the shared log, so a broadcast subscriber sees every
-    /// message and a competing group shares the work, each independent of the others. The group
-    /// is created (at offset 0) on first use. The returned token is only meaningful within
-    /// `group` (the lease generation space is per-group).
-    ///
-    /// # Errors
-    /// As [`Engine::poll`].
-    /// A thin timing wrapper over [`Engine::poll_in_timed`] that records the deliver request-path
-    /// latency (#570): one clock-seam read at entry, the inner scan, and — ONLY when the poll handed
-    /// out a delivery ([`Poll::Message`]) — one allocation-free `observe` of the engine time the poll
-    /// took. An idle/parked/truncated poll records nothing (no delivery happened), so the histogram is
-    /// the distribution of latencies for polls that actually delivered.
-    pub fn poll_in(&mut self, group: &str, now: u64) -> Result<Poll, EngineError> {
-        let outcome = self.poll_in_timed(group, now);
-        if matches!(outcome, Ok(Poll::Message(_))) {
-            let deliver_nanos = self.log.now_monotonic().saturating_sub(now);
-            self.registry.observe_deliver_nanos(deliver_nanos);
-        }
-        outcome
-    }
-
-    // The poll loop is one cohesive scan (truncation, compaction-hole, retry-throttle, claim,
-    // disposition, dead-letter capture); splitting it would scatter the single in-flight-window walk
-    // across helpers and obscure the order the cases must be checked in. Mirrors `poll_in_member`.
-    #[allow(clippy::too_many_lines)]
-    fn poll_in_timed(&mut self, group: &str, now: u64) -> Result<Poll, EngineError> {
-        // Mark the group being polled active FIRST (if it is already live), so the sweep below never
-        // evicts the very group this poll is about to drain (#277): a poll IS activity, so refreshing
-        // its last-activity before the sweep keeps a self-poll of an otherwise-idle group from
-        // needlessly evicting-and-re-creating it.
-        if let Some(g) = self.groups.get_mut(group) {
-            g.last_activity = now;
-            // A poll is a consumer interaction (#424): the group now pins the retention floor.
-            g.touched = true;
-        }
-        // Sweep idle named groups against the clock seam at the START of every poll (#277), BEFORE
-        // the cap gate below, so an evicted slot is freed in time to admit a new group on this same
-        // poll: a group at a previously-full cap can be (re-)created the moment an idle peer is
-        // reclaimed. The just-refreshed `group` is never evicted here, nor is the default group, a
-        // behind group, or a group with in-flight leases.
-        self.sweep_idle_groups(now);
-        // Create a new group only if it is well-named and the group cap allows it (#240):
-        // this bounds memory once the wire can name groups. The default group and any
-        // existing group are exempt (already present, so they never hit this gate); a
-        // `max_groups` of `0` means unlimited, so the cap check is skipped entirely.
-        if !self.groups.contains_key(group) {
-            validate_group_name(group)?;
-            if self.max_groups != 0 && self.groups.len() >= self.max_groups {
-                return Err(EngineError::TooManyGroups {
-                    max: self.max_groups,
-                });
-            }
-            // Allocate the group, RESUMING from its durable checkpoint if one is present (#277): a
-            // group EVICTED earlier in this process left its `cursor-<hex>.ckpt` at the head, so the
-            // re-creation resumes at the head and redelivers nothing it had acked. A genuinely new
-            // group has no checkpoint and starts at offset 0 (the unchanged first-poll behavior).
-            self.ensure_group(group, now)?;
-        }
-        // The oldest record still in the durable log: it rises above 0 only once the disk-full
-        // drop-oldest policy (#82) has force-reaped a prefix. Read it BEFORE borrowing the group
-        // mutably (it borrows the log immutably).
-        let earliest = self.log.earliest_offset().get();
-        let lease_config = self.lease_config;
-        // The TTL knobs read ONCE before the group borrow (V2-M4, #549): the per-stream default TTL,
-        // the wall-clock seam instant the whole scan checks deadlines against (so expiry is
-        // seam-anchored and `ManualClock`-deterministic with no per-record clock read in the hot
-        // scan), and whether an expired message routes to a dead-letter exchange. All read here
-        // because the group borrow below cannot coexist with a later `&self` read.
-        let default_ttl = self.default_message_ttl;
-        let now_unix_millis = self.log.now_unix_millis();
-        let dead_letters_expired = self.dead_letters_expired();
-        let g = self
-            .groups
-            .entry(group.to_string())
-            .or_insert_with(|| WorkGroup::new(lease_config, now));
-        // Stamp last-activity again (#277): redundant for a group refreshed before the sweep, but it
-        // also covers a freshly created/resumed group and the `or_insert_with` fallback, so EVERY
-        // poll (deliverable or idle) keeps the polled group alive against the next sweep.
-        g.last_activity = now;
-        g.touched = true;
-        // The PAUSE gate (#771): a paused group's poll is Idle WITHOUT scanning, claiming, or
-        // observing lease expiry — the stashed match, truncation reset, and redelivery scan below
-        // are all deferred until the window elapses (auto-resume, settled inside the gate) or an
-        // explicit resume. Placed AFTER the activity stamp so a polled-while-paused group is never
-        // idle-evicted out from under its pause.
-        if g.pause_active(now) {
-            return Ok(Poll::Idle);
-        }
-        // Deliver a match a prior filtered scan STASHED after flushing its coalesced gap (#594),
-        // BEFORE anything else: the record was already read and leased, so this is a zero-read
-        // delivery of the match that immediately follows the just-emitted gap. Drained first so it
-        // is never lost to a below-earliest reset (a stashed match sits above `committed`).
-        if let Some(d) = g.pending_match.take() {
-            self.counters.delivered = self.counters.delivered.saturating_add(1);
-            if d.deliveries > 1 {
-                self.counters.redelivered = self.counters.redelivered.saturating_add(1);
-            }
-            return Ok(Poll::Message(d));
-        }
-        let committed = g.cursor.committed().get();
-        // Below-earliest truncation signal (#84): if this group's next-deliverable offset (its
-        // committed cursor) is below the oldest retained record, its data was force-reaped out from
-        // under it. Reset the cursor UP to `earliest` (resuming at the oldest record still present,
-        // dropping the now-meaningless acked-ahead set and in-flight leases that referenced reaped
-        // records) and surface the truncation ONCE. After the reset `committed == earliest`, so a
-        // subsequent poll is no longer below earliest and never re-truncates the same gap.
-        if committed < earliest {
-            g.cursor = AckCursor::resume(Offset::new(earliest));
-            g.leases = LeaseTable::new(lease_config);
-            // The reset advanced this group's committed cursor UP to `earliest`, so push the new
-            // floor to the lag registry (#97), keeping the consumer-lag series correct after a
-            // below-earliest truncation (the `g` borrow has ended).
-            self.sync_consumer_lag(group, earliest);
-            return Ok(self.truncated("", group, committed, earliest));
-        }
-        let flushed = self.log.flushed_offset().get();
-        // The delivery window: at most `max_in_flight` offsets above the committed cursor,
-        // and never past the durable end.
-        let window_end = committed
-            .saturating_add(u64::from(self.max_in_flight))
-            .min(flushed);
-
-        let mut offset = committed;
-        // The poison message (claimed but over max-deliver) to dead-letter, captured so the
-        // crash-atomic DLQ move runs OUTSIDE the borrow of `g` (the DLQ append needs `&mut self`
-        // for the sink, which cannot coexist with the live `&mut self.groups` borrow).
-        let mut dead_letter: Option<(Offset, LeaseToken, u32, OwnedRecord)> = None;
-        // A TTL-EXPIRED message to route to the dead-letter EXCHANGE (V2-M4, #549/#551), captured the
-        // same way (the DLX append needs `&mut self`). Only used when an exchange + the expired flag
-        // are configured; otherwise an expired record is committed-past INLINE (reclaim, no DLX).
-        let mut expired_dlx: Option<(Offset, u32, OwnedRecord)> = None;
-        // Whether the scan committed past at least one INLINE-reclaimed expired record (#549), so the
-        // consumer-lag floor is synced ONCE after the borrow ends (no per-record `&mut self` call).
-        let mut expired_inline = false;
-        // The per-subject FILTER (#594): the group's subject pattern, CLONED once so the immutable
-        // pattern borrow does not conflict with the mutable group access in the scan (the clone is a
-        // short pattern string, once per poll). `None` (unfiltered) leaves the scan byte-for-byte the
-        // historical path. `filtered_from` accumulates the START of the current run of skipped
-        // (non-matching) offsets, coalesced into ONE `Poll::Filtered` at the next match or window end.
-        let filter_str = g.filter.clone();
-        let filter = filter_str
-            .as_deref()
-            .and_then(|p| SubjectPattern::parse(p).ok());
-        let mut filtered_from: Option<u64> = None;
-        while offset < window_end {
-            let off = Offset::new(offset);
-            if g.cursor.is_acked(off) {
-                offset += 1;
-                continue;
-            }
-            // RETRY-THROTTLE enforcement (#402): a REDELIVERY under an exhausted budget is DEFERRED
-            // (spaced out), never dropped. See [`Engine::retry_throttle_defer`]. A `true` means it was
-            // deferred this poll, so skip it (it redelivers later, at-least-once intact).
-            if Self::retry_throttle_defer(
-                &mut self.backpressure,
-                &self.delivery,
-                self.lease_config,
-                &mut g.leases,
-                off,
-                now,
-            ) {
-                offset += 1;
-                continue;
-            }
-            match g.leases.claim(off, now) {
-                Claim::InFlight => {
-                    offset += 1;
-                }
-                Claim::Exhausted => return Err(EngineError::GenerationExhausted),
-                Claim::Granted { token, deliveries } => {
-                    let record = match read_one(self.log.read_from(off, 1), off)? {
-                        Ok(record) => record,
-                        Err(range) => {
-                            g.leases.ack(&token);
-                            if filtered_from.is_some() {
-                                // The notice about the messages filtered out so far goes first.
-                                break;
-                            }
-                            let to = g.give_up(off, &range, now);
-                            let committed = g.cursor.committed().get();
-                            self.sync_consumer_lag(group, committed);
-                            return Ok(self.given_up("", group, off, to, &range));
-                        }
-                    };
-                    // SPARSE-OFFSET tolerance for a compacted log (#337): if the record the read
-                    // returned is NOT at `off`, then `off` was COMPACTED AWAY (a superseded value
-                    // removed by a later record for its key). The read advanced to the next present
-                    // survivor at `record.offset`, so the WHOLE half-open run `[off, record.offset)`
-                    // is compacted-away (every offset between is absent). A compaction gap is NOT data
-                    // loss and NOT a missing record: those offsets are ALREADY-SATISFIED (nothing to
-                    // deliver there), so the cursor is acked past the entire run as if each had been
-                    // acked. The lease just claimed at `off` is released first. This is the interior,
-                    // sparse-offset twin of the below-earliest trim above: a trim reaps a PREFIX (the
-                    // `committed < earliest` branch returns `Poll::Truncated`), whereas this hole is
-                    // ABOVE `earliest` with the segment still present, so it is surfaced as the
-                    // distinct `Poll::Compacted` (the caller maps it to `GapMarker(reason=COMPACTED)`
-                    // for a capable consumer, #346/#411; a non-capable consumer silently advances). For
-                    // a dense (non-compacted) log the offsets always match, so this branch is never
-                    // taken and the hot path is unchanged.
-                    if record.offset != off {
-                        g.leases.ack(&token);
-                        let mut hole = offset;
-                        while hole < record.offset.get() {
-                            g.cursor.ack(Offset::new(hole));
-                            hole += 1;
-                        }
-                        return Ok(Poll::Compacted {
-                            from: off,
-                            to: record.offset,
-                        });
-                    }
-                    // TTL EXPIRY (V2-M4, #549): a record whose effective TTL has passed against the
-                    // wall-clock seam is EXPIRED — it is NEVER delivered. The lease just claimed is
-                    // dropped. With a dead-letter exchange + the expired flag configured, capture it
-                    // for the crash-atomic DLX move below (reason TtlExpired); otherwise SKIP it on
-                    // read: commit the cursor past it INLINE (it is reclaimed by the segment reap,
-                    // bounded, no per-message timer) and keep scanning for a live message. Either way
-                    // it is ACCOUNTED (the `expired` or `dead_lettered` counter), never silently
-                    // dropped. The non-TTL fast path returns false here, so the hot scan is unchanged.
-                    if Self::record_is_expired(default_ttl, now_unix_millis, &record) {
-                        g.leases.ack(&token);
-                        if dead_letters_expired {
-                            expired_dlx = Some((off, deliveries, record));
-                            break;
-                        }
-                        g.cursor.ack(off);
-                        if let Some(router) = g.router.as_mut() {
-                            router.clear_offset(off);
-                        }
-                        self.counters.expired += 1;
-                        expired_inline = true;
-                        offset += 1;
-                        continue;
-                    }
-                    // PER-SUBJECT FILTER (#594, V2-M2): a filtered group delivers ONLY records whose
-                    // stored subject matches its pattern. A NON-match (or a record with no stored
-                    // subject — a plain publish, treated as non-matching, D2) is committed past WITHOUT
-                    // delivery (the lease just claimed is released, the durable cursor advances, the
-                    // key-router offset is cleared) and the run of skips is accumulated. When a MATCH
-                    // ends a pending run, the coalesced `Poll::Filtered` is surfaced FIRST and the match
-                    // is deferred to the next poll (the lease is released so it re-claims), exactly as
-                    // the compaction-hole path defers the post-hole record. An unfiltered group takes
-                    // neither branch, so the hot scan is byte-for-byte unchanged.
-                    if let Some(pattern) = filter.as_ref() {
-                        if !Self::record_matches_subject_filter(pattern, &record) {
-                            g.leases.ack(&token);
-                            g.cursor.ack(off);
-                            if let Some(router) = g.router.as_mut() {
-                                router.clear_offset(off);
-                            }
-                            self.counters.filtered = self.counters.filtered.saturating_add(1);
-                            if filtered_from.is_none() {
-                                filtered_from = Some(offset);
-                            }
-                            offset += 1;
-                            continue;
-                        }
-                    }
-                    // DELAYED-delivery HOLD (V2-M4, #555): a record whose broker-resolved due-
-                    // instant lies in the future is INVISIBLE — the scan releases the just-claimed
-                    // lease (removing it whole, so the un-due claim never counts a delivery
-                    // attempt toward MaxDeliver and never leaves in-flight residue) and STOPS
-                    // WITHOUT advancing the cursor, holding the group at the un-due record. Due
-                    // records therefore release strictly in log-sequence order (FIFO-with-delays;
-                    // the honest head-of-line property is documented on `record_is_undue`). Placed
-                    // AFTER the TTL check (an expired record is reclaimed whether or not it is
-                    // due — a TTL that elapses before the due-instant expires the record
-                    // un-delivered) and AFTER the filter non-match skip (a record this group will
-                    // NEVER deliver must not hold it), but BEFORE the filter match-stash below (a
-                    // stashed match is delivered zero-read on the NEXT poll, which must never
-                    // smuggle out an un-due record). The un-advanced cursor is also what keeps the
-                    // un-due record retention-safe: the reap's protect floor is the min committed
-                    // offset of the touched groups, which this hold pins. The non-delayed fast
-                    // path is one 4-byte compare.
-                    if Self::record_is_undue(now_unix_millis, &record) {
-                        g.leases.ack(&token);
-                        break;
-                    }
-                    // (Reached only under a filter: `filtered_from` accumulates only in the
-                    // non-match arm above, so no `filter.is_some()` re-check is needed here.)
-                    if let Some(from) = filtered_from.take() {
-                        // Flush the coalesced skip run BEFORE delivering this match. To avoid a
-                        // second read of the match (the re-scan cliff), STASH the already-read,
-                        // already-leased match for the next poll to deliver — but ONLY when its
-                        // disposition is `Deliver`; a `DeadLetter` match (over max-deliver) is rare,
-                        // so release its lease and let the next poll re-derive the dead-letter after
-                        // the gap, keeping the poison path unchanged. Either way, surface the gap
-                        // span `[from, off)` now.
-                        match self.delivery.disposition(deliveries) {
-                            Disposition::Deliver => {
-                                g.pending_match = Some(Delivery {
-                                    offset: off,
-                                    token,
-                                    deliveries,
-                                    record,
-                                });
-                            }
-                            Disposition::DeadLetter => {
-                                g.leases.ack(&token);
-                            }
-                        }
-                        return Ok(Poll::Filtered {
-                            from: Offset::new(from),
-                            to: off,
-                        });
-                    }
-                    match self.delivery.disposition(deliveries) {
-                        Disposition::Deliver => {
-                            self.counters.delivered += 1;
-                            if deliveries > 1 {
-                                self.counters.redelivered += 1;
-                            }
-                            return Ok(Poll::Message(Delivery {
-                                offset: off,
-                                token,
-                                deliveries,
-                                record,
-                            }));
-                        }
-                        Disposition::DeadLetter => {
-                            // Capture and break: the durable DLQ move and the cursor commit happen
-                            // below, after the `g` borrow is released. The lease is dropped here so
-                            // the in-flight bookkeeping is correct regardless of the move's result.
-                            g.leases.ack(&token);
-                            dead_letter = Some((off, token, deliveries, record));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        // Flush a coalesced FILTERED-skip run that reached the window end (or that preceded a
-        // break for a dead-letter/expired capture) (#594): the durable cursor was already advanced
-        // past `[filtered_from, offset)`, so sync the consumer-lag floor for the advance and surface
-        // ONE `Poll::Filtered` for the whole run. This runs BEFORE the dead-letter/expired handling
-        // so the gap marker precedes any advisory for a later poison record; that record is
-        // re-derived on the next poll (its capture here is discarded, the cursor never advanced past
-        // it), so nothing is lost.
-        if let Some(from) = filtered_from {
-            let committed = self
-                .groups
-                .get(group)
-                .map_or(0, |g| g.cursor.committed().get());
-            self.sync_consumer_lag(group, committed);
-            return Ok(Poll::Filtered {
-                from: Offset::new(from),
-                to: Offset::new(offset),
-            });
-        }
-        // An EXPIRED-and-DLX'd message (#551) routes to the dead-letter exchange OUTSIDE the group
-        // borrow (the sink append needs `&mut self`), exactly as the max-deliver dead-letter does.
-        if let Some((off, deliveries, record)) = expired_dlx {
-            return self.expire_dead_letter_in(group, off, deliveries, record);
-        }
-        // The inline expiry skip(s) advanced this group's committed cursor past the reclaimed
-        // records; sync the consumer-lag floor ONCE now the borrow has ended (#97/#549).
-        if expired_inline {
-            let committed = self
-                .groups
-                .get(group)
-                .map_or(0, |g| g.cursor.committed().get());
-            self.sync_consumer_lag(group, committed);
-        }
-        match dead_letter {
-            Some((off, _token, deliveries, record)) => {
-                self.dead_letter_in(group, off, deliveries, record)
-            }
-            None => Ok(Poll::Idle),
-        }
-    }
-
-    /// Performs the crash-atomic, EXACTLY-ONCE-PER-TARGET dead-letter move for a poison message in
-    /// `group` at source offset `off` after `attempt` deliveries (#63, #551 fan-out), then commits
-    /// the source group's cursor past it and returns [`Poll::Parked`].
-    ///
-    /// The ordering is the crash-safety contract: APPEND the poison record to EVERY durable target
-    /// sink and FSYNC each, THEN commit the source cursor. A crash anywhere before the commit leaves
-    /// the source uncommitted (it redelivers and is re-poisoned on the next run) with any
-    /// already-appended targets durable; on reopen each target's per-group EXACT dead-lettered set,
-    /// rebuilt from that target itself, makes its re-poison a no-op append and appends only the
-    /// missing targets, so the message is committed-past with exactly one copy per target (see
-    /// [`Engine::fan_out_dead_letter`]). The reconciliation key is the EXACT `(group,
-    /// source_offset)` (#800): an offset already in a target's set is in that sink, so it is not
-    /// re-appended there — but a genuinely new lower offset (poison order is not ascending) is
-    /// appended, never suppressed by a higher one.
-    ///
-    /// The lease has already been dropped by the caller, so on success the message holds no lease
-    /// and never redelivers.
-    fn dead_letter_in(
-        &mut self,
-        group: &str,
-        off: Offset,
-        attempt: u32,
-        record: OwnedRecord,
-    ) -> Result<Poll, EngineError> {
-        // FAN OUT to every dead-letter target (#551) — append+fsync each BEFORE committing the
-        // source cursor, each target guarded by its OWN exact-offset idempotency set (#800). See
-        // `fan_out_dead_letter` for the crash-resume argument. With no exchange this is the single
-        // fixed `dlq/` target via the reason-less v1 append, byte-identical to before #551.
-        let id = StreamId::default_stream();
-        let reason = DeadLetterReason::MaxDeliverExceeded;
-        self.fan_out_dead_letter(&id, group, attempt, &record, reason)?;
-        // Every target's record is now durable (or already was), so commit the source cursor past
-        // the poison message: drop nothing, never redeliver. This is the second, ordered durability
-        // step; only after the appends' fsyncs does the source advance. The shared commit also fires
-        // the Level-2 designated-group dead-letter terminal (#497) and the lag/counter bookkeeping.
-        self.commit_dead_letter_past(group, off);
-        Ok(Poll::Parked {
-            offset: off,
-            record,
-        })
     }
 
     /// Crash-atomically appends the forensic dead-letter copy of `record` to EVERY dead-letter
@@ -13046,126 +11591,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.dlq[slot]
             .as_mut()
             .ok_or(EngineError::MissingRecord { offset: 0 })
-    }
-
-    /// Whether `record` has EXPIRED at the wall-clock seam (V2-M4, #549): its EFFECTIVE TTL (the lower
-    /// of its per-message TTL, decoded from the headers prefix, and `default_ttl`) has a deadline
-    /// (anchored to the record's DURABLE producer `timestamp_ms`, so it survives a restart) that has
-    /// passed at the wall-clock instant `now_unix_millis`. A record with no effective TTL is never
-    /// expired (the non-TTL fast path, byte-identical). Free of `&self` so the poll loop can call it
-    /// while holding a mutable group borrow — the caller reads the wall-clock seam ONCE before the
-    /// borrow ([`Clock::now_unix_millis`], never a raw host-clock read) and threads it in, so the
-    /// deadline is still seam-anchored and `ManualClock`-deterministic, with no per-record clock read
-    /// in the hot scan.
-    fn record_is_expired(default_ttl: Ttl, now_unix_millis: u64, record: &OwnedRecord) -> bool {
-        let (per_message, _original) = decode_ttl_headers(&record.headers);
-        let ttl = Ttl::lower_of(per_message, default_ttl);
-        if ttl.is_none() {
-            return false;
-        }
-        is_expired(ttl, record.timestamp_ms, now_unix_millis)
-    }
-
-    /// Whether `record` is still UN-DUE at the wall-clock seam (V2-M4, #555): its broker-resolved
-    /// `DUE1` due-instant (decoded from the headers prefix, absolute broker-wall Unix ms assigned
-    /// at append) lies in the future at `now_unix_millis`. A record with no due-instant is never
-    /// un-due (the non-delayed fast path, one 4-byte compare). The delivery scans HOLD at the first
-    /// un-due record — they release its just-claimed lease (if any) and stop WITHOUT advancing the
-    /// group cursor — so due records release strictly in LOG-SEQUENCE order (FIFO-with-delays): a
-    /// later-sequence record with an earlier due-instant waits behind it, and NO wall-clock
-    /// comparison between two records ever decides release order (the #555 clock-skew-safety core).
-    /// The honest head-of-line consequence: one long-delayed record delays everything behind it in
-    /// the same group (the documented v1 semantics; an out-of-order-release due-index sidecar is a
-    /// possible follow-up). Free of `&self` for the same borrow reason as
-    /// [`Engine::record_is_expired`]; the caller reads the wall seam once per poll and threads it.
-    fn record_is_undue(now_unix_millis: u64, record: &OwnedRecord) -> bool {
-        ironbus_core::delay::is_undue(&record.headers, now_unix_millis)
-    }
-
-    /// Whether `record`'s STORED subject matches the filtered group's `pattern` (#594). A record with
-    /// NO stored subject (a plain `Pub`/`PubTo`) is NON-MATCHING (D2): it is never swallowed by a `>`
-    /// catch-all — a filter only ever delivers records that were explicitly published on a subject. A
-    /// stored subject that is not valid UTF-8 or not a valid literal subject is likewise non-matching
-    /// (fail-closed), so a corrupted or malformed stored subject can never spuriously match.
-    fn record_matches_subject_filter(pattern: &SubjectPattern<'_>, record: &OwnedRecord) -> bool {
-        if record.subject.is_empty() {
-            return false;
-        }
-        match core::str::from_utf8(&record.subject) {
-            Ok(text) => match Subject::parse_literal(text) {
-                Ok(subject) => pattern.matches(&subject),
-                Err(_) => false,
-            },
-            Err(_) => false,
-        }
-    }
-
-    /// Whether an EXPIRED record should be routed to a dead-letter exchange (V2-M4, #549/#551): only
-    /// when an exchange is configured AND the expired-routing flag is set. Otherwise an expired record
-    /// is reclaimed by retention (skipped on read, committed past, counted in `expired`).
-    fn dead_letters_expired(&self) -> bool {
-        self.dead_letter_expired && self.dead_letter_exchange.is_some()
-    }
-
-    /// Crash-atomically DEAD-LETTERS an EXPIRED message (V2-M4, #549/#551) to the configured exchange,
-    /// recording [`DeadLetterReason::TtlExpired`], then commits the source group's cursor past it and
-    /// returns [`Poll::Parked`]. The ordering and idempotency are identical to [`Engine::dead_letter_in`]
-    /// (APPEND+FSYNC the reason-carrying dead-letter record BEFORE the cursor commit; a redelivered
-    /// re-expired message whose EXACT source offset is already in the per-group dead-lettered set is a
-    /// no-op append, #800), so an expiry is a fully reported, exactly-once event. Used only when
-    /// [`Engine::dead_letters_expired`] holds.
-    fn expire_dead_letter_in(
-        &mut self,
-        group: &str,
-        off: Offset,
-        attempt: u32,
-        record: OwnedRecord,
-    ) -> Result<Poll, EngineError> {
-        // FAN OUT the reason-carrying (TtlExpired) dead-letter to every exchange target and FSYNC
-        // each, BEFORE committing the source cursor: the same crash-safety + per-target idempotency
-        // contract as the max-deliver path (see `fan_out_dead_letter`). A re-expired message whose
-        // EXACT source offset is already durable in a target skips that target (#800).
-        let id = StreamId::default_stream();
-        let reason = DeadLetterReason::TtlExpired;
-        self.fan_out_dead_letter(&id, group, attempt, &record, reason)?;
-        self.commit_dead_letter_past(group, off);
-        Ok(Poll::Parked {
-            offset: off,
-            record,
-        })
-    }
-
-    /// Commits a group's cursor PAST a dead-lettered/expired offset and updates the shared
-    /// bookkeeping (key-share router clear, consumer-lag floor, `dead_lettered` counter, the
-    /// last-dead-lettered gauge, and the Level-2 designated-group dead-letter terminal). Shared by the
-    /// max-deliver [`Engine::dead_letter_in`] and the TTL-expiry [`Engine::expire_dead_letter_in`]
-    /// (both append to the durable sink first, then call this), so the post-append commit is identical
-    /// regardless of WHY the message died.
-    fn commit_dead_letter_past(&mut self, group: &str, off: Offset) {
-        let Some(g) = self.groups.get_mut(group) else {
-            // Unreachable: the poll path created/looked up the group before reaching here.
-            return;
-        };
-        g.cursor.ack(off);
-        // key_shared (#64): committing past a dead-lettered offset frees its key (idempotent).
-        if let Some(router) = g.router.as_mut() {
-            router.clear_offset(off);
-        }
-        let committed = g.cursor.committed().get();
-        self.sync_consumer_lag(group, committed);
-        self.counters.dead_lettered += 1;
-        self.last_dead_lettered = Some(off);
-        // The Level-2 dead-letter terminal (#497): if the DESIGNATED confirm group dead-lettered this
-        // offset, fire a `DeadLettered` confirm rather than leaving the producer to wait out the TTL.
-        if group == self.confirm_group {
-            self.confirm_registry
-                .terminate(off, ConfirmStatus::DeadLettered);
-        }
-        // #800: the cursor has committed past `off`, so prune EVERY target sink's dedup set below
-        // the group's committed watermark — those source offsets can never redeliver or re-poison,
-        // so their exact-membership entries are no longer needed. This bounds each per-group set by
-        // the in-flight/ahead window. Only already-open slots (never lazily create one to prune).
-        self.prune_dead_letters(&StreamId::default_stream(), group, committed);
     }
 
     /// Like [`Engine::poll`] but reads the current monotonic time from the engine's own
@@ -13429,12 +11854,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Ok(id) = StreamId::named(stream) else {
             return;
         };
-        let Some(g) = self.named_group_mut(&id, group) else {
+        let (stream, part) = (id, None);
+        let log = LogId { stream, part };
+        let Some(g) = self.group_at_mut(&log, group) else {
             return;
         };
         g.subscribers.remove(&member);
         if g.ephemeral && g.subscribers.is_empty() {
-            self.reap_ephemeral_group_named(&id, group);
+            self.reap_ephemeral_group_named(&log.stream, group);
         }
     }
 
@@ -13772,258 +12199,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .map(|r| r.decide(member, key, offset))
     }
 
-    /// Like [`Engine::poll_in`] but member-aware, for a `key_shared` group (#64): claims and
-    /// returns the next record whose key routes to `member` under the group's CURRENT live-member
-    /// set, preserving per-key order. A record's key maps to one member by rendezvous hash; a
-    /// record with an EMPTY key keeps plain competing distribution (any member may take it). The
-    /// per-key serialization gate plus the lease layer guarantee a member never receives a key's
-    /// next record until the prior one drains or its lease expires, even across a rebalance.
-    ///
-    /// For a group that is NOT `key_shared`, `member` is irrelevant and this behaves EXACTLY like
-    /// [`Engine::poll_in`] (plain competing distribution), so a caller can route every poll through
-    /// here without affecting a `KeyOrdering::None` group.
-    ///
-    /// # Errors
-    /// As [`Engine::poll_in`].
-    // The key-shared poll scan (claim, route, deliver, and the #337 sparse-offset hole skip) is one
-    // cohesive loop; splitting it would thread the router/cursor/lease state through a helper and
-    // obscure the per-offset decision, so the function runs a few lines over the soft limit.
-    #[allow(clippy::too_many_lines)]
-    pub fn poll_in_member(
-        &mut self,
-        group: &str,
-        member: MemberId,
-        now: u64,
-    ) -> Result<Poll, EngineError> {
-        // A non-key_shared group is the unchanged competing path: route straight to `poll_in` so
-        // the default KeyOrdering::None behavior is byte-for-byte the existing code (it sweeps idle
-        // groups and marks activity there).
-        if self.key_ordering_in(group) == KeyOrdering::None {
-            return self.poll_in(group, now);
-        }
-        // Sweep idle named groups at the start of a key_shared poll too (#277), so the seam fires
-        // regardless of which poll entry point a consumer uses. A key_shared group is never itself
-        // evicted (it carries live-member state), so polling one only ever reclaims OTHER idle
-        // plain groups.
-        self.sweep_idle_groups(now);
-        // The group exists and is key_shared (the check above created/looked it up), so the cap and
-        // name gates have already passed via set_key_ordering_in.
-        let earliest = self.log.earliest_offset().get();
-        let lease_config = self.lease_config;
-        // The TTL knobs read ONCE before the group borrow (V2-M4, #549), exactly as in `poll_in`:
-        // the per-stream default TTL, the seam-anchored wall-clock instant, and the expired-routing
-        // flag. Read here because the group borrow below cannot coexist with a later `&self` read.
-        let default_ttl = self.default_message_ttl;
-        let now_unix_millis = self.log.now_unix_millis();
-        let dead_letters_expired = self.dead_letters_expired();
-        let g = self
-            .groups
-            .entry(group.to_string())
-            .or_insert_with(|| WorkGroup::new(lease_config, now));
-        // Mark the key_shared group active (#277); it is never evicted, but keeping its timestamp
-        // current is consistent and cheap.
-        g.last_activity = now;
-        g.touched = true;
-        // The PAUSE gate (#771), the key_shared twin of the plain-competing gate in `poll_in`: a
-        // paused group's poll is Idle without scanning, routing, or observing lease expiry.
-        if g.pause_active(now) {
-            return Ok(Poll::Idle);
-        }
-        let committed = g.cursor.committed().get();
-        // The same below-earliest truncation signal as poll_in (#84): reset the cursor up to the
-        // oldest retained record and surface the truncation once. The router's in-flight key map is
-        // also cleared, since the leases it referenced are gone.
-        if committed < earliest {
-            g.cursor = AckCursor::resume(Offset::new(earliest));
-            g.leases = LeaseTable::new(lease_config);
-            if let Some(router) = g.router.as_mut() {
-                router.retain_above(Offset::new(earliest));
-            }
-            // The reset advanced this group's committed cursor UP to `earliest`, so push the new
-            // floor to the lag registry (#97), keeping the consumer-lag series correct (#84).
-            self.sync_consumer_lag(group, earliest);
-            return Ok(self.truncated("", group, committed, earliest));
-        }
-        // Prune any in-flight key entry strictly below the committed cursor: only an offset below
-        // it is acked, so its key is no longer busy (the entry at off == committed is not yet acked
-        // and is kept). This keeps the per-key map bounded to the in-flight window (mirrors how the
-        // session prunes its `leased` map past the committed cursor) and also frees a key whose
-        // owner left and whose record was committed past elsewhere.
-        if let Some(router) = g.router.as_mut() {
-            router.retain_above(Offset::new(committed));
-        }
-        let flushed = self.log.flushed_offset().get();
-        let window_end = committed
-            .saturating_add(u64::from(self.max_in_flight))
-            .min(flushed);
-        let mut offset = committed;
-        let mut dead_letter: Option<(Offset, LeaseToken, u32, OwnedRecord)> = None;
-        // The TTL-expiry capture + the lag-sync flag (V2-M4, #549), exactly as in `poll_in`: an
-        // expired record is never routed to any member; with a DLX + the expired flag it is captured
-        // for the crash-atomic move below, otherwise reclaimed inline. The TTL knobs were read above
-        // the group borrow.
-        let mut expired_dlx: Option<(Offset, u32, OwnedRecord)> = None;
-        let mut expired_inline = false;
-        while offset < window_end {
-            let off = Offset::new(offset);
-            if g.cursor.is_acked(off) {
-                offset += 1;
-                continue;
-            }
-            // An offset already actively leased (to this or another member) is skipped without
-            // reading its record: only a free or expired offset is a routing candidate.
-            if !g.leases.is_claimable(off, now) {
-                offset += 1;
-                continue;
-            }
-            // Read the record to learn its key, then ask the router whether THIS member may take
-            // it now. The read is over a single offset; only candidate (claimable) offsets are read.
-            let record = match read_one(self.log.read_from(off, 1), off)? {
-                Ok(record) => record,
-                Err(range) => {
-                    // Which member they were meant for is lost with their keys.
-                    let to = g.give_up(off, &range, now);
-                    let committed = g.cursor.committed().get();
-                    self.sync_consumer_lag(group, committed);
-                    return Ok(self.given_up("", group, off, to, &range));
-                }
-            };
-            // SPARSE-OFFSET tolerance for a compacted log (#337): a record returned at an offset
-            // ABOVE `off` means `off` was COMPACTED AWAY (a superseded value). The read advanced to
-            // the next present survivor at `record.offset`, so the whole half-open run
-            // `[off, record.offset)` is compacted-away. Those offsets are already-satisfied (nothing
-            // to deliver, never routed), so the cursor is acked past the entire run. The compacted
-            // offsets were never claimed, so the router holds no entry for them. This is surfaced as
-            // the distinct `Poll::Compacted` (the caller maps it to `GapMarker(reason=COMPACTED)` for
-            // a capable consumer, #346/#411; a non-capable member silently advances), the interior
-            // twin of the below-earliest trim above (which returns `Poll::Truncated`). For a dense log
-            // this branch is never taken.
-            if record.offset != off {
-                let mut hole = offset;
-                while hole < record.offset.get() {
-                    g.cursor.ack(Offset::new(hole));
-                    hole += 1;
-                }
-                return Ok(Poll::Compacted {
-                    from: off,
-                    to: record.offset,
-                });
-            }
-            // TTL EXPIRY (V2-M4, #549), key_shared path: an expired record is NEVER routed to any
-            // member. No lease is held yet here (the claim is below), so there is nothing to release.
-            // With a dead-letter exchange + the expired flag, capture it for the crash-atomic DLX move
-            // (reason TtlExpired); otherwise SKIP it on read — commit the cursor past it inline (the
-            // segment reap reclaims the bytes, bounded) and keep scanning. Either way it is accounted
-            // (`expired` or `dead_lettered`), never silently dropped. The non-TTL path is unchanged.
-            if Self::record_is_expired(default_ttl, now_unix_millis, &record) {
-                if dead_letters_expired {
-                    expired_dlx = Some((off, 1, record));
-                    break;
-                }
-                g.cursor.ack(off);
-                if let Some(router) = g.router.as_mut() {
-                    router.clear_offset(off);
-                }
-                self.counters.expired += 1;
-                expired_inline = true;
-                offset += 1;
-                continue;
-            }
-            // DELAYED-delivery HOLD (V2-M4, #555), key_shared path: an un-due record is INVISIBLE
-            // to EVERY member — the scan STOPS here (no lease is held yet on this peek-first path,
-            // so there is nothing to release) without advancing the cursor or routing, holding the
-            // whole group at the un-due record. Due records release in log-sequence order across
-            // the members (FIFO-with-delays; see `record_is_undue`). After the TTL check for the
-            // same reason as the plain scan: a TTL that elapses first expires the record un-delivered.
-            if Self::record_is_undue(now_unix_millis, &record) {
-                break;
-            }
-            let Some(router) = g.router.as_ref() else {
-                // Unreachable: the mode check above proved the router is present.
-                return Err(EngineError::MissingRecord { offset });
-            };
-            match router.decide(member, &record.key, off) {
-                // Not this member's key, or the key is busy with an earlier in-flight record: skip
-                // it and keep scanning. A skipped offset stays unclaimed for its true owner.
-                RouteDecision::NotOwner | RouteDecision::KeyBusy => {
-                    offset += 1;
-                    continue;
-                }
-                RouteDecision::Deliver => {}
-            }
-            // RETRY-THROTTLE enforcement (#402), key_shared path: a REDELIVERY routed to this member
-            // under an exhausted budget is DEFERRED (spaced out), never dropped. See
-            // [`Engine::retry_throttle_defer`]. A `true` skips it on this poll (it redelivers later).
-            if Self::retry_throttle_defer(
-                &mut self.backpressure,
-                &self.delivery,
-                self.lease_config,
-                &mut g.leases,
-                off,
-                now,
-            ) {
-                offset += 1;
-                continue;
-            }
-            // Routed to this member and the key is free: commit the claim now.
-            match g.leases.claim(off, now) {
-                // Raced to in-flight between the peek and the claim (no concurrency here, so this is
-                // belt-and-suspenders): skip it.
-                Claim::InFlight => {
-                    offset += 1;
-                }
-                Claim::Exhausted => return Err(EngineError::GenerationExhausted),
-                Claim::Granted { token, deliveries } => match self.delivery.disposition(deliveries)
-                {
-                    Disposition::Deliver => {
-                        // Mark the key busy so its next record is not routed until this drains.
-                        if let Some(router) = g.router.as_mut() {
-                            router.mark_in_flight(&record.key, off);
-                        }
-                        self.counters.delivered += 1;
-                        if deliveries > 1 {
-                            self.counters.redelivered += 1;
-                        }
-                        return Ok(Poll::Message(Delivery {
-                            offset: off,
-                            token,
-                            deliveries,
-                            record,
-                        }));
-                    }
-                    Disposition::DeadLetter => {
-                        // Drop the lease and the key's in-flight entry, then dead-letter outside the
-                        // group borrow exactly as poll_in does.
-                        g.leases.ack(&token);
-                        if let Some(router) = g.router.as_mut() {
-                            router.clear_offset(off);
-                        }
-                        dead_letter = Some((off, token, deliveries, record));
-                        break;
-                    }
-                },
-            }
-        }
-        // An EXPIRED-and-DLX'd message (#551) routes to the dead-letter exchange OUTSIDE the borrow.
-        if let Some((off, deliveries, record)) = expired_dlx {
-            return self.expire_dead_letter_in(group, off, deliveries, record);
-        }
-        // Sync the consumer-lag floor once if the scan reclaimed inline-expired records (#97/#549).
-        if expired_inline {
-            let committed = self
-                .groups
-                .get(group)
-                .map_or(0, |g| g.cursor.committed().get());
-            self.sync_consumer_lag(group, committed);
-        }
-        match dead_letter {
-            Some((off, _token, deliveries, record)) => {
-                self.dead_letter_in(group, off, deliveries, record)
-            }
-            None => Ok(Poll::Idle),
-        }
-    }
-
     /// Like [`Engine::poll_in_member`] but reads the engine's own monotonic clock (#64).
     ///
     /// # Errors
@@ -14251,6 +12426,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
+    /// Records that `group` of the default stream has confirmed `count` messages with one commit, so that its
+    /// position is `committed` now. They count like single acks, also for the producers that wait for this
+    /// group (#497).
+    fn committed_in_bulk(&mut self, group: &str, count: u64, committed: u64) {
+        self.counters.acks = self.counters.acks.saturating_add(count);
+        self.sync_consumer_lag(group, committed);
+        self.confirm_designated_commit(group, committed);
+    }
+
     /// Terminates every pending Level-2 confirm below `floor` with `status` (#497): the disk-full
     /// force-reap path uses it to surface a `DeadLettered` terminal for every confirm whose record was
     /// force-reaped out from under every consumer. Group-agnostic on purpose: a force-reap deletes the
@@ -14272,8 +12456,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Pushes `group`'s current committed offset (a record count) to the metric registry's
     /// per-consumer lag series (#97), so the scrape reads `head - committed` without ever walking
-    /// the log. Called at EVERY committed-advancing site (ack, dead-letter commit, below-earliest
-    /// truncation reset). O(1) and allocation-free for an existing consumer; the registry floor is
+    /// the log. Called at EVERY committed-advancing site (each ack or commit, and each poll that moves the
+    /// group). O(1) and allocation-free for an existing consumer; the registry floor is
     /// monotonic, so a stale lower value is ignored. The first call for a new group claims a fixed
     /// series slot (or folds into `__overflow__` at the cap).
     fn sync_consumer_lag(&mut self, group: &str, committed: u64) {
@@ -14412,32 +12596,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // group out from under a consumer that is committing via cumulative ack rather than poll.
         g.last_activity = now;
         g.touched = true;
-        let before = g.cursor.committed().get();
-        // Commit the single broadcast cursor up to `up_to`. `commit_up_to` is idempotent and
-        // monotonic: an `up_to` at or below `committed` is a no-op success (the re-ack case) and the
-        // watermark never regresses. The redelivery gate is the cursor (`poll_in` skips `is_acked`
-        // offsets), so committing past a lease stops its redelivery.
-        if g.cursor.commit_up_to(up_to) {
-            // Count each newly-committed offset as an ack (the same `acks` counter per-message acks
-            // drive), so the resilience taxonomy is unchanged: no new counter is introduced.
-            let advanced = g.cursor.committed().get().saturating_sub(before);
-            self.counters.acks = self.counters.acks.saturating_add(advanced);
-        }
-        // Reclaim the in-flight lease slots this commit covers (every offset below `up_to`). The
-        // cursor commit alone only STOPS redelivery; without this the leases linger in-flight until
-        // the visibility timeout. A BROADCAST consumer that drains by fetch + cumulative ack relies
-        // on this reclaim: otherwise leases pile up faster than they expire, the in-flight window
-        // fills, and the consumer starves its own fetches. Per-message ack reclaims one slot
-        // (`leases.ack`); this is the bulk equivalent, and idempotent on a re-ack (nothing remains
-        // leased below an already-committed `up_to`).
-        g.leases.release_below(up_to);
-        // Capture the watermark before the borrow ends, then fire the Level-2 cursor-commit hook
-        // (#497) once `g` is released. A broadcast group can be the designated confirm group, so a
-        // bulk cumulative ack confirms every pending L2 produce below the new watermark in one move,
-        // exactly as a sequence of per-message acks would. ADDITIVE: a no-op unless this is the
-        // designated group with confirms pending.
+        // An `up_to` at or below the committed offset is a no-op success (the re-ack case).
+        // This also reclaims the in-flight lease slots this commit covers. Otherwise, the leases of a
+        // BROADCAST consumer that drains by fetch + cumulative ack would pile up faster than they expire,
+        // the in-flight window would fill, and the consumer would starve its own fetches.
+        let advanced = g.move_up_to(up_to);
         let committed = g.cursor.committed().get();
-        self.confirm_designated_commit(group, committed);
+        self.committed_in_bulk(group, advanced, committed);
         Ok(())
     }
 
@@ -14532,20 +12697,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // always exists, and a malformed name never creates anything.
         validate_group_name(group)?;
         let now = self.log.now_monotonic();
-        if !self.groups.contains_key(group) {
-            if self.max_groups != 0 && self.groups.len() >= self.max_groups {
-                return Err(EngineError::TooManyGroups {
-                    max: self.max_groups,
-                });
-            }
-            // Create-or-durable-resume, exactly like the poll path (#277): pausing a group that
-            // was idle-evicted resumes its checkpointed cursor, so the pause never resets one.
-            self.ensure_group(group, now)?;
-        }
-        let Some(g) = self.groups.get_mut(group) else {
-            // Unreachable: `ensure_group` just inserted it. Kept as a typed error, never a panic.
-            return Err(EngineError::InvalidGroupName);
-        };
+        let g = self.default_stream_group(group, now)?;
         // A pause/resume is an operator interaction: refresh the idle stamp so the sweep never
         // reaps the group between the verb and its window (#277). The pause itself also blocks
         // eviction while in force (see `is_evictable`).
@@ -14703,7 +12855,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// The NAMED-stream twin of [`Engine::set_subject_filter_in`] (#594-B): binds a per-subject FILTER
     /// `pattern` to `group` OF the named `stream` (or clears it, `None`). The filter lives on that
     /// stream's OWN [`WorkGroup`] (the same per-group property as the default stream, D3), so
-    /// [`Engine::deliver_from_named_stream`] delivers only the stream's records whose stored subject
+    /// [`Engine::poll_in_stream`] delivers only the stream's records whose stored subject
     /// matches and coalesces each run of skipped offsets into one `Poll::Filtered`. Like the default
     /// setter it re-applies the mode server-side after open (never restored from disk); the per-stream
     /// CURSOR, however, is durable (#681), so a resumed filtered group resumes past the offsets it
@@ -14965,28 +13117,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let unknown = || EngineError::UnknownStream {
             name: stream.to_string(),
         };
-        let id = if stream.is_empty() {
-            StreamId::default_stream()
-        } else {
-            let id = StreamId::named(stream)?;
-            // This opens a stream again that was closed to stay within the limit of open ones (#565), but
-            // never creates one.
-            if !self.ensure_named_stream_resident(&id)? {
-                return Err(unknown());
-            }
-            id
-        };
+        let log = LogId::whole(stream)?;
+        let id = &log.stream;
+        // This opens a stream again that was closed to stay within the limit of open ones (#565), but never
+        // creates one.
+        if !id.is_default() && !self.ensure_named_stream_resident(id)? {
+            return Err(unknown());
+        }
         // Any other group hands out messages one by one, each under a lease. A fetch would bypass that.
         if !self.is_streaming_in_stream(stream, group) {
             return Err(EngineError::CumulativeAckOnWorkGroup);
         }
         let now = self.log.now_monotonic();
-        let g = if id.is_default() {
-            self.groups.get_mut(group)
-        } else {
-            self.named_group_mut(&id, group)
-        };
-        if let Some(g) = g {
+        if let Some(g) = self.group_at_mut(&log, group) {
             // From now on the group's committed offset holds back retention (#424).
             g.last_activity = now;
             g.touched = true;
@@ -14994,10 +13137,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 return Ok(None);
             }
         }
-        let log = if id.is_default() {
+        let log = if log.stream.is_default() {
             Some(&self.log)
         } else {
-            self.streams.get(&id)
+            self.streams.get(&log.stream)
         };
         log.map(Some).ok_or_else(unknown)
     }
@@ -15366,10 +13509,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// It is the streaming twin of [`Engine::cumulative_ack_in`] and deliberately distinct from it: this
     /// targets a STREAMING group (where `cumulative_ack_in` targets a BROADCAST group), so the two never
-    /// collide and the broadcast-only guard on `cumulative_ack_in` is unchanged. Because a streaming
-    /// group grants NO leases, this commit does NOT call `release_below` (there is nothing in-flight to
-    /// reclaim); it ONLY advances the watermark. It is idempotent and monotonic — an `up_to` at or below
-    /// the committed offset is a no-op success — exactly like `commit_up_to`.
+    /// collide and the broadcast-only guard on `cumulative_ack_in` is unchanged. A streaming fetch grants
+    /// NO leases. But if the group also has consumers that get one message after the other, this takes away
+    /// what they still hold below `up_to`, because it is done. An `up_to` at or below the committed offset
+    /// is a no-op success.
     ///
     /// `up_to` is validated against the durable, retained window `[earliest_retained, durable_head]`
     /// BEFORE the cursor is touched, so a bad offset leaves the committed position unchanged.
@@ -15407,24 +13550,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // commits via streaming rather than poll.
         g.last_activity = now;
         g.touched = true;
-        let before = g.cursor.committed().get();
-        // Advance the single streaming cursor up to `up_to`. `commit_up_to` is idempotent and monotonic
-        // (an `up_to` at or below `committed` is a no-op success; the watermark never regresses), so a
-        // re-commit after a redeliver cannot move the floor backwards. NO `release_below`: a streaming
-        // group holds no leases, so there is nothing in-flight to reclaim (the cardinal difference from
-        // the broadcast cumulative-ack path).
-        if g.cursor.commit_up_to(up_to) {
-            // Count each newly-committed offset as an ack on the SAME counter per-message acks drive, so
-            // the resilience taxonomy is unchanged (no new counter), exactly like `cumulative_ack_in`.
-            let advanced = g.cursor.committed().get().saturating_sub(before);
-            self.counters.acks = self.counters.acks.saturating_add(advanced);
-        }
-        // Fire the Level-2 cursor-commit hook (#497) once `g` is released: a streaming group can be the
-        // designated confirm group, so a cumulative streaming commit confirms every pending L2 produce
-        // below the new watermark in one move. ADDITIVE: a no-op unless this is the designated group
-        // with confirms pending.
+        // An `up_to` at or below the committed offset is a no-op success, so a re-commit after a redeliver
+        // cannot move the group back.
+        let advanced = g.move_up_to(up_to);
         let committed = g.cursor.committed().get();
-        self.confirm_designated_commit(group, committed);
+        self.committed_in_bulk(group, advanced, committed);
         Ok(())
     }
 
@@ -15444,8 +13574,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// ([`Engine::ack_in_stream`]) drive, on that stream's OWN cursor, so a committed named streaming
     /// consumer frees its per-stream retention exactly like a named ack. Like `ack_in_stream` (and unlike
     /// the default `stream_commit_in`) it does NOT fire the designated-confirm hook: that L2-produce
-    /// confirm path is a default-stream concern, and the named ack path already omits it. Because a
-    /// streaming group grants NO leases, the commit only advances the watermark (no `release_below`). It
+    /// confirm path is a default-stream concern, and the named ack path already omits it. It takes
+    /// away what the consumers of the group still hold below `up_to`, because it is done, and
     /// is idempotent and monotonic. `up_to` is validated against THIS stream's durable, retained window
     /// BEFORE the cursor is touched. The per-stream cursor is durably checkpointed by the SAME periodic
     /// #681 named-cursor checkpoint (no new durability path, no on-disk format change). The default stream
@@ -15510,11 +13640,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 durable_head,
             });
         }
-        // Resolve the per-stream group via direct field access (not `named_group_mut`, whose `&mut self`
+        // Resolve the per-stream group via direct field access (not `group_at_mut`, whose `&mut self`
         // borrow would block the `self.counters` update below): the group is present because the
-        // streaming-mode guard above passed. Advance the single streaming cursor; `commit_up_to` is
-        // idempotent + monotonic (a re-commit never regresses the floor). NO `release_below`: a streaming
-        // group holds no leases. The `g` borrow (of `self.named_streams`) ends before `self.counters`.
+        // streaming-mode guard above passed.
         let Some(g) = self
             .named_streams
             .get_mut(&id)
@@ -15524,12 +13652,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         g.last_activity = now;
         g.touched = true;
-        let before = g.cursor.committed().get();
-        let advanced = if g.cursor.commit_up_to(up_to) {
-            g.cursor.committed().get().saturating_sub(before)
-        } else {
-            0
-        };
+        let advanced = g.move_up_to(up_to);
         // Count each newly-committed offset as an ack on the SAME counter the named per-message ack drives
         // (`ack_in_stream`), so the resilience taxonomy is unchanged (no new counter).
         self.counters.acks = self.counters.acks.saturating_add(advanced);
@@ -16045,6 +14168,7 @@ mod tests {
     use ironbus_storage::limited::{Disk, LimitedFs};
 
     mod consumer;
+    mod poll;
     mod tenant_limits;
 
     #[test]
@@ -17732,6 +15856,7 @@ mod tests {
                 Poll::Parked { offset, .. } => panic!("unexpected park at {}", offset.get()),
                 Poll::Truncated { .. } => panic!("unexpected truncation"),
                 Poll::Compacted { .. } => panic!("unexpected compaction"),
+                Poll::Passed => panic!("unexpected expiry"),
                 Poll::Filtered { .. } => panic!("unexpected filtered"),
                 Poll::Damaged(_) => panic!("unexpected damage"),
             }
@@ -17785,6 +15910,7 @@ mod tests {
                 Poll::Parked { offset, .. } => panic!("unexpected park at {}", offset.get()),
                 Poll::Truncated { .. } => panic!("unexpected truncation"),
                 Poll::Compacted { .. } => panic!("unexpected compaction"),
+                Poll::Passed => panic!("unexpected expiry"),
                 Poll::Filtered { .. } => panic!("unexpected filtered"),
                 Poll::Damaged(_) => panic!("unexpected damage"),
             }
@@ -19103,6 +17229,7 @@ mod tests {
                 Poll::Parked { offset, .. } => panic!("unexpected park at {}", offset.get()),
                 Poll::Truncated { .. } => panic!("unexpected truncation"),
                 Poll::Compacted { .. } => panic!("unexpected compaction"),
+                Poll::Passed => panic!("unexpected expiry"),
                 Poll::Filtered { .. } => panic!("unexpected filtered"),
                 Poll::Damaged(_) => panic!("unexpected damage"),
             }
@@ -20794,6 +18921,7 @@ mod tests {
                     Poll::Parked { .. } => {}
                     Poll::Truncated { .. } => panic!("unexpected truncation"),
                     Poll::Compacted { .. } => panic!("unexpected compaction"),
+                    Poll::Passed => panic!("unexpected expiry"),
                     Poll::Filtered { .. } => panic!("unexpected filtered"),
                     Poll::Damaged(_) => panic!("unexpected damage"),
                     Poll::Idle => break,
@@ -21192,6 +19320,7 @@ mod tests {
                     Poll::Parked { .. } => {}
                     Poll::Truncated { .. } => panic!("unexpected truncation"),
                     Poll::Compacted { .. } => panic!("unexpected compaction"),
+                    Poll::Passed => panic!("unexpected expiry"),
                     Poll::Filtered { .. } => panic!("unexpected filtered"),
                     Poll::Damaged(_) => panic!("unexpected damage"),
                     Poll::Idle => break,
@@ -21998,6 +20127,7 @@ mod tests {
                 Poll::Idle => break,
                 Poll::Truncated { .. } => panic!("must not re-truncate the same gap"),
                 Poll::Compacted { .. } => panic!("unexpected compaction"),
+                Poll::Passed => panic!("unexpected expiry"),
                 Poll::Filtered { .. } => panic!("unexpected filtered"),
                 Poll::Damaged(_) => panic!("unexpected damage"),
                 Poll::Parked { .. } => {}
@@ -22036,6 +20166,7 @@ mod tests {
                     }
                     Poll::Truncated { .. } => panic!("a caught-up consumer is never truncated"),
                     Poll::Compacted { .. } => panic!("unexpected compaction"),
+                    Poll::Passed => panic!("unexpected expiry"),
                     Poll::Filtered { .. } => panic!("unexpected filtered"),
                     Poll::Damaged(_) => panic!("unexpected damage"),
                     Poll::Parked { .. } => {}
@@ -22680,55 +20811,6 @@ mod tests {
             kind.publish(&mut e, 0).unwrap();
             drop(e);
             kind.reads(&mut open(), "a", 0..1);
-        }
-    }
-
-    #[test]
-    fn a_dead_letter_waits_for_space_and_nobody_else_does() {
-        // The other kinds have no dead letters.
-        for kind in kinds().into_iter().take(3) {
-            let name = kind.name;
-            let config = EngineConfig {
-                storage_mode: kind.storage_mode,
-                ..config(10, 1)
-            };
-            let (disk, open) = limited_disk(InMemoryFs::new(), config);
-            disk.set_reservation(Nothing);
-            let mut e = open();
-            // In the first round, there is no log for dead letters yet.
-            for round in 0..2 {
-                let start = 100 * round;
-                let first = 3 * round;
-                for number in first..first + 3 {
-                    kind.publish(&mut e, u32::try_from(number).unwrap())
-                        .unwrap();
-                }
-                let late = message((kind.poll)(&mut e, "g", start).unwrap());
-                assert_eq!(late.offset.get(), first, "{name}");
-
-                // Its time is over, and it had only one.
-                disk.set_free(0);
-                let error = (kind.poll)(&mut e, "g", start + 30).unwrap_err();
-                assert!(error.is_at_capacity(), "{name}: {error}");
-                for offset in first..first + 3 {
-                    let delivery = message((kind.poll)(&mut e, "g", start + 30).unwrap());
-                    assert_eq!(delivery.offset.get(), offset, "{name}");
-                    if offset > first {
-                        let acked = (kind.ack)(&mut e, "g", &delivery.token);
-                        assert_eq!(acked, AckResult::Acked, "{name}");
-                    }
-                }
-                assert_eq!(e.dlq_records(), round, "{name}");
-
-                disk.set_free(PLENTY);
-                match (kind.poll)(&mut e, "g", start + 60).unwrap() {
-                    Poll::Parked { offset, .. } => assert_eq!(offset.get(), first, "{name}"),
-                    other => panic!("{name}: {other:?}"),
-                }
-                assert_eq!(e.dlq_records(), round + 1, "{name}");
-                let next = (kind.poll)(&mut e, "g", start + 90).unwrap();
-                assert!(matches!(next, Poll::Idle), "{name}: {next:?}");
-            }
         }
     }
 
@@ -23659,7 +21741,7 @@ mod tests {
 
     #[test]
     fn a_delayed_record_is_held_and_released_on_a_named_stream() {
-        // The named-stream scan (#555 on `deliver_from_named_stream`): the hold + seq-order release
+        // The same on a named stream (#555): the hold + seq-order release
         // apply to a named stream's own durable cursor exactly as to the default stream.
         let clock = std::sync::Arc::new(ManualClock::at_unix_millis(0));
         let mut e = open_with_clock(config_with_max_delay(0), std::sync::Arc::clone(&clock));
@@ -23720,7 +21802,7 @@ mod tests {
 
     #[test]
     fn a_delayed_record_is_held_and_released_in_a_partition() {
-        // The partition scan (#555 on `deliver_from_partition`): the hold + release apply per
+        // The same on a partitioned stream (#555): the hold + release apply per
         // partition sub-log, and the resolution ran once at the produce chokepoint (the routed
         // append stores the resolved instant).
         let clock = std::sync::Arc::new(ManualClock::at_unix_millis(0));
@@ -23982,6 +22064,20 @@ mod tests {
         assert_eq!(entries[0].reason, DeadLetterReason::TtlExpired);
     }
 
+    /// Puts the message at `offset` of the default stream into the dead letters of `group`.
+    fn bury<C: Clock + Clone>(
+        e: &mut Engine<InMemoryFs, C>,
+        group: &str,
+        offset: Offset,
+        deliveries: u32,
+        reason: DeadLetterReason,
+    ) {
+        let log = LogId::whole("").unwrap();
+        let record = e.log.read_from(offset, 1).unwrap().remove(0);
+        e.bury(&log, group, offset, deliveries, &record, reason)
+            .unwrap();
+    }
+
     #[test]
     fn re_expiring_the_same_offset_to_the_dlx_does_not_double_write() {
         // Idempotency for the TTL-DLX move, mirroring the poison idempotency (#551/#800): re-expiring
@@ -24004,27 +22100,10 @@ mod tests {
         let _ = e.poll_now().unwrap();
         clock.set_unix_millis(1_000);
 
-        let rec1 = e
-            .log
-            .read_from(off1, 1)
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        let _ = e
-            .expire_dead_letter_in(DEFAULT_GROUP, off1, 1, rec1)
-            .unwrap();
+        let reason = DeadLetterReason::TtlExpired;
+        bury(&mut e, DEFAULT_GROUP, off1, 1, reason);
         // A second move of the SAME offset must be a no-op append (exact-offset idempotency).
-        let rec1_again = e
-            .log
-            .read_from(off1, 1)
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        let _ = e
-            .expire_dead_letter_in(DEFAULT_GROUP, off1, 1, rec1_again)
-            .unwrap();
+        bury(&mut e, DEFAULT_GROUP, off1, 1, reason);
         drop(e);
         let entries = read_dead_letter_entries(&probe, "dlx-expired").unwrap();
         assert_eq!(
@@ -24063,24 +22142,11 @@ mod tests {
         let _ = e.poll_now().unwrap();
 
         // The HIGHER offset 1 dead-letters first (offset 0 is still leased/uncommitted).
-        let rec1 = e
-            .log
-            .read_from(Offset::new(1), 1)
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        e.dead_letter_in("", Offset::new(1), 2, rec1).unwrap();
+        let reason = DeadLetterReason::MaxDeliverExceeded;
+        bury(&mut e, "", Offset::new(1), 2, reason);
         assert_eq!(e.dlq_records(), 1);
         // Re-poison the SAME offset 1 (the crash-window duplicate): idempotent, still one record.
-        let rec1_again = e
-            .log
-            .read_from(Offset::new(1), 1)
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        e.dead_letter_in("", Offset::new(1), 2, rec1_again).unwrap();
+        bury(&mut e, "", Offset::new(1), 2, reason);
         assert_eq!(
             e.dlq_records(),
             1,
@@ -24090,14 +22156,7 @@ mod tests {
         // Now the LOWER offset 0 dead-letters: a genuinely-new source offset that MUST be written,
         // never suppressed by the higher offset 1 already in the sink (the #800 fix). Pre-fix
         // `already_dead_lettered("", 0)` returned true (0 <= 1) and this append was skipped.
-        let rec0 = e
-            .log
-            .read_from(Offset::new(0), 1)
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        e.dead_letter_in("", Offset::new(0), 2, rec0).unwrap();
+        bury(&mut e, "", Offset::new(0), 2, reason);
         assert_eq!(
             e.dlq_records(),
             2,
@@ -26368,11 +24427,15 @@ mod tests {
             e.route_decision_in_stream("orders", "g", b, &key_a, o0),
             Some(RouteDecision::NotOwner)
         );
-        // The non-owner `b` delivers NOTHING for key_a (it may filter the non-matching record).
+        // The non-owner `b` delivers NOTHING for key_a, but it is told about the non-matching record.
         match e.poll_in_stream_member("orders", "g", b, 0).unwrap() {
-            Poll::Idle => {}
+            Poll::Filtered { from, to } => {
+                assert_eq!((from, to), (Offset::new(1), Offset::new(2)));
+            }
             other => panic!("the non-owner must get no key_a message, got {other:?}"),
         }
+        let next = e.poll_in_stream_member("orders", "g", b, 0).unwrap();
+        assert!(matches!(next, Poll::Idle), "{next:?}");
         // Member `a` drains: ONLY the matching key_a records, in order; the non-match is skipped.
         let d0 = message(e.poll_in_stream_member("orders", "g", a, 0).unwrap());
         assert_eq!(d0.offset, o0);
@@ -26917,14 +24980,8 @@ mod tests {
 
         // Dead-letter the HIGHER offset 1 while offset 0 is still leased: committed stays 0, so
         // prune_below("g", 0) keeps offset 1's exact-membership entry.
-        let rec1 = e
-            .log
-            .read_from(Offset::new(1), 1)
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        e.dead_letter_in("g", Offset::new(1), 2, rec1).unwrap();
+        let reason = DeadLetterReason::MaxDeliverExceeded;
+        bury(&mut e, "g", Offset::new(1), 2, reason);
         assert_eq!(
             e.dlq_dedup_highest_for_group("g"),
             Some(1),

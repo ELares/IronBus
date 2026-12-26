@@ -34,7 +34,7 @@ the resilience-observability contract (#16, see [METRICS.md](METRICS.md)).
 > What is now LIVE (#402, this PR), beyond the already-shipped CoDel produce-admission
 > shed (#336):
 > - **The retry-throttle ENFORCEMENT.** `retry_budget_should_throttle` is now consulted
->   in the REDELIVERY path (the `poll` loops): a redelivery under an exhausted budget is
+>   in the REDELIVERY path of every kind of stream: a redelivery under an exhausted budget is
 >   DEFERRED (its lease deadline pushed out by the attempt's backoff), never dropped, so
 >   a redelivery storm is rate-limited but every at-least-once message still eventually
 >   redelivers until `MaxDeliver` routes it to the DLQ. `ironbus_retry_shed_total{side}`

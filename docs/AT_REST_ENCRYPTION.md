@@ -20,9 +20,9 @@ replication under encryption is refused — the leader-nonce hazard), compaction
 encrypted log, re-encryption/key-ROTATION-rewrite, and the Argon2id-passphrase / TEE-sealed /
 KMS key sources (only the raw key-file source ships). Because the serve hookup makes them newly
 reachable, three more deferred paths now fail CLOSED under encryption rather than leak: the
-shared-WAL storage mode (refused at open), dead-lettering (the DLQ is a plaintext-scanned log —
-refused rather than write a confidential body in the clear), and transactional messaging (the
-half-message store is likewise refused). The log's confidential record BODIES are ciphertext;
+shared-WAL storage mode (refused at open), dead letters (there are none, because their log is not
+encrypted yet: a message is delivered again until a consumer confirms it), and transactional messaging
+(the half-message store is likewise refused). The log's confidential record BODIES are ciphertext;
 the framing/metadata, cursor/counters checkpoints, and — in a deployment that does not exercise
 the fail-closed paths — the (unused) DLQ metadata are plaintext, exactly as
 [THREAT_MODEL.md](THREAT_MODEL.md) states. This spec is the child of the security epic
@@ -78,7 +78,7 @@ plaintext — and is a tracked follow-up. Operators must know encryption current
 | Partitioned streams (#693, `pstreams/`) | refused | `declare`/`produce` + open (`EncryptedPartitionedStreamUnsupported`) |
 | Priority-lane streams (#553, `prstreams/`) | refused | `declare`/`produce` + open (`EncryptedPartitionedStreamUnsupported`) |
 | Shared-WAL storage mode | refused | `Engine::open` (`EncryptedSharedWalUnsupported`) |
-| Dead-letter queue (DLQ) | refused | the DLQ sink seam (`EncryptedDeadLetterUnsupported`) |
+| Dead letters | none: `--max-deliver` has no effect, and a message is delivered again until a consumer confirms it. `--dead-letter-exchange` is refused at startup | `validate_serve_config` (runtime guard `EncryptedDeadLetterUnsupported` is the backstop) |
 | Transactions (half-message store) | refused | the txn-store seam (`EncryptedTxnUnsupported`) |
 | Subscriptions filtered by subject (#594) | refused, because encrypted messages are stored without their subject | the subscription (`EncryptedSubjectFilterUnsupported`) |
 | In-memory backend (`--storage memory`) | refused at startup | no on-disk segments to encrypt |
@@ -88,7 +88,7 @@ plaintext — and is a tracked follow-up. Operators must know encryption current
 | Verbatim replication (clustered/federation) | refused | `Log::append_frame_verbatim` (`EncryptedReplicationUnsupported`) |
 
 Consequences: at-rest encryption is **single-node, per-stream-logs, disk-backed only**, and a broker
-using partitioned/priority streams, the DLQ, transactions, subject filters, shared-WAL, compaction, tiered offload, or
+using partitioned/priority streams, dead letters, transactions, subject filters, shared-WAL, compaction, tiered offload, or
 clustering must NOT enable it this phase (each of those is a separate crypto follow-up). A partitioned
 or priority stream `declare` returns `ERR_STORAGE` with an explanatory message; a broker that inherits
 a `pstreams/`/`prstreams/` subtree and is then keyed refuses to open rather than serve it plaintext.
