@@ -89,13 +89,15 @@ fn consumers_get_what_is_published_after_a_purge() {
 fn a_removed_stream_is_gone() {
     let data = tempfile::tempdir().unwrap();
     let data = data.path();
-    // Whoever gets a message a second time gets it for the last time.
-    let options = ["--max-deliver", "1", "--visibility-timeout-ms", "50"];
+    // A message that has to be delivered a second time becomes a dead letter. The broker knows after a restart how often
+    // it has delivered one, so nobody needs to wait here until it is due again.
+    let options = ["--max-deliver", "1"];
     let broker = Broker::start(data, &options);
     connect(&broker).bind_subject("orders", "order.*").unwrap();
     publish(&broker, "orders", &["a", "b", "c"]);
     assert_eq!(consume(&broker, "orders", 2).len(), 3);
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    broker.stop();
+    let broker = Broker::start(data, &options);
     assert!(consume(&broker, "orders", 0).is_empty());
     publish(&broker, "others", &["x"]);
     broker.stop();
@@ -175,7 +177,7 @@ fn a_removed_group_keeps_no_messages() {
 fn a_reset_group_gets_a_message_as_often_as_a_new_one() {
     let data = tempfile::tempdir().unwrap();
     let data = data.path();
-    let options = ["--max-deliver", "2", "--visibility-timeout-ms", "50"];
+    let options = ["--max-deliver", "2"];
     let broker = Broker::start(data, &options);
     publish(&broker, "", &["a"]);
     assert_eq!(consume(&broker, "", 0), ["a"]);
@@ -192,13 +194,11 @@ fn a_reset_group_gets_a_message_as_often_as_a_new_one() {
             "earliest",
         ],
     );
-    let broker = Broker::start(data, &options);
-    for _ in 0..2 {
-        assert_eq!(consume(&broker, "", 0), ["a"]);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+    for expected in [&["a"][..], &["a"], &[]] {
+        let broker = Broker::start(data, &options);
+        assert_eq!(consume(&broker, "", 0), expected);
+        broker.stop();
     }
-    assert!(consume(&broker, "", 0).is_empty());
-    broker.stop();
 }
 
 /// The messages of all streams are in one log then, and cannot be deleted one stream at a time.
