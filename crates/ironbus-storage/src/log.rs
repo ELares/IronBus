@@ -242,12 +242,17 @@ impl LogConfig {
         })
     }
 
+    /// No limit makes segments smaller than this, because they would be mostly overhead.
+    const MIN_ROLL_BYTES: u64 = 4096;
+
     /// The size at which the active segment is finished: `max_segment_bytes`, or a quarter of
-    /// `max_total_bytes` if that is less. Smaller ones than 4 KiB would be mostly overhead.
+    /// `max_total_bytes` if that is less.
     fn roll_bytes(&self) -> u64 {
         match self.max_total_bytes {
             0 => self.max_segment_bytes,
-            limit => self.max_segment_bytes.min((limit / 4).max(4096)),
+            limit => self
+                .max_segment_bytes
+                .min((limit / 4).max(LogConfig::MIN_ROLL_BYTES)),
         }
     }
 
@@ -3672,6 +3677,14 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.config
     }
 
+    /// Finishes segments at `bytes` from now on, but not below 4 KiB, if they could become larger than that. The caller
+    /// does this if other logs share a limit with this one, so that some of it can be deleted while the rest is still
+    /// needed.
+    pub fn limit_segments(&mut self, bytes: u64) {
+        let bytes = bytes.max(LogConfig::MIN_ROLL_BYTES);
+        self.config.max_segment_bytes = self.config.max_segment_bytes.min(bytes);
+    }
+
     /// The log offset the next appended record will receive.
     #[must_use]
     pub fn next_offset(&self) -> Offset {
@@ -5945,6 +5958,46 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         done
     }
 
+    /// Deletes what `bounds` do not keep and no consumer needs, as [`Log::housekeep`] does, but also from the active
+    /// segment, which is finished first if it has nothing else.
+    ///
+    /// This is for a limit that counts the messages of several logs. When it is reached, all of them can be in active
+    /// segments, and none of the logs is at a limit of its own. The caller goes through all of them to find something
+    /// to delete, so this touches no file if there is nothing. If a deletion could not be made durable, the next
+    /// [`Log::housekeep`] makes up for it.
+    pub fn reap_with_active(
+        &mut self,
+        bounds: RetentionBounds,
+        protect_below_offset: u64,
+    ) -> Housekeeping {
+        if self.expired_with_active(bounds, protect_below_offset) == 0 {
+            return Housekeeping::default();
+        }
+        if let Err(e) = self.finish_expired_segment(bounds, protect_below_offset) {
+            self.pause_housekeeping();
+            return Housekeeping {
+                failed: Some((HousekeepingStep::Retention, e)),
+                ..Housekeeping::default()
+            };
+        }
+        let compaction = crate::compaction::CompactionConfig::default();
+        self.housekeep(bounds, protect_below_offset, &compaction)
+    }
+
+    /// Finishes the active segment if `bounds` keep nothing of the log, this segment included, and no consumer needs
+    /// it. It does nothing while the housekeeping waits after a failure.
+    pub(crate) fn finish_expired_segment(
+        &mut self,
+        bounds: RetentionBounds,
+        protect_below_offset: u64,
+    ) -> Result<(), StorageError> {
+        let expired = self.expired_with_active(bounds, protect_below_offset);
+        if expired < self.segments.len() || !self.is_housekeeping_due() {
+            return Ok(());
+        }
+        self.finish_active_segment(0)
+    }
+
     /// Finishes the active segment if the log needs room and this segment is in the way, so that it can be
     /// deleted, too:
     ///
@@ -6560,16 +6613,35 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         }
     }
 
-    /// How many of the oldest segments `bounds` no longer keep and no consumer needs.
+    /// How many of the oldest segments `bounds` no longer keep and no consumer needs. The active segment is never one of
+    /// them, because it has to be finished before it can be deleted.
     fn expired_segments(&self, bounds: RetentionBounds, protect_below_offset: u64) -> usize {
+        self.expired_with_active(bounds, protect_below_offset)
+            .min(self.segments.len().saturating_sub(1))
+    }
+
+    /// As [`Log::expired_segments`], but the active segment counts, too.
+    fn expired_with_active(&self, bounds: RetentionBounds, protect_below_offset: u64) -> usize {
         let mut bytes = self.durable_record_bytes();
         let mut records = self.durable_record_count();
         let limit = self.config.max_total_bytes;
         let now_ms = self.clock.now_unix_millis();
-        // The active segment is the last one, so it is never the first of a pair.
-        let pairs = self.segments.windows(2);
-        let expired = pairs.take_while(|pair| {
-            let (oldest, next) = (&pair[0], &pair[1]);
+        // The slot of the active segment does not know yet how old its messages are and where it ends. How many there
+        // are does not matter, because no segment comes after it.
+        let active = SegmentSlot {
+            id: self.active_id,
+            base_offset: self.next_offset.get(),
+            record_count: 0,
+            max_timestamp_ms: self
+                .active
+                .as_ref()
+                .map_or(0, SegmentWriter::max_timestamp_ms),
+            record_bytes: 0,
+            compacted_covered: None,
+        };
+        let finished = self.segments.windows(2).map(|pair| (&pair[0], &pair[1]));
+        let expired = finished.chain([(&active, &active)]).take_while(|pair| {
+            let (oldest, next) = *pair;
             // At its size limit the log needs room, so as much as the bound allows is too much there.
             let is_full = limit != 0 && bytes >= limit;
             let over_bytes = bounds.max_bytes != 0
@@ -7143,6 +7215,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             Err(0) => 0,
             Err(index) => index - 1,
         }
+    }
+
+    /// The first offset of the segment that has `offset`.
+    pub(crate) fn segment_start(&self, offset: Offset) -> Offset {
+        let slot = &self.segments[self.segment_index_for(offset.get())];
+        Offset::new(slot.covered_base_offset())
     }
 
     // ---- The off-actor lock-free READ plane publish hooks (#539) ----

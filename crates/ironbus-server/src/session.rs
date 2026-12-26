@@ -628,9 +628,10 @@ pub struct Session {
     /// STRUCTURALLY unable to name another tenant's resource. Derived ONLY from the credential (via
     /// [`crate::auth::AuthOutcome`]) — never from anything the client asserts — so it is non-spoofable.
     tenant: Option<crate::tenant::TenantId>,
-    /// The broker's shared per-tenant quota registry (#765), if configured. `None` disables quota
-    /// enforcement (isolation via `tenant` above is independent of it). Consulted at the connect /
-    /// declare / produce gates to fail-closed a tenant that hit a ceiling. A cheap `Arc` clone.
+    /// The broker's shared per-tenant quota registry (#765), if configured. `None` disables the
+    /// connection ceiling (isolation via `tenant` above is independent of it). Consulted at `Connect` to
+    /// fail-closed a tenant that hit it. The other ceilings are the engine's business
+    /// ([`Engine::set_tenant_quotas`]). A cheap `Arc` clone.
     tenants: Option<std::sync::Arc<crate::tenant::TenantRegistry>>,
     /// The RAII connection reservation (#765): held for the connection's lifetime so the tenant's
     /// fleet-wide concurrent-connection count is decremented on drop (connection close). `None` on a
@@ -706,7 +707,7 @@ pub struct Session {
 
 /// #1163: the outcome of resolving a client resource name (stream or subject) through the cross-tenant
 /// import/export layer at a subscribe/publish seam. The engine-ready name is already computed for the
-/// two proceed-cases; the session applies it (and, for `Cross`, charges the exporter's quotas).
+/// two proceed-cases; the session applies it.
 enum Resolved {
     /// The name is in the caller's OWN tenant — the own-scoped engine name (phase-1 behavior, and the
     /// single-tenant identity). The overwhelming common case.
@@ -714,7 +715,7 @@ enum Resolved {
     /// An import alias resolved (with a matching export) to the EXPORTER's resource: the owning
     /// tenant plus the exporter-scoped engine name.
     Cross {
-        /// The exporter (owner of the resolved resource) — charged for a cross-tenant produce.
+        /// The exporter (owner of the resolved resource).
         owner: crate::tenant::TenantId,
         /// The exporter-scoped engine name, ready for the engine.
         name: String,
@@ -778,19 +779,6 @@ impl Session {
     #[must_use]
     pub fn with_connz(mut self, connz: std::sync::Arc<crate::connz::ConnectionMetrics>) -> Session {
         self.connz = Some(connz);
-        self
-    }
-
-    /// Attaches the broker's per-tenant quota registry (#765). A builder-style setter (like
-    /// [`with_connz`](Session::with_connz)) so every existing call site is unchanged and only the
-    /// server's live accept path opts in. Isolation (name prefixing) does NOT depend on this — it
-    /// only governs the per-tenant connect/declare/produce ceilings.
-    #[must_use]
-    pub fn with_tenants(
-        mut self,
-        tenants: std::sync::Arc<crate::tenant::TenantRegistry>,
-    ) -> Session {
-        self.tenants = Some(tenants);
         self
     }
 
@@ -893,38 +881,9 @@ impl Session {
         self.leased.clear();
     }
 
-    /// Charges a SCOPED stream with `logs` logs (one for each partition) against this connection's tenant
-    /// stream ceiling (#765). A no-op (`Ok`) on a single-tenant connection or when no quota registry is
-    /// wired. Idempotent per stream.
-    ///
-    /// # Errors
-    /// [`crate::tenant::QuotaError::MaxStreams`] at the ceiling.
-    fn reserve_tenant_stream(
-        &self,
-        scoped: &str,
-        logs: u32,
-    ) -> Result<(), crate::tenant::QuotaError> {
-        match (&self.tenant, &self.tenants) {
-            (Some(tenant), Some(reg)) => reg.reserve_stream(tenant, scoped, logs),
-            _ => Ok(()),
-        }
-    }
-
-    /// Charges `n` produced bytes against this connection's tenant byte ceiling (#765). A no-op
-    /// (`Ok`) on a single-tenant connection or when no quota registry is wired.
-    ///
-    /// # Errors
-    /// [`crate::tenant::QuotaError::MaxStorageBytes`] at the ceiling.
-    fn reserve_tenant_bytes(&self, n: u64) -> Result<(), crate::tenant::QuotaError> {
-        match (&self.tenant, &self.tenants) {
-            (Some(tenant), Some(reg)) => reg.reserve_bytes(tenant, n),
-            _ => Ok(()),
-        }
-    }
-
     /// #1163: resolves a client-supplied STREAM id through the cross-tenant import/export layer for
     /// the given access direction. Returns the engine-ready name (own-scoped OR the exporter's) plus,
-    /// for a cross-tenant hit, the OWNING (exporter) tenant so the caller can charge the right quotas.
+    /// for a cross-tenant hit, the OWNING (exporter) tenant.
     /// When no sharing is configured (or the name is not an import alias) it is exactly
     /// [`Session::tenant_stream`] — byte-for-byte the phase-1 path.
     fn resolve_stream_for(&self, client_name: &str, access: crate::tenant::Access) -> Resolved {
@@ -970,39 +929,6 @@ impl Session {
         }
     }
 
-    /// #1163: charges a SCOPED stream against a SPECIFIC tenant's stream ceiling — the exporter on a
-    /// cross-tenant produce (the resource is theirs), or this connection's own tenant otherwise.
-    /// A no-op when no quota registry is wired or `tenant` is `None` (single-tenant).
-    ///
-    /// # Errors
-    /// [`crate::tenant::QuotaError::MaxStreams`] at the ceiling.
-    fn charge_stream(
-        &self,
-        tenant: Option<&crate::tenant::TenantId>,
-        scoped: &str,
-    ) -> Result<(), crate::tenant::QuotaError> {
-        match (tenant, &self.tenants) {
-            (Some(t), Some(reg)) => reg.reserve_stream(t, scoped, 1),
-            _ => Ok(()),
-        }
-    }
-
-    /// #1163: charges `n` produced bytes against a SPECIFIC tenant's byte ceiling (the exporter on a
-    /// cross-tenant produce, else this connection's own tenant). A no-op when no registry is wired.
-    ///
-    /// # Errors
-    /// [`crate::tenant::QuotaError::MaxStorageBytes`] at the ceiling.
-    fn charge_bytes(
-        &self,
-        tenant: Option<&crate::tenant::TenantId>,
-        n: u64,
-    ) -> Result<(), crate::tenant::QuotaError> {
-        match (tenant, &self.tenants) {
-            (Some(t), Some(reg)) => reg.reserve_bytes(t, n),
-            _ => Ok(()),
-        }
-    }
-
     /// Establishes a multi-tenant connection's tenant state at `Connect` (#765): the per-tenant
     /// CONNECTION ceiling and the tenant's own default stream. A no-op
     /// (returns `Ok(())`) for a single-tenant connection, so the pre-tenant path is byte-for-byte
@@ -1031,25 +957,17 @@ impl Session {
         // guard already held and does not re-charge.
         if self.conn_guard.is_none() {
             if let Some(reg) = self.tenants.clone() {
-                match reg.acquire_connection(&tenant) {
-                    Ok(guard) => self.conn_guard = Some(guard),
-                    Err(e) => {
-                        reply_err_coded(out, e.code(), e.message());
-                        return Err(SessionError::AuthViolation);
-                    }
-                }
+                let Some(guard) = reg.acquire_connection(&tenant) else {
+                    let code = crate::codes::ErrorCode::ERR_TENANT_MAX_CONNECTIONS;
+                    reply_err_coded(out, code.as_str(), "tenant connection quota exceeded");
+                    return Err(SessionError::AuthViolation);
+                };
+                self.conn_guard = Some(guard);
             }
         }
-        // Ensure the tenant's default stream exists (charged against the stream ceiling) so a
+        // Ensure the tenant's default stream exists (it counts against the stream ceiling) so a
         // consumer that subscribes BEFORE anyone produces still binds a real, isolated log.
-        let default = tenant.scope_stream("");
-        if let Some(reg) = self.tenants.as_ref() {
-            if let Err(e) = reg.reserve_stream(&tenant, &default, 1) {
-                reply_err_coded(out, e.code(), e.message());
-                return Err(SessionError::AuthViolation);
-            }
-        }
-        let name = default.clone();
+        let name = tenant.scope_stream("");
         // #811 C2: a named stream's log is materialized on `shard_of(name)`, so declaring the tenant's
         // own default stream routes to that stream's shard — parity with declare-on-first-produce, which
         // already routes to `shard_of(stream)`. Byte-for-byte `with` at K = 1 (a named tenant → shard 0).
@@ -2230,9 +2148,8 @@ impl Session {
         // #765: a MULTI-TENANT connection's plain `Pub` is produced SYNCHRONOUSLY to the tenant's OWN
         // default stream (`<tenant>`, ensured to exist at Connect), NOT the shared root log — so two
         // tenants' default-stream producers are fully isolated. This is the named-stream
-        // Level-1-equivalent produce path (charged against the tenant byte ceiling); the pipelined root
-        // window is a single-tenant optimization. A SINGLE-TENANT connection (`tenant` is `None`) takes
-        // the byte-for-byte historical root path below.
+        // Level-1-equivalent produce path; the pipelined root window is a single-tenant optimization. A
+        // SINGLE-TENANT connection (`tenant` is `None`) takes the byte-for-byte historical root path below.
         if self.tenant.is_some() {
             return self.produce_to_tenant_default(engine, append, out);
         }
@@ -2274,7 +2191,7 @@ impl Session {
 
     /// Produces a MULTI-TENANT connection's plain `Pub` to the tenant's own default stream (#765),
     /// synchronously via the engine's id-routed produce (the named-stream Level-1-equivalent path a
-    /// `PubTo` uses), charged against the tenant byte ceiling. Reached ONLY on a multi-tenant
+    /// `PubTo` uses). Reached ONLY on a multi-tenant
     /// connection, so the single-tenant pipelined root path is byte-for-byte unchanged. A fire-and-
     /// forget (Level-0) publish still receives NO reply; an at-least-once publish gets its `PubAck`
     /// after the tenant stream's covering fsync. Per-stream dedup / L0-batch / L2-confirm are the same
@@ -2291,13 +2208,6 @@ impl Session {
     ) -> Result<(), SessionError> {
         let stream = self.default_stream();
         let fire_and_forget = append.fire_and_forget;
-        let size = (append.payload.len() + append.key.len() + append.headers.len()) as u64;
-        if let Err(e) = self.reserve_tenant_bytes(size) {
-            if !fire_and_forget {
-                reply_err_coded(out, e.code(), e.message());
-            }
-            return Ok(());
-        }
         let level = append.ack_level;
         // #811 C2: a multi-tenant connection's default stream is the NAMED stream `<tenant>`, so this
         // synchronous id-routed produce must land on `shard_of(stream)` — the same shard the `PubTo`
@@ -5242,14 +5152,8 @@ impl Session {
             reply_err(out, "cannot declare the default stream (empty id)");
             return Ok(());
         }
-        // #765: SERVER-APPLY the tenant prefix so the engine only ever sees `<tenant>/<name>`, and
-        // charge the per-tenant stream ceiling fail-closed BEFORE the declare touches the log.
+        // #765: SERVER-APPLY the tenant prefix so the engine only ever sees `<tenant>/<name>`.
         let stream = self.tenant_stream(stream).into_owned();
-        if let Err(e) = self.reserve_tenant_stream(&stream, decoded.partition_count) {
-            reply_err_coded(out, e.code(), e.message());
-            return Ok(());
-        }
-        let charged = self.tenant.clone().zip(self.tenants.clone());
         // #693/#553: the additive `partition_count` + `priority` flag decide the backing. `priority =
         // true` opts the stream into PRIORITY MODE (`P = partition_count` priority lanes, delivered
         // highest-first); otherwise `P <= 1` delegates to the plain single-log declare BYTE-FOR-BYTE and
@@ -5263,16 +5167,11 @@ impl Session {
         // there too. Byte-for-byte `with` at K = 1 (`shard_of` → 0).
         let shard = crate::actor::shard_of(&stream, engine.shard_count());
         let result = engine.with_on_shard(shard, move |e| {
-            let result = if priority {
+            if priority {
                 e.declare_priority_stream(&stream, partition_count)
             } else {
                 e.declare_partitioned_stream(&stream, partition_count)
-            };
-            // The tenant pays for what is there, not for what was asked for.
-            if let Some((tenant, tenants)) = charged {
-                tenants.correct_stream(&tenant, &stream, e.logs_of(&stream));
             }
-            result
         })?;
         match result {
             // Idempotent: a first declare (`true`) and a re-declare (`false`) both reply a body-less Ok.
@@ -5486,34 +5385,16 @@ impl Session {
             ack_level: ironbus_proto::message::pub_ack_level(msg.flags),
         };
         // #765/#1163: resolve the stream name through the cross-tenant import/export layer (PUBLISH
-        // direction). Own case: SERVER-APPLY the caller's tenant prefix and charge the caller's
-        // ceilings. CROSS case (a matching export granted the write): route to the EXPORTER's stream
-        // and charge the EXPORTER's ceilings — the bytes land in the exporter's log, so the exporter's
-        // storage accounting stays honest and the importer can never use an import to dodge the
-        // exporter's byte cap. No matching export (or a subscribe-only export) → `ERR_IMPORT_NOT_GRANTED`.
-        let (stream, charge_tenant) =
-            match self.resolve_stream_for(stream, crate::tenant::Access::Publish) {
-                Resolved::Denied => {
-                    reply_import_not_granted(out);
-                    return Ok(());
-                }
-                Resolved::Cross { owner, name } => (name, Some(owner)),
-                Resolved::Local(name) => (name, self.tenant.clone()),
-            };
-        let charge = charge_tenant.as_ref();
-        // Charge the per-tenant STREAM ceiling (a named produce declares-on-first-produce) and BYTE
-        // ceiling fail-closed BEFORE the produce reaches the log.
-        if let Err(e) = self.charge_stream(charge, &stream) {
-            reply_err_coded(out, e.code(), e.message());
-            return Ok(());
-        }
-        if let Err(e) = self.charge_bytes(
-            charge,
-            (msg.payload.len() + msg.key.len() + msg.headers.len()) as u64,
-        ) {
-            reply_err_coded(out, e.code(), e.message());
-            return Ok(());
-        }
+        // direction). Own case: SERVER-APPLY the caller's tenant prefix. CROSS case (a matching export
+        // granted the write): route to the EXPORTER's stream, where the message counts against the
+        // EXPORTER's limits. No matching export (or a subscribe-only export): `ERR_IMPORT_NOT_GRANTED`.
+        let stream = match self.resolve_stream_for(stream, crate::tenant::Access::Publish) {
+            Resolved::Denied => {
+                reply_import_not_granted(out);
+                return Ok(());
+            }
+            Resolved::Cross { name, .. } | Resolved::Local(name) => name,
+        };
         // #553: the wire PubTo carries an additive PRIORITY byte, threaded to the engine's
         // priority-carrying produce. It is IGNORED for a non-priority stream (a `priority = 0` call is
         // byte-for-byte `produce_in_stream`), so only a produce to a declared priority stream routes to
@@ -5620,19 +5501,8 @@ impl Session {
         // #765: SERVER-APPLY the tenant prefix to the opaque txn id, so the global txn keyspace is
         // partitioned per tenant — a tenant can never commit/rollback/squat another tenant's txn.
         let txn_id = Bytes::from(self.tenant_txn_id(decoded.txn_id));
-        // #765: SERVER-APPLY the tenant prefix to the txn's target stream, and charge the per-tenant
-        // stream + byte ceilings fail-closed BEFORE the half message is staged.
+        // #765: SERVER-APPLY the tenant prefix to the txn's target stream.
         let stream = self.tenant_stream(stream).into_owned();
-        if let Err(e) = self.reserve_tenant_stream(&stream, 1) {
-            reply_err_coded(out, e.code(), e.message());
-            return Ok(());
-        }
-        if let Err(e) = self
-            .reserve_tenant_bytes((msg.payload.len() + msg.key.len() + msg.headers.len()) as u64)
-        {
-            reply_err_coded(out, e.code(), e.message());
-            return Ok(());
-        }
         let timestamp_ms = msg.timestamp_ms;
         let flags = msg.flags & !PUB_WIRE_ONLY_FLAGS;
         let key = Bytes::copy_from_slice(msg.key);
@@ -6247,13 +6117,8 @@ impl Session {
         };
         // #765: SERVER-APPLY the tenant prefix to BOTH names. The pattern becomes `<tenant>.<pattern>`
         // (an implicit leading token), so a bound wildcard can NEVER match another tenant's subjects;
-        // the stream nests under `<tenant>/…`. bind_subject declares the stream, so charge the
-        // per-tenant stream ceiling fail-closed first.
+        // the stream nests under `<tenant>/...`.
         let stream = self.tenant_stream(stream).into_owned();
-        if let Err(e) = self.reserve_tenant_stream(&stream, 1) {
-            reply_err_coded(out, e.code(), e.message());
-            return Ok(());
-        }
         let pattern = self.tenant_subject(pattern).into_owned();
         match engine.with(move |e| e.bind_subject(&stream, &pattern))? {
             Ok(_generation) => reply(out, FrameType::Ok, &[]),
@@ -6442,11 +6307,10 @@ impl Session {
         };
         // #765/#1163: resolve the subject through the cross-tenant import/export layer (PUBLISH
         // direction). Own case: the subject becomes `<tenant>.<subject>` and resolves ONLY against
-        // this tenant's bindings, charged to this tenant. CROSS case (a matching publish-granting
-        // export): the subject becomes `<exporter>.<subject>` and the record lands in the exporter's
-        // subject subtree, charged to the EXPORTER (their storage). A publish concrete subject must
-        // MATCH the export pattern — a sibling/deeper subject the grant does not cover is a typed
-        // reject. No matching export (or subscribe-only) → `ERR_IMPORT_NOT_GRANTED`.
+        // this tenant's bindings. CROSS case (a matching publish-granting export): the subject becomes
+        // `<exporter>.<subject>`, and the record lands in the exporter's subject subtree. A publish
+        // concrete subject must MATCH the export pattern: a sibling/deeper subject the grant does not
+        // cover is a typed reject. No matching export (or subscribe-only): `ERR_IMPORT_NOT_GRANTED`.
         let (subject, owner) =
             match self.resolve_subject_for(subject, crate::tenant::Access::Publish) {
                 Resolved::Denied => {
@@ -6456,14 +6320,6 @@ impl Session {
                 Resolved::Cross { owner, name } => (name, Some(owner)),
                 Resolved::Local(name) => (name, self.tenant.clone()),
             };
-        // Charge the per-tenant byte ceiling fail-closed before the produce.
-        if let Err(e) = self.charge_bytes(
-            owner.as_ref(),
-            (msg.payload.len() + msg.key.len() + msg.headers.len()) as u64,
-        ) {
-            reply_err_coded(out, e.code(), e.message());
-            return Ok(());
-        }
         // #811 C3: resolve the subject to its single bound stream OFF the actor, on THIS connection
         // thread, through the generation-guarded resolve cache against the engine's SHARED wait-free
         // routing snapshot (the SAME `ArcSwap` `bind_subject` publishes to). Then route the produce to
@@ -20233,6 +20089,13 @@ mod tests {
         Arc::new(cfg)
     }
 
+    /// An engine with the limits of the tenants in `auth`.
+    fn mt_engine(auth: &AuthConfig) -> DirectEngine<InMemoryFs, ManualClock> {
+        let mut engine = engine();
+        engine.set_tenant_quotas(auth.tenants().unwrap().quotas());
+        DirectEngine::new(engine)
+    }
+
     /// A `Connect` frame carrying a bearer credential, optionally advertising the stream/subject
     /// capabilities (needed for the `SubTo`/`PubTo`/`BindSubject`/`SubSubject` verbs).
     fn mt_connect(token: &[u8], streams: bool) -> Vec<u8> {
@@ -20643,7 +20506,6 @@ mod tests {
     fn per_tenant_stream_quota_is_enforced_at_declare() {
         // A tenant capped at 2 streams: its default stream (auto-created at Connect) is the first, one
         // declared named stream is the second, and a third declare is refused fail-closed.
-        let e = DirectEngine::new(engine());
         let auth = mt_auth(
             &[(
                 b"tok-s-666666666666666666666666666",
@@ -20658,6 +20520,7 @@ mod tests {
                 },
             )],
         );
+        let e = mt_engine(&auth);
         let mut a = mt_session(&e, &auth, 1, b"tok-s-666666666666666666666666666", true);
         let declare = |name: &[u8]| -> Vec<u8> {
             let mut d = Vec::new();
@@ -20687,7 +20550,7 @@ mod tests {
             FrameType::Err,
             "third stream is refused at the tenant ceiling"
         );
-        assert!(String::from_utf8_lossy(&body).contains("stream quota"));
+        assert!(String::from_utf8_lossy(&body).contains("ERR_TENANT_MAX_STREAMS"));
         // A re-declare of an already-owned stream is idempotent (does not re-charge).
         out.clear();
         a.process(&e, &declare(b"orders"), &mut out).unwrap();
@@ -20702,53 +20565,44 @@ mod tests {
     #[test]
     fn a_tenant_pays_for_each_partition_that_exists() {
         const TOKEN: &[u8] = b"tok-s-666666666666666666666666666";
-        let e = DirectEngine::new(engine());
         let quotas = crate::tenant::TenantQuotas {
             max_streams: Some(8),
             ..Default::default()
         };
-        let over_quota = "stream quota";
+        let auth = mt_auth(&[(TOKEN, &[Scope::Admin], "acme")], &[("acme", quotas)]);
+        let e = mt_engine(&auth);
+        let mut session = mt_session(&e, &auth, 1, TOKEN, true);
+        let over_quota = "ERR_TENANT_MAX_STREAMS";
         // The default stream of the tenant is the first one.
-        let first = [
+        for (stream_id, partition_count, priority, error) in [
             (&b"orders"[..], 8, false, over_quota),
             (b"orders", 4, false, ""),
             (b"orders", 4, false, ""),
+            (b"orders", 1, false, ""),
             (b"orders", 6, false, "exists already, with 4 partitions"),
             (b"not valid", 3, false, "invalid stream name"),
             (b"jobs", 4, true, over_quota),
             (b"jobs", 3, true, ""),
             (b"more", 1, false, over_quota),
-        ];
-        // A restart forgets what the tenant has. A declaration counts all partitions again, whether it knows
-        // their number or not.
-        let after_restart = [
-            (&b"orders"[..], 1, false, ""),
-            (b"more", 4, false, over_quota),
-            (b"more", 3, false, ""),
-        ];
-        for declarations in [&first[..], &after_restart] {
-            let auth = mt_auth(&[(TOKEN, &[Scope::Admin], "acme")], &[("acme", quotas)]);
-            let mut session = mt_session(&e, &auth, 1, TOKEN, true);
-            for &(stream_id, partition_count, priority, error) in declarations {
-                let declare = ironbus_proto::message::StreamDeclareBody {
-                    stream_id,
-                    partition_count,
-                    priority,
-                };
-                let mut body = Vec::new();
-                ironbus_proto::message::encode_stream_declare(&declare, &mut body).unwrap();
-                let mut out = Vec::new();
-                let request = frame(FrameType::StreamDeclare, &body);
-                session.process(&e, &request, &mut out).unwrap();
-                let (reply, body) = one_response(&out);
-                let body = String::from_utf8_lossy(&body);
-                assert_eq!(
-                    reply == FrameType::Ok,
-                    error.is_empty(),
-                    "{declare:?}: {body}"
-                );
-                assert!(body.contains(error), "{declare:?}: {body}");
-            }
+        ] {
+            let declare = ironbus_proto::message::StreamDeclareBody {
+                stream_id,
+                partition_count,
+                priority,
+            };
+            let mut body = Vec::new();
+            ironbus_proto::message::encode_stream_declare(&declare, &mut body).unwrap();
+            let mut out = Vec::new();
+            let request = frame(FrameType::StreamDeclare, &body);
+            session.process(&e, &request, &mut out).unwrap();
+            let (reply, body) = one_response(&out);
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(
+                reply == FrameType::Ok,
+                error.is_empty(),
+                "{declare:?}: {body}"
+            );
+            assert!(body.contains(error), "{declare:?}: {body}");
         }
     }
 
@@ -20756,7 +20610,6 @@ mod tests {
     fn per_tenant_byte_quota_is_enforced_at_produce() {
         // A tenant capped at a small byte ceiling: a produce within budget is acked; one that would
         // cross the ceiling is refused fail-closed BEFORE it reaches the log.
-        let e = DirectEngine::new(engine());
         let auth = mt_auth(
             &[(
                 b"tok-y-777777777777777777777777777",
@@ -20766,20 +20619,22 @@ mod tests {
             &[(
                 "acme",
                 crate::tenant::TenantQuotas {
-                    max_storage_bytes: Some(10),
+                    max_storage_bytes: Some(98),
                     ..Default::default()
                 },
             )],
         );
+        let e = mt_engine(&auth);
         let mut a = mt_session(&e, &auth, 1, b"tok-y-777777777777777777777777777", false);
         let mut out = Vec::new();
-        a.process(&e, &pub_frame(b"12345"), &mut out).unwrap(); // 5 bytes, ok
+        // Each message has 44 bytes more in the log than its payload.
+        a.process(&e, &pub_frame(b"12345"), &mut out).unwrap(); // 49 bytes, ok
         assert_eq!(one_response(&out).0, FrameType::PubAck);
         out.clear();
-        a.process(&e, &pub_frame(b"123456"), &mut out).unwrap(); // 5 + 6 = 11 > 10, refused
+        a.process(&e, &pub_frame(b"123456"), &mut out).unwrap(); // 49 + 50 = 99 > 98, refused
         let (ty, body) = one_response(&out);
         assert_eq!(ty, FrameType::Err, "the over-ceiling produce is refused");
-        assert!(String::from_utf8_lossy(&body).contains("storage-bytes quota"));
+        assert!(String::from_utf8_lossy(&body).contains("ERR_TENANT_MAX_STORAGE_BYTES"));
         // The refused record never reached the log (still just the one accepted record).
         assert_eq!(e.engine_mut().stream_head("acme").get(), 1);
     }

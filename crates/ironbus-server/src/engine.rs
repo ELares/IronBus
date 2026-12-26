@@ -69,8 +69,10 @@ use ironbus_storage::segment::{OwnedRecord, RawByteRun, StorageError};
 use ironbus_storage::shared_wal::{SharedWal, SharedWalRecovery, StorageMode};
 use ironbus_storage::streamset::{CommitOutcome, StreamError, StreamId, StreamRecovery, StreamSet};
 use ironbus_storage::txn::{TxnStore, TxnStoreError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+
+mod tenant_limits;
 
 /// What the engine does with a message for which a stream has no room, because its log is at its size limit
 /// ([`LogConfig::max_total_bytes`]) or the disk is full: the overflow policy (#82). It counts for every kind of
@@ -773,6 +775,12 @@ pub enum EngineError {
         /// The number that would still be allowed.
         left: u32,
     },
+    /// The tenant that a new stream belongs to has as many as it may ([`TenantQuotas::max_streams`]). Rejected before
+    /// anything is created.
+    TooManyTenantStreams,
+    /// The messages of the tenant that a stream belongs to take up as much as they may
+    /// ([`TenantQuotas::max_storage_bytes`]). There is room again when some of them are deleted.
+    TenantStorageFull,
     /// A work-group name was empty, too long, or held a non-graphic-ASCII byte (#240).
     InvalidGroupName,
     /// A cumulative ack (ack-all-up-to-offset) was requested on a competing work-group (#63).
@@ -1012,6 +1020,18 @@ impl core::fmt::Display for EngineError {
                     f,
                     "too many partitions: {count} are asked for, but each counts as a named stream, \
                      and there is room for {left}"
+                )
+            }
+            EngineError::TooManyTenantStreams => {
+                write!(
+                    f,
+                    "the tenant may not have more streams (max_streams; each partition counts as one)"
+                )
+            }
+            EngineError::TenantStorageFull => {
+                write!(
+                    f,
+                    "the messages of the tenant may not take up more space (max_storage_bytes)"
                 )
             }
             EngineError::InvalidGroupName => {
@@ -1823,6 +1843,7 @@ struct LogThrottles {
     failed_fetch: Throttle,
     housekeeping: Throttle,
     positions: Throttle,
+    tenant_storage: Throttle,
 }
 
 /// How often one of the steps that follow a commit has failed since the broker started. No message was
@@ -4529,6 +4550,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// group names, so NO group is EVER excluded from the reap floor — a single-tenant consumer group
     /// named `b/g` on a stream `a/orders` keeps its full #566 consumer-safe protection (no silent loss).
     cross_tenant_sharing_active: bool,
+    /// The tenants with limits, by name.
+    tenant_limits: HashMap<String, tenant_limits::TenantLimits>,
     log_throttles: LogThrottles,
     /// When the last message was refused because the disk is full, on the monotonic clock. `None` if the last one
     /// was accepted.
@@ -5437,6 +5460,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // Cross-tenant sharing is OFF until the serve path wires a non-empty SharingRegistry
             // (#1170): a single-tenant broker never excludes a group from the reap floor.
             cross_tenant_sharing_active: false,
+            tenant_limits: HashMap::new(),
             log_throttles: LogThrottles::default(),
             refused_for_space_at: None,
             owed_space: None,
@@ -7094,6 +7118,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         let id = StreamId::named(stream)?;
         self.check_available(stream)?;
+        self.reserve_tenant_bytes(&id, message, subject)?;
         // #553: a PRIORITY-mode stream routes the produce to the LANE of its priority (higher =
         // delivered first), NOT by key hash. Checked BEFORE the key-partition branch because a priority
         // stream lives in the SAME `partitioned` map (so the next branch would otherwise key-route it),
@@ -7256,6 +7281,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// is off, so an unconfigured shared-mode broker reaps nothing. Returns how many bytes of messages it has
     /// deleted.
     fn shared_reap_for_retention(&mut self) -> u64 {
+        self.reap_shared(SharedWal::housekeep)
+    }
+
+    /// Does what [`Engine::shared_reap_for_retention`] does, but with `reap`.
+    fn reap_shared(
+        &mut self,
+        reap: fn(&mut SharedWal<F, C>, RetentionBounds, Offset) -> Housekeeping,
+    ) -> u64 {
         if self.retention == RetentionBounds::default() {
             return 0;
         }
@@ -7263,7 +7296,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let retention = self.retention;
         self.shared_wal
             .as_mut()
-            .map(|wal| wal.housekeep(retention, floor))
+            .map(|wal| reap(wal, retention, floor))
             .map_or(0, |done| self.record_housekeeping(SHARED_WAL_SUBDIR, done))
     }
 
@@ -7286,6 +7319,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 failures.compaction += 1;
                 self.log_housekeeping_failure(stream, "compaction", &e);
             }
+        }
+        if done.reaped.bytes_reaped > 0 {
+            self.end_tenant_pause(stream);
         }
         done.reaped.bytes_reaped
     }
@@ -7341,13 +7377,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// The shared-mode retention PROTECT floor (#597 wiring): the minimum, across EVERY declared
     /// stream, of the SHARED-log offset of that stream's first record still needed by any of its
-    /// consumer groups. Per stream it mirrors [`Engine::min_committed_offset_named`] exactly — the
-    /// min committed POSITION over its touched live groups and its ghost `group_last_checkpointed`
-    /// entries (#432), defaulting to the stream's durable head when it has no consumer at all (a
-    /// produce-only stream is reapable to its head) — then maps that position to a shared-log offset
-    /// via [`SharedWal::first_offset_at_or_after`] (a fully-consumed or empty stream contributes no
-    /// pin). With NO stream pinning anything, the floor is the shared log's durable head: everything
-    /// committed everywhere, so every sealed record is reapable once a bound trips.
+    /// consumer groups. Per stream, [`Engine::first_needed`] gives its position, which this maps to a
+    /// shared-log offset via [`SharedWal::first_offset_at_or_after`] (a fully-consumed or empty stream
+    /// contributes no pin). With NO stream pinning anything, the floor is the shared log's durable head:
+    /// everything committed everywhere, so every sealed record is reapable once a bound trips.
     fn shared_reap_floor(&self) -> u64 {
         let Some(wal) = self.shared_wal.as_ref() else {
             return 0;
@@ -7355,22 +7388,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let mut floor: Option<u64> = None;
         for id in wal.stream_ids() {
             let head = wal.stream_durable_len(&id);
-            let min_pos = match self.named_streams.get(&id) {
-                None => head,
-                Some(ns) => {
-                    let live = ns
-                        .groups
-                        .values()
-                        .filter(|g| g.touched)
-                        .map(|g| g.cursor.committed().get());
-                    let ghosts = ns
-                        .group_last_checkpointed
-                        .iter()
-                        .filter(|(name, _)| !ns.groups.contains_key(name.as_str()))
-                        .map(|(_, &committed)| committed);
-                    live.chain(ghosts).min().unwrap_or(head)
-                }
-            };
+            let min_pos = self.first_needed(&id, self.named_streams.get(&id), head);
             if let Some(shared) = wal.first_offset_at_or_after(&id, min_pos) {
                 floor = Some(floor.map_or(shared.get(), |f| f.min(shared.get())));
             }
@@ -7473,7 +7491,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(false);
         }
         // Distinct-stream cap (#863): count partitions alongside named streams (inode/fd bound).
-        self.check_partition_cap(pc)?;
+        self.check_partition_cap(&id, pc)?;
         self.create_partitions(&id, PARTITIONED_STREAMS_SUBDIR, pc)?;
         Ok(true)
     }
@@ -7547,6 +7565,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let error = match PartitionedStream::open(&root, self.log.clock_clone(), config, count) {
             Ok((stream, _recoveries)) => {
                 self.partitioned.insert(id.clone(), stream);
+                self.limit_tenant_segments(id);
                 return Ok(());
             }
             Err(error) => error,
@@ -7673,20 +7692,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .get(id)
             .and_then(|ps| ps.partition(idx))
             .map_or(0, |log| log.flushed_offset().get());
-        let Some(ns) = self.partition_consumers.get(&(id.clone(), idx.get())) else {
-            return head;
-        };
-        let live = ns
-            .groups
-            .values()
-            .filter(|g| g.touched)
-            .map(|g| g.cursor.committed().get());
-        let ghosts = ns
-            .group_last_checkpointed
-            .iter()
-            .filter(|(name, _)| !ns.groups.contains_key(name.as_str()))
-            .map(|(_, &committed)| committed);
-        live.chain(ghosts).min().unwrap_or(head)
+        let consumers = self.partition_consumers.get(&(id.clone(), idx.get()));
+        self.first_needed(id, consumers, head)
     }
 
     /// Polls PARTITION `partition` of the partitioned stream `stream` in competing work-group `group`
@@ -8214,7 +8221,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(false);
         }
         // Distinct-stream cap (#863): count lanes alongside named streams (inode/fd bound).
-        self.check_partition_cap(pc)?;
+        self.check_partition_cap(&id, pc)?;
         self.create_partitions(&id, PRIORITY_STREAMS_SUBDIR, pc)?;
         self.priority_streams.insert(id);
         Ok(true)
@@ -8507,6 +8514,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ) -> Result<(), EngineError> {
         // The commit could not deliver the message.
         self.check_available(stream)?;
+        let id = match stream {
+            "" => StreamId::default_stream(),
+            name => StreamId::named(name)?,
+        };
+        let state = self.txn.as_ref().map(|store| store.table().state(txn_id));
+        if state.flatten().is_none() {
+            if !self.stream_exists(stream) {
+                self.check_stream_cap(&id)?;
+            }
+            self.reserve_tenant_bytes(&id, message, b"")?;
+        }
         let now = self.log.now_monotonic();
         // The optional exact byte budget (#958), read before the store borrow so the gate below is a
         // plain local compare.
@@ -8560,8 +8578,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 }
                 // Durably append + fsync the half record. If that fails, the prepare has not happened: forget
                 // it, so that the producer can send it again, for example when the disk has space again.
+                let bytes_before = store.log().durable_record_bytes();
                 match store.append_half(txn_id, stream, message) {
                     Ok(()) => {
+                        let bytes = store.log().durable_record_bytes();
                         // Enroll the fresh half message for back-checking: it becomes eligible for its
                         // first `TxnCheck` once it has been Prepared (undelivered) for the back-check
                         // timeout. The schedule + count are made durable only when the FIRST attempt is
@@ -8572,6 +8592,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                             .back_check_mut()
                             .enroll(txn_id, now.saturating_add(back_check_timeout));
                         self.txn_back_check.set_owner(txn_id, listener_group);
+                        self.count_side_bytes(&id, bytes.saturating_sub(bytes_before));
                         Ok(())
                     }
                     Err(e) => {
@@ -9970,6 +9991,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             if sink.already_dead_lettered(group, &record) {
                 continue;
             }
+            let bytes_before = sink.log().durable_record_bytes();
             if versioned {
                 sink.append_dead_letter(
                     group,
@@ -9980,6 +10002,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             } else {
                 sink.append_poison(group, &record, attempt)?;
             }
+            let bytes = sink.log().durable_record_bytes();
+            self.count_side_bytes(id, bytes.saturating_sub(bytes_before));
         }
         // Every target's record is now durable (or already was), so commit the source cursor past the
         // poison: drop nothing, never redeliver. In-memory here (the named cursor's durability is the
@@ -10182,37 +10206,50 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// bounds distinct EXISTENCE (inodes/dirs) while `max_open_streams` independently bounds RESIDENCE
     /// (fds/RAM). An ALREADY-KNOWN stream (including one the LRU evicted) is always allowed — reopening
     /// it creates no new distinct stream. `max_streams == 0` disables the cap.
+    ///
+    /// The tenant of the stream can have a limit of its own ([`Engine::check_tenant_streams`]).
     fn check_stream_cap(&self, id: &StreamId) -> Result<(), EngineError> {
-        if !self.known_named_streams.contains(id) && self.streams_left() == 0 {
+        if self.known_named_streams.contains(id) {
+            return Ok(());
+        }
+        if self.streams_left() == 0 {
             return Err(EngineError::TooManyStreams {
                 max: self.max_streams,
             });
         }
-        Ok(())
+        self.check_tenant_streams(id, 1)
     }
 
-    /// Refuses a new stream with `count` partitions if [`EngineConfig::max_streams`] or [`MAX_PARTITIONS`]
-    /// does not allow so many logs.
-    fn check_partition_cap(&self, count: PartitionCount) -> Result<(), EngineError> {
+    /// Refuses the new stream `id` with `count` partitions if [`EngineConfig::max_streams`], [`MAX_PARTITIONS`] or
+    /// the limit of its tenant does not allow so many logs.
+    fn check_partition_cap(&self, id: &StreamId, count: PartitionCount) -> Result<(), EngineError> {
         let count = count.get();
         let left = u32::try_from(self.streams_left())
             .map_or(MAX_PARTITIONS, |left| left.min(MAX_PARTITIONS));
         if count > left {
             return Err(EngineError::TooManyPartitions { count, left });
         }
-        Ok(())
+        self.check_tenant_streams(id, count)
     }
 
-    /// How many more named streams [`EngineConfig::max_streams`] allows. Each partition of a stream has a log
-    /// with files of its own, so each one counts.
+    /// How many more named streams [`EngineConfig::max_streams`] allows.
     fn streams_left(&self) -> usize {
-        if self.max_streams == 0 {
-            return usize::MAX;
+        match self.max_streams {
+            0 => usize::MAX,
+            max => max.saturating_sub(self.count_logs(|_| true)),
         }
-        let partitions = self.partitioned.values().map(|s| s.count().get() as usize);
-        let used = self.known_named_streams.len() + partitions.sum::<usize>();
-        self.max_streams
-            .saturating_sub(used + self.unavailable.len())
+    }
+
+    /// How many logs the named streams have whose names `is_wanted` accepts. Each partition of a stream has a log with
+    /// files of its own, so each one counts. A stream that is not available counts as one.
+    fn count_logs(&self, is_wanted: impl Fn(&str) -> bool) -> usize {
+        let named = self.known_named_streams.iter();
+        let named = named.filter(|id| is_wanted(id.name()));
+        let unavailable = self.unavailable.keys().filter(|name| is_wanted(name));
+        let partitioned = self.partitioned.iter();
+        let partitioned = partitioned.filter(|(id, _)| is_wanted(id.name()));
+        let partitions = partitioned.map(|(_, stream)| stream.count().get() as usize);
+        named.count() + unavailable.count() + partitions.sum::<usize>()
     }
 
     // ===================================================================================
@@ -10300,6 +10337,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// checkpoints. After an error the stream is closed.
     fn open_named_stream(&mut self, id: &StreamId) -> Result<NamedStream, EngineError> {
         self.streams.declare(id).map_err(EngineError::Storage)?;
+        self.limit_tenant_segments(id);
         if !self.known_named_streams.contains(id) {
             return Ok(NamedStream::new());
         }
@@ -12244,22 +12282,27 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .streams
             .get(id)
             .map_or(0, |log| log.flushed_offset().get());
-        // #1170 (ITEM 1): a FOREIGN cross-tenant importer's guest cursor (`<importer>/…` on this
-        // `<exporter>/…` stream) is EXCLUDED from the exporter's reap floor at both sources below, live
+        self.first_needed(id, self.named_streams.get(id), head)
+    }
+
+    /// The first position in the stream `id`, or in one of its partitions, that a group of its `consumers` has not
+    /// committed. Without any group that is `head`, the end.
+    fn first_needed(&self, id: &StreamId, consumers: Option<&NamedStream>, head: u64) -> u64 {
+        // #1170 (ITEM 1): a FOREIGN cross-tenant importer's guest cursor (`<importer>/...` on this
+        // `<exporter>/...` stream) is EXCLUDED from the exporter's reap floor at both sources below, live
         // groups and durable ghosts, so a dead/lagging importer can never pin the exporter's retention
         // reclamation (see `is_foreign_importer_group`).
         //
-        // GATED on `cross_tenant_sharing_active`: the `<importer>/…`-vs-`<exporter>/…` name test is
+        // GATED on `cross_tenant_sharing_active`: the `<importer>/...`-vs-`<exporter>/...` name test is
         // ONLY consulted when cross-tenant sharing is configured, i.e. when the server-scoping
         // invariant actually holds and a same-tenant own group is guaranteed `/`-free. On a SINGLE-
         // tenant broker (or a multi-tenant broker with no sharing grants) `/` is an ordinary user-
         // chosen character in stream and group names, so the gate is OFF and NO group is ever
-        // excluded — a single-tenant consumer group named `b/g` on a stream `a/orders` keeps its full
+        // excluded: a single-tenant consumer group named `b/g` on a stream `a/orders` keeps its full
         // #566 consumer-safe protection (no silent reap of its unread records).
-        let stream_name = id.name();
         let sharing = self.cross_tenant_sharing_active;
-        let is_guest = |group: &str| sharing && is_foreign_importer_group(stream_name, group);
-        let Some(ns) = self.named_streams.get(id) else {
+        let is_guest = |group: &str| sharing && is_foreign_importer_group(id.name(), group);
+        let Some(ns) = consumers else {
             return head;
         };
         let live = ns
@@ -16113,6 +16156,8 @@ mod tests {
     use ironbus_storage::fs::InMemoryFs;
     use ironbus_storage::io::Reservation::{Kept, Nothing, Unsure};
     use ironbus_storage::limited::{Disk, LimitedFs};
+
+    mod tenant_limits;
 
     #[test]
     fn an_error_behind_damage_does_not_hide_the_damage() {

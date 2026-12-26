@@ -7177,6 +7177,15 @@ impl<W: Write> Write for BestEffort<W> {
     }
 }
 
+/// Whether the broker never deletes a message to make room for others, unless the disk is full.
+#[cfg(unix)]
+fn keeps_all_messages(config: &ServeConfig) -> bool {
+    config.max_retained_bytes == 0
+        && config.max_age_ms == 0
+        && config.max_messages == 0
+        && !config.compact
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 // each input (addr, data dir, config, the declared groups,
@@ -7297,7 +7306,10 @@ fn cmd_serve(
     // misconfigured non-loopback bind fails on the invariant first, and BEFORE any listener so a bad
     // secret file fails closed pre-listen. The audit emitter (built once in `finish_serve`) is threaded
     // in so a refusal here is audited too (a direct caller that skipped the validator still audits it).
-    let auth = load_auth_config(transport, Some(&audit))?;
+    let mut auth = load_auth_config(transport, Some(&audit))?;
+    if let Some(file) = auth.as_mut().filter(|_| keeps_all_messages(config)) {
+        file.warn_about_full_tenants();
+    }
     for warning in auth.iter().flat_map(|file| &file.warnings) {
         let _ = writeln!(std::io::stderr(), "WARN: auth: {warning}");
     }
@@ -8959,6 +8971,9 @@ fn run_broker<F: Filesystem + Clone + 'static>(
         .and_then(|a| a.sharing())
         .is_some_and(|s| !s.is_empty());
     engine.set_cross_tenant_sharing_active(cross_tenant_sharing_active);
+    if let Some(tenants) = auth.as_ref().and_then(|a| a.tenants()) {
+        engine.set_tenant_quotas(tenants.quotas());
+    }
     let (shared, actor) =
         spawn_actor_with_gather(engine, DEFAULT_CHANNEL_BOUND, config.commit_gather_us);
     // Install the SHARED client produce-ack slot (#719) onto the base handle BEFORE any per-connection
@@ -15932,6 +15947,58 @@ mod tests {
                 panic!("{stream:?}: no message");
             };
             assert_eq!(&got.record.payload[..], b"payload");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broker_can_be_set_up_to_keep_all_messages() {
+        let keeps_all = |options: &[&str]| {
+            let parsed = parse_serve_flags(&serve_args(options)).unwrap();
+            keeps_all_messages(&parsed.config)
+        };
+        assert!(keeps_all(&[]));
+        assert!(!keeps_all(&["--max-retained-bytes", "1"]));
+        assert!(!keeps_all(&["--max-age-ms", "1"]));
+        assert!(!keeps_all(&["--max-messages", "1"]));
+        assert!(!keeps_all(&["--compact"]));
+    }
+
+    /// An encrypted message takes up more space than its content, and has no subject.
+    #[cfg(all(unix, feature = "encryption"))]
+    #[test]
+    fn the_limit_of_a_tenant_counts_encrypted_messages_as_they_are_stored() {
+        use ironbus_server::engine::EngineError;
+        use ironbus_server::tenant::{TenantId, TenantQuotas};
+        let message = Append {
+            timestamp_ms: 1,
+            flags: RecordFlags::EMPTY,
+            key: b"key",
+            headers: b"",
+            payload: b"payload",
+        };
+        // The header and the trailer have 44 bytes, and the authentication tag has 16.
+        let one = 44 + 16 + 3 + 7;
+        for (max, fits) in [(3 * one - 1, 2), (3 * one, 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = encryption_test_config(&dir.path().join("at-rest.key"));
+            let mut engine = open_disk_engine(&dir.path().join("data"), &config, &[], &[]).unwrap();
+            let limits = TenantQuotas {
+                max_storage_bytes: Some(max),
+                ..TenantQuotas::default()
+            };
+            let acme = TenantId::parse("acme").unwrap();
+            engine.set_tenant_quotas(&std::collections::HashMap::from([(acme, limits)]));
+            let mut publish =
+                || engine.produce_in_stream_with_subject("acme", &message, b"acme.news");
+            for _ in 0..fits {
+                publish().unwrap();
+            }
+            let refused = publish();
+            assert!(
+                matches!(refused, Err(EngineError::TenantStorageFull)),
+                "{refused:?}"
+            );
         }
     }
 

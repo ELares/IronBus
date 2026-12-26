@@ -29,8 +29,10 @@ use std::sync::Arc;
 // The subject (#594) and stream-tag (#597) fields both open with a `u16` length prefix of the same
 // width at the fixed post-header offset (they are mutually exclusive). The recovery walks below
 // buffer `RECORD_SUBJECT_LEN_PREFIX` extra bytes for EITHER; this pins that the two widths agree so
-// that single buffer size stays correct for a tagged frame as well as a subject frame.
+// that single buffer size stays correct for a tagged frame as well as a subject frame. `frame_len` needs the
+// checksums to agree, too.
 const _: () = assert!(RECORD_SUBJECT_LEN_PREFIX == RECORD_STREAM_TAG_LEN_PREFIX);
+const _: () = assert!(RECORD_SUBJECT_CRC_LEN == RECORD_STREAM_TAG_CRC_LEN);
 
 /// Whether a record's `flags` byte marks a length-prefixed optional field at the FIXED post-header
 /// offset — a stored subject (#594) OR a stored stream tag (#597), mutually exclusive, both opening
@@ -846,32 +848,31 @@ impl OwnedRecord {
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         let body_len = self.key.len() + self.headers.len() + self.payload.len();
-        let xxh3_field = if body_len >= XXH3_PAYLOAD_THRESHOLD as usize {
-            RECORD_XXH3_LEN
+        // A record has a subject (#594) or a stream tag (#597), never both.
+        let name = if self.subject.is_empty() {
+            &self.stream_tag
         } else {
-            0
+            &self.subject
         };
-        // The optional subject field (#594) is counted in the frame size like the xxh3 field: a
-        // 2-byte length prefix, the subject bytes, and a 4-byte CRC, present only for a record that
-        // carries a stored subject. Empty subject adds nothing, so a plain record is unchanged.
-        let subject_field = if self.subject.is_empty() {
-            0
-        } else {
-            RECORD_SUBJECT_LEN_PREFIX + self.subject.len() + RECORD_SUBJECT_CRC_LEN
-        };
-        // The optional STREAM-TAG field (#597, the #1123 follow-up): the shared-WAL demux read
-        // populates `stream_tag` with the stored tag it verified, so a shared-mode record's frame
-        // size accounts the tag field EXACTLY (same shape as the subject field — the const-assert
-        // above pins the two prefix widths equal, and the tag CRC width equals the subject CRC
-        // width by the frozen format). Mutually exclusive with a stored subject, so at most one of
-        // the two fields is ever counted. Empty for every per-stream-log record, adding nothing.
-        let tag_field = if self.stream_tag.is_empty() {
-            0
-        } else {
-            RECORD_STREAM_TAG_LEN_PREFIX + self.stream_tag.len() + RECORD_STREAM_TAG_CRC_LEN
-        };
-        RECORD_HEADER_LEN + subject_field + tag_field + body_len + xxh3_field + RECORD_TRAILER_LEN
+        frame_len(body_len, name)
     }
+}
+
+/// How many bytes a record takes up in a segment. `body_len` is the length of its key, headers and payload as they are
+/// stored, and `name` is its subject or, in the shared log, the name of its stream. It can be empty.
+#[must_use]
+pub fn frame_len(body_len: usize, name: &[u8]) -> usize {
+    let name_field = if name.is_empty() {
+        0
+    } else {
+        RECORD_SUBJECT_LEN_PREFIX + name.len() + RECORD_SUBJECT_CRC_LEN
+    };
+    let xxh3_field = if body_len >= XXH3_PAYLOAD_THRESHOLD as usize {
+        RECORD_XXH3_LEN
+    } else {
+        0
+    };
+    RECORD_HEADER_LEN + name_field + body_len + xxh3_field + RECORD_TRAILER_LEN
 }
 
 /// Appends records to a segment file. The caller assigns monotonic sequence numbers

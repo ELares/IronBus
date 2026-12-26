@@ -204,6 +204,9 @@ struct StreamSlot {
     /// The shared-log offsets of the surviving records, ascending; `offsets[i]` is stream-relative
     /// position `base + i`.
     offsets: Vec<Offset>,
+    /// How many bytes the surviving records have in each segment of the log that has some, with the first offset of that
+    /// segment, ascending.
+    bytes: Vec<(Offset, u64)>,
 }
 
 impl StreamSlot {
@@ -216,6 +219,26 @@ impl StreamSlot {
     /// partition point the reap trim and the durable-head gate share.
     fn surviving_below(&self, bound: u64) -> usize {
         self.offsets.partition_point(|o| o.get() < bound)
+    }
+
+    /// Adds the record at `offset`, which takes up `bytes` in the segment that begins at `segment`.
+    fn push(&mut self, offset: Offset, segment: Offset, bytes: u64) {
+        self.offsets.push(offset);
+        match self.bytes.last_mut() {
+            Some((last, sum)) if *last == segment => *sum += bytes,
+            _ => self.bytes.push((segment, bytes)),
+        }
+    }
+
+    /// Gives up the records below `bound`, which is where a segment begins.
+    fn retire_below(&mut self, bound: u64) {
+        let retired = self.surviving_below(bound);
+        self.offsets.drain(..retired);
+        self.base += retired as u64;
+        let segments = self
+            .bytes
+            .partition_point(|(segment, _)| segment.get() < bound);
+        self.bytes.drain(..segments);
     }
 }
 
@@ -376,7 +399,7 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
                 id,
                 StreamSlot {
                     base,
-                    offsets: Vec::new(),
+                    ..StreamSlot::default()
                 },
             );
         }
@@ -404,6 +427,7 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
                 )));
             }
             let bytes: &[u8] = &run.bytes;
+            let segment = self.log.segment_start(Offset::new(cursor));
             let mut pos = 0usize;
             // Frames in a contiguous raw run occupy dense offsets from `cursor` on; `pos` walks the
             // variable frame lengths within the buffer.
@@ -417,11 +441,8 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
                     break;
                 };
                 if let Some(id) = tag_to_stream_id(tag) {
-                    self.index
-                        .entry(id)
-                        .or_default()
-                        .offsets
-                        .push(Offset::new(cursor));
+                    let slot = self.index.entry(id).or_default();
+                    slot.push(Offset::new(cursor), segment, consumed as u64);
                 } else {
                     undecodable += 1;
                 }
@@ -478,9 +499,12 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
                 format!("stream {:?} is not declared in the shared WAL", id.name()),
             )));
         }
+        let bytes_before = self.log.durable_record_bytes();
         let offset = self
             .log
             .append_with_stream_tag(record, id.name().as_bytes())?;
+        let bytes = self.log.durable_record_bytes().saturating_sub(bytes_before);
+        let segment = self.log.segment_start(offset);
         // `id` was confirmed present above and `declare`/`housekeep` (the only index mutators) do not run
         // during this call, so the entry is still present; map the impossible `None` to a typed error
         // rather than an unwrap, so this method carries no panic path.
@@ -491,7 +515,7 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             ))
         })?;
         let stream_pos = entry.next_position();
-        entry.offsets.push(offset);
+        entry.push(offset, segment, bytes);
         Ok(stream_pos)
     }
 
@@ -700,6 +724,23 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             .housekeep(bounds, self.logical_earliest, &CompactionConfig::default())
     }
 
+    /// As [`SharedWal::housekeep`], but this also deletes from the active segment ([`Log::reap_with_active`]).
+    pub fn reap_with_active(
+        &mut self,
+        bounds: RetentionBounds,
+        protect_below: Offset,
+    ) -> Housekeeping {
+        let finished = self.log.finish_expired_segment(bounds, protect_below.get());
+        if let Err(e) = finished {
+            self.log.pause_housekeeping();
+            return Housekeeping {
+                failed: Some((HousekeepingStep::Retention, e)),
+                ..Housekeeping::default()
+            };
+        }
+        self.housekeep(bounds, protect_below)
+    }
+
     /// Advances the demux floor to where the following physical reap will end, so that no message becomes
     /// unreadable that the bounds still keep. If that reap has nothing to do, this does nothing either, which
     /// keeps the checkpoint fsync OFF the produce path.
@@ -727,9 +768,7 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         // crash-safe (recovery scans from `end` and numbers from the bases just checkpointed,
         // whether or not the unlink after this completes).
         for slot in self.index.values_mut() {
-            let k = slot.surviving_below(end);
-            slot.offsets.drain(..k);
-            slot.base += k as u64;
+            slot.retire_below(end);
         }
         self.logical_earliest = end;
         Ok(true)
@@ -831,6 +870,13 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     pub fn stream_len(&self, id: &StreamId) -> usize {
         usize::try_from(self.index.get(id).map_or(0, StreamSlot::next_position))
             .unwrap_or(usize::MAX)
+    }
+
+    /// How many bytes the messages of the stream `id` have in the shared log.
+    #[must_use]
+    pub fn stored_bytes(&self, id: &StreamId) -> u64 {
+        let slot = self.index.get(id);
+        slot.map_or(0, |slot| slot.bytes.iter().map(|(_, bytes)| bytes).sum())
     }
 
     /// The number of on-disk segment FILES the shared commit log holds — the density quantity: ONE
@@ -1443,6 +1489,81 @@ mod tests {
                 40 - earliest
             );
         }
+    }
+
+    /// Each byte of the log belongs to one stream, whatever is deleted, and also after a restart.
+    #[test]
+    fn the_streams_share_the_bytes_of_the_log() {
+        let fs = InMemoryFs::new();
+        let config = LogConfig::new(256).unwrap();
+        let streams = [named("a"), named("orders"), named("unused")];
+        let open = || {
+            let (mut wal, _) = SharedWal::open(&fs, ManualClock::new(), config).unwrap();
+            for id in &streams {
+                wal.declare(id).unwrap();
+            }
+            wal
+        };
+        let check = |wal: &SharedWal<InMemoryFs, ManualClock>| {
+            let bytes = streams.each_ref().map(|id| wal.stored_bytes(id));
+            let log = wal.shared_log().durable_record_bytes();
+            assert_eq!(bytes.iter().sum::<u64>(), log, "{bytes:?}");
+            for (id, bytes) in streams.iter().zip(bytes) {
+                let records = wal.read_stream(id, wal.stream_earliest(id), 100).unwrap();
+                let expected = records.iter().map(|r| r.encoded_len() as u64).sum::<u64>();
+                assert_eq!(bytes, expected, "{id:?}");
+            }
+            bytes
+        };
+        let at_most = |max_messages| RetentionBounds {
+            max_messages,
+            ..RetentionBounds::default()
+        };
+        let mut wal = open();
+        assert_eq!(wal.stored_bytes(&named("other")), 0);
+        for round in 0..30_usize {
+            let id = &streams[usize::from(round % 3 == 0)];
+            wal.append_to(id, &rec(&[7; 20][..round % 20])).unwrap();
+            wal.sync().unwrap();
+            check(&wal);
+        }
+        assert!(wal.segment_count() > 5);
+        let all = check(&wal);
+        assert!(all[0] > all[1] && all[1] > 0 && all[2] == 0, "{all:?}");
+        wal = open();
+        assert_eq!(check(&wal), all);
+
+        // Nobody needs more than the last ten.
+        let done = wal.housekeep(at_most(10), wal.synced_offset());
+        assert!(done.failed.is_none() && done.reaped.segments_reaped > 2);
+        let some = check(&wal);
+        assert!(some[0] < all[0] && some[1] < all[1], "{some:?}");
+        wal = open();
+        assert_eq!(check(&wal), some);
+
+        // One message is enough here, and it is in the active segment, as are others.
+        let done = wal.housekeep(at_most(1), wal.synced_offset());
+        assert!(done.failed.is_none());
+        assert_ne!(check(&wal), [0; 3]);
+        // A consumer still needs the last one.
+        let last = Offset::new(wal.synced_offset().get() - 1);
+        let done = wal.reap_with_active(at_most(1), last);
+        assert!(done.failed.is_none());
+        assert_ne!(check(&wal), [0; 3]);
+        let bounds = RetentionBounds {
+            max_bytes: 1,
+            ..RetentionBounds::default()
+        };
+        let done = wal.reap_with_active(bounds, wal.synced_offset());
+        assert!(done.failed.is_none());
+        assert_eq!(check(&wal), [0; 3]);
+        let head = wal.synced_offset();
+        wal = open();
+        assert_eq!(check(&wal), [0; 3]);
+        assert_eq!(wal.synced_offset(), head);
+        wal.append_to(&streams[2], &rec(b"new")).unwrap();
+        wal.sync().unwrap();
+        assert!(check(&wal)[2] > 0);
     }
 
     /// Per-stream POSITIONS are exact across reap + restart (the demux-floor checkpoint): after a

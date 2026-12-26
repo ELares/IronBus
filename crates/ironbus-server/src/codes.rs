@@ -222,18 +222,17 @@ impl ErrorCode {
 
     /// A connection was refused because its TENANT is at its concurrent-connection ceiling (#765).
     /// Counted across ALL of the tenant's connections, distinct from the per-connection #633 cap.
-    /// Not an `EngineError`: it is the [`crate::tenant::QuotaError::MaxConnections`] gate outcome.
+    /// Not an `EngineError`: [`crate::tenant::TenantRegistry::acquire_connection`] decides this.
     pub const ERR_TENANT_MAX_CONNECTIONS: ErrorCode = ErrorCode("ERR_TENANT_MAX_CONNECTIONS");
 
-    /// A stream declare/produce was refused because the TENANT is at its live-stream ceiling (#765).
-    /// Not an `EngineError`: it is the [`crate::tenant::QuotaError::MaxStreams`] gate outcome, the
-    /// per-tenant twin of the per-engine [`Self::ERR_TOO_MANY_STREAMS`].
+    /// A stream declare/produce was refused because the TENANT is at its stream ceiling (#765), the
+    /// per-tenant twin of the per-engine [`Self::ERR_TOO_MANY_STREAMS`]. Maps
+    /// [`EngineError::TooManyTenantStreams`].
     pub const ERR_TENANT_MAX_STREAMS: ErrorCode = ErrorCode("ERR_TENANT_MAX_STREAMS");
 
-    /// A produce was refused because the TENANT is at its produced-bytes ceiling (#765), rejected
-    /// before the write reaches the log. Not an `EngineError`: it is the
-    /// [`crate::tenant::QuotaError::MaxStorageBytes`] gate outcome, the per-tenant twin of the
-    /// per-log [`Self::ERR_AT_CAPACITY`].
+    /// A produce was refused because the TENANT is at its ceiling for stored bytes (#765), rejected
+    /// before the write reaches the log. The per-tenant twin of the per-log [`Self::ERR_AT_CAPACITY`]:
+    /// a later retry succeeds once messages have been deleted. Maps [`EngineError::TenantStorageFull`].
     pub const ERR_TENANT_MAX_STORAGE_BYTES: ErrorCode = ErrorCode("ERR_TENANT_MAX_STORAGE_BYTES");
 
     /// A cross-tenant IMPORT was refused because NO matching export authorizes it for the requested
@@ -258,6 +257,8 @@ impl ErrorCode {
             EngineError::BroadcastGroupNotNamed { .. } => Self::ERR_BROADCAST_GROUP_NOT_NAMED,
             EngineError::EphemeralGroupConflict { .. } => Self::ERR_EPHEMERAL_GROUP_CONFLICT,
             EngineError::TooManyGroups { .. } => Self::ERR_TOO_MANY_GROUPS,
+            EngineError::TooManyTenantStreams => Self::ERR_TENANT_MAX_STREAMS,
+            EngineError::TenantStorageFull => Self::ERR_TENANT_MAX_STORAGE_BYTES,
             EngineError::TooManyStreams { .. } | EngineError::TooManyPartitions { .. } => {
                 Self::ERR_TOO_MANY_STREAMS
             }
@@ -387,18 +388,18 @@ mod tests {
             ErrorCode::ERR_TXN_CHECK_UNAUTHORIZED.as_str(),
             "ERR_TXN_CHECK_UNAUTHORIZED"
         );
-        // #765 per-tenant quota codes, and their pin to `tenant::QuotaError::code`.
+        // #765 per-tenant quota codes.
         assert_eq!(
             ErrorCode::ERR_TENANT_MAX_CONNECTIONS.as_str(),
-            crate::tenant::QuotaError::MaxConnections.code()
+            "ERR_TENANT_MAX_CONNECTIONS"
         );
         assert_eq!(
             ErrorCode::ERR_TENANT_MAX_STREAMS.as_str(),
-            crate::tenant::QuotaError::MaxStreams.code()
+            "ERR_TENANT_MAX_STREAMS"
         );
         assert_eq!(
             ErrorCode::ERR_TENANT_MAX_STORAGE_BYTES.as_str(),
-            crate::tenant::QuotaError::MaxStorageBytes.code()
+            "ERR_TENANT_MAX_STORAGE_BYTES"
         );
         // #1163 cross-tenant import/export reject code.
         assert_eq!(
@@ -449,6 +450,14 @@ mod tests {
             (
                 EngineError::TooManyGroups { max: 8 },
                 ErrorCode::ERR_TOO_MANY_GROUPS,
+            ),
+            (
+                EngineError::TooManyTenantStreams,
+                ErrorCode::ERR_TENANT_MAX_STREAMS,
+            ),
+            (
+                EngineError::TenantStorageFull,
+                ErrorCode::ERR_TENANT_MAX_STORAGE_BYTES,
             ),
             (
                 EngineError::InvalidGroupName,

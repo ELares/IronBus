@@ -439,7 +439,7 @@ have the same token, username or certificate name.
 | --- | --- |
 | `name` | Required. Letters, digits, `_` and `-`, at most 64. |
 | `max_streams` | How many streams it can have. Its default stream is one of them, and each partition or priority level of a stream counts as one. |
-| `max_storage_bytes` | How many bytes it can publish until the next start of the broker (keys, headers and payloads). What retention has deleted still counts. |
+| `max_storage_bytes` | How many bytes the messages in its streams can take up. See [Limits](#limits). |
 | `max_connections` | How many connections it can have at the same time. |
 | `[[tenant.export]]` | What others can use: a `stream`, or a `subject` that can have the wildcards `*` and `>`. `to` is a list of tenants, or `"public"` for all of them. `access` is a list with `subscribe`, `publish` or both. |
 | `[[tenant.import]]` | What it uses of another tenant: `from` is that tenant, `stream` or `subject` the name there, and `as` the name here. Without a matching export, a request with this name is refused. |
@@ -452,9 +452,10 @@ a value of the wrong type, a hash that cannot be read, a login that two identiti
 have, or a second table for the same tenant is an error that names the place.
 `ironbus serve --check-only` finds the same errors without starting anything.
 
-Two things are allowed, but the broker warns about them when it starts: an identity
+Some things are allowed, but the broker warns about them when it starts: an identity
 without a tenant in a file that has tenants, and a table of a tenant that no identity
 belongs to and that exports nothing. In both cases, a name may be missing or misspelled.
+The third one is `max_storage_bytes` in a broker that never deletes a message.
 
 ### Tenants
 
@@ -489,6 +490,35 @@ belongs to no tenant.
 - Whoever imports a subject gets the messages that were published with it, not the others in
   the same stream. The consumers of a group share this choice, so they should all subscribe to
   the same subject: the last one decides for all of them.
+
+### Limits
+
+`max_streams` and `max_storage_bytes` count what there is in the streams of the tenant, no
+matter who has created or published it, and also after a restart.
+
+- **A message counts until it is deleted**, and that needs one of the
+  [retention options](CONFIG.md#retention-retention). Without any, nothing is ever deleted, and
+  a tenant that has reached `max_storage_bytes` cannot publish any more, even if all of its
+  messages have been read. The broker warns about that when it starts.
+- A message takes up 44 bytes in addition to its key, headers and payload. Its subject is
+  stored, too, and with `--storage-mode shared-wal` also the name of its stream.
+- When a new message does not fit, the broker first deletes what retention does not keep and
+  all consumers of the tenant have read. If that is not enough, it refuses the message with
+  `ERR_TENANT_MAX_STORAGE_BYTES`, also with `--disk-full-policy drop-oldest`, and logs a warning.
+  It can take up to a second then until it looks for space again.
+- `--max-retained-bytes` is for each stream, so the streams of a tenant can take up too much
+  together before one of them has so much. The largest one makes room then.
+- So that some messages can be deleted while others are still needed, no segment of such a
+  tenant gets larger than a quarter of `max_storage_bytes`, or 4 KiB if that is more.
+- Dead letters and the messages of transactions count, too, but only those since the last start
+  of the broker. Nothing deletes them.
+- A stream that is closed because of `--max-open-streams` keeps its messages until somebody
+  uses it again.
+- With `--storage-mode shared-wal`, the messages of all tenants are in the same files. They are
+  deleted when none of them is needed any more, so a tenant at its limit can have to wait for the
+  consumers of others.
+- A tenant that cannot have its default stream cannot connect. If an operator creates streams for
+  it before that, `max_streams` needs to leave room for one more.
 
 ---
 
