@@ -1032,7 +1032,7 @@ USAGE:
                   [--addr <host:port>] [--max-connections <n>]
                   [--checkpoint-interval <n>] [--max-deliver <n>] [--allow-unlimited-deliver]
                   [--backoff-ms <ms,ms,...>] [--max-in-flight <n>]
-                  [--consumer-credit <n>] [--consumer-credit-bytes <n>]
+                  [--consumer-credit <n>] [--consumer-credit-bytes <n>] [--consume-longpoll-ms <ms>]
                   [--max-segment-bytes <n>] [--max-total-bytes <bytes>] [--min-free-bytes <bytes>]
                   [--max-retained-bytes <bytes>] [--max-age-ms <ms>] [--max-messages <n>]
                   [--max-groups <n>] [--max-streams <n>] [--max-open-streams <n>]
@@ -1172,6 +1172,10 @@ Notes:
     despite a small message count: a fetch also stops once a connection's in-flight bytes reach the
     budget, with a hard floor of one message (a single over-budget message is still delivered so it
     never wedges the consumer).
+    --consume-longpoll-ms (default 0 = off) is how long a request for messages waits for a new one if
+    there is none, so that a consumer gets it as soon as it is published. The connection does nothing
+    else meanwhile, and a client may give up after a time limit of its own (the synchronous Rust client
+    does after 30 s by default), so stay below that.
     --max-deliver (default 5) caps delivery attempts before a poison message is dead-lettered.
     0 (and the maximum 4294967295) mean unlimited delivery, allowed ONLY with
     --allow-unlimited-deliver, which also prints a startup WARN: an unlimited cap lets a single

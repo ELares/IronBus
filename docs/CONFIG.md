@@ -426,6 +426,7 @@ bounded only by the free space of the disk. What happens at that limit, or at
 | `disk_full_policy` | `--disk-full-policy` / `IRONBUS_DISK_FULL_POLICY` | enum | `drop-new` (`DEFAULT_DISK_FULL_POLICY`) | -- | `drop-new \| drop-oldest` | HOT |
 | `consumer_credit` | `--consumer-credit` / `IRONBUS_CONSUMER_CREDIT` | u32 | `2048` (`DEFAULT_CONSUMER_CREDIT`, the auto-tune CEILING) | messages | `>= 1` (`0` floored to 1 at open; the count window auto-tunes from a 64 floor toward this ceiling, RAM-bounded by `consumer_credit_bytes`; `<= 64` pins the historical fixed window) | HOT |
 | `consumer_credit_bytes` | `--consumer-credit-bytes` / `IRONBUS_CONSUMER_CREDIT_BYTES` | u64 | `8388608` (8 MiB, `DEFAULT_CONSUMER_CREDIT_BYTES`) | bytes | `0` = unlimited or any u64 | HOT |
+| (no file key: flag/env ONLY) | `--consume-longpoll-ms` / `IRONBUS_CONSUME_LONGPOLL_MS` | u64 | `0` = off (`DEFAULT_CONSUME_LONGPOLL_MS`) | ms | `0` (off) or any u64 | COLD |
 | `max_in_flight` | `--max-in-flight` / `IRONBUS_MAX_IN_FLIGHT` | u32 | `1024` (`DEFAULT_MAX_IN_FLIGHT`) | messages | `>= 1` (`0` rejected: `ZeroMaxInFlight`) | COLD |
 | `max_connections` | `--max-connections` / `IRONBUS_MAX_CONNECTIONS` | usize | `256` (`DEFAULT_MAX_CONNECTIONS`) | count | `>= 1` | COLD |
 | `max_groups` | `--max-groups` / `IRONBUS_MAX_GROUPS` | usize | `1024` (`DEFAULT_MAX_GROUPS`) | count | `0` = unlimited or any usize | COLD |
@@ -441,6 +442,10 @@ its stream is at `max_total_bytes` or the disk is full. `drop-new` refuses it.
 `drop-oldest` deletes the oldest messages of the same stream or partition, a segment at a time,
 whether or not they have been read. With `--storage-mode shared-wal`, those are the oldest of all
 named streams. A consumer that still needed them is told how many it has missed.
+
+With `--consume-longpoll-ms`, a consumer that asks for messages when there are none has to wait so
+long for its answer, unless somebody publishes one. It gets that one at once then. Choose less than
+the time after which its client gives up. That is 30 s by default in the synchronous Rust client.
 
 `--max-streams` limits how many named streams there can be; each partition or priority lane
 counts as one. `--max-open-streams` limits how many streams without partitions are open at the

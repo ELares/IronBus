@@ -284,6 +284,38 @@ impl StagedRun {
     }
 }
 
+/// What a client wants with a Flow or a Fetch.
+struct Wanted {
+    /// At most this many messages and notices.
+    messages: u32,
+    /// No further message once the answer has this many bytes. 0 is no limit.
+    bytes: u64,
+    /// No further message from this time on. It is a time of the engine's monotonic clock.
+    deadline: Option<u64>,
+    /// How long the answer can wait for messages if there are none.
+    patience: Duration,
+}
+
+/// What it can get.
+struct Grant {
+    /// At most this many messages and notices.
+    messages: u32,
+    /// No further message once the connection holds this many bytes. 0 is no limit.
+    bytes: u64,
+    /// The client wants everything that its window has room for. If it gets that, the window grows (#552).
+    fills_window: bool,
+}
+
+/// Why a search for messages has ended.
+enum Drained {
+    /// There is nothing more. The next commit can change that.
+    Empty,
+    /// The client gets no more with this answer, although there can be more.
+    Enough,
+    /// The messages cannot be read. The client has been told, so its answer is complete.
+    Failed,
+}
+
 /// Per-connection session state over a shared [`Engine`].
 ///
 /// # Per-consumer credit (refs #65, #275, #9, #10)
@@ -306,7 +338,7 @@ impl StagedRun {
 /// single message larger than the whole byte budget is still delivered (so an over-budget message
 /// never wedges the consumer), but no further message is sent until bytes free up.
 ///
-/// A Flow fetch (see [`Session::handle_flow`]) delivers at most
+/// A Flow or a Fetch (see [`Session::deliver`]) delivers at most
 /// `min(requested_credit, message credits remaining, byte credits remaining, whatever the group
 /// makes available)` (subject to the floor of one), so the EFFECTIVE bound is the MIN of the
 /// producer-side group window ([`crate::engine::EngineConfig::max_in_flight`]), this per-consumer
@@ -2784,37 +2816,33 @@ impl Session {
             && !self.priority_bound
     }
 
-    /// Frames ONE staged record as a per-record `Deliver` directly onto `out` (#546): the length-1-run
-    /// and active-tail emit, byte-for-byte a poll's unbatched `Deliver`. Honors the compressed-delivery
-    /// gate (#1066) via `capable` exactly as the per-record path — a non-capable consumer gets a stored
-    /// compressed record decompressed; an undecodable record is skipped (it stays leased and redelivers,
-    /// never a shipped bad byte). The lease is already recorded in `self.leased`; this only frames it.
-    fn emit_staged_record(
+    /// Sends one message in a `Deliver` frame of its own. A client that cannot read compressed messages gets them
+    /// decompressed (#1066). Returns `false`, and sends nothing, if the broker cannot do that.
+    fn send_message(
+        &self,
         record: &OwnedRecord,
         offset: u64,
         generation: u64,
-        capable: bool,
         out: &mut Vec<u8>,
-    ) {
-        let Some((wire_flags, wire_payload)) =
-            Self::deliver_encoding_for(capable, record.flags.bits(), &record.payload)
-        else {
-            return;
+    ) -> bool {
+        let Some((flags, payload)) = Self::deliver_encoding_for(
+            self.compressed_delivery_enabled,
+            record.flags.bits(),
+            &record.payload,
+        ) else {
+            return false;
         };
         let msg = DeliverBody {
             offset,
             generation,
-            flags: wire_flags,
+            flags,
             timestamp_ms: record.timestamp_ms,
             key: &record.key,
             headers: &record.headers,
-            payload: wire_payload.as_ref(),
+            payload: &payload,
         };
-        let result = encode_deliver_frame(&msg, out);
-        // A delivered record's frame is a produced (u16-field-bounded, MAX_FRAME_LEN-capped) record plus
-        // a tiny fixed prefix, so this can never exceed the cap in practice; debug-assert the invariant
-        // and roll the partial frame off on the impossible error (the frame encoder already truncated).
-        debug_assert!(result.is_ok(), "Deliver frame exceeded the frame cap");
+        // The key and the headers of a published message always fit. If not, `out` is as it was.
+        encode_deliver_frame(&msg, out).is_ok()
     }
 
     /// Flushes a staged CONTIGUOUS run (#546, M1-I8) and returns how many records it delivered. A
@@ -2839,15 +2867,12 @@ impl Session {
     /// by the engine, the correct at-least-once outcome (the extra delivery became inevitable the moment
     /// the competitor reclaimed the offset).
     ///
-    /// The batch body ships the stored bytes VERBATIM (including any stored-COMPRESSED record) WITHOUT a
-    /// compressed-delivery gate, sound because a `DeliverBatch`-capable consumer decodes the on-disk
-    /// record layout and is therefore compression-capable by construction (the SAME contract the Tier-S
-    /// raw batch relies on, #1066); the per-record tail is still `capable`-gated as belt-and-suspenders.
+    /// The batch body ships the stored bytes VERBATIM. [`Session::drain`] only stages messages that this client can read
+    /// as they are stored (#1066).
     fn flush_run<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &mut self,
         engine: &E,
         run: &mut StagedRun,
-        capable: bool,
         out: &mut Vec<u8>,
     ) -> Result<u32, SessionError> {
         let count = run.records.len();
@@ -2862,9 +2887,9 @@ impl Session {
         let first = run.first_offset;
         let generation = run.shared_generation;
         if count == 1 {
-            Self::emit_staged_record(&run.records[0], first, generation, capable, out);
+            let delivered = self.emit_work_run_tail(&run.records, 0, first, generation, out);
             run.clear();
-            return Ok(1);
+            return Ok(delivered);
         }
         // Reseal every lease in [first, first+count) to the ONE shared generation, in the engine AND in
         // this session's `leased` map, so the batch's single-generation wire frame, the engine fence, and
@@ -2891,7 +2916,7 @@ impl Session {
         // window) takes the unchanged copy path below.
         #[cfg(target_os = "linux")]
         if self.splice_enabled {
-            return Ok(self.flush_run_spliced(engine, run, capable, out));
+            return Ok(self.flush_run_spliced(engine, run, out));
         }
         // Zero-copy raw bytes for the SEALED prefix; an encrypted log (or a raw-read error) yields no raw
         // run, so the whole batch falls to the decrypted per-record tail — never a ciphertext byte.
@@ -2906,7 +2931,7 @@ impl Session {
             )
         });
         let delivered =
-            Self::emit_work_batch_copy(sealed, body, &run.records, first, generation, capable, out);
+            self.emit_work_batch_copy(sealed, body, &run.records, first, generation, out);
         run.clear();
         Ok(delivered)
     }
@@ -2914,26 +2939,20 @@ impl Session {
     /// Frames the ACTIVE-tail remainder of a Tier-W run — the staged records at `records[from..]` — as
     /// per-record `Deliver`s carrying the shared reseal `generation`, contiguous after the batch prefix,
     /// returning how many it delivered. Shared by [`Session::flush_run`]'s copy path and the `sendfile(2)`
-    /// path (#1175) so the tail framing (and its generation) has ONE source of truth. Each record is
-    /// `capable`-gated exactly as the per-record path (via [`Session::emit_staged_record`]).
+    /// path (#1175) so the tail framing (and its generation) has ONE source of truth.
     fn emit_work_run_tail(
+        &self,
         records: &[OwnedRecord],
         from: usize,
         first: u64,
         generation: u64,
-        capable: bool,
         out: &mut Vec<u8>,
     ) -> u32 {
         let mut delivered = 0u32;
         for (i, record) in records.iter().enumerate().skip(from) {
-            Self::emit_staged_record(
-                record,
-                first.saturating_add(i as u64),
-                generation,
-                capable,
-                out,
-            );
-            delivered = delivered.saturating_add(1);
+            let offset = first.saturating_add(i as u64);
+            let is_sent = self.send_message(record, offset, generation, out);
+            delivered = delivered.saturating_add(u32::from(is_sent));
         }
         delivered
     }
@@ -2945,12 +2964,12 @@ impl Session {
     /// batch framing has ONE source of truth. `sealed == 0` ships the WHOLE run per-record (an encrypted
     /// log / raw-read-error degrade), never an empty batch frame on the wire.
     fn emit_work_batch_copy(
+        &self,
         sealed: usize,
         body: &[u8],
         records: &[OwnedRecord],
         first: u64,
         generation: u64,
-        capable: bool,
         out: &mut Vec<u8>,
     ) -> u32 {
         let mut delivered = 0u32;
@@ -2964,9 +2983,7 @@ impl Session {
             debug_assert!(result.is_ok(), "DeliverBatch frame exceeded the frame cap");
             delivered = delivered.saturating_add(u32::try_from(sealed).unwrap_or(u32::MAX));
         }
-        delivered.saturating_add(Self::emit_work_run_tail(
-            records, sealed, first, generation, capable, out,
-        ))
+        delivered.saturating_add(self.emit_work_run_tail(records, sealed, first, generation, out))
     }
 
     /// The Linux `sendfile(2)` zero-copy sibling of [`Session::flush_run`]'s batch emission (#1175, the
@@ -2990,7 +3007,6 @@ impl Session {
         &mut self,
         engine: &E,
         run: &mut StagedRun,
-        capable: bool,
         out: &mut Vec<u8>,
     ) -> u32
     where
@@ -3046,12 +3062,11 @@ impl Session {
                         }
                     }
                 }
-                delivered.saturating_add(Self::emit_work_run_tail(
+                delivered.saturating_add(self.emit_work_run_tail(
                     &run.records,
                     sealed,
                     first,
                     generation,
-                    capable,
                     out,
                 ))
             }
@@ -3059,45 +3074,23 @@ impl Session {
             // the copy path (the engine already fail-closed to a plain `RawByteRun`).
             Some(StreamFdBatch::Copy(StreamRawBatch { raw, .. })) => {
                 let sealed = usize::try_from(raw.record_count).unwrap_or(0).min(count);
-                Self::emit_work_batch_copy(
+                self.emit_work_batch_copy(
                     sealed,
                     raw.bytes.as_ref(),
                     &run.records,
                     first,
                     generation,
-                    capable,
                     out,
                 )
             }
             // A dispatch/engine error: ship the WHOLE run per-record from the decoded records.
-            None => {
-                Self::emit_work_batch_copy(0, &[], &run.records, first, generation, capable, out)
-            }
+            None => self.emit_work_batch_copy(0, &[], &run.records, first, generation, out),
         };
         run.clear();
         delivered
     }
 
-    /// Fetches up to the requested number of messages and streams them as DELIVER frames,
-    /// terminated by a `FlowEnd` whose body is the count delivered (so the client knows the
-    /// batch is complete). The credit count is a little-endian `u32`.
-    ///
-    /// The batch is bounded by the PER-CONSUMER credit (#65, #275): it delivers at most
-    /// `min(requested_credit, message ceiling - already held, byte budget remaining, whatever the
-    /// group makes available)`, with a hard floor of ONE message so a single over-budget message
-    /// never wedges the consumer. Before counting, it releases any stale leases
-    /// (expired-and-redelivered, or committed) so this connection's remaining credit reflects only
-    /// what it still truly holds (redelivery accounting). Each delivery occupies one of this
-    /// connection's message slots AND its bytes until it is acked, nacked, termed, or expires, so a
-    /// single connection can never hold more than its message ceiling un-acked (nor, beyond the floor
-    /// of one message, more than its byte budget), and one stuck consumer cannot consume a peer's
-    /// budget (per-consumer isolation). The advisory frames (dead-letter, truncation) still count
-    /// against the REQUESTED credit (they bound the total frames a batch streams) but do NOT occupy
-    /// an in-flight slot or any bytes, since they commit past or reset rather than lease.
-    // One cohesive credit/byte-budget/AIMD/auto-tune-bounded drain loop (the #65/#275/#402/#552 bounds
-    // must bind in order in one place), the per-record analogue of `handle_fetch`; splitting it would
-    // scatter the single in-flight-window walk across helpers and obscure the order the bounds compose.
-    #[allow(clippy::too_many_lines)]
+    /// Handles a Flow: the client wants up to this many messages (a little-endian `u32`). See [`Session::deliver`].
     fn handle_flow<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &mut self,
         engine: &E,
@@ -3108,388 +3101,22 @@ impl Session {
             reply_err(out, "not connected");
             return Ok(());
         }
-        let Ok(credit_bytes) = <[u8; 4]>::try_from(body) else {
+        let Ok(credit) = <[u8; 4]>::try_from(body) else {
             reply_err(out, "flow credit must be a u32");
             return Ok(());
         };
-        let requested = u32::from_le_bytes(credit_bytes);
-        // Redelivery accounting (#65), BEFORE computing the remaining credit, so a stuck consumer's
-        // expired leases stop counting against it and its peers stay isolated.
-        self.check_leases(engine)?;
-        // The per-consumer remaining credit: the AUTO-TUNED window (#552) minus what this connection
-        // already holds un-acked. The effective batch bound is min(requested, remaining); the per-group
-        // `max_in_flight` window further caps it inside the engine's poll (a full window returns
-        // Poll::Idle, ending the batch early), so the delivered total is the MIN of the requested
-        // credit, this consumer's remaining credit, and whatever the group makes available. Bounding
-        // the WHOLE loop by `credits` (not `requested`) is what stops the engine from leasing an
-        // offset this connection has no credit to deliver: at zero remaining credit the loop body
-        // never runs, so a saturated consumer gets an empty batch even with messages available.
-        //
-        // The window AUTO-TUNES (#552): it starts at the historical floor (64) and grows toward the
-        // negotiated `credit_ceiling` as the consumer keeps draining, so a fast/loopback consumer is no
-        // longer pinned at 64/RTT (the #464/#532 floor). The ceiling is the negotiated #292 cap and the
-        // RAM-guard's worst-case count; the byte budget below stays the firm RAM bound (the count grows
-        // UNDER it).
-        let window = self.credit_window(engine)?;
-        let held = self.in_flight();
-        let remaining = window.saturating_sub(held);
-        // The per-consumer credit bound, before the egress AIMD. The consumer is COUNT-BOUND by its own
-        // window when it asked for at least the whole window's worth and the window (not the requested
-        // credit) is what capped `want`: that is the auto-tune keep-up signal once it actually drains.
-        let want = requested.min(remaining);
-        let window_was_binding = requested >= remaining && remaining > 0;
-        // EGRESS AIMD (#69, #402): adjust the EFFECTIVE per-consumer egress credit WITHIN the
-        // negotiated #292 ceiling. This is the SEPARATE (default-inert) downstream-sink limiter, kept
-        // distinct from the #552 credit auto-tune: it bounds the per-Flow grant by the broker-wide
-        // downstream health, the auto-tune bounds it by THIS consumer's keep-up. `egress_grant_within`
-        // is `min(ceiling, AIMD limit)`, so the limiter never exceeds the negotiated cap; when the AIMD
-        // is inert (the default) it returns the ceiling unchanged, so `credits` is exactly `want` and
-        // the egress path is byte-for-byte historical. A real, observable WOULD-BLOCK is when the
-        // consumer wanted MORE than the limiter grants while ALREADY holding a near-full in-flight set
-        // (it is not keeping up): that is the falling-behind signal, so the AIMD multiplicatively
-        // decreases (and counts the throttled grant). A clean keep-up (prompt acks) drives its additive
-        // increase on the ack path.
-        let ceiling = self.credit_ceiling(engine)?;
-        let aimd_grant = engine.with(move |e| e.egress_grant_within(ceiling))?;
-        let credits = want.min(aimd_grant);
-        if aimd_grant < want && held >= aimd_grant {
-            // The limiter is binding below what the consumer wants AND the consumer is already holding
-            // at least a grant's worth un-acked (slow acks / falling behind): decrease and count it.
-            engine.with(crate::engine::Engine::egress_falling_behind)?;
-        }
-        // The per-consumer BYTE budget (#275): `0` means unlimited (the byte budget is off, only the
-        // message credit binds). When set, a delivery is refused once this connection's in-flight
-        // bytes have reached the budget, EXCEPT the floor-of-one: a connection holding nothing
-        // in-flight always gets at least one message even if it alone exceeds the budget, so a single
-        // over-budget message never wedges the consumer. The check is BEFORE each poll because a poll
-        // that returns Poll::Message has already leased the message in the engine (its size is not
-        // knowable until then); delivering when at-or-below budget lets the in-flight total overshoot
-        // by at most one message, which is the standard credit semantics and stays bounded.
-        let ceiling_bytes = self.credit_ceiling_bytes(engine)?;
-        let mut delivered = 0u32;
-        // One reusable scratch buffer for this batch's per-record frame bodies (#826): cleared and
-        // reused each iteration instead of allocating a fresh `Vec` per delivered record/advisory.
-        let mut frame_body = Vec::with_capacity(DELIVER_FRAME_SCRATCH_CAP);
-        // Event-driven long-poll (push delivery), PER-STREAM (#1100 L2) with a REMAINING-BUDGET RE-WAIT
-        // loop (#1100 L3): grab THIS consumer's stream cell ONCE — keyed by `self.stream` (`""` for the
-        // default/root stream, else the named stream this Flow polls). Each pass snapshots the cell's
-        // generation FRESH BEFORE its drain (per-pass lost-wakeup safety: a commit to THIS stream racing
-        // the snapshot bumps its cell past the snapshot, so the wait predicate is already false and never
-        // parks — and re-snapshotting each pass is also what makes the NEXT wait actually park instead of
-        // returning at once on a stale, already-advanced generation). It runs the delivery drain, and if
-        // that drew NOTHING and long-poll is configured, it blocks on THAT cell for its REMAINING budget
-        // and re-drains — repeating until a drain delivers or the TOTAL `consume_longpoll_ms` budget is
-        // spent. This replaces the old fixed 2-attempt (wait-once / repoll-once) cap: a SPURIOUS wake —
-        // the cell advanced but this consumer's own re-poll drew nothing because a COMPETING-GROUP peer
-        // (or key_shared routing) drained the woken record first — now RE-WAITS its remaining budget
-        // instead of returning empty and bouncing the client to a full round-trip. A commit to a
-        // DIFFERENT stream never wakes this waiter (the thundering-herd fix), and a named-stream commit
-        // wakes it early instead of eating its full budget. Every re-drain is safe from `delivered == 0`:
-        // nothing was leased and the credit/ceiling/AIMD bounds were computed above ONCE and stay
-        // unconsumed, so each drain is byte-for-byte a fresh batch. A `None` seam or a zero budget takes
-        // exactly ONE drain and skips straight to the unchanged tail (default-off is byte-for-byte the
-        // historical single pass, no wait). Holding the cell (not re-looking-it-up) guarantees each pass's
-        // snapshot and its wait target the SAME cell.
-        //
-        // TIME SOURCE: the budget is a REAL-TIME window measured with `std::time::Instant`, mirroring
-        // `StreamCell::wait_for_change`'s own internal `Instant` clock — the wait blocks real time, so the
-        // remaining-budget accounting must read the same real clock. The injected `Clock`/`ManualClock`
-        // does not advance during a real park, so keying the loop off it would never terminate.
-        let longpoll_cell = engine.commit_notify().map(|n| n.cell(&self.stream));
-        let longpoll_budget = std::time::Duration::from_millis(self.consume_longpoll_ms);
-        let longpoll_start = std::time::Instant::now();
-        let answer_start = out.len();
-        // DISTRIBUTED-TRACING sink (#770): hoisted ONCE per flow, so a delivered record emits a
-        // CONSUMER span linking back to its producer WITHOUT a per-record sink lookup. `None` (a broker
-        // without `--enable-otlp-export`) makes every per-record emission a zero-cost no-op, so the
-        // deliver hot path is byte-for-byte unchanged by default.
-        let span_sink = engine.span_sink();
-        // Batched + zero-copy Tier-W delivery (#546, M1-I8): a `DeliverBatch`-capable ROOT consumer
-        // STAGES a contiguous run of leased records and flushes it as ONE zero-copy `DeliverBatch`
-        // instead of N per-record `Deliver`s. `run` accumulates the current contiguous run; `capable` is
-        // the compressed-delivery gate reused for the per-record tail. When `!batchable` the run stays
-        // empty and every delivery takes the byte-for-byte-unchanged per-record path below.
-        let batchable = self.tierw_batchable();
-        let capable = self.compressed_delivery_enabled;
-        let mut run = StagedRun::new();
-        'answer: loop {
-            // FRESH per-pass generation snapshot, taken BEFORE this pass's drain (lost-wakeup safety and
-            // stale-snapshot avoidance, see above).
-            let longpoll_snapshot = longpoll_cell.as_ref().map(|c| c.seq());
-            let mut quiet_until = None;
-            for _ in 0..credits {
-                // The byte budget binds (#275): stop once in-flight bytes have reached the budget. So a
-                // connection that holds nothing gets a message of any size (the floor-of-one). A budget of
-                // 0 is unlimited, so it never binds.
-                if ceiling_bytes != 0 && self.in_flight_bytes() >= ceiling_bytes {
-                    break;
-                }
-                match self.poll_next(engine, &mut quiet_until)? {
-                    Ok(Poll::Message(d)) if batchable => {
-                        // BATCHED Tier-W (#546): STAGE this record into the current contiguous run
-                        // instead of framing a `Deliver` now. The lease + tracing span are recorded
-                        // EXACTLY as the per-record path (so the byte budget, in-flight accounting, and
-                        // producer->consumer link are unchanged); only the WIRE framing is deferred to
-                        // the run flush. A NON-contiguous delivery (a `key_shared` skip, a competing
-                        // peer's interleave, an acked hole) flushes the current run first, then anchors a
-                        // fresh run — so a run only ever holds contiguous offsets the batch frame can
-                        // carry positionally. The `delivered` total is counted at flush, not here.
-                        //
-                        // NO compressed-delivery gate here: the batch body ships stored bytes VERBATIM
-                        // and a `DeliverBatch`-capable consumer is compression-capable by construction
-                        // (the Tier-S raw-batch contract, #1066); the per-record tail is `capable`-gated
-                        // inside `flush_run`.
-                        if !run.is_empty() && d.offset.get() != run.next_offset() {
-                            delivered = delivered
-                                .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        }
-                        if run.is_empty() {
-                            run.begin(d.offset.get(), d.token.generation);
-                        }
-                        // Consumer span (#770), byte-for-byte the per-record arm — before the record is
-                        // moved into the run.
-                        if let Some(sink) = &span_sink {
-                            emit_consume_span(sink, &d.record.headers);
-                        }
-                        // Lease ownership + byte size (#175/#275), recorded now under this record's OWN
-                        // claim generation; a multi-record run reseals it to the shared generation at
-                        // flush. The byte budget therefore binds correctly WHILE staging. The claim
-                        // generation is ALSO staged into the run's generation set (#1168), the flush-time
-                        // reseal gate.
-                        let bytes = lease_bytes(&d.record);
-                        self.leased.insert(
-                            d.offset.get(),
-                            Lease {
-                                generation: d.token.generation,
-                                bytes,
-                                is_overdue: false,
-                            },
-                        );
-                        let staged_generation = d.token.generation;
-                        run.push(d.record, staged_generation);
-                    }
-                    Ok(Poll::Message(d)) => {
-                        // Gate the delivery encoding on the negotiated compressed-delivery capability
-                        // (#1066): a non-capable consumer gets a stored-COMPRESSED record DECOMPRESSED
-                        // with the COMPRESSED bit cleared; a capable consumer (and every uncompressed
-                        // record) passes through verbatim. `None` = the record cannot be safely
-                        // delivered, so stop the batch rather than ship a byte it cannot decode.
-                        let Some((wire_flags, wire_payload)) =
-                            self.deliver_encoding(d.record.flags.bits(), &d.record.payload)
-                        else {
-                            break;
-                        };
-                        let msg = DeliverBody {
-                            offset: d.offset.get(),
-                            generation: d.token.generation,
-                            flags: wire_flags,
-                            timestamp_ms: d.record.timestamp_ms,
-                            key: &d.record.key,
-                            headers: &d.record.headers,
-                            payload: wire_payload.as_ref(),
-                        };
-                        // L6 direct-into-out (#812): frame the `Deliver` DIRECTLY onto `out` in one pass,
-                        // dropping the per-record memcpy through the `frame_body` scratch. Byte-identical
-                        // to the old `encode_deliver` + `reply` path. The record's key/headers came through
-                        // PUB (u16-bounded), so this cannot exceed the field limit; on the impossible
-                        // error the partial frame is rolled off `out` and the batch stops.
-                        if encode_deliver_frame(&msg, out).is_err() {
-                            break;
-                        }
-                        // DISTRIBUTED-TRACING CONSUMER span (#770): a delivered record opens a Consumer
-                        // span that LINKS back to the PRODUCING span read off the record's STORED
-                        // `traceparent` header (same trace id, the producing span id) — the
-                        // producer -> consumer link. Per the OTLP messaging convention a consume span
-                        // LINKS (not parents), since one flow can deliver many produced records. A
-                        // malformed/absent stored `traceparent` simply contributes no link. Head-sampled
-                        // + bounded-lossy; `None` sink is a zero-cost no-op.
-                        if let Some(sink) = &span_sink {
-                            emit_consume_span(sink, &d.record.headers);
-                        }
-                        // Record ownership so only this session can later act on this lease (#175), and
-                        // the message's byte size so the byte budget (#275) is derived from `leased`. The
-                        // size is key + headers + payload, matching the engine's produced-bytes accounting.
-                        let bytes = lease_bytes(&d.record);
-                        self.leased.insert(
-                            d.offset.get(),
-                            Lease {
-                                generation: d.token.generation,
-                                bytes,
-                                is_overdue: false,
-                            },
-                        );
-                        delivered += 1;
-                    }
-                    // A parked (poison, over max-deliver) message is committed past by the engine
-                    // and skipped from delivery. Emit an in-band dead-letter advisory so the
-                    // consumer learns the offset was dropped rather than silently never seeing it
-                    // (#63); the durable DLQ topic write is still separate. The advisory does not
-                    // count toward the delivered total. Keep draining the batch.
-                    Ok(Poll::Parked { offset, .. }) => {
-                        // Flush any staged run FIRST so the batch's records precede this advisory (order).
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        frame_body.clear();
-                        encode_dead_letter(
-                            &DeadLetterBody {
-                                offset: offset.get(),
-                                reason: DEAD_LETTER_MAX_DELIVER,
-                            },
-                            &mut frame_body,
-                        );
-                        reply(out, FrameType::DeadLetter, &frame_body);
-                    }
-                    // The group's cursor fell below the oldest retained record because the disk-full
-                    // drop-oldest policy force-reaped its old segments (#82, #84). The engine has just
-                    // reset the cursor to `earliest_retained` and returned this ONCE. Emit the in-band
-                    // truncation advisory so the consumer learns it lost a span and where delivery
-                    // resumes, then keep draining: the next poll delivers normally from the reset
-                    // cursor. This consumes one credit slot (like a delivery or a dead-letter), so the
-                    // credit still bounds the total frames a batch streams. Any in-flight leases this
-                    // session held below the reset are now meaningless; drop them so a later ack is a
-                    // no-op fence rather than acting on a reaped offset.
-                    Ok(Poll::Truncated {
-                        earliest_retained,
-                        skipped,
-                    }) => {
-                        // Flush any staged run FIRST so the batch's records precede this advisory (order).
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        // Lane-scoped for a priority consumer (#553): a reap in one lane never fences
-                        // another lane's in-flight leases (see `prune_leases_below_truncation`).
-                        self.prune_leases_below_truncation(earliest_retained);
-                        self.emit_truncation(
-                            out,
-                            &mut frame_body,
-                            earliest_retained.get(),
-                            skipped,
-                        );
-                    }
-                    // The group's cursor advanced across a KEY-COMPACTION hole (#337, #411): the offsets
-                    // in `[from, to)` were superseded by a later record for the same key, so they are
-                    // permanently absent mid-stream (the engine already acked the cursor past them). A
-                    // gap-marker-capable consumer (#292/#346) gets a `GapMarker` with reason COMPACTED so
-                    // it can tell the offset jump is a bounded, reported gap rather than message loss. Any
-                    // other consumer is not told (see `poll_next`): a compacted hole is not a loss, so the
-                    // legacy `Truncated` would mislabel it as a reap. Keep draining: the next poll resumes
-                    // at `to`.
-                    Ok(Poll::Compacted { from, to }) => {
-                        // Flush any staged run FIRST so the batch's records precede this gap (order).
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        Self::emit_compaction(out, &mut frame_body, from.get(), to.get());
-                    }
-                    // A per-subject FILTERED run (#594): the group's durable cursor already advanced
-                    // past the whole non-matching span. A consumer that understands it gets ONE coalesced
-                    // gap marker (see `poll_next`). Keep draining: the next poll delivers the match after
-                    // the run, exactly as the compaction-hole arm continues past a hole.
-                    Ok(Poll::Filtered { from, to }) => {
-                        // Flush any staged run FIRST so the batch's records precede this gap (order).
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        Self::emit_filtered_gap(out, &mut frame_body, from.get(), to.get());
-                    }
-                    // The next messages are damaged, and the engine has moved the group past them.
-                    Ok(Poll::Damaged(gap)) => {
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        self.emit_damage(out, &mut frame_body, &gap);
-                    }
-                    // Nothing more deliverable right now: flush the staged run and end the batch early.
-                    Ok(Poll::Idle) => {
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        break;
-                    }
-                    // There is more to look at, but the client should not wait any longer for its answer.
-                    Ok(Poll::Passed) => {
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        break 'answer;
-                    }
-                    Err(e) if e.is_fatal() => {
-                        reply_err(out, "fatal storage error");
-                        return Err(SessionError::EngineFatal(e));
-                    }
-                    Err(e) => {
-                        self.log_failed_fetch(engine, &e)?;
-                        // Flush any staged run FIRST so its records ship before the Err terminator, exactly
-                        // as the per-record path emits records inline before hitting this arm. The delivered
-                        // count is not read past the immediate return, so it is discarded.
-                        self.flush_run(engine, &mut run, capable, out)?;
-                        // The Err is this batch's terminator; do NOT also send a FlowEnd (that
-                        // would desync the client, which expects exactly one terminator per Flow).
-                        reply_err(out, "fetch failed");
-                        return Ok(());
-                    }
-                }
-            }
-            // Flush any run staged in this pass BEFORE the long-poll wait decision, so its records reach
-            // the client promptly (never held across a blocking wait) and `delivered` reflects them for
-            // the empty-drain re-wait test below.
-            delivered = delivered.saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-            // Long-poll re-wait decision (push delivery, #1100 L3): the drain drew NOTHING, not even a
-            // notice (which the client should get now, and which counts toward its credit), and a budget +
-            // a commit-notify seam are both configured, so block on THIS stream's cell for the REMAINING
-            // budget (recomputed from the loop's start each pass, so the TOTAL wait can never exceed
-            // `consume_longpoll_ms` no matter how many spurious wakes intervene) until a commit advances
-            // the frontier or that remaining budget elapses, then re-drain. A delivered drain, a zero
-            // budget, no seam (a non-actor engine), or an exhausted budget (`remaining == 0`) all break to
-            // the unchanged tail below, which runs EXACTLY once after the loop resolves.
-            if out.len() == answer_start && self.consume_longpoll_ms > 0 {
-                if let (Some(cell), Some(snapshot)) = (&longpoll_cell, longpoll_snapshot) {
-                    let remaining = longpoll_budget.saturating_sub(longpoll_start.elapsed());
-                    if !remaining.is_zero() {
-                        cell.wait_for_change(
-                            snapshot,
-                            remaining,
-                            // Spin-before-park (#1100) on the no-pre-ack-fsync tiers only — the produce
-                            // path's spin discriminant, so a real-fsync broker never burns a core here.
-                            engine.consume_wait_spin(),
-                        );
-                        continue;
-                    }
-                }
-            }
-            break;
-        }
-        // CREDIT AUTO-TUNE keep-up (#552): the consumer was COUNT-BOUND by its own window (it asked for
-        // at least the whole remaining window) AND drained the full grant it was given (`delivered ==
-        // credits`, every credit became a real delivery, not an early Idle / advisory). That is the
-        // window FILLING THE PIPE — the consumer could use more in-flight than the window allowed, so
-        // GROW it toward the ceiling. Bounding the keep-up on a window-binding, fully-drained batch (not
-        // merely a non-empty one) is what removes the 64/RTT floor for a fast consumer without growing a
-        // service-bound or starved consumer that never saturates its window. The byte budget still caps
-        // the in-flight bytes, so the grown count can only ever deliver byte-budget-worth of RAM.
-        if window_was_binding && delivered == credits && credits > 0 {
-            self.credit_keep_up();
-        }
-        reply(out, FrameType::FlowEnd, &delivered.to_le_bytes());
-        Ok(())
+        let wanted = Wanted {
+            messages: u32::from_le_bytes(credit),
+            bytes: 0,
+            deadline: None,
+            patience: Duration::from_millis(self.consume_longpoll_ms),
+        };
+        self.deliver(engine, &wanted, out)
     }
 
-    /// Handles a batch-pull `Fetch` (#489): the AMORTIZED twin of [`Session::handle_flow`]. It drains up
-    /// to `max_records` / `max_bytes` of deliverable records in ONE round-trip by running the SAME
-    /// per-record poll the `Flow` path runs, so it delivers EXACTLY the records that many successive
-    /// per-record `Flow`/poll calls would, leasing each one identically. The whole at-least-once,
-    /// lease/credit, and broadcast/`key_shared`/competing contract is preserved verbatim because every
-    /// delivery goes through the same [`Session::poll_next`] + `leased` insert as `handle_flow`;
-    /// the batch only changes HOW MANY polls one request performs, never WHAT a poll does.
+    /// Handles a Fetch (#489): a Flow with more limits. See [`Session::deliver`].
     ///
-    /// The bounds compose as the MIN of: `max_records`, the per-consumer remaining credit
-    /// (`ceiling - in_flight()`, #65), the egress AIMD grant (#69), the group's `max_in_flight` window
-    /// (the engine returns `Poll::Idle` when it is full, ending the batch early, so the server never
-    /// over-delivers), `max_bytes` (the per-consumer byte budget, #275, with the same floor-of-one), and
-    /// the `expires` deadline. A `no_wait` fetch makes a SINGLE drain pass and returns whatever is ready
-    /// immediately, never waiting out the deadline. Because the engine poll is non-blocking (no record
-    /// arrives mid-call), `expires` bounds only the WORK a large drain may do; it never changes which
-    /// records are delivered. The response reuses the existing delivery frames (`Deliver` /`DeadLetter`/
-    /// `Truncated`/`GapMarker`) terminated by a single `FlowEnd`, byte-for-byte the `Flow` response, so a
-    /// fetch and an equivalent flow are indistinguishable on the wire past the request frame.
-    // The fetch drain is one cohesive loop (deadline, byte cap, claim, disposition, advisories), the
-    // batch analogue of `handle_flow` plus the #489 bounds; splitting it would scatter the single
-    // in-flight-window walk across helpers and obscure the order the bounds must bind in.
-    #[allow(clippy::too_many_lines)]
+    /// After `expires_ms`, the client gets what there is by then. 0 is no limit. With `no_wait`, it gets what is ready.
     fn handle_fetch<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &mut self,
         engine: &E,
@@ -3504,280 +3131,239 @@ impl Session {
             reply_err(out, "malformed fetch body");
             return Ok(());
         };
-        // Redelivery accounting (#65), as for a Flow.
-        self.check_leases(engine)?;
-        // The per-consumer remaining message credit: the AUTO-TUNED window (#552) minus what this
-        // connection already holds un-acked (identical to `handle_flow`). The batch is bounded by the
-        // MIN of the requested `max_records`, this remaining credit, and the egress AIMD grant, so a
-        // generous `max_records` can NEVER over-deliver past the window — the same guard the per-record
-        // path uses. The window auto-tunes from 64 toward the negotiated ceiling as this consumer keeps
-        // up (so a batched/streaming consumer is not pinned at 64/RTT, the #464/#532 floor), bounded by
-        // the byte budget (the firm RAM bound the count grows UNDER).
-        let window = self.credit_window(engine)?;
-        let held = self.in_flight();
-        let remaining = window.saturating_sub(held);
-        // The requested record cap, clamped to the per-consumer remaining credit (the window binds
-        // before the engine ever leases an offset this connection cannot deliver).
-        let want = req.max_records.min(remaining);
-        // COUNT-BOUND keep-up signal: the consumer asked for at least the whole remaining window, so the
-        // window (not `max_records`) is what capped it — the auto-tune grows once it actually drains.
-        let window_was_binding = req.max_records >= remaining && remaining > 0;
-        // EGRESS AIMD (#69, #402), identical to `handle_flow`: keep the effective egress credit within
-        // the negotiated ceiling, and count a real would-block (the consumer wants more than the limiter
-        // grants while already holding near a grant's worth un-acked) as a falling-behind signal.
-        let ceiling = self.credit_ceiling(engine)?;
-        let aimd_grant = engine.with(move |e| e.egress_grant_within(ceiling))?;
-        let credits = want.min(aimd_grant);
-        if aimd_grant < want && held >= aimd_grant {
-            engine.with(crate::engine::Engine::egress_falling_behind)?;
-        }
-        // The per-consumer BYTE budget (#275): `0` is unlimited. The fetch also carries its OWN
-        // `max_bytes` cap; the effective byte ceiling is the MIN of the two (each treated as unlimited
-        // when `0`). The floor-of-one is preserved: a connection holding nothing in-flight always gets at
-        // least one record even if it alone exceeds the budget, so a single over-budget record never
-        // wedges the consumer — exactly the per-record semantics.
-        let ceiling_bytes = self.credit_ceiling_bytes(engine)?;
-        let byte_cap = min_budget(ceiling_bytes, req.max_bytes);
-        // The deadline (#489): `expires_ms == 0` means no deadline. Read the monotonic clock ONCE at the
-        // start; a `no_wait` fetch ignores it entirely (a single immediate pass). The engine poll never
-        // blocks, so the deadline only bounds the WORK of a large drain, never which records are
-        // delivered (no record appears mid-call to be missed). `started` is `None` when there is no
-        // deadline to check, so the common path reads the clock zero extra times. `deadline` is `None`
-        // when there is no deadline to check (no_wait or a zero budget).
-        let deadline = if req.no_wait || req.expires_ms == 0 {
-            None
-        } else {
-            let now = engine.with(|e| e.now_monotonic())?;
-            // ms -> ns, saturating so a huge `expires_ms` cannot overflow into a too-early deadline.
-            let budget_nanos = req.expires_ms.saturating_mul(1_000_000);
-            Some(now.saturating_add(budget_nanos))
+        let longpoll = Duration::from_millis(self.consume_longpoll_ms);
+        let (deadline, patience) = match req.expires_ms {
+            _ if req.no_wait => (None, Duration::ZERO),
+            0 => (None, longpoll),
+            limit_ms => {
+                let now = engine.with(|e| e.now_monotonic())?;
+                let deadline = now.saturating_add(limit_ms.saturating_mul(1_000_000));
+                (
+                    Some(deadline),
+                    longpoll.min(Duration::from_millis(limit_ms)),
+                )
+            }
         };
+        let wanted = Wanted {
+            messages: req.max_records,
+            bytes: req.max_bytes,
+            deadline,
+            patience,
+        };
+        self.deliver(engine, &wanted, out)
+    }
+
+    /// Answers a Flow or a Fetch: with the messages that are ready, with notices about messages that nobody gets any more,
+    /// and with a `FlowEnd` at the end, which says how many messages there are. [`Session::grant`] limits both together.
+    ///
+    /// If there is nothing, the answer waits for new messages as long as the client has the patience (#1100). It does not
+    /// wait if the client could not get them anyway, because it holds too many already: it can only settle those once it
+    /// has its answer.
+    ///
+    /// # Errors
+    /// [`SessionError::EngineFatal`] or [`SessionError::ActorGone`]. If the messages cannot be read for another reason, an
+    /// `Err` ends the answer instead of the `FlowEnd`.
+    fn deliver<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+        &mut self,
+        engine: &E,
+        wanted: &Wanted,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SessionError> {
+        let grant = self.grant(engine, wanted)?;
+        // Only commits to this stream end the wait. It is a wait in real time, not by the clock of the engine.
+        let commits = engine.commit_notify().map(|n| n.cell(&self.stream));
+        let (started, start) = (std::time::Instant::now(), out.len());
         let mut delivered = 0u32;
-        // One reusable scratch buffer for this batch's per-record frame bodies (#826): cleared and
-        // reused each iteration instead of allocating a fresh `Vec` per delivered record/advisory.
-        let mut frame_body = Vec::with_capacity(DELIVER_FRAME_SCRATCH_CAP);
-        // Event-driven long-poll (push delivery), PER-STREAM (#1100 L2) with the REMAINING-BUDGET RE-WAIT
-        // loop (#1100 L3): the batch twin of the `handle_flow` wrap. Each pass snapshots the cell's
-        // generation FRESH BEFORE its drain, and if the drain drew NOTHING it blocks for the REMAINING budget and
-        // re-drains, repeating until a drain delivers or the TOTAL `consume_longpoll_ms` budget is spent
-        // (replacing the old fixed 2-attempt cap, so a spurious wake whose record a competing peer drained
-        // first re-waits its remaining budget instead of returning empty). A `no_wait` fetch (#489) is
-        // EXEMPT: it is contractually a single immediate pass, so the wait is skipped entirely and it
-        // returns as today. The budget is a real-time `Instant` window (matching
-        // `StreamCell::wait_for_change`), and each drain is a byte-for-byte fresh batch (nothing leased,
-        // the credit/AIMD bounds computed once above and unconsumed). See `handle_flow` for the full
-        // per-pass lost-wakeup / time-source rationale.
-        // #765: the cell must match the BOUND stream (`self.stream`) — the root default when empty, the
-        // tenant/named stream otherwise — so a Fetch waits on the stream it actually polls below (was a
-        // root-only `cell("")`, a cross-tenant hole for a tenant consumer whose `self.stream` is named).
-        let longpoll_cell = engine.commit_notify().map(|n| n.cell(&self.stream));
-        let longpoll_budget = std::time::Duration::from_millis(self.consume_longpoll_ms);
-        let longpoll_start = std::time::Instant::now();
-        let answer_start = out.len();
-        // Batched + zero-copy Tier-W delivery (#546, M1-I8), the `handle_flow` twin: a `DeliverBatch`-
-        // capable ROOT consumer STAGES a contiguous run and flushes it as ONE zero-copy `DeliverBatch`.
-        let batchable = self.tierw_batchable();
-        let capable = self.compressed_delivery_enabled;
-        let mut run = StagedRun::new();
-        'answer: loop {
-            // FRESH per-pass generation snapshot, taken BEFORE this pass's drain.
-            let longpoll_snapshot = longpoll_cell.as_ref().map(|c| c.seq());
-            let mut quiet_until = deadline;
-            for _ in 0..credits {
-                // The deadline binds (#489): once the monotonic clock has reached it, end the batch with
-                // whatever was gathered. Skipped for a no-wait / no-deadline fetch (`deadline` is `None`).
-                if let Some(deadline) = deadline {
-                    if engine.with(|e| e.now_monotonic())? >= deadline {
-                        break;
-                    }
-                }
-                // The byte cap binds (#275/#489): stop once in-flight bytes have reached it, as for a Flow.
-                // This batch's own messages are among them (the budget is per-connection).
-                if byte_cap != 0 && self.in_flight_bytes() >= byte_cap {
-                    break;
-                }
-                // The same poll as for a Flow, so that a batch fetch delivers the same messages.
-                match self.poll_next(engine, &mut quiet_until)? {
-                    Ok(Poll::Message(d)) if batchable => {
-                        // BATCHED Tier-W (#546), the `handle_flow` twin: STAGE this record into the
-                        // current contiguous run; a non-contiguous delivery flushes the run first. The
-                        // lease + byte accounting are recorded now (byte budget unchanged while staging);
-                        // the wire framing is deferred to the run flush.
-                        if !run.is_empty() && d.offset.get() != run.next_offset() {
-                            delivered = delivered
-                                .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        }
-                        if run.is_empty() {
-                            run.begin(d.offset.get(), d.token.generation);
-                        }
-                        let bytes = lease_bytes(&d.record);
-                        self.leased.insert(
-                            d.offset.get(),
-                            Lease {
-                                generation: d.token.generation,
-                                bytes,
-                                is_overdue: false,
-                            },
-                        );
-                        let staged_generation = d.token.generation;
-                        run.push(d.record, staged_generation);
-                    }
-                    Ok(Poll::Message(d)) => {
-                        // Compressed-delivery gate (#1066), IDENTICAL to `handle_flow`: a non-capable
-                        // consumer gets a stored-COMPRESSED record decompressed (COMPRESSED bit cleared);
-                        // a capable consumer and every uncompressed record pass through verbatim. `None`
-                        // stops the batch rather than ship a byte the consumer cannot decode.
-                        let Some((wire_flags, wire_payload)) =
-                            self.deliver_encoding(d.record.flags.bits(), &d.record.payload)
-                        else {
-                            break;
-                        };
-                        let msg = DeliverBody {
-                            offset: d.offset.get(),
-                            generation: d.token.generation,
-                            flags: wire_flags,
-                            timestamp_ms: d.record.timestamp_ms,
-                            key: &d.record.key,
-                            headers: &d.record.headers,
-                            payload: wire_payload.as_ref(),
-                        };
-                        // L6 direct-into-out (#812): frame the `Deliver` DIRECTLY onto `out`, dropping the
-                        // per-record memcpy through `frame_body`. Byte-identical to the old `encode_deliver`
-                        // + `reply` path; a failed encode rolls the partial frame off `out` and stops.
-                        if encode_deliver_frame(&msg, out).is_err() {
-                            break;
-                        }
-                        // Lease ownership and byte accounting are IDENTICAL to `handle_flow`: only this
-                        // session can later act on the lease (#175), and the byte size feeds the byte budget
-                        // (#275). At-least-once holds because the record stays leased until acked.
-                        let bytes = lease_bytes(&d.record);
-                        self.leased.insert(
-                            d.offset.get(),
-                            Lease {
-                                generation: d.token.generation,
-                                bytes,
-                                is_overdue: false,
-                            },
-                        );
-                        delivered += 1;
-                    }
-                    // A parked (poison) message: the same in-band dead-letter advisory as `handle_flow`. It
-                    // consumes a credit slot (it ran a poll) but does not count toward `delivered`.
-                    Ok(Poll::Parked { offset, .. }) => {
-                        // Flush any staged run FIRST so the batch's records precede this advisory (order).
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        frame_body.clear();
-                        encode_dead_letter(
-                            &DeadLetterBody {
-                                offset: offset.get(),
-                                reason: DEAD_LETTER_MAX_DELIVER,
-                            },
-                            &mut frame_body,
-                        );
-                        reply(out, FrameType::DeadLetter, &frame_body);
-                    }
-                    // A below-earliest truncation: identical handling to `handle_flow` — drop the now-meaningless
-                    // leases below the reset (lane-scoped for a priority consumer, #553) and emit the in-band
-                    // advisory (GapMarker or Truncated per the negotiated capability), then keep draining.
-                    Ok(Poll::Truncated {
-                        earliest_retained,
-                        skipped,
-                    }) => {
-                        // Flush any staged run FIRST so the batch's records precede this advisory (order).
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        self.prune_leases_below_truncation(earliest_retained);
-                        self.emit_truncation(
-                            out,
-                            &mut frame_body,
-                            earliest_retained.get(),
-                            skipped,
-                        );
-                    }
-                    // A key-compaction hole, as in `handle_flow`. Keep draining.
-                    Ok(Poll::Compacted { from, to }) => {
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        Self::emit_compaction(out, &mut frame_body, from.get(), to.get());
-                    }
-                    // A per-subject FILTERED run (#594), as in `handle_flow`. Keep draining.
-                    Ok(Poll::Filtered { from, to }) => {
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        Self::emit_filtered_gap(out, &mut frame_body, from.get(), to.get());
-                    }
-                    // The next messages are damaged, and the engine has moved the group past them.
-                    Ok(Poll::Damaged(gap)) => {
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        self.emit_damage(out, &mut frame_body, &gap);
-                    }
-                    // Nothing more deliverable right now: flush the staged run and end the batch early
-                    // (the no_wait / ready-now case).
-                    Ok(Poll::Idle) => {
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        break;
-                    }
-                    // There is more to look at, but the client should not wait any longer for its answer.
-                    Ok(Poll::Passed) => {
-                        delivered = delivered
-                            .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        break 'answer;
-                    }
-                    Err(e) if e.is_fatal() => {
-                        reply_err(out, "fatal storage error");
-                        return Err(SessionError::EngineFatal(e));
-                    }
-                    Err(e) => {
-                        self.log_failed_fetch(engine, &e)?;
-                        // Flush any staged run FIRST so its records ship before the Err terminator; the
-                        // count is not read past the immediate return, so it is discarded.
-                        self.flush_run(engine, &mut run, capable, out)?;
-                        // The Err is this batch's terminator; do NOT also send a FlowEnd (that would desync
-                        // the client, which expects exactly one terminator per fetch), matching `handle_flow`.
-                        reply_err(out, "fetch failed");
-                        return Ok(());
-                    }
-                }
+        loop {
+            // Read before the search, so that a commit during the search ends the wait at once.
+            let seen = commits.as_ref().map(|cell| (cell, cell.seq()));
+            let end = self.drain(engine, wanted, &grant, &mut delivered, out)?;
+            if matches!(end, Drained::Failed) {
+                return Ok(());
             }
-            // Flush any run staged in this pass (also covers the deadline / byte-cap `break`s above), so
-            // its records reach the client before the long-poll wait decision and `delivered` reflects them.
-            delivered = delivered.saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-            // Long-poll re-wait decision (push delivery, #1100 L3), the `handle_flow` twin plus the
-            // `no_wait` exemption: a drain that wrote nothing on a waiting fetch with a configured budget + seam blocks
-            // on the default cell for the REMAINING budget (recomputed from the loop start each pass, so
-            // the TOTAL wait never exceeds `consume_longpoll_ms`) and re-drains; a delivered drain, a zero
-            // budget, no seam, an exhausted budget, or a `no_wait` fetch all fall through to the unchanged
-            // tail, which runs EXACTLY once after the loop resolves.
-            if out.len() == answer_start && self.consume_longpoll_ms > 0 && !req.no_wait {
-                if let (Some(cell), Some(snapshot)) = (&longpoll_cell, longpoll_snapshot) {
-                    let remaining = longpoll_budget.saturating_sub(longpoll_start.elapsed());
-                    if !remaining.is_zero() {
-                        cell.wait_for_change(
-                            snapshot,
-                            remaining,
-                            // Spin-before-park (#1100) on the no-pre-ack-fsync tiers only — the produce
-                            // path's spin discriminant, so a real-fsync broker never burns a core here.
-                            engine.consume_wait_spin(),
-                        );
-                        continue;
-                    }
+            let left = wanted.patience.saturating_sub(started.elapsed());
+            match (end, seen) {
+                // A notice does not wait, either.
+                (Drained::Empty, Some((cell, seen))) if out.len() == start && !left.is_zero() => {
+                    // Another consumer of the group can be faster. Then there is nothing again after this.
+                    cell.wait_for_change(seen, left, engine.consume_wait_spin());
                 }
+                _ => break,
             }
-            break;
         }
-        // CREDIT AUTO-TUNE keep-up (#552), identical to `handle_flow`: the consumer was window-bound and
-        // drained the full grant, so grow the window toward the ceiling. A deadline-cut batch leaves
-        // `delivered < credits`, so it correctly does NOT register as keep-up.
-        if window_was_binding && delivered == credits && credits > 0 {
+        if grant.fills_window && delivered == grant.messages {
             self.credit_keep_up();
         }
-        // The batch terminates with the SAME FlowEnd the Flow path uses (its body the delivered count),
-        // so the response is byte-for-byte a Flow response past the request frame.
         reply(out, FrameType::FlowEnd, &delivered.to_le_bytes());
         Ok(())
+    }
+
+    /// How much a client can get with one answer. That is what it wants, unless one of these leaves less room:
+    ///
+    /// - the window of the connection ([`Session::credit_window`]), of which the messages that it holds take up a part,
+    /// - the limit that falls when consumers do not keep up (#69), if the operator has set one,
+    /// - the byte budget of the connection (#275).
+    ///
+    /// The window of the group ([`crate::engine::EngineConfig::max_in_flight`]) can leave even less. The engine finds
+    /// nothing more then.
+    fn grant<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+        &mut self,
+        engine: &E,
+        wanted: &Wanted,
+    ) -> Result<Grant, SessionError> {
+        self.check_leases(engine)?;
+        let window = self.credit_window(engine)?;
+        let held = self.in_flight();
+        let left = window.saturating_sub(held);
+        let messages = wanted.messages.min(left);
+        let ceiling = self.credit_ceiling(engine)?;
+        let limit = engine.with(move |e| e.egress_grant_within(ceiling))?;
+        if limit < messages && held >= limit {
+            // It wants more than the limit although it already holds that much. So it does not keep up.
+            engine.with(crate::engine::Engine::egress_falling_behind)?;
+        }
+        let messages = messages.min(limit);
+        Ok(Grant {
+            messages,
+            bytes: self.credit_ceiling_bytes(engine)?,
+            fills_window: wanted.messages >= left && messages > 0,
+        })
+    }
+
+    /// Sends what is ready, up to the limits, and adds the number of messages to `delivered`.
+    fn drain<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+        &mut self,
+        engine: &E,
+        wanted: &Wanted,
+        grant: &Grant,
+        delivered: &mut u32,
+        out: &mut Vec<u8>,
+    ) -> Result<Drained, SessionError> {
+        let spans = engine.span_sink();
+        // A client that knows batches gets messages that follow each other in one frame (#546). They wait in `run` until
+        // something else comes. A batch has the messages as they are stored, so there is a compressed one in it only if
+        // the client can read it (#1066).
+        let is_batched = self.tierw_batchable();
+        let reads_compressed = self.compressed_delivery_enabled;
+        let fits_a_batch = |record: &OwnedRecord| {
+            is_batched && (reads_compressed || !record.flags.contains(RecordFlags::COMPRESSED))
+        };
+        let mut run = StagedRun::new();
+        let mut scratch = Vec::new();
+        let mut quiet_until = wanted.deadline;
+        let mut bytes = 0u64;
+        let mut end = Drained::Enough;
+        for _ in 0..grant.messages {
+            if let Some(deadline) = wanted.deadline {
+                if engine.with(|e| e.now_monotonic())? >= deadline {
+                    break;
+                }
+            }
+            // The size of a message is only known when it is already leased. So the last message can go over a limit, and
+            // a client that holds nothing gets a message of any size.
+            if (wanted.bytes != 0 && bytes >= wanted.bytes)
+                || (grant.bytes != 0 && self.in_flight_bytes() >= grant.bytes)
+            {
+                break;
+            }
+            let found = match self.poll_next(engine, &mut quiet_until)? {
+                Ok(found) => found,
+                Err(e) if e.is_fatal() => {
+                    reply_err(out, "fatal storage error");
+                    return Err(SessionError::EngineFatal(e));
+                }
+                Err(e) => {
+                    self.log_failed_fetch(engine, &e)?;
+                    self.flush_run(engine, &mut run, out)?;
+                    reply_err(out, "fetch failed");
+                    return Ok(Drained::Failed);
+                }
+            };
+            let extends_run = match &found {
+                Poll::Message(d) => d.offset.get() == run.next_offset() && fits_a_batch(&d.record),
+                _ => false,
+            };
+            if !extends_run {
+                // The client gets everything in the order in which it was found.
+                let sent = self.flush_run(engine, &mut run, out)?;
+                *delivered = delivered.saturating_add(sent);
+            }
+            match found {
+                Poll::Message(d) => {
+                    let (record, offset, generation) =
+                        (d.record, d.offset.get(), d.token.generation);
+                    let is_staged = fits_a_batch(&record);
+                    if !is_staged {
+                        if !self.send_message(&record, offset, generation, out) {
+                            // It stays leased, so it comes again. Another client of the group may be able to read it.
+                            continue;
+                        }
+                        *delivered = delivered.saturating_add(1);
+                    }
+                    if let Some(sink) = &spans {
+                        emit_consume_span(sink, &record.headers);
+                    }
+                    // Only this connection can settle the message (#175).
+                    let lease = Lease {
+                        generation,
+                        bytes: lease_bytes(&record),
+                        is_overdue: false,
+                    };
+                    bytes = bytes.saturating_add(lease.bytes);
+                    self.leased.insert(offset, lease);
+                    if is_staged {
+                        if run.is_empty() {
+                            run.begin(offset, generation);
+                        }
+                        run.push(record, generation);
+                    }
+                }
+                Poll::Idle => {
+                    end = Drained::Empty;
+                    break;
+                }
+                // There is more to look at, but the client should not wait any longer for its answer.
+                Poll::Passed => break,
+                notice => self.send_notice(&notice, &mut scratch, out),
+            }
+        }
+        let sent = self.flush_run(engine, &mut run, out)?;
+        *delivered = delivered.saturating_add(sent);
+        Ok(end)
+    }
+
+    /// Tells the client about messages that it does not get, and that its group does not wait for any more.
+    fn send_notice(&mut self, notice: &Poll, scratch: &mut Vec<u8>, out: &mut Vec<u8>) {
+        match notice {
+            // The group has given up on this message (#63).
+            Poll::Parked { offset, .. } => {
+                let body = DeadLetterBody {
+                    offset: offset.get(),
+                    reason: DEAD_LETTER_MAX_DELIVER,
+                };
+                scratch.clear();
+                encode_dead_letter(&body, scratch);
+                reply(out, FrameType::DeadLetter, scratch);
+            }
+            // These messages were deleted before the group got to them (#82, #84).
+            Poll::Truncated {
+                earliest_retained,
+                skipped,
+            } => {
+                self.prune_leases_below_truncation(*earliest_retained);
+                self.emit_truncation(out, scratch, earliest_retained.get(), *skipped);
+            }
+            // Later messages with the same keys have replaced these (#337).
+            Poll::Compacted { from, to } => {
+                Self::emit_compaction(out, scratch, from.get(), to.get());
+            }
+            // The filter of the group does not match these (#594).
+            Poll::Filtered { from, to } => {
+                Self::emit_filtered_gap(out, scratch, from.get(), to.get());
+            }
+            Poll::Damaged(gap) => self.emit_damage(out, scratch, gap),
+            Poll::Message(_) | Poll::Idle | Poll::Passed => {}
+        }
     }
 
     /// Handles a Tier-S STREAMING fetch (the tag-24 `StreamFetch` frame, #544 / M1-I7): the
@@ -3970,14 +3556,6 @@ impl Session {
         // client frames the streaming batch exactly like a Fetch batch.
         reply(out, FrameType::FlowEnd, &delivered.to_le_bytes());
         Ok(())
-    }
-
-    /// Chooses the WIRE encoding of a stored record's `(flags, payload)` for delivery to THIS consumer,
-    /// honoring the negotiated compressed-delivery capability (#1066). The instance method reads this
-    /// connection's `compressed_delivery_enabled`; see [`Session::deliver_encoding_for`] for the shared
-    /// logic (the lease-free Tier-S / follower-read serves are associated fns, so they pass the flag in).
-    fn deliver_encoding<'p>(&self, flags: u8, payload: &'p [u8]) -> Option<(u8, Cow<'p, [u8]>)> {
-        Self::deliver_encoding_for(self.compressed_delivery_enabled, flags, payload)
     }
 
     /// The shared compressed-delivery gate (#1066): given whether the consumer advertised it can decode
@@ -6557,7 +6135,7 @@ fn emit_consume_span(sink: &crate::obs::SpanSink, headers: &[u8]) {
 }
 
 /// Combines two byte budgets into the EFFECTIVE one, where `0` means UNLIMITED on EITHER side (#489,
-/// #275): the per-consumer byte budget and a fetch's own `max_bytes`. When both are non-zero the tighter
+/// #275): the per-consumer byte budget and the `max_bytes` of a streaming fetch. When both are non-zero the tighter
 /// (`min`) binds; when one is `0` (unlimited) the other binds; when both are `0` the result is `0`
 /// (unlimited). So a fetch can only ever TIGHTEN the negotiated byte budget, never loosen it.
 fn min_budget(a: u64, b: u64) -> u64 {
@@ -11761,11 +11339,22 @@ pub(crate) mod tests {
 
     #[test]
     fn distributed_tracing_links_a_produce_span_to_the_matching_consume_span_end_to_end() {
+        for connect in [Vec::new(), batch_connect_body(false, true)] {
+            for request in [
+                frame(FrameType::Flow, &1u32.to_le_bytes()),
+                fetch_frame(1, 0, 0, false),
+            ] {
+                assert_spans_are_linked(&connect, &request);
+            }
+        }
+    }
+
+    fn assert_spans_are_linked(connect: &[u8], request: &[u8]) {
         // The #770 END-TO-END proof: a produce carrying a W3C `traceparent` in its headers, driven
         // THROUGH the session's produce path, emits a PRODUCER span parented to the inbound span id
-        // onto the SAME bounded queue the OTLP exporter drains; the matching deliver (Flow) emits a
+        // onto the SAME bounded queue the OTLP exporter drains; the matching deliver emits a
         // CONSUMER span carrying a SpanLink back to that producing span. This exercises the real
-        // emission sites (`handle_pub` + `handle_flow`), not the data model in isolation.
+        // emission sites, not the data model in isolation.
         use crate::obs::{BoundedSpanQueue, SpanKindTag, SpanSink};
         use ironbus_core::trace_context::TraceParent;
 
@@ -11779,7 +11368,7 @@ pub(crate) mod tests {
         let e = DirectEngine::new(engine()).with_span_sink(SpanSink::new(Arc::clone(&queue), 1.0));
         let mut s = Session::new();
         let mut out = Vec::new();
-        s.process(&e, &frame(FrameType::Connect, b""), &mut out)
+        s.process(&e, &frame(FrameType::Connect, connect), &mut out)
             .unwrap();
 
         // PRODUCE through the session carrying the traceparent in the headers.
@@ -11801,10 +11390,9 @@ pub(crate) mod tests {
         s.process(&e, &frame(FrameType::Pub, &pub_body), &mut out)
             .unwrap();
 
-        // CONSUME (Flow): the record is delivered, emitting the Consumer span.
+        // CONSUME: the record is delivered, emitting the Consumer span.
         out.clear();
-        s.process(&e, &frame(FrameType::Flow, &1u32.to_le_bytes()), &mut out)
-            .unwrap();
+        s.process(&e, request, &mut out).unwrap();
         assert!(
             !delivered_tokens(&out).is_empty(),
             "the produced record was delivered"
@@ -18963,6 +18551,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn longpoll_is_bounded_by_the_time_limit_of_a_fetch() {
+        // Whichever of the two is shorter.
+        for (budget_ms, limit_ms) in [(5_000, 100), (100, 5_000)] {
+            let (handle, actor) = longpoll_rig(budget_ms);
+            let mut s = longpoll_consumer(&handle);
+            let mut out = Vec::new();
+            let start = std::time::Instant::now();
+            let request = fetch_frame(10, 0, limit_ms, false);
+            s.process(&handle, &request, &mut out).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(flow_end_count(&out), 0);
+            let expected = std::time::Duration::from_millis(100);
+            assert!(elapsed >= expected, "{budget_ms} {limit_ms}: {elapsed:?}");
+            assert!(
+                elapsed < 40 * expected,
+                "{budget_ms} {limit_ms}: {elapsed:?}"
+            );
+            drop(s);
+            drop(handle);
+            actor.join().unwrap();
+        }
+    }
+
+    #[test]
     fn longpoll_times_out_to_empty_without_a_producer() {
         // A budget large enough that a lower-bound assertion has a wide margin below the timeout, so
         // Windows' ~15 ms timer granularity on `wait_timeout` can never dip the measured wait under it.
@@ -20853,7 +20465,7 @@ pub(crate) mod tests {
         );
         // FLUSH the staged run through the real reseal path.
         let mut out = Vec::new();
-        let delivered = s.flush_run(&e, &mut run, true, &mut out).unwrap();
+        let delivered = s.flush_run(&e, &mut run, &mut out).unwrap();
         // The skipped offset is still DELIVERED in place under the (stale) shared generation: the batch
         // frame is positional, and the stale token is harmless (its ack fences below).
         assert_eq!(delivered, 3, "the whole run is delivered, skip included");

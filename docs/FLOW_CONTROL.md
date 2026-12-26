@@ -525,7 +525,7 @@ deliverable); the **bytes on the wire and the broker/producer logic are the #11 
   fire-and-forget shed counter and the in-flight-versus-granted gauge plug into.
 - [WAL.md](WAL.md): the durable-log overflow policy (drop-new / drop-oldest) that a
   held zero-credit window backs onto and that every PFLOW shed funnels into.
-- `crates/ironbus-server/src/session.rs`: `Session::handle_flow` (the implemented
+- `crates/ironbus-server/src/session.rs`: `Session::grant` (the implemented
   consumer-credit accounting), the per-connection `leased` set, and
   `check_leases` (#65 redelivery accounting).
 - `crates/ironbus-server/src/engine.rs`: `DEFAULT_CONSUMER_CREDIT` (2048, the

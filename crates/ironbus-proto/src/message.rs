@@ -608,7 +608,7 @@ pub fn encode_deliver(msg: &DeliverBody<'_>, out: &mut Vec<u8>) -> Result<(), Bo
 /// to the per-record leased `Deliver`). Byte-identical to
 /// `encode_frame(FrameType::Deliver, &{a Vec built by encode_deliver(msg)})`, so the on-wire frame (and
 /// the record's payload bytes) is unchanged; it merely DROPS the redundant per-record memcpy into a
-/// temporary body `Vec`. On the hot leased-delivery path (`handle_flow` / `handle_fetch`) this saves one
+/// temporary body `Vec`. On the hot leased-delivery path (the server's `Session::drain`) this saves one
 /// copy of each delivered record's `(offset, generation, flags, ts, key, headers, payload)` body.
 ///
 /// The frame LENGTH is not known until the variable-length body (u16-framed key/headers, then payload)
@@ -2247,17 +2247,17 @@ pub struct FetchBody {
     pub max_records: u32,
     /// The maximum total payload-equivalent bytes to deliver in this batch (key + headers + payload per
     /// record, matching the per-consumer byte-budget accounting). `0` means UNBOUNDED by bytes (only the
-    /// record count, credit, and deadline bind). The server stops once delivering the next record would
-    /// exceed this, EXCEPT the floor-of-one (a batch always delivers at least one ready record so a
-    /// single over-cap record never wedges the consumer), exactly the existing per-consumer byte-budget
-    /// floor.
+    /// record count, credit, and deadline bind). The server stops once the batch has this many. It only
+    /// learns the size of a record by delivering it, so the last one can go over the limit, and a record
+    /// of any size can be delivered as the first one.
     pub max_bytes: u64,
     /// The batch's deadline budget in milliseconds: the maximum wall-clock time the server spends
     /// draining this batch before terminating it with whatever it has gathered. `0` means NO deadline
     /// (drain until a bound binds). Measured on the server's monotonic clock; it bounds server WORK and
     /// never changes WHICH records are delivered (the engine poll is non-blocking, so the deadline only
     /// caps how long a large drain may run). Ignored when `no_wait` is set (a no-wait fetch is a single
-    /// immediate pass).
+    /// immediate pass). A server that waits for new records if there are none does not wait longer than
+    /// this, either.
     pub expires_ms: u64,
     /// Whether this fetch is NO-WAIT (#489): when `true`, the server drains a single pass and returns
     /// immediately with whatever is ready, never waiting out `expires_ms`. When `false`, the server may

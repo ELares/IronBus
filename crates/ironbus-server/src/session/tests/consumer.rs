@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::engine::{AckResult, NackResult};
+use crate::obs::tests::logged;
 use ironbus_core::backpressure::CreditAutotuner;
+use ironbus_core::compress::{Codec, CODEC_ID_LZ4};
 use ironbus_core::partition::{partition_for_key, PartitionCount};
 use ironbus_core::ttl::{encode_ttl_headers, Ttl};
 use ironbus_proto::err::{decode_err_body, ServerErrorCode};
@@ -28,6 +30,8 @@ const TOKEN: &[u8] = b"acme-token";
 
 /// The offset and the generation of a delivered message.
 type Token = (u64, u64);
+/// The offset, the flags and the payload of a delivered message.
+type Received = (u64, u8, Vec<u8>);
 
 /// A broker with one stream. Its consumers can hold a message for 30 ns, or for 100 ns at most.
 struct Broker<F: Filesystem> {
@@ -87,15 +91,24 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
     }
 
     fn publish_with(&self, number: u8, partition: u32, headers: &[u8]) {
+        self.publish_as(RecordFlags::EMPTY, partition, headers, &[number]);
+    }
+
+    /// A message that is said to be compressed, but that nobody can decompress.
+    fn publish_unreadable(&self) {
+        self.publish_as(RecordFlags::COMPRESSED, 1, b"", &unreadable_payload());
+    }
+
+    fn publish_as(&self, flags: RecordFlags, partition: u32, headers: &[u8], payload: &[u8]) {
         let partitions = PartitionCount::new(2).unwrap();
         let mut keys = (0..u32::MAX).map(u32::to_le_bytes);
         let key = keys.find(|key| partition_for_key(key, partitions).get() == partition);
         let message = Append {
             timestamp_ms: 0,
-            flags: RecordFlags::EMPTY,
+            flags,
             key: &key.unwrap(),
             headers,
-            payload: &[number],
+            payload,
         };
         let mut e = self.e.engine_mut();
         let published = match self.kind {
@@ -144,6 +157,11 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
     }
 }
 
+/// A broker takes a compressed message without a look at the compressed bytes.
+fn unreadable_payload() -> Vec<u8> {
+    raw_descriptor(CODEC_ID_LZ4, 0, 100, b"not compressed")
+}
+
 fn streams_connect_frame() -> Vec<u8> {
     let connect = ironbus_proto::message::ConnectBody {
         wants_ephemeral_groups: false,
@@ -176,6 +194,14 @@ fn ack_frame(op: AckOp, (offset, generation): Token) -> Vec<u8> {
     frame(FrameType::Ack, &body)
 }
 
+/// There are two ways to ask for messages.
+fn request(verb: FrameType, count: u32) -> Vec<u8> {
+    match verb {
+        FrameType::Flow => frame(FrameType::Flow, &count.to_le_bytes()),
+        _ => fetch_frame(count, 0, 0, true),
+    }
+}
+
 struct Consumer<'a, F: Filesystem> {
     broker: &'a Broker<F>,
     session: Session,
@@ -198,13 +224,8 @@ impl<F: Filesystem + Clone + 'static> Consumer<'_, F> {
         delivered_tokens(&self.ask(verb, count))
     }
 
-    /// There are two ways to ask for messages.
     fn ask(&mut self, verb: FrameType, count: u32) -> Vec<u8> {
-        let request = match verb {
-            FrameType::Flow => frame(FrameType::Flow, &count.to_le_bytes()),
-            _ => fetch_frame(count, 0, 0, true),
-        };
-        let answer = self.send(&request);
+        let answer = self.send(&request(verb, count));
         let end = decode_all(&answer).pop().unwrap();
         assert_eq!(end.0, FrameType::FlowEnd, "{}", self.broker.kind);
         answer
@@ -215,6 +236,12 @@ impl<F: Filesystem + Clone + 'static> Consumer<'_, F> {
         let got = self.get(10);
         assert_eq!(got.len(), 1, "{}", self.broker.kind);
         got[0]
+    }
+
+    /// How many messages the consumer may hold at the moment. `None` if it has not asked for any yet.
+    fn window(&self) -> Option<u32> {
+        let limit = self.session.credit_autotune.as_ref();
+        limit.map(CreditAutotuner::window)
     }
 
     /// Returns the status from the broker: 1 = done, 0 = the consumer does not hold the message (any more), 2 = there
@@ -607,6 +634,490 @@ fn an_empty_answer_is_not_held_up_when_there_is_more_to_look_at() {
     }
 }
 
+/// A consumer has an empty answer at once if it could not get a new message anyway: because it holds as many as it may,
+/// because it asks for none, or because there are more to look at. It cannot confirm anything before it has the answer.
+#[test]
+fn a_consumer_does_not_wait_for_messages_that_it_cannot_get() {
+    let readable = (RecordFlags::EMPTY, b"1".to_vec());
+    let unreadable = (RecordFlags::COMPRESSED, unreadable_payload());
+    let (one_message, one_byte) = ((1, 0), (64, 1));
+    // With the messages of the log, and what the consumer asks for and gets each time.
+    let cases = [
+        (one_message, [&readable, &readable], [(5, 1), (5, 0)]),
+        (one_byte, [&readable, &readable], [(5, 1), (5, 0)]),
+        ((64, 0), [&readable, &readable], [(0, 0), (5, 2)]),
+        ((64, 0), [&unreadable, &readable], [(1, 0), (1, 1)]),
+        ((64, 0), [&unreadable, &readable], [(5, 1), (0, 0)]),
+    ];
+    for (case, ((credit, credit_bytes), messages, requests)) in cases.into_iter().enumerate() {
+        for verb in [FrameType::Flow, FrameType::Fetch] {
+            let config = EngineConfig {
+                consumer_credit: credit,
+                consumer_credit_bytes: credit_bytes,
+                consume_longpoll_ms: 20_000,
+                ..test_config()
+            };
+            let mut e = Engine::open(InMemoryFs::new(), ManualClock::new(), config).unwrap();
+            for (flags, payload) in messages {
+                let message = Append {
+                    timestamp_ms: 0,
+                    flags: *flags,
+                    key: b"",
+                    headers: b"",
+                    payload,
+                };
+                e.produce(&message).unwrap();
+            }
+            let bound = crate::actor::DEFAULT_CHANNEL_BOUND;
+            let (handle, actor) = crate::actor::spawn_actor(e, bound);
+            let mut session = longpoll_consumer(&handle);
+            for (wanted, expected) in requests {
+                let request = match verb {
+                    FrameType::Flow => frame(FrameType::Flow, &u32::to_le_bytes(wanted)),
+                    _ => fetch_frame(wanted, 0, 0, false),
+                };
+                let mut out = Vec::new();
+                let start = std::time::Instant::now();
+                session.process(&handle, &request, &mut out).unwrap();
+                let took = start.elapsed();
+                assert!(took < Duration::from_secs(10), "{case}, {verb:?}: {took:?}");
+                assert_eq!(flow_end_count(&out), expected, "{case}, {verb:?}");
+                let count = delivered_tokens(&out).len();
+                assert_eq!(count, expected as usize, "{case}, {verb:?}");
+            }
+            drop(session);
+            drop(handle);
+            actor.join().unwrap();
+        }
+    }
+}
+
+/// The messages of an answer, and the size of each batch among them.
+fn messages_and_batches(answer: &[u8]) -> (Vec<Received>, Vec<usize>) {
+    let (mut messages, mut batches) = (Vec::new(), Vec::new());
+    for (frame_type, body) in decode_all(answer) {
+        match frame_type {
+            FrameType::DeliverBatch => {
+                let batch = decode_batch_records(&body);
+                batches.push(batch.len());
+                let batch = batch.into_iter();
+                messages.extend(
+                    batch.map(|(offset, _, flags, _, _, _, payload)| (offset, flags, payload)),
+                );
+            }
+            FrameType::Deliver => {
+                let message = decode_deliver(&body).unwrap();
+                messages.push((message.offset, message.flags, message.payload.to_vec()));
+            }
+            _ => assert_eq!(frame_type, FrameType::FlowEnd),
+        }
+    }
+    assert_eq!(flow_end_count(answer) as usize, messages.len());
+    (messages, batches)
+}
+
+/// The byte limit of a Fetch is for its answer. What the consumer has got before does not count, but it does for the limit
+/// of the connection.
+#[test]
+fn a_consumer_can_limit_the_bytes_of_an_answer() {
+    for kind in KINDS {
+        for credit_bytes in [0, 11] {
+            let config = EngineConfig {
+                consumer_credit_bytes: credit_bytes,
+                ..test_config()
+            };
+            let broker = Broker::open(kind, InMemoryFs::new(), config, 6);
+            let mut consumer = broker.consumer();
+            // Each message has 5 bytes, with its key. The last one of an answer can go over the limit.
+            let expected = if credit_bytes == 0 {
+                [1, 1, 2, 2]
+            } else {
+                [1, 1, 1, 0]
+            };
+            for (max_bytes, count) in [1, 5, 6, 0].into_iter().zip(expected) {
+                let answer = consumer.send(&fetch_frame(10, max_bytes, 0, true));
+                let case = format!("{kind}, {credit_bytes}, {max_bytes}");
+                assert_eq!(delivered_tokens(&answer).len(), count, "{case}");
+            }
+        }
+    }
+}
+
+/// A message that the broker cannot decompress for a consumer does not hold up those after it. The consumer does not hold
+/// it, and somebody else can get it later.
+#[test]
+fn a_message_that_a_consumer_cannot_read_does_not_hold_up_others() {
+    for kind in KINDS {
+        for verb in [FrameType::Flow, FrameType::Fetch] {
+            for takes_batches in [false, true] {
+                let case = format!("{kind}, {verb:?}, {takes_batches}");
+                let broker = Broker::open(kind, InMemoryFs::new(), test_config(), 1);
+                broker.publish_unreadable();
+                broker.publish(2, 1);
+                broker.publish(3, 1);
+                let mut consumer = broker.consumer();
+                consumer.session.deliver_batch_enabled = takes_batches;
+                let (messages, batches) = messages_and_batches(&consumer.ask(verb, 10));
+                let payloads: Vec<_> = messages.iter().map(|m| &m.2[..]).collect();
+                assert_eq!(payloads, [[0], [2], [3]], "{case}");
+                let is_batched = takes_batches && kind == "default";
+                assert_eq!(batches, vec![2; usize::from(is_batched)], "{case}");
+                assert_eq!(consumer.session.in_flight(), 3, "{case}");
+                assert_eq!(consumer.get_by(verb, 10), [], "{case}");
+
+                broker.wait(30);
+                let mut other = broker.consumer();
+                other.session.compressed_delivery_enabled = true;
+                let (messages, _) = messages_and_batches(&other.ask(verb, 10));
+                assert_eq!(messages.len(), 4, "{case}");
+                assert_eq!(messages[1].2, unreadable_payload(), "{case}");
+            }
+        }
+    }
+}
+
+/// A batch has the messages as they are stored. A consumer that cannot read compressed ones gets each of those on its
+/// own, and decompressed.
+#[test]
+fn a_consumer_only_gets_compressed_messages_that_it_can_read() {
+    let long = lz4_compressible_payload();
+    let payloads = [&b"1"[..], b"2", &long, b"4", b"5", b"6"];
+    for verb in [FrameType::Flow, FrameType::Fetch] {
+        for reads_compressed in [false, true] {
+            let case = format!("{verb:?}, {reads_compressed}");
+            let mut config = EngineConfig {
+                compression: Codec::Lz4,
+                ..test_config()
+            };
+            // A batch has only messages of one segment. The first one ends with the fifth message.
+            config.log.max_segment_bytes = 390;
+            let broker = Broker::open("default", InMemoryFs::new(), config, 0);
+            for payload in payloads {
+                broker.publish_as(RecordFlags::EMPTY, 1, b"", payload);
+            }
+            let mut consumer = broker.consumer();
+            consumer.session.deliver_batch_enabled = true;
+            consumer.session.compressed_delivery_enabled = reads_compressed;
+            let (messages, batches) = messages_and_batches(&consumer.ask(verb, 10));
+            let expected: &[usize] = if reads_compressed { &[5] } else { &[2, 2] };
+            assert_eq!(batches, expected, "{case}");
+            assert_eq!(messages.len(), 6, "{case}");
+            assert_eq!(consumer.session.in_flight(), 6, "{case}");
+            for (number, (offset, flags, payload)) in messages.into_iter().enumerate() {
+                assert_eq!(offset, number as u64, "{case}");
+                let is_compressed = flags & RecordFlags::COMPRESSED.bits() != 0;
+                assert_eq!(is_compressed, reads_compressed && number == 2, "{case}");
+                if !is_compressed {
+                    assert!(payload == payloads[number], "{case}: message {number}");
+                }
+            }
+        }
+    }
+}
+
+/// A broker that gets a message right after a consumer has looked for one for the first time.
+struct LateMessage {
+    broker: crate::actor::EngineHandle<InMemoryFs, ManualClock>,
+    is_there: std::cell::Cell<bool>,
+}
+
+impl EngineAccess<InMemoryFs, ManualClock> for LateMessage {
+    fn produce(&self, append: OwnedAppend) -> Result<ProduceOutcome, ActorGone> {
+        self.broker.produce(append)
+    }
+
+    fn with<R, J>(&self, job: J) -> Result<R, ActorGone>
+    where
+        R: Send + 'static,
+        J: FnOnce(&mut Engine<InMemoryFs, ManualClock>) -> R + Send + 'static,
+    {
+        let result = self.broker.with(job)?;
+        // The first search creates the group.
+        if !self.is_there.get() && self.broker.with(|e| e.has_group("w"))? {
+            self.is_there.set(true);
+            let commits = self.broker.commit_notify().cell("");
+            let seen = commits.seq();
+            self.produce(longpoll_append(b"late"))?;
+            commits.wait_for_change(seen, Duration::from_secs(10), false);
+            assert_ne!(commits.seq(), seen, "a message ends the wait of a consumer");
+        }
+        Ok(result)
+    }
+
+    fn now_monotonic_nanos(&self) -> u64 {
+        self.broker.now_monotonic_nanos()
+    }
+
+    fn consumer_credit_caps(&self) -> (u32, u64) {
+        self.broker.consumer_credit_caps()
+    }
+
+    fn commit_notify(&self) -> Option<&Arc<crate::commit_notify::CommitNotify>> {
+        Some(self.broker.commit_notify())
+    }
+}
+
+/// If there is no message, a consumer can wait for the next one. It also gets one that comes just before it begins to wait.
+#[test]
+fn a_consumer_decides_whether_it_waits_for_a_message() {
+    let flow = frame(FrameType::Flow, &1u32.to_le_bytes());
+    let requests = [
+        (flow, 1),
+        (fetch_frame(1, 0, 0, false), 1),
+        (fetch_frame(1, 0, 15_000, false), 1),
+        (fetch_frame(1, 0, 0, true), 0),
+        (fetch_frame(1, 0, 15_000, true), 0),
+    ];
+    for (request, expected) in requests {
+        let (broker, actor) = longpoll_rig(20_000);
+        let mut session = longpoll_consumer(&broker);
+        let mut out = Vec::new();
+        let subscribe = frame(FrameType::Sub, b"w");
+        session.process(&broker, &subscribe, &mut out).unwrap();
+        assert_eq!(one_response(&out).0, FrameType::Ok);
+        out.clear();
+        let is_there = std::cell::Cell::new(false);
+        let late = LateMessage { broker, is_there };
+        let start = std::time::Instant::now();
+        session.process(&late, &request, &mut out).unwrap();
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(10), "{request:?}: {took:?}");
+        assert!(late.is_there.get());
+        assert_eq!(flow_end_count(&out), expected, "{request:?}");
+        drop(late);
+        actor.join().unwrap();
+    }
+}
+
+/// A Fetch with a time limit has what was found by then, not everything that there is.
+#[test]
+fn a_fetch_with_a_time_limit_ends_in_time() {
+    let clock = SlowClock(Arc::new(ManualClock::new()));
+    let config = EngineConfig {
+        lease: LeaseConfig::from_millis(u64::MAX, u64::MAX),
+        ..test_config()
+    };
+    let mut e = Engine::open(InMemoryFs::new(), clock.clone(), config).unwrap();
+    for _ in 0..10 {
+        let message = Append {
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: b"",
+        };
+        e.produce(&message).unwrap();
+    }
+    let e = DirectEngine::new(e);
+    let mut session = Session::new();
+    let mut out = Vec::new();
+    let connect = frame(FrameType::Connect, b"");
+    session.process(&e, &connect, &mut out).unwrap();
+    for (limit_s, is_all) in [(10, false), (1000, true)] {
+        out.clear();
+        let start = clock.0.now_monotonic_nanos();
+        let request = fetch_frame(10, 0, limit_s * 1_000, false);
+        session.process(&e, &request, &mut out).unwrap();
+        let count = flow_end_count(&out);
+        assert!(count > 0, "{limit_s} s: {count}");
+        assert_eq!(session.in_flight() == 10, is_all, "{limit_s} s: {count}");
+        // It can take a little longer, because it is not cut off in the middle of a message.
+        let took = clock.0.now_monotonic_nanos() - start;
+        assert!(took < (limit_s + 10) * 1_000_000_000, "{limit_s} s: {took}");
+    }
+}
+
+/// An answer says how many messages it has, also if there are more than the consumer wants.
+#[test]
+fn an_answer_says_how_many_messages_it_has() {
+    for kind in KINDS {
+        for verb in [FrameType::Flow, FrameType::Fetch] {
+            for takes_batches in [false, true] {
+                let broker = Broker::open(kind, InMemoryFs::new(), test_config(), 6);
+                let mut consumer = broker.consumer();
+                consumer.session.deliver_batch_enabled = takes_batches;
+                for (wanted, expected) in [(1, 1), (3, 3), (10, 2)] {
+                    // This compares the messages with the number in the answer.
+                    let (messages, _) = messages_and_batches(&consumer.ask(verb, wanted));
+                    let case = format!("{kind}, {verb:?}, {takes_batches}, {wanted}");
+                    assert_eq!(messages.len(), expected, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// If a message cannot be read, the answer ends with an error. The consumer has got those before it.
+#[test]
+fn an_answer_ends_when_a_message_cannot_be_read() {
+    for kind in KINDS {
+        for verb in [FrameType::Flow, FrameType::Fetch] {
+            for takes_batches in [false, true] {
+                let mut most = 0;
+                for read in 1..100 {
+                    let case = format!("{kind}, {verb:?}, {takes_batches}, {read}");
+                    let (fs, control) = FaultFs::new(InMemoryFs::new());
+                    let broker = Broker::open(kind, fs, test_config(), 3);
+                    let mut consumer = broker.consumer();
+                    consumer.session.deliver_batch_enabled = takes_batches;
+                    control.fail_read_on(read);
+                    let mut answer = Vec::new();
+                    let events = logged(|| answer = consumer.send(&request(verb, 10)));
+                    let is_logged = |event: &String| event.contains("reading messages failed");
+                    let is_logged = events.iter().any(is_logged);
+                    let mut frames = decode_all(&answer);
+                    let is_through = control.is_failure_pending();
+                    control.fail_read_on(0);
+                    let (last, body) = frames.pop().unwrap();
+                    if is_through || last == FrameType::FlowEnd {
+                        assert_eq!(body, 3u32.to_le_bytes(), "{case}");
+                    } else {
+                        assert_eq!(last, FrameType::Err, "{case}");
+                        assert_eq!(body, b"fetch failed", "{case}");
+                    }
+                    assert_eq!(is_logged, last == FrameType::Err, "{case}: {events:?}");
+                    let messages = frames.iter().map(|(ty, body)| match ty {
+                        FrameType::Deliver => 1,
+                        FrameType::DeliverBatch => decode_batch_records(body).len(),
+                        _ => panic!("{case}: {ty:?}"),
+                    });
+                    let got: usize = messages.sum();
+                    // It got each message that it holds, and it can go on with the next request.
+                    assert_eq!(got, consumer.session.in_flight() as usize, "{case}");
+                    let rest = messages_and_batches(&consumer.ask(verb, 10)).0;
+                    assert_eq!(got + rest.len(), 3, "{case}");
+                    if is_through {
+                        break;
+                    }
+                    if last == FrameType::Err {
+                        most = most.max(got);
+                    }
+                }
+                assert_eq!(most, 2, "{kind}, {verb:?}, {takes_batches}");
+            }
+        }
+    }
+}
+
+/// Messages can be deleted while a consumer holds them. Once it knows, they take none of its places any more.
+#[test]
+fn a_consumer_does_not_hold_messages_that_were_deleted() {
+    for kind in KINDS {
+        for verb in [FrameType::Flow, FrameType::Fetch] {
+            let mut config = EngineConfig {
+                disk_full_policy: DiskFullPolicy::DropOldest,
+                ..test_config()
+            };
+            // A segment has two messages, and the stream has room for three segments.
+            config.log.max_segment_bytes = 160;
+            config.log.max_total_bytes = 300;
+            let broker = Broker::open(kind, InMemoryFs::new(), config, 2);
+            let mut consumer = broker.consumer();
+            assert_eq!(consumer.get_by(verb, 10).len(), 2, "{kind}, {verb:?}");
+            for number in 2..12 {
+                broker.publish(number, 1);
+            }
+            let frames = decode_all(&consumer.ask(verb, 1));
+            assert_eq!(frames[0].0, FrameType::Truncated, "{kind}, {verb:?}");
+            assert_eq!(consumer.session.in_flight(), 0, "{kind}, {verb:?}");
+            assert!(!consumer.get_by(verb, 10).is_empty(), "{kind}, {verb:?}");
+        }
+    }
+}
+
+/// A consumer may hold more messages at a time if it asks for at least as many as it has room for, and gets them.
+#[test]
+fn the_window_grows_with_each_answer_that_fills_it() {
+    for verb in [FrameType::Flow, FrameType::Fetch] {
+        let config = EngineConfig {
+            consumer_credit: 1_000,
+            max_in_flight: 1_000,
+            ..test_config()
+        };
+        let broker = Broker::open("default", InMemoryFs::new(), config, 10);
+        let mut consumer = broker.consumer();
+        // It wants more than there is.
+        assert_eq!(consumer.get_by(verb, 100).len(), 10, "{verb:?}");
+        assert_eq!(consumer.window(), Some(64), "{verb:?}");
+        for number in 10..200 {
+            broker.publish(number, 1);
+        }
+        // What it asks for, what it gets, and how many it may hold after that.
+        let requests = [(1, 1, 64), (53, 53, 128), (100, 64, 192)];
+        let mut last = (0, 0);
+        for (wanted, expected, window) in requests {
+            let got = consumer.get_by(verb, wanted);
+            assert_eq!(got.len(), expected, "{verb:?}, {wanted}");
+            assert_eq!(consumer.window(), Some(window), "{verb:?}, {wanted}");
+            last = got[0];
+        }
+        // It gives one back, so it may hold fewer than it does. Then it gets nothing.
+        assert_eq!(consumer.settle(AckOp::Nack, last), 1, "{verb:?}");
+        assert_eq!(consumer.session.in_flight(), 127, "{verb:?}");
+        for wanted in [0, 10] {
+            assert_eq!(consumer.window(), Some(96), "{verb:?}, {wanted}");
+            assert_eq!(consumer.get_by(verb, wanted), [], "{verb:?}, {wanted}");
+        }
+        assert_eq!(consumer.window(), Some(96), "{verb:?}");
+    }
+}
+
+/// The operator can limit how many messages a consumer gets at a time (#69). The limit falls if a consumer already holds
+/// that many and wants more than the limit again.
+#[test]
+fn a_consumer_that_does_not_keep_up_gets_fewer_messages_at_a_time() {
+    for kind in KINDS {
+        for verb in [FrameType::Flow, FrameType::Fetch] {
+            let config = EngineConfig {
+                egress_limit: 16,
+                max_in_flight: 100,
+                ..test_config()
+            };
+            let broker = Broker::open(kind, InMemoryFs::new(), config, 100);
+            let mut consumer = broker.consumer();
+            // What it asks for, what it gets, and the limit after that.
+            let requests = [(20, 16, 16), (20, 16, 8), (1, 1, 8), (8, 8, 8), (9, 8, 4)];
+            for (at, (wanted, expected, limit)) in requests.into_iter().enumerate() {
+                let count = consumer.get_by(verb, wanted).len();
+                assert_eq!(count, expected, "{kind}, {verb:?}, {at}");
+                let found = broker.e.engine_mut().egress_limit();
+                assert_eq!(found, limit, "{kind}, {verb:?}, {at}");
+            }
+        }
+    }
+}
+
+/// A group gives up on a message once its copy is stored. If nothing can be stored any more, the connection ends, because
+/// the group would never get past the message.
+#[test]
+fn a_connection_ends_if_its_group_cannot_give_up_on_a_message() {
+    for kind in KINDS {
+        for verb in [FrameType::Flow, FrameType::Fetch] {
+            let config = EngineConfig {
+                delivery: DeliveryConfig::new(1, false, vec![]).unwrap(),
+                ..test_config()
+            };
+            let (fs, control) = FaultFs::new(InMemoryFs::new());
+            let broker = Broker::open(kind, fs, config, 2);
+            let mut consumer = broker.consumer();
+            assert_eq!(consumer.get_by(verb, 10).len(), 2, "{kind}, {verb:?}");
+            broker.wait(30);
+            let frames = decode_all(&consumer.ask(verb, 1));
+            assert_eq!(frames[0].0, FrameType::DeadLetter, "{kind}, {verb:?}");
+            control.set_fail_sync(true);
+            let mut out = Vec::new();
+            let ended = consumer
+                .session
+                .process(&broker.e, &request(verb, 1), &mut out);
+            let is_fatal = matches!(ended, Err(SessionError::EngineFatal(_)));
+            assert!(is_fatal, "{kind}, {verb:?}: {ended:?}");
+            let (frame_type, body) = one_response(&out);
+            assert_eq!(frame_type, FrameType::Err, "{kind}, {verb:?}");
+            assert_eq!(body, b"fatal storage error", "{kind}, {verb:?}");
+        }
+    }
+}
+
 /// Some consumers do not know the notices about messages that they do not get. So they need not ask again after one.
 #[test]
 fn a_consumer_only_asks_again_after_a_notice_that_it_knows() {
@@ -700,20 +1211,16 @@ fn a_consumer_that_gives_a_message_back_may_hold_fewer() {
         for _ in 0..1000 {
             consumer.session.credit_keep_up();
         }
-        let limit = |consumer: &Consumer<'_, _>| {
-            let limit = consumer.session.credit_autotune.as_ref();
-            limit.map(CreditAutotuner::window)
-        };
         for op in [AckOp::Progress, AckOp::Nack] {
-            assert_eq!(limit(&consumer), Some(1000), "{kind}");
+            assert_eq!(consumer.window(), Some(1000), "{kind}");
             assert_eq!(consumer.settle(op, first), 1, "{kind}");
         }
-        assert_eq!(limit(&consumer), Some(500), "{kind}");
+        assert_eq!(consumer.window(), Some(500), "{kind}");
         let second = consumer.get_only();
         broker.wait(30);
         broker.consumer().get_only();
         assert_eq!(consumer.settle(AckOp::Nack, second), 0, "{kind}");
-        assert_eq!(limit(&consumer), Some(500), "{kind}");
+        assert_eq!(consumer.window(), Some(500), "{kind}");
     }
 }
 
@@ -744,7 +1251,7 @@ fn a_consumer_only_settles_messages_of_its_own_partition() {
 /// If there is no space for the copy of a rejected message, the consumer keeps it and can try again.
 #[test]
 fn a_message_that_cannot_be_rejected_stays_with_its_consumer() {
-    for kind in ["default", "named", "shared", "named of a tenant"] {
+    for kind in KINDS {
         let config = EngineConfig {
             dead_letter_exchange: Some(DeadLetterExchange::new(["rejected"]).unwrap()),
             ..test_config()
@@ -772,7 +1279,7 @@ fn a_message_that_cannot_be_rejected_stays_with_its_consumer() {
 /// After a failed sync, the log for rejected messages takes no more of them until a restart. So the connection ends.
 #[test]
 fn a_connection_ends_if_no_message_can_be_rejected_any_more() {
-    for kind in ["default", "named", "shared", "named of a tenant"] {
+    for kind in KINDS {
         let config = EngineConfig {
             dead_letter_exchange: Some(DeadLetterExchange::new(["rejected"]).unwrap()),
             ..test_config()
