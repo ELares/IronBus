@@ -37,13 +37,13 @@ flag and code does.
 | `sub` | online (connects) | any | Fetch up to a credit of messages, print each, optionally dispose of the batch. |
 | `cumulative-ack` | online (connects) | any | Commit a BROADCAST group's cursor up to (exclusive) `--up-to` in one move (ack-all-up-to-offset, #288). |
 | `peek` | offline (reads `--data-dir`) | Unix only in v1 | Show a bounded window of durable records from a stopped broker's data directory. |
-| `dump` | offline (reads `--data-dir`) | Unix only in v1 | Stream every durable record (or, with `--dlq`, the dead-letter sink). |
+| `dump` | offline (reads `--data-dir`) | Unix only in v1 | Stream every durable record (or, with `--dlq`, the dead letters of a stream). |
 | `scrub` | offline (reads `--data-dir`) | Unix only in v1 | Strictly read-only full integrity scan: report every corruption / torn-tail / checksum issue (the plan). Never writes. |
 | `repair` | offline (reads `--data-dir`) | Unix only in v1 | Default the same read-only plan as `scrub`; `--apply` quarantines and truncates under the exclusive lock (recovery made explicit). |
 | `backup` | OFFLINE (reads `--data-dir`, writes `--out`) | Unix only in v1 | Point-consistent snapshot of the log + cursors + DLQ into a backup directory tree (`MANIFEST` + `data/` copy + per-file CRC32C), under the exclusive lock on the source (exit 5 if a broker is running). (#607) |
 | `restore` | OFFLINE (reads `--from`, writes `--data-dir`) | Unix only in v1 | Validate a backup WHOLE (version + every file's CRC) and materialize a data dir from it, fail-closed. Refuses a corrupt/wrong-version backup (nothing written) and a non-empty target without `--force`. A restored dir passes `verify`. (#607) |
 | `admin consumer-reset` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Rewrite a work-group's durable cursor checkpoint to `--to <offset\|earliest\|latest>`, clamped to the durable range, under the exclusive lock (broker stopped). An out-of-range explicit offset is rejected. (#299) |
-| `admin dlq-redrive` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Re-inject the dead-lettered records from the durable DLQ sink back onto the main log, crash-safely and idempotently, under the exclusive lock (broker stopped). (#299) |
+| `admin dlq-redrive` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Another name for `dlq redrive`. (#299) |
 | `group ls` / `group info <name>` | OFFLINE read-only (reads `--data-dir`) | Unix only in v1 | List every work-group's committed offset, lag, and in-range bit / one group's. A missing group is not-found (exit 2), and one whose saved position is damaged is exit 3. No lock (read-only). (#586) |
 | `group reset <name> --to <…>` | OFFLINE MUTATING | Unix only in v1 | Convenience alias for `admin consumer-reset` (the identical cursor rewrite). (#586) |
 | `group purge <name>` / `group rm <name>` | OFFLINE MUTATING | Unix only in v1 | DROP a work-group: its position and its delivery counts. Retention no longer keeps messages for it, and if somebody uses it again, it starts with the oldest message. DESTRUCTIVE: requires `--force` (or `--yes`); a missing group is not-found (exit 2). Under the exclusive lock. (#586) |
@@ -52,9 +52,10 @@ flag and code does.
 | `stream bind <subject> <stream>` | OFFLINE MUTATING (declares the target) | Unix only in v1 | Declare the binding's target stream offline; the subject→stream ROUTE itself is applied at broker runtime over the wire (`BindSubject`, admin scope) and is NOT persisted in the data directory. (#586) |
 | `stream purge <name>` | OFFLINE MUTATING | Unix only in v1 | DROP a named stream's records. The next one gets the offset that it would have got anyway, so the positions of consumers stay right. Dead letters stay. DESTRUCTIVE: requires `--force`; a missing stream is not-found (exit 2). Not for the default stream, nor with `--storage-mode shared-wal`, where all streams share one log. Under the exclusive lock. (#586) |
 | `stream rm <name>` | OFFLINE MUTATING | Unix only in v1 | REMOVE a named stream with its records, its dead letters, and the positions of its groups. This also works if the stream is so damaged that the broker cannot open it. Subjects stay bound to it, so a message with such a subject creates the stream again. The rest is as with `stream purge`. (#586) |
-| `dlq ls` | OFFLINE read-only | Unix only in v1 | Count the durable dead-letter records and summarize by group. No lock. (#595) |
-| `dlq peek [--limit n]` | OFFLINE read-only | Unix only in v1 | Read-only dead-letter view (the same reader as `dump --dlq`). No lock. (#595) |
-| `dlq redrive` | OFFLINE MUTATING | Unix only in v1 | Re-inject the dead-letter records onto the main log (the same crash-safe, idempotent op as `admin dlq-redrive`; a feature NATS lacks). Under the exclusive lock. (#595) |
+| `dlq ls` | OFFLINE read-only | Unix only in v1 | Count the dead letters of every stream, by group, and say how many were not put back yet. No lock. (#595) |
+| `dlq peek` | OFFLINE read-only | Unix only in v1 | Show the dead letters of a stream, one per line, as `dump --dlq` does. No lock. (#595) |
+| `dlq redrive` | OFFLINE MUTATING | Unix only in v1 | Put the dead letters of a stream back into it. Can be repeated: another run only takes those that are new. Under the exclusive lock. (#595) |
+| `dlq purge` | OFFLINE MUTATING | Unix only in v1 | DELETE the dead letters of a stream, also if they cannot be read. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#595) |
 | `top` | LIVE (polls `/admin`) any; OFFLINE (reads `--data-dir`) Unix only in v1 | Strictly read-only status view. LIVE polls the broker's `/admin` v1 JSON; OFFLINE renders only the file-derived panels behind a mandatory banner. |
 | `help` / `--help` / `-h` | neither | any | Print the usage banner. |
 | `version` / `--version` / `-V` | neither | any | Print a single `ironbus <version>` line. |
@@ -541,8 +542,8 @@ server running. `--data-dir` is REQUIRED. Takes no positional arguments.
 ## `dump` (offline; Unix only in v1)
 
 Streams every durable record from a data directory, one per line, with no server running.
-With `--dlq` it instead streams the durable dead-letter SINK (the `dlq/` subdirectory),
-read-only. `--data-dir` is REQUIRED. Takes no positional arguments.
+With `--dlq` it instead streams the dead letters of a stream, which is the same as [`dlq peek`](#dlq-offline-unix-only-in-v1).
+`--data-dir` is REQUIRED. Takes no positional arguments.
 
 | Flag | Value type | Default | Unit | Meaning |
 |------|-----------|---------|------|---------|
@@ -550,7 +551,8 @@ read-only. `--data-dir` is REQUIRED. Takes no positional arguments.
 | `--limit <n>` | u64 | none (all records) | records | The maximum number of records to show. Omitted, every record is streamed. |
 | `--json` | flag (no value) | off (human text) | n/a | Emit NDJSON instead of the human line. |
 | `--digests` | flag (no value) | off | n/a | Add lowercase `key_sha256` and `payload_sha256` for original key and decoded logical payload bytes. Requires `--json`; rejects `--raw` and `--dlq`. Decode failure or reported loss exits 3; discard partial output. |
-| `--dlq` | flag (no value) | off | n/a | Stream the dead-letter sink (`dlq/`) instead of the main log. An absent or empty `dlq/` shows nothing. |
+| `--dlq` | flag (no value) | off | n/a | Stream the dead letters of a stream instead of the messages of the default stream. Without any, nothing is shown. |
+| `--stream <name>`, `--partition <n>`, `--exchange <name>` | as for `dlq peek` | the default stream | n/a | Which dead letters are meant. Only valid with `--dlq`. |
 | `--raw` | flag (no value) | off | n/a | Show the on-disk frame rather than the decoded logical message: for a compressed record (#430), `bytes` is the STORED (descriptor + stream) length and no decode is attempted; for a raw-stored record it renders the same field set as the decoded form. Rejected with `--dlq`. |
 | `--require-dict` | flag (no value) | off | n/a | Fail strictly (exit 3) on a record whose compression dictionary is missing, instead of degrading to `decoded:false`. The `lz4` path never references a dictionary (its `dict_id` is always 0), so this only trips on a `zstd`-build dictionary record whose sidecar is absent. Rejected with `--dlq`. |
 
@@ -837,41 +839,87 @@ admin consumer-reset: group "orders" cursor 12 -> 4 (durable range [0, 10])
 
 ### `admin dlq-redrive`
 
-Re-injects the dead-lettered records from the durable DLQ sink (`dlq/`) back onto the MAIN log, so a
-poison batch an operator has fixed can be reprocessed.
+Another name for [`dlq redrive`](#dlq-offline-unix-only-in-v1), with the same flags. Only the first
+word of what it prints is different.
 
-| Flag | Type | Default | Values | Meaning |
-|------|------|---------|--------|---------|
-| `--data-dir <dir>` | path | required | path | The stopped broker's data directory. |
-| `--json` | flag | off (human text) | n/a | Emit the versioned `ironbus.cli.admin-dlq-redrive.v1` result object. |
+## `dlq` (offline; Unix only in v1)
 
-Crash-safe, idempotent ordering: the un-redriven DLQ records' ORIGINAL key/headers/payload/timestamp
-are appended to the main log via the log's own append path and fsynced FIRST, then a durable redrive
-watermark (a dual-slot CRC `dlq-redrive.ckpt`, the DLQ position behind the last record that was
-re-injected) is advanced. The watermark makes a COMPLETED redrive idempotent: a re-run sees the
-watermark at the end of the DLQ and re-injects nothing (no duplicates). A crash BETWEEN the fsync and the watermark advance
-leaves the records re-injected but the watermark not advanced, so the next run re-injects that suffix
-again (at-least-once); the main log and the DLQ sink are intact and recoverable at every instant. The
-DLQ sink is PRESERVED (redrive copies forward; it does not delete the sink). An absent or empty DLQ
-redrives zero records and is not an error.
+The dead letters in the data directory of a STOPPED broker (#595). These are messages that a
+work-group has given up, usually because they were delivered to it `--max-deliver` times and never
+confirmed. Each stream has its own, and so do each partition and each level of a priority stream.
+With `serve --dead-letter-exchange` there are some for each of its targets.
 
-Damaged DLQ records cannot be re-injected. If they keep the broker from starting, the command exits
-with `4` and changes nothing. Otherwise it skips them, and `damaged_records` says how many there are.
+- `dlq ls` counts the dead letters of all streams, by group, and says how many of them were not put
+  back yet.
+- `dlq peek` shows them, one per line. `dump --dlq` does the same.
+- `dlq redrive` puts them back into the stream that they come from. `admin dlq-redrive` does the same.
+- `dlq purge` deletes them. Without `--force` (or `--yes`) it only says how many there are, and exits `1`.
 
-Exit codes: `0` success (including the idempotent zero-redriven re-run), `2` data dir not found, `4`
-structurally corrupt/blocked, `5` a broker holds the lock, `70` IO fault.
+`ls` and `peek` only read, and take no lock. `redrive` and `purge` take the exclusive lock on the data
+directory, so a running broker blocks them (exit `5`).
+
+| Flag | Type | Default | For | Meaning |
+|------|------|---------|-----|---------|
+| `--data-dir <dir>` | path | required | all | The data directory. |
+| `--stream <name>` | string | `""`, the default stream | `peek`, `redrive`, `purge` | The stream that the dead letters come from. |
+| `--partition <n>` | u32 | all of them | `peek`, `redrive`, `purge` | Only those of one partition, or of one level of a priority stream. |
+| `--exchange <name>` | string | none | `peek`, `redrive`, `purge` | Those in this target of `serve --dead-letter-exchange`. Without the flag, those that a broker without an exchange keeps, or one with the target `dlq`. |
+| `--limit <n>` | u64 | none (all) | `peek` | The maximum number to show. |
+| `--keep-timestamps` | flag | off | `redrive` | Each message keeps the time at which it was first published. |
+| `--force`, `--yes` | flag | off | `purge` | Really delete them. |
+| `--json` | flag | off (human text) | all | JSON instead of text: one object, or one per line for `peek`. |
+
+What to know before a **redrive**:
+
+- The messages go to the end of their stream, so ALL groups that read it get them, not only the one
+  that had given them up. One that several groups have given up is put back once.
+- They have the key, the headers, the payload and the subject that they had, and the current time. With
+  their old time, a message TTL or `--max-age-ms` would take many of them away again at once.
+  `--keep-timestamps` leaves it to them. (Dead letters that an older version has written have no
+  subject.) With `serve --compact`, a message that is put back counts as the newest one with its key.
+- The dead letters stay where they are, but what was put back is remembered, so another `redrive` only
+  takes those that have come since. If a crash or an error interrupts it, the next one puts back the
+  rest. After a crash, some messages can come twice, but none is left out.
+- Damaged dead letters cannot be put back. If a broker would refuse to open them, the command exits with
+  `4` and changes nothing. Otherwise it skips them, and `damaged_records` says how many there are.
+
+Nothing but **`dlq purge`** ever deletes dead letters, except `stream rm`, which removes all of a stream.
+It also works if they are too damaged to be read, and if a stream was not available because of that, it
+is again afterwards. Don't delete their directory by hand: it stays remembered how many of them were put
+back, and that many new ones would count as put back, too.
+
+Exit codes: `0` success, also if there are no dead letters; `1` usage, and `purge` without `--force`; `2` no
+such data directory, stream or partition (with `serve --storage-mode shared-wal`, a stream without dead
+letters cannot be told from one that does not exist, so that is exit `0`); `3` `ls` or `peek` has left out
+damaged dead letters, as `dump` does with damaged messages; `4` the files with the dead letters or, for
+`redrive`, those of the stream are too damaged to be read; `5` a broker holds the lock; `70` IO fault.
 
 Human form:
 
 ```
-admin dlq-redrive: re-injected 4 of 4 DLQ record(s) onto the main log (0 already redriven)
+dlq: 5 dead-letter record(s)
+  default stream: 1 record(s), 1 not redriven
+    group "workers": 1 record(s)
+  stream "jobs", level 1: 4 record(s), 0 not redriven
+    group "workers": 4 record(s)
+
+dlq redrive: stream "jobs": re-injected 1 of 5 dead-letter record(s) as 1 message(s) (4 already redriven)
+
+dlq purge: stream "jobs": dropped 5 dead-letter record(s), 0 of them not redriven (2 segment file(s) removed)
 ```
 
-`--json` form (the single versioned result object, `ironbus.cli.admin-dlq-redrive.v1`):
+`--json` forms. `partition` is `null` for a stream without partitions or levels, and in the last two also
+if all of them were meant:
 
 ```json
-{"schema":"ironbus.cli.admin-dlq-redrive.v1","data_dir":"<dir>","redriven":<n>,"dlq_records":<total>,"already_redriven":<prior>,"damaged_records":<d>,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.dlq-ls.v2","records":<n>,"damaged_records":<d>,"logs":[{"stream":"<name>","partition":<p|null>,"exchange":"dlq","records":<n>,"not_redriven":<n>,"by_group":[{"group":"<name>","records":<n>}],"damaged_records":<d>}],"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.admin-dlq-redrive.v1","data_dir":"<dir>","stream":"<name>","partition":<p|null>,"exchange":"dlq","redriven":<n>,"messages":<m>,"dlq_records":<total>,"already_redriven":<n>,"damaged_records":<d>,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.dlq-purge.v1","stream":"<name>","partition":<p|null>,"exchange":"dlq","records_dropped":<n>,"not_redriven":<n>,"segments_removed":<s>,"ok":true,"exit_code":0}
 ```
+
+If some dead letters cannot be read, `dlq ls` still lists the others, and the entry in `logs` for them is
+`{"stream":"<name>","partition":<p|null>,"exchange":"dlq","unreadable":"<why>"}`. For `dlq peek`, see
+[Dead-letter output shapes](#dead-letter-output-shapes-dlq-peek-dump---dlq).
 
 ## `top` (LIVE: any platform; OFFLINE: Unix only in v1)
 
@@ -988,22 +1036,24 @@ note: <bytes> byte(s) past the durable head are torn or corrupt and were not sho
 {"loss":{"bytes":<bytes>,"events":[{"segment":<id>,"start":<s>,"end":<e>,"reason":"<reason>"}]}}
 ```
 
-### Dead-letter output shapes (`dump --dlq [--exchange <name>]`)
+### Dead-letter output shapes (`dlq peek`, `dump --dlq`)
 
-One line per poison record; `--exchange <name>` reads a configured dead-letter EXCHANGE
-target subdir instead of the fixed `dlq/` (#551/#710). `reason` is the recorded dead-letter
-trigger (`max-deliver-exceeded` — also what a reason-less v1 record decodes as — or
-`ttl-expired` / `rejected`). Human form:
+One line per dead letter. `reason` says why the group gave the message up: `max-deliver-exceeded`
+(also for one from a version that did not write it down), `ttl-expired`, or `rejected`. The parts in
+brackets are only there for a stream other than the default one, a partition or level, and a message
+with a subject. Human form:
 
 ```
-dlq_offset=<n> source_offset=<n> group="<name>" attempt=<a> ts_ms=<ms> bytes=<payload-len> key_bytes=<key-len> reason=<reason>
+[stream="<name>" [partition=<n> ]]dlq_offset=<n> source_offset=<n> group="<name>" attempt=<a> ts_ms=<ms> bytes=<payload-len> key_bytes=<key-len> reason=<reason>[ subject="<subject>"] redriven=<true|false>
 ```
 
-`--json` form (one object per line, group name JSON-escaped):
+`--json` form (one object per line, names JSON-escaped):
 
 ```json
-{"dlq_offset":<n>,"source_offset":<n>,"group":"<name>","attempt":<a>,"ts_ms":<ms>,"bytes":<payload-len>,"key_bytes":<key-len>,"reason":"<reason>"}
+{["stream":"<name>",["partition":<n>,]]"dlq_offset":<n>,"source_offset":<n>,"group":"<name>","attempt":<a>,"ts_ms":<ms>,"bytes":<payload-len>,"key_bytes":<key-len>,"reason":"<reason>"[,"subject":"<subject>"],"redriven":<true|false>}
 ```
+
+A note on damaged or missing records (`{"loss":...}`) also has `stream` and `partition` then.
 
 ## Exit codes
 

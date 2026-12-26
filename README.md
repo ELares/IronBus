@@ -408,12 +408,13 @@ ironbus scrub --data-dir /var/lib/ironbus   # read-only: report what recovery wo
 
 ### Dead-letter queue + crash-safe redrive
 
-Poison messages past `--max-deliver` (default 5) are dead-lettered into a durable DLQ sink you can inspect and idempotently re-inject onto the main log — a feature NATS lacks.
+A message that was delivered `--max-deliver` times (default 5) and never confirmed becomes a dead letter: a durable copy that you can look at, put back into the stream it comes from, or delete. Putting dead letters back, a feature NATS lacks, can be repeated: another run only takes those that are new. Every stream has its own, and so does every partition and priority level.
 
 ```sh
-ironbus dlq ls --data-dir /var/lib/ironbus
-ironbus dlq peek --limit 20 --data-dir /var/lib/ironbus
-ironbus dlq redrive --data-dir /var/lib/ironbus
+ironbus dlq ls --data-dir /var/lib/ironbus                        # those of all streams, by group
+ironbus dlq peek --stream orders --limit 20 --data-dir /var/lib/ironbus
+ironbus dlq redrive --stream orders --data-dir /var/lib/ironbus   # without --stream: the default stream
+ironbus dlq purge --stream orders --force --data-dir /var/lib/ironbus
 ```
 
 ### Backpressure and credit-based flow control
@@ -470,7 +471,7 @@ ironbus dump --data-dir /var/lib/ironbus --dlq      # the dead-letter sink
 
 ### Group and stream management + offline consumer reset
 
-Offline management verbs over a stopped broker's data dir (they take the same exclusive lock `serve` holds, so they can never race a live writer): list/inspect/reset/purge/rm work-groups and streams, rewrite a durable cursor, redrive the DLQ. Destructive verbs refuse without `--force`.
+Offline management verbs over a stopped broker's data dir (they take the same exclusive lock `serve` holds, so they can never race a live writer): list/inspect/reset/purge/rm work-groups and streams, rewrite a durable cursor, put dead letters back or delete them. Destructive verbs refuse without `--force`.
 
 ```sh
 ironbus group ls --data-dir /var/lib/ironbus
@@ -690,7 +691,7 @@ The same binary that runs the broker is the CLI, in the spirit of the NATS CLI b
 - **Observe**: `top` (live TUI or offline file-derived view), `report groups|streams|storage|recovery|connections`, `server info|healthz|ready|check`, and the read-only `admin` snapshot.
 - **Recover**: `verify`, `repair`, `backup`, `restore`, `scrub` — the [recovery-as-a-feature](#recovery-as-a-feature-verify--repair--backup--restore) set.
 - **Inspect offline**: `peek`, `dump` (`--json`, `--dlq`, `--raw`), straight from the data directory with no broker running.
-- **Manage**: `group ls|info|reset|purge|rm`, `stream ls|info|create|bind|purge|rm`, `dlq ls|peek|redrive`, `admin consumer-reset|dlq-redrive`, `passwd`.
+- **Manage**: `group ls|info|reset|purge|rm`, `stream ls|info|create|bind|purge|rm`, `dlq ls|peek|redrive|purge`, `admin consumer-reset|dlq-redrive`, `passwd`.
 - **Operate**: `upgrade`, `rollback`, `record-start`, `migrate`.
 - **Ergonomics**: `context` (named connection profiles), `completion`, `cheat`, and the global `--json` flag — one frozen `ironbus.cli.v1` envelope per command, with frozen exit codes, safe to script against forever.
 

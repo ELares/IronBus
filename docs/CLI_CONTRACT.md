@@ -20,7 +20,7 @@ for a structured-but-degraded result.
 > `dict` subcommands, which exist only on an opt-in `--features zstd` build). The
 > GLOBAL mode flags (`--config`/`--offline`/`--online` as global, every-verb flags;
 > the shipped `--config` is a `serve` flag, #382) and the remaining verb
-> IMPLEMENTATIONS (`consumer lag`, `segments`, `dlq`, `retention`, `info`, `tap`,
+> IMPLEMENTATIONS (`consumer lag`, `segments`, `retention`, `info`, `tap`,
 > `wire`, `config`, `recovery report`, `completions`) are still tracked under the
 > children of [#15](https://github.com/ELares/IronBus/issues/15). This doc is the
 > COMMAND-MAP and `--json`/flags/exit-code DESIGN, not the verb impls.
@@ -303,35 +303,39 @@ clamped against. An explicit `--to <offset>` outside `[earliest_retained, head]`
 (exit `1`, the `ironbus.cli.result.v1` envelope, not this object); `earliest`/`latest`
 resolve to the range ends.
 
-#### `admin-dlq-redrive` (offline MUTATING; the `admin dlq-redrive` result, #299)
+#### `admin-dlq-redrive` (offline MUTATING; the `dlq redrive` and `admin dlq-redrive` result, #299)
 
-The single result object of the OFFLINE DLQ redrive (re-inject the dead-lettered records onto
-the main log, crash-safely and idempotently, under the exclusive lock).
+The single result object of putting dead letters back into the stream that they come from, under the
+exclusive lock.
 
 ```json
 {
   "schema": "ironbus.cli.admin-dlq-redrive.v1",
   "data_dir": "<dir>",
+  "stream": "",
+  "partition": null,
+  "exchange": "dlq",
   "redriven": 4,
-  "dlq_records": 4,
-  "already_redriven": 0,
+  "messages": 3,
+  "dlq_records": 6,
+  "already_redriven": 2,
   "damaged_records": 0,
   "ok": true,
   "exit_code": 0
 }
 ```
 
-`redriven` is how many DLQ records this run re-injected (0 on an idempotent re-run after a
-completed redrive); `dlq_records` is the DLQ depth, without the `damaged_records`, which were
-given up and cannot be re-injected; `already_redriven` is the durable redrive
-watermark on entry. The crash-safe ordering (records fsynced, THEN the watermark advanced) and
-the at-least-once re-redrive on a crash before the watermark advance are described in
-[`CLI.md`](CLI.md).
+`stream`, `partition` and `exchange` say which dead letters were meant: `""` is the default stream, `null`
+stands for all partitions or levels if the stream has some, and `"dlq"` is where dead letters are without a
+dead-letter exchange. `redriven` is how many of them this run has put back, and `messages` how many messages
+that has added to the stream: fewer, if several groups had given up the same one. `already_redriven` were put
+back earlier. `dlq_records` is how many there are, without the `damaged_records`, which were given up and
+cannot be put back. What happens if a redrive is interrupted is described in [`CLI.md`](CLI.md).
 
 #### `group` / `stream` / `dlq` management verbs (offline; #586, #595)
 
 The rich-CLI lifecycle verbs each carry their own versioned result object; the DESTRUCTIVE ones
-(`group`/`stream` `purge`/`rm`) are fail-closed — without `--force`/`--yes` they REFUSE with a
+(`group`/`stream` `purge`/`rm`, `dlq purge`) are fail-closed: without `--force`/`--yes` they REFUSE with a
 usage error (exit 1, deleting nothing) whose message names the count-of-what-would-be-deleted, and
 under `--json` the flag is mandatory (no interactive prompt). A missing group/stream is not-found
 (exit 2), never a silent success. The read-only `ls`/`info`/`peek` verbs take no lock; the mutating
@@ -346,13 +350,20 @@ verbs take the same exclusive data-dir lock as `admin consumer-reset` (exit 5 if
 {"schema":"ironbus.cli.stream-create.v1","stream":"<name>","created":true,"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.stream-bind.v1","subject":"order.>","stream":"<name>","target_declared":true,"route_persisted":false,"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.stream-rm.v1","stream":"<name>","records_dropped":5,"segments_removed":1,"ok":true,"exit_code":0}
-{"schema":"ironbus.cli.dlq-ls.v1","records":4,"by_group":[{"group":"<name>","records":4}],"damaged_records":0,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.dlq-ls.v2","records":4,"damaged_records":0,"logs":[{"stream":"<name>","partition":null,"exchange":"dlq","records":4,"not_redriven":1,"by_group":[{"group":"<name>","records":4}],"damaged_records":0}],"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.dlq-purge.v1","stream":"<name>","partition":null,"exchange":"dlq","records_dropped":4,"not_redriven":1,"segments_removed":1,"ok":true,"exit_code":0}
 ```
 
 `unreadable` lists the groups whose saved position cannot be read, as `{"group":"<name>","damaged":true}`.
 If one is `damaged`, its position is lost, and `group ls` returns exit 3. `false` means that a crash
 has torn the very first write, so there was no position to lose. `group info` of a damaged group
 is exit 3 too, with the message on stderr.
+
+`logs` has an entry for each place with dead letters: one for each target of a dead-letter exchange in each
+stream, partition or priority level. `partition` is `null` for a stream without partitions or levels. If the
+dead letters in one place cannot be read, its entry has only `stream`, `partition`, `exchange`, and
+`unreadable`, a text that says why, and `dlq ls` returns exit 4. (`ironbus.cli.dlq-ls.v1` was about the
+default stream only, and had its `by_group` instead of `logs`.)
 
 `group reset` reuses `ironbus.cli.admin-consumer-reset.v1`; `dlq peek` reuses the `dump --dlq`
 record stream; `dlq redrive` reuses `ironbus.cli.admin-dlq-redrive.v1`. The `group-purge` and
@@ -455,7 +466,7 @@ table does not introduce a new classification, it states the flag interaction ov
 existing one.
 
 > Note (#299): the MUTATING consumer-reset and DLQ-redrive actions ship today only in their
-> OFFLINE-ONLY forms, `admin consumer-reset` and `admin dlq-redrive`, which read and rewrite a
+> OFFLINE-ONLY forms, `admin consumer-reset`, `dlq redrive` and `dlq purge`, which read and rewrite a
 > STOPPED broker's `--data-dir` under the exclusive lock (and so are tan/offline-only: they refuse
 > a running broker, never connect, and reject `--online`). The blue `consumer reset` / `dlq
 > redrive` WIRE leaves above (and `force-reap` on a live broker) remain DEFERRED to the authed admin
@@ -568,7 +579,7 @@ return these codes are tracked under the children of
   [#380](https://github.com/ELares/IronBus/issues/380) / [#106](https://github.com/ELares/IronBus/issues/106),
   since a mutating action over the wire needs connection-scoped auth.
 - `consumer` group (`ls`/`info`/`lag`/`reset`/`purge`/`pause`/`resume`), `segments`
-  (`ls`/`verify`), `dlq` (`ls`/`redrive`/`purge`), `retention` (`info`/`reap`), `info`,
+  (`ls`/`verify`), `retention` (`info`/`reap`), `info`,
   `tap`, `wire`, `bench`, `config` (`check`/`print`/`schema`/`get`/`set`/`reload`),
   `recovery report`, `completions`: their own children of #15, each landing its verb plus
   the golden test that pins its `ironbus.cli.<command>.vN` schema.

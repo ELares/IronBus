@@ -22,6 +22,7 @@ pub mod crypto;
 /// Finding the damaged records of a segment and the intact ones behind them, so that a read can report the
 /// former and go on with the latter.
 pub mod damage;
+pub mod dead_letter_tools;
 /// The on-disk trained-dictionary sidecar store and resolver (`dicts/<dict_id>.zstd`), behind the
 /// OPT-IN `zstd` feature (#357, `docs/DICTIONARY_LIFECYCLE.md` §3-§4). Absent from the default build.
 #[cfg(feature = "zstd")]
@@ -66,6 +67,7 @@ pub mod segment;
 /// not `N`. See the module docs for the demux-key/CRC guarantees and the reduced-contract tradeoff.
 pub mod shared_wal;
 pub mod sim;
+pub mod stream_logs;
 /// A [`StreamSet`](streamset::StreamSet): N independently-opened, independently-recovered IronBus
 /// logs over one filesystem (#563, V2-M2). The DEFAULT stream `""` is today's root log (byte
 /// identical), and each named stream is an independent [`log::Log`] under `streams/<name>/`

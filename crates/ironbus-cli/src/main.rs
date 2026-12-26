@@ -95,6 +95,8 @@ mod dict_cmd;
 mod completion;
 /// Named connection profiles (server + auth + TLS + data-dir), `kubectl config`-style (#581).
 mod context;
+/// The commands for dead letters: `dlq`, `dump --dlq`, and `admin dlq-redrive` (#63, #299, #595).
+mod dead_letters;
 /// The `dev` one-command local quickstart (#796): spawn the SAME `ironbus serve` on an ephemeral
 /// temp dir + friendly loopback ports, pre-declare a demo stream + subjects, print a copy-paste
 /// produce/consume snippet, and optionally `--seed` synthetic messages. Pure sugar — the broker
@@ -175,12 +177,10 @@ use ironbus_server::health::{serve_health_connz_draining, DataDisk};
 use ironbus_storage::admin::{cursors_of, unreadable_cursors, CursorStatus, UnreadableCursor};
 #[cfg(unix)]
 use ironbus_storage::damage::DamagedRange;
+#[cfg(unix)]
+use ironbus_storage::dead_letter_tools::DeadLetterPlace;
 #[cfg(all(unix, feature = "zstd"))]
 use ironbus_storage::dict_store::{CachingDictResolver, DictSidecarStore, DICTS_SUBDIR};
-#[cfg(unix)]
-use ironbus_storage::dlq::{
-    dead_letters_in, open_dead_letters, read_dlq_entries, DlqEntry, DLQ_SUBDIR,
-};
 #[cfg(unix)]
 use ironbus_storage::fs::{EphemeralFs, Filesystem, StdFs};
 #[cfg(unix)]
@@ -1054,17 +1054,19 @@ USAGE:
     ironbus cumulative-ack [--addr <host:port>] [--group <name>] --up-to <offset>
     ironbus admin --health-addr <host:port>
     ironbus admin consumer-reset --data-dir <dir> --group <name> --to <offset|earliest|latest> [--json]
-    ironbus admin dlq-redrive --data-dir <dir> [--json]
+    ironbus admin dlq-redrive --data-dir <dir> [the same flags as dlq redrive]
     ironbus group (ls | info <name>) --data-dir <dir> [--json]
     ironbus group reset <name> --data-dir <dir> --to <offset|earliest|latest> [--json]
     ironbus group (purge | rm) <name> --data-dir <dir> --force [--json]
     ironbus stream (ls | info <name> | create <name>) --data-dir <dir> [--json]
     ironbus stream bind <subject> <stream> --data-dir <dir> [--json]
     ironbus stream (purge | rm) <name> --data-dir <dir> --force [--json]
-    ironbus dlq (ls | peek [--limit <n>] | redrive) --data-dir <dir> [--json]
+    ironbus dlq ls --data-dir <dir> [--json]
+    ironbus dlq (peek [--limit <n>] | redrive [--keep-timestamps] | purge --force) --data-dir <dir>
+                  [--stream <name>] [--partition <n>] [--exchange <name>] [--json]
     ironbus peek  --data-dir <dir> [--from-offset <n>] [--limit <n>] [--json]
-    ironbus dump  --data-dir <dir> [--limit <n>] [--json [--digests]] [--dlq [--exchange <name>]]
-                  [--raw] [--require-dict]
+    ironbus dump  --data-dir <dir> [--limit <n>] [--json [--digests]] [--raw] [--require-dict]
+    ironbus dump  --data-dir <dir> --dlq [the same flags as dlq peek]
     ironbus scrub --data-dir <dir> [--json]
     ironbus verify --data-dir <dir> [--json]
     ironbus repair --data-dir <dir> [--apply --force] [--json]
@@ -1256,10 +1258,8 @@ Notes:
     refuse (exit 5) if a broker is running and can never race a live writer. consumer-reset rewrites
     a work-group's durable cursor checkpoint to --to <offset|earliest|latest> (clamped to the durable
     range; an out-of-range explicit offset is rejected, exit 1) using the broker's exact crash-safe
-    dual-slot checkpoint, so the broker resumes the group from there on its next start. dlq-redrive
-    re-injects the dead-lettered records from the durable DLQ sink back onto the main log (append and
-    fsync the records, then advance a durable redrive watermark), crash-safely and idempotently (a
-    re-run after a completed redrive re-injects nothing). The MUTATING WIRE admin verbs (the same
+    dual-slot checkpoint, so the broker resumes the group from there on its next start. dlq-redrive is
+    another name for dlq redrive. The MUTATING WIRE admin verbs (the same
     actions on a LIVE broker) and force-reap (reaping stuck leases on a running broker) need
     connection-scoped auth and are deferred to the authed admin surface (#380/#106).
     group and stream are OFFLINE management verbs (#586) over a STOPPED broker's --data-dir, taking
@@ -1274,13 +1274,19 @@ Notes:
     named stream's records, and the next one gets the offset it would have got anyway. stream rm removes
     the stream with its dead letters and the positions of its groups, even if its log cannot be read.
     Neither works on the default stream, or with shared-wal storage.
-    Every DESTRUCTIVE verb (group/stream purge|rm) REQUIRES an explicit --force (or --yes): without
+    Every DESTRUCTIVE verb (group/stream purge|rm, dlq purge) REQUIRES an explicit --force (or --yes): without
     it the verb REFUSES and deletes nothing (exit 1), after printing how many records/cursors it
     would remove; under --json the flag is mandatory (there is no interactive prompt). A purge/rm of
     a non-existent group/stream is not-found (exit 2), never a silent success.
-    dlq ls counts the dead-letter records and summarizes them by stream/group; dlq peek is the same
-    read-only dead-letter view as dump --dlq (with --limit); dlq redrive is the same crash-safe,
-    idempotent re-injection as admin dlq-redrive (a feature NATS lacks).
+    dlq works on the dead letters in a STOPPED broker's --data-dir (#595). dlq ls counts those of all
+    streams, by group, and says how many were not put back yet. dlq peek shows them one per line, as
+    dump --dlq does. dlq redrive puts them back into the stream that they come from, so that all of
+    its groups get them again: it appends and syncs the messages, then it notes how far it got, so
+    doing it again only takes the new ones. The messages get the current time, because consumers do
+    not get those that are too old; --keep-timestamps leaves them the old one. dlq purge deletes
+    them. Without --stream, these three are about the default stream. --partition picks a partition
+    of a stream, or a level of a priority stream; without it, all are meant. --exchange picks a
+    target of --dead-letter-exchange.
     pub reads the payload from the argument, or from stdin if omitted (an empty input
     publishes an empty message, which is a valid record).
     sub prints one line per message; at most one disposition applies to the batch:
@@ -1607,7 +1613,7 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         "admin" => run_admin(rest, out),
         "group" => run_group(rest, out),
         "stream" => run_stream(rest, out),
-        "dlq" => run_dlq(rest, out),
+        "dlq" => dead_letters::run_dlq(rest, out),
         "peek" => run_peek(rest, out),
         "dump" => run_dump(rest, out),
         "scrub" => run_scrub(rest, out),
@@ -10658,7 +10664,9 @@ fn run_admin(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     // only the auth-free OFFLINE (broker-stopped, data-dir) subset ships here.
     match args.first().map(String::as_str) {
         Some("consumer-reset") => return run_admin_consumer_reset(&args[1..], out),
-        Some("dlq-redrive") => return run_admin_dlq_redrive(&args[1..], out),
+        Some("dlq-redrive") => {
+            return dead_letters::run_redrive("admin dlq-redrive", &args[1..], out);
+        }
         Some("force-reap") => {
             return Err(CliError::Usage(
                 "admin force-reap reaps stuck leases on a LIVE broker, an online authenticated \
@@ -10768,46 +10776,6 @@ fn parse_reset_target(raw: &str) -> Result<ResetTarget, CliError> {
             ))
         }),
     }
-}
-
-/// Parses and runs `admin dlq-redrive` (#299): the OFFLINE DLQ redrive. It re-injects the
-/// dead-lettered records from the durable DLQ sink (`dlq/`) back onto the main log, crash-safely
-/// (append+fsync the records, then advance a durable redrive watermark) and idempotently (a re-run
-/// after a completed redrive re-injects nothing). The broker MUST be STOPPED: it takes the
-/// exclusive data-dir lock and refuses (exit 5) if a broker is running.
-///
-/// # Errors
-/// [`CliError::Usage`] for a bad flag or a missing `--data-dir`; [`CliError::NotFound`] (exit 2)
-/// if the data dir is absent; [`CliError::Unreachable`] (exit 5) if a broker holds the lock;
-/// [`CliError::Corrupt`] (exit 4) if the chain is unreadable; [`CliError::Internal`] (exit 70) on
-/// an IO fault.
-fn run_admin_dlq_redrive(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
-    let mut data_dir: Option<String> = None;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--data-dir" => data_dir = Some(take_value("--data-dir", args, &mut i)?),
-            "--json" => {
-                json = true;
-                i += 1;
-            }
-            flag if flag.starts_with("--") => {
-                return Err(CliError::Usage(format!(
-                    "unknown flag `{flag}` for admin dlq-redrive"
-                )));
-            }
-            other => {
-                return Err(CliError::Usage(format!(
-                    "admin dlq-redrive takes no positional arguments, got `{other}`"
-                )));
-            }
-        }
-    }
-    let data_dir = data_dir.ok_or_else(|| {
-        CliError::Usage("admin dlq-redrive requires `--data-dir <dir>`".to_string())
-    })?;
-    cmd_admin_dlq_redrive(Path::new(&data_dir), json, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -11018,64 +10986,6 @@ fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     }
 }
 
-/// Dispatches the `dlq` verb (#595): `ls`/`peek`/`redrive`. `peek` reuses the `dump --dlq` reader and
-/// `redrive` reuses the `admin dlq-redrive` cmd handler, so the dead-letter surface is one
-/// implementation across the three entry points.
-///
-/// # Errors
-/// [`CliError::Usage`] for a missing/unknown subcommand or flag.
-fn run_dlq(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
-    let (sub, rest) = args
-        .split_first()
-        .ok_or_else(|| CliError::Usage("dlq needs a subcommand (ls|peek|redrive)".to_string()))?;
-    match sub.as_str() {
-        "ls" => {
-            let (_pos, m) = parse_mgmt_args("dlq ls", rest, 0, false)?;
-            cmd_dlq_ls(Path::new(&m.data_dir), m.json, out)
-        }
-        "peek" => run_dlq_peek(rest, out),
-        "redrive" => {
-            let (_pos, m) = parse_mgmt_args("dlq redrive", rest, 0, false)?;
-            cmd_admin_dlq_redrive(Path::new(&m.data_dir), m.json, out)
-        }
-        other => Err(CliError::Usage(format!(
-            "unknown dlq subcommand `{other}` (expected ls|peek|redrive)"
-        ))),
-    }
-}
-
-/// Parses `dlq peek --data-dir <dir> [--limit <n>] [--json]`: the read-only dead-letter view, reusing
-/// the exact `dump --dlq` reader cmd handler.
-fn run_dlq_peek(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
-    let mut data_dir: Option<String> = None;
-    let mut limit: Option<u64> = None;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--data-dir" => data_dir = Some(take_value("--data-dir", args, &mut i)?),
-            "--limit" => limit = Some(take_number("--limit", args, &mut i)?),
-            "--json" => {
-                json = true;
-                i += 1;
-            }
-            flag if flag.starts_with("--") => {
-                return Err(CliError::Usage(format!(
-                    "unknown flag `{flag}` for dlq peek"
-                )));
-            }
-            other => {
-                return Err(CliError::Usage(format!(
-                    "dlq peek takes no positional arguments, got `{other}`"
-                )));
-            }
-        }
-    }
-    let data_dir = data_dir
-        .ok_or_else(|| CliError::Usage("dlq peek requires `--data-dir <dir>`".to_string()))?;
-    cmd_inspect_dlq(Path::new(&data_dir), None, limit, json, out)
-}
-
 /// Fetches and renders the `/admin` v1 view (#15, #99). Kept apart from [`run_admin`] (the flag
 /// parser) so the fetch-parse-render pipeline is callable directly.
 fn cmd_admin(health_addr: &str, out: &mut impl Write) -> Result<(), CliError> {
@@ -11154,12 +11064,16 @@ fn run_dump(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut limit: Option<u64> = None;
     let mut json = false;
     let mut dlq = false;
-    let mut exchange: Option<String> = None;
+    let mut selection = dead_letters::Selection::default();
     let mut raw = false;
     let mut require_dict = false;
     let mut digests = false;
     let mut i = 0;
     while i < args.len() {
+        // Which dead letters are meant (#551, #710).
+        if selection.take(args, &mut i)? {
+            continue;
+        }
         match args[i].as_str() {
             "--data-dir" => data_dir = Some(take_value("--data-dir", args, &mut i)?),
             "--limit" => {
@@ -11179,20 +11093,6 @@ fn run_dump(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
             "--dlq" => {
                 dlq = true;
                 i += 1;
-            }
-            // The dead-letter EXCHANGE target subdir to inspect (#551/#710): `dump --dlq` reads the
-            // default `dlq/` sink; `--exchange <name>` points it at a configured DLX target instead.
-            // Validated by the same rule the engine enforces, so a traversal-shaped name is a usage
-            // error, never a filesystem walk.
-            "--exchange" => {
-                let name = take_value("--exchange", args, &mut i)?;
-                if !ironbus_storage::dlq::DeadLetterExchange::is_valid_target_name(&name) {
-                    return Err(CliError::Usage(format!(
-                        "`--exchange` needs a valid dead-letter target name \
-                         ([A-Za-z0-9._-], not `.`/`..`), got `{name}`"
-                    )));
-                }
-                exchange = Some(name);
             }
             // The committed compression-inspection surface (#92), LIVE since the write path was
             // wired (#430): `--raw` shows the on-disk frame of a compressed record (stored sizes,
@@ -11233,14 +11133,13 @@ fn run_dump(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
             "`--raw`/`--require-dict` are not valid with `--dlq`".to_string(),
         ));
     }
-    // `--exchange` selects WHICH dead-letter sink `--dlq` reads, so it is meaningless alone.
-    if exchange.is_some() && !dlq {
+    if selection != dead_letters::Selection::default() && !dlq {
         return Err(CliError::Usage(
-            "`--exchange` is only valid with `--dlq`".to_string(),
+            "`--stream`, `--partition` and `--exchange` are only valid with `--dlq`".to_string(),
         ));
     }
     if dlq {
-        return cmd_inspect_dlq(Path::new(&data_dir), exchange.as_deref(), limit, json, out);
+        return dead_letters::peek(Path::new(&data_dir), &selection, limit, json, out);
     }
     cmd_inspect(
         Path::new(&data_dir),
@@ -11683,7 +11582,7 @@ fn cmd_inspect(
         }
     }
     let missing = Missing::from(&reader);
-    write_loss(&missing, json, out)?;
+    write_loss(&missing, "", json, out)?;
     if payload.digests && !missing.is_empty() {
         return Err(CliError::HandledCorruption(
             "content digest inspection found record loss; discard partial output".to_string(),
@@ -11940,7 +11839,12 @@ fn inspect_sha256(bytes: &[u8]) -> String {
 /// holes, not hiding them). Nothing is written for a clean directory, so a clean `dump --json`
 /// stays pure record NDJSON.
 #[cfg(unix)]
-fn write_loss(missing: &Missing, json: bool, out: &mut impl Write) -> Result<(), CliError> {
+fn write_loss(
+    missing: &Missing,
+    names: &str,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
     if missing.is_empty() {
         return Ok(());
     }
@@ -11949,7 +11853,7 @@ fn write_loss(missing: &Missing, json: bool, out: &mut impl Write) -> Result<(),
     let tail_bytes = tail.map_or(0, |event| event.bytes_skipped);
     if json {
         let bytes = damaged_bytes + tail_bytes;
-        write!(out, "{{\"loss\":{{\"bytes\":{bytes},\"events\":[")?;
+        write!(out, "{{{names}\"loss\":{{\"bytes\":{bytes},\"events\":[")?;
         for (n, range) in damaged.iter().enumerate() {
             let comma = if n > 0 { "," } else { "" };
             write!(
@@ -11980,7 +11884,7 @@ fn write_loss(missing: &Missing, json: bool, out: &mut impl Write) -> Result<(),
     if !damaged.is_empty() {
         writeln!(
             out,
-            "note: {} record(s) are damaged and were not shown",
+            "{names}note: {} record(s) are damaged and were not shown",
             missing.damaged_records(),
         )?;
         for range in damaged {
@@ -11999,7 +11903,7 @@ fn write_loss(missing: &Missing, json: bool, out: &mut impl Write) -> Result<(),
     if let Some(e) = tail {
         writeln!(
             out,
-            "note: {tail_bytes} byte(s) past the durable head are torn or corrupt and were not shown (1 event(s))",
+            "{names}note: {tail_bytes} byte(s) past the durable head are torn or corrupt and were not shown (1 event(s))",
         )?;
         writeln!(
             out,
@@ -12008,88 +11912,6 @@ fn write_loss(missing: &Missing, json: bool, out: &mut impl Write) -> Result<(),
             e.byte_offset_start,
             e.byte_offset_end,
             e.reason_code.metric_label(),
-        )?;
-    }
-    Ok(())
-}
-
-/// Decodes a stopped broker's DURABLE DEAD-LETTER SINK offline — the default `dlq/` subdirectory,
-/// or the configured dead-letter EXCHANGE target subdir named by `exchange` (#551/#710) — and
-/// writes its dead-letter records (at most `limit` of them) to `out`, READ-ONLY, never mutating
-/// the directory (#63). Each line shows the DLQ position, the source offset, the original
-/// timestamp, the group, the attempt, the dead-letter REASON, and the key/payload lengths. An
-/// ABSENT or empty sink shows nothing (a clean, never-poisoned broker — or a target this broker
-/// never routed to), which is not an error. Reuses the same offline reader as `dump`, so the
-/// frozen offline exit codes apply (a missing DATA directory is still not-found).
-#[cfg(unix)]
-fn cmd_inspect_dlq(
-    data_dir: &Path,
-    exchange: Option<&str>,
-    limit: Option<u64>,
-    json: bool,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    // A missing DATA directory is not-found (exit 2), matching plain `dump`; an absent sink
-    // subdirectory inside an existing data directory is simply an empty DLQ (shown as nothing).
-    if !data_dir.is_dir() {
-        return Err(CliError::NotFound(format!(
-            "no data directory at {}",
-            data_dir.display()
-        )));
-    }
-    let subdir = exchange.unwrap_or(DLQ_SUBDIR);
-    let (entries, missing) = read_dead_letters(data_dir, subdir)?;
-    // `--limit` caps how many records are shown; `usize::MAX` (no limit) shows them all.
-    let cap = limit.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
-    for entry in entries.iter().take(cap) {
-        write_dlq_entry(entry, json, out)?;
-    }
-    write_loss(&missing, json, out)?;
-    missing.check()
-}
-
-/// Reads the dead letters in the subdirectory `subdir` of the data directory, and what is missing in them.
-#[cfg(unix)]
-fn read_dead_letters(data_dir: &Path, subdir: &str) -> Result<(Vec<DlqEntry>, Missing), CliError> {
-    let sink = open_dead_letters(&StdFs::new(data_dir.to_path_buf()), subdir)
-        .map_err(|e| map_offline_err(data_dir, &e))?;
-    let Some(sink) = sink else {
-        return Ok((Vec::new(), Missing::default()));
-    };
-    let entries = dead_letters_in(&sink).map_err(|e| map_offline_err(data_dir, &e))?;
-    Ok((entries, Missing::from(&sink)))
-}
-
-/// Writes one DLQ entry as a human line or a single NDJSON object. Like `write_record`, this
-/// reports only sizes (not the raw key/payload bytes), so a binary payload never corrupts the
-/// terminal or the NDJSON stream.
-#[cfg(unix)]
-fn write_dlq_entry(entry: &DlqEntry, json: bool, out: &mut impl Write) -> Result<(), CliError> {
-    if json {
-        writeln!(
-            out,
-            "{{\"dlq_offset\":{},\"source_offset\":{},\"group\":\"{}\",\"attempt\":{},\"ts_ms\":{},\"bytes\":{},\"key_bytes\":{},\"reason\":\"{}\"}}",
-            entry.dlq_offset.get(),
-            entry.source_offset,
-            escape_json(&entry.group),
-            entry.attempt,
-            entry.timestamp_ms,
-            entry.payload.len(),
-            entry.key.len(),
-            entry.reason.label(),
-        )?;
-    } else {
-        writeln!(
-            out,
-            "dlq_offset={} source_offset={} group={:?} attempt={} ts_ms={} bytes={} key_bytes={} reason={}",
-            entry.dlq_offset.get(),
-            entry.source_offset,
-            entry.group,
-            entry.attempt,
-            entry.timestamp_ms,
-            entry.payload.len(),
-            entry.key.len(),
-            entry.reason.label(),
         )?;
     }
     Ok(())
@@ -12241,9 +12063,9 @@ impl VerifyReport {
 /// 3. Validate every consumer cursor against the durable range of its log via [`cursors_of`] (read-only),
 ///    flagging one above `durable_head` as a mismatch, and list those that cannot be read
 ///    ([`unreadable_cursors`]).
-/// 4. Count the DLQ via [`read_dlq_entries`] (read-only) and report the forensic
+/// 4. Count the dead letters of all streams ([`DeadLetterPlace`]) and report the forensic
 ///    [`quarantine`](ironbus_storage::quarantine) footprint
-///    via [`ironbus_storage::quarantine::persisted_bytes`] (read-only).
+///    via [`ironbus_storage::quarantine::persisted_bytes`] (both read-only).
 ///
 /// It writes the structured result (human, or `--json` `ironbus.cli.verify.v1`) and returns the exit
 /// code: 0 clean (or torn-tail-only), 3 it found and reported data-loss corruption, a cursor
@@ -12275,15 +12097,22 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
         LayoutMarker::AbsentTreatedAsV1 => None,
     };
 
-    // 4) The DLQ (read-only count) and the forensic quarantine footprint (read-only). If the DLQ cannot
-    //    be read, the plan says so.
-    let dlq_records = if plan.is_unreadable(DLQ_SUBDIR) {
-        0
-    } else {
-        read_dlq_entries(&StdFs::new(data_dir.to_path_buf()))
-            .map_err(|e| map_offline_err(data_dir, &e))?
-            .len()
-    };
+    // 4) The dead letters of all streams (read-only count) and the forensic quarantine footprint
+    //    (read-only). If some of the dead letters cannot be read, the plan says so.
+    let map_err = |e: StorageError| map_offline_err(data_dir, &e);
+    let fs = StdFs::new(data_dir.to_path_buf());
+    let mut dlq_records = 0;
+    for place in DeadLetterPlace::all(&fs).map_err(map_err)? {
+        if plan.is_unreadable(&place.path()) {
+            continue;
+        }
+        if let Some(letters) = place.open(&fs).map_err(map_err)? {
+            for letter in letters.read() {
+                letter.map_err(map_err)?;
+                dlq_records += 1;
+            }
+        }
+    }
     let logs = find_logs(StdFs::new(data_dir.to_path_buf()))
         .map_err(|e| map_offline_err(data_dir, &e))?
         .into_iter();
@@ -13316,11 +13145,6 @@ fn cmd_repair(
 /// `docs/compat/versions.md`.
 #[cfg(unix)]
 const ADMIN_CONSUMER_RESET_SCHEMA_VERSION: u32 = 1;
-/// The current schema version of the `admin dlq-redrive` `--json` result object
-/// (`ironbus.cli.admin-dlq-redrive.vN`). Same bump rule.
-#[cfg(unix)]
-const ADMIN_DLQ_REDRIVE_SCHEMA_VERSION: u32 = 1;
-
 /// Maps a storage [`ironbus_storage::admin::AdminError`] onto the frozen CLI exit-code scheme: an
 /// out-of-range reset target is a usage error (exit 1, the operator asked for an offset that does
 /// not exist), and a storage fault is classified exactly as the read-only offline verbs classify it
@@ -13425,62 +13249,6 @@ fn write_consumer_reset_result(
     Ok(())
 }
 
-/// Runs `admin dlq-redrive` (#299): the OFFLINE DLQ redrive, under the exclusive data-dir lock.
-/// Re-injects the un-redriven DLQ records onto the main log crash-safely and idempotently, then
-/// writes the versioned result (human or `ironbus.cli.admin-dlq-redrive.v1`).
-#[cfg(unix)]
-fn cmd_admin_dlq_redrive(
-    data_dir: &Path,
-    json: bool,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    let _lock = lock_stopped_broker(data_dir, "redrive the DLQ of")?;
-    let (outcome, _fs) = ironbus_storage::admin::redrive_dlq(
-        StdFs::new(data_dir.to_path_buf()),
-        SystemClock::new(),
-        LogConfig::default(),
-    )
-    .map_err(|e| map_admin_err(data_dir, e))?;
-    write_dlq_redrive_result(data_dir, &outcome, json, out)
-}
-
-/// Writes the `admin dlq-redrive` result: the human line or the versioned
-/// `ironbus.cli.admin-dlq-redrive.v1` `--json` object (exit 0 on success, including the idempotent
-/// zero-redriven re-run).
-#[cfg(unix)]
-fn write_dlq_redrive_result(
-    data_dir: &Path,
-    outcome: &ironbus_storage::admin::RedriveOutcome,
-    json: bool,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    if json {
-        writeln!(
-            out,
-            "{{\"schema\":\"ironbus.cli.admin-dlq-redrive.v{ADMIN_DLQ_REDRIVE_SCHEMA_VERSION}\",\"data_dir\":\"{}\",\"redriven\":{},\"dlq_records\":{},\"already_redriven\":{},\"damaged_records\":{},\"ok\":true,\"exit_code\":0}}",
-            escape_json(&data_dir.display().to_string()),
-            outcome.redriven,
-            outcome.dlq_records,
-            outcome.already_redriven,
-            outcome.damaged_records,
-        )?;
-    } else {
-        writeln!(
-            out,
-            "admin dlq-redrive: re-injected {} of {} DLQ record(s) onto the main log ({} already redriven)",
-            outcome.redriven, outcome.dlq_records, outcome.already_redriven,
-        )?;
-        if outcome.damaged_records > 0 {
-            writeln!(
-                out,
-                "  note: {} more DLQ record(s) are damaged and cannot be redriven",
-                outcome.damaged_records,
-            )?;
-        }
-    }
-    Ok(())
-}
-
 /// `admin consumer-reset` requires Unix in v1 (the on-disk storage and the exclusive `flock(2)`
 /// lock are POSIX), like `scrub`/`repair`. The stub consumes every parameter so the Windows
 /// `-D warnings` build stays clean.
@@ -13495,21 +13263,6 @@ fn cmd_admin_consumer_reset(
     let _ = (data_dir, group, target, json, out);
     Err(CliError::Internal(
         "ironbus admin consumer-reset requires a Unix host in v1: on-disk storage is Unix-only"
-            .to_string(),
-    ))
-}
-
-/// `admin dlq-redrive` requires Unix in v1, for the same reason as `admin consumer-reset`. The stub
-/// consumes every parameter.
-#[cfg(not(unix))]
-fn cmd_admin_dlq_redrive(
-    data_dir: &Path,
-    json: bool,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    let _ = (data_dir, json, out);
-    Err(CliError::Internal(
-        "ironbus admin dlq-redrive requires a Unix host in v1: on-disk storage is Unix-only"
             .to_string(),
     ))
 }
@@ -13841,8 +13594,6 @@ const STREAM_CREATE_SCHEMA_VERSION: u32 = 1;
 const STREAM_BIND_SCHEMA_VERSION: u32 = 1;
 #[cfg(unix)]
 const STREAM_PURGE_SCHEMA_VERSION: u32 = 1;
-#[cfg(unix)]
-const DLQ_LS_SCHEMA_VERSION: u32 = 1;
 
 /// Maps a storage [`StorageError`] from a management op onto the frozen offline exit-code scheme,
 /// reusing [`map_offline_err`] (missing dir/stream -> 2, corrupt chain -> 4, IO fault -> 70). The
@@ -14352,63 +14103,6 @@ fn cmd_stream_delete(
     Ok(())
 }
 
-/// Runs `dlq ls` (#595): counts the durable dead-letter records and summarizes them by source stream
-/// and group READ-ONLY, reusing the `dump --dlq` reader (`read_dlq_entries`). An absent/empty DLQ is a
-/// clean zero (not an error). A missing DATA directory is still not-found (exit 2).
-#[cfg(unix)]
-fn cmd_dlq_ls(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), CliError> {
-    if !data_dir.is_dir() {
-        return Err(CliError::NotFound(format!(
-            "no data directory at {}",
-            data_dir.display()
-        )));
-    }
-    let (entries, missing) = read_dead_letters(data_dir, DLQ_SUBDIR)?;
-    let damaged = missing.damaged_records();
-    let result = missing.check();
-    // Tally per-group counts deterministically (a BTreeMap keeps the JSON/human order stable).
-    let mut per_group: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
-    for e in &entries {
-        *per_group.entry(e.group.clone()).or_insert(0) += 1;
-    }
-    let total = entries.len() as u64;
-    if json {
-        write!(
-            out,
-            "{{\"schema\":\"ironbus.cli.dlq-ls.v{DLQ_LS_SCHEMA_VERSION}\",\"records\":{total},\"by_group\":["
-        )?;
-        for (i, (g, n)) in per_group.iter().enumerate() {
-            if i > 0 {
-                write!(out, ",")?;
-            }
-            write!(out, "{{\"group\":\"{}\",\"records\":{n}}}", escape_json(g))?;
-        }
-        let exit_code = result.as_ref().map_or_else(CliError::exit_code, |()| 0);
-        let ok = result.is_ok();
-        writeln!(
-            out,
-            "],\"damaged_records\":{damaged},\"ok\":{ok},\"exit_code\":{exit_code}}}"
-        )?;
-    } else {
-        writeln!(out, "dlq: {total} dead-letter record(s)")?;
-        for (g, n) in &per_group {
-            let label = if g.is_empty() {
-                "(default)".to_string()
-            } else {
-                format!("{g:?}")
-            };
-            writeln!(out, "  group {label}: {n} record(s)")?;
-        }
-        if damaged > 0 {
-            writeln!(
-                out,
-                "  note: {damaged} dead-letter record(s) are damaged and not counted"
-            )?;
-        }
-    }
-    result
-}
-
 /// `group`/`stream`/`dlq-ls` management verbs require Unix in v1 (the on-disk storage and the
 /// exclusive `flock(2)` lock are POSIX), like the other offline verbs. Each stub consumes every
 /// parameter and has the IDENTICAL signature to its Unix twin so a non-unix build links cleanly.
@@ -14486,11 +14180,6 @@ fn cmd_stream_delete(
 ) -> Result<(), CliError> {
     let _ = (data_dir, stream, verb, force, json, out);
     Err(mgmt_unix_only("stream purge/rm"))
-}
-#[cfg(not(unix))]
-fn cmd_dlq_ls(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), CliError> {
-    let _ = (data_dir, json, out);
-    Err(mgmt_unix_only("dlq ls"))
 }
 /// The shared non-unix error for a management verb (on-disk storage is Unix-only in v1).
 #[cfg(not(unix))]
@@ -14764,22 +14453,6 @@ fn cmd_inspect(
     );
     Err(CliError::Internal(
         "ironbus peek/dump require a Unix host in v1: on-disk storage is Unix-only".to_string(),
-    ))
-}
-
-/// `dump --dlq` requires Unix in v1 for the same reason as `dump` (the on-disk storage uses
-/// positioned IO the Windows path does not yet implement).
-#[cfg(not(unix))]
-fn cmd_inspect_dlq(
-    data_dir: &Path,
-    exchange: Option<&str>,
-    limit: Option<u64>,
-    json: bool,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    let _ = (data_dir, exchange, limit, json, out);
-    Err(CliError::Internal(
-        "ironbus dump --dlq requires a Unix host in v1: on-disk storage is Unix-only".to_string(),
     ))
 }
 
@@ -17267,7 +16940,7 @@ mod tests {
         let (lj, ljc) =
             run_admin_verb(&["dlq", "ls", "--data-dir", dir.to_str().unwrap(), "--json"]);
         assert_eq!(ljc, 0, "{lj}");
-        assert!(lj.contains("\"schema\":\"ironbus.cli.dlq-ls.v1\""), "{lj}");
+        assert!(lj.contains("\"schema\":\"ironbus.cli.dlq-ls.v2\""), "{lj}");
         assert!(lj.contains("\"records\":4"), "{lj}");
 
         // peek (read-only) shows the records, honoring --limit.
@@ -17308,6 +16981,7 @@ mod tests {
             vec!["group", "rm", "orders", "--force"],
             vec!["stream", "create", "events"],
             vec!["dlq", "redrive"],
+            vec!["dlq", "purge", "--force"],
         ] {
             let mut args = verb.clone();
             args.extend(["--data-dir", dir.to_str().unwrap()]);

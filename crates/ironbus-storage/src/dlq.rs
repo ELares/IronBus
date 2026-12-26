@@ -60,21 +60,38 @@ pub const MAX_DEAD_LETTER_TARGETS: usize = 16;
 /// subdirectory names, so the bound keeps every filesystem happy and an error message readable.
 pub const MAX_DEAD_LETTER_TARGET_LEN: usize = 64;
 
-/// Data-dir subdirectory names RESERVED by the storage layout: a dead-letter target must not
-/// collide with them, or the exchange would root a [`DlqSink`] inside (and corrupt) an unrelated
-/// artifact tree. `dlq` is deliberately NOT reserved — naming it targets the CLASSIC default sink,
-/// so an exchange can fan out to the classic `dlq/` plus extra targets.
+/// Names RESERVED by the storage layout: a dead-letter target must not collide with them, or the
+/// exchange would root a [`DlqSink`] inside (and corrupt) an unrelated artifact tree. They are also
+/// refused in another letter case, because not every disk tells the two apart. `dlq` is deliberately
+/// NOT reserved: naming it targets the CLASSIC default sink, so an exchange can fan out to the
+/// classic `dlq/` plus extra targets.
 const RESERVED_TARGET_NAMES: &[&str] = &[
     crate::layout::STREAMS_SUBDIR,
     crate::layout::PARTITIONED_STREAMS_SUBDIR,
+    crate::layout::PRIORITY_STREAMS_SUBDIR,
     crate::layout::SHARED_WAL_SUBDIR,
     crate::quarantine::QUARANTINE_SUBDIR,
+    crate::cold::COLD_ORPHANS_SUBDIR,
     // `crate::dict_store::DICTS_SUBDIR`, spelled literally because the module is gated behind
     // the `zstd` feature while the reservation must hold on EVERY build (a non-zstd broker's
     // data dir may later be opened by a zstd one).
     "dicts",
     crate::txn::TXN_SUBDIR,
+    // What a broker in a cluster has in its data directory, or one with links to others. Their names are
+    // in other crates.
+    "metaraft",
+    "replicas",
+    "federation",
+    "geo",
+    "leaf",
+    "leaf-hub",
+    "LOCK",
+    ".ironbus-write-probe",
+    crate::cold::COLD_MANIFEST_DAMAGED_FILE,
 ];
+
+/// How the names of the broker's other files end. They are next to the directories of the targets.
+const RESERVED_TARGET_ENDS: &[&str] = &[".ckpt", ".log", ".meta", ".tindex"];
 
 /// A dead-letter EXCHANGE (V2-M4, #551): the validated, ORDERED list of target sink subdirs a
 /// dead message (max-deliver exceeded, TTL-expired, or rejected) fans out to. Each target is a
@@ -116,9 +133,9 @@ pub enum DeadLetterExchangeError {
         /// The rejected target name.
         name: String,
     },
-    /// A target name that collides with a RESERVED storage-layout subdirectory (`streams`,
-    /// `pstreams`, `shared-wal`, `quarantine`, `dicts`, `txn`): rooting a sink there would
-    /// corrupt an unrelated artifact tree.
+    /// A target name that collides with a RESERVED one of the storage layout, such as `streams`,
+    /// `quarantine`, or anything that ends in `.ckpt`: rooting a sink there would corrupt an
+    /// unrelated artifact tree.
     ReservedTarget {
         /// The rejected target name.
         name: String,
@@ -173,15 +190,16 @@ impl DeadLetterExchange {
         if targets.len() > MAX_DEAD_LETTER_TARGETS {
             return Err(DeadLetterExchangeError::TooManyTargets { got: targets.len() });
         }
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for name in &targets {
             if !Self::is_valid_target_name(name) {
                 return Err(DeadLetterExchangeError::InvalidTarget { name: name.clone() });
             }
-            if RESERVED_TARGET_NAMES.contains(&name.as_str()) {
+            if !Self::can_be_target(name) {
                 return Err(DeadLetterExchangeError::ReservedTarget { name: name.clone() });
             }
-            if !seen.insert(name.as_str()) {
+            // Not every disk tells the two letter cases apart, and two sinks must not share a directory.
+            if !seen.insert(name.to_ascii_lowercase()) {
                 return Err(DeadLetterExchangeError::DuplicateTarget { name: name.clone() });
             }
         }
@@ -207,6 +225,17 @@ impl DeadLetterExchange {
         }
         name.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    }
+
+    /// Whether `name` is a valid target name that the broker does not use for anything else.
+    #[must_use]
+    pub fn can_be_target(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let is_reserved = RESERVED_TARGET_NAMES
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+            || RESERVED_TARGET_ENDS.iter().any(|end| lower.ends_with(end));
+        Self::is_valid_target_name(name) && !is_reserved
     }
 }
 
@@ -301,6 +330,9 @@ pub struct DlqEntry {
     pub headers: Vec<u8>,
     /// The original record's payload (preserved verbatim).
     pub payload: Vec<u8>,
+    /// The original record's subject (#594). Empty if it had none, or if the version that wrote the
+    /// dead letter did not keep it yet.
+    pub subject: Vec<u8>,
     /// The stored DLQ record's flags. The payload is preserved VERBATIM (compressed if the original
     /// was, since the sink never decodes it), so the `COMPRESSED` bit here MUST be carried back to a
     /// redriven record or the consumer would receive a compressed stream labeled uncompressed. The
@@ -460,16 +492,27 @@ pub fn decode_entry(record: &OwnedRecord) -> Option<DlqEntry> {
         key: record.key.to_vec(),
         headers: meta.original_headers,
         payload: record.payload.to_vec(),
+        subject: record.subject.to_vec(),
         original_flags: record.flags,
     })
+}
+
+impl DlqEntry {
+    /// Which message this is, of all those that its stream ever had. It is the same for each group that has given it
+    /// up.
+    pub(crate) fn message_id(&self) -> (u64, Fingerprint) {
+        let fingerprint =
+            Fingerprint::new(self.timestamp_ms, &self.key, &self.headers, &self.payload);
+        (self.source_offset, fingerprint)
+    }
 }
 
 /// Tells a message in the sink from another one that had the same offset.
 ///
 /// With a relaxed durability level, a power loss takes away the newest messages of a stream, but not their copies in
 /// the sink. Others get their offsets then.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Fingerprint {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Fingerprint {
     timestamp_ms: u64,
     checksum: u32,
 }
@@ -669,8 +712,8 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
     /// the record already durable in the DLQ; on reopen the exact set (rebuilt from this very record)
     /// suppresses the duplicate append.
     ///
-    /// The original record's `key`, `payload`, and `timestamp_ms` are preserved verbatim; the
-    /// dead-letter metadata and the original headers are packed into the DLQ record's headers via
+    /// The original record's `key`, `payload`, `subject`, and `timestamp_ms` are preserved verbatim;
+    /// the dead-letter metadata and the original headers are packed into the DLQ record's headers via
     /// [`encode_dlq_headers`].
     ///
     /// # Errors
@@ -736,13 +779,15 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
         // overwrites it, so clear the original HAS_KEY bit and let the log re-derive it from the
         // (preserved) key. The other flags (e.g. COMPRESSED) are carried through unchanged.
         let flags = RecordFlags::from_bits(source.flags.bits() & !RecordFlags::HAS_KEY.bits());
-        let offset = self.log.append(&Append {
+        let copy = Append {
             timestamp_ms: source.timestamp_ms,
             flags,
             key: &source.key,
             headers,
             payload: &source.payload,
-        })?;
+        };
+        // Without its subject, nobody who filters by subject would get the message if it is put back.
+        let offset = self.log.append_with_subject(&copy, &source.subject)?;
         // Make the dead-letter record durable BEFORE the caller commits the source cursor: this
         // ordering is the crash-safety contract. A failed durability barrier freezes the DLQ writer
         // and is surfaced, so the caller does not commit the source past an un-fsynced record.
@@ -807,7 +852,7 @@ pub fn read_dead_letter_entries<F: Filesystem>(
     subdir: &str,
 ) -> Result<Vec<DlqEntry>, StorageError> {
     match open_dead_letters(parent_fs, subdir)? {
-        Some(reader) => dead_letters_in(&reader),
+        Some(reader) => read_dead_letters(&reader).collect(),
         None => Ok(Vec::new()),
     }
 }
@@ -831,22 +876,23 @@ pub fn open_dead_letters<F: Filesystem>(
     OfflineReader::open(dlq_fs).map(Some)
 }
 
-/// Decodes the dead letters in `reader`, except for the damaged ones ([`OfflineReader::damaged`]).
+/// Reads the dead letters in `reader` in the order in which they were written, except for the damaged ones
+/// ([`OfflineReader::damaged`]). There can be many, so only those of one segment are in memory at a time.
 ///
-/// # Errors
-/// Propagates an IO error or a decode error from the offline reader.
-pub fn dead_letters_in<F: Filesystem>(
+/// It yields an IO error or a decode error of the offline reader in the place of a segment that cannot be read.
+pub fn read_dead_letters<F: Filesystem>(
     reader: &OfflineReader<F>,
-) -> Result<Vec<DlqEntry>, StorageError> {
-    let mut entries = Vec::new();
-    for &id in reader.segment_ids() {
-        for record in reader.read_segment(id)? {
-            if let Some(entry) = decode_entry(&record) {
-                entries.push(entry);
-            }
-        }
-    }
-    Ok(entries)
+) -> impl Iterator<Item = Result<DlqEntry, StorageError>> + '_ {
+    reader.segment_ids().iter().flat_map(|&id| {
+        let (records, failure) = match reader.read_segment(id) {
+            Ok(records) => (records, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        let letters = records
+            .into_iter()
+            .filter_map(|record| decode_entry(&record));
+        letters.map(Ok).chain(failure.map(Err))
+    })
 }
 
 #[cfg(test)]
@@ -1207,13 +1253,16 @@ mod tests {
                 got: MAX_DEAD_LETTER_TARGETS + 1
             })
         );
-        // A duplicate would double-append every dead letter.
-        assert_eq!(
-            DeadLetterExchange::new(["a", "b", "a"]),
-            Err(DeadLetterExchangeError::DuplicateTarget {
-                name: "a".to_string()
-            })
-        );
+        // A duplicate would double-append every dead letter. Where the disk does not tell letter cases apart,
+        // `A` is the same directory.
+        for second in ["a", "A"] {
+            assert_eq!(
+                DeadLetterExchange::new(["a", "b", second]),
+                Err(DeadLetterExchangeError::DuplicateTarget {
+                    name: second.to_string()
+                })
+            );
+        }
     }
 
     #[test]
@@ -1243,11 +1292,30 @@ mod tests {
         for reserved in [
             "streams",
             "pstreams",
+            "prstreams",
+            "PrStreams",
             "shared-wal",
             "quarantine",
+            "orphans",
             "dicts",
             "txn",
+            "metaraft",
+            "replicas",
+            "federation",
+            "geo",
+            "leaf",
+            "leaf-hub",
+            "LOCK",
+            "lock",
+            ".ironbus-write-probe",
+            "cold-manifest.damaged",
+            "cursor.ckpt",
+            "seg-0000000000000000.log",
+            "layout.META",
+            "seg-0000000000000000.tindex",
         ] {
+            assert!(DeadLetterExchange::is_valid_target_name(reserved));
+            assert!(!DeadLetterExchange::can_be_target(reserved));
             assert_eq!(
                 DeadLetterExchange::new([reserved]),
                 Err(DeadLetterExchangeError::ReservedTarget {
@@ -1257,7 +1325,10 @@ mod tests {
             );
         }
         // The classic sink name is deliberately NOT reserved: it addresses the fixed `dlq/`.
-        assert!(DeadLetterExchange::new(["dlq"]).is_ok());
+        for free in ["dlq", "streams-2", "ckpt", "a.log.1"] {
+            assert!(DeadLetterExchange::can_be_target(free));
+            assert!(DeadLetterExchange::new([free]).is_ok());
+        }
         // A max-length valid name is accepted.
         assert!(DeadLetterExchange::is_valid_target_name(&"x".repeat(64)));
     }

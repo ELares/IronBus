@@ -436,15 +436,15 @@ and in the same formats. The number has eight hexadecimal digits.
 
 ### DLQ redrive watermark (the offline redrive checkpoint, #299)
 
-Source: `crates/ironbus-storage/src/admin.rs`. The OFFLINE `admin dlq-redrive` verb records how
-far it has re-injected the durable DLQ records onto the main log in `dlq-redrive.ckpt`, which is
-the SAME two-slot CRC checkpoint slot format above (no new on-disk format), with an 8-byte
-payload: a little-endian `u64` count of leading DLQ records already redriven. Its absence means
-"nothing redriven yet". The watermark is advanced ONLY after the re-injected records are fsynced
-to the main log, so a crash before the advance re-redrives that suffix (at-least-once) rather than
-skipping it, and a completed redrive re-run re-injects nothing (idempotent). The filename never
-begins with `cursor`/`attempts` and is not a segment file, so it is inert to cursor/attempt
-recovery and to the log.
+Source: `crates/ironbus-storage/src/dead_letter_tools.rs`. `dlq redrive` remembers how far it has put the
+dead letters of a sink back into their stream. That is in the file `<target>-redrive.ckpt` next to the
+directory `<target>/` of the sink, so in `dlq-redrive.ckpt` for `dlq/`. It is the SAME two-slot CRC
+checkpoint slot format above (no new on-disk format), with an 8-byte payload: a little-endian `u64`, the
+offset in the sink after the last record that was put back. Its absence means "nothing redriven yet". It is
+written ONLY after the messages are durable in the stream. So after a crash, the next redrive can put some
+of them back a second time, but it leaves none out, and after a completed one it puts back nothing. A
+position beyond the end of the sink counts as absent: then the sink is a new one. `dlq purge` removes the
+file before the records of the sink. Nothing else in the data directory can have such a name.
 
 ### Attempt-count snapshot (the checkpoint payload, #358)
 
@@ -559,14 +559,17 @@ Source: `crates/ironbus-storage/src/dlq.rs` (issues #63, #9).
 
 The dead-letter sink is a SECOND segmented log rooted at the `dlq/` subdirectory of the
 data directory. A DLQ record reuses the exact record/segment format above: the original
-poison record is preserved verbatim (its `key`, `payload`, and original `timestamp_ms`),
-and the dead-letter metadata is packed as a fixed, self-describing prefix of the DLQ
-record's `headers` blob, ahead of the original headers.
+poison record is preserved verbatim (its `key`, `payload`, original `timestamp_ms`, and its
+subject, if the log it comes from has that, in the subject field of the record), and the
+dead-letter metadata is packed as a fixed, self-describing prefix of the DLQ record's
+`headers` blob, ahead of the original headers. Dead letters that an older version has stored
+have no subject.
 
 The DEFAULT stream's sink lives at the data-dir root `dlq/` — or, with a configured
 dead-letter EXCHANGE (#551), one sink PER exchange target at the root `<target>/` subdirs.
 An exchange is an ORDERED, bounded (at most 16), validated list of target subdir names
-(`[A-Za-z0-9._-]`, never a reserved layout name); the classic sink is addressable as the
+(`[A-Za-z0-9._-]`, never one that the broker uses itself, see
+[CONFIG.md](CONFIG.md)); the classic sink is addressable as the
 target literally named `dlq`. A dead message (max-deliver, TTL-expired with the routing
 flag, or an explicit `Term` reject) FANS OUT: the forensic copy is appended+fsynced to
 EVERY target BEFORE the source cursor commits, each target guarded by its OWN per-group
@@ -617,10 +620,13 @@ shorter blob is rejected as foreign/corrupt).
 | `group`        | string | consumer group the message was poisoned in |
 | `source_offset`| u64    | source log offset |
 | `attempt`      | u32    | attempt count at dead-letter |
+| `reason`       | enum   | why the group gave it up: max-deliver (also for a `DLQ1` record), expired, or rejected |
 | `timestamp_ms` | u64    | the original record's producer timestamp (preserved) |
 | `key`          | bytes  | the original key (preserved verbatim) |
+| `subject`      | bytes  | the original subject, empty if there is none |
 | `headers`      | bytes  | the original headers (metadata stripped) |
 | `payload`      | bytes  | the original payload (preserved verbatim) |
+| `original_flags` | flags | the original record's flags |
 
 The crash-atomic, exactly-once move goes by the group and the message: its `source_offset`,
 time and checksum. The `attempt` does not matter for it. The DLQ log itself is the source of

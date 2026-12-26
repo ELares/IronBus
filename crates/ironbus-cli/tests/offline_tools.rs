@@ -919,7 +919,7 @@ fn what_is_missing_is_said() {
         assert_all_in(
             &human,
             &[
-                "dlq: 36 dead-letter record(s)\n",
+                "dlq: 36 dead-letter record(s)\n  default stream: 36 record(s), 36 not redriven\n",
                 "note: 3 dead-letter record(s) are damaged and not counted",
             ],
         );
@@ -928,10 +928,14 @@ fn what_is_missing_is_said() {
         assert_all_in(
             &json,
             &[
-                "\"records\":36,",
-                "\"damaged_records\":3,\"ok\":false,\"exit_code\":3}",
+                "\"records\":36,\"damaged_records\":3,\"logs\":[{\"stream\":\"\",",
+                "\"damaged_records\":3}],\"ok\":false,\"exit_code\":3}",
             ],
         );
+        let (code, _, error) = ironbus("dlq purge", dir);
+        assert_eq!(code, 1, "{error}");
+        let expected = "would DELETE 36 dead-letter record(s) and others that cannot be read of";
+        assert_all_in(&error, &[expected]);
         let (code, json, _) = ironbus("stream ls --json", dir);
         assert_eq!(code, 0, "{json}");
         assert_all_in(&json, &["\"records\":36,\"has_loss\":true"]);
@@ -978,11 +982,11 @@ fn a_loss_that_nobody_has_accepted_is_not_passed_on() {
     assert_all_in(
         &human,
         &[
-            "re-injected 38 of 38 DLQ record(s) onto the main log (0 already redriven)",
-            "note: 2 more DLQ record(s) are damaged and cannot be redriven",
+            "re-injected 38 of 38 dead-letter record(s) as 38 message(s) (0 already redriven)",
+            "note: 2 more dead-letter record(s) are damaged and cannot be redriven",
         ],
     );
     let (code, human, _) = ironbus("admin dlq-redrive", &data);
     assert_eq!(code, 0, "{human}");
-    assert_all_in(&human, &["re-injected 0 of 38 DLQ record(s)"]);
+    assert_all_in(&human, &["re-injected 0 of 38 dead-letter record(s)"]);
 }
