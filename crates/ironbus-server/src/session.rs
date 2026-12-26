@@ -858,6 +858,41 @@ impl Session {
         }
     }
 
+    /// What an empty group name stands for on the default stream. The root log has a group without a name. A tenant's
+    /// default stream is a named one, and a group there needs a name, so the tenant gets one that no client can ask
+    /// for, because it has a `/`.
+    fn default_group(&self) -> String {
+        match &self.tenant {
+            None => String::new(),
+            Some(t) => t.scope_group(""),
+        }
+    }
+
+    /// The group that a client means by `group` on the stream that this connection reads. In a stream of another tenant
+    /// it is scoped, so that it is not a group of that tenant. An empty name stands for the [`Session::default_group`].
+    fn group_here(&self, group: &str) -> String {
+        match &self.tenant {
+            Some(t) if group.is_empty() || !t.owns_stream(&self.stream) => t.scope_group(group),
+            _ => group.to_string(),
+        }
+    }
+
+    /// Takes this connection back to its default stream and the default group there, where it was before it
+    /// subscribed to anything. Whoever calls this has left the subscription before.
+    ///
+    /// Everything that reads or confirms messages goes by `self.stream`, and the empty name is the root log. So this is
+    /// the only place that may reset it.
+    fn bind_default_stream(&mut self) {
+        self.stream = GroupName::from(self.default_stream().as_str());
+        self.subscription = GroupName::from(self.default_group().as_str());
+        // #693: whole-stream consume.
+        self.partition = None;
+        // #553: the default stream is never priority-mode.
+        self.priority_bound = false;
+        self.ephemeral_subscription = false;
+        self.leased.clear();
+    }
+
     /// Charges a SCOPED stream with `logs` logs (one for each partition) against this connection's tenant
     /// stream ceiling (#765). A no-op (`Ok`) on a single-tenant connection or when no quota registry is
     /// wired. Idempotent per stream.
@@ -969,7 +1004,7 @@ impl Session {
     }
 
     /// Establishes a multi-tenant connection's tenant state at `Connect` (#765): the per-tenant
-    /// CONNECTION ceiling, the tenant's own default stream, and the default-stream binding. A no-op
+    /// CONNECTION ceiling and the tenant's own default stream. A no-op
     /// (returns `Ok(())`) for a single-tenant connection, so the pre-tenant path is byte-for-byte
     /// unchanged. Idempotent under a repeated `Connect`: the connection reservation is taken once
     /// (`conn_guard`) and the declare is idempotent.
@@ -1030,9 +1065,6 @@ impl Session {
                 return Err(SessionError::AuthViolation);
             }
         }
-        // Bind the tenant default stream so every default-stream consume/ack path routes to the
-        // tenant's isolated log (those handlers key on `self.stream`, which is now non-empty).
-        self.stream = GroupName::from(default.as_str());
         Ok(())
     }
 
@@ -1733,6 +1765,19 @@ impl Session {
                 scopes,
                 tenant,
             } = &outcome;
+            // A connection keeps its tenant. What it has registered and what it counts for belong to that one.
+            if self.authenticated && self.tenant != *tenant {
+                self.emit_audit(&crate::audit::AuditEvent::AuthOutcome {
+                    identity: identity.clone(),
+                    mechanism,
+                    outcome: crate::audit::Outcome::Failure,
+                });
+                reply_err(
+                    out,
+                    "a connection cannot change its tenant (open a new one)",
+                );
+                return Err(SessionError::AuthViolation);
+            }
             self.scopes = *scopes;
             // Pin the TENANT (#765) from the SAME irrefutable authentication outcome as the scopes, so
             // a connection's tenant is fixed at auth from its credential and can never be re-asserted by
@@ -1770,10 +1815,16 @@ impl Session {
         // and a repeated Connect re-runs this idempotently (the slot is already released).
         self.half_open_slot = None;
         self.connected = true;
+        // After a `Connect`, a connection is on its default stream, which for a tenant is the tenant's own one. A
+        // repeated `Connect` leaves what it was subscribed to, except for a durable subscription of that stream.
+        if self.ephemeral_subscription || *self.stream != *self.default_stream() {
+            self.leave_current_key_shared(engine)?;
+            self.leave_current_subscription(engine)?;
+            self.bind_default_stream();
+        }
         // Establish the connection's TENANT (#765): enforce the per-tenant CONNECTION ceiling
-        // (fail-closed, counted across the whole fleet), ensure the tenant's default stream exists,
-        // and bind it as this connection's default stream so every consume/ack path routes to the
-        // tenant's isolated log. A single-tenant connection (`tenant` is `None`) is a no-op — this
+        // (fail-closed, counted across the whole fleet) and ensure the tenant's default stream exists.
+        // A single-tenant connection (`tenant` is `None`) is a no-op: this
         // returns `Ok(())` immediately and the historical default-stream path is byte-for-byte
         // unchanged. On the connection ceiling this replies the typed rejection and closes.
         self.establish_tenant(engine, out)?;
@@ -1830,23 +1881,6 @@ impl Session {
         // the Info flags2 echo below so the client knows the server honors the mode (its guard
         // against an OLD server that would silently bind a durable group).
         self.ephemeral_enabled = req.wants_ephemeral_groups;
-        // A repeated Connect while an EPHEMERAL subscription is registered (#771): deregister it
-        // BEFORE the stream binding is reset below, or the engine-side membership would be orphaned
-        // under the old (stream, group) and the group would never reap (the disconnect cleanup
-        // routes by the CURRENT binding). The durable path is deliberately untouched: a durable
-        // registration survives a re-handshake exactly as before.
-        if self.ephemeral_subscription {
-            self.leave_current_subscription(engine)?;
-            self.subscription = GroupName::default();
-            self.ephemeral_subscription = false;
-        }
-        // A repeated Connect re-negotiates idempotently: reset the active named stream to the default
-        // so a re-handshake never leaves a stale named-stream binding from a prior negotiation.
-        self.stream = GroupName::default();
-        // #693: resetting to the default stream clears any partition binding (whole-stream consume).
-        self.partition = None;
-        // #553: and any priority-stream binding (the default stream is never priority-mode).
-        self.priority_bound = false;
         // The server caps, read LOCALLY off the handle (NO actor round-trip), so the handshake never
         // touches the actor's checkpoint/fsync path and a stalled produce on one connection cannot
         // head-of-line-block this Connect (invariant 4, #177). The caps are static engine config.
@@ -3606,7 +3640,7 @@ impl Session {
                         // Flush any staged run FIRST so the batch's records precede this gap (order).
                         delivered = delivered
                             .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        if self.gap_marker_enabled {
+                        if self.gap_marker_enabled && self.subject_filter_enabled {
                             Self::emit_filtered_gap(out, &mut frame_body, from.get(), to.get());
                         }
                     }
@@ -3970,7 +4004,7 @@ impl Session {
                     Ok(Poll::Filtered { from, to }) => {
                         delivered = delivered
                             .saturating_add(self.flush_run(engine, &mut run, capable, out)?);
-                        if self.gap_marker_enabled {
+                        if self.gap_marker_enabled && self.subject_filter_enabled {
                             Self::emit_filtered_gap(out, &mut frame_body, from.get(), to.get());
                         }
                     }
@@ -4723,7 +4757,7 @@ impl Session {
         if reject_delimited_group_name(group.as_bytes(), out) {
             return Ok(());
         }
-        let group = group.to_string();
+        let group = self.group_here(group);
         let up_to = Offset::new(commit.up_to);
         // Route by stream (#681 follow-up): a NAMED-stream streaming consumer commits its OWN per-stream
         // cursor via `stream_commit_in_stream`; the DEFAULT stream (`self.stream` empty) routes to
@@ -4827,9 +4861,10 @@ impl Session {
     /// Emits ONE coalesced FILTERED-skip gap marker (#594): a per-subject filtered consumer skipped
     /// every offset in `[from, to)` because their stored subjects did not match the group filter (or
     /// they carried no stored subject). Modeled byte-for-byte on [`Session::emit_compaction`] — the
-    /// same reusable scratch, the same single `GapMarker` frame — but with `reason = FILTERED`. Like
-    /// `emit_compaction` the `gap_marker_enabled` gate is at the CALL site: a non-capable consumer
-    /// takes the silent advance (the records are filtered either way, it just sees no marker).
+    /// same reusable scratch, the same single `GapMarker` frame, but with `reason = FILTERED`. Like
+    /// `emit_compaction` the gate is at the CALL site: a consumer that has not negotiated gap markers
+    /// and filtering takes the silent advance (the records are filtered either way, it just sees no marker).
+    /// A subject of another tenant is always filtered, also for a client that does not know filters.
     /// `bytes_skipped` is `0`, matching the trim/compaction convention (the span is `to - from`).
     fn emit_filtered_gap(out: &mut Vec<u8>, frame_body: &mut Vec<u8>, from: u64, to: u64) {
         frame_body.clear();
@@ -5044,7 +5079,12 @@ impl Session {
         // root-log path below unchanged.
         if self.tenant.is_some() {
             let stream = self.default_stream();
-            return self.subscribe_tenant_stream(engine, &stream, group, ephemeral, out);
+            let group = if group.is_empty() {
+                self.default_group()
+            } else {
+                group.to_string()
+            };
+            return self.subscribe_tenant_stream(engine, &stream, &group, ephemeral, out);
         }
         // Register as an active subscriber of the NEW group FIRST (#288), so the BROADCAST
         // group-of-one cap is enforced BEFORE any of this connection's state is torn down. A
@@ -5109,20 +5149,11 @@ impl Session {
         // previous group (they redeliver there after the visibility timeout), so the new
         // subscription starts with no outstanding leases. The name's shape and the group
         // cap are validated by the engine on the first FLOW (#240), surfaced as an Err.
+        self.bind_default_stream();
         self.subscription = GroupName::from(group);
         self.registered_subscription = !new_group.is_empty();
         // Record whether THIS registration is ephemeral (#771), for the repeated-Connect dereg.
         self.ephemeral_subscription = ephemeral && !new_group.is_empty();
-        // A plain `Sub` binds the DEFAULT stream (#588): clear any named-stream binding a prior
-        // `SubTo` set, so this connection's Flow/Ack route to the default stream byte-for-byte. (An old
-        // client never sends `SubTo`, so `self.stream` is already default for it; this only matters for
-        // a streams-capable client switching from a named stream back to a plain default subscribe.)
-        self.stream = GroupName::default();
-        // #693: resetting to the default stream clears any partition binding (whole-stream consume).
-        self.partition = None;
-        // #553: and any priority-stream binding.
-        self.priority_bound = false;
-        self.leased.clear();
         // If the new group is configured key_shared (#64), put it into that mode and join as a
         // member so this connection's keys route to it. A failure to enable the mode (an invalid
         // name or the group cap) is surfaced on the first FLOW as today, so SUB stays infallible
@@ -6416,7 +6447,7 @@ impl Session {
         // subject subtree, charged to the EXPORTER (their storage). A publish concrete subject must
         // MATCH the export pattern — a sibling/deeper subject the grant does not cover is a typed
         // reject. No matching export (or subscribe-only) → `ERR_IMPORT_NOT_GRANTED`.
-        let (subject, charge_tenant) =
+        let (subject, owner) =
             match self.resolve_subject_for(subject, crate::tenant::Access::Publish) {
                 Resolved::Denied => {
                     reply_import_not_granted(out);
@@ -6427,7 +6458,7 @@ impl Session {
             };
         // Charge the per-tenant byte ceiling fail-closed before the produce.
         if let Err(e) = self.charge_bytes(
-            charge_tenant.as_ref(),
+            owner.as_ref(),
             (msg.payload.len() + msg.key.len() + msg.headers.len()) as u64,
         ) {
             reply_err_coded(out, e.code(), e.message());
@@ -6443,7 +6474,8 @@ impl Session {
         // shard is 0, so the append is byte-for-byte the pre-#811 shard-0 path.
         let stream = {
             let snapshot = engine.binding_snapshot();
-            match resolve_subject_cached(&snapshot, &mut self.subject_cache, &subject) {
+            let cache = &mut self.subject_cache;
+            match resolve_subject_cached(&snapshot, cache, &subject, owner.as_ref()) {
                 Ok(id) => id,
                 Err(e) => {
                     // An unbound/ambiguous/malformed subject: a typed, connection-preserving reject,
@@ -6590,25 +6622,27 @@ impl Session {
             // through an isolated cursor `(<exporter> stream, <importer>/group)` and can never advance
             // the exporter's own group cursors. A requested pattern that widens past the grant (or with
             // no export) → a typed `ERR_IMPORT_NOT_GRANTED` reject.
-            let (pattern_owned, default_stream, group_owned) =
+            let (pattern_owned, owner, group_owned) =
                 match self.resolve_subject_for(subject, crate::tenant::Access::Subscribe) {
                     Resolved::Denied => {
                         reply_import_not_granted(out);
                         return Ok(());
                     }
-                    Resolved::Cross { owner, name } => (
-                        name,
-                        owner.scope_stream(""),
-                        self.scope_group_under_self(group),
-                    ),
-                    Resolved::Local(name) => (name, self.default_stream(), group.to_string()),
+                    Resolved::Cross { owner, name } => {
+                        (name, Some(owner), self.scope_group_under_self(group))
+                    }
+                    Resolved::Local(name) => (name, self.tenant.clone(), group.to_string()),
                 };
+            let default_stream = match &owner {
+                Some(tenant) => tenant.scope_stream(""),
+                None => String::new(),
+            };
             let group_bind = group_owned.clone();
             // #811 C2: this filter-bind resolves its covering stream IN-JOB (see the ROUTE-EXEMPT note
             // below), so it stays on `with` — atomic resolve+set on shard 0, byte-for-byte at K=1.
             let (resolved_stream, set) = engine.with(move |e| {
                 let stream = e
-                    .covering_named_stream_for_filter(&pattern_owned)
+                    .covering_named_stream_for_filter(&pattern_owned, owner.as_ref())
                     .map_or(default_stream, |id| id.name().to_string());
                 // ROUTE-EXEMPT(#811): `set_subject_filter_in_stream` DOES write per-stream state (it
                 // mints/updates the resolved stream's OWN per-shard work-group + filter), so on the face
@@ -6668,14 +6702,17 @@ impl Session {
         // subject is EXPORTER-scoped so the single-home resolve binds the EXPORTER's covering stream,
         // with the group scoped under the IMPORTER for cursor isolation. An unbound-within-tenant
         // subject is the standard NoStreamForSubject reject; an alias with no export → typed reject.
-        let (subject_owned, group_owned) =
+        let (subject_owned, owner, group_owned, is_import) =
             match self.resolve_subject_for(subject, crate::tenant::Access::Subscribe) {
                 Resolved::Denied => {
                     reply_import_not_granted(out);
                     return Ok(());
                 }
-                Resolved::Cross { name, .. } => (name, self.scope_group_under_self(group)),
-                Resolved::Local(name) => (name, group.to_string()),
+                Resolved::Cross { owner, name } => {
+                    let group = self.scope_group_under_self(group);
+                    (name, Some(owner), group, true)
+                }
+                Resolved::Local(name) => (name, self.tenant.clone(), group.to_string(), false),
             };
         // #811 C3: resolve the subject OFF the actor (parity with `PubSubject`), on this connection
         // thread, through the generation-guarded cache against the engine's SHARED wait-free snapshot.
@@ -6683,7 +6720,8 @@ impl Session {
         // Flow/Ack route by `self.stream`), so there is no cross-shard hazard — just the off-actor read.
         let resolved = {
             let snapshot = engine.binding_snapshot();
-            resolve_subject_cached(&snapshot, &mut self.subject_cache, &subject_owned)
+            let cache = &mut self.subject_cache;
+            resolve_subject_cached(&snapshot, cache, &subject_owned, owner.as_ref())
         };
         let stream = match resolved {
             Ok(id) => id,
@@ -6692,6 +6730,18 @@ impl Session {
                 return Ok(());
             }
         };
+        if is_import {
+            // The other tenant shares the messages with this subject, not the stream that they are in.
+            let shard = crate::actor::shard_of(stream.name(), engine.shard_count());
+            let (id, group) = (stream.clone(), group_owned.clone());
+            let set = engine.with_on_shard(shard, move |e| {
+                e.set_subject_filter_in_stream(id.name(), &group, Some(&subject_owned))
+            })?;
+            if let Err(e) = set {
+                reply_err_coded(out, e.code().as_str(), &e.to_string());
+                return Ok(());
+            }
+        }
         // Deregister the OLD subscription, stream-aware (#771), BEFORE rebinding — see the
         // filtered arm above; an ephemeral subscription left behind must reap, not linger.
         self.leave_current_subscription(engine)?;
@@ -6732,22 +6782,11 @@ impl Session {
         // It is a no-op for the default group, for a group still holding leases (they redeliver or
         // expire first, then the natural idle sweep reclaims it), and when eviction is disabled.
         let leaving = std::mem::take(&mut self.subscription);
-        // #771: the `leave_current_subscription` above already deregistered an ephemeral
-        // subscription (routed by the then-current stream binding) and reaped the group if this
-        // was its last member; only the session-side flag remains to clear.
-        self.ephemeral_subscription = false;
-        // Clear any named-stream binding (#588): after an Unsub the connection reverts to the default
-        // stream, so a later Flow with no SubTo polls the default stream byte-for-byte. The named
-        // stream's per-stream work-group is NOT registered in the default-stream key_shared/broadcast/
-        // eviction structures (#676 named consume is plain competing only), so the leave/evict calls
-        // above are no-ops for it; only this local binding needs resetting.
-        self.stream = GroupName::default();
-        // #693: resetting to the default stream clears any partition binding (whole-stream consume).
-        self.partition = None;
-        // #553: and any priority-stream binding.
-        self.priority_bound = false;
-        self.leased.clear();
-        if !leaving.is_empty() {
+        let was_on_root_log = self.stream.is_empty();
+        self.bind_default_stream();
+        // The groups of the other streams are not evicted (#676). One of the root log can have the same name, and its
+        // position holds back messages that it has not read yet.
+        if was_on_root_log && !leaving.is_empty() {
             engine.with(move |e| {
                 e.evict_group_if_idle(&leaving);
             })?;
@@ -6934,6 +6973,9 @@ fn negotiate_credit_bytes(requested: Option<u64>, cap: u64) -> u64 {
 /// This is the cached twin of [`Engine::resolve_subject`]: the engine method walks the trie directly;
 /// this resolves through the connection's cache so a hot subject is O(1). The single-home reduction is
 /// the shared [`single_home`] policy, so the two agree.
+///
+/// For a subject of the tenant `owner`, only bindings to streams of this tenant count. Another one can match the
+/// subject too, for example `>`, which the operator has bound to a stream of its own.
 // #811 C3: resolves against a SHARED wait-free routing snapshot (`&SublistSnapshot`) rather than a
 // borrowed `&Engine`, so a connection thread resolves a subject OFF the actor (then routes the produce
 // to the resolved stream's shard). The snapshot the caller passes is the SAME `ArcSwap` `bind_subject`
@@ -6942,6 +6984,7 @@ fn resolve_subject_cached(
     snapshot: &SublistSnapshot<StreamId>,
     cache: &mut ResolveCache<StreamId>,
     subject: &str,
+    owner: Option<&crate::tenant::TenantId>,
 ) -> Result<StreamId, EngineError> {
     // Validate as a #567 LITERAL (no wildcards on the publish/subscribe-by-literal side); a wildcard or
     // malformed subject is a typed reject before any routing.
@@ -6949,7 +6992,14 @@ fn resolve_subject_cached(
     // Resolve through the cache against the shared wait-free snapshot, then reduce single-home over the
     // cached target slice WITHOUT cloning the whole Vec (only the one routed id is cloned on the happy
     // path).
-    match cache.resolve_with(snapshot, &subj, single_home) {
+    let reduce = |bound: &[StreamId]| {
+        let Some(tenant) = owner else {
+            return single_home(bound);
+        };
+        let own = bound.iter().filter(|id| tenant.owns_stream(id.name()));
+        single_home(&own.cloned().collect::<Vec<_>>())
+    };
+    match cache.resolve_with(snapshot, &subj, reduce) {
         Resolution::Routed(id) => Ok(id),
         Resolution::NoStream => Err(EngineError::NoStreamForSubject {
             subject: subject.to_string(),
@@ -22113,5 +22163,772 @@ mod tests {
             vec![b"A-order".to_vec()],
             "globex reads acme's exported orders subject — and NOT acme's un-exported secret subject"
         );
+    }
+
+    /// What a connection of a tenant can reach: the tenant's own streams, and what others export to it.
+    mod tenant_boundary {
+        use super::*;
+        use crate::engine::AckResult;
+        use ironbus_proto::message as wire;
+
+        type Broker = DirectEngine<InMemoryFs, ManualClock>;
+
+        const ACME: &[u8] = b"acme-00000000000000000000000000000";
+        const GLOBEX: &[u8] = b"globex-000000000000000000000000000";
+        const OPERATOR: &[u8] = b"operator-0000000000000000000000000";
+
+        /// The streams that do not belong to the tenant `acme`. The tenant `globex` exports the last one to it.
+        const OUTSIDE: [&str; 5] = ["", "orders", "globex", "globex/orders", "globex/shared"];
+
+        /// Transactions of others that are neither committed nor rolled back, and the streams that they are for. The
+        /// tenant calls its own one `t`, as they do.
+        const OPEN: [(&[u8], &str); 2] = [(b"t", "orders"), (b"globex/t", "globex/orders")];
+
+        fn auth() -> Arc<AuthConfig> {
+            let scopes: &[Scope] = &[Scope::Publish, Scope::Subscribe, Scope::Admin];
+            let mut auth = share_auth(
+                &[(ACME, scopes, "acme"), (GLOBEX, scopes, "globex")],
+                &[
+                    (
+                        "globex",
+                        export_stream("shared", aud(&["acme"]), true, false),
+                    ),
+                    (
+                        "globex",
+                        export_subject("feed.>", aud(&["acme"]), true, false),
+                    ),
+                ],
+                &[
+                    ("acme", import_stream("globex", "shared", "partner")),
+                    ("acme", import_subject("globex", "feed", "partner")),
+                ],
+            );
+            let digest = crate::auth::parse_token_digest_hex(&sha256_hex_token(OPERATOR)).unwrap();
+            Arc::get_mut(&mut auth).unwrap().add_identity(Identity {
+                name: "operator".to_string(),
+                scopes: ScopeSet::from_scopes(scopes),
+                credential: CredentialSet::Bearer {
+                    digests: vec![digest],
+                },
+                tenant: None,
+            });
+            auth
+        }
+
+        fn connect(token: &[u8], tier: wire::ConsumeTier) -> Vec<u8> {
+            connect_as(token, tier, true)
+        }
+
+        fn connect_as(token: &[u8], tier: wire::ConsumeTier, knows_filters: bool) -> Vec<u8> {
+            let mut body = Vec::new();
+            encode_connect(
+                &ConnectBody {
+                    wants_ephemeral_groups: true,
+                    requested_credit: None,
+                    requested_credit_bytes: None,
+                    wants_gap_marker: true,
+                    default_ack_level: None,
+                    understands_streaming: true,
+                    default_tier: Some(tier.as_u8()),
+                    understands_deliver_batch: false,
+                    understands_streams: true,
+                    understands_compressed_delivery: false,
+                    wants_subject_filter: knows_filters,
+                },
+                &mut body,
+            );
+            let credential = AuthCredential {
+                mechanism: WireMechanism::Bearer,
+                material: token.to_vec(),
+            };
+            append_connect_auth(&mut body, &credential).unwrap();
+            frame(FrameType::Connect, &body)
+        }
+
+        /// A connection of its own that has authenticated with `token`.
+        fn session(e: &Broker, token: &[u8], tier: wire::ConsumeTier, member: u64) -> Session {
+            let mut s = Session::with_member_id_and_auth(MemberId::new(member), auth(), None);
+            let replies = send(&mut s, e, &connect(token, tier)).unwrap();
+            assert_eq!(one_response(&replies).0, FrameType::Info);
+            s
+        }
+
+        /// Sends `frames` and gives what comes back, also if the broker closes the connection then.
+        fn send(s: &mut Session, e: &Broker, frames: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+            let mut out = Vec::new();
+            match s.process(e, frames, &mut out) {
+                Ok(_) => Ok(out),
+                Err(_) => Err(out),
+            }
+        }
+
+        fn body(encode: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+            let mut body = Vec::new();
+            encode(&mut body);
+            body
+        }
+
+        fn sub(group: &str) -> Vec<u8> {
+            frame(FrameType::Sub, group.as_bytes())
+        }
+
+        fn sub_to(stream: &str, group: &str) -> Vec<u8> {
+            sub_to_frame(stream.as_bytes(), group.as_bytes())
+        }
+
+        fn sub_ephemeral(stream: &str, group: &str) -> Vec<u8> {
+            frame(FrameType::SubTo, &ephemeral_sub_to(stream, group))
+        }
+
+        fn unsub() -> Vec<u8> {
+            frame(FrameType::Unsub, b"")
+        }
+
+        fn stream_commit(group: &str, up_to: u64) -> Vec<u8> {
+            let group = group.as_bytes();
+            frame(
+                FrameType::StreamCommit,
+                &body(|out| {
+                    wire::encode_stream_commit(&wire::StreamCommitBody { up_to, group }, out);
+                }),
+            )
+        }
+
+        fn cumulative_ack(group: &str, up_to: u64) -> Vec<u8> {
+            let group = group.as_bytes();
+            frame(
+                FrameType::CumulativeAck,
+                &body(|out| {
+                    wire::encode_cumulative_ack(&wire::CumulativeAckBody { up_to, group }, out);
+                }),
+            )
+        }
+
+        fn ack(op: AckOp, offset: u64, generation: u64) -> Vec<u8> {
+            let ack = AckBody {
+                op,
+                offset,
+                generation,
+                delay_ms: 0,
+            };
+            frame(FrameType::Ack, &body(|out| encode_ack(&ack, out)))
+        }
+
+        /// Everything that hands out messages.
+        fn reads() -> Vec<u8> {
+            [
+                frame(FrameType::Flow, &10u32.to_le_bytes()),
+                fetch_frame(10, 0, 0, true),
+                stream_fetch_frame(0, 10, 0),
+            ]
+            .concat()
+        }
+
+        /// Requests of every kind, with the names that a client could use to get at something.
+        fn requests() -> Vec<(&'static str, Vec<u8>)> {
+            let mut requests = vec![
+                ("Ping", frame(FrameType::Ping, b"")),
+                ("Pub", pub_frame(b"mine")),
+                ("Sub to nothing", sub("")),
+                ("Sub", sub("g")),
+                ("Sub to a scoped group", sub("globex/g")),
+                ("Unsub", unsub()),
+                ("CumulativeAck", cumulative_ack("b", 3)),
+                ("StreamCommit without a group", stream_commit("", 3)),
+                ("StreamCommit", stream_commit("g", 3)),
+                (
+                    "StreamCommit for a scoped group",
+                    stream_commit("globex/g", 3),
+                ),
+                ("TxnPrepare", txn_prepare_frame(b"t", b"mine")),
+                ("TxnCommit", txn_resolve_frame(FrameType::TxnCommit, b"t")),
+                (
+                    "TxnRollback",
+                    txn_resolve_frame(FrameType::TxnRollback, b"t"),
+                ),
+                (
+                    "TxnListen",
+                    frame(
+                        FrameType::TxnListen,
+                        &body(|out| {
+                            wire::encode_txn_listen(&wire::TxnListenBody { group: b"g" }, out)
+                                .unwrap();
+                        }),
+                    ),
+                ),
+                (
+                    "TxnCheckResult",
+                    frame(
+                        FrameType::TxnCheckResult,
+                        &body(|out| {
+                            let answer = wire::TxnCheckResultBody {
+                                txn_id: b"t",
+                                decision: wire::TxnCheckDecision::Commit,
+                            };
+                            wire::encode_txn_check_result(&answer, out).unwrap();
+                        }),
+                    ),
+                ),
+                ("BindSubject", bind_frame(b"orders", b"a.>")),
+                ("PubSubject", pubsub_frame(b"a.b", b"mine")),
+                ("SubSubject", subsub_frame(b"a.b", b"g", 0)),
+                ("SubSubject with a filter", subsub_frame(b">", b"g", 1)),
+                (
+                    "PubSubject to a partner",
+                    pubsub_frame(b"partner.a", b"mine"),
+                ),
+                (
+                    "SubSubject to a partner",
+                    subsub_frame(b"partner.a", b"g", 0),
+                ),
+                (
+                    "SubSubject to a partner with a filter",
+                    subsub_frame(b"partner.>", b"g", 1),
+                ),
+            ];
+            for op in [AckOp::Ack, AckOp::Nack, AckOp::Term, AckOp::Progress] {
+                let guesses = (0..3).flat_map(|n| ack(op, 1, n)).collect();
+                requests.push(("Ack", guesses));
+            }
+            for name in [
+                "",
+                "orders",
+                "partner",
+                "globex",
+                "globex/orders",
+                "../orders",
+            ] {
+                requests.extend(requests_to(name));
+            }
+            requests
+        }
+
+        /// Everything that a client can ask for by the name of a stream.
+        fn requests_to(name: &str) -> [(&'static str, Vec<u8>); 7] {
+            let stream_id = name.as_bytes();
+            let declare = wire::StreamDeclareBody {
+                stream_id,
+                partition_count: 0,
+                priority: false,
+            };
+            let pause = wire::PauseGroupBody {
+                stream_id,
+                group: b"g",
+                pause_ms: 60_000,
+            };
+            [
+                (
+                    "StreamDeclare",
+                    frame(
+                        FrameType::StreamDeclare,
+                        &body(|out| wire::encode_stream_declare(&declare, out).unwrap()),
+                    ),
+                ),
+                (
+                    "StreamInfo",
+                    frame(
+                        FrameType::StreamInfo,
+                        &body(|out| {
+                            wire::encode_stream_info(&wire::StreamInfoBody { stream_id }, out)
+                                .unwrap();
+                        }),
+                    ),
+                ),
+                ("PubTo", pubto_frame(stream_id, b"mine")),
+                ("SubTo", sub_to(name, "g")),
+                ("SubTo without a group", sub_to(name, "")),
+                ("ephemeral SubTo", sub_ephemeral(name, "e")),
+                (
+                    "PauseGroup",
+                    frame(
+                        FrameType::PauseGroup,
+                        &body(|out| wire::encode_pause_group(&pause, out).unwrap()),
+                    ),
+                ),
+            ]
+        }
+
+        /// What a connection can have done before.
+        fn histories(tier: wire::ConsumeTier) -> Vec<Vec<Vec<u8>>> {
+            let again = || connect(ACME, tier);
+            vec![
+                vec![],
+                vec![sub("g")],
+                vec![sub("g"), unsub()],
+                vec![sub("g"), again()],
+                vec![sub_to("orders", "g")],
+                vec![sub_to("orders", "g"), unsub()],
+                vec![sub_to("orders", "g"), again()],
+                vec![sub_to("partner", "g")],
+                vec![sub_to("partner", "g"), unsub()],
+                vec![sub_to("partner", "g"), again()],
+                vec![sub_ephemeral("orders", "e"), again()],
+                vec![subsub_frame(b">", b"g", 1), unsub()],
+            ]
+        }
+
+        /// A broker with three messages in each of the streams outside. There, a consumer of the group `g` has read the
+        /// first message and holds the second one, whose tokens it gives too.
+        fn broker(tier: wire::ConsumeTier) -> (Broker, Vec<LeaseToken>) {
+            let e = DirectEngine::new(engine());
+            e.engine_mut().set_cross_tenant_sharing_active(true);
+            e.engine_mut().set_broadcast_in("b", true).unwrap();
+            let mut held = Vec::new();
+            for stream in OUTSIDE {
+                for number in 0..3 {
+                    let word = if stream.ends_with("shared") {
+                        "shared"
+                    } else {
+                        "secret"
+                    };
+                    let payload = format!("{word} {stream} {number}");
+                    if stream.is_empty() {
+                        produce(&e, payload.as_bytes());
+                    } else {
+                        produce_named(&e, stream, payload.as_bytes());
+                    }
+                }
+                let mut engine = e.engine_mut();
+                if tier == wire::ConsumeTier::Streaming {
+                    engine.set_streaming_in_stream(stream, "g", true).unwrap();
+                    engine
+                        .stream_commit_in_stream(stream, "g", Offset::new(1))
+                        .unwrap();
+                    continue;
+                }
+                for number in 0..2 {
+                    let Poll::Message(message) = engine.poll_in_stream(stream, "g", 0).unwrap()
+                    else {
+                        panic!("{stream}: no message");
+                    };
+                    if number == 1 {
+                        held.push(message.token);
+                    } else {
+                        let acked = engine.ack_in_stream(stream, "g", &message.token);
+                        assert_eq!(acked, AckResult::Acked);
+                    }
+                }
+            }
+            for stream in ["acme", "acme/orders"] {
+                produce_named(&e, stream, b"mine");
+            }
+            e.engine_mut()
+                .bind_subject("globex/orders", "globex.feed.>")
+                .unwrap();
+            let half = Append {
+                timestamp_ms: 0,
+                flags: RecordFlags::EMPTY,
+                key: b"",
+                headers: b"",
+                payload: b"secret",
+            };
+            for (id, stream) in OPEN {
+                e.engine_mut().txn_prepare(id, stream, &half, b"g").unwrap();
+            }
+            (e, held)
+        }
+
+        /// Nothing outside the tenant is different from what [`broker`] has made.
+        fn check_outside(e: &Broker, held: &[LeaseToken], after: &str) {
+            let mut engine = e.engine_mut();
+            for (number, stream) in OUTSIDE.into_iter().enumerate() {
+                assert_eq!(engine.stream_head(stream).get(), 3, "{after}: {stream:?}");
+                let position = engine.committed_offset_in_stream(stream, "g");
+                assert_eq!(position.get(), 1, "{after}: {stream:?}");
+                let Some(token) = held.get(number) else {
+                    continue;
+                };
+                let acked = engine.ack_in_stream(stream, "g", token);
+                assert_eq!(acked, AckResult::Acked, "{after}: {stream:?}");
+                match engine.poll_in_stream(stream, "g", 0).unwrap() {
+                    Poll::Message(message) => {
+                        let got = (message.offset.get(), message.deliveries);
+                        assert_eq!(got, (2, 1), "{after}: {stream:?}");
+                    }
+                    other => panic!("{after}: {stream:?}: {other:?}"),
+                }
+            }
+            for group in ["", "b"] {
+                assert_eq!(engine.committed_offset_in(group).get(), 0, "{after}");
+                match engine.poll_now_in_member(group, MemberId::new(99)).unwrap() {
+                    Poll::Message(message) => {
+                        let got = (message.offset.get(), message.deliveries);
+                        assert_eq!(got, (0, 1), "{after}: {group:?}");
+                    }
+                    other => panic!("{after}: {group:?}: {other:?}"),
+                }
+            }
+            for (id, stream) in OPEN {
+                let offset = engine.txn_commit(id).unwrap();
+                assert_eq!(offset.get(), 3, "{after}: {stream:?}");
+            }
+        }
+
+        /// Whatever a tenant sends in whatever order, it sees and changes nothing outside.
+        #[test]
+        fn no_request_of_a_tenant_gets_outside() {
+            let mut own_messages = 0;
+            for tier in [wire::ConsumeTier::Work, wire::ConsumeTier::Streaming] {
+                for (number, history) in histories(tier).into_iter().enumerate() {
+                    for (name, request) in requests() {
+                        let after = format!("{tier:?}, history {number}, {name}");
+                        let (e, held) = broker(tier);
+                        let mut s = session(&e, ACME, tier, 1);
+                        for request in &history {
+                            let replies = send(&mut s, &e, request).unwrap();
+                            assert_ne!(one_response(&replies).0, FrameType::Err, "{after}");
+                        }
+                        let frames = [reads(), request, reads()].concat();
+                        let (Ok(replies) | Err(replies)) = send(&mut s, &e, &frames);
+                        let text = String::from_utf8_lossy(&replies);
+                        assert!(!text.contains("secret"), "{after}: {text}");
+                        own_messages += text.matches("mine").count();
+                        check_outside(&e, &held, &after);
+                    }
+                }
+            }
+            assert!(own_messages > 100, "{own_messages}");
+        }
+
+        /// The operator can bind a pattern to a stream of its own that also matches the subjects of tenants, for example
+        /// `>`. For a tenant, only the bindings of the tenant count.
+        #[test]
+        fn a_binding_of_the_operator_does_not_apply_to_a_tenant() {
+            let tier = wire::ConsumeTier::Work;
+            for stream in OUTSIDE {
+                for pattern in [">", "*.a.>", "acme.>", "acme.a.b"] {
+                    let after = format!("{pattern} is bound to {stream:?}");
+                    let (e, held) = broker(tier);
+                    e.engine_mut().bind_subject(stream, pattern).unwrap();
+                    let mut s = session(&e, ACME, tier, 1);
+                    let publish = pubsub_frame(b"a.b", b"mine");
+                    for request in [&publish, &subsub_frame(b"a.b", b"g", 0)] {
+                        let reply = send(&mut s, &e, request).unwrap();
+                        let unbound = ironbus_proto::err::ServerErrorCode::NoStreamForSubject;
+                        assert_eq!(err_code(&reply), Some(unbound), "{after}");
+                    }
+                    // A filter that no binding covers is for the default stream.
+                    let filtered = subsub_frame(b"a.*", b"g", 1);
+                    let reply = send(&mut s, &e, &filtered).unwrap();
+                    assert_eq!(one_response(&reply).0, FrameType::Ok, "{after}");
+                    assert!(delivered_payloads(&flow(&mut s, &e, 10)).is_empty());
+
+                    let bind = bind_frame(b"orders", b"a.>");
+                    for (request, answer) in [(&bind, FrameType::Ok), (&publish, FrameType::PubAck)]
+                    {
+                        let reply = send(&mut s, &e, request).unwrap();
+                        assert_eq!(one_response(&reply).0, answer, "{after}");
+                    }
+                    // One message was there before, and it has no subject.
+                    for (subscribe, count) in [(subsub_frame(b"a.b", b"h", 0), 2), (filtered, 1)] {
+                        send(&mut s, &e, &subscribe).unwrap();
+                        let got = delivered_payloads(&flow(&mut s, &e, 10));
+                        assert_eq!(got, vec![b"mine".to_vec(); count], "{after}");
+                    }
+                    check_outside(&e, &held, &after);
+                }
+            }
+        }
+
+        /// A tenant that exports a subject shares the messages with this subject, and not what else is in the stream that it
+        /// is bound to.
+        #[test]
+        fn an_imported_subject_gives_only_its_own_messages() {
+            let tier = wire::ConsumeTier::Work;
+            for (subject, mode, knows_filters, expected) in [
+                ("partner.a", 0, true, vec!["shared a"]),
+                ("partner.a", 0, false, vec!["shared a"]),
+                ("partner.a", 1, true, vec!["shared a"]),
+                ("partner.>", 1, true, vec!["shared a", "shared b"]),
+            ] {
+                let (e, _) = broker(tier);
+                for (subject, payload) in [
+                    ("globex.feed.a", "shared a"),
+                    ("globex.internal.a", "secret"),
+                    ("globex.feed.b", "shared b"),
+                    ("globex.internal.b", "secret"),
+                ] {
+                    let message = Append {
+                        timestamp_ms: 0,
+                        flags: RecordFlags::EMPTY,
+                        key: b"",
+                        headers: b"",
+                        payload: payload.as_bytes(),
+                    };
+                    e.engine_mut()
+                        .produce_in_stream_with_subject(
+                            "globex/orders",
+                            &message,
+                            subject.as_bytes(),
+                        )
+                        .unwrap();
+                }
+                let mut s = Session::with_member_id_and_auth(MemberId::new(1), auth(), None);
+                send(&mut s, &e, &connect_as(ACME, tier, knows_filters)).unwrap();
+                let expected: Vec<_> = expected.iter().map(|text| text.as_bytes()).collect();
+                for (group, read) in [
+                    (b"f", frame(FrameType::Flow, &10u32.to_le_bytes())),
+                    (b"g", fetch_frame(10, 0, 0, true)),
+                ] {
+                    let subscribe = subsub_frame(subject.as_bytes(), group, mode);
+                    let reply = send(&mut s, &e, &subscribe).unwrap();
+                    assert_eq!(one_response(&reply).0, FrameType::Ok);
+                    let got = send(&mut s, &e, &read).unwrap();
+                    assert_eq!(delivered_payloads(&got), expected, "{subject}, {mode}");
+                    // Only a client that knows filters is told what it has not got.
+                    let is_told = decode_all(&got)
+                        .iter()
+                        .any(|(kind, _)| *kind == FrameType::GapMarker);
+                    assert_eq!(is_told, knows_filters, "{subject}, {mode}");
+                }
+            }
+        }
+
+        /// A consumer need not subscribe to read the default stream, and it is there again when it leaves what it has
+        /// subscribed to. All consumers without a named group share one there. For a tenant, this is no different.
+        #[test]
+        fn the_default_stream_needs_no_subscription() {
+            let tier = wire::ConsumeTier::Work;
+            let partition = wire::SubToBody {
+                stream_id: b"parts",
+                group: b"g",
+                partition: Some(1),
+                ephemeral: false,
+            };
+            let partition = body(|out| wire::encode_sub_to(&partition, out).unwrap());
+            for (token, prefix) in [(ACME, "acme"), (OPERATOR, "")] {
+                let histories = [
+                    vec![],
+                    vec![sub("")],
+                    vec![sub_to("", "")],
+                    vec![sub("g"), unsub()],
+                    vec![sub_to("orders", "g"), unsub()],
+                    vec![sub_to("orders", "g"), sub("")],
+                    vec![sub_to("orders", "g"), sub_to("", "")],
+                    vec![sub_to("orders", "g"), connect(token, tier)],
+                    vec![frame(FrameType::SubTo, &partition), unsub()],
+                    vec![frame(FrameType::SubTo, &partition), sub("")],
+                    vec![sub_to("lanes", "g"), unsub()],
+                    vec![sub_to("lanes", "g"), sub("")],
+                ];
+                let e = DirectEngine::new(engine());
+                for (number, history) in histories.into_iter().enumerate() {
+                    let mut s = session(&e, token, tier, number as u64);
+                    if number == 0 {
+                        let stream = |name: &str| match prefix {
+                            "" => name.to_string(),
+                            tenant => format!("{tenant}/{name}"),
+                        };
+                        let mut engine = e.engine_mut();
+                        engine.declare_stream(&stream("orders")).unwrap();
+                        engine
+                            .declare_partitioned_stream(&stream("parts"), 2)
+                            .unwrap();
+                        engine.declare_priority_stream(&stream("lanes"), 2).unwrap();
+                    }
+                    for request in history {
+                        let reply = send(&mut s, &e, &request).unwrap();
+                        assert_ne!(one_response(&reply).0, FrameType::Err, "{number}");
+                    }
+                    let message = format!("message {number}").into_bytes();
+                    let published = send(&mut s, &e, &pub_frame(&message)).unwrap();
+                    assert_eq!(one_response(&published).0, FrameType::PubAck);
+                    let got = flow(&mut s, &e, 10);
+                    assert_eq!(delivered_payloads(&got), [message], "{prefix:?}, {number}");
+                    let (offset, generation) = delivered_tokens(&got)[0];
+                    let status = send(&mut s, &e, &ack(AckOp::Ack, offset, generation)).unwrap();
+                    assert_eq!(one_response(&status), (FrameType::AckStatus, vec![1]));
+                }
+            }
+        }
+
+        /// A connection that has left a subscription confirms nothing with its tokens. In the stream that it is on then,
+        /// others can have the same ones.
+        #[test]
+        fn the_tokens_of_a_subscription_end_with_it() {
+            let tier = wire::ConsumeTier::Work;
+            for token in [ACME, OPERATOR] {
+                for (number, leave) in [unsub(), connect(token, tier), sub("")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (e, _) = broker(tier);
+                    let mut s = session(&e, token, tier, 1);
+                    send(&mut s, &e, &sub_to("orders", "new")).unwrap();
+                    let tokens = delivered_tokens(&flow(&mut s, &e, 1));
+                    send(&mut s, &e, &leave).unwrap();
+                    for (member, subscribe) in [(2, sub("")), (3, sub("new"))] {
+                        let mut other = session(&e, token, tier, member);
+                        send(&mut other, &e, &subscribe).unwrap();
+                        let theirs = delivered_tokens(&flow(&mut other, &e, 1));
+                        assert_eq!(theirs, tokens, "{number}");
+                    }
+                    let (offset, generation) = tokens[0];
+                    let status = send(&mut s, &e, &ack(AckOp::Ack, offset, generation)).unwrap();
+                    let fenced = (FrameType::AckStatus, vec![0]);
+                    assert_eq!(one_response(&status), fenced, "{number}");
+                }
+            }
+        }
+
+        /// A commit moves the group that the consumer is in. On an imported stream, this is not the exporter's group of
+        /// the same name.
+        #[test]
+        fn a_streaming_consumer_commits_its_own_position() {
+            let tier = wire::ConsumeTier::Streaming;
+            for (subscribe, group, stream, moved) in [
+                (sub_to("partner", "g"), "g", "globex/shared", "acme/g"),
+                (sub_to("partner", ""), "", "globex/shared", "acme/"),
+                (sub_to("orders", "g"), "g", "acme/orders", "g"),
+                (sub("g"), "g", "acme", "g"),
+                (sub(""), "", "acme", "acme/"),
+            ] {
+                let (e, _) = broker(tier);
+                let mut s = session(&e, ACME, tier, 1);
+                send(&mut s, &e, &subscribe).unwrap();
+                let reply = send(&mut s, &e, &stream_commit(group, 1)).unwrap();
+                assert_eq!(one_response(&reply).0, FrameType::Ok, "{stream}");
+                let position = e.engine_mut().committed_offset_in_stream(stream, moved);
+                assert_eq!(position.get(), 1, "{stream}");
+            }
+            // Of the tenant's own streams, only the default one has a group without a name.
+            let (e, _) = broker(tier);
+            let mut s = session(&e, ACME, tier, 1);
+            send(&mut s, &e, &sub_to("orders", "g")).unwrap();
+            let reply = send(&mut s, &e, &stream_commit("", 1)).unwrap();
+            assert_eq!(one_response(&reply).0, FrameType::Err);
+        }
+
+        /// The connection counts for its tenant, and what it has registered belongs to that one.
+        #[test]
+        fn a_connection_keeps_its_tenant() {
+            let tier = wire::ConsumeTier::Work;
+            for (first, second) in [
+                (ACME, GLOBEX),
+                (ACME, OPERATOR),
+                (OPERATOR, ACME),
+                (ACME, ACME),
+                (OPERATOR, OPERATOR),
+            ] {
+                let (e, _) = broker(tier);
+                let (audit, log) = capturing_audit();
+                let mut s = Session::with_member_id_and_auth(MemberId::new(1), auth(), None)
+                    .with_audit(audit);
+                send(&mut s, &e, &connect(first, tier)).unwrap();
+                let again = send(&mut s, &e, &connect(second, tier));
+                assert_eq!(again.is_ok(), first == second);
+                let refused = audit_text(&log).matches("outcome=failure").count();
+                assert_eq!(refused, usize::from(first != second));
+                let (Ok(reply) | Err(reply)) = again;
+                let expected = if first == second {
+                    FrameType::Info
+                } else {
+                    FrameType::Err
+                };
+                assert_eq!(one_response(&reply).0, expected);
+            }
+        }
+
+        /// A second `Connect` takes the connection back to its default stream, so it has to leave the group it was in.
+        #[test]
+        fn a_second_connect_leaves_the_group() {
+            let tier = wire::ConsumeTier::Work;
+            for (token, default, stream) in
+                [(ACME, "acme", "acme/orders"), (OPERATOR, "", "orders")]
+            {
+                let (e, _) = broker(tier);
+                let mut s = session(&e, token, tier, 1);
+                for (name, stream) in [("", default), ("orders", stream)] {
+                    send(&mut s, &e, &sub_ephemeral(name, "e")).unwrap();
+                    assert!(e.engine_mut().is_ephemeral_in_stream(stream, "e"));
+                    send(&mut s, &e, &connect(token, tier)).unwrap();
+                    assert!(!e.engine_mut().is_ephemeral_in_stream(stream, "e"));
+                }
+
+                e.engine_mut()
+                    .set_configured_key_shared_groups(["k".to_string()]);
+                send(&mut s, &e, &sub_to("orders", "k")).unwrap();
+                send(&mut s, &e, &connect(token, tier)).unwrap();
+                for key in 0..20u8 {
+                    e.engine_mut()
+                        .produce_in_stream(
+                            stream,
+                            &Append {
+                                timestamp_ms: 0,
+                                flags: RecordFlags::EMPTY,
+                                key: &[key],
+                                headers: b"",
+                                payload: b"keyed",
+                            },
+                        )
+                        .unwrap();
+                }
+                // The messages of all keys come to the only member that is left.
+                let mut other = session(&e, token, tier, 2);
+                send(&mut other, &e, &sub_to("orders", "k")).unwrap();
+                let mut keyed = 0;
+                for _ in 0..10 {
+                    let got = flow(&mut other, &e, 10);
+                    let tokens = delivered_tokens(&got);
+                    if tokens.is_empty() {
+                        break;
+                    }
+                    keyed += delivered_payloads(&got)
+                        .iter()
+                        .filter(|payload| *payload == b"keyed")
+                        .count();
+                    for (offset, generation) in tokens {
+                        send(&mut other, &e, &ack(AckOp::Ack, offset, generation)).unwrap();
+                    }
+                }
+                assert_eq!(keyed, 20, "{stream}");
+            }
+        }
+
+        /// It is on that stream already, and what it has not confirmed yet is still its own.
+        #[test]
+        fn a_second_connect_keeps_a_durable_subscription_of_the_default_stream() {
+            let tier = wire::ConsumeTier::Work;
+            for token in [ACME, OPERATOR] {
+                let (e, _) = broker(tier);
+                let mut s = session(&e, token, tier, 1);
+                send(&mut s, &e, &sub("h")).unwrap();
+                let (offset, generation) = delivered_tokens(&flow(&mut s, &e, 1))[0];
+                send(&mut s, &e, &connect(token, tier)).unwrap();
+                let status = send(&mut s, &e, &ack(AckOp::Ack, offset, generation)).unwrap();
+                assert_eq!(one_response(&status), (FrameType::AckStatus, vec![1]));
+            }
+        }
+
+        /// With `--group-idle-evict-ms`, an unsubscribe gives up the group's position, and retention no longer keeps
+        /// the messages that the group has not read.
+        #[test]
+        fn an_unsubscribe_gives_up_no_group_of_the_root_log() {
+            for (token, first, is_kept) in [
+                (ACME, sub("g"), true),
+                (OPERATOR, sub_to("orders", "g"), true),
+                (OPERATOR, sub("g"), false),
+            ] {
+                let mut config = test_config();
+                config.group_idle_evict_ms = 60_000;
+                let engine = Engine::open(InMemoryFs::new(), ManualClock::new(), config).unwrap();
+                let e = DirectEngine::new(engine);
+                produce(&e, b"read");
+                produce_named(&e, "orders", b"read");
+                let mut engine = e.engine_mut();
+                let Poll::Message(message) = engine.poll_in_stream("", "g", 0).unwrap() else {
+                    panic!("no message");
+                };
+                engine.ack_in_stream("", "g", &message.token);
+                let groups = engine.group_count();
+                drop(engine);
+
+                let mut s = session(&e, token, wire::ConsumeTier::Work, 1);
+                send(&mut s, &e, &first).unwrap();
+                send(&mut s, &e, &unsub()).unwrap();
+                let left = e.engine_mut().group_count();
+                assert_eq!(left == groups, is_kept, "{groups}, now {left}");
+            }
+        }
     }
 }

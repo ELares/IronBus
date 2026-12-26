@@ -105,6 +105,77 @@ fn a_user_with_a_new_password_stays_in_the_tenant() {
     broker.stop();
 }
 
+/// Two tenants and an operator use the same names, and each gets only what it has published itself.
+#[test]
+fn tenants_share_a_broker_without_seeing_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let users = ["ops", "acme", "globex"];
+    for user in users {
+        let tenant = match user {
+            "ops" => &["--no-tenant"][..],
+            tenant => &["--tenant", tenant][..],
+        };
+        let scopes = ["--scopes", "publish,subscribe"];
+        set_password(
+            dir,
+            "secret",
+            &[&["--user", user], &scopes, tenant].concat(),
+        );
+    }
+
+    let broker = start(dir);
+    let mut clients = users.map(|user| login(&broker, user, "secret").unwrap());
+    for (user, client) in users.iter().zip(&mut clients) {
+        client.produce(&message(user.as_bytes())).unwrap();
+        client
+            .publish_to("orders", &message(user.as_bytes()))
+            .unwrap();
+    }
+    let check = |clients: &mut [Client; 3], what: &str| {
+        for (user, client) in users.iter().zip(clients) {
+            let messages = client.fetch(9).unwrap().messages;
+            let payloads: Vec<_> = messages.iter().map(|m| m.payload.as_slice()).collect();
+            assert_eq!(payloads, [user.as_bytes()], "{what}");
+            let message = &messages[0];
+            assert!(client.ack(message.offset, message.generation).unwrap());
+        }
+    };
+    check(&mut clients, "before a subscription");
+    for client in &mut clients {
+        client.subscribe_to("orders", "workers").unwrap();
+    }
+    check(&mut clients, "orders");
+    for (user, client) in users.iter().zip(&mut clients) {
+        client.unsubscribe().unwrap();
+        client.produce(&message(user.as_bytes())).unwrap();
+    }
+    check(&mut clients, "after an unsubscribe");
+    // The operator can name the streams of the others.
+    let [ops, ..] = &mut clients;
+    ops.subscribe_to("globex/orders", "audit").unwrap();
+    assert_eq!(ops.fetch(9).unwrap().messages[0].payload, b"globex");
+    drop(clients);
+    broker.stop();
+
+    // The offline commands take the full names.
+    for (stream, records) in [
+        ("acme", 2),
+        ("acme/orders", 1),
+        ("globex", 2),
+        ("globex/orders", 1),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ironbus"))
+            .args(["stream", "info", stream, "--data-dir"])
+            .arg(dir.join("data"))
+            .output()
+            .unwrap();
+        let output = String::from_utf8(output.stdout).unwrap();
+        let expected = format!("stream \"{stream}\" records={records} ");
+        assert!(output.contains(&expected), "{output}");
+    }
+}
+
 /// The example in docs/AUTHENTICATION.md has everything that can be in the file.
 #[test]
 fn the_documented_example_is_valid() {
