@@ -2264,35 +2264,29 @@ struct ParsedServe {
 /// even required.
 #[derive(Clone, Debug, Default)]
 struct TransportSecurityFlags {
-    /// `--tls-cert` PEM path (the server certificate chain), or `None`. RESERVED, NOT YET HONORED
-    /// (#107): the TLS 1.3 handshake is not wired (no allowed crypto provider), so this build REFUSES
-    /// any `--tls-*` value rather than accept a cert that would imply encryption it cannot deliver. Kept
-    /// on the struct so the flag/env surface is stable and the re-enable (when #107 lands) is local.
+    /// `--tls-cert` PEM path (the server certificate chain), or `None`. A build without the `tls` feature
+    /// refuses any `--tls-*` value, because it could not deliver the encryption that such a file promises
+    /// (#107).
     tls_cert: Option<String>,
-    /// `--tls-key` PEM path (the server private key), or `None`. RESERVED, NOT YET HONORED (#107): see
-    /// `tls_cert`; a non-`None` value is a fail-closed startup refusal until the TLS layer lands.
+    /// `--tls-key` PEM path (the server private key), or `None`. It goes together with `tls_cert`.
     tls_key: Option<String>,
-    /// `--tls-client-ca` PEM path (the mTLS client-CA trust anchor), or `None`. RESERVED, NOT YET
-    /// HONORED (#107): mTLS identity-mapping needs the (unwired) TLS layer to supply a verified peer
-    /// certificate, so a non-`None` value is a fail-closed startup refusal until then.
+    /// `--tls-client-ca` PEM path (the mTLS client-CA trust anchor), or `None`. If it is set, every client
+    /// needs a certificate that it accepts.
     tls_client_ca: Option<String>,
     /// `--auth-config` path (the credential-bearing identity table), or `None`.
     auth_config: Option<String>,
     /// `--insecure-plaintext-wire` (#629): the EXPLICIT, loud opt-in that ALLOWS a non-loopback bind
     /// WITHOUT TLS but WITH auth, for the legitimate TLS-terminated-upstream pattern (a mesh / proxy /
     /// VPN encrypts the wire and the broker terminates plaintext+auth behind it). The operator thereby
-    /// accepts that the BROKER wire is plaintext. Required because the native TLS 1.3 handshake is not
-    /// yet implemented (#107), so a `--tls-*` cert cannot encrypt the wire; this flag is the honest way
-    /// to run a non-loopback bind today. It NEVER permits plaintext+anonymous: an auth identity is still
-    /// required, and a loud startup WARNING is always emitted. Inert on loopback.
+    /// accepts that the BROKER wire is plaintext. It NEVER permits anonymous clients: an auth identity is
+    /// still required, and a loud startup WARNING is always emitted. Inert on loopback.
     insecure_plaintext_wire: bool,
     /// `--cluster-secret-file <path>` (#1067): the cluster-wide shared-secret file for interim HMAC peer
-    /// authentication. HONORED — a set value is StrictModes-checked, read, and SHA-256-derived into the
+    /// authentication. A set value is StrictModes-checked, read, and SHA-256-derived into the
     /// peer-wire HMAC key at serve, which HMAC-authenticates BOTH the raft METADATA peer wire (#1067 Inc 2)
-    /// and the co-located cluster DATA-PLANE replication wire (#1067 Inc 3) against outsider forgery. It is
-    /// ENFORCED only once `--cluster-peer-auth` reaches `required`, so at the default/off it does NOT by
-    /// itself satisfy a non-loopback bind — it COMPLEMENTS, not replaces, `--insecure-plaintext-peers`. A
-    /// PATH reference, never inline material. Inert on a single-node broker.
+    /// and the co-located cluster DATA-PLANE replication wire (#1067 Inc 3) against outsider forgery. It
+    /// encrypts neither, so it does NOT by itself satisfy a non-loopback bind: it COMPLEMENTS, not replaces,
+    /// `--insecure-plaintext-peers`. A PATH reference, never inline material. Inert on a single-node broker.
     cluster_secret_file: Option<String>,
     /// `--cluster-peer-auth <off|permissive|signed|required>` (#1067): the peer-auth ROLLOUT rung when a
     /// secret is configured — the ladder for migrating a live cluster (off → permissive → signed →
@@ -2303,9 +2297,9 @@ struct TransportSecurityFlags {
     /// cluster PEER-listener bind — the peer-wire twin of `--insecure-plaintext-wire`. A non-loopback
     /// peer bind is a fail-closed startup refusal unless the operator explicitly accepts the plaintext
     /// peer wire with this flag; a loud startup WARNING is always emitted. It COMPLEMENTS
-    /// `--cluster-secret-file` (which HMAC-authenticates both peer wires only once `--cluster-peer-auth`
-    /// reaches `required`): the opt-in acknowledges a bind that may still be plaintext (pre-`required` or
-    /// off). Inert for a single-node broker and for a loopback bind.
+    /// `--cluster-secret-file`, with which the nodes sign what they send, but do not encrypt it. The port for
+    /// links between clusters needs it too, see [`link_bind_decision`]. On loopback, neither needs it unless
+    /// clients need a login.
     insecure_plaintext_peers: bool,
     /// `--max-preauth-connections`: the half-open (pre-auth) connection cap (default 128).
     max_preauth_connections: usize,
@@ -2316,12 +2310,10 @@ struct TransportSecurityFlags {
 }
 
 impl TransportSecurityFlags {
-    /// The name of any `--tls-*` flag that was set (#107), or `None` if no TLS material is configured.
-    /// Any non-`None` value is a fail-closed startup REFUSAL: the TLS 1.3 handshake is not yet wired
-    /// (no allowed crypto provider), so a `--tls-*` cert can NEVER encrypt the wire, and accepting it
-    /// would imply encryption this build cannot deliver. Catches both the CLI flag and the
-    /// `IRONBUS_TLS_*` env var (the resolved value is checked), so neither path can create a false
-    /// impression of encryption. Re-enabled (to actually wire rustls) when the TLS layer lands.
+    /// The name of a `--tls-*` flag that was set although this build has no TLS (#107), or `None`. It is a
+    /// fail-closed startup REFUSAL, because the file would promise an encryption that this build cannot
+    /// deliver. This catches the CLI flag as well as the `IRONBUS_TLS_*` env var, because it looks at the
+    /// resolved value.
     // Only the bind-decision path (`wire_bind_decision`, `cmd_serve`) consumes this; both are
     // `#[cfg(any(unix, test))]` / `#[cfg(unix)]` (serve is unix-only via StdFs), so gate the method
     // to match — otherwise it is dead_code on a Windows non-test binary build (-D warnings).
@@ -2351,15 +2343,19 @@ impl TransportSecurityFlags {
         None
     }
 
-    /// Whether at least one auth identity is configured (#631): an identity-table file. (An mTLS
-    /// client-CA would also be an auth identity, but `--tls-client-ca` is a reserved/not-yet-honored
-    /// TLS flag — see [`reserved_tls_flag`] — so it cannot reach here; it is refused at startup before
-    /// any bind decision.) This is the "an auth identity is configured" half of the precondition.
-    // Consumed only by the bind-decision path (`wire_bind_decision`, `cmd_serve`), both unix/test-
-    // gated — so gate the method to match, else it is dead_code on a Windows non-test build.
+    /// Whether clients have to say who they are (#631): with a login from `--auth-config`, or with a
+    /// certificate that `--tls-client-ca` accepts.
     #[cfg(any(unix, test))]
     fn has_auth_identity(&self) -> bool {
-        self.auth_config.is_some()
+        self.auth_config.is_some() || self.tls_client_ca.is_some()
+    }
+
+    /// Whether the nodes of a cluster refuse everything that is not signed with the cluster secret (#1067).
+    #[cfg(any(unix, test))]
+    fn peers_need_the_secret(&self) -> bool {
+        let mode = self.cluster_peer_auth.as_deref();
+        self.cluster_secret_file.is_some()
+            && mode.map_or(true, |mode| mode.eq_ignore_ascii_case("required"))
     }
 }
 
@@ -2423,6 +2419,7 @@ fn run_serve(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
             parsed.cluster.as_ref(),
             &parsed.geo,
             &parsed.leaf,
+            &parsed.federation,
             parsed.leaf_hub_serve.as_deref(),
             &parsed.transport,
             None,
@@ -2490,6 +2487,7 @@ fn run_config(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
                 parsed.cluster.as_ref(),
                 &parsed.geo,
                 &parsed.leaf,
+                &parsed.federation,
                 parsed.leaf_hub_serve.as_deref(),
                 &parsed.transport,
                 None,
@@ -2841,9 +2839,8 @@ struct ServeFlags {
     /// The EXPLICIT, loud opt-in for a plaintext non-loopback wire (#629): the `--insecure-plaintext-wire`
     /// bare flag. ALLOWS a non-loopback bind WITHOUT TLS but WITH auth, for the legitimate
     /// TLS-terminated-upstream pattern (a mesh / proxy / VPN encrypts the wire; the broker terminates
-    /// plaintext+auth behind it). Required because the native TLS 1.3 handshake is not yet implemented
-    /// (#107). It NEVER allows plaintext+anonymous (an auth identity is still required) and always emits
-    /// a loud startup warning. Inert on loopback. A bare boolean flag.
+    /// plaintext+auth behind it). It NEVER allows anonymous clients (an auth identity is still required)
+    /// and always emits a loud startup warning. Inert on loopback. A bare boolean flag.
     insecure_plaintext_wire: bool,
     /// `--cluster-secret-file <path>` / `IRONBUS_CLUSTER_SECRET_FILE` (#1067): the cluster-wide
     /// shared-secret file for interim HMAC peer authentication. HONORED — loaded + StrictModes-checked at
@@ -3222,17 +3219,12 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
                 f.otlp_endpoint = Some(take_value("--otlp-endpoint", args, &mut i)?);
             }
             // Transport-security material + auth + pre-auth DoS knobs (#629/#631/#633, V2-M7).
-            // The `--tls-*` flags are RESERVED, NOT YET HONORED (#107): the TLS 1.3 handshake is not
-            // wired (no allowed crypto provider), so accepting a cert would imply encryption this build
-            // cannot deliver. We REFUSE at parse time with a typed usage error (the value is still
-            // consumed so the message names the flag, not a stray positional). The same refusal is
-            // enforced again on the RESOLVED value in `cmd_serve` to also catch the `IRONBUS_TLS_*` env
-            // path, so no source — flag or env — can create a false impression of encryption.
-            // `--tls-cert` / `--tls-key`: HONORED behind `--features tls` (ADR-0004, #766) — the value
+            // `--tls-cert` / `--tls-key`: HONORED behind `--features tls` (ADR-0004, #766), where the value
             // is stored and loaded into a rustls `ServerConfig` at serve. On a NON-tls build they stay
             // RESERVED (#107): a cert can never encrypt without the TLS stack, so accepting one would
-            // imply encryption this build cannot deliver — a fail-closed parse refusal. `--tls-client-ca`
-            // (mTLS) is reserved on EVERY build until the mTLS increment (#766) verifies client certs.
+            // imply encryption this build cannot deliver. That is a typed usage error at parse time (the
+            // value is still consumed so the message names the flag, not a stray positional). `cmd_serve`
+            // refuses the RESOLVED value again, which also catches the `IRONBUS_TLS_*` env path.
             "--tls-cert" => {
                 let value = take_value("--tls-cert", args, &mut i)?;
                 #[cfg(feature = "tls")]
@@ -5098,6 +5090,7 @@ fn finish_serve(
         cluster,
         geo,
         leaf,
+        federation,
         leaf_hub_serve,
         transport,
         Some(&audit),
@@ -5150,6 +5143,7 @@ fn validate_serve_invocation(
     cluster: Option<&ClusterConfig>,
     geo: &GeoConfig,
     leaf: &LeafConfig,
+    federation: &FederationConfig,
     leaf_hub_serve: Option<&str>,
     transport: &TransportSecurityFlags,
     // The audit emitter (#635) for the SERVE path, so a fail-closed secret-file refusal at this
@@ -5243,11 +5237,10 @@ fn validate_serve_invocation(
             let _ = health_bind_decision(haddr, config.health_allow_public)?;
         }
         let _ = wire_bind_decision(addr, transport)?;
-        // The peer-wire fail-closed invariant (#1067), the cluster twin of the wire guard: a
-        // non-loopback peer/raft listener bind is refused pre-listen unless --insecure-plaintext-peers,
-        // and --cluster-secret-file is reserved. Inert for a single-node broker (cluster == None). Run
-        // here too so `config validate` / `--check-only` catches a bad cluster bind with no side effect.
+        // The same for the ports between the nodes of a cluster (#1067) and for the one for links between
+        // clusters.
         let _ = peer_bind_decision(cluster, transport)?;
+        let _ = link_bind_decision(addr, federation, leaf_hub_serve, transport)?;
         // Run the secret checks WITH the serve path's audit emitter (so a fail-closed refusal is
         // audited here, the validator stage), or `None` for `config validate` / `--check-only` (a
         // pure check, no emission).
@@ -5272,6 +5265,7 @@ fn validate_serve_invocation(
         let _ = (
             addr,
             health_addr,
+            federation.is_empty(),
             transport.tls_cert.is_some(),
             audit.is_some(),
         );
@@ -6160,8 +6154,8 @@ fn resolve_and_classify_health_bind(haddr: &str) -> Result<(Vec<SocketAddr>, boo
 }
 
 /// The fatal usage error for a non-loopback `--health-addr` bind without the `--health-allow-public`
-/// acknowledgement (#95): the health surface is UNAUTHENTICATED and UNENCRYPTED (TLS #107 and auth
-/// #106 are specified but not wired), so per the #107 bind invariant the broker refuses to start and
+/// acknowledgement (#95): the health surface is UNAUTHENTICATED and UNENCRYPTED, whatever the clients of the
+/// broker need, so per the #107 bind invariant the broker refuses to start and
 /// names the address, says which protections are missing, and points at the safe options. Fail-closed
 /// (exit 1, before any listener opens): there is no window where an unprotected non-loopback health
 /// socket accepts a connection.
@@ -6169,8 +6163,8 @@ fn resolve_and_classify_health_bind(haddr: &str) -> Result<(Vec<SocketAddr>, boo
 fn health_non_loopback_refusal(haddr: &str) -> CliError {
     CliError::Usage(format!(
         "refusing to bind non-loopback health address `{haddr}`: the health surface (/metrics, \
-         /healthz, /readyz, /admin) is UNAUTHENTICATED and UNENCRYPTED (TLS #107 and an auth \
-         identity #106 are not yet implemented), so exposing it off loopback would leak topology \
+         /healthz, /readyz, /admin) is UNAUTHENTICATED and UNENCRYPTED, also if clients of the broker \
+         need a login, so exposing it off loopback would leak topology \
          and offsets and invite a scrape-amplification DoS. Bind a loopback address (the default is \
          a 127.0.0.1 health port) and scrape it over a localhost tunnel, OR pass \
          --health-allow-public to acknowledge that the metrics endpoint is unauthenticated and bind \
@@ -6222,25 +6216,16 @@ fn health_bind_decision(haddr: &str, allow_public: bool) -> Result<HealthBindDec
     })
 }
 
-/// The outcome of THE FAIL-CLOSED WIRE-BIND INVARIANT (#629, V2-M7, `docs/TRANSPORT.md` section 2): the
-/// load-bearing safety property that a non-loopback `--addr` cannot serve plaintext-and-anonymous
-/// traffic, nor plaintext that a config claimed was encrypted, by construction. By the time this exists
-/// the bind has ALREADY passed the precondition (any other case is a fail-closed refusal upstream).
-///
-/// Because the native TLS 1.3 handshake is NOT yet implemented (#107) and `--tls-*` is therefore
-/// refused (it cannot encrypt), the ONLY way a non-loopback bind exists today is the explicit
-/// `--insecure-plaintext-wire` opt-in WITH an auth identity — an honestly plaintext wire (TLS
-/// terminated upstream). So a non-loopback decision here is ALWAYS a plaintext opt-in, surfaced for
-/// audit and for the loud startup warning. A loopback bind needs nothing (zero-config dev).
+/// What [`wire_bind_decision`] allows (#629, `docs/TRANSPORT.md` section 2).
 #[cfg(any(unix, test))]
 #[derive(Debug)]
 struct WireBindDecision {
-    /// The audited plaintext-opt-in posture for a NON-LOOPBACK bind (#629): `Some` only when the
-    /// operator passed `--insecure-plaintext-wire` (with auth), recording that the wire is plaintext
-    /// and TLS is terminated upstream. `None` for a loopback (zero-config dev) bind. There is no longer
-    /// a "TLS-encrypted non-loopback" case in this build: until #107, `--tls-*` is refused, so a
-    /// non-loopback bind is either this explicit plaintext opt-in or a fail-closed refusal.
+    /// Set if other hosts can reach the port and the broker does not encrypt it, which takes
+    /// `--insecure-plaintext-wire`. The start warns about it.
     transport_plaintext_optin: Option<TransportPlaintextOptin>,
+    /// Whether other hosts can reach the port. Then there are limits for clients that have not logged in
+    /// yet (#633).
+    is_public: bool,
 }
 
 /// The auditable shape of an accepted `--insecure-plaintext-wire` non-loopback bind (#629): the
@@ -6281,87 +6266,46 @@ fn resolve_and_classify_wire_bind(addr: &str) -> Result<bool, CliError> {
     Ok(resolved.iter().all(|a| a.ip().is_loopback()))
 }
 
-/// THE FAIL-CLOSED WIRE-BIND INVARIANT (#629, V2-M7) — the HONEST non-loopback posture: no config may
-/// imply encryption that is not delivered, and no non-loopback wire is ever silently plaintext.
+/// THE FAIL-CLOSED WIRE-BIND INVARIANT (#629, V2-M7): decides whether the port for clients may be opened
+/// like this. It runs before anything is opened.
 ///
-/// Because the native TLS 1.3 handshake is NOT yet implemented (#107, no allowed crypto provider), this
-/// build cannot encrypt the wire. So the non-loopback matrix is:
+/// - **loopback**: always, only programs on this host can reach it.
+/// - **other addresses**: only if clients have to say who they are
+///   ([`TransportSecurityFlags::has_auth_identity`]), and if the broker encrypts the connections
+///   (`--tls-cert` and `--tls-key`) or `--insecure-plaintext-wire` says that something in front of it does.
 ///
-/// - **any `--tls-*` set** (cert/key/client-ca, by flag OR env) -> REFUSED: a cert cannot encrypt
-///   today, so accepting it would falsely imply encryption. (Refused on ANY bind, even loopback, so a
-///   cert never creates a false impression of safety; the loopback zero-config path itself is unchanged
-///   because zero-config passes no `--tls-*`.)
-/// - **non-loopback, no opt-in** -> REFUSED: bind a loopback address and terminate TLS upstream, or
-///   pass `--insecure-plaintext-wire`, or wait for native TLS (#107). NO silent plaintext.
-/// - **non-loopback, `--insecure-plaintext-wire`, WITH auth** -> ALLOWED as an explicit plaintext
-///   opt-in (TLS terminated upstream); a loud startup WARNING is emitted by `cmd_serve`.
-/// - **non-loopback, `--insecure-plaintext-wire`, NO auth** -> REFUSED: never plaintext+anonymous off
-///   loopback. The opt-in accepts a plaintext WIRE, not anonymous access.
-/// - **loopback** -> ALLOWED with zero config (no TLS, no auth, no opt-in): the trust boundary is the
-///   host itself; byte-for-byte the historical dev path.
-///
-/// The check is on the RESOLVED address and runs PRE-LISTEN, so there is no window where an unprotected
-/// non-loopback socket accepts a connection. When native TLS lands (#107), the `--tls-*` path is
-/// re-enabled to actually encrypt and rejoin this decision.
+/// Files for TLS are refused, also on loopback, if they are not complete or if the build has no TLS: they
+/// would promise an encryption that is not there.
 ///
 /// # Errors
-/// [`CliError::Usage`] if any `--tls-*` material is set (reserved/not-yet-honored), if `--addr` does
-/// not resolve, or if it is non-loopback and the explicit opt-in and/or an auth identity is missing.
+/// [`CliError::Usage`] if the port may not be opened like this, or if `--addr` does not resolve.
 #[cfg(any(unix, test))]
 fn wire_bind_decision(
     addr: &str,
     transport: &TransportSecurityFlags,
 ) -> Result<WireBindDecision, CliError> {
-    // FIRST and on ANY bind: refuse any RESERVED `--tls-*` value (flag or env). What is reserved is
-    // build-dependent (see `reserved_tls_flag`): on a non-`tls` build, `--tls-cert`/`--tls-key` too
-    // (no TLS stack, so a cert cannot encrypt and must not imply it); on every build, `--tls-client-ca`
-    // (mTLS is a later increment). Loopback zero-config is unaffected (it passes no `--tls-*`).
     if let Some(flag) = transport.reserved_tls_flag() {
         return Err(reserved_tls_flag_refusal(flag));
     }
-    // Native TLS (ADR-0004, #766): behind `--features tls`, a `--tls-cert` + `--tls-key` pair means
-    // the wire is ENCRYPTED (TLS 1.3), so a non-loopback bind is safe with NO `--insecure-plaintext-wire`
-    // opt-in — the transport itself provides confidentiality. `--tls-client-ca` additionally requires a
-    // verified client cert (mTLS). The server cert+key pair is REQUIRED for any of the three; a lone
-    // half, or a client-CA without the pair, is incomplete TLS material and is refused fail-closed. The
-    // address is still resolved (the listener binds it later). On a non-tls build all three are always
-    // `None` (reserved above), so this branch is inert and the plaintext matrix below is unchanged.
-    #[cfg(feature = "tls")]
-    if transport.tls_cert.is_some()
+    let is_encrypted = transport.tls_cert.is_some() && transport.tls_key.is_some();
+    let has_tls_files = transport.tls_cert.is_some()
         || transport.tls_key.is_some()
-        || transport.tls_client_ca.is_some()
-    {
-        if transport.tls_cert.is_none() || transport.tls_key.is_none() {
-            return Err(tls_incomplete_material_refusal());
-        }
-        let _ = resolve_and_classify_wire_bind(addr)?;
-        return Ok(WireBindDecision {
-            transport_plaintext_optin: None,
-        });
+        || transport.tls_client_ca.is_some();
+    if has_tls_files && !is_encrypted {
+        return Err(tls_incomplete_material_refusal());
     }
-    let loopback = resolve_and_classify_wire_bind(addr)?;
-    if loopback {
-        // Loopback MAY run without TLS/auth/opt-in, silently: the trust boundary is the host itself, and
-        // the same-host CLI/tooling must work with zero configuration (byte-for-byte unchanged).
-        return Ok(WireBindDecision {
-            transport_plaintext_optin: None,
-        });
+    let is_public = !resolve_and_classify_wire_bind(addr)?;
+    if is_public && !is_encrypted && !transport.insecure_plaintext_wire {
+        return Err(wire_not_encrypted_refusal(addr));
     }
-    // Non-loopback with NO TLS material configured (or a non-`tls` build): the ONLY honest way to bind
-    // here is the explicit plaintext opt-in WITH auth; anything else is a fail-closed refusal
-    // (pre-listen). A `--features tls` build with --tls-cert/--tls-key already returned above (encrypted).
-    if !transport.insecure_plaintext_wire {
-        return Err(wire_non_loopback_refusal(addr));
-    }
-    if !transport.has_auth_identity() {
-        // Plaintext opt-in is NOT a license for anonymous access: an auth identity is still required, so
-        // a non-loopback plaintext bind is never plaintext+anonymous.
-        return Err(wire_plaintext_optin_without_auth_refusal(addr));
+    if is_public && !transport.has_auth_identity() {
+        return Err(wire_without_login_refusal(addr));
     }
     Ok(WireBindDecision {
-        transport_plaintext_optin: Some(TransportPlaintextOptin {
+        transport_plaintext_optin: (is_public && !is_encrypted).then(|| TransportPlaintextOptin {
             addr: addr.to_string(),
         }),
+        is_public,
     })
 }
 
@@ -6395,28 +6339,26 @@ struct PeerPlaintextOptin {
 ///
 /// - **no cluster** (single-node) -> ALLOWED, no-op: no peer listener is ever bound.
 /// - **loopback peer bind** (`127.0.0.0/8` / `::1`) -> ALLOWED silently: the trust boundary is the host
-///   (dev / CI / a single-host or loopback-harness cluster), byte-for-byte today's behavior.
+///   (dev / CI / a single-host or loopback-harness cluster). But if clients need a login, not even every
+///   program on this host is trusted. Then the ports need the cluster secret or the opt-in, too, because
+///   whoever reaches them can read all messages.
 /// - **non-loopback, no opt-in** -> REFUSED: bind it on loopback, or pass `--insecure-plaintext-peers`.
 /// - **non-loopback, `--insecure-plaintext-peers`** -> ALLOWED as an explicit opt-in; a loud startup
 ///   WARNING is emitted by `cmd_serve`.
 ///
-/// IMPORTANT: `--cluster-secret-file` does NOT affect this bind decision and does NOT by itself satisfy a
-/// non-loopback bind. It HMAC-authenticates BOTH the raft METADATA peer wire (#1067 Increment 2) and the
-/// co-located DATA-PLANE replication wire (ISR / fetch, on the same IP at `dataplane_addr`; #1067
-/// Increment 3), but only once `--cluster-peer-auth` reaches `required`; at the default/off the wires
-/// still accept plaintext, so the operator must still explicitly accept that with
-/// `--insecure-plaintext-peers`. The secret and the opt-in are COMPLEMENTARY: the secret hardens the peer
-/// wires against outsider forgery, the opt-in acknowledges a bind that may still be plaintext (pre-`required`
-/// or off). Per-node identity + confidentiality remain mTLS #766.
+/// IMPORTANT: `--cluster-secret-file` does NOT by itself satisfy a non-loopback bind. It HMAC-authenticates
+/// BOTH the raft METADATA peer wire (#1067 Increment 2) and the co-located DATA-PLANE replication wire (ISR /
+/// fetch, on the same IP at `dataplane_addr`; #1067 Increment 3), but it encrypts neither. The secret and the
+/// opt-in are COMPLEMENTARY: the secret hardens the peer wires against outsider forgery, the opt-in
+/// acknowledges that others on the way can read them. Per-node identity + confidentiality remain mTLS #766.
 ///
 /// The peer address is already a resolved `SocketAddr` (from `--cluster-peer` parsing), so no
 /// re-resolution is needed; `is_loopback()` is correctly `false` for the `0.0.0.0` / `::` wildcards. This
 /// is a CLI-boundary policy: `ClusterRuntime::start` does not itself enforce it. The cross-cluster serve
-/// / leaf-hub / federation listeners (#738/#766) are a DISTINCT wire not covered here.
+/// / leaf-hub / federation listeners (#738/#766) are a DISTINCT wire, see [`link_bind_decision`].
 ///
 /// # Errors
-/// [`CliError::Usage`] if `--cluster-secret-file` is set (reserved/not-yet-honored), or if the peer bind
-/// is non-loopback and `--insecure-plaintext-peers` was not passed.
+/// [`CliError::Usage`] if the ports need the explicit `--insecure-plaintext-peers` opt-in and do not have it.
 #[cfg(any(unix, test))]
 fn peer_bind_decision(
     cluster: Option<&ClusterConfig>,
@@ -6436,28 +6378,58 @@ fn peer_bind_decision(
             plaintext_optin: None,
         });
     };
-    if self_addr.ip().is_loopback() {
+    let is_loopback = self_addr.ip().is_loopback();
+    if is_loopback && (!transport.has_auth_identity() || transport.peers_need_the_secret()) {
         // A loopback peer bind (dev / CI / single-host / loopback harness) runs with zero config: the
         // trust boundary is the host itself.
         return Ok(PeerBindDecision {
             plaintext_optin: None,
         });
     }
-    // A non-loopback peer bind requires the explicit `--insecure-plaintext-peers` opt-in. NOTE: a
-    // `--cluster-secret-file` HMAC-authenticates BOTH the raft METADATA peer wire (#1067 Increment 2) and
-    // the co-located DATA-PLANE replication wire (ISR / fetch; #1067 Increment 3), but only once
-    // `--cluster-peer-auth` reaches `required`; at the default/off a secret alone does NOT make a
-    // non-loopback bind safe and does NOT satisfy this guard — the operator must still explicitly accept a
-    // possibly-plaintext peer wire. The secret and the opt-in are therefore COMPLEMENTARY, not mutually
-    // exclusive.
+    // A non-loopback peer bind requires the explicit `--insecure-plaintext-peers` opt-in, also with a
+    // `--cluster-secret-file`, because that does not encrypt anything.
     if !transport.insecure_plaintext_peers {
-        return Err(peer_non_loopback_refusal(self_addr));
+        return Err(if is_loopback {
+            peer_without_login_refusal(self_addr)
+        } else {
+            peer_non_loopback_refusal(self_addr)
+        });
     }
     Ok(PeerBindDecision {
         plaintext_optin: Some(PeerPlaintextOptin {
             addr: self_addr.to_string(),
         }),
     })
+}
+
+/// Decides whether the port for links between clusters may be opened. It has no login and no encryption:
+/// whoever reaches it can read the default stream (`--federate`) or write to the leaf hub
+/// (`--leaf-hub-serve`). So if other hosts can reach it, or if clients need a login that it would be a way
+/// around, it takes `--insecure-plaintext-peers` to open it all the same.
+///
+/// Returns the address if the start has to warn about it.
+///
+/// # Errors
+/// [`CliError::Usage`] if the port needs the flag and does not have it, or if it has no address of its own
+/// (see [`cross_cluster_serve_addr`]).
+#[cfg(unix)]
+fn link_bind_decision(
+    addr: &str,
+    federation: &FederationConfig,
+    leaf_hub_serve: Option<&str>,
+    transport: &TransportSecurityFlags,
+) -> Result<Option<SocketAddr>, CliError> {
+    if federation.served_streams().is_empty() && leaf_hub_serve.is_none() {
+        return Ok(None);
+    }
+    let link_addr = cross_cluster_serve_addr(addr)?;
+    if link_addr.ip().is_loopback() && !transport.has_auth_identity() {
+        return Ok(None);
+    }
+    if !transport.insecure_plaintext_peers {
+        return Err(link_refusal(link_addr));
+    }
+    Ok(Some(link_addr))
 }
 
 /// The fail-closed `StrictModes` secret-file permission check (#635, V2-M7, `docs/SECRETS.md` "The
@@ -6592,8 +6564,8 @@ fn unsafe_geteuid() -> u32 {
     }
 }
 
-/// Builds the pre-auth `DoS` configuration (#633) from the resolved serve flags. Called ONLY for a
-/// non-loopback bind (the caller gates it; loopback is inert, byte-for-byte unchanged). Maps the three
+/// Builds the pre-auth `DoS` configuration (#633) from the resolved serve flags. Called ONLY if other
+/// hosts can reach the port ([`WireBindDecision::is_public`]); there are no limits on loopback. Maps the three
 /// operator knobs (`--preauth-rate-per-ip`, `--max-preauth-connections`, `--auth-failure-lockout`) to
 /// the [`PreAuthConfig`], deriving the burst from the rate and using the default lockout window /
 /// cooldown (no separate flags for those in v1; the threshold is the operator-facing knob).
@@ -6961,7 +6933,7 @@ fn resolve_encryption(
 /// required to terminate TLS — a lone half, or a `--tls-client-ca` (mTLS) without the server cert+key,
 /// cannot serve TLS. The broker refuses to start rather than fall back to a plaintext bind the
 /// operator's `--tls-*` flag implied would be encrypted.
-#[cfg(feature = "tls")]
+#[cfg(any(unix, test))]
 fn tls_incomplete_material_refusal() -> CliError {
     CliError::Usage(
         "incomplete TLS material: server TLS requires BOTH --tls-cert (the certificate chain) AND \
@@ -6974,52 +6946,76 @@ fn tls_incomplete_material_refusal() -> CliError {
     )
 }
 
-/// The fatal usage error for a NON-LOOPBACK `--addr` with no `--insecure-plaintext-wire` opt-in (#629).
-/// Native TLS is not wired (#107), so this build cannot encrypt the wire; rather than serve plaintext
-/// while a `--tls-*` cert implies encryption (the misleading posture this fix removes), a non-loopback
-/// bind is REFUSED until real TLS lands. Names the address and the three honest ways forward.
+/// The refusal of a port for clients that other hosts can reach and that nothing encrypts (#629).
 #[cfg(any(unix, test))]
-fn wire_non_loopback_refusal(addr: &str) -> CliError {
+fn wire_not_encrypted_refusal(addr: &str) -> CliError {
+    let encrypt = if cfg!(feature = "tls") {
+        "Set --tls-cert and --tls-key"
+    } else {
+        "This build has no TLS: use one with the `tls` feature"
+    };
     CliError::Usage(format!(
-        "non-loopback bind `{addr}` refused: the TLS 1.3 handshake is not yet implemented (#107), so \
-         the wire cannot be encrypted; bind a loopback address and terminate TLS upstream \
-         (mesh / proxy / VPN), pass --insecure-plaintext-wire to explicitly accept a plaintext wire \
-         with auth, or wait for native TLS. There is NO --tls-* path today: a cert cannot encrypt this \
-         build's wire, so it is rejected rather than accepted as a false implication of encryption. To \
-         run with zero config, bind a loopback address (the default 127.0.0.1:7777)."
+        "refusing to listen on `{addr}` without encryption: other hosts can reach this address. \
+         {encrypt}, or listen on a loopback address (the default is 127.0.0.1:7777). If something in \
+         front of the broker encrypts the connections (a mesh, a proxy, a VPN), pass \
+         --insecure-plaintext-wire."
     ))
 }
 
-/// The fatal usage error for a NON-loopback cluster peer bind that is neither authenticated nor an
-/// explicit plaintext opt-in (#1067). The raft / data-plane peer wire is plaintext, so a listener
-/// reachable off the host could be fed forged frames unless the wire is HMAC-authenticated. Names the
-/// peer address and the honest ways forward.
+/// The refusal of ports between the nodes of a cluster that other hosts can reach and that nothing encrypts
+/// (#1067).
 #[cfg(any(unix, test))]
 fn peer_non_loopback_refusal(addr: std::net::SocketAddr) -> CliError {
     CliError::Usage(format!(
-        "refusing to start: the cluster peer listener binds a NON-loopback address `{addr}`, but the \
-         peer wire is plaintext (#1067) — anyone who can reach it could forge peer frames. Bind the peer \
-         listener on loopback (a single-host deployment), OR — for a multi-host cluster whose peer wire \
-         is carried over a mesh / private network / VPN — pass --insecure-plaintext-peers to EXPLICITLY \
-         accept a plaintext peer wire (a loud startup warning is emitted). NOTE: --cluster-secret-file \
-         HMAC-hardens BOTH the raft metadata wire (#1067 Inc 2) and the data-plane replication wire \
-         (#1067 Inc 3) against outsider forgery, but only once --cluster-peer-auth reaches `required`; a \
-         secret alone (default/off) does NOT yet make a non-loopback bind safe and does NOT replace \
-         --insecure-plaintext-peers."
+        "refusing to start: the cluster listens for its other nodes on `{addr}`, which other hosts can \
+         reach, and nothing encrypts these connections (#1067). Use a loopback address if all nodes run on \
+         one host. Otherwise let a mesh, a private network or a VPN protect the connections, and pass \
+         --insecure-plaintext-peers to accept them as they are. Set --cluster-secret-file as well: then the \
+         nodes take only what is signed with this secret (unless --cluster-peer-auth says `permissive` or \
+         `signed`), so that nobody else can forge messages between them. It does not encrypt anything, so \
+         it does not replace the flag."
     ))
 }
 
-/// The fatal usage error for `--insecure-plaintext-wire` on a non-loopback `--addr` with NO auth
-/// identity (#629). The opt-in accepts a plaintext WIRE (TLS terminated upstream); it is NOT a license
-/// for anonymous network access. A non-loopback plaintext bind without auth would be plaintext AND
-/// anonymous off loopback — the worst case — so it is refused. Names the address and the fix.
+/// The refusal of a port for clients that other hosts can reach without a login (#629).
 #[cfg(any(unix, test))]
-fn wire_plaintext_optin_without_auth_refusal(addr: &str) -> CliError {
+fn wire_without_login_refusal(addr: &str) -> CliError {
+    let certificates = if cfg!(feature = "tls") {
+        ", or --tls-client-ca to let in only clients with a certificate,"
+    } else {
+        ""
+    };
     CliError::Usage(format!(
-        "--insecure-plaintext-wire on non-loopback `{addr}` requires an auth identity: the opt-in \
-         accepts a PLAINTEXT wire (with TLS terminated upstream), but NEVER anonymous network access. \
-         Set --auth-config <identity-table> so network clients are authenticated. A plaintext AND \
-         anonymous non-loopback bind is refused by construction."
+        "refusing to listen on `{addr}` without a login: other hosts can reach this address, and \
+         encryption does not say who may connect. Set --auth-config <file>{certificates} or listen on a \
+         loopback address (the default is 127.0.0.1:7777)."
+    ))
+}
+
+/// The refusal of ports between the nodes of a cluster that would be a way around the login.
+#[cfg(any(unix, test))]
+fn peer_without_login_refusal(addr: SocketAddr) -> CliError {
+    CliError::Usage(format!(
+        "refusing to start: clients need a login, but the cluster listens for its other nodes on `{addr}` \
+         without one. Any program on this host could read all messages there. Set --cluster-secret-file \
+         (with --cluster-peer-auth required, which is the default), or pass --insecure-plaintext-peers to \
+         accept that."
+    ))
+}
+
+/// The refusal of a port for links between clusters that lets in too many.
+#[cfg(unix)]
+fn link_refusal(addr: SocketAddr) -> CliError {
+    let reason = if addr.ip().is_loopback() {
+        "Clients need a login, and this would be a way around it"
+    } else {
+        "Other hosts can reach this address"
+    };
+    CliError::Usage(format!(
+        "refusing to start: --federate and --leaf-hub-serve open the port `{addr}`, which has no login and \
+         no encryption. Whoever reaches it can read the default stream (--federate) or write to the leaf \
+         hub (--leaf-hub-serve). {reason}. Pass --insecure-plaintext-peers to open it all the same, for \
+         example in a private network."
     ))
 }
 
@@ -7284,22 +7280,14 @@ fn cmd_serve(
         None => None,
     };
 
-    // THE FAIL-CLOSED BIND INVARIANT (#629, V2-M7, docs/TRANSPORT.md section 2) — the load-bearing
-    // safety property, FAIL-CLOSED and BEFORE any side effect (no data dir touched, no lock, no
-    // listener). Because the native TLS 1.3 handshake is not yet implemented (#107), the HONEST
-    // non-loopback posture is: any `--tls-*` material is REFUSED (a cert cannot encrypt this build's
-    // wire, so it must never imply encryption); a non-loopback bind with no opt-in is REFUSED (no
-    // silent plaintext); a non-loopback bind is ALLOWED only via the explicit `--insecure-plaintext-wire`
-    // opt-in AND an auth identity (an honestly plaintext wire, TLS terminated upstream); a plaintext
-    // opt-in without auth is REFUSED (never plaintext+anonymous off loopback). A loopback bind needs
-    // none of this (the zero-config dev path, byte-for-byte unchanged). The validation runs PRE-LISTEN,
-    // so there is no window where an unprotected non-loopback wire socket accepts a connection.
+    // THE FAIL-CLOSED BIND INVARIANT (#629, V2-M7, docs/TRANSPORT.md section 2), BEFORE any side effect
+    // (no data dir touched, no lock, no listener), so there is no window where a port is open that must
+    // not be.
     let wire_bind = wire_bind_decision(addr, transport)?;
-    // The peer-wire fail-closed invariant (#1067), the cluster twin of the wire guard above: a
-    // non-loopback peer/raft listener bind is refused PRE-LISTEN unless --insecure-plaintext-peers, and
-    // --cluster-secret-file is reserved until the interim HMAC lands. Inert for a single-node broker
-    // (cluster == None) and for a loopback peer bind. A permitted plaintext opt-in is warned below.
+    // The same for the ports between the nodes of a cluster (#1067) and for the one for links between
+    // clusters. What `--insecure-plaintext-peers` permits is warned about below.
     let peer_bind = peer_bind_decision(cluster, transport)?;
+    let public_link_addr = link_bind_decision(addr, federation, leaf_hub_serve, transport)?;
     // Load + validate the auth identity table (and StrictModes-check every secret-bearing file) IFF
     // an auth identity is configured. This is the in-memory `AuthConfig` the accept loop pins per
     // connection; `None` is the no-auth (loopback-dev) broker. Done AFTER the bind guard so a
@@ -7320,27 +7308,18 @@ fn cmd_serve(
     // scope) and threaded into `run_broker`'s accept loop alongside `auth`. Audited like the other
     // secret loads. wire_bind_decision above already refused incomplete/reserved --tls-* material.
     let tls_termination = load_tls_termination(transport, Some(&audit))?;
-    // The pre-auth DoS defenses (#633) are ON for a NON-LOOPBACK bind, INERT on loopback (the trust
-    // boundary is the host itself, so the zero-config loopback-dev path stays byte-for-byte unchanged —
-    // no rate limit, no half-open cap, no lockout). `Some(_)` here means a non-loopback bind, exactly
-    // the condition that classifies the bind as exposed.
-    let preauth_cfg = if wire_bind.transport_plaintext_optin.is_some() {
-        Some(build_preauth_config(transport))
-    } else {
-        None
-    };
-    // Surface the resolved transport posture in the startup log (no secret material, only the on/off
-    // shape), so an operator can see what protects the bind. A non-loopback bind is, in this build,
-    // ALWAYS an explicit plaintext opt-in (TLS terminated upstream), so emit the LOUD plaintext WARNING
-    // — never a "requires TLS" claim the build cannot back. The pre-auth DoS knobs (#633) are RESOLVED,
-    // surfaced here, and ENFORCED in the accept loop (the per-IP token bucket + half-open cap + the
-    // failed-auth lockout, all surfaced on `ironbus_connections_rejected_total{reason}`).
+    // The pre-auth DoS defenses (#633) are ON for a NON-LOOPBACK bind, encrypted or not, and INERT on
+    // loopback (the trust boundary is the host itself: no rate limit, no half-open cap, no lockout). The
+    // accept loop enforces them and counts on `ironbus_connections_rejected_total{reason}`.
+    let preauth_cfg = wire_bind.is_public.then(|| build_preauth_config(transport));
+    // An operator who opens a plaintext wire must be able to see that in the startup log (no secret
+    // material, only the on/off shape).
     if let Some(optin) = &wire_bind.transport_plaintext_optin {
         writeln!(
             out,
             "WARNING: --insecure-plaintext-wire: the broker wire on {} is PLAINTEXT; credentials and \
-             data are exposed unless TLS is terminated upstream (mesh / proxy / VPN). Native TLS is \
-             not yet implemented (#107). auth_identity={}, preauth_dos[max_preauth_connections={}, \
+             data are exposed unless TLS is terminated upstream (mesh / proxy / VPN). \
+             auth_identity={}, preauth_dos[max_preauth_connections={}, \
              preauth_rate_per_ip={}/s, auth_failure_lockout={}] (ENFORCED: per-IP rate limit, \
              half-open cap, and failed-auth lockout are active on this non-loopback bind)",
             optin.addr,
@@ -7350,9 +7329,7 @@ fn cmd_serve(
             transport.auth_failure_lockout,
         )?;
     }
-    // The PEER-wire posture (#1067): a non-loopback peer bind is, until the interim HMAC lands, an
-    // explicit plaintext + UNAUTHENTICATED opt-in — emit the loud warning so an operator can never miss
-    // that the cluster peer wire is exposed and forgeable. Inert for single-node / loopback (no optin).
+    // The same for the ports between the nodes of a cluster (#1067).
     if let Some(optin) = &peer_bind.plaintext_optin {
         let metadata_note = if transport.cluster_secret_file.is_some() {
             "Both the raft METADATA wire (#1067 Inc 2) and the cluster DATA-PLANE wire (#1067 Inc 3) are \
@@ -7365,10 +7342,18 @@ fn cmd_serve(
         writeln!(
             out,
             "WARNING: --insecure-plaintext-peers: the cluster DATA-PLANE peer wire on {} is PLAINTEXT (#1067) \
-             — a forged replication / ISR frame could drive committed cluster state or false durability \
-             unless the wire is authenticated. Protect the peer wire out of band (a mesh / private network / \
-             VPN), or bind it on loopback. {}",
+             and whoever reaches it could read all messages or, with a forged replication / ISR frame, drive \
+             committed cluster state or false durability, unless the wire is authenticated. Protect the peer \
+             wire out of band (a mesh / private network / VPN), or bind it on loopback. {}",
             optin.addr, metadata_note,
+        )?;
+    }
+    if let Some(link_addr) = public_link_addr {
+        writeln!(
+            out,
+            "WARNING: --insecure-plaintext-peers: the port for links between clusters on {link_addr} has no \
+             login and no encryption. Whoever reaches it can read the default stream (--federate) or write \
+             to the leaf hub (--leaf-hub-serve). Protect it out of band (a mesh / private network / VPN)."
         )?;
     }
 
@@ -8028,6 +8013,7 @@ fn spawn_cross_cluster_serve_if_configured(
     let serve_config: CrossClusterServeConfig<StdFs, SystemClock> = CrossClusterServeConfig {
         serve_plane,
         hub_receiver,
+        max_connections: config.max_connections,
     };
     let runtime = CrossClusterServeRuntime::start(serve_addr, serve_config).map_err(|e| {
         CliError::Internal(format!(
@@ -9449,8 +9435,8 @@ fn start_health_server<F: Filesystem + Clone + 'static>(
         writeln!(
             out,
             "WARN: --health-allow-public: binding the UNAUTHENTICATED, UNENCRYPTED health surface to \
-             non-loopback {haddr} (/metrics, /healthz, /readyz exposed to the network; TLS #107 and \
-             auth #106 are not yet implemented). Restrict it at the network layer."
+             non-loopback {haddr} (/metrics, /healthz, /readyz exposed to the network, and /admin with \
+             --enable-admin). Restrict it at the network layer."
         )?;
     }
     // Bind the RESOLVED addresses (what the guard classified), not re-resolve the literal string, so
@@ -22045,35 +22031,49 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_non_loopback_bind_without_tls_and_auth_is_refused_before_listen() {
-        // THE must-have (#629/#107): the native TLS 1.3 handshake is NOT yet wired, so a non-loopback
-        // wire bind with NO `--insecure-plaintext-wire` opt-in is REFUSED with a typed usage error,
-        // BEFORE any listener. There is no silent plaintext: refused, not served.
-        let empty = ts(None, None, None, None, false);
-        let e = wire_bind_decision("0.0.0.0:7777", &empty).unwrap_err();
-        assert_eq!(e.exit_code(), EXIT_USAGE);
-        match e {
-            CliError::Usage(m) => {
-                assert!(m.contains("0.0.0.0:7777"), "names the address: {m}");
-                assert!(
-                    m.contains("not yet implemented (#107)"),
-                    "names the missing native TLS: {m}"
-                );
-                assert!(
-                    m.contains("--insecure-plaintext-wire"),
-                    "points at the honest opt-in: {m}"
-                );
-                assert!(
-                    m.contains("NO --tls-* path today"),
-                    "states a cert cannot encrypt this build: {m}"
-                );
-            }
-            other => panic!("expected Usage, got {other:?}"),
+    /// Addresses that other hosts can reach.
+    const PUBLIC: [&str; 3] = ["0.0.0.0:7777", "[::]:7777", "203.0.113.5:7777"];
+
+    /// The text with which a port is refused before it is opened.
+    fn usage_error<T: std::fmt::Debug>(decision: Result<T, CliError>) -> String {
+        match decision {
+            Err(CliError::Usage(text)) => text,
+            other => panic!("not refused: {other:?}"),
         }
-        // Auth but no opt-in: still refused (no plaintext wire without the explicit opt-in).
-        let auth_only = ts(None, None, None, Some("/auth.toml"), false);
-        assert!(wire_bind_decision("203.0.113.5:7777", &auth_only).is_err());
+    }
+
+    #[test]
+    fn a_public_port_needs_encryption_and_a_login() {
+        let login = Some("/auth.toml");
+        for addr in PUBLIC {
+            for login in [None, login] {
+                let transport = ts(None, None, None, login, false);
+                let text = usage_error(wire_bind_decision(addr, &transport));
+                assert!(text.contains(addr), "{text}");
+                assert!(text.contains("without encryption"), "{text}");
+                assert!(text.contains("--insecure-plaintext-wire"), "{text}");
+                // What to do about it depends on the build.
+                assert_eq!(text.contains("--tls-cert"), cfg!(feature = "tls"), "{text}");
+                assert_eq!(text.contains("no TLS"), !cfg!(feature = "tls"), "{text}");
+            }
+
+            // Who accepts a plaintext wire has not accepted yet that everyone comes in.
+            let transport = ts(None, None, None, None, true);
+            let text = usage_error(wire_bind_decision(addr, &transport));
+            assert!(text.contains(addr), "{text}");
+            assert!(text.contains("without a login"), "{text}");
+            assert!(text.contains("--auth-config"), "{text}");
+            assert_eq!(
+                text.contains("--tls-client-ca"),
+                cfg!(feature = "tls"),
+                "{text}"
+            );
+
+            let decision = wire_bind_decision(addr, &ts(None, None, None, login, true)).unwrap();
+            assert!(decision.is_public);
+            let warning = decision.transport_plaintext_optin.unwrap();
+            assert_eq!(warning.addr, addr);
+        }
     }
 
     #[cfg(not(feature = "tls"))]
@@ -22115,38 +22115,49 @@ mod tests {
         assert!(wire_bind_decision("127.0.0.1:7777", &loopback_cert).is_err());
     }
 
-    /// Behind `--features tls`, TLS material is HONORED (ADR-0004, #766): a `--tls-cert` + `--tls-key`
-    /// pair encrypts the wire, so a non-loopback bind is allowed with NO `--insecure-plaintext-wire`
-    /// opt-in and no separate auth identity (the transport is confidential). `--tls-client-ca` adds mTLS
-    /// on top and is likewise allowed WITH the pair. Any incomplete material — a lone half, or a
-    /// client-CA without the pair — is refused fail-closed.
+    /// A certificate encrypts the connections, but it does not say who may connect.
     #[cfg(feature = "tls")]
     #[test]
-    fn tls_material_enables_a_non_loopback_bind_and_incomplete_material_is_refused() {
-        // A complete cert+key pair: a non-loopback bind is allowed WITHOUT the plaintext opt-in.
-        let full = ts(Some("/c.pem"), Some("/k.pem"), None, None, false);
-        let d = wire_bind_decision("0.0.0.0:7777", &full).expect("a TLS bind is allowed");
-        assert!(
-            d.transport_plaintext_optin.is_none(),
-            "a TLS bind is not a plaintext opt-in"
-        );
-        // Loopback TLS is fine too.
-        assert!(wire_bind_decision("127.0.0.1:7777", &full).is_ok());
-        // mTLS: cert + key + client-CA is a valid (encrypted, mutually-authenticated) non-loopback bind.
-        let mtls = ts(Some("/c.pem"), Some("/k.pem"), Some("/ca.pem"), None, false);
-        let d = wire_bind_decision("0.0.0.0:7777", &mtls).expect("an mTLS bind is allowed");
-        assert!(d.transport_plaintext_optin.is_none());
-        // Incomplete material is refused fail-closed: a lone cert, a lone key, or a client-CA with no
-        // server cert+key (mTLS still needs the server to present a cert).
-        for incomplete in [
-            ts(Some("/c.pem"), None, None, None, false),
-            ts(None, Some("/k.pem"), None, None, false),
-            ts(None, None, Some("/ca.pem"), None, false),
+    fn a_public_port_with_a_certificate_needs_a_login_too() {
+        let (cert, key) = (Some("/c.pem"), Some("/k.pem"));
+        let (client_ca, login) = (Some("/ca.pem"), Some("/auth.toml"));
+        for addr in PUBLIC {
+            for accepts_plaintext in [false, true] {
+                let transport = ts(cert, key, None, None, accepts_plaintext);
+                let text = usage_error(wire_bind_decision(addr, &transport));
+                assert!(text.contains("without a login"), "{text}");
+                assert!(text.contains("--auth-config"), "{text}");
+                assert!(text.contains("--tls-client-ca"), "{text}");
+            }
+            // The clients log in, or they show a certificate of their own, or both.
+            for (client_ca, login) in [(None, login), (client_ca, None), (client_ca, login)] {
+                let transport = ts(cert, key, client_ca, login, false);
+                let decision = wire_bind_decision(addr, &transport).unwrap();
+                assert!(decision.is_public, "there are limits before the login");
+                assert!(decision.transport_plaintext_optin.is_none());
+            }
+        }
+        let decision = wire_bind_decision("127.0.0.1:7777", &ts(cert, key, None, None, false));
+        assert!(!decision.unwrap().is_public);
+    }
+
+    /// Only a part of the files would promise an encryption that the broker cannot deliver.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn incomplete_files_for_tls_are_refused() {
+        let (cert, key, client_ca) = (Some("/c.pem"), Some("/k.pem"), Some("/ca.pem"));
+        for (cert, key, client_ca) in [
+            (cert, None, None),
+            (None, key, None),
+            (None, None, client_ca),
+            (cert, None, client_ca),
+            (None, key, client_ca),
         ] {
-            assert!(
-                wire_bind_decision("0.0.0.0:7777", &incomplete).is_err(),
-                "incomplete TLS material must be refused"
-            );
+            let transport = ts(cert, key, client_ca, Some("/auth.toml"), true);
+            for addr in ["127.0.0.1:7777", "0.0.0.0:7777"] {
+                let text = usage_error(wire_bind_decision(addr, &transport));
+                assert!(text.contains("incomplete TLS material"), "{text}");
+            }
         }
     }
 
@@ -22252,49 +22263,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
     }
 
     #[test]
-    fn a_non_loopback_plaintext_optin_with_auth_is_permitted_and_warns() {
-        // The ONLY honest non-loopback bind today (#629): `--insecure-plaintext-wire` WITH an auth
-        // identity — an explicit plaintext wire (TLS terminated upstream). The decision carries the
-        // audited opt-in so `cmd_serve` emits the loud startup WARNING.
-        let optin = ts(None, None, None, Some("/auth.toml"), true);
-        let d = wire_bind_decision("0.0.0.0:7777", &optin).unwrap();
-        let recorded = d
-            .transport_plaintext_optin
-            .expect("a non-loopback plaintext opt-in is recorded for the loud warning");
-        assert_eq!(
-            recorded.addr, "0.0.0.0:7777",
-            "the audited opt-in carries the bind address"
-        );
-        // Another non-loopback address resolves and is permitted the same way.
-        let d = wire_bind_decision("198.51.100.9:7777", &optin).unwrap();
-        assert!(
-            d.transport_plaintext_optin.is_some(),
-            "every non-loopback bind is an explicit, audited plaintext opt-in"
-        );
-    }
-
-    #[test]
-    fn a_non_loopback_plaintext_optin_without_auth_is_refused() {
-        // The opt-in accepts a plaintext WIRE, never anonymous access: `--insecure-plaintext-wire` on a
-        // non-loopback bind with NO auth identity is REFUSED. Plaintext AND anonymous off loopback is
-        // the worst case, refused by construction.
-        let optin_no_auth = ts(None, None, None, None, true);
-        let e = wire_bind_decision("0.0.0.0:7777", &optin_no_auth).unwrap_err();
-        assert_eq!(e.exit_code(), EXIT_USAGE);
-        match e {
-            CliError::Usage(m) => {
-                assert!(m.contains("0.0.0.0:7777"), "names the address: {m}");
-                assert!(
-                    m.contains("requires an auth identity"),
-                    "states auth is still required: {m}"
-                );
-                assert!(m.contains("--auth-config"), "points at the fix: {m}");
-            }
-            other => panic!("expected Usage, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn a_loopback_bind_needs_neither_tls_nor_auth_zero_config_dev() {
         // The loopback (zero-config dev) path: no TLS, no auth, no opt-in, and it is PERMITTED,
         // silently — the dev experience is byte-for-byte unchanged.
@@ -22304,6 +22272,10 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             assert!(
                 d.transport_plaintext_optin.is_none(),
                 "a loopback bind ({addr}) needs no transport security and records no opt-in"
+            );
+            assert!(
+                !d.is_public,
+                "there are no limits before the login ({addr})"
             );
         }
     }
@@ -22399,9 +22371,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
 
     #[test]
     fn peer_bind_a_secret_alone_does_not_satisfy_a_non_loopback_bind() {
-        // #1067 Increment 2 (metadata-only scope): --cluster-secret-file HMAC-hardens ONLY the raft
-        // metadata wire; the data-plane wire is still plaintext, so a secret alone does NOT satisfy a
-        // non-loopback bind — it is still REFUSED without --insecure-plaintext-peers.
+        // The secret signs what the nodes send each other, but it does not encrypt it.
         let cfg = cluster_self_bound("203.0.113.5:9001".parse().unwrap());
         let e = peer_bind_decision(
             Some(&cfg),
@@ -22417,8 +22387,8 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
                     "still requires the opt-in: {m}"
                 );
                 assert!(
-                    m.contains("data-plane"),
-                    "explains the data-plane residual: {m}"
+                    m.contains("does not encrypt anything"),
+                    "says why the secret is not enough: {m}"
                 );
             }
             other => panic!("expected Usage, got {other:?}"),
@@ -22427,9 +22397,8 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
 
     #[test]
     fn peer_bind_a_secret_and_the_optin_together_are_complementary_and_allowed() {
-        // The secret hardens the metadata wire; --insecure-plaintext-peers accepts the still-plaintext
-        // data-plane wire. They are COMPLEMENTARY, not exclusive — a non-loopback bind with both is
-        // allowed and records the plaintext opt-in (for the loud warning).
+        // They are COMPLEMENTARY, not exclusive: a non-loopback bind with both is allowed and records the
+        // plaintext opt-in (for the loud warning).
         let cfg = cluster_self_bound("203.0.113.5:9001".parse().unwrap());
         let d = peer_bind_decision(
             Some(&cfg),
@@ -22444,8 +22413,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
 
     #[test]
     fn peer_bind_a_loopback_bind_with_a_secret_is_still_allowed_silently() {
-        // A loopback bind with a secret configured is allowed silently (the secret hardens the metadata
-        // wire; loopback needs no opt-in).
+        // A loopback bind with a secret configured is allowed silently (loopback needs no opt-in).
         for addr in [
             SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9001)),
             "[::1]:9001".parse().unwrap(),
@@ -22458,6 +22426,153 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             .expect("loopback + secret is fine");
             assert!(d.plaintext_optin.is_none());
         }
+    }
+
+    /// If clients need a login, the ports between the nodes of a cluster must not be a way around it, not even
+    /// for the programs on the same host.
+    #[test]
+    fn a_login_needs_protected_ports_between_the_nodes() {
+        let cluster = cluster_self_bound(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9001)));
+        let decide = |secret: Option<&str>, mode: Option<&str>, accepts_plaintext| {
+            let transport = TransportSecurityFlags {
+                auth_config: Some("/auth.toml".to_string()),
+                cluster_peer_auth: mode.map(str::to_string),
+                // This one is only for the port for clients.
+                insecure_plaintext_wire: true,
+                ..peer_ts(secret, accepts_plaintext)
+            };
+            peer_bind_decision(Some(&cluster), &transport)
+        };
+        let secret = Some("/cluster.secret");
+        for (secret, mode) in [
+            (None, None),
+            (None, Some("off")),
+            // Up to `required`, a node takes what is not signed.
+            (secret, Some("permissive")),
+            (secret, Some("signed")),
+        ] {
+            let text = usage_error(decide(secret, mode, false));
+            assert!(text.contains("127.0.0.1:9001"), "{text}");
+            assert!(text.contains("--cluster-secret-file"), "{text}");
+            assert!(text.contains("--insecure-plaintext-peers"), "{text}");
+            let accepted = decide(secret, mode, true).unwrap();
+            assert!(accepted.plaintext_optin.is_some(), "the start warns");
+        }
+        for mode in [None, Some("required"), Some("Required")] {
+            let decision = decide(secret, mode, false).unwrap();
+            assert!(decision.plaintext_optin.is_none(), "{mode:?}");
+        }
+
+        // A certificate that every client needs is a login, too.
+        let transport = TransportSecurityFlags {
+            tls_client_ca: Some("/ca.pem".to_string()),
+            ..peer_ts(None, false)
+        };
+        let text = usage_error(peer_bind_decision(Some(&cluster), &transport));
+        assert!(text.contains("clients need a login"), "{text}");
+    }
+
+    /// The port for links between clusters has no login. So it must be opened neither where other hosts can reach it
+    /// nor where clients need a login, unless the operator accepts that.
+    #[cfg(unix)]
+    #[test]
+    fn the_port_for_links_needs_consent_where_it_lets_in_too_many() {
+        let federation = |stream: &str| {
+            let peers = ["east=10.0.0.2:7600".to_string()];
+            parse_federation_config(Some("west"), &peers, &[stream.to_string()]).unwrap()
+        };
+        let serves = federation("orders=@west/orders");
+        let copies = federation("orders=@east/orders");
+        let nothing = FederationConfig::default();
+        let decide = |addr, federation, hub, login: Option<&str>, accepts_plaintext| {
+            let transport = TransportSecurityFlags {
+                auth_config: login.map(str::to_string),
+                // This one is only for the port for clients.
+                insecure_plaintext_wire: true,
+                ..peer_ts(None, accepts_plaintext)
+            };
+            link_bind_decision(addr, federation, hub, &transport)
+        };
+        let login = Some("/auth.toml");
+        for (federation, hub) in [
+            (&serves, None),
+            (&nothing, Some("hub")),
+            (&serves, Some("hub")),
+        ] {
+            // Only programs on this host can reach it, and they need no login elsewhere either.
+            for accepts_plaintext in [false, true] {
+                let link = decide("127.0.0.1:7000", federation, hub, None, accepts_plaintext);
+                assert_eq!(link.unwrap(), None);
+            }
+            for (addr, link_addr, login, reason) in [
+                (
+                    "127.0.0.1:7000",
+                    "127.0.0.1:7002",
+                    login,
+                    "Clients need a login",
+                ),
+                ("0.0.0.0:7000", "0.0.0.0:7002", login, "Other hosts"),
+                ("0.0.0.0:7000", "0.0.0.0:7002", None, "Other hosts"),
+            ] {
+                let text = usage_error(decide(addr, federation, hub, login, false));
+                assert!(text.contains(link_addr), "{text}");
+                assert!(text.contains(reason), "{text}");
+                assert!(text.contains("--insecure-plaintext-peers"), "{text}");
+                let accepted = decide(addr, federation, hub, login, true).unwrap();
+                assert_eq!(
+                    accepted,
+                    Some(link_addr.parse().unwrap()),
+                    "the start warns"
+                );
+            }
+            // There must be a second port to open.
+            let text = usage_error(decide("127.0.0.1:0", federation, hub, None, false));
+            assert!(text.contains("fixed broker `--addr`"), "{text}");
+        }
+        // Who only copies from other clusters listens to nobody.
+        for federation in [&copies, &nothing] {
+            let link = decide("0.0.0.0:0", federation, None, login, false);
+            assert_eq!(link.unwrap(), None);
+        }
+    }
+
+    /// The dry runs and the start refuse the same, and nothing is opened or written before.
+    #[cfg(unix)]
+    #[test]
+    fn a_way_around_the_login_is_refused_before_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let common = [
+            "--addr",
+            "127.0.0.1:7000",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--auth-config",
+            "/auth.toml",
+        ];
+        for ways in [
+            &["--leaf-hub-serve", "hub"][..],
+            &[
+                "--gateway-domain",
+                "west",
+                "--federate",
+                "orders=@west/orders",
+            ],
+            &["--cluster-id", "1", "--cluster-peer", "1=127.0.0.1:7900"],
+        ] {
+            let refused = [
+                &["config", "validate"][..],
+                &["serve", "--check-only"],
+                &["serve"],
+            ];
+            for command in refused {
+                let args = argv(&[command, &common[..], ways].concat());
+                let text = usage_error(run(&args, &mut Vec::new()));
+                assert!(text.contains("--insecure-plaintext-peers"), "{text}");
+                assert!(text.contains("lients need a login"), "{text}");
+            }
+        }
+        assert!(!data.exists());
     }
 
     // --- #1067 Increment 2: the peer-wire HMAC key load + --cluster-peer-auth mode parsing. ---
