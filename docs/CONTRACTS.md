@@ -1491,8 +1491,8 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_TXN`                         | a transaction cannot be prepared, committed or rolled back: its id is unknown, too long or used already, it ended the other way, or too many are open | `EngineError::Txn` |
 | `ERR_TXN_CHECK_UNAUTHORIZED`      | the answer to a check of a transaction came from a connection that does not listen for its group | `EngineError::TxnCheckUnauthorized` |
 | `ERR_TENANT_MAX_CONNECTIONS`      | the tenant of the user has as many connections as it may have (#765); the broker closes this one | the login of the session |
-| `ERR_TENANT_MAX_STREAMS`          | a request needs a new stream, but the tenant has as many as it may have (#765). At the login this is the default stream of the tenant, and the broker closes the connection | `QuotaError::MaxStreams` |
-| `ERR_TENANT_MAX_STORAGE_BYTES`    | the tenant may not store more bytes (#765); nothing was stored | `QuotaError::MaxStorageBytes` |
+| `ERR_TENANT_MAX_STREAMS`          | a request needs a new stream, but the tenant has as many as it may have (#765). At the login this is the default stream of the tenant, and the broker closes the connection | `EngineError::TooManyTenantStreams` |
+| `ERR_TENANT_MAX_STORAGE_BYTES`    | the tenant may not store more bytes (#765); nothing was stored | `EngineError::TenantStorageFull` |
 | `ERR_IMPORT_NOT_GRANTED`          | the tenant imports a stream or subject that the other tenant does not export to it, or not for this use (#1163) | the session |
 
 ## Semantics conformance vectors (the executable spec)

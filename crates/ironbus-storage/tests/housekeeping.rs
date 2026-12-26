@@ -34,8 +34,12 @@ fn open(fs: FaultFs<InMemoryFs>) -> (TestLog, Arc<ManualClock>) {
 }
 
 fn append(log: &mut TestLog, key: &[u8], payload: &[u8]) {
+    append_at(log, 0, key, payload);
+}
+
+fn append_at(log: &mut TestLog, timestamp_ms: u64, key: &[u8], payload: &[u8]) {
     let record = Append {
-        timestamp_ms: 0,
+        timestamp_ms,
         flags: RecordFlags::EMPTY,
         key,
         headers: b"",
@@ -563,6 +567,187 @@ fn a_power_loss_after_a_restart_with_leftovers_changes_nothing() {
     });
 }
 
+/// A log with six messages of the same size: two in each of two finished segments, and two in the active one.
+fn six_messages() -> (TestLog, FaultControl, Arc<ManualClock>) {
+    let (fs, control) = FaultFs::new(InMemoryFs::new());
+    let (mut log, clock) = open(fs);
+    for _ in 0..6 {
+        append(&mut log, b"", &[7; 30]);
+    }
+    assert_eq!(log.segment_count(), 3);
+    clock.set_unix_millis(1000);
+    (log, control, clock)
+}
+
+/// Several logs can share a limit, and then all messages can be in active segments when it is reached.
+#[test]
+fn the_active_segment_is_deleted_too_if_nothing_keeps_it() {
+    let none = RetentionBounds::default();
+    let size = |max_bytes| RetentionBounds { max_bytes, ..none };
+    let age = |max_age_ms| RetentionBounds { max_age_ms, ..none };
+    let one = six_messages().0.durable_record_bytes() / 6;
+    for (bounds, protect_below, left) in [
+        (none, 6, 6),
+        (at_most(6), 6, 6),
+        (at_most(5), 6, 4),
+        (at_most(3), 6, 2),
+        (at_most(2), 6, 2),
+        (at_most(1), 6, 0),
+        (at_most(1), 5, 2),
+        (at_most(1), 3, 4),
+        (at_most(1), 0, 6),
+        (size(6 * one), 6, 6),
+        (size(2 * one), 6, 2),
+        (size(2 * one - 1), 6, 0),
+        (age(1000), 6, 6),
+        (age(999), 6, 0),
+        (age(999), 5, 2),
+    ] {
+        let context = format!("{bounds:?} {protect_below}");
+        let (mut log, control, _clock) = six_messages();
+        let active = log.active_segment_id();
+        let done = log.reap_with_active(bounds, protect_below);
+        assert!(done.failed.is_none(), "{context}: {done:?}");
+        assert_eq!(done.reaped.bytes_reaped, (6 - left) * one, "{context}");
+        assert_eq!(log.durable_record_count(), left, "{context}");
+        assert_eq!(log.active_segment_id() != active, left == 0, "{context}");
+        // Once more has nothing to do, also with an active segment that is empty.
+        let changes = control.change_count();
+        let done = log.reap_with_active(bounds, protect_below);
+        assert_eq!(done.reaped.segments_reaped, 0, "{context}");
+        assert_eq!(control.change_count(), changes, "{context}");
+        append(&mut log, b"", b"new");
+        let expected = records(&log);
+        assert_eq!(expected.len() as u64, left + 1, "{context}");
+        assert_settled(log, &expected, &context);
+    }
+}
+
+/// The newest message decides, as with any other segment, also after a restart. The active segment is not even
+/// finished for a message that is too young.
+#[test]
+fn the_active_segment_has_an_age_of_its_own() {
+    for (max_age_ms, left) in [(1000, 6), (999, 2), (500, 2), (499, 0)] {
+        for restarts in [false, true] {
+            let context = format!("{max_age_ms} {restarts}");
+            let (mut log, mut clock) = open(FaultFs::new(InMemoryFs::new()).0);
+            for timestamp_ms in [0, 0, 0, 0, 500, 0] {
+                append_at(&mut log, timestamp_ms, b"", &[7; 30]);
+            }
+            assert_eq!(log.segment_count(), 3);
+            if restarts {
+                (log, clock) = open(log.into_filesystem());
+            }
+            clock.set_unix_millis(1000);
+            let bounds = RetentionBounds {
+                max_age_ms,
+                ..RetentionBounds::default()
+            };
+            let active = log.active_segment_id();
+            let done = log.reap_with_active(bounds, 6);
+            assert!(done.failed.is_none(), "{context}: {done:?}");
+            assert_eq!(log.durable_record_count(), left, "{context}");
+            assert_eq!(log.active_segment_id() != active, left == 0, "{context}");
+        }
+    }
+}
+
+/// A look for something to delete can go through very many logs.
+#[test]
+fn a_log_with_nothing_to_delete_is_left_alone() {
+    let (log, control, _clock) = six_messages();
+    // The first commit after a start syncs the directory.
+    let (mut log, _clock) = open(log.into_filesystem());
+    let changes = control.change_count();
+    for (bounds, protect_below) in [(at_most(6), 6), (at_most(1), 1)] {
+        let done = log.reap_with_active(bounds, protect_below);
+        assert!(done.failed.is_none(), "{done:?}");
+        assert_eq!(control.change_count(), changes);
+    }
+}
+
+/// As with all housekeeping: a failure is not tried again at once, and nothing is forgotten.
+#[test]
+fn a_failure_with_the_active_segment_is_made_up_for_after_a_pause() {
+    let (mut failed, mut frozen) = (0, 0);
+    for ordinal in 1..=MANY {
+        let (mut log, control, clock) = six_messages();
+        let before = records(&log);
+        control.fail_change_on(ordinal);
+        let done = log.reap_with_active(at_most(1), 6);
+        if control.is_failure_pending() {
+            break;
+        }
+        let context = format!("{ordinal}: {:?}", done.failed);
+        if !log.is_writable() {
+            // As always if the end of a segment cannot be written. Nothing is deleted then.
+            frozen += 1;
+            assert_eq!(records(&log), before, "{context}");
+            let (log, _clock) = open(log.into_filesystem());
+            assert_eq!(records(&log), before, "{context}");
+            continue;
+        }
+        if done.failed.is_some() {
+            failed += 1;
+            let changes = control.change_count();
+            clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS - 1);
+            let done = log.reap_with_active(at_most(1), 6);
+            assert!(done.failed.is_none(), "{context}");
+            assert_eq!(control.change_count(), changes, "{context}: no pause");
+            clock.advance_monotonic_nanos(1);
+            let done = log.reap_with_active(at_most(1), 6);
+            assert!(done.failed.is_none(), "{context}, then {done:?}");
+        }
+        assert_eq!(log.durable_record_count(), 0, "{context}");
+        append(&mut log, b"", b"new");
+        // This comes after every commit. It makes up for a sync that has failed.
+        let done = housekeep(&mut log, false);
+        assert!(done.failed.is_none(), "{context}, then {done:?}");
+        let expected = records(&log);
+        assert_eq!(expected.len(), 1, "{context}");
+        assert_settled(log, &expected, &context);
+    }
+    assert!(failed > 3 && frozen > 0, "{failed} {frozen}");
+}
+
+/// Several logs can share a limit, so none of them may have most of it in a segment that is still being written.
+#[test]
+fn segments_can_be_limited_later() {
+    let count = |limit: Option<u64>, config: LogConfig| {
+        let mut log = Log::open(InMemoryFs::new(), ManualClock::new(), config).unwrap();
+        if let Some(limit) = limit {
+            log.limit_segments(limit);
+        }
+        let record = Append {
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: &[7; 456],
+        };
+        for _ in 0..80 {
+            log.append(&record).unwrap();
+            log.sync().unwrap();
+        }
+        (log.segment_count(), log.config().max_segment_bytes)
+    };
+    let large = LogConfig::default();
+    let small = LogConfig::new(5000).unwrap();
+    // A message takes up 500 bytes, and a segment ends with the one that reaches the size.
+    for (limit, config, expected) in [
+        (None, large, (1, large.max_segment_bytes)),
+        (Some(20_000), large, (2, 20_000)),
+        (Some(8_000), large, (5, 8_000)),
+        // Smaller ones would be mostly overhead.
+        (Some(1), large, (9, 4_096)),
+        // This never makes them larger.
+        (Some(20_000), small, (8, 5_000)),
+        (Some(4_096), small, (9, 4_096)),
+    ] {
+        assert_eq!(count(limit, config), expected, "{limit:?}");
+    }
+}
+
 #[test]
 fn a_frozen_log_is_left_alone() {
     let (fs, control) = FaultFs::new(disk());
@@ -570,6 +755,8 @@ fn a_frozen_log_is_left_alone() {
     log.freeze_after_external_failure("flushing", &"injected");
     let changes = control.change_count();
     let done = housekeep(&mut log, true);
+    assert!(done.failed.is_none(), "{done:?}");
+    let done = log.reap_with_active(at_most(1), 15);
     assert!(done.failed.is_none(), "{done:?}");
     assert_eq!(control.change_count(), changes);
 }

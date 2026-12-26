@@ -31,6 +31,24 @@ pub(crate) struct AuthFile {
     pub(crate) warnings: Vec<String>,
 }
 
+impl AuthFile {
+    /// Adds a warning if a tenant has a limit for what it stores. This is for a broker that never deletes a message.
+    pub(crate) fn warn_about_full_tenants(&mut self) {
+        let can_be_full = self.config.tenants().is_some_and(|tenants| {
+            let mut quotas = tenants.quotas().values();
+            quotas.any(|quotas| quotas.max_storage_bytes.is_some())
+        });
+        if can_be_full {
+            self.warnings.push(
+                "a tenant has `max_storage_bytes`, but nothing is ever deleted: once its messages take up so much, \
+                 every new one is refused, even if all others have been read; set --max-retained-bytes, \
+                 --max-age-ms or --max-messages"
+                    .to_string(),
+            );
+        }
+    }
+}
+
 /// One table of the file.
 struct Section<'a> {
     /// What it is called in an error, beginning with the path of the file.
@@ -804,7 +822,7 @@ fn replace_file(path: &Path, text: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use ironbus_proto::message::{pack_password_material, AuthCredential, AuthMechanism};
-    use ironbus_server::tenant::{Access, QuotaError, Resolution};
+    use ironbus_server::tenant::{Access, Resolution};
     use std::os::unix::fs::{symlink, PermissionsExt};
     use tempfile::TempDir;
 
@@ -905,15 +923,15 @@ mod tests {
         let acme = TenantId::parse("acme").unwrap();
         let limits = config.tenants().unwrap();
         let _first = limits.acquire_connection(&acme).unwrap();
-        let second = limits.acquire_connection(&acme);
-        assert_eq!(second.err(), Some(QuotaError::MaxConnections));
-        assert_eq!(limits.reserve_stream(&acme, "acme/a", 2), Ok(()));
-        let third = limits.reserve_stream(&acme, "acme/b", 1);
-        assert_eq!(third, Err(QuotaError::MaxStreams));
-        assert_eq!(limits.reserve_bytes(&acme, 1000), Ok(()));
-        let more = limits.reserve_bytes(&acme, 1);
-        assert_eq!(more, Err(QuotaError::MaxStorageBytes));
-        assert_eq!(limits.reserve_bytes(&globex, u64::MAX), Ok(()));
+        assert!(limits.acquire_connection(&acme).is_none());
+        let expected = TenantQuotas {
+            max_streams: Some(2),
+            max_storage_bytes: Some(1000),
+            max_connections: Some(1),
+        };
+        assert_eq!(limits.quotas().get(&acme), Some(&expected));
+        let of_globex = limits.quotas().get(&globex).copied();
+        assert_eq!(of_globex.unwrap_or_default(), TenantQuotas::default());
 
         let sharing = config.sharing().unwrap();
         let crossed = |name: &str| Resolution::Crossed {
@@ -947,6 +965,26 @@ mod tests {
         assert_eq!(warnings("\n[[tenant]]\nname = \"x\""), [unused, no_tenant]);
         let other = "\n[[identity]]\nname = \"b\"\ntenant = \"x\"\nscopes = []\nmtls_san = [\"b\"]";
         assert_eq!(warnings(other), [no_tenant]);
+    }
+
+    #[test]
+    fn a_tenant_that_can_fill_up_for_good_gives_a_warning() {
+        let warnings = |text: &str| {
+            let mut file = parse(text, "f").unwrap();
+            file.warnings.clear();
+            file.warn_about_full_tenants();
+            file.warnings
+        };
+        let text = full_file();
+        let [warning] = &warnings(&text)[..] else {
+            panic!("not one warning");
+        };
+        assert!(warning.contains("`max_storage_bytes`"), "{warning}");
+        let line = "max_storage_bytes = 1000";
+        assert!(text.contains(line));
+        assert!(warnings(&text.replace(line, "")).is_empty());
+        let no_tenants = "[[identity]]\nname = \"a\"\nscopes = []\nmtls_san = [\"a\"]";
+        assert!(warnings(no_tenants).is_empty());
     }
 
     /// A limit for a tenant whose name is misspelled limits nobody.

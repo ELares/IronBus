@@ -307,6 +307,8 @@ pub struct StreamSet<F: Filesystem, C: Clock> {
     /// opening one more would exceed the cap; the CAP itself is engine policy (an `EngineConfig` knob),
     /// so a bare `StreamSet` (cap unset) simply never evicts and this list is pure bookkeeping.
     lru: Vec<StreamId>,
+    /// How many bytes the messages of each stream have whose log is closed ([`StreamSet::stored_bytes`]).
+    closed_bytes: BTreeMap<StreamId, u64>,
 }
 
 impl<F: Filesystem, C: Clock> std::fmt::Debug for StreamSet<F, C> {
@@ -466,6 +468,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         should_open: P,
     ) -> Result<(OpenedStreamSet<F, C>, DamagedStreams), StorageError> {
         let mut streams = BTreeMap::new();
+        let mut closed_bytes = BTreeMap::new();
         let mut recoveries = BTreeMap::new();
         let mut damaged = BTreeMap::new();
 
@@ -514,14 +517,18 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
                 )?;
                 let recovery = recovery_of(&log);
                 let stays_open = Some(id) >= first_open;
-                Ok::<_, StorageError>((recovery, stays_open.then_some(log)))
+                let bytes = log.durable_record_bytes();
+                Ok::<_, StorageError>((recovery, stays_open.then_some(log), bytes))
             });
             // Fold in `named` order: the FIRST failing stream's error is surfaced exactly as the serial
             // loop did (which stopped at the first failing dir in the same order).
             for (result, (id, _dir)) in opened.into_iter().zip(named.iter()) {
                 match result {
-                    Ok((recovery, log)) => {
+                    Ok((recovery, log, bytes)) => {
                         recoveries.insert(id.clone(), recovery);
+                        if log.is_none() {
+                            closed_bytes.insert(id.clone(), bytes);
+                        }
                         streams.extend(log.map(|log| (id.clone(), log)));
                     }
                     Err(e) if e.is_damage() => {
@@ -544,6 +551,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
             config,
             at_rest,
             lru,
+            closed_bytes,
         };
         Ok(((set, recoveries), damaged))
     }
@@ -571,6 +579,7 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
             // The shared WAL refuses a key.
             at_rest: AtRestCrypto::default(),
             lru: Vec::new(),
+            closed_bytes: BTreeMap::new(),
         }
     }
 }
@@ -622,6 +631,7 @@ impl<F: Filesystem, C: Clock + Clone> StreamSet<F, C> {
             }
         }
         self.streams.insert(id.clone(), opened?);
+        self.closed_bytes.remove(id);
         // A newly-opened (or reopened) named stream is the most-recently-used by definition: push it to
         // the MRU end of the hot-set LRU so it is the LAST to be evicted (#565). `declare` returns early
         // above when the stream is already open, so this never double-inserts an id.
@@ -996,7 +1006,22 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
         if let Some(pos) = self.lru.iter().position(|x| x == id) {
             self.lru.remove(pos);
         }
-        self.streams.remove(id).is_some()
+        let Some(log) = self.streams.remove(id) else {
+            return false;
+        };
+        self.closed_bytes
+            .insert(id.clone(), log.durable_record_bytes());
+        true
+    }
+
+    /// How many bytes the messages of the stream `id` have on the disk ([`Log::durable_record_bytes`]), whether its log
+    /// is open or not. This is 0 for a stream that does not exist, and for one that could not be opened because of damage.
+    #[must_use]
+    pub fn stored_bytes(&self, id: &StreamId) -> u64 {
+        match self.streams.get(id) {
+            Some(log) => log.durable_record_bytes(),
+            None => self.closed_bytes.get(id).copied().unwrap_or(0),
+        }
     }
 }
 
@@ -2178,6 +2203,50 @@ mod tests {
             assert_eq!(&*read[1].payload, b"a1");
             // Reopen re-tracked it at the MRU end (it is the only named stream, so it is the victim).
             assert_eq!(set.lru_victim(), Some(a.clone()));
+        }
+    }
+
+    /// What a stream has on the disk is known whether it is open or not, also after a start.
+    #[test]
+    fn the_bytes_of_a_closed_stream_are_known() {
+        let fs = InMemoryFs::new();
+        let [a, b, new] = ["a", "b", "new"].map(|name| StreamId::named(name).unwrap());
+        let stored = |set: &StreamSet<InMemoryFs, ManualClock>| {
+            [&a, &b, &new].map(|id| set.stored_bytes(id))
+        };
+        let (mut set, _) = open(&fs);
+        assert_eq!(stored(&set), [0; 3]);
+        for (id, count) in [(&a, 3), (&b, 1)] {
+            set.declare(id).unwrap();
+            for _ in 0..count {
+                set.append_to(id, &rec(b"message")).unwrap();
+            }
+            set.sync_stream(id).unwrap();
+        }
+        let one = set.stored_bytes(&b);
+        let expected = [3 * one, one, 0];
+        assert!(one > 0);
+        assert_eq!(stored(&set), expected);
+        assert!(set.close(&a));
+        assert_eq!(stored(&set), expected);
+        assert!(!set.close(&a) && !set.close(&new));
+        assert_eq!(stored(&set), expected);
+        assert!(set.declare(&a).unwrap());
+        assert_eq!(stored(&set), expected);
+        // While it is open, only its log counts.
+        set.append_to(&a, &rec(b"message")).unwrap();
+        set.sync_stream(&a).unwrap();
+        let expected = [4 * one, one, 0];
+        assert_eq!(stored(&set), expected);
+        drop(set);
+        for max_open in 0..3 {
+            let at_rest = AtRestCrypto::default();
+            let opened =
+                StreamSet::open_named(&fs, ManualClock::new(), cfg(), at_rest, max_open, |_| true);
+            let set = opened.unwrap().0 .0;
+            let open = if max_open == 0 { 2 } else { max_open };
+            assert_eq!(set.open_named_count(), open);
+            assert_eq!(stored(&set), expected, "{max_open}");
         }
     }
 

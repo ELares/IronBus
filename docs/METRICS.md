@@ -875,6 +875,7 @@ These events go with the metrics above and say where and why. The names are the 
 | `cannot remove what there is of a stream that could not be created; the next start finds an empty stream` | warn | `log`, `stream`, `error` | It does no harm, but its name counts as taken then. |
 | `reading messages failed` | warn | `stream`, `group`, `reason`, `held_back` | A fetch failed, for example because of a disk error. Nothing was skipped; the next fetch tries again. |
 | `refusing new messages` | warn | `stream`, `reason`, `held_back` | The size limit or the daily write budget is reached, the disk is full, or it refuses a write. |
+| `refusing new messages of a tenant that has reached its limit` | warn | `tenant`, `stream`, `max_storage_bytes`, `held_back` | There was nothing left to delete ([AUTHENTICATION.md](AUTHENTICATION.md#limits)). These messages are not in `ironbus_produce_rejected_total`. |
 | `the position of a consumer group cannot be saved; …` | warn | `stream`, `group`, `error`, `held_back` | No request fails because of this. The broker tries again later. If it crashes before that works, the group gets messages again that it has confirmed. |
 | `consumer groups whose position could not be saved at the stop get messages again that they have confirmed` | error | `groups` | The number of these groups. The broker ends with exit code 70 then. |
 | `cannot accept a connection` | warn | `error`, `held_back` | If too many files are open, the connection waits until there is a free one, but macOS closes it ([CONFIG.md](CONFIG.md#open-files)). |

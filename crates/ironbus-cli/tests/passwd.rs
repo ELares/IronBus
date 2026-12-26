@@ -6,10 +6,11 @@ mod broker;
 
 use broker::{message, refused, Broker};
 use ironbus_client::{pack_password_material, AuthCredential, AuthMechanism};
-use ironbus_client::{Client, ClientConfig, ClientError};
+use ironbus_client::{Client, ClientConfig, ClientError, ServerErrorCode};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 /// Writes a file that only its owner can read.
 fn write_secret(path: &Path, text: &str) {
@@ -100,7 +101,7 @@ fn a_user_with_a_new_password_stays_in_the_tenant() {
     // The limits of the tenant are still there, too.
     client.publish_to("orders", &message(b"more")).unwrap();
     let refused = client.publish_to("invoices", &message(b"x")).unwrap_err();
-    assert!(refused.to_string().contains("quota"), "{refused}");
+    assert!(refused.to_string().contains("max_streams"), "{refused}");
     drop(client);
     broker.stop();
 }
@@ -176,6 +177,84 @@ fn tenants_share_a_broker_without_seeing_each_other() {
     }
 }
 
+/// What a tenant has published counts until it is deleted, also after a restart.
+#[test]
+fn a_full_tenant_can_go_on_when_its_messages_have_been_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let users = dir.join("users.toml");
+    // Each message takes up 1,044 bytes.
+    write_secret(
+        &users,
+        "[[tenant]]\nname = \"acme\"\nmax_storage_bytes = 3900\n",
+    );
+    for user in ["acme", "globex"] {
+        let scopes = ["--scopes", "publish,subscribe"];
+        set_password(
+            dir,
+            "secret",
+            &[&["--user", user, "--tenant", user], &scopes[..]].concat(),
+        );
+    }
+    let start = |options: &[&str]| {
+        let auth = ["--auth-config", users.to_str().unwrap()];
+        Broker::start(&dir.join("data"), &[&auth, options].concat())
+    };
+    let publish = |client: &mut Client, stream| client.publish_to(stream, &message(&[7; 1000]));
+    let assert_refused = |client: &mut Client| {
+        for stream in ["orders", "new"] {
+            let error = publish(client, stream).unwrap_err();
+            let ClientError::Server(refusal) = &error else {
+                panic!("{error}");
+            };
+            let full = ServerErrorCode::TenantMaxStorageBytes;
+            assert_eq!(refusal.code(), Some(full), "{error}");
+        }
+    };
+    let warning = "nothing is ever deleted";
+
+    let broker = start(&[]);
+    let mut acme = login(&broker, "acme", "secret").unwrap();
+    for stream in ["orders", "orders", "invoices"] {
+        publish(&mut acme, stream).unwrap();
+    }
+    assert_refused(&mut acme);
+    let mut globex = login(&broker, "globex", "secret").unwrap();
+    for _ in 0..5 {
+        publish(&mut globex, "orders").unwrap();
+    }
+    drop((acme, globex));
+    let log = broker.stop();
+    assert!(log.iter().any(|line| line.contains(warning)), "{log:?}");
+
+    let broker = start(&["--max-messages", "1"]);
+    let mut acme = login(&broker, "acme", "secret").unwrap();
+    acme.subscribe_to("orders", "workers").unwrap();
+    let messages = acme.fetch(9).unwrap().messages;
+    assert_eq!(messages.len(), 2);
+    assert_refused(&mut acme);
+    for message in messages {
+        assert!(acme.ack(message.offset, message.generation).unwrap());
+    }
+    // It can take a second until the broker looks for space again.
+    let deadline = Instant::now() + broker::PATIENCE;
+    while let Err(error) = publish(&mut acme, "orders") {
+        assert!(Instant::now() < deadline, "{error}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(acme);
+    let log = broker.stop();
+    assert!(!log.iter().any(|line| line.contains(warning)), "{log:?}");
+    let refusals = log
+        .iter()
+        .filter(|line| line.contains("a tenant that has reached its limit"));
+    let refusals: Vec<_> = refusals.collect();
+    assert!(
+        refusals.len() == 1 && refusals[0].contains(r#""tenant":"acme""#),
+        "{log:?}"
+    );
+}
+
 /// The example in docs/AUTHENTICATION.md has everything that can be in the file.
 #[test]
 fn the_documented_example_is_valid() {
@@ -198,8 +277,9 @@ fn the_documented_example_is_valid() {
     assert!(error.to_string().contains("acme/orders"), "{error}");
     drop(alice);
     let log = broker.stop();
+    // One for the operator, and one because the example has no retention.
     let warnings = log.iter().filter(|line| line.contains("WARN: auth"));
-    assert_eq!(warnings.count(), 1, "{log:?}");
+    assert_eq!(warnings.count(), 2, "{log:?}");
 }
 
 /// A mistake in the file must not give anybody more than was meant.
