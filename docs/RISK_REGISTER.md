@@ -69,7 +69,7 @@ the defending mechanism and a test cited to the source.
   (`consumer_credit * MAX_FRAME_LEN`), so a no-byte-budget config is honestly
   refused under a small RAM ceiling rather than waved through (see RR-01). An
   explicit `--consumer-credit <= 64` pins the historical fixed window. Both
-  are derived from the connection-scoped `leased` set, so the accounting cannot
+  are counted where the engine keeps the leases, so the accounting cannot
   drift. Tested at every layer (engine passthrough, session credit-cap /
   restore-on-ack/nack/term / isolation / redelivery accounting, end-to-end over a
   real server, CLI flag validation).

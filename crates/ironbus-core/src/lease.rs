@@ -13,6 +13,9 @@
 //! once a message is redelivered, the original holder's token is stale, so its late ack
 //! cannot double-ack.
 //!
+//! The table also knows which consumer got which message, and how much each of them is working
+//! on ([`LeaseTable::held_by`]), so that nobody has to go through all leases to find that out.
+//!
 //! The table is pure and IO-free: the caller supplies monotonic time (`now`, in
 //! nanoseconds, from the clock seam) on each call. Across a restart the table is empty,
 //! so every previously in-flight message is treated as expired and redelivered. Because
@@ -23,8 +26,10 @@
 //! max-in-flight (no unbounded growth here), and drives expired leases through
 //! claim/max-deliver so orphaned leases are eventually evicted.
 
+use crate::keyshared::MemberId;
 use crate::types::Offset;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::btree_map::{BTreeMap, Entry};
+use std::collections::BTreeSet;
 
 /// Visibility-timeout and hard-cap tunables, in nanoseconds of monotonic time.
 ///
@@ -77,6 +82,18 @@ pub struct LeaseToken {
     pub generation: u64,
 }
 
+/// What a consumer is working on: the messages that it has got and not settled, as long as it has time for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// How many there are.
+    pub messages: u32,
+    /// How many bytes they have together.
+    pub bytes: u64,
+}
+
+/// Who holds a message that was leased but not delivered, or that was given back. No consumer has this id.
+const NOBODY: MemberId = MemberId::new(u64::MAX);
+
 #[derive(Clone, Copy, Debug)]
 struct Lease {
     generation: u64,
@@ -84,10 +101,53 @@ struct Lease {
     /// here, and it resets on redelivery: each attempt gets its own extension budget).
     attempt_start: u64,
     deadline: u64,
+    /// The consumer that got the message with this generation, or [`NOBODY`].
+    holder: MemberId,
     deliveries: u32,
+    /// The size of the message, and [`Lease::COUNTS`] as long as the message counts for its holder. A group can have very
+    /// many leases, so they are kept small.
+    size: u32,
 }
 
 impl Lease {
+    /// A bit that no size needs: a message has at most 1 GiB.
+    const COUNTS: u32 = 1 << 31;
+
+    fn counts(&self) -> bool {
+        self.size & Lease::COUNTS != 0
+    }
+
+    fn bytes(&self) -> u64 {
+        u64::from(self.size & !Lease::COUNTS)
+    }
+
+    /// The message counts for its holder from now on, if it has one.
+    fn count(&mut self, held: &mut BTreeMap<MemberId, Held>) {
+        if self.counts() || self.holder == NOBODY {
+            return;
+        }
+        self.size |= Lease::COUNTS;
+        let held = held.entry(self.holder).or_default();
+        held.messages = held.messages.saturating_add(1);
+        held.bytes = held.bytes.saturating_add(self.bytes());
+    }
+
+    /// The message does not count for its holder any more.
+    fn uncount(&mut self, held: &mut BTreeMap<MemberId, Held>) {
+        if !self.counts() {
+            return;
+        }
+        self.size &= !Lease::COUNTS;
+        if let Entry::Occupied(mut entry) = held.entry(self.holder) {
+            let held = entry.get_mut();
+            held.messages = held.messages.saturating_sub(1);
+            held.bytes = held.bytes.saturating_sub(self.bytes());
+            if held.messages == 0 {
+                entry.remove();
+            }
+        }
+    }
+
     /// Moves the deadline of the lease, which is the one of the message at `offset`, also in `running`.
     fn run_until(&mut self, deadline: u64, offset: u64, running: &mut BTreeSet<(u64, u64)>) {
         running.remove(&(self.deadline, offset));
@@ -161,6 +221,8 @@ pub struct LeaseTable {
     /// The deadlines and offsets of the leases, in this order, so that nobody has to look through all leases for those that
     /// are over. [`LeaseTable::take_expired`] takes them out.
     running: BTreeSet<(u64, u64)>,
+    /// What each consumer is working on. Those that work on nothing are not in here.
+    held: BTreeMap<MemberId, Held>,
     next_generation: u64,
     /// The durable per-message attempt counts CARRIED across a restart (#358): `{offset ->
     /// attempt_count}` for offsets that were in flight (delivered but unacked) at the last
@@ -196,6 +258,7 @@ impl LeaseTable {
             config,
             leases: BTreeMap::new(),
             running: BTreeSet::new(),
+            held: BTreeMap::new(),
             next_generation: 0,
             carried: BTreeMap::new(),
             redeliveries_since_flush: 0,
@@ -281,6 +344,21 @@ impl LeaseTable {
         self.leases.len()
     }
 
+    /// What `member` is working on. A message whose time is over counts until [`LeaseTable::take_expired`] has returned it.
+    #[must_use]
+    pub fn held_by(&self, member: MemberId) -> Held {
+        self.held.get(&member).copied().unwrap_or_default()
+    }
+
+    /// Whether `member` holds the message that it got with `token`, so that it can settle it. It does until it has settled
+    /// the message, or until the message is delivered again, even if its time is over before that.
+    #[must_use]
+    pub fn holds(&self, member: MemberId, token: &LeaseToken) -> bool {
+        self.leases
+            .get(&token.offset.get())
+            .is_some_and(|lease| lease.generation == token.generation && lease.holder == member)
+    }
+
     /// Forgets the leases and the delivery counts of the messages from `from` up to but not including `to`, because the
     /// group is done with them. A consumer that still holds one of them cannot confirm it any more. Returns whether there
     /// was anything to forget.
@@ -290,7 +368,8 @@ impl LeaseTable {
         }
         let range = from.get()..to.get();
         let before = self.leases.len() + self.carried.len();
-        while let Some((&offset, lease)) = self.leases.range(range.clone()).next() {
+        while let Some((&offset, lease)) = self.leases.range_mut(range.clone()).next() {
+            lease.uncount(&mut self.held);
             self.running.remove(&(lease.deadline, offset));
             self.leases.remove(&offset);
         }
@@ -337,6 +416,8 @@ impl LeaseTable {
             .min(now.saturating_add(self.config.hard_cap_nanos));
         let deliveries = if let Some(lease) = self.leases.get_mut(&off) {
             // Redelivery: a new attempt under a fresh generation, fencing the prior holder.
+            lease.uncount(&mut self.held);
+            lease.holder = NOBODY;
             lease.generation = generation;
             lease.attempt_start = now;
             lease.run_until(deadline, off, &mut self.running);
@@ -371,7 +452,9 @@ impl LeaseTable {
                     generation,
                     attempt_start: now,
                     deadline,
+                    holder: NOBODY,
                     deliveries: resumed,
+                    size: 0,
                 },
             );
             self.running.insert((deadline, off));
@@ -380,6 +463,29 @@ impl LeaseTable {
         Claim::Granted {
             token: LeaseToken { offset, generation },
             deliveries,
+        }
+    }
+
+    /// Notes that the message at `offset`, which was leased, goes to `member`. It counts for this consumer with `bytes`
+    /// until the consumer has settled it, or has no time left for it ([`LeaseTable::held_by`]).
+    pub fn mark_delivered(&mut self, member: MemberId, offset: Offset, bytes: usize) {
+        if let Some(lease) = self.leases.get_mut(&offset.get()) {
+            lease.uncount(&mut self.held);
+            lease.holder = member;
+            let size = u32::try_from(bytes).unwrap_or(u32::MAX);
+            lease.size = size.min(Lease::COUNTS - 1);
+            lease.count(&mut self.held);
+        }
+    }
+
+    /// Notes that the message has not reached the consumer that it was leased to with `token`. So nobody holds it. It is
+    /// delivered again when its time is over.
+    pub fn mark_undelivered(&mut self, token: &LeaseToken) {
+        if let Some(lease) = self.leases.get_mut(&token.offset.get()) {
+            if lease.generation == token.generation {
+                lease.uncount(&mut self.held);
+                lease.holder = NOBODY;
+            }
         }
     }
 
@@ -439,8 +545,9 @@ impl LeaseTable {
     /// fenced.
     pub fn ack(&mut self, token: &LeaseToken) -> AckOutcome {
         let off = token.offset.get();
-        match self.leases.get(&off) {
+        match self.leases.get_mut(&off) {
             Some(lease) if lease.generation == token.generation => {
+                lease.uncount(&mut self.held);
                 self.running.remove(&(lease.deadline, off));
                 self.leases.remove(&off);
                 AckOutcome::Acked
@@ -464,6 +571,7 @@ impl LeaseTable {
                 } else {
                     let deadline = now.saturating_add(visibility).min(cap);
                     lease.run_until(deadline, off, &mut self.running);
+                    lease.count(&mut self.held);
                     ExtendOutcome::Extended(deadline)
                 }
             }
@@ -480,21 +588,6 @@ impl LeaseTable {
             .get(&token.offset.get())
             .filter(|lease| lease.generation == token.generation)
             .map(|lease| lease.deliveries)
-    }
-
-    /// Whether `token` names a lease that is BOTH still owned by this exact generation AND not yet
-    /// expired at monotonic time `now` (`now` is before its deadline). It is `false` once the lease
-    /// was acked or redelivered under a newer generation (a generation mismatch), AND also once the
-    /// lease's visibility window has elapsed (the deadline is at or before `now`), even though the
-    /// generation still matches: an expired lease is reclaimable, so it no longer "actively" holds
-    /// the message for its current holder. The per-consumer credit accounting (#65) uses this to
-    /// free a consumer's slot the moment its lease expires, so the redelivery is recounted against
-    /// whoever next claims it (which may be the same consumer). A no-op for an unknown offset.
-    #[must_use]
-    pub fn holds_active(&self, token: &LeaseToken, now: u64) -> bool {
-        self.leases
-            .get(&token.offset.get())
-            .is_some_and(|lease| lease.generation == token.generation && now < lease.deadline)
     }
 
     /// Nacks the lease named by `token`: requeues the message for redelivery at `now` plus
@@ -522,6 +615,8 @@ impl LeaseTable {
         self.next_generation = next_generation;
         let deadline = now.saturating_add(delay_nanos);
         if let Some(lease) = self.leases.get_mut(&off) {
+            lease.uncount(&mut self.held);
+            lease.holder = NOBODY;
             lease.generation = generation;
             lease.run_until(deadline, off, &mut self.running);
         }
@@ -554,7 +649,8 @@ impl LeaseTable {
     /// expired, reclaimable lease is a redelivery candidate); an active lease is left untouched. Unlike
     /// [`nack`], it does NOT consume a generation (no holder is being fenced: the prior attempt already
     /// expired) and does NOT change the attempt count, so the message's `MaxDeliver` budget is
-    /// unaffected and only genuine deliveries count toward it. The deadline is NOT clamped to the
+    /// unaffected and only genuine deliveries count toward it. Its last holder can still settle it, but it
+    /// does not count for this consumer any more ([`LeaseTable::held_by`]). The deadline is NOT clamped to the
     /// per-attempt hard cap (like [`nack`], a deferral schedules the NEXT attempt, which may fall
     /// further out than one visibility window).
     ///
@@ -564,6 +660,7 @@ impl LeaseTable {
         match self.leases.get_mut(&offset) {
             Some(lease) if now >= lease.deadline => {
                 let deadline = now.saturating_add(delay_nanos);
+                lease.uncount(&mut self.held);
                 lease.run_until(deadline, offset, &mut self.running);
                 true
             }
@@ -591,14 +688,18 @@ impl LeaseTable {
         self.running = shifted.collect();
     }
 
-    /// A message whose lease is over at `now` (its deadline is at or before `now`), so that it can be claimed again. Each
-    /// one is returned only once, unless its lease gets a new deadline. `None` if there is no other one.
+    /// A message whose lease is over at `now` (its deadline is at or before `now`), so that it can be claimed again. It does
+    /// not count for its holder any more ([`LeaseTable::held_by`]). Each one is returned only once, unless its lease gets a
+    /// new deadline. `None` if there is no other one.
     pub fn take_expired(&mut self, now: u64) -> Option<Offset> {
         let &(deadline, offset) = self.running.first()?;
         if now < deadline {
             return None;
         }
         self.running.pop_first();
+        if let Some(lease) = self.leases.get_mut(&offset) {
+            lease.uncount(&mut self.held);
+        }
         Some(Offset::new(offset))
     }
 }
@@ -692,8 +793,8 @@ mod tests {
             "offset 1 acks under the shared gen"
         );
         // Acking offset 1 did NOT touch 0 or 2: they are still leased under the shared generation.
-        assert!(t.holds_active(&shared_tok(0), 0));
-        assert!(t.holds_active(&shared_tok(2), 0));
+        assert_eq!(t.deliveries(&shared_tok(0)), Some(1));
+        assert_eq!(t.deliveries(&shared_tok(2)), Some(1));
         // Ack offset 0 too, leaving only offset 2 in flight.
         assert_eq!(
             t.ack(&shared_tok(0)),
@@ -869,11 +970,11 @@ mod tests {
         // are left untouched, so the throttle never disturbs an in-flight delivery or a first claim.
         let mut t = LeaseTable::new(cfg());
         assert!(!t.defer_redelivery(off(0), 0, 100), "no lease: no-op");
-        let tok0 = token(t.claim(off(0), 0));
+        token(t.claim(off(0), 0));
         assert!(!t.defer_redelivery(off(0), 10, 100), "active lease: no-op");
         // The active lease still expires on its ORIGINAL schedule (deadline 30), untouched.
-        assert!(t.holds_active(&tok0, 29));
-        assert!(!t.holds_active(&tok0, 30));
+        assert_eq!(expired(&t, 29), Vec::<Offset>::new());
+        assert_eq!(expired(&t, 30), vec![off(0)]);
     }
 
     #[test]
@@ -936,40 +1037,149 @@ mod tests {
         assert_ne!(token(second).generation, first.generation);
     }
 
-    #[test]
-    fn holds_active_is_true_only_for_a_live_unexpired_owning_token() {
-        // The per-consumer credit (#65) frees a slot when its lease is no longer ACTIVE:
-        // holds_active must distinguish a live, unexpired, generation-matching lease (true) from an
-        // expired one (false, even though the generation still matches), a superseded generation
-        // (false), and an acked or unknown offset (false).
-        let mut t = LeaseTable::new(cfg());
-        let tok = token(t.claim(off(7), 0)); // deadline = 30
-                                             // Live and unexpired within the window.
-        assert!(t.holds_active(&tok, 10), "live and unexpired");
-        assert!(t.holds_active(&tok, 29), "still before the deadline");
-        // At and past the deadline: expired, so NOT active even though the generation matches.
-        assert!(
-            !t.holds_active(&tok, 30),
-            "the deadline is exclusive: expired"
-        );
-        assert!(!t.holds_active(&tok, 40), "well past the deadline: expired");
-        // Redeliver under a new generation: the old token is no longer active at any time.
-        let tok2 = token(t.claim(off(7), 40)); // generation bumped, deadline = 70
-        assert!(
-            !t.holds_active(&tok, 50),
-            "the old generation is superseded"
-        );
-        assert!(t.holds_active(&tok2, 50), "the new generation is active");
-        // Ack the live lease: no lease remains, so holds_active is false.
-        assert_eq!(t.ack(&tok2), AckOutcome::Acked);
-        assert!(!t.holds_active(&tok2, 50), "no lease after ack");
-        // An offset never leased is never active.
-        assert!(!t.holds_active(&token_at(off(99), 0), 0), "unknown offset");
+    /// Leases the message at `offset` to `member`.
+    fn deliver(table: &mut LeaseTable, member: MemberId, offset: u64, now: u64) -> LeaseToken {
+        let token = token(table.claim(off(offset), now));
+        // So the size says which message it is.
+        table.mark_delivered(member, off(offset), 1 << offset);
+        token
     }
 
-    /// A bare token for an offset/generation, for `holds_active` negative cases (no claim needed).
-    fn token_at(offset: Offset, generation: u64) -> LeaseToken {
-        LeaseToken { offset, generation }
+    /// Checks which messages count for `member`.
+    fn assert_holds(table: &LeaseTable, member: MemberId, offsets: &[u64]) {
+        let expected = Held {
+            messages: u32::try_from(offsets.len()).unwrap(),
+            bytes: offsets.iter().map(|offset| 1 << offset).sum(),
+        };
+        assert_eq!(table.held_by(member), expected);
+        let is_known = table.held.contains_key(&member);
+        assert_eq!(
+            is_known,
+            !offsets.is_empty(),
+            "it is only known if it holds something"
+        );
+    }
+
+    #[test]
+    fn a_consumer_holds_what_it_got_until_somebody_else_gets_it() {
+        let [a, b] = [1, 2].map(MemberId::new);
+        let mut t = LeaseTable::new(cfg());
+        let first = token(t.claim(off(7), 0));
+        assert!(!t.holds(a, &first), "nobody has got it yet");
+        t.mark_delivered(a, off(7), 10);
+        assert_eq!([a, b].map(|member| t.holds(member, &first)), [true, false]);
+        assert_eq!(t.take_expired(30), Some(off(7)));
+        assert!(t.holds(a, &first), "nobody else wants it yet");
+
+        let second = token(t.claim(off(7), 40));
+        assert!(!t.holds(a, &second), "this delivery is not for it");
+        t.mark_delivered(b, off(7), 10);
+        assert_eq!([a, b].map(|member| t.holds(member, &first)), [false; 2]);
+        assert_eq!([a, b].map(|member| t.holds(member, &second)), [false, true]);
+        assert!(matches!(
+            t.nack(&second, 50, 0),
+            NackOutcome::Requeued { .. }
+        ));
+        assert!(!t.holds(b, &second), "it has given the message back");
+        let generation = second.generation + 1;
+        let guessed = LeaseToken {
+            generation,
+            ..second
+        };
+        assert!(t.deliveries(&guessed).is_some() && !t.holds(b, &guessed));
+        let third = deliver(&mut t, b, 7, 50);
+        assert_eq!(t.ack(&third), AckOutcome::Acked);
+        assert!(!t.holds(b, &third));
+    }
+
+    #[test]
+    fn a_message_counts_for_its_consumer_as_long_as_it_has_time_for_it() {
+        let [a, b] = [1, 2].map(MemberId::new);
+        let mut t = LeaseTable::new(cfg());
+        let tokens = [0, 1, 2, 3, 4, 5].map(|offset| deliver(&mut t, a, offset, offset));
+        deliver(&mut t, b, 6, 6);
+        assert_holds(&t, a, &[0, 1, 2, 3, 4, 5]);
+
+        assert_eq!(t.ack(&tokens[5]), AckOutcome::Acked);
+        assert_eq!(t.ack(&tokens[5]), AckOutcome::Fenced);
+        assert_holds(&t, a, &[0, 1, 2, 3, 4]);
+        t.nack(&tokens[4], 10, 0);
+        t.nack(&tokens[4], 10, 0);
+        assert_holds(&t, a, &[0, 1, 2, 3]);
+        assert!(t.forget_range(off(3), off(5)));
+        assert_holds(&t, a, &[0, 1, 2]);
+
+        // The time is over for two of them, but it notices only one.
+        assert_eq!(t.take_expired(31), Some(off(0)));
+        assert_holds(&t, a, &[1, 2]);
+        deliver(&mut t, b, 0, 31);
+        assert_holds(&t, a, &[1, 2]);
+        deliver(&mut t, b, 1, 31);
+        assert_holds(&t, a, &[2]);
+        assert_holds(&t, b, &[0, 1, 6]);
+        assert!(t.defer_redelivery(off(2), 32, 50));
+        assert_holds(&t, a, &[]);
+        assert!(t.holds(a, &tokens[2]));
+        assert!(!t.is_claimable(off(2), 32), "it is not free either");
+
+        // It can still ask for more time.
+        assert_eq!(t.extend(&tokens[2], 40), ExtendOutcome::Extended(70));
+        assert_eq!(t.extend(&tokens[2], 41), ExtendOutcome::Extended(71));
+        assert_holds(&t, a, &[2]);
+        assert!(t.reseal_from_to(off(2), tokens[2].generation, tokens[0].generation));
+        t.shift_deadlines(1000);
+        assert_holds(&t, a, &[2]);
+        assert_eq!(std::iter::from_fn(|| t.take_expired(2000)).count(), 4);
+        assert_holds(&t, a, &[]);
+        assert_holds(&t, b, &[]);
+    }
+
+    #[test]
+    fn a_message_without_a_consumer_counts_for_nobody() {
+        let mut t = LeaseTable::new(cfg());
+        let first = token(t.claim(off(0), 0));
+        assert!(matches!(t.extend(&first, 1), ExtendOutcome::Extended(_)));
+        t.mark_delivered(MemberId::default(), off(1), 1);
+        assert_eq!(t.held, BTreeMap::new());
+    }
+
+    #[test]
+    fn a_message_counts_for_the_last_consumer_that_it_went_to() {
+        let [a, b] = [1, 2].map(MemberId::new);
+        let mut t = LeaseTable::new(cfg());
+        let token = deliver(&mut t, a, 0, 0);
+        t.mark_delivered(b, off(0), 1);
+        assert_eq!([a, b].map(|member| t.holds(member, &token)), [false, true]);
+        assert_holds(&t, a, &[]);
+        assert_holds(&t, b, &[0]);
+    }
+
+    #[test]
+    fn a_message_that_does_not_reach_its_consumer_counts_for_nobody() {
+        let [a, b] = [1, 2].map(MemberId::new);
+        let mut t = LeaseTable::new(cfg());
+        let [first, second] = [0, 1].map(|offset| deliver(&mut t, a, offset, 0));
+        t.mark_undelivered(&first);
+        assert!(!t.holds(a, &first));
+        assert_holds(&t, a, &[1]);
+        assert!(!t.is_claimable(off(0), 29), "it still has to wait");
+        // This one has reached somebody else since.
+        let third = deliver(&mut t, b, 1, 30);
+        t.mark_undelivered(&second);
+        assert!(t.holds(b, &third));
+        assert_holds(&t, b, &[1]);
+    }
+
+    #[test]
+    fn no_size_is_too_large_to_count() {
+        let mut t = LeaseTable::new(cfg());
+        let largest = u64::from(Lease::COUNTS - 1);
+        for (offset, bytes) in [(0, 0), (1, usize::MAX), (2, 1 << 31), (3, (1 << 31) - 1)] {
+            token(t.claim(off(offset), 0));
+            t.mark_delivered(MemberId::default(), off(offset), bytes);
+        }
+        let held = t.held_by(MemberId::default());
+        assert_eq!((held.messages, held.bytes), (4, 3 * largest));
     }
 
     #[test]
@@ -1154,7 +1364,8 @@ mod tests {
             let mut now = 0;
             for (step, offset, time) in steps {
                 now += time;
-                let token = tokens.get(&offset).copied().unwrap_or(token_at(off(offset), 0));
+                let unknown = LeaseToken { offset: off(offset), generation: 0 };
+                let token = tokens.get(&offset).copied().unwrap_or(unknown);
                 let has_new_deadline = match step {
                     0 | 1 => match t.claim(off(offset), now) {
                         Claim::Granted { token, .. } => tokens.insert(offset, token) != Some(token),
@@ -1224,14 +1435,17 @@ mod tests {
         t.shift_deadlines(1000);
         // Still held at the instant the pause would have expired it un-shifted...
         assert!(
-            t.holds_active(&tok, 1005),
+            !t.is_claimable(off(0), 1005),
             "the paused span did not expire it"
         );
-        assert!(t.holds_active(&tok, 1029), "remaining visibility preserved");
+        assert!(
+            !t.is_claimable(off(0), 1029),
+            "remaining visibility preserved"
+        );
         // ...and expires exactly when the ORIGINAL remaining 20 ns (from the pause point 10,
         // shifted to 1010) elapse: deadline 30 + 1000 = 1030.
         assert!(
-            !t.holds_active(&tok, 1030),
+            t.is_claimable(off(0), 1030),
             "expires after the shifted deadline"
         );
         // The hard-cap clock shifted too: the cap is now attempt_start (1000) + 100 = 1100, so an

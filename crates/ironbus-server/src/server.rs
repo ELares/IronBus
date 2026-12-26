@@ -24,7 +24,7 @@ use ironbus_storage::fs::Filesystem;
 use ironbus_storage::io::is_too_many_files;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -565,11 +565,6 @@ where
 {
     listener.set_nonblocking(true)?;
     let limits = Arc::new(limits);
-    // A monotonic per-connection counter that mints a distinct key_shared member id (#64) for each
-    // accepted connection, so two concurrently-live members never collide in the rendezvous hash.
-    // It only needs to be unique among the live connections; wraparound after 2^64 connections is
-    // unreachable in any real deployment.
-    let next_member = Arc::new(AtomicU64::new(0));
     let mut throttle = Throttle::default();
     let mut refused = Throttle::default();
     while !shutdown.load(Ordering::Acquire) {
@@ -646,7 +641,7 @@ where
                 // The handler's `ConnectionSlot` gives the place back on its drop. If there is no handler, because
                 // the spawn itself fails, the loop does that (#866).
                 let limits_for_conn = Arc::clone(&limits);
-                let member_id = MemberId::new(next_member.fetch_add(1, Ordering::Relaxed));
+                let member_id = crate::session::next_member_id();
                 // A cheap `Arc` clone of the shared, immutable auth table (or `None` on a no-auth
                 // broker), so the handler can pin the connection's scope set at `Connect` time.
                 let auth = auth.clone();
@@ -2367,6 +2362,36 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
             assert_eq!(self.ask(FrameType::Ping, b"").0, FrameType::Pong);
         }
 
+        /// It publishes a message and gets it. Returns the confirmation of this message, which is not sent yet.
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        fn take_message(&mut self) -> Vec<u8> {
+            let message = PubBody {
+                flags: 0,
+                timestamp_ms: 0,
+                key: b"",
+                headers: b"",
+                dedup: None,
+                fire_and_forget: false,
+                payload: b"x",
+            };
+            let mut body = Vec::new();
+            encode_pub(&message, &mut body).unwrap();
+            assert_eq!(self.ask(FrameType::Pub, &body).0, FrameType::PubAck);
+            let (ty, body) = self.ask(FrameType::Flow, &1u32.to_le_bytes());
+            let types = (ty, self.answer().0);
+            assert_eq!(types, (FrameType::Deliver, FrameType::FlowEnd));
+            let message = decode_deliver(&body).unwrap();
+            let ack = AckBody {
+                op: AckOp::Ack,
+                offset: message.offset,
+                generation: message.generation,
+                delay_ms: 0,
+            };
+            let mut confirmation = Vec::new();
+            encode_ack(&ack, &mut confirmation);
+            confirmation
+        }
+
         /// The broker hangs up on it, without any other message.
         fn expect_end(mut self) {
             let mut rest = Vec::new();
@@ -2626,6 +2651,23 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         }
     }
 
+    /// Each connection is a consumer of its own. So a client cannot confirm the message that another one is working on.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn a_client_cannot_confirm_the_message_of_another() {
+        let (engine, actor) = spawn_inmem();
+        let served = Served::new(&engine, 2);
+        let (mut first, mut second) = (served.log_in(), served.log_in());
+        let confirmation = first.take_message();
+        for (client, expected) in [(&mut second, 0), (&mut first, 1)] {
+            let (ty, status) = client.ask(FrameType::Ack, &confirmation);
+            assert_eq!((ty, status), (FrameType::AckStatus, vec![expected]));
+        }
+        served.stop();
+        drop((first, second));
+        drop(recover_engine(engine, actor));
+    }
+
     /// A client that asks for messages and does not take them cannot keep its place for longer than the limit either.
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     #[test]
@@ -2661,26 +2703,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         let served = Served::new(&engine, 2);
 
         let mut working = served.log_in();
-        let mut message = Vec::new();
-        encode_pub(
-            &PubBody {
-                flags: 0,
-                timestamp_ms: 0,
-                key: b"",
-                headers: b"",
-                dedup: None,
-                fire_and_forget: false,
-                payload: b"x",
-            },
-            &mut message,
-        )
-        .unwrap();
-        assert_eq!(working.ask(FrameType::Pub, &message).0, FrameType::PubAck);
-        let (ty, message) = working.ask(FrameType::Flow, &1u32.to_le_bytes());
-        assert_eq!(
-            (ty, working.answer().0),
-            (FrameType::Deliver, FrameType::FlowEnd)
-        );
+        let confirmation = working.take_message();
         let mut idle = served.log_in();
         idle.can_be_silent();
         working.can_be_silent();
@@ -2692,17 +2715,6 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         served.wait_for_connections(1);
         let mut new = served.log_in();
         new.can_be_silent();
-        let message = decode_deliver(&message).unwrap();
-        let mut confirmation = Vec::new();
-        encode_ack(
-            &AckBody {
-                op: AckOp::Ack,
-                offset: message.offset,
-                generation: message.generation,
-                delay_ms: 0,
-            },
-            &mut confirmation,
-        );
         let (ty, status) = working.ask(FrameType::Ack, &confirmation);
         assert_eq!((ty, status), (FrameType::AckStatus, vec![1]));
 

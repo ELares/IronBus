@@ -2,7 +2,8 @@
 //! Tests for how consumers get their messages. This is the same for every kind of stream.
 
 use super::consumer::{
-    damage_first_message, group_of, kinds_with_key_order, with_targets, Fs, Rig, GROUP, TARGETS,
+    damage_first_message, group_of, kinds_with_key_order, with_targets, Fs, Hold, Rig, GROUP,
+    TARGETS,
 };
 use super::*;
 use ironbus_core::delay::{encode_delay_headers, Delay};
@@ -195,6 +196,7 @@ fn a_retry_has_to_wait_while_the_budget_is_used_up() {
             rig.settles(&other, AckOp::Ack);
             let name = rig.kind.name;
             assert_eq!(rig.e.backpressure_snapshot().retry_shed, 1, "{name}");
+            assert_eq!(rig.held_by(MemberId::default()), (0, 0), "{name}");
             rig.clock.advance_monotonic_nanos(delay - 1);
             assert!(rig.is_idle(), "{name}");
             assert_eq!(rig.e.backpressure_snapshot().retry_shed, 1, "{name}");
@@ -1043,8 +1045,14 @@ enum Step {
     Publish(Shape, usize),
     /// This consumer asks for a message.
     Poll(u64),
-    /// A consumer answers one of the deliveries so far.
+    /// One of the deliveries so far is answered by the consumer that got it.
     Settle(Index, AckOp, u64),
+    /// This consumer answers it, whoever got it.
+    Meddle(u64, Index, AckOp),
+    /// It has not reached its consumer.
+    Miss(Index),
+    /// The engine looks up how much each consumer holds.
+    Count,
     /// A consumer comes to a key-shared group, or leaves it.
     Join(u64),
     Leave(u64),
@@ -1073,10 +1081,15 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     let delay_ms = prop_oneof![Just(0), Just(u64::MAX)];
     // Sometimes, a poll finds nothing but messages that nobody gets.
     let count = prop_oneof![5 => Just(1), 1 => 2..10usize];
+    let settle = (any::<Index>(), op.clone(), delay_ms);
+    let meddle = (0..MEMBERS, any::<Index>(), op);
     let step = prop_oneof![
         4 => (shape, count).prop_map(|(shape, count)| Step::Publish(shape, count)),
         8 => (0..MEMBERS).prop_map(Step::Poll),
-        4 => (any::<Index>(), op, delay_ms).prop_map(|(i, op, delay)| Step::Settle(i, op, delay)),
+        4 => settle.prop_map(|(i, op, delay)| Step::Settle(i, op, delay)),
+        1 => meddle.prop_map(|(member, i, op)| Step::Meddle(member, i, op)),
+        1 => any::<Index>().prop_map(Step::Miss),
+        3 => Just(Step::Count),
         2 => (1..40u64).prop_map(Step::Wait),
         1 => (1..3u64).prop_map(Step::Age),
         1 => (0..MEMBERS).prop_map(Step::Join),
@@ -1104,6 +1117,7 @@ enum State {
 
 struct Expected {
     shape: Shape,
+    bytes: usize,
     published_ms: u64,
     state: State,
     deliveries: u32,
@@ -1121,12 +1135,18 @@ enum Finds {
     Deleted(u64, u64),
 }
 
+/// Which message was delivered, and who got it.
+#[derive(Clone, Copy)]
+struct Delivered {
+    message: usize,
+    member: Option<u64>,
+}
+
 /// The delivery of messages in its simplest form: a list of messages, and what each of them is doing.
 #[derive(Default)]
 struct Model {
     messages: Vec<Expected>,
-    /// Which message each delivery was.
-    deliveries: Vec<usize>,
+    deliveries: Vec<Delivered>,
     /// The consumers of a key-shared group.
     members: Option<KeyRouter>,
     has_filter: bool,
@@ -1210,7 +1230,10 @@ impl Model {
                 since: now,
                 until: now + 30,
             };
-            self.deliveries.push(offset);
+            self.deliveries.push(Delivered {
+                message: offset,
+                member: Some(member),
+            });
             return Finds::Message(offset as u64, message.deliveries);
         }
         match unwanted {
@@ -1220,14 +1243,21 @@ impl Model {
         }
     }
 
-    fn settle(&mut self, delivery: usize, op: AckOp, delay_ms: u64, now: u64) -> Settled {
-        let message = &mut self.messages[self.deliveries[delivery]];
+    fn settle(
+        &mut self,
+        member: u64,
+        delivery: usize,
+        (op, delay_ms): (AckOp, u64),
+        now: u64,
+    ) -> Settled {
+        let delivered = self.deliveries[delivery];
+        let message = &mut self.messages[delivered.message];
         let since = match message.state {
             State::Held {
                 delivery: last,
                 since,
                 ..
-            } if last == delivery => since,
+            } if last == delivery && delivered.member == Some(member) => since,
             _ => return Settled::NotHeld,
         };
         message.state = match op {
@@ -1245,13 +1275,14 @@ impl Model {
         Settled::Done
     }
 
-    fn hold(&self, delivery: usize, now: u64) -> Hold {
-        match self.messages[self.deliveries[delivery]].state {
+    fn hold(&self, member: u64, delivery: usize, now: u64) -> Hold {
+        let delivered = self.deliveries[delivery];
+        match self.messages[delivered.message].state {
             State::Held {
                 delivery: last,
                 until,
                 ..
-            } if last == delivery => {
+            } if last == delivery && delivered.member == Some(member) => {
                 if now < until {
                     Hold::InTime
                 } else {
@@ -1260,6 +1291,16 @@ impl Model {
             }
             _ => Hold::Lost,
         }
+    }
+
+    /// How many messages the consumer is working on, and their bytes.
+    fn held_by(&self, member: u64, now: u64) -> (u32, u64) {
+        let deliveries = 0..self.deliveries.len();
+        let in_time = deliveries.filter(|&i| self.hold(member, i, now) == Hold::InTime);
+        let sizes = in_time.map(|i| self.messages[self.deliveries[i].message].bytes);
+        sizes.fold((0, 0), |(messages, bytes), size| {
+            (messages + 1, bytes + size as u64)
+        })
     }
 }
 
@@ -1311,6 +1352,7 @@ impl Pair {
         self.rig.publish(number, key, subject, &headers);
         self.model.messages.push(Expected {
             shape,
+            bytes: key.len() + headers.len() + 4,
             published_ms: self.rig.clock.now_unix_millis(),
             state: State::Free,
             deliveries: 0,
@@ -1350,12 +1392,25 @@ impl Pair {
         found != Finds::Nothing
     }
 
-    fn settle(&mut self, delivery: usize, op: AckOp, delay_ms: u64) {
+    /// The consumer that got the message answers it, or `member`.
+    fn settle(&mut self, member: Option<u64>, delivery: usize, op: AckOp, delay_ms: u64) {
         let now = self.rig.clock.now_monotonic_nanos();
-        let expected = self.model.settle(delivery, op, delay_ms, now);
-        let token = self.tokens[delivery];
-        let settled = self.rig.settle(&token, op, delay_ms);
+        let member = member.or(self.model.deliveries[delivery].member);
+        let member = member.unwrap_or(0);
+        let answer = (op, delay_ms);
+        let expected = self.model.settle(member, delivery, answer, now);
+        let (member, token) = (MemberId::new(member), self.tokens[delivery]);
+        let settled = self.rig.settle_as(member, &token, op, delay_ms);
         assert_eq!(settled, expected, "{}: {op:?}", self.rig.kind.name);
+    }
+
+    fn count(&mut self) {
+        let now = self.rig.clock.now_monotonic_nanos();
+        for member in 0..MEMBERS {
+            let expected = self.model.held_by(member, now);
+            let held = self.rig.held_by(MemberId::new(member));
+            assert_eq!(held, expected, "{}, {member}", self.rig.kind.name);
+        }
     }
 
     fn join(&mut self, member: u64) {
@@ -1382,9 +1437,20 @@ impl Pair {
             Step::Poll(member) => {
                 self.poll(member);
             }
-            Step::Settle(index, op, delay_ms) if !self.tokens.is_empty() => {
-                self.settle(index.index(self.tokens.len()), op, delay_ms);
+            Step::Settle(..) | Step::Meddle(..) | Step::Miss(_) if self.tokens.is_empty() => {}
+            Step::Settle(index, op, delay_ms) => {
+                self.settle(None, index.index(self.tokens.len()), op, delay_ms);
             }
+            Step::Meddle(member, index, op) => {
+                self.settle(Some(member), index.index(self.tokens.len()), op, 0);
+            }
+            Step::Miss(index) => {
+                let delivery = index.index(self.tokens.len());
+                let (group, token) = (group_of(&self.rig.kind), self.tokens[delivery]);
+                self.rig.e.mark_undelivered(&group, &token);
+                self.model.deliveries[delivery].member = None;
+            }
+            Step::Count => self.count(),
             Step::Join(member) => self.join(member),
             Step::Leave(member) => self.leave(member),
             Step::Filter(is_on) if has_subjects(&self.rig.kind) => {
@@ -1394,7 +1460,7 @@ impl Pair {
                     .unwrap();
                 self.model.has_filter = is_on;
             }
-            Step::Settle(..) | Step::Filter(_) => {}
+            Step::Filter(_) => {}
             Step::Wait(nanos) => self.rig.clock.advance_monotonic_nanos(nanos),
             Step::Age(ms) => {
                 let now_ms = self.rig.clock.now_unix_millis();
@@ -1405,8 +1471,11 @@ impl Pair {
         assert_eq!(self.rig.position(), self.model.position() as u64, "{name}");
         let now = self.rig.clock.now_monotonic_nanos();
         for (delivery, token) in self.tokens.iter().enumerate() {
-            let expected = self.model.hold(delivery, now);
-            assert_eq!(self.rig.hold(token), expected, "{name}: {token:?}");
+            for member in 0..MEMBERS {
+                let expected = self.model.hold(member, delivery, now);
+                let found = self.rig.hold_of(MemberId::new(member), token);
+                assert_eq!(found, expected, "{name}, {member}: {token:?}");
+            }
         }
     }
 
@@ -1419,7 +1488,7 @@ impl Pair {
                 break;
             }
             if self.tokens.len() > before {
-                self.settle(before, AckOp::Ack, 0);
+                self.settle(None, before, AckOp::Ack, 0);
             }
         }
     }
@@ -1433,6 +1502,7 @@ impl Pair {
             self.step(Step::Age(1000));
             (0..MEMBERS).for_each(|member| self.confirm_all(member));
         }
+        self.count();
         let name = self.rig.kind.name;
         assert_eq!(self.rig.position(), count as u64, "{name}");
         let counters = self.rig.e.counters();

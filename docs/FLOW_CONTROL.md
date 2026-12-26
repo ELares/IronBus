@@ -70,8 +70,8 @@ Two flow-control facts are implemented and verified in the source.
 - **Per-connection consumer credit binds every fetch.** A connection holds at most
   `consumer_credit` un-acked messages (`DEFAULT_CONSUMER_CREDIT` = 2048, the
   auto-tune CEILING, NOT 65535) and at most `consumer_credit_bytes` un-acked
-  payload bytes (`DEFAULT_CONSUMER_CREDIT_BYTES` = 8 MiB; `0` = unlimited),
-  derived from the connection-scoped `leased` set. The message-count window
+  payload bytes (`DEFAULT_CONSUMER_CREDIT_BYTES` = 8 MiB; `0` = unlimited). The
+  engine counts them for each connection. The message-count window
   auto-tunes from a 64 floor toward the ceiling as the consumer keeps draining,
   halving under backpressure, and is RAM-bounded by the firm byte budget; an
   explicit `--consumer-credit <= 64` pins the historical fixed window. A `Flow` fetch delivers at most
@@ -190,25 +190,25 @@ per ack. The accounting is exactly the implemented per-connection model
   [CONTRACTS.md](CONTRACTS.md) `ConnectBody`/`InfoBody`). The negotiated value is fixed at
   `Connect` time (read LOCALLY off the engine handle, no actor round-trip, so the handshake
   cannot head-of-line-block behind a stalled produce), and an old client that sends an empty
-  `Connect` simply gets the server default. The connection's `leased` set IS the in-flight
-  accounting: the messages in it whose time is not over are the messages in flight, and the sum
-  of their payload bytes is the bytes in flight.
-- **Decrement on send.** Each `Deliver` the broker streams for a `Flow` inserts the
-  message into `leased`, occupying one message slot and its payload bytes. The
+  `Connect` simply gets the server default. The engine knows which connection holds which
+  message. Those whose time is not over are the messages in flight of the connection, and the
+  sum of their payload bytes is the bytes in flight.
+- **Decrement on send.** Each `Deliver` the broker streams for a `Flow` occupies one
+  message slot and the payload bytes of the message. The
   remaining message credit at any instant is `ceiling - in_flight`; the remaining
   byte budget is `consumer_credit_bytes - in_flight_bytes` (when the budget is set).
   A single `Flow` fetch delivers at most
   `min(requested_credits, ceiling - already_held, byte_budget_remaining, what the
   group makes available)`, with a **hard floor of one message** so a single
   over-budget message never wedges the consumer.
-- **Restore on ack.** An `Ack` (commit) and a successful `Nack`/`Term` each remove
-  the offset from `leased`, restoring BOTH the message slot and the message's bytes
+- **Restore on ack.** An `Ack` (commit) and a successful `Nack`/`Term` each
+  restore BOTH the message slot and the message's bytes
   to the connection's available credit. A `Nack` that requeues frees the slot for a
   later redelivery. A message whose time is over does not count any more either, so a
   consumer that lets as many messages expire as it may hold gets them again. It can still
   settle such a message until somebody has got it again. The redelivered copy is recounted
   against whichever connection next claims it (#65 redelivery accounting,
-  `Session::check_leases`). All of this is the same for every kind of stream.
+  `Engine::held_by`). All of this is the same for every kind of stream.
 - **The grant is additive, not a level.** A `Flow` requests `credits` MORE messages;
   it does not set the absolute in-flight level. The effective batch is bounded by
   the remaining credit, so a consumer that requests more than it can hold simply
@@ -238,7 +238,7 @@ restores a slot. Concretely:
   overflow rules ([WAL.md](WAL.md)), not by discarding a consumer's messages. Drop,
   when it happens, is a durable-log overflow decision (drop-new / drop-oldest, #10,
   #13), never a consequence of a held credit window.
-- The hold is **per connection**: because the credit and the `leased` set are
+- The hold is **per connection**: because the credit is
   per-connection, one stuck consumer pins only its own slots and never reduces a
   peer's available deliveries (per-consumer isolation, #65). A lease timeout (#9)
   ensures one stuck consumer's leases eventually expire and redeliver, so a single
@@ -249,16 +249,16 @@ restores a slot. Concretely:
 Credit is **per connection and never carried across connections.** On a new
 connection the credit is re-advertised from scratch:
 
-- A fresh connection starts with an **empty `leased` set** and therefore the **full
+- A fresh connection **holds no message** and therefore has the **full
   ceiling** available. The server fixes that connection's NEGOTIATED `consumer_credit` /
   `consumer_credit_bytes` (#292: `min(client request, server cap)`, or the server default
   when the client requests nothing) at its `Connect` and caches them for that connection
   only; a re-`Connect` re-negotiates idempotently. The negotiation is per connection, so the
   re-advertise-from-scratch rule holds: a new connection's credit is its own negotiated value,
   never inherited.
-- The broker **never** carries a previous connection's in-flight count, its `leased`
-  set, or any "outstanding credit" into the new connection. The new connection's
-  flow control is computed entirely from its own (initially empty) `leased` set.
+- The broker **never** carries a previous connection's in-flight count or any
+  "outstanding credit" into the new connection. The new connection's flow control
+  is computed entirely from the messages that it holds itself, none at first.
 - The messages the old connection had leased but not acked are governed by the lease
   timeout (#9): they expire and become available for redelivery to whichever
   connection next fetches the group, counted against THAT connection's credit. The
@@ -485,7 +485,7 @@ deliverable); the **bytes on the wire and the broker/producer logic are the #11 
   count into the new connection. The reconnect reset rule
   ([Part 1](#the-reconnect-credit-reset-rule)) forecloses it: credit is always
   re-advertised per connect and never inherited, the new connection's window is
-  computed from its own empty `leased` set, and the lease timeout (#9) redelivers the
+  computed from the messages that it holds itself, and the lease timeout (#9) redelivers the
   old connection's un-acked messages. The in-flight-versus-granted gauge (#16) makes
   any residual desync observable.
 - **A producer ignoring pause must never block the broker.** PFLOW resolves a
@@ -526,8 +526,9 @@ deliverable); the **bytes on the wire and the broker/producer logic are the #11 
 - [WAL.md](WAL.md): the durable-log overflow policy (drop-new / drop-oldest) that a
   held zero-credit window backs onto and that every PFLOW shed funnels into.
 - `crates/ironbus-server/src/session.rs`: `Session::grant` (the implemented
-  consumer-credit accounting), the per-connection `leased` set, and
-  `check_leases` (#65 redelivery accounting).
+  consumer-credit accounting).
+- `crates/ironbus-core/src/lease.rs`: `LeaseTable::held_by` (what each connection
+  holds, #65 redelivery accounting).
 - `crates/ironbus-server/src/engine.rs`: `DEFAULT_CONSUMER_CREDIT` (2048, the
   auto-tune ceiling) and `DEFAULT_CONSUMER_CREDIT_BYTES` (8 MiB), the standing
   per-connection ceilings.

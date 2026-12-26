@@ -9,7 +9,7 @@ use super::{
 use ironbus_core::clock::Clock;
 use ironbus_core::cursor::BoundedAck;
 use ironbus_core::keyshared::MemberId;
-use ironbus_core::lease::{ExtendOutcome, LeaseToken, NackOutcome};
+use ironbus_core::lease::{ExtendOutcome, Held, LeaseToken, NackOutcome};
 use ironbus_core::types::Offset;
 use ironbus_proto::message::AckOp;
 use ironbus_storage::dlq::DeadLetterReason;
@@ -78,17 +78,6 @@ pub enum Settled {
     NotHeld,
 }
 
-/// Whether a consumer holds a message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hold {
-    /// It does, and it has time left for it.
-    InTime,
-    /// Its time is over, but nobody has got the message since. So it can still settle it.
-    Overdue,
-    /// It does not: it has settled the message, or the message was delivered again.
-    Lost,
-}
-
 impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// How long a consumer of `group` can do nothing before it has to make room, because others have to wait for it. That is
     /// the time that it has for a message. `None` if nobody has to wait for it.
@@ -117,13 +106,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let GroupRef { stream, part, name } = *group;
         match part {
             StreamPart::Whole => self.poll_in_stream_member(stream, name, member, now),
-            StreamPart::Partition(partition) => self.poll_partition(stream, partition, name, now),
-            StreamPart::Levels => self.poll_priority(stream, name, now),
+            StreamPart::Partition(partition) => {
+                self.poll_partition_member(stream, partition, name, member, now)
+            }
+            StreamPart::Levels => self.poll_priority_member(stream, name, member, now),
         }
     }
 
-    /// Does what a consumer of `group` wants with the message that it holds with `token`. A nack looks at `delay_ms`, as
-    /// [`Engine::nack`] says.
+    /// Does what the consumer `member` of `group` wants with the message that it holds with `token`. Nobody else can do that
+    /// (#175). A nack looks at `delay_ms`, as [`Engine::nack`] says.
     ///
     /// # Errors
     /// [`EngineError::GenerationExhausted`] from a nack, or what [`Engine::term_in`] returns. The consumer still holds
@@ -131,10 +122,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn settle(
         &mut self,
         group: &GroupRef<'_>,
+        member: MemberId,
         token: &LeaseToken,
         op: AckOp,
         delay_ms: u64,
     ) -> Result<Settled, EngineError> {
+        if !self.holds(group, member, token) {
+            return Ok(Settled::NotHeld);
+        }
         let is_done = match op {
             AckOp::Ack => self.confirm(group, token) == AckResult::Acked,
             AckOp::Nack => self.give_back(group, token, delay_ms)? == NackResult::Requeued,
@@ -157,21 +152,35 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(Settled::Done)
     }
 
-    /// Whether a consumer of `group` still holds the message that it got with `token`. This changes nothing.
-    #[must_use]
-    pub fn hold(&self, group: &GroupRef<'_>, token: &LeaseToken) -> Hold {
+    /// Whether the consumer `member` of `group` holds the message that it got with `token`. It does until it has settled the
+    /// message, or until the message is delivered again, even if its time is over before that.
+    pub(super) fn holds(&self, group: &GroupRef<'_>, member: MemberId, token: &LeaseToken) -> bool {
+        self.group_with(group, token)
+            .is_some_and(|(g, token)| g.backlog.leases().holds(member, &token))
+    }
+
+    /// What the consumer `member` of `group` is working on: the messages that it holds, as long as it has time for them.
+    /// This decides how many more it can get (#65, #275).
+    pub fn held_by(&mut self, group: &GroupRef<'_>, member: MemberId) -> Held {
         let now = self.log.now_monotonic();
-        match self.group_with(group, token) {
-            // While a group is paused, the time does not run (#771).
-            Some((g, token))
-                if g.backlog
-                    .leases()
-                    .holds_active(&token, g.lease_observe_now(now)) =>
-            {
-                Hold::InTime
+        let mut held = Held::default();
+        for log in self.logs_of_group(group) {
+            if let Some(g) = self.group_at_mut(&log, group.name) {
+                // While a group is paused, the time does not run (#771).
+                let now = g.lease_observe_now(now);
+                let Held { messages, bytes } = g.backlog.held_by(member, now);
+                held.messages = held.messages.saturating_add(messages);
+                held.bytes = held.bytes.saturating_add(bytes);
             }
-            Some((g, token)) if g.backlog.leases().deliveries(&token).is_some() => Hold::Overdue,
-            _ => Hold::Lost,
+        }
+        held
+    }
+
+    /// Notes that a message has not reached the consumer of `group` that got it with `token`. So nobody holds it. It is
+    /// delivered again when its time is over.
+    pub fn mark_undelivered(&mut self, group: &GroupRef<'_>, token: &LeaseToken) {
+        if let Some((g, token)) = self.group_with_mut(group, token) {
+            g.backlog.mark_undelivered(&token);
         }
     }
 
@@ -312,7 +321,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// The group, and `token` with the offset that the message has in its log. `None` if there is no such group.
-    fn group_with(
+    pub(super) fn group_with(
         &self,
         group: &GroupRef<'_>,
         token: &LeaseToken,

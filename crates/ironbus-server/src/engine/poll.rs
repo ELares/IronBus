@@ -139,7 +139,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
                 // The messages after it wait, too, so that they stay in order.
                 Seen::NotDue => return Ok(Found::Nothing),
                 Seen::Expired(record) => self.expire(offset, record)?,
-                Seen::Free(record) => self.take(offset, record)?,
+                Seen::Free(record) => self.take(offset, member, record)?,
                 Seen::Compacted(to) => Some(self.skip(offset, to, Cause::Compacted)),
                 Seen::Damaged(range) => {
                     Some(self.skip(offset, Offset::new(range.to), Cause::Damaged(range)))
@@ -229,8 +229,13 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         }))
     }
 
-    /// Leases a message to the consumer, unless there are too many retries at the moment or it was delivered too often.
-    fn take(&mut self, offset: Offset, record: OwnedRecord) -> Result<Option<Found>, EngineError> {
+    /// Leases a message to `member`, unless there are too many retries at the moment or it was delivered too often.
+    fn take(
+        &mut self,
+        offset: Offset,
+        member: MemberId,
+        record: OwnedRecord,
+    ) -> Result<Option<Found>, EngineError> {
         if self.is_put_off(offset) {
             return Ok(None);
         }
@@ -246,7 +251,15 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
                 reason,
             }));
         }
-        self.group.backlog.mark_delivered(offset, &record.key);
+        let delivery = Delivery {
+            offset,
+            token,
+            deliveries,
+            record,
+        };
+        let (key, size) = (&delivery.record.key, delivery.size());
+        let backlog = &mut self.group.backlog;
+        backlog.mark_delivered(member, offset, key, size);
         self.counters.delivered = self.counters.delivered.saturating_add(1);
         if deliveries > 1 {
             self.counters.redelivered = self.counters.redelivered.saturating_add(1);
@@ -255,12 +268,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
             let name = self.stream.name().as_bytes();
             self.registry.record_stream_delivered(name);
         }
-        Ok(Some(Found::Message(Delivery {
-            offset,
-            token,
-            deliveries,
-            record,
-        })))
+        Ok(Some(Found::Message(delivery)))
     }
 
     fn claim(&mut self, offset: Offset) -> Result<Option<(LeaseToken, u32)>, EngineError> {
@@ -341,11 +349,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Gets the next message for the consumer `member` of the group `group` of `stream`, or what it has to know instead.
     /// The default stream has the name `""`. `now` is the monotonic time.
     ///
-    /// The message is leased to the consumer. If it does not settle the message in time, the message comes again, to this
-    /// consumer or to another one. The group is created if there is none, and starts with the first message.
+    /// The message is leased to the consumer ([`Engine::held_by`]). If it does not settle the message in time, the message
+    /// comes again, to this consumer or to another one. The group is created if there is none, and starts with the first
+    /// message.
     ///
     /// In a key-shared group (#64), a consumer gets only the messages whose keys are assigned to it, and a message only
-    /// comes after all earlier ones with the same key are settled. Any other group ignores `member`.
+    /// comes after all earlier ones with the same key are settled.
     ///
     /// # Errors
     /// - [`EngineError::InvalidStreamName`] or [`EngineError::InvalidGroupName`].
@@ -377,8 +386,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.poll_log(&log, group, member, now)
     }
 
-    /// Gets the next message in the partition `partition` of `stream` for `group`, or what the consumer has to know
-    /// instead. A group has a position of its own in each partition.
+    /// Gets the next message in the partition `partition` of `stream` for `group`, for a consumer that has no
+    /// [`MemberId`], or what it has to know instead. A group has a position of its own in each partition.
     ///
     /// # Errors
     /// As [`Engine::poll_in_stream_member`], and [`EngineError::UnknownStream`] if there is no such partition.
@@ -389,14 +398,27 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         group: &str,
         now: u64,
     ) -> Result<Poll, EngineError> {
+        self.poll_partition_member(stream, partition, group, MemberId::default(), now)
+    }
+
+    /// [`Engine::poll_partition`] for the consumer `member`.
+    pub(super) fn poll_partition_member(
+        &mut self,
+        stream: &str,
+        partition: u32,
+        group: &str,
+        member: MemberId,
+        now: u64,
+    ) -> Result<Poll, EngineError> {
         let (stream, part) = (StreamId::named(stream)?, Some(partition));
         let log = LogId { stream, part };
         self.group_in(&log, group, now)?.touched = true;
-        self.poll_log(&log, group, MemberId::default(), now)
+        self.poll_log(&log, group, member, now)
     }
 
-    /// Gets the next message of the priority stream `stream` for `group`, or what the consumer has to know instead: from
-    /// the highest priority level that has one (#553). So a lower level gets its turn only when all higher ones are done.
+    /// Gets the next message of the priority stream `stream` for `group`, for a consumer that has no [`MemberId`], or what
+    /// it has to know instead: from the highest priority level that has one (#553). So a lower level gets its turn only
+    /// when all higher ones are done.
     ///
     /// All offsets say which level they mean. A consumer gives them back as they are.
     ///
@@ -406,6 +428,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         &mut self,
         stream: &str,
         group: &str,
+        now: u64,
+    ) -> Result<Poll, EngineError> {
+        self.poll_priority_member(stream, group, MemberId::default(), now)
+    }
+
+    /// [`Engine::poll_priority`] for the consumer `member`.
+    pub(super) fn poll_priority_member(
+        &mut self,
+        stream: &str,
+        group: &str,
+        member: MemberId,
         now: u64,
     ) -> Result<Poll, EngineError> {
         let stream = StreamId::named(stream)?;
@@ -427,7 +460,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let mut log = LogId { stream, part };
         for level in (0..levels).rev() {
             log.part = Some(level);
-            match self.poll_log(&log, group, MemberId::default(), now)? {
+            match self.poll_log(&log, group, member, now)? {
                 Poll::Idle => {}
                 found => return Ok(with_level(PartitionIndex::new(level), found)),
             }
@@ -484,9 +517,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let buries_expired = self.dead_letter_expired && self.dead_letters.has_exchange();
         let (groups, source) = match (log.part, &self.shared_wal) {
             (Some(part), _) => {
-                let consumers = self
-                    .partition_consumers
-                    .get_mut(&(log.stream.clone(), part));
+                let consumers = self.partition_consumers.get_mut(log);
                 let parts = self.partitioned.get(&log.stream);
                 let log = parts.and_then(|parts| parts.partition(PartitionIndex::new(part)));
                 (consumers.map(|c| &mut c.groups), log.map(Source::Log))
@@ -579,9 +610,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 name: stream.name().to_string(),
             });
         }
+        let (stream, part) = (stream.clone(), Some(part));
         let consumers = self
             .partition_consumers
-            .entry((stream.clone(), part))
+            .entry(LogId { stream, part })
             .or_insert_with(NamedStream::new);
         consumers.group(name, self.max_groups, self.lease_config, now)
     }

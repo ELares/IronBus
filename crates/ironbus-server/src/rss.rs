@@ -178,15 +178,16 @@ pub const FIXED_OVERHEAD_BYTES: u64 = 4 * 1024 * 1024;
 /// charging the unrealized virtual reservation.
 pub const PER_CONNECTION_STACK_BYTES: u64 = 64 * 1024;
 
-/// What a message takes that a group has delivered and nobody has confirmed (`docs/RAM_BUDGET.md` term 3): its lease, and
-/// its place in the order of the deadlines. That is up to 112 bytes, because the nodes of the trees are only about half
-/// full. A message that was confirmed out of order takes less.
-pub const PER_LEASE_BYTES: u64 = 128;
+/// What a message takes that a group has delivered and nobody has confirmed (`docs/RAM_BUDGET.md` term 3): its lease, its
+/// place in the order of the deadlines, and what its consumer holds in all. That is up to 182 bytes, because the nodes of the
+/// trees are only about half full, and each message can have a consumer of its own. If one consumer has all of them, each
+/// takes up to 133. A message that was confirmed out of order takes less.
+pub const PER_LEASE_BYTES: u64 = 192;
 
 /// What such a message takes in addition if the consumers of its group share keys: its key, and its places among the
 /// messages that wait for their turn. It takes most when its lease has ended and another consumer has come across it, up to
-/// 265 bytes with the lease.
-pub const PER_SHARED_KEY_BYTES: u64 = 160;
+/// 281 bytes with the lease.
+pub const PER_SHARED_KEY_BYTES: u64 = 112;
 
 /// How many full byte IMAGES of the store the in-memory PRODUCTION backend retains at steady state,
 /// the multiplier the #445 footprint proof charges per stored byte under `--storage memory`. After
@@ -541,7 +542,7 @@ mod tests {
     use ironbus_core::backlog::Backlog;
     use ironbus_core::cursor::AckCursor;
     use ironbus_core::keyshared::MemberId;
-    use ironbus_core::lease::{Claim, LeaseConfig, LeaseTable};
+    use ironbus_core::lease::{Claim, ExtendOutcome, LeaseConfig, LeaseTable};
     use ironbus_core::ttl::Deadline;
     use ironbus_core::types::Offset;
 
@@ -588,12 +589,28 @@ mod tests {
         assert!(bytes > counted / 2, "{bytes} bytes for {HELD} messages");
     }
 
+    /// Each message has a consumer of its own. Then every seventh one gets more time. That takes one entry from each node
+    /// of the tree with the deadlines, so these are as empty as they can be.
     #[test]
     fn a_held_message_takes_no_more_than_the_budget_counts() {
         let fill = |group: &mut Backlog, messages| {
+            let mut later = Vec::new();
             for now in 0..messages {
-                let offset = group.next_free(MemberId::default(), Offset::ZERO, now, 0);
-                assert!(matches!(group.claim(offset, now), Claim::Granted { .. }));
+                let consumer = MemberId::new(now);
+                let offset = group.next_free(consumer, Offset::ZERO, now, 0);
+                let Claim::Granted { token, .. } = group.claim(offset, now) else {
+                    panic!("message {now} is not free");
+                };
+                group.mark_delivered(consumer, offset, b"", 1);
+                if now % 7 == 0 {
+                    later.push(token);
+                }
+            }
+            for (now, token) in (messages..).zip(later) {
+                assert!(matches!(
+                    group.extend(&token, now),
+                    ExtendOutcome::Extended(_)
+                ));
             }
         };
         check_group(fill, PER_LEASE_BYTES);
@@ -612,7 +629,7 @@ mod tests {
                 let offset = group.next_free(owner, Offset::ZERO, 0, 0);
                 assert!(group.admit(owner, offset, &key, deadline));
                 assert!(matches!(group.claim(offset, 0), Claim::Granted { .. }));
-                group.mark_delivered(offset, &key);
+                group.mark_delivered(owner, offset, &key, 1);
             }
             for number in 0..messages {
                 let offset = group.next_free(other, Offset::new(number), u64::MAX, 0);
