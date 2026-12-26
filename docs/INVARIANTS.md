@@ -373,7 +373,7 @@ code, so a subsystem author must hold them too.
   Where: `EngineConfig`, `Engine::produce` and `append_making_room` in
   `crates/ironbus-server/src/engine.rs`; the window of a group in
   `crates/ironbus-server/src/engine/poll.rs`; the credit
-  accounting via `LeaseTable::holds_active` in `crates/ironbus-core/src/lease.rs`;
+  accounting via `LeaseTable::held_by` in `crates/ironbus-core/src/lease.rs`;
   the byte cap in `Log::append` / `LogConfig` in
   `crates/ironbus-storage/src/log.rs`.
 

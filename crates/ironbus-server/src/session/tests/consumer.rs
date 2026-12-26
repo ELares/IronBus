@@ -3,7 +3,7 @@
 //! every kind of stream, also for those of a tenant.
 
 use super::*;
-use crate::engine::{AckResult, NackResult};
+use crate::engine::{decompose_priority_offset, AckResult, NackResult};
 use crate::obs::tests::logged;
 use ironbus_core::backpressure::CreditAutotuner;
 use ironbus_core::compress::{Codec, CODEC_ID_LZ4};
@@ -85,7 +85,7 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
         broker
     }
 
-    /// Publishes to this partition of a partitioned stream, and to level 1 of a priority stream.
+    /// Publishes to this partition of a partitioned stream, or to this level of a priority stream.
     fn publish(&self, number: u8, partition: u32) {
         self.publish_with(number, partition, b"");
     }
@@ -115,7 +115,10 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
             "default" => e.produce(&message),
             "default of a tenant" => e.produce_in_stream("acme", &message),
             "named of a tenant" => e.produce_in_stream("acme/orders", &message),
-            _ => e.produce_in_stream_prioritized("orders", &message, 1),
+            _ => {
+                let level = u8::try_from(partition).unwrap();
+                e.produce_in_stream_prioritized("orders", &message, level)
+            }
         };
         published.unwrap();
     }
@@ -129,7 +132,7 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
         let is_tenant = self.kind.ends_with("of a tenant");
         let (session, connect) = if is_tenant {
             let auth = Arc::clone(&self.auth);
-            let session = Session::with_member_id_and_auth(MemberId::new(1), auth, None);
+            let session = Session::with_member_id_and_auth(next_member_id(), auth, None);
             (session, mt_connect(TOKEN, true))
         } else {
             (Session::new(), streams_connect_frame())
@@ -138,16 +141,7 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
         let mut consumer = Consumer { broker, session };
         consumer.send(&connect);
         if !self.kind.starts_with("default") {
-            let mut body = Vec::new();
-            let sub = ironbus_proto::message::SubToBody {
-                stream_id: b"orders",
-                group: b"w",
-                partition: (self.kind == "partitioned").then_some(partition),
-                ephemeral: false,
-            };
-            ironbus_proto::message::encode_sub_to(&sub, &mut body).unwrap();
-            let reply = consumer.send(&frame(FrameType::SubTo, &body));
-            assert_eq!(one_response(&reply).0, FrameType::Ok, "{}", self.kind);
+            consumer.subscribe(partition);
         }
         consumer
     }
@@ -213,6 +207,26 @@ impl<F: Filesystem + Clone + 'static> Consumer<'_, F> {
         let sent = self.session.process(&self.broker.e, frame, &mut out);
         sent.unwrap();
         out
+    }
+
+    /// Subscribes to the stream, or to this partition of it.
+    fn subscribe(&mut self, partition: u32) {
+        let kind = self.broker.kind;
+        let sub = ironbus_proto::message::SubToBody {
+            stream_id: b"orders",
+            group: b"w",
+            partition: (kind == "partitioned").then_some(partition),
+            ephemeral: false,
+        };
+        let mut body = Vec::new();
+        ironbus_proto::message::encode_sub_to(&sub, &mut body).unwrap();
+        let reply = self.send(&frame(FrameType::SubTo, &body));
+        assert_eq!(one_response(&reply).0, FrameType::Ok, "{kind}");
+    }
+
+    /// How many messages the consumer is working on.
+    fn in_flight(&self) -> u32 {
+        held(&self.session, &self.broker.e).messages
     }
 
     /// Asks for up to so many messages.
@@ -349,6 +363,16 @@ fn a_silent_consumer_has_to_make_room_for_others() {
     }
     let mut single = connect_and_sub(&e, MemberId::new(3), b"single");
     assert_eq!(is_in_the_way(&mut single), [false, true]);
+
+    // A subscription to a subject makes nobody a member of the group.
+    let mut guest = connect_streams_and_sub_to(&e, MemberId::new(4), b"orders", b"workers");
+    guest.subject_filter_enabled = true;
+    let mut answer = Vec::new();
+    let subscribe = subsub_frame(b"a.*", b"single", 1);
+    guest.process(&e, &subscribe, &mut answer).unwrap();
+    assert_eq!(one_response(&answer).0, FrameType::Ok);
+    assert_eq!((guest.stream(), guest.subscription()), ("", "single"));
+    assert_eq!(is_in_the_way(&mut guest), [false, false]);
 }
 
 /// Both ways to ask for messages give the same ones, from whatever the consumer reads.
@@ -377,7 +401,7 @@ fn a_consumer_can_do_everything_with_its_message() {
             let token = consumer.get_only();
             assert_eq!(consumer.settle(op, token), 1, "{kind}: {op:?}");
             let is_done = matches!(op, AckOp::Ack | AckOp::Term);
-            let is_held = !consumer.session.leased.is_empty();
+            let is_held = consumer.in_flight() == 1;
             assert_eq!(is_held, op == AckOp::Progress, "{kind}: {op:?}");
 
             // Only a message that was given back comes again at once. Another one comes when its time is over, if it is
@@ -762,7 +786,7 @@ fn a_message_that_a_consumer_cannot_read_does_not_hold_up_others() {
                 assert_eq!(payloads, [[0], [2], [3]], "{case}");
                 let is_batched = takes_batches && kind == "default";
                 assert_eq!(batches, vec![2; usize::from(is_batched)], "{case}");
-                assert_eq!(consumer.session.in_flight(), 3, "{case}");
+                assert_eq!(consumer.in_flight(), 3, "{case}");
                 assert_eq!(consumer.get_by(verb, 10), [], "{case}");
 
                 broker.wait(30);
@@ -802,7 +826,7 @@ fn a_consumer_only_gets_compressed_messages_that_it_can_read() {
             let expected: &[usize] = if reads_compressed { &[5] } else { &[2, 2] };
             assert_eq!(batches, expected, "{case}");
             assert_eq!(messages.len(), 6, "{case}");
-            assert_eq!(consumer.session.in_flight(), 6, "{case}");
+            assert_eq!(consumer.in_flight(), 6, "{case}");
             for (number, (offset, flags, payload)) in messages.into_iter().enumerate() {
                 assert_eq!(offset, number as u64, "{case}");
                 let is_compressed = flags & RecordFlags::COMPRESSED.bits() != 0;
@@ -920,7 +944,8 @@ fn a_fetch_with_a_time_limit_ends_in_time() {
         session.process(&e, &request, &mut out).unwrap();
         let count = flow_end_count(&out);
         assert!(count > 0, "{limit_s} s: {count}");
-        assert_eq!(session.in_flight() == 10, is_all, "{limit_s} s: {count}");
+        let held = held(&session, &e).messages;
+        assert_eq!(held == 10, is_all, "{limit_s} s: {count}");
         // It can take a little longer, because it is not cut off in the middle of a message.
         let took = clock.0.now_monotonic_nanos() - start;
         assert!(took < (limit_s + 10) * 1_000_000_000, "{limit_s} s: {took}");
@@ -983,7 +1008,7 @@ fn an_answer_ends_when_a_message_cannot_be_read() {
                     });
                     let got: usize = messages.sum();
                     // It got each message that it holds, and it can go on with the next request.
-                    assert_eq!(got, consumer.session.in_flight() as usize, "{case}");
+                    assert_eq!(got, consumer.in_flight() as usize, "{case}");
                     let rest = messages_and_batches(&consumer.ask(verb, 10)).0;
                     assert_eq!(got + rest.len(), 3, "{case}");
                     if is_through {
@@ -1019,7 +1044,7 @@ fn a_consumer_does_not_hold_messages_that_were_deleted() {
             }
             let frames = decode_all(&consumer.ask(verb, 1));
             assert_eq!(frames[0].0, FrameType::Truncated, "{kind}, {verb:?}");
-            assert_eq!(consumer.session.in_flight(), 0, "{kind}, {verb:?}");
+            assert_eq!(consumer.in_flight(), 0, "{kind}, {verb:?}");
             assert!(!consumer.get_by(verb, 10).is_empty(), "{kind}, {verb:?}");
         }
     }
@@ -1053,7 +1078,7 @@ fn the_window_grows_with_each_answer_that_fills_it() {
         }
         // It gives one back, so it may hold fewer than it does. Then it gets nothing.
         assert_eq!(consumer.settle(AckOp::Nack, last), 1, "{verb:?}");
-        assert_eq!(consumer.session.in_flight(), 127, "{verb:?}");
+        assert_eq!(consumer.in_flight(), 127, "{verb:?}");
         for wanted in [0, 10] {
             assert_eq!(consumer.window(), Some(96), "{verb:?}, {wanted}");
             assert_eq!(consumer.get_by(verb, wanted), [], "{verb:?}, {wanted}");
@@ -1221,6 +1246,112 @@ fn a_consumer_that_gives_a_message_back_may_hold_fewer() {
         broker.consumer().get_only();
         assert_eq!(consumer.settle(AckOp::Nack, second), 0, "{kind}");
         assert_eq!(consumer.window(), Some(500), "{kind}");
+    }
+}
+
+/// A consumer can hold two messages here. One whose time was over does not count, also not while the broker puts off its
+/// redelivery because there are too many (#402). It can still be confirmed.
+#[test]
+fn a_message_that_comes_again_later_takes_no_place() {
+    for kind in KINDS {
+        let config = EngineConfig {
+            consumer_credit: 2,
+            retry_budget_ratio_per_million: 1,
+            retry_budget_window_ms: 1,
+            ..test_config()
+        };
+        let broker = Broker::open(kind, InMemoryFs::new(), config, 2);
+        let mut consumer = broker.consumer();
+        let late = consumer.get(2);
+        assert_eq!(late.len(), 2, "{kind}");
+        broker.wait(30);
+        for _ in 0..1000 {
+            broker.e.engine_mut().retry_budget_record_shed();
+        }
+        for number in 2..5 {
+            broker.publish(number, 1);
+            let token = consumer.get_only();
+            assert_eq!(consumer.settle(AckOp::Ack, token), 1, "{kind}");
+        }
+        let retries = broker.e.engine_mut().backpressure_snapshot().retry_shed;
+        assert_eq!(retries, 2, "{kind}: both are put off");
+        for token in late {
+            assert_eq!(consumer.settle(AckOp::Ack, token), 1, "{kind}");
+        }
+    }
+}
+
+/// Only the connection that got a message can settle it (#175), although others can find out its offset and its generation.
+#[test]
+fn a_consumer_cannot_settle_the_message_of_another() {
+    for kind in KINDS {
+        for op in OPS {
+            let broker = Broker::new(kind, 1);
+            let (mut consumer, mut other) = (broker.consumer(), broker.consumer());
+            let token = consumer.get_only();
+            assert_eq!(other.settle(op, token), 0, "{kind}: {op:?}");
+            broker.wait(30);
+            // Its time is over, but nobody has got it since.
+            assert_eq!(other.settle(op, token), 0, "{kind}: {op:?}");
+            assert_eq!(consumer.settle(op, token), 1, "{kind}: {op:?}");
+        }
+    }
+}
+
+/// Whoever chooses the id of a session takes a small one. So the others get large ones.
+#[test]
+fn a_session_gets_an_id_that_no_other_has() {
+    let [first, second] = [Session::new(), Session::default()].map(|s| s.member_id.0.get());
+    assert_ne!(first, second);
+    assert!(first.min(second) >= 1 << 63);
+}
+
+/// A consumer that subscribes to the same group again still holds what it got before.
+#[test]
+fn a_consumer_keeps_its_messages_when_it_subscribes_again() {
+    for kind in KINDS.into_iter().filter(|k| !k.starts_with("default")) {
+        let broker = Broker::new(kind, 3);
+        let mut consumer = broker.consumer();
+        let got = consumer.get(10);
+        assert_eq!(got.len(), 2, "{kind}: it can hold two");
+        consumer.subscribe(1);
+        assert_eq!(consumer.get(10), [], "{kind}");
+        for token in got {
+            assert_eq!(consumer.settle(AckOp::Ack, token), 1, "{kind}");
+        }
+        assert_eq!(consumer.get(10).len(), 1, "{kind}");
+    }
+}
+
+/// Each level of a priority stream is a log of its own. If messages of one are deleted, a consumer still holds those of
+/// the others.
+#[test]
+fn a_consumer_keeps_the_messages_of_the_other_levels() {
+    for deleted in 0..2 {
+        let mut config = EngineConfig {
+            disk_full_policy: DiskFullPolicy::DropOldest,
+            ..test_config()
+        };
+        // A segment has two messages, and each level has room for three segments.
+        config.log.max_segment_bytes = 160;
+        config.log.max_total_bytes = 300;
+        let broker = Broker::open("priority", InMemoryFs::new(), config, 0);
+        broker.publish(0, 0);
+        broker.publish(1, 1);
+        let mut consumer = broker.consumer();
+        let got = consumer.get(10);
+        assert_eq!(got.len(), 2);
+        for number in 2..12 {
+            broker.publish(number, deleted);
+        }
+        let frames = decode_all(&consumer.ask(FrameType::Flow, 1));
+        assert_eq!(frames[0].0, FrameType::Truncated, "{deleted}");
+        assert_eq!(consumer.in_flight(), 1, "{deleted}");
+        for token in got {
+            let (level, _) = decompose_priority_offset(token.0);
+            let is_there = u8::from(level != deleted);
+            assert_eq!(consumer.settle(AckOp::Ack, token), is_there, "{deleted}");
+        }
     }
 }
 

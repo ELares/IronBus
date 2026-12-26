@@ -138,10 +138,9 @@ when deciding where to deploy the broker.
   `consumer_credit` un-acked messages — a window that auto-tunes from a 64 floor
   toward a 2048 ceiling (the default) and is RAM-bounded by the firm
   `consumer_credit_bytes` byte budget — derived from the connection-scoped
-  `leased` set, so a stuck consumer pins only its own slots and cannot consume a
+  count of what it holds, so a stuck consumer pins only its own slots and cannot consume a
   peer's budget in a competing group
-  (`crates/ironbus-server/src/session.rs`, the `Session::credit_ceiling` /
-  `leased` accounting).
+  (`crates/ironbus-server/src/session.rs`, `Session::grant`).
 - **Resource exhaustion via disk.**
   *Mitigated (bounded, not unlimited).* The durable-log byte cap
   (`LogConfig::max_total_bytes`, `0` = unlimited default) sheds an over-cap produce
@@ -201,7 +200,7 @@ contains controls that actually run.
 | Named-group cap (default 1024) + name validation (1 to 128 graphic-ASCII) | `validate_group_name` / `poll_in`, `engine.rs` | T7 (group-name memory exhaustion, #240) |
 | Named-stream cap (default 1024), in which each partition counts, and at most 4096 partitions per stream | `check_stream_cap` / `check_partition_cap`, `engine.rs` | T7 (memory, file-handle and disk exhaustion, #863) |
 | Dedup producer-window cap (default 4096) with LRU eviction + 256-byte `producer_id`/`msg_id` caps | `DedupRegistry::make_room_for`, `dedup.rs`; `Session::handle_pub`, `session.rs` | T7 (distinct-`producer_id` dedup memory exhaustion, #33) |
-| Per-consumer credit (message count auto-tunes 64 floor -> 2048 ceiling, RAM-bounded by the firm 8 MiB byte budget) bounds one connection's in-flight set | `Session` credit / `leased`, `session.rs` | T7 (one consumer starving peers, #65, #552) |
+| Per-consumer credit (message count auto-tunes 64 floor -> 2048 ceiling, RAM-bounded by the firm 8 MiB byte budget) bounds one connection's in-flight set | `Session::grant`, `session.rs` | T7 (one consumer starving peers, #65, #552) |
 | Durable-log byte cap + drop-new shed; consumer-safe retention reaper | `Log` byte cap / `Log::reap`, `engine.rs` | T7 (disk exhaustion, #10 / #13) |
 | Record body CRC32C (+ xxh3-64 for large records); CRC'd dual-slot checkpoint | `codec` / `checkpoint.rs` | T-file (bit-rot / torn write integrity) |
 | Bounded-loss fail-closed recovery (refuse to exceed the loss cap) | `check_recovery`, `loss.rs` | T-file (unbounded silent loss, I3 / #120) |

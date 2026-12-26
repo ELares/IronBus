@@ -191,9 +191,7 @@ impl LeaderLease {
     /// monotonic time `now`. A write is fenced when EITHER its epoch is older than the lease's
     /// epoch (a superseded leader) OR the lease itself has expired (even the current leader
     /// must stop acting once its lease lapses). Only a write under the SAME, still-VALID lease
-    /// epoch is allowed through — the cluster analogue of [`LeaseTable::holds_active`].
-    ///
-    /// [`LeaseTable::holds_active`]: crate::lease::LeaseTable::holds_active
+    /// epoch is allowed through.
     #[must_use]
     pub const fn fences(self, epoch: LeaderEpoch, now: u64) -> bool {
         // Fenced if the writer's epoch is not the current leadership's, or if the lease lapsed.

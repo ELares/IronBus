@@ -117,11 +117,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Every log that a group reads, or has read.
     pub(super) fn logs_with_groups(&self) -> Vec<LogId> {
         let named = self.named_streams.keys().cloned().map(LogId::of);
-        let parts = self.partition_consumers.keys();
-        let parts = parts.map(|(stream, part)| LogId {
-            stream: stream.clone(),
-            part: Some(*part),
-        });
+        let parts = self.partition_consumers.keys().cloned();
         std::iter::once(LogId::root())
             .chain(named)
             .chain(parts)
@@ -169,7 +165,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// The groups that read `log`, and what the disk says about them.
     pub(super) fn groups_of(&self, log: &LogId) -> Option<(&Groups, &SavedPositions)> {
         let consumers = match log.part {
-            Some(part) => self.partition_consumers.get(&(log.stream.clone(), part))?,
+            Some(_) => self.partition_consumers.get(log)?,
             None if log.stream.is_default() => {
                 return Some((&self.groups, &self.group_last_checkpointed));
             }
@@ -184,10 +180,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         log: &LogId,
     ) -> Option<(&mut Groups, &mut SavedPositions)> {
         let consumers = match log.part {
-            Some(part) => {
-                let key = (log.stream.clone(), part);
-                self.partition_consumers.get_mut(&key)?
-            }
+            Some(_) => self.partition_consumers.get_mut(log)?,
             None if log.stream.is_default() => {
                 return Some((&mut self.groups, &mut self.group_last_checkpointed));
             }

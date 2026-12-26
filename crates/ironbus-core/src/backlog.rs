@@ -8,7 +8,7 @@
 
 use crate::cursor::{AckCursor, BoundedAck};
 use crate::keyshared::{KeyRouter, MemberId, RouteDecision};
-use crate::lease::{AckOutcome, Claim, ExtendOutcome, LeaseTable, LeaseToken, NackOutcome};
+use crate::lease::{AckOutcome, Claim, ExtendOutcome, Held, LeaseTable, LeaseToken, NackOutcome};
 use crate::ttl::Deadline;
 use crate::types::Offset;
 use std::collections::BTreeSet;
@@ -92,6 +92,12 @@ impl Backlog {
             .is_some_and(|router| router.leave(member))
     }
 
+    /// What `member` is working on at `now`: the messages that it has got and not settled, and still has time for.
+    pub fn held_by(&mut self, member: MemberId, now: u64) -> Held {
+        self.find_expired(now);
+        self.leases.held_by(member)
+    }
+
     /// Lets the next consumer look at each free message again, because something else has changed that decides who gets it.
     pub fn look_again(&mut self) {
         if let Some(router) = &mut self.router {
@@ -112,9 +118,7 @@ impl Backlog {
         now: u64,
         now_unix_millis: u64,
     ) -> Offset {
-        while let Some(offset) = self.leases.take_expired(now) {
-            self.open.insert(offset.get());
-        }
+        self.find_expired(now);
         if let Some(router) = &mut self.router {
             while let Some(offset) = router.take_expired(now_unix_millis) {
                 self.open.insert(offset.get());
@@ -180,12 +184,18 @@ impl Backlog {
         claim
     }
 
-    /// Notes that a leased message goes to a consumer. In a key-shared group, no other message with its key is delivered
-    /// until it is done.
-    pub fn mark_delivered(&mut self, offset: Offset, key: &[u8]) {
+    /// Notes that a leased message with this key and size goes to `member` ([`LeaseTable::mark_delivered`]). In a key-shared
+    /// group, no other message with its key is delivered until it is done.
+    pub fn mark_delivered(&mut self, member: MemberId, offset: Offset, key: &[u8], bytes: usize) {
+        self.leases.mark_delivered(member, offset, bytes);
         if let Some(router) = &mut self.router {
             router.mark_in_flight(key, offset);
         }
+    }
+
+    /// Notes that a message has not reached its consumer ([`LeaseTable::mark_undelivered`]). Its key stays busy with it.
+    pub fn mark_undelivered(&mut self, token: &LeaseToken) {
+        self.leases.mark_undelivered(token);
     }
 
     /// Confirms the message of a lease, and remembers at most `max_runs` runs of messages that are confirmed after the
@@ -279,6 +289,13 @@ impl Backlog {
         let had_leases = self.forget(end, Offset::new(u64::MAX));
         self.seen_to = self.seen_to.min(end.get());
         is_moved || had_leases
+    }
+
+    /// The messages whose leases are over at `now` are free.
+    fn find_expired(&mut self, now: u64) {
+        while let Some(offset) = self.leases.take_expired(now) {
+            self.open.insert(offset.get());
+        }
     }
 
     /// The message has a lease that still runs, so nobody finds it until that is over.
@@ -391,7 +408,7 @@ mod tests {
         let mut backlog = empty();
         backlog.share_keys();
         let tokens: Vec<_> = (0..8).map(|_| take(&mut backlog, 0)).collect();
-        backlog.mark_delivered(off(5), b"k");
+        backlog.mark_delivered(MemberId::default(), off(5), b"k", 0);
         let mut confirm = |offset: usize| backlog.confirm(&tokens[offset], MAX_RUNS);
         assert_eq!(confirm(1), Some(BoundedAck::Recorded));
         assert_eq!(confirm(3), Some(BoundedAck::Recorded));
@@ -434,7 +451,7 @@ mod tests {
                     let key = (offset.get() % 100).to_le_bytes();
                     if backlog.admit(*member, offset, &key, None) {
                         held.push(token(backlog.claim(offset, 0)));
-                        backlog.mark_delivered(offset, &key);
+                        backlog.mark_delivered(*member, offset, &key, 0);
                         break;
                     }
                     at = after(offset);
@@ -452,6 +469,28 @@ mod tests {
     }
 
     #[test]
+    fn a_message_whose_time_is_over_does_not_count_even_if_nobody_has_asked_for_it() {
+        let mut backlog = empty();
+        let [a, b] = [1, 2].map(MemberId::new);
+        for (member, now) in [(a, 0), (a, 10), (b, 10)] {
+            let offset = take(&mut backlog, now).offset;
+            backlog.mark_delivered(member, offset, b"", 100);
+        }
+        let mut held_by = |member, now| {
+            let held = backlog.held_by(member, now);
+            (held.messages, held.bytes)
+        };
+        assert_eq!((held_by(a, 29), held_by(b, 29)), ((2, 200), (1, 100)));
+        assert_eq!((held_by(a, 30), held_by(b, 30)), ((1, 100), (1, 100)));
+        assert_eq!((held_by(a, 40), held_by(b, 40)), ((0, 0), (0, 0)));
+        // They come again.
+        assert_eq!(
+            [0, 1, 2, 3].map(|from| free(&mut backlog, from, 40)),
+            [0, 1, 2, 3]
+        );
+    }
+
+    #[test]
     fn a_message_whose_lease_is_over_waits_for_its_turn_again() {
         let mut backlog = empty();
         backlog.share_keys();
@@ -460,7 +499,7 @@ mod tests {
             assert!(backlog.join(member));
         }
         token(backlog.claim(off(0), 0));
-        backlog.mark_delivered(off(0), b"k");
+        backlog.mark_delivered(members[0], off(0), b"k", 0);
         let owner = backlog.router().unwrap().owner(b"k").unwrap();
         let other = members.into_iter().find(|&member| member != owner).unwrap();
         assert_eq!(backlog.next_free(other, off(0), 30, 0), off(0));
@@ -512,6 +551,8 @@ mod tests {
         leases: LeaseTable,
         /// The members of a key-shared group, and the messages that keys are busy with.
         sharing: Option<(KeyRouter, BTreeMap<&'static [u8], u64>)>,
+        /// The messages whose next delivery was put off.
+        put_off: BTreeSet<u64>,
     }
 
     impl Plain {
@@ -551,6 +592,17 @@ mod tests {
             self.forget(from, to);
         }
 
+        /// Whether this consumer can settle the message.
+        fn holds(&self, claimed: &Claimed, id: u64) -> bool {
+            claimed.holder == Some(id) && self.leases.deliveries(&claimed.token).is_some()
+        }
+
+        /// Whether it still has time for it.
+        fn is_in_time(&self, claimed: &Claimed, now: u64) -> bool {
+            let offset = claimed.token.offset.get();
+            !self.is_free(offset, now) && !self.put_off.contains(&offset)
+        }
+
         fn forget(&mut self, from: u64, to: u64) {
             self.leases.forget_range(off(from), off(to));
             if let Some((_, busy)) = &mut self.sharing {
@@ -567,6 +619,20 @@ mod tests {
         }
     }
 
+    /// A lease that was granted, and the consumer that got the message.
+    #[derive(Clone, Copy, Debug)]
+    struct Claimed {
+        token: LeaseToken,
+        holder: Option<u64>,
+    }
+
+    impl Claimed {
+        /// The size of the message says which one it is, among those near it.
+        fn bytes(&self) -> usize {
+            1 << (self.token.offset.get() % 30)
+        }
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum Step {
         /// A consumer asks for a message from this offset on. It gets it, or somebody else claims it for the dead letters,
@@ -575,6 +641,7 @@ mod tests {
         Bury(u64, u64),
         Leave(u64, u64),
         /// These are about one of the deliveries so far.
+        Miss(usize),
         Confirm(usize),
         Nack(usize, u64),
         Extend(usize),
@@ -601,6 +668,7 @@ mod tests {
             10 => asks.clone().prop_map(|(id, offset)| Step::Take(id, offset / 4)),
             1 => asks.clone().prop_map(|(id, offset)| Step::Bury(id, offset / 4)),
             2 => asks.prop_map(|(id, offset)| Step::Leave(id, offset)),
+            1 => delivery.clone().prop_map(Step::Miss),
             5 => delivery.clone().prop_map(Step::Confirm),
             2 => (delivery.clone(), delay.clone()).prop_map(|(i, delay)| Step::Nack(i, delay)),
             1 => delivery.prop_map(Step::Extend),
@@ -629,7 +697,7 @@ mod tests {
         backlog: Backlog,
         plain: Plain,
         shapes: Shapes,
-        tokens: Vec<LeaseToken>,
+        claims: Vec<Claimed>,
     }
 
     impl Pair {
@@ -638,12 +706,13 @@ mod tests {
                 cursor: AckCursor::new(),
                 leases: LeaseTable::new(CONFIG),
                 sharing: None,
+                put_off: BTreeSet::new(),
             };
             Pair {
                 backlog: empty(),
                 plain,
                 shapes,
-                tokens: Vec::new(),
+                claims: Vec::new(),
             }
         }
 
@@ -655,18 +724,23 @@ mod tests {
             offset
         }
 
-        fn claim(&mut self, id: u64, from: u64, now: Now) -> u64 {
+        fn claim(&mut self, id: u64, from: u64, now: Now) -> &mut Claimed {
             let offset = self.poll(id, from, now);
             let claim = self.backlog.claim(off(offset), now.nanos);
             assert_eq!(claim, self.plain.leases.claim(off(offset), now.nanos));
-            self.tokens.push(token(claim));
-            offset
+            self.plain.put_off.remove(&offset);
+            let (token, holder) = (token(claim), None);
+            self.claims.push(Claimed { token, holder });
+            self.claims.last_mut().unwrap()
         }
 
         fn deliver(&mut self, id: u64, from: u64, now: Now) {
-            let offset = self.claim(id, from, now);
+            let claimed = self.claim(id, from, now);
+            claimed.holder = Some(id);
+            let (offset, bytes) = (claimed.token.offset.get(), claimed.bytes());
             let (key, _) = self.shapes.get(offset);
-            self.backlog.mark_delivered(off(offset), key);
+            let member = MemberId::new(id);
+            self.backlog.mark_delivered(member, off(offset), key, bytes);
             if let Some((_, busy)) = &mut self.plain.sharing {
                 if !key.is_empty() {
                     busy.insert(key, offset);
@@ -712,12 +786,13 @@ mod tests {
             let Pair {
                 backlog,
                 plain,
-                tokens,
+                claims,
                 ..
             } = self;
             let nanos = now.nanos;
             match step {
-                Step::Confirm(_) | Step::Nack(..) | Step::Extend(_) if tokens.is_empty() => {}
+                Step::Miss(_) | Step::Confirm(_) | Step::Nack(..) | Step::Extend(_)
+                    if claims.is_empty() => {}
                 Step::Take(id, from) => self.deliver(id, from, now),
                 Step::Bury(id, from) => {
                     self.claim(id, from, now);
@@ -725,24 +800,35 @@ mod tests {
                 Step::Leave(id, from) => {
                     self.poll(id, from, now);
                 }
+                Step::Miss(i) => {
+                    let i = i % claims.len();
+                    backlog.mark_undelivered(&claims[i].token);
+                    claims[i].holder = None;
+                }
                 Step::Confirm(i) => {
-                    let token = tokens[i % tokens.len()];
+                    let token = claims[i % claims.len()].token;
                     self.confirm(&token);
                 }
                 Step::Nack(i, delay) => {
-                    let token = tokens[i % tokens.len()];
+                    let token = claims[i % claims.len()].token;
                     let outcome = plain.leases.nack(&token, nanos, delay);
                     assert_eq!(backlog.nack(&token, nanos, delay), outcome);
                 }
                 Step::Extend(i) => {
-                    let token = tokens[i % tokens.len()];
+                    let token = claims[i % claims.len()].token;
                     let outcome = plain.leases.extend(&token, nanos);
                     assert_eq!(backlog.extend(&token, nanos), outcome);
+                    if matches!(outcome, ExtendOutcome::Extended(_)) {
+                        plain.put_off.remove(&token.offset.get());
+                    }
                 }
                 Step::Defer(offset, delay) => {
                     let is_deferred = plain.leases.defer_redelivery(off(offset), nanos, delay);
                     let deferred = backlog.defer_redelivery(off(offset), nanos, delay);
                     assert_eq!(deferred, is_deferred);
+                    if is_deferred {
+                        plain.put_off.insert(offset);
+                    }
                 }
                 Step::Pass(offset) => {
                     backlog.pass(off(offset));
@@ -778,6 +864,25 @@ mod tests {
             }
         }
 
+        /// Checks who holds what.
+        fn check_held(&self, now: u64) {
+            let mut backlog = self.backlog.clone();
+            for id in 0..MEMBERS {
+                let member = MemberId::new(id);
+                let mut expected = Held::default();
+                for claimed in &self.claims {
+                    let holds = self.plain.holds(claimed, id);
+                    let found = backlog.leases().holds(member, &claimed.token);
+                    assert_eq!(found, holds, "{claimed:?}");
+                    if holds && self.plain.is_in_time(claimed, now) {
+                        expected.messages += 1;
+                        expected.bytes += claimed.bytes() as u64;
+                    }
+                }
+                assert_eq!(backlog.held_by(member, now), expected);
+            }
+        }
+
         fn check(&self, now: Now, goes_on: bool) {
             let Pair { backlog, plain, .. } = self;
             assert_eq!(backlog.cursor(), &plain.cursor);
@@ -790,6 +895,9 @@ mod tests {
                 let nanos = now.nanos + nanos;
                 let unix_millis = now.unix_millis + millis;
                 let now = Now { nanos, unix_millis };
+                if goes_on {
+                    self.check_held(nanos);
+                }
                 if self.plain.sharing.is_some() {
                     for id in 0..MEMBERS {
                         self.clone().poll(id, 0, now);
@@ -805,7 +913,8 @@ mod tests {
     }
 
     proptest! {
-        /// Whatever happens, each consumer finds the same messages as if it looked at all of them.
+        /// Whatever happens, each consumer finds the same messages as if it looked at all of them, and what it holds is
+        /// what a look at each of its deliveries says.
         #[test]
         #[cfg_attr(miri, ignore = "takes too long")]
         fn the_backlog_overlooks_nothing(

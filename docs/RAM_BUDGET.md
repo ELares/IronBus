@@ -66,9 +66,9 @@ bounded by a specific knob or a per-segment constant, cited to the code.
 
 ### 1. Per-connection in-flight messages (the dominant term)
 
-Every delivered-but-not-yet-acked message is held in RAM in the session's
-`leased` set until it is acked, nacked, termed, or its lease expires
-(`crates/ironbus-server/src/session.rs`). Two per-connection knobs bound this,
+The messages for a consumer are in RAM until the answer that they are in has been
+sent (`Session::drain` in `crates/ironbus-server/src/session.rs`). An answer has
+at most as much as the connection may hold. Two per-connection knobs bound this,
 and the effective bound is the smaller of the two:
 
 - `consumer_credit` (`--consumer-credit`, default **2048** = the auto-tune
@@ -84,10 +84,9 @@ and the effective bound is the smaller of the two:
 - `consumer_credit_bytes` (`--consumer-credit-bytes`, default **8 MiB**,
   `DEFAULT_CONSUMER_CREDIT_BYTES` in `engine.rs`; `0` = unlimited): the max
   un-acked PAYLOAD bytes (key + headers + payload) a connection may hold
-  ([#275](https://github.com/ELares/IronBus/issues/275)). The byte total is
-  *derived* from the `leased` set's per-entry sizes
-  (`Session::in_flight_bytes`), never a separate counter, so it cannot drift
-  from true ownership.
+  ([#275](https://github.com/ELares/IronBus/issues/275)). The engine counts the
+  bytes where it keeps the leases (`LeaseTable::held_by`), so the count cannot
+  drift from true ownership.
 
 A Flow delivers at most `min(message credits remaining, byte credits
 remaining)`, with a hard floor of ONE message so a single over-budget message
@@ -151,7 +150,7 @@ a `BTreeMap<u64, Lease>`). Both are bounded by the per-group in-flight window
 in `main.rs`): the delivery window is `committed + max_in_flight`
 (`Engine::poll`), so the `LeaseTable` holds at most `max_in_flight` `Lease`
 entries (each a small fixed struct: generation, attempt_start, deadline,
-deliveries) and the `AckCursor`'s acked-ahead `Vec` is bounded by the same
+who holds the message, its size, deliveries) and the `AckCursor`'s acked-ahead `Vec` is bounded by the same
 window. The table also keeps the leases in the order of their deadlines, and the
 `Backlog` around both (`crates/ironbus-core/src/backlog.rs`) remembers which
 messages have come free again. So the broker finds the next message for a
@@ -179,17 +178,18 @@ and never counted): a new named group past the cap is rejected with
 group_state <= max_groups * max_in_flight * sizeof(Lease + cursor-range entry)
 ```
 
-A message that is held takes up to 112 bytes: 40 for its lease and 16 for its
-place in the order of the deadlines, in tree nodes that are only about half full.
-The estimate is 128 (`PER_LEASE_BYTES`), and a test compares it with what is
-really allocated. This term is small compared to term 1 unless both `max_groups`
+A message that is held takes up to 182 bytes: 48 for its lease, 16 for its place
+in the order of the deadlines, and 24 for what its consumer holds in all, in tree
+nodes that are only about half full. It is so much if each message has a consumer
+of its own. If one consumer holds all of them, each takes up to 133. The estimate is 192
+(`PER_LEASE_BYTES`), and a test compares it with what is really allocated. This term is small compared to term 1 unless both `max_groups`
 and `max_in_flight` are large.
 
 If the consumers of a group share keys (`--key-shared-group`), the broker also
 remembers the key of each message that is held or waits for its turn. It keeps 8
 bytes of each key (a hash), however long the key is. Such a message takes up to
-265 bytes, most of all when its lease has ended and another consumer has come
-across it. The estimate for it is 160 bytes higher (`PER_SHARED_KEY_BYTES`). If
+281 bytes, most of all when its lease has ended and another consumer has come
+across it. The estimate for it is 112 bytes higher (`PER_SHARED_KEY_BYTES`). If
 there is one such group, the estimate counts all groups like that, because each
 stream can have a group with this name.
 
@@ -213,7 +213,7 @@ tools but does not count against the broker's resident heap the way terms 1 to
 3 do. The read path (`Log::read_from`) materializes at most one record at a
 time into a batch `Vec` (`Engine::poll` reads `read_from(off, 1)`), so a
 delivery never pulls a credit-sized batch into RAM at once; the in-flight RAM
-is accounted in term 1 (the session's `leased` set), not here.
+is accounted in term 1, not here.
 
 ### 5. Fixed overhead
 
@@ -424,8 +424,8 @@ for larger records). Broker-wide:
 term1 = 128 KiB * max_connections = 128 KiB * 32 = 4096 KiB = 4 MiB
 ```
 
-**Term 3, per-group state.** `max_groups * max_in_flight * 128 bytes
-= 64 * 256 * 128 bytes = 2,097,152 bytes = 2 MiB`.
+**Term 3, per-group state.** `max_groups * max_in_flight * 192 bytes
+= 64 * 256 * 192 bytes = 3,145,728 bytes = 3 MiB`.
 
 **Term 4, active segment in RSS.** ~0 (written straight to file; only a
 one-record scratch buffer, <= one ~16 KiB record, is transiently resident).
@@ -448,13 +448,13 @@ shipped default (65,536) would be ~1 TiB and refuse.
 
 ```
 term1 (in-flight)      8 MiB
-term3 (group state)    2 MiB
+term3 (group state)    3 MiB
 term4 (active segment) ~0
 term5 (fixed)         ~6 MiB
 term6 (dedup caps)    ~11 MiB
 term7 (prepared txns) ~32 MiB
 ---------------------------
-total                 ~59 MiB   <  64 MiB ceiling
+total                 ~60 MiB   <  64 MiB ceiling
 ```
 
 (The guard does not know how large the records will be, so it counts the whole
@@ -517,8 +517,8 @@ term1 (per-connection in-flight payloads, the firm RAM bound)
   where per_conn_inflight = consumer_credit_bytes              if it is set, else
                             consumer_credit * MAX_FRAME_LEN     if it is 0 (UNLIMITED)
 term3 (per-group cursor + lease state)
-     = max_groups * max_in_flight * PER_LEASE_BYTES (128 bytes)
-  and with a --key-shared-group, PER_SHARED_KEY_BYTES (160 bytes) more for each message
+     = max_groups * max_in_flight * PER_LEASE_BYTES (192 bytes)
+  and with a --key-shared-group, PER_SHARED_KEY_BYTES (112 bytes) more for each message
 term4mem (the store, ONLY under --storage memory; 0 on disk)
      = IN_MEMORY_STORE_IMAGES (1, post-#492) * max_total_bytes
 term5 (fixed overhead + one OS-thread stack per connection)
@@ -606,7 +606,7 @@ dedup caps whose ~269 GiB worst case the guard charges) pushes it over and is re
 | Mechanism | Status in code |
 | --- | --- |
 | `consumer_credit` message cap | ENFORCED (`Session::grant`, #65) |
-| `consumer_credit_bytes` byte budget | ENFORCED (`Session::in_flight_bytes`, #275) |
+| `consumer_credit_bytes` byte budget | ENFORCED (`Session::grant`, #275) |
 | `max_connections` connection cap | ENFORCED (`serve` accept loop, #105) |
 | `max_groups` group cap | ENFORCED (`EngineError::TooManyGroups`, #240) |
 | `max_in_flight` per-group window | ENFORCED (`Engine::poll` window) |

@@ -72,7 +72,7 @@ pub struct MemberId(u64);
 impl MemberId {
     /// Wraps a raw `u64` connection identity as a [`MemberId`].
     #[must_use]
-    pub fn new(id: u64) -> MemberId {
+    pub const fn new(id: u64) -> MemberId {
         MemberId(id)
     }
 

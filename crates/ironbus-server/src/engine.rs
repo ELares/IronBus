@@ -78,7 +78,7 @@ mod poll;
 mod saving;
 mod tenant_limits;
 
-pub use consumer::{GroupRef, Hold, Settled, StreamPart};
+pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
 use logs::LogId;
 
@@ -1259,6 +1259,22 @@ pub struct Delivery {
     pub deliveries: u32,
     /// The message itself.
     pub record: OwnedRecord,
+}
+
+impl Delivery {
+    /// How many bytes the message counts with for the consumer that holds it (#275): those of its key, its headers and its
+    /// payload, as it is stored.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        let OwnedRecord {
+            key,
+            headers,
+            payload,
+            ..
+        } = &self.record;
+        let size = key.len().saturating_add(headers.len());
+        size.saturating_add(payload.len())
+    }
 }
 
 /// The result of a [`Engine::poll`].
@@ -3208,13 +3224,13 @@ where
 
 /// The recovered partitioned-stream state (#693): the reopened [`PartitionedStream`]s keyed by
 /// [`StreamId`], each partition's resumed per-group consumer state keyed by
-/// `(stream, partition index)`, plus every partition sub-log's INDEPENDENT recovery summary across
+/// its [`LogId`], plus every partition sub-log's INDEPENDENT recovery summary across
 /// all partitioned streams (#575/#1130 — previously discarded, which left a partition's torn-tail /
 /// corruption loss invisible to the recovery-event counters). Named so the tuple does not trip the
 /// `type_complexity` lint.
 type PartitionedRecovery<F, C> = (
     BTreeMap<StreamId, PartitionedStream<F, C>>,
-    BTreeMap<(StreamId, u32), NamedStream>,
+    BTreeMap<LogId, NamedStream>,
     Vec<PartitionRecovery>,
 );
 
@@ -3284,17 +3300,16 @@ where
         // can fold every partition sub-log's torn-tail / corruption loss events into the
         // recovery-event counters — a partition's crash damage must be as visible as the root log's.
         recoveries.extend(partition_recoveries);
-        consumers.extend(groups.into_iter().map(|(i, ns)| ((id.clone(), i), ns)));
+        consumers.extend(groups);
         partitioned.insert(id, stream);
     }
     Ok((partitioned, consumers, recoveries))
 }
 
-/// One stream with its partitions, the consumers of each partition by its index, and what the recovery of each
-/// partition did.
+/// One stream with its partitions, the consumers of each partition, and what the recovery of each partition did.
 type RecoveredPartitions<F, C> = (
     PartitionedStream<F, C>,
-    Vec<(u32, NamedStream)>,
+    Vec<(LogId, NamedStream)>,
     Vec<PartitionRecovery>,
 );
 
@@ -3321,11 +3336,12 @@ where
     for i in 0..count.get() {
         if let Some(log) = stream.partition(PartitionIndex::new(i)) {
             let (stream, part) = (id.clone(), Some(i));
+            let partition = LogId { stream, part };
             let (dir, clock) = (log.filesystem(), root_log.clock_clone());
-            dead_letters.open_existing(&LogId { stream, part }, dir, &clock)?;
+            dead_letters.open_existing(&partition, dir, &clock)?;
             let ns = recover_one_named_stream(log, lease, opened_at)?;
             if !ns.groups.is_empty() || !ns.group_last_checkpointed.is_empty() {
-                consumers.push((i, ns));
+                consumers.push((partition, ns));
             }
         }
     }
@@ -3779,8 +3795,8 @@ impl WorkGroup {
     }
 
     /// The instant at which lease EXPIRY should be observed for this group at wall instant `now`
-    /// (#771), for IMMUTABLE readers that cannot settle a pause window themselves (e.g. the
-    /// per-consumer credit seam [`Engine::hold`]): while MID-pause the lease
+    /// (#771), for readers that do not settle a pause window themselves (e.g. the
+    /// per-consumer credit seam [`Engine::held_by`]): while MID-pause the lease
     /// clock is stopped, so expiry is observed as of the pause instant (`paused_at` — nothing can
     /// have expired since); after an ELAPSED-but-unsettled window the pending settlement will
     /// shift every deadline forward by the paused span, which is exactly equivalent to observing
@@ -4390,13 +4406,13 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// deployment that never declares `P > 1`, so the default + named-stream paths are byte-for-byte
     /// unchanged and `pstreams/` is never materialized.
     partitioned: BTreeMap<StreamId, PartitionedStream<F, C>>,
-    /// The per-PARTITION consumer state (#693), keyed by `(stream, partition index)`: each entry is a
+    /// The per-PARTITION consumer state (#693), keyed by the partition's [`LogId`]: each entry is a
     /// [`NamedStream`]'s work-group machinery (its competing `groups` + durable per-group cursor #681),
     /// re-instantiated PER PARTITION so a consumer addressing partition `i` drains it on its OWN
     /// independent, durably-checkpointed cursor — the per-partition twin of [`Engine::named_streams`].
     /// A partition's cursor lives in ITS sub-log's `pstreams/<hex(name)>/p-<08x(i)>/cursor-<hex>.ckpt`,
     /// so it recovers beside its own records. EMPTY until a partitioned stream is consumed.
-    partition_consumers: BTreeMap<(StreamId, u32), NamedStream>,
+    partition_consumers: BTreeMap<LogId, NamedStream>,
     /// The MODE marker for PRIORITY-LANE streams (M4-I3, #553): the subset of [`Engine::partitioned`]
     /// keys whose `P` sub-logs are PRIORITY LANES (levels `0..P`) rather than key-hash partitions. A
     /// priority-mode stream reuses the SAME [`PartitionedStream`] storage (in `partitioned`) and the
@@ -7172,7 +7188,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .get(id)
             .and_then(|ps| ps.partition(idx))
             .map_or(0, |log| log.flushed_offset().get());
-        let consumers = self.partition_consumers.get(&(id.clone(), idx.get()));
+        let (stream, part) = (id.clone(), Some(idx.get()));
+        let consumers = self.partition_consumers.get(&LogId { stream, part });
         self.first_needed(id, consumers, head)
     }
 
@@ -7208,13 +7225,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         partition: u32,
         group: &str,
     ) -> Offset {
-        let Ok(id) = StreamId::named(stream) else {
+        let Ok(stream) = StreamId::named(stream) else {
             return Offset::ZERO;
         };
-        self.partition_consumers
-            .get(&(id, partition))
-            .and_then(|ns| ns.groups.get(group))
-            .map_or(Offset::ZERO, |g| g.backlog.committed())
+        let part = Some(partition);
+        let group = self.group_at(&LogId { stream, part }, group);
+        group.map_or(Offset::ZERO, |g| g.backlog.committed())
     }
 
     // ===================================================================================
@@ -24292,18 +24308,19 @@ mod tests {
         let g = GroupRef::of_stream("", "g");
         // Far past the un-shifted deadline but inside the window: still ACTIVE.
         clock.advance_monotonic_nanos(500_000);
-        assert_eq!(
-            e.hold(&g, &d.token),
-            Hold::InTime,
-            "active for the whole pause"
-        );
+        let mut held = || e.held_by(&g, MemberId::default()).messages;
+        assert_eq!(held(), 1, "active for the whole pause");
         // Just past the window the pending shift is accounted (deadline effectively 30 + 1 ms):
         // still active until the REMAINING visibility elapses...
         clock.advance_monotonic_nanos(500_010); // now = 1 ms + 10 ns
-        assert_eq!(e.hold(&g, &d.token), Hold::InTime);
+        assert_eq!(held(), 1);
         // ...and expired exactly once it does.
         clock.advance_monotonic_nanos(30); // now = 1 ms + 40 ns > 1 ms + 30 ns
-        assert_eq!(e.hold(&g, &d.token), Hold::Overdue);
+        assert_eq!(held(), 0);
+        assert!(
+            e.holds(&g, MemberId::default(), &d.token),
+            "nobody else has it"
+        );
     }
 
     // ---- Ghost checkpoints and the retention protect floor (#432) ----

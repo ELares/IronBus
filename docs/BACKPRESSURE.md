@@ -105,7 +105,7 @@ the specs below extend, but do not replace, them.
   [WAL.md](WAL.md) and RR-03 in [RISK_REGISTER.md](RISK_REGISTER.md).
 - **Per-connection consumer credit.** Each connection holds at most
   `consumer_credit` un-acked messages and `consumer_credit_bytes` un-acked bytes
-  (default 8 MiB), derived from the connection-scoped `leased` set, so one stuck
+  (default 8 MiB). The engine counts them for each connection, so one stuck
   consumer pins only its own slots and never starves a peer. The message-count
   window AUTO-TUNES (#552): it starts at a 64 floor and grows toward the 2048
   ceiling (`DEFAULT_CREDIT_CEILING`, the default) while the consumer keeps

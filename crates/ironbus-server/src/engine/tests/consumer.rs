@@ -11,6 +11,9 @@ pub(super) type Fs = InMemoryFs;
 
 pub(super) const GROUP: &str = "workers";
 const OPS: [AckOp; 4] = [AckOp::Ack, AckOp::Nack, AckOp::Term, AckOp::Progress];
+/// The consumer that gets the messages, if nothing else is said, and another one.
+const CONSUMER: MemberId = MemberId::new(0);
+const OTHER: MemberId = MemberId::new(1);
 /// Two targets for dead letters, instead of the usual one.
 pub(super) const TARGETS: [&str; 2] = ["first", "second"];
 
@@ -37,6 +40,17 @@ pub(super) fn with_targets(config: EngineConfig) -> EngineConfig {
         dead_letter_exchange: Some(DeadLetterExchange::new(TARGETS).unwrap()),
         ..config
     }
+}
+
+/// Whether a consumer holds a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hold {
+    /// It does, and it has time left for it.
+    InTime,
+    /// Its time is over, but nobody has got the message since. So it can still settle it.
+    Overdue,
+    /// It does not: it never got the message, it has settled it, or the message was delivered again.
+    Lost,
 }
 
 /// An engine with one stream, and the group that reads it.
@@ -91,8 +105,19 @@ impl<F: Filesystem + Clone> Rig<F> {
     }
 
     pub(super) fn settle(&mut self, token: &LeaseToken, op: AckOp, delay_ms: u64) -> Settled {
+        self.settle_as(CONSUMER, token, op, delay_ms)
+    }
+
+    pub(super) fn settle_as(
+        &mut self,
+        member: MemberId,
+        token: &LeaseToken,
+        op: AckOp,
+        delay_ms: u64,
+    ) -> Settled {
         let group = group_of(&self.kind);
-        self.e.settle(&group, token, op, delay_ms).unwrap()
+        let settled = self.e.settle(&group, member, token, op, delay_ms);
+        settled.unwrap()
     }
 
     /// Checks that `op` does what the consumer wants.
@@ -102,7 +127,27 @@ impl<F: Filesystem + Clone> Rig<F> {
     }
 
     pub(super) fn hold(&self, token: &LeaseToken) -> Hold {
-        self.e.hold(&group_of(&self.kind), token)
+        self.hold_of(CONSUMER, token)
+    }
+
+    pub(super) fn hold_of(&self, member: MemberId, token: &LeaseToken) -> Hold {
+        let group = group_of(&self.kind);
+        if !self.e.holds(&group, member, token) {
+            return Hold::Lost;
+        }
+        let (g, token) = self.e.group_with(&group, token).unwrap();
+        let now = g.lease_observe_now(self.clock.now_monotonic_nanos());
+        if g.backlog.leases().is_claimable(token.offset, now) {
+            Hold::Overdue
+        } else {
+            Hold::InTime
+        }
+    }
+
+    /// How many messages the consumer is working on, and their bytes.
+    pub(super) fn held_by(&mut self, member: MemberId) -> (u32, u64) {
+        let held = self.e.held_by(&group_of(&self.kind), member);
+        (held.messages, held.bytes)
     }
 
     /// Checks that nothing can be done with this token any more.
@@ -411,16 +456,93 @@ fn nothing_happens_to_a_message_that_nobody_holds() {
             },
         ] {
             for op in OPS {
-                let settled = rig.e.settle(&unknown, &token, op, 0).unwrap();
+                let settled = rig.e.settle(&unknown, CONSUMER, &token, op, 0).unwrap();
                 assert_eq!(settled, Settled::NotHeld, "{unknown:?}: {op:?}");
             }
-            assert_eq!(rig.e.hold(&unknown, &token), Hold::Lost, "{unknown:?}");
+            assert!(!rig.e.holds(&unknown, CONSUMER, &token), "{unknown:?}");
+            let held = rig.e.held_by(&unknown, CONSUMER);
+            assert_eq!(held.messages, 0, "{unknown:?}");
+            rig.e.mark_undelivered(&unknown, &token);
         }
         assert!(!rig.e.has_group("others"));
         assert!(!rig.e.stream_exists("unknown"));
         assert_eq!(rig.e.counters().dead_lettered, 0);
         assert_eq!(rig.hold(&token), Hold::InTime, "{}", rig.kind.name);
         assert_eq!(rig.position(), 0, "{}", rig.kind.name);
+    }
+}
+
+/// Consumers of the same group cannot answer for each other, even if one of them says the right number.
+#[test]
+fn only_the_consumer_that_got_a_message_can_settle_it() {
+    for kind in kinds() {
+        let fs = Fs::new();
+        let mut rig = Rig::new(kind, fs.clone(), with_targets(config(10, 5)));
+        let name = rig.kind.name;
+        let token = rig.take(0, 1);
+        let egress = rig.e.egress_limit();
+        for op in OPS {
+            let settled = rig.settle_as(OTHER, &token, op, 0);
+            assert_eq!(settled, Settled::NotHeld, "{name}: {op:?}");
+        }
+        assert_eq!(rig.hold_of(OTHER, &token), Hold::Lost, "{name}");
+        assert_eq!(rig.hold(&token), Hold::InTime, "{name}");
+        assert_eq!(rig.dead_letters(&fs, TARGETS[0]), [], "{name}");
+        assert_eq!(rig.e.egress_limit(), egress, "{name}");
+        rig.settles(&token, AckOp::Ack);
+        assert_eq!(rig.position(), 1, "{name}");
+    }
+}
+
+/// The messages that a consumer is working on count for it, and those of others do not. That decides how many more it gets.
+#[test]
+fn a_message_counts_for_the_consumer_that_got_it() {
+    // The key has 3 bytes, and the payload 4.
+    let messages = |count: u32| (count, 7 * u64::from(count));
+    for kind in kinds() {
+        let mut rig = Rig::new(kind, Fs::new(), config(10, 5));
+        let name = rig.kind.name;
+        assert_eq!(rig.held_by(CONSUMER), messages(0), "{name}");
+        let first = rig.take(0, 1);
+        rig.clock.advance_monotonic_nanos(20);
+        let second = rig.take(1, 1);
+        assert_eq!(rig.held_by(CONSUMER), messages(2), "{name}");
+        assert_eq!(rig.held_by(OTHER), messages(0), "{name}");
+
+        // Its time for the first one is over, until it asks for more.
+        rig.clock.advance_monotonic_nanos(10);
+        assert_eq!(rig.held_by(CONSUMER), messages(1), "{name}");
+        rig.settles(&first, AckOp::Progress);
+        assert_eq!(rig.held_by(CONSUMER), messages(2), "{name}");
+        rig.settles(&second, AckOp::Ack);
+        assert_eq!(rig.held_by(CONSUMER), messages(1), "{name}");
+
+        // Somebody else gets the first one.
+        rig.clock.advance_monotonic_nanos(30);
+        let group = group_of(&rig.kind);
+        let again = message(rig.e.poll_group(&group, OTHER).unwrap());
+        assert_eq!(rig.held_by(CONSUMER), messages(0), "{name}");
+        assert_eq!(rig.held_by(OTHER), messages(1), "{name}");
+        rig.is_over(&first);
+        assert_eq!(rig.hold_of(OTHER, &again.token), Hold::InTime, "{name}");
+    }
+}
+
+/// If a message does not reach its consumer, nobody holds it, and it comes again like one that nobody has settled.
+#[test]
+fn a_message_that_has_not_reached_its_consumer_comes_again() {
+    for kind in kinds() {
+        let mut rig = Rig::new(kind, Fs::new(), config(10, 5));
+        let name = rig.kind.name;
+        let token = rig.take(0, 1);
+        rig.e.mark_undelivered(&group_of(&rig.kind), &token);
+        assert_eq!(rig.held_by(CONSUMER), (0, 0), "{name}");
+        rig.is_over(&token);
+        rig.take(1, 1);
+        rig.clock.advance_monotonic_nanos(29);
+        assert!(rig.is_idle(), "{name}");
+        rig.clock.advance_monotonic_nanos(1);
+        rig.take(0, 2);
     }
 }
 
@@ -447,6 +569,7 @@ fn a_message_is_settled_in_its_own_priority_level() {
     // The higher level comes first.
     let urgent = rig.take(7, 1);
     let normal = rig.take(0, 1);
+    assert_eq!(rig.held_by(CONSUMER), (2, 14), "all levels count together");
     assert_eq!(rig.hold(&urgent), Hold::InTime);
     rig.settles(&urgent, AckOp::Nack);
     assert_eq!(rig.hold(&urgent), Hold::Lost);
@@ -536,7 +659,7 @@ fn a_message_is_not_rejected_while_it_cannot_be_read() {
         let token = rig.take(0, 1);
         control.set_fail_read(true);
         let group = group_of(&rig.kind);
-        let refused = rig.e.settle(&group, &token, AckOp::Term, 0);
+        let refused = rig.e.settle(&group, CONSUMER, &token, AckOp::Term, 0);
         assert!(refused.is_err(), "{}: {refused:?}", rig.kind.name);
         control.set_fail_read(false);
         assert_eq!(rig.hold(&token), Hold::InTime, "{}", rig.kind.name);
@@ -557,7 +680,7 @@ fn a_message_is_not_rejected_without_space_for_the_copy() {
         disk.set_free(0);
         for _ in 0..3 {
             let group = group_of(&rig.kind);
-            let refused = rig.e.settle(&group, &token, AckOp::Term, 0);
+            let refused = rig.e.settle(&group, CONSUMER, &token, AckOp::Term, 0);
             let is_full = refused.as_ref().is_err_and(EngineError::is_at_capacity);
             assert!(is_full, "{}: {refused:?}", rig.kind.name);
             assert_eq!(rig.hold(&token), Hold::InTime, "{}", rig.kind.name);
@@ -587,7 +710,7 @@ fn a_message_is_not_rejected_before_each_target_has_it() {
             let token = rig.take(0, 1);
             control.fail_change_on(step);
             let group = group_of(&rig.kind);
-            let settled = rig.e.settle(&group, &token, AckOp::Term, 0);
+            let settled = rig.e.settle(&group, CONSUMER, &token, AckOp::Term, 0);
             if control.is_failure_pending() {
                 is_through = true;
                 break;
@@ -599,7 +722,11 @@ fn a_message_is_not_rejected_before_each_target_has_it() {
                 assert_eq!(rig.hold(&token), Hold::InTime, "{context}");
                 assert_eq!(rig.position(), 0, "{context}");
                 assert_eq!(rig.e.counters().dead_lettered, 0, "{context}");
-                if rig.e.settle(&group, &token, AckOp::Term, 0).is_ok() {
+                if rig
+                    .e
+                    .settle(&group, CONSUMER, &token, AckOp::Term, 0)
+                    .is_ok()
+                {
                     again += 1;
                 } else {
                     let Rig { kind, e, .. } = rig;
@@ -650,14 +777,14 @@ fn what_consumers_do_moves_the_egress_limit() {
 fn a_message_that_is_given_back_keeps_its_place() {
     for kind in kinds_with_key_order::<Fs>() {
         let mut rig = Rig::new(kind, Fs::new(), config(10, 5));
-        let (stream, member) = (rig.kind.stream, MemberId::new(1));
+        let stream = rig.kind.stream;
         rig.e
             .set_key_ordering_in_stream(stream, GROUP, KeyOrdering::KeyShared)
             .unwrap();
-        assert!(rig.e.join_member_in_stream(stream, GROUP, member));
+        assert!(rig.e.join_member_in_stream(stream, GROUP, CONSUMER));
         let next = |rig: &mut Rig<Fs>| {
             let now = rig.clock.now_monotonic_nanos();
-            let poll = rig.e.poll_in_stream_member(stream, GROUP, member, now);
+            let poll = rig.e.poll_in_stream_member(stream, GROUP, CONSUMER, now);
             match poll.unwrap() {
                 Poll::Message(d) => Some((d.offset.get(), d.token)),
                 Poll::Idle => None,
@@ -817,9 +944,11 @@ fn a_stream_is_in_use_while_its_messages_are_confirmed() {
     let mut e = open(two_streams);
     let group = GroupRef::of_stream("a", GROUP);
     produce_to(&mut e, "a", b"x");
-    let held = message(e.poll_group(&group, MemberId::default()).unwrap());
+    let held = message(e.poll_group(&group, CONSUMER).unwrap());
     produce_to(&mut e, "b", b"x");
-    let settled = e.settle(&group, &held.token, AckOp::Ack, 0).unwrap();
+    let settled = e
+        .settle(&group, CONSUMER, &held.token, AckOp::Ack, 0)
+        .unwrap();
     assert_eq!(settled, Settled::Done);
     produce_to(&mut e, "c", b"x");
     let open = ["a", "b", "c"].map(|stream| e.is_named_stream_resident(stream));
@@ -897,9 +1026,11 @@ fn a_group_is_in_use_while_it_confirms_messages() {
     let mut e = open_with_clock(config_with_idle_evict_ms(50), Arc::clone(&clock));
     e.produce(&part_keyed(b"", b"x")).unwrap();
     let group = GroupRef::of_stream("", GROUP);
-    let held = message(e.poll_group(&group, MemberId::default()).unwrap());
+    let held = message(e.poll_group(&group, CONSUMER).unwrap());
     clock.advance_monotonic_nanos(60 * MS);
-    let settled = e.settle(&group, &held.token, AckOp::Ack, 0).unwrap();
+    let settled = e
+        .settle(&group, CONSUMER, &held.token, AckOp::Ack, 0)
+        .unwrap();
     assert_eq!(settled, Settled::Done);
     for (wait, is_there) in [(0, true), (40, true), (20, false)] {
         clock.advance_monotonic_nanos(wait * MS);
