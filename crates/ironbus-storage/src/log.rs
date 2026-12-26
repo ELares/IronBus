@@ -24,7 +24,6 @@ use crate::segment::{
     add_anchor, write_footer, OwnedRecord, Position, RawByteRun, RecoveryScan, Reserving,
     SegmentReader, SegmentWriter, StorageError,
 };
-use bytes::Bytes;
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::{self, BodyChecksums, RecordView};
 use ironbus_core::format::{
@@ -4870,12 +4869,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ) -> Result<(RawByteRun, Option<Offset>), StorageError> {
         let start_v = start.get();
         let flushed = self.flushed_offset.get();
-        let empty = RawByteRun {
-            bytes: Bytes::new(),
-            first_offset: start,
-            record_count: 0,
-            next_offset: start,
-        };
+        let empty = RawByteRun::empty(start);
         if max_records == 0 || start_v >= flushed {
             // Nothing to serve raw, and nothing remains below the flushed head from `start`.
             return Ok((empty, None));
@@ -4929,7 +4923,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             // Trim the leading `gap` frames (the bounded run the anchor preceded `seg_start` by) and apply
             // the record-count and byte caps to the surviving frames, so the result is byte-identical to
             // the prefix `read_range` would return over the same single segment.
-            let trimmed = trim_and_bound_raw_run(&run, seg_start, max_records, max_bytes);
+            let trimmed = run.starting_at(seg_start, max_records, max_bytes);
             // The bodies ship unchecked, the consumer verifies them. But check the first one, so that a run
             // never starts with a damaged record: the consumer could not get past it.
             Ok(codec::decode(&trimmed.bytes).is_ok().then_some(trimmed))
@@ -5037,7 +5031,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 return Ok(Some(None));
             };
             // Trim the leading `gap` frames and re-bound to `max_records` / `max_bytes`, the fd twin of
-            // `trim_and_bound_raw_run`, pure arithmetic over the anchor walk's frame plan (#1198): it
+            // `RawByteRun::starting_at`, pure arithmetic over the anchor walk's frame plan (#1198): it
             // never re-reads a header, producing byte-identical boundaries with zero additional syscalls.
             let (file_offset, len, first_offset, record_count, next) = crate::segment::trim_fd_run(
                 anchor.file_offset,
@@ -7492,69 +7486,13 @@ impl<F: RandomAccessFile> FdRun<F> {
         }
     }
 
-    /// Materializes this run's bytes into an owned [`Bytes`] via a userspace copy — the byte-identity
-    /// oracle and the copy fallback, NEVER the zero-copy hot path (which splices the fd instead).
+    /// Materializes this run's bytes into an owned [`bytes::Bytes`] via a userspace copy. This is the
+    /// byte-identity oracle and the copy fallback, NEVER the zero-copy hot path (which splices the fd instead).
     ///
     /// # Errors
     /// Returns an IO error from the positioned read.
-    pub fn read_bytes(&self) -> Result<Bytes, StorageError> {
+    pub fn read_bytes(&self) -> Result<bytes::Bytes, StorageError> {
         self.reader.read_fd_run_bytes(self.file_offset, self.len)
-    }
-}
-
-/// Trims a [`RawByteRun`] to begin at `seg_start` (dropping the leading frames a sparse anchor preceded
-/// it by) and re-bounds it to `max_records` / `max_bytes` over the trimmed run — a HEADER-ONLY walk (no
-/// body decode), so it preserves the zero-copy property (the result is a refcount RE-SLICE of the input's
-/// `bytes`, never a copy). The through-actor twin of the read-plane's `trim_raw_run`, used by
-/// [`Log::read_range_raw`] (#541) to make a raw run byte-identical to the prefix [`Log::read_range`] would
-/// return over the same single segment.
-fn trim_and_bound_raw_run(
-    run: &RawByteRun,
-    seg_start: u64,
-    max_records: usize,
-    max_bytes: Option<usize>,
-) -> RawByteRun {
-    let mut cursor = 0usize;
-    let mut offset = run.first_offset.get();
-    let bytes = &run.bytes;
-    // Drop the leading frames below `seg_start` by walking their header lengths.
-    while offset < seg_start && cursor < bytes.len() {
-        let Ok(consumed) = ironbus_core::codec::decoded_len(&bytes[cursor..]) else {
-            break;
-        };
-        if cursor.saturating_add(consumed) > bytes.len() {
-            break;
-        }
-        cursor += consumed;
-        offset = offset.saturating_add(1);
-    }
-    let run_start_byte = cursor;
-    let first_offset = offset;
-    // Admit up to `max_records` / `max_bytes` frames from `seg_start`, "at least one" honored.
-    let mut count = 0usize;
-    let mut byte_total = 0usize;
-    while cursor < bytes.len() && count < max_records {
-        let Ok(consumed) = ironbus_core::codec::decoded_len(&bytes[cursor..]) else {
-            break;
-        };
-        if cursor.saturating_add(consumed) > bytes.len() {
-            break;
-        }
-        if let Some(cap) = max_bytes {
-            if count != 0 && byte_total.saturating_add(consumed) > cap {
-                break;
-            }
-        }
-        byte_total = byte_total.saturating_add(consumed);
-        count += 1;
-        offset = offset.saturating_add(1);
-        cursor += consumed;
-    }
-    RawByteRun {
-        bytes: bytes.slice(run_start_byte..run_start_byte + byte_total),
-        first_offset: Offset::new(first_offset),
-        record_count: count as u64,
-        next_offset: Offset::new(offset),
     }
 }
 
@@ -10326,6 +10264,8 @@ mod tests {
             run.record_count,
             "count matches the frames"
         );
+        let flags = out.iter().map(|(view, _)| view.flags);
+        assert_eq!(flags.fold(RecordFlags::EMPTY, RecordFlags::with), run.flags);
         out
     }
 
@@ -10471,13 +10411,7 @@ mod tests {
                                 assert_eq!(view.record_count, run.record_count());
                                 // The fd bytes decode (each frame CRC-checked) to the SAME records the
                                 // materialize path returns — the spliced body is valid and identical.
-                                let synthetic = RawByteRun {
-                                    bytes: fd_bytes,
-                                    first_offset: run.first_offset(),
-                                    record_count: run.record_count(),
-                                    next_offset: run.next_offset(),
-                                };
-                                let decoded = decode_raw_run(&synthetic);
+                                let decoded = decode_raw_run(&raw);
                                 let materialized =
                                     log.read_range(Offset::new(start), max, cap).unwrap();
                                 // A raw/fd run is bounded to ONE segment, so it is a PREFIX of what the
@@ -10603,21 +10537,12 @@ mod tests {
         // start makes each sealed frame the head of some run, so every flag is observed.
         let mut seen = RecordFlags::EMPTY;
         for start in 0..flushed {
-            if let (Some(run), _) = log
-                .read_range_fd_range(Offset::new(start), 1_000, None)
-                .unwrap()
-            {
-                if run.record_count() > 0 {
-                    let synthetic = RawByteRun {
-                        bytes: run.read_bytes().unwrap(),
-                        first_offset: run.first_offset(),
-                        record_count: run.record_count(),
-                        next_offset: run.next_offset(),
-                    };
-                    for (view, _) in decode_raw_run(&synthetic) {
-                        seen = seen.with(view.flags);
-                    }
-                }
+            let start = Offset::new(start);
+            let (fd, _) = log.read_range_fd_range(start, 1_000, None).unwrap();
+            if fd.is_some() {
+                // This has the same records, as the differential below shows.
+                let (raw, _) = log.read_range_raw(start, 1_000, None).unwrap();
+                seen = seen.with(raw.flags);
             }
         }
         assert!(
@@ -10673,13 +10598,7 @@ mod tests {
                                 );
                                 // The fd bytes are whole, CRC-valid frames tiling the run exactly
                                 // (`decode_raw_run` asserts the tiling and the count).
-                                let synthetic = RawByteRun {
-                                    bytes: fd_bytes,
-                                    first_offset: run.first_offset(),
-                                    record_count: run.record_count(),
-                                    next_offset: run.next_offset(),
-                                };
-                                let decoded = decode_raw_run(&synthetic);
+                                let decoded = decode_raw_run(&raw);
                                 if let Some((_, off)) = decoded.first() {
                                     assert_eq!(
                                         *off, start,

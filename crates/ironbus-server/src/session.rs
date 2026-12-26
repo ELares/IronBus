@@ -51,17 +51,17 @@ use ironbus_proto::message::{
     decode_pause_group, decode_pub, decode_pub_subject, decode_pub_to, decode_stream_commit,
     decode_stream_declare, decode_stream_fetch, decode_stream_info, decode_sub, decode_sub_subject,
     decode_sub_to, decode_txn_check_result, decode_txn_listen, decode_txn_prepare,
-    decode_txn_resolve, encode_dead_letter, encode_deliver, encode_deliver_batch_frame,
-    encode_deliver_frame, encode_gap_marker, encode_info, encode_not_leader,
-    encode_produce_confirm, encode_pub_ack, encode_stream_info_response, encode_truncated,
-    encode_txn_resolve, gap_reason, parse_connect_auth, produce_confirm_status, pub_ack_level,
-    AckLevel, AckOp, ConsumeTier, CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody,
-    GapMarkerBody, InfoBody, NotLeaderBody, ProduceConfirmBody, PubAckBody, StreamInfoResponseBody,
-    TruncatedBody, TxnResolveBody, DEAD_LETTER_MAX_DELIVER, PUB_WIRE_ONLY_FLAGS,
+    decode_txn_resolve, encode_dead_letter, encode_deliver_batch_frame, encode_deliver_frame,
+    encode_gap_marker, encode_info, encode_not_leader, encode_produce_confirm, encode_pub_ack,
+    encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
+    parse_connect_auth, produce_confirm_status, pub_ack_level, AckLevel, AckOp, ConsumeTier,
+    CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, GapMarkerBody, InfoBody,
+    NotLeaderBody, ProduceConfirmBody, PubAckBody, StreamInfoResponseBody, TruncatedBody,
+    TxnResolveBody, DEAD_LETTER_MAX_DELIVER, PUB_WIRE_ONLY_FLAGS,
 };
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
-use ironbus_storage::segment::{OwnedRecord, StorageError};
+use ironbus_storage::segment::{OwnedRecord, RawByteRun, StorageError};
 use ironbus_storage::streamset::StreamId;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -316,6 +316,74 @@ enum Drained {
     Enough,
     /// The messages cannot be read. The client has been told, so its answer is complete.
     Failed,
+}
+
+/// What a streaming consumer has got with an answer.
+#[derive(Clone, Copy, Default)]
+struct Streamed {
+    /// So many messages.
+    delivered: u32,
+    /// The answer ends before the message with this offset, because the broker cannot decompress it for this client.
+    unreadable: Option<u64>,
+}
+
+impl Streamed {
+    /// The same after so many messages that were sent before.
+    fn after(mut self, delivered: u32) -> Streamed {
+        self.delivered = self.delivered.saturating_add(delivered);
+        self
+    }
+
+    /// Ends the answer, which begins at `began` in `out`.
+    fn finish(self, began: usize, out: &mut Vec<u8>) {
+        match self.unreadable {
+            // There is nothing else in the answer. Without an error, the client would take this for the end of the stream.
+            Some(offset) if out.len() == began => reply_err(
+                out,
+                &format!("message {offset} is compressed, and the broker cannot decompress it for this client"),
+            ),
+            _ => reply(out, FrameType::FlowEnd, &self.delivered.to_le_bytes()),
+        }
+    }
+}
+
+/// A stored message for a client that can read it as it is.
+fn deliver_body(record: &OwnedRecord, offset: u64, generation: u64) -> DeliverBody<'_> {
+    DeliverBody {
+        offset,
+        generation,
+        flags: record.flags.bits(),
+        timestamp_ms: record.timestamp_ms,
+        key: &record.key,
+        headers: &record.headers,
+        payload: &record.payload,
+    }
+}
+
+/// A stored message for a streaming consumer. It has no lease, and so no generation: the consumer commits by offset.
+fn streamed_body(record: &OwnedRecord) -> DeliverBody<'_> {
+    deliver_body(record, record.offset.get(), 0)
+}
+
+/// The messages in a raw run for a streaming consumer, up to the first damaged one.
+fn messages_in(run: &RawByteRun) -> impl Iterator<Item = DeliverBody<'_>> {
+    let mut rest = &run.bytes[..];
+    let mut next = run.first_offset.get();
+    std::iter::from_fn(move || {
+        let (record, len) = ironbus_core::codec::decode(rest).ok()?;
+        rest = &rest[len..];
+        let offset = next;
+        next = next.saturating_add(1);
+        Some(DeliverBody {
+            offset,
+            generation: 0,
+            flags: record.flags.bits(),
+            timestamp_ms: record.timestamp_ms,
+            key: record.key,
+            headers: record.headers,
+            payload: record.payload,
+        })
+    })
 }
 
 /// Per-connection session state over a shared [`Engine`].
@@ -2693,31 +2761,39 @@ impl Session {
 
     /// Sends one message in a `Deliver` frame of its own. A client that cannot read compressed messages gets them
     /// decompressed (#1066). Returns `false`, and sends nothing, if the broker cannot do that.
-    fn send_message(
-        &self,
-        record: &OwnedRecord,
-        offset: u64,
-        generation: u64,
-        out: &mut Vec<u8>,
-    ) -> bool {
+    fn send_message(&self, message: &DeliverBody<'_>, out: &mut Vec<u8>) -> bool {
         let Some((flags, payload)) = Self::deliver_encoding_for(
             self.compressed_delivery_enabled,
-            record.flags.bits(),
-            &record.payload,
+            message.flags,
+            message.payload,
         ) else {
             return false;
         };
-        let msg = DeliverBody {
-            offset,
-            generation,
+        let message = DeliverBody {
             flags,
-            timestamp_ms: record.timestamp_ms,
-            key: &record.key,
-            headers: &record.headers,
             payload: &payload,
+            ..*message
         };
         // The key and the headers of a published message always fit. If not, `out` is as it was.
-        encode_deliver_frame(&msg, out).is_ok()
+        encode_deliver_frame(&message, out).is_ok()
+    }
+
+    /// Sends the messages of a streaming answer, each in a frame of its own. The answer ends before a message that the
+    /// broker cannot decompress for this client.
+    fn send_streamed<'m>(
+        &self,
+        messages: impl IntoIterator<Item = DeliverBody<'m>>,
+        out: &mut Vec<u8>,
+    ) -> Streamed {
+        let mut streamed = Streamed::default();
+        for message in messages {
+            if !self.send_message(&message, out) {
+                streamed.unreadable = Some(message.offset);
+                break;
+            }
+            streamed.delivered = streamed.delivered.saturating_add(1);
+        }
+        streamed
     }
 
     /// Flushes a staged CONTIGUOUS run (#546, M1-I8) and returns how many records it delivered. A
@@ -2814,7 +2890,7 @@ impl Session {
         let mut delivered = 0u32;
         for (i, record) in records.iter().enumerate().skip(from) {
             let offset = first.saturating_add(i as u64);
-            let is_sent = self.send_message(record, offset, generation, out);
+            let is_sent = self.send_message(&deliver_body(record, offset, generation), out);
             delivered = delivered.saturating_add(u32::from(is_sent));
         }
         delivered
@@ -3163,7 +3239,7 @@ impl Session {
                     let (offset, generation) = (d.offset.get(), token.generation);
                     let is_staged = fits_a_batch(&record);
                     if !is_staged {
-                        if !self.send_message(&record, offset, generation, out) {
+                        if !self.send_message(&deliver_body(&record, offset, generation), out) {
                             // It comes again when its time is over. Another client of the group may be able to read it.
                             self.with_group(engine, move |e, group| {
                                 e.mark_undelivered(group, &token);
@@ -3287,6 +3363,7 @@ impl Session {
             cap => Some(usize::try_from(cap).unwrap_or(usize::MAX)),
         };
         let mut start = Offset::new(req.start_offset);
+        let began = out.len();
         let group = self.subscription.clone();
         let member = self.member_id.0;
         // The NAMED stream this streaming fetch targets (#681 follow-up), `""` for the DEFAULT stream. A
@@ -3361,16 +3438,18 @@ impl Session {
                 want,
                 max_bytes,
             ) {
-                let delivered = Self::serve_follower_read_outcome(
-                    outcome,
-                    self.compressed_delivery_enabled,
-                    out,
-                );
-                // Terminate with the SAME FlowEnd a leader Tier-S batch uses, so the client frames a
-                // follower-read response exactly like any other streaming batch. No keep-up auto-tune on
-                // the follower path (the credit window is the leader engine's concern); a follower-read
-                // just serves its committed prefix.
-                reply(out, FrameType::FlowEnd, &delivered.to_le_bytes());
+                let streamed = match outcome {
+                    // The checksums are verified again here, so a damaged message ends the answer.
+                    FollowerReadOutcome::Served(read) => {
+                        self.send_streamed(messages_in(&read.run), out)
+                    }
+                    // A read above the safe watermark gets nothing: never a speculative, unconfirmed serve.
+                    // The client reads again. (Asking the leader over the wire is the flagged follow-up.)
+                    FollowerReadOutcome::ConfirmWithLeader { .. } => Streamed::default(),
+                };
+                // The answer ends like that of a leader. There is no keep-up auto-tune on the follower path (the
+                // credit window is the leader engine's concern).
+                streamed.finish(began, out);
                 return Ok(());
             }
         }
@@ -3381,26 +3460,20 @@ impl Session {
         // Serve the batch (raw-framed if the consumer advertised DeliverBatch, else per-record), getting
         // back how many records were delivered (`None` = a recoverable reject already replied as an Err,
         // which is the response terminator, so there is no keep-up and no FlowEnd to add).
-        let capable = self.compressed_delivery_enabled;
         // A time-bounded fetch with an EXCLUSIVE end offset is served PER-RECORD so the end bound is
         // enforced exactly per record (including over a compacted/sparse segment); the raw DeliverBatch
         // path is kept only for the unbounded (offset-only or start-time-only) case, so it stays
         // byte-identical (#772).
-        let delivered = if self.deliver_batch_enabled && end_offset.is_none() {
-            // The RAW DeliverBatch path ships the on-disk frame bytes VERBATIM (including any stored
-            // COMPRESSED records), which is sound WITHOUT a compressed-delivery gate: decoding a raw
-            // batch means decoding the on-disk record layout, so a DeliverBatch-capable consumer is
-            // compression-capable by construction. The ACTIVE-tail per-record remainder is still gated
-            // via `capable` inside the fn. (#1066)
+        let streamed = if self.deliver_batch_enabled && end_offset.is_none() {
             self.serve_stream_fetch_batch(
-                engine, &stream, &group, member, start, want, max_bytes, capable, out,
+                engine, &stream, &group, member, start, want, max_bytes, out,
             )?
         } else {
             self.serve_stream_fetch_per_record(
-                engine, &stream, &group, member, start, want, max_bytes, capable, end_offset, out,
+                engine, &stream, &group, member, start, want, max_bytes, end_offset, out,
             )?
         };
-        let Some(delivered) = delivered else {
+        let Some(streamed) = streamed else {
             // A recoverable engine reject already wrote its Err terminator; nothing more to send.
             return Ok(());
         };
@@ -3410,12 +3483,10 @@ impl Session {
         // the streaming default: each successive full fetch grows the per-fetch window, so a fast
         // consumer's steady-state per-fetch size climbs from 64 toward the ceiling. A short batch (the
         // log ran dry) leaves `delivered < window`, so a caught-up consumer does not over-grow.
-        if window_was_binding && u64::from(delivered) >= u64::from(window) {
+        if window_was_binding && streamed.delivered >= window {
             self.credit_keep_up();
         }
-        // Terminate with the SAME FlowEnd the Tier-W batch uses (its body the delivered count), so a
-        // client frames the streaming batch exactly like a Fetch batch.
-        reply(out, FrameType::FlowEnd, &delivered.to_le_bytes());
+        streamed.finish(began, out);
         Ok(())
     }
 
@@ -3431,8 +3502,8 @@ impl Session {
     ///   produced payload it can actually read, never the descriptor bytes it would mis-decode. The
     ///   default build is dict-free lz4, so [`NoDictionaries`] resolves every default-codec record; a
     ///   decode failure (e.g. a zstd-with-dictionary record on an opt-in build, whose dictionary this
-    ///   dict-free resolver cannot supply) is FAIL-LOUD — `None`, so the caller stops the batch rather
-    ///   than deliver a byte the consumer cannot decode. It is NEVER silent corruption.
+    ///   dict-free resolver cannot supply) gives `None`, so the consumer never gets bytes that it cannot
+    ///   decode. It is NEVER silent corruption.
     fn deliver_encoding_for(
         capable: bool,
         flags: u8,
@@ -3448,74 +3519,11 @@ impl Session {
         Some((flags & !RecordFlags::COMPRESSED.bits(), Cow::Owned(plain)))
     }
 
-    /// Emit a CLUSTER FOLLOWER-READ outcome (#735, half B) as per-record `Deliver` frames, returning the
-    /// number of records written. The follower serves the committed prefix from its OWN read plane as a
-    /// zero-copy [`RawSealedRead`] run; this decodes each CRC-framed record (re-validating the header AND
-    /// body CRC via [`ironbus_core::codec::decode`] — fail-closed, a torn/corrupt frame stops the run
-    /// rather than shipping a bad byte) into the SAME `Deliver` wire shape a leader Tier-S serve uses.
-    /// Generation `0` (lease-free, like every Tier-S delivery): a follower-read consumer commits by offset,
-    /// never by a fencing token. A [`FollowerReadOutcome::ConfirmWithLeader`] (a latest/dirty read above
-    /// the safe watermark) serves NOTHING here — never a speculative unconfirmed serve; the over-the-wire
-    /// dirty-tier leader confirm is the flagged follow-up.
-    fn serve_follower_read_outcome(
-        outcome: FollowerReadOutcome,
-        capable: bool,
-        out: &mut Vec<u8>,
-    ) -> u32 {
-        let run = match outcome {
-            FollowerReadOutcome::Served(read) => read.run,
-            // A latest/dirty read above the safe watermark: do NOT speculatively serve unconfirmed bytes.
-            // Serve nothing (an empty batch); the client re-reads / the wire dirty-tier confirm is the
-            // flagged follow-up.
-            FollowerReadOutcome::ConfirmWithLeader { .. } => return 0,
-        };
-        let mut delivered = 0u32;
-        let mut cursor = 0usize;
-        let mut offset = run.first_offset.get();
-        // One reusable scratch buffer for the run's per-record frame bodies (#826): cleared and
-        // reused each iteration instead of allocating a fresh `Vec` per delivered record.
-        let mut frame_body = Vec::with_capacity(DELIVER_FRAME_SCRATCH_CAP);
-        while cursor < run.bytes.len() {
-            // Re-validate and decode each stored frame (header + body CRC). A torn/corrupt frame is
-            // fail-closed: stop the run here rather than ship a bad record (never a blind-trusted byte).
-            let Ok((view, consumed)) = ironbus_core::codec::decode(&run.bytes[cursor..]) else {
-                break;
-            };
-            // Compressed-delivery gate (#1066): a non-capable consumer gets a stored-COMPRESSED record
-            // decompressed (COMPRESSED bit cleared); a capable consumer and every uncompressed record
-            // pass through verbatim. `None` stops the run rather than ship an undecodable byte.
-            let Some((wire_flags, wire_payload)) =
-                Self::deliver_encoding_for(capable, view.flags.bits(), view.payload)
-            else {
-                break;
-            };
-            let msg = DeliverBody {
-                offset,
-                // Lease-free Tier-S follower-read: generation 0, commit-by-offset (no fencing token).
-                generation: 0,
-                flags: wire_flags,
-                timestamp_ms: view.timestamp_ms,
-                key: view.key,
-                headers: view.headers,
-                payload: wire_payload.as_ref(),
-            };
-            frame_body.clear();
-            if encode_deliver(&msg, &mut frame_body).is_err() {
-                break;
-            }
-            reply(out, FrameType::Deliver, &frame_body);
-            delivered += 1;
-            offset += 1;
-            cursor += consumed;
-        }
-        delivered
-    }
-
     /// The per-record half of [`Session::handle_stream_fetch`] (the consumer did NOT advertise
-    /// `DeliverBatch`): serves the contiguous run as N per-record `Deliver` frames. Returns the number
-    /// of records delivered (`Some(n)`), or `None` when a recoverable engine reject was surfaced as an
-    /// `Err` terminator (so the caller adds no `FlowEnd`). Does NOT write the `FlowEnd`; the caller
-    /// does, after the shared #552 keep-up check, so both batch halves terminate identically.
+    /// `DeliverBatch`): serves the contiguous run as N per-record `Deliver` frames. Returns what was
+    /// delivered, or `None` when a recoverable engine reject was surfaced as an `Err` terminator (so the
+    /// caller adds nothing). The caller ends the answer, after the shared #552 keep-up check, so both
+    /// batch halves terminate identically.
     #[allow(clippy::too_many_arguments)]
     fn serve_stream_fetch_per_record<
         F: Filesystem + 'static,
@@ -3530,10 +3538,9 @@ impl Session {
         start: Offset,
         want: usize,
         max_bytes: Option<usize>,
-        capable: bool,
         end_offset: Option<Offset>,
         out: &mut Vec<u8>,
-    ) -> Result<Option<u32>, SessionError> {
+    ) -> Result<Option<Streamed>, SessionError> {
         let group = group.clone();
         // Route by stream: a NAMED-stream streaming consumer (#681 follow-up) reads its OWN per-stream log
         // via `stream_fetch_in_stream`; the DEFAULT stream (`stream` empty) routes to `stream_fetch_in`
@@ -3549,50 +3556,16 @@ impl Session {
             e.stream_fetch_in_stream(&stream, &group, member, start, want, max_bytes)
         })? {
             Ok(StreamBatch { gap, records, .. }) => {
-                let mut delivered = 0u32;
-                // One reusable scratch buffer for this batch's per-record frame bodies (#826):
-                // cleared and reused each iteration instead of a fresh `Vec` per delivered record.
-                let mut frame_body = Vec::with_capacity(DELIVER_FRAME_SCRATCH_CAP);
                 if let Some(gap) = gap {
-                    self.emit_damage(out, &mut frame_body, &gap);
+                    self.emit_damage(out, &mut Vec::new(), &gap);
                 }
-                for record in &records {
-                    // SEEK-BY-TIME exclusive end bound (#772): stop before the first record at or past
-                    // the resolved end offset, so a `[start_time, end_time]` replay delivers exactly
-                    // the records in the time window (exact even over a compacted/sparse segment where
-                    // the count cap alone would over-read). No-op when there is no end bound.
-                    if end_offset.is_some_and(|end| record.offset.get() >= end.get()) {
-                        break;
-                    }
-                    // Compressed-delivery gate (#1066): a non-capable consumer gets a stored-COMPRESSED
-                    // record decompressed (COMPRESSED bit cleared); a capable consumer and every
-                    // uncompressed record pass through verbatim. `None` stops the batch here.
-                    let Some((wire_flags, wire_payload)) =
-                        Self::deliver_encoding_for(capable, record.flags.bits(), &record.payload)
-                    else {
-                        break;
-                    };
-                    let msg = DeliverBody {
-                        offset: record.offset.get(),
-                        // No lease, no fence: a streaming delivery carries generation 0. The consumer
-                        // commits by offset (StreamCommit), never by a per-record fencing token.
-                        generation: 0,
-                        flags: wire_flags,
-                        timestamp_ms: record.timestamp_ms,
-                        key: &record.key,
-                        headers: &record.headers,
-                        payload: wire_payload.as_ref(),
-                    };
-                    frame_body.clear();
-                    if encode_deliver(&msg, &mut frame_body).is_err() {
-                        break;
-                    }
-                    reply(out, FrameType::Deliver, &frame_body);
-                    // Tier-S grants no lease, so the consumer's in-flight set is its own concern. This is
-                    // what removes the per-record bookkeeping.
-                    delivered += 1;
-                }
-                Ok(Some(delivered))
+                // SEEK-BY-TIME exclusive end bound (#772): stop before the first record at or past
+                // the resolved end offset, so a `[start_time, end_time]` replay delivers exactly
+                // the records in the time window (exact even over a compacted/sparse segment where
+                // the count cap alone would over-read). No-op when there is no end bound.
+                let is_wanted = |r: &&OwnedRecord| end_offset.map_or(true, |end| r.offset < end);
+                let wanted = records.iter().take_while(is_wanted);
+                Ok(Some(self.send_streamed(wanted.map(streamed_body), out)))
             }
             // A fatal engine error wedges every future op: end the session rather than masquerade it as
             // a transient rejection (matching the Fetch/cumulative-ack paths).
@@ -3611,53 +3584,24 @@ impl Session {
         }
     }
 
-    /// Emits the ACTIVE-tail remainder of a Tier-S batch as ordinary per-record `Deliver` frames (#541),
-    /// returning how many were delivered. Extracted so the copy path and the `sendfile(2)` zero-copy path
-    /// (#1034) frame the tail through ONE source of truth. Each record is `capable`-gated for compressed
-    /// delivery (#1066) exactly as the inline loop it replaced; a frame that fails to encode ENDS the tail
-    /// (the same `break`). One reusable scratch buffer for the per-record frame bodies (#826).
-    fn emit_tail_records(tail: &[OwnedRecord], capable: bool, out: &mut Vec<u8>) -> u32 {
-        let mut delivered: u32 = 0;
-        let mut frame_body = Vec::with_capacity(DELIVER_FRAME_SCRATCH_CAP);
-        for record in tail {
-            let Some((wire_flags, wire_payload)) =
-                Self::deliver_encoding_for(capable, record.flags.bits(), &record.payload)
-            else {
-                break;
-            };
-            let msg = DeliverBody {
-                offset: record.offset.get(),
-                generation: 0,
-                flags: wire_flags,
-                timestamp_ms: record.timestamp_ms,
-                key: &record.key,
-                headers: &record.headers,
-                payload: wire_payload.as_ref(),
-            };
-            frame_body.clear();
-            if encode_deliver(&msg, &mut frame_body).is_err() {
-                break;
-            }
-            reply(out, FrameType::Deliver, &frame_body);
-            delivered = delivered.saturating_add(1);
-        }
-        delivered
-    }
-
     /// Emits a materialized [`StreamRawBatch`] (the COPY path): the contiguous SEALED prefix as ONE
     /// `DeliverBatch` frame whose body is the on-disk frame bytes VERBATIM, then the ACTIVE-tail remainder
-    /// as per-record `Deliver`s. Returns the TOTAL records delivered. Shared by the non-splice
-    /// `serve_stream_fetch_batch` and the `sendfile(2)` path's copy-fallback (#1034), so the framing has
-    /// one source of truth.
-    fn emit_stream_raw_batch(
-        &self,
-        batch: &StreamRawBatch,
-        capable: bool,
-        out: &mut Vec<u8>,
-    ) -> u32 {
+    /// as per-record `Deliver`s. If there are compressed records in the prefix and the consumer cannot read
+    /// them (#1066), all records go out as `Deliver`s. Shared by the non-splice `serve_stream_fetch_batch`
+    /// and the `sendfile(2)` path's copy-fallback (#1034), so the framing has one source of truth.
+    fn emit_stream_raw_batch(&self, batch: &StreamRawBatch, out: &mut Vec<u8>) -> Streamed {
         let StreamRawBatch { gap, raw, tail, .. } = batch;
         if let Some(gap) = gap {
             self.emit_damage(out, &mut Vec::new(), gap);
+        }
+        let is_compressed = raw.flags.contains(RecordFlags::COMPRESSED);
+        if is_compressed && !self.compressed_delivery_enabled {
+            let mut messages: Vec<_> = messages_in(raw).collect();
+            // A damaged message ends the run. Then the answer ends, too, and the next fetch starts with that message.
+            if messages.len() as u64 == raw.record_count {
+                messages.extend(tail.iter().map(streamed_body));
+            }
+            return self.send_streamed(messages, out);
         }
         let mut delivered: u32 = 0;
         // A zero-record run is NOT framed (no empty batch on the wire); the tail and the FlowEnd still
@@ -3679,7 +3623,8 @@ impl Session {
             debug_assert!(result.is_ok(), "DeliverBatch frame exceeded the frame cap");
             delivered = delivered.saturating_add(header.record_count);
         }
-        delivered.saturating_add(Self::emit_tail_records(tail, capable, out))
+        self.send_streamed(tail.iter().map(streamed_body), out)
+            .after(delivered)
     }
 
     /// Serves a Tier-S streaming fetch as a RAW-FRAMED `DeliverBatch` (#541, M1-I5), the batch-capable
@@ -3694,14 +3639,12 @@ impl Session {
     /// (see [`Session::serve_stream_fetch_batch_spliced`]). Otherwise the whole batch is framed into `out`
     /// (the byte-identical copy path). Either way the wire bytes are identical and the client is oblivious.
     ///
-    /// Returns the TOTAL records delivered (`Some(n)`), or `None` when a recoverable engine reject was
-    /// surfaced as an `Err` terminator. It does NOT write the `FlowEnd`; the caller writes it after the
-    /// shared #552 keep-up check. CRC integrity is end-to-end either way: the stored bytes ship UNTOUCHED,
-    /// so each record's header/body CRC is verified by the client exactly as for a per-record `Deliver`.
+    /// Returns what was delivered in TOTAL, or `None` when a recoverable engine reject was surfaced as an
+    /// `Err` terminator. The caller ends the answer, after the shared #552 keep-up check. CRC integrity is
+    /// end-to-end either way: the stored bytes ship UNTOUCHED, so each record's header/body CRC is verified
+    /// by the client exactly as for a per-record `Deliver`.
     /// NO lease, NO generation fence, NO cursor write — the batch header's `generation` is `0`.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::unused_self)] // The spliced (Linux) branch calls through `self`; the copy
-                                  // path that remains on non-Linux never touches it.
     fn serve_stream_fetch_batch<
         F: Filesystem + 'static,
         C: Clock + Clone + 'static,
@@ -3715,15 +3658,15 @@ impl Session {
         start: Offset,
         want: usize,
         max_bytes: Option<usize>,
-        capable: bool,
         out: &mut Vec<u8>,
-    ) -> Result<Option<u32>, SessionError> {
+    ) -> Result<Option<Streamed>, SessionError> {
         // The zero-copy `sendfile(2)` path (#1034): a plaintext Linux connection with the operator toggle
-        // on. Every other case (TLS, non-Linux, kill-switch) falls through to the unchanged copy path.
+        // on. Every other case (TLS, non-Linux, kill-switch) falls through to the unchanged copy path. So does
+        // a consumer that cannot read compressed messages (#1066): only there they can be decompressed.
         #[cfg(target_os = "linux")]
-        if self.splice_enabled {
+        if self.splice_enabled && self.compressed_delivery_enabled {
             return self.serve_stream_fetch_batch_spliced(
-                engine, stream, group, member, start, want, max_bytes, capable, out,
+                engine, stream, group, member, start, want, max_bytes, out,
             );
         }
         let group = group.clone();
@@ -3736,7 +3679,7 @@ impl Session {
         match engine.with_on_shard(shard, move |e| {
             e.stream_fetch_raw_in_stream(&stream, &group, member, start, want, max_bytes)
         })? {
-            Ok(batch) => Ok(Some(self.emit_stream_raw_batch(&batch, capable, out))),
+            Ok(batch) => Ok(Some(self.emit_stream_raw_batch(&batch, out))),
             Err(e) if e.is_fatal() => {
                 reply_err(out, "fatal storage error");
                 Err(SessionError::EngineFatal(e))
@@ -3772,9 +3715,8 @@ impl Session {
         start: Offset,
         want: usize,
         max_bytes: Option<usize>,
-        capable: bool,
         out: &mut Vec<u8>,
-    ) -> Result<Option<u32>, SessionError>
+    ) -> Result<Option<Streamed>, SessionError>
     where
         <F as Filesystem>::File: 'static,
     {
@@ -3830,14 +3772,12 @@ impl Session {
                         }
                     }
                 }
-                delivered = delivered.saturating_add(Self::emit_tail_records(&tail, capable, out));
-                Ok(Some(delivered))
+                let streamed = self.send_streamed(tail.iter().map(streamed_body), out);
+                Ok(Some(streamed.after(delivered)))
             }
             // The fd path was unavailable for this window: serve the materialized batch byte-for-byte as
             // the copy path (the engine already fail-closed to a plain `StreamRawBatch`).
-            Ok(StreamFdBatch::Copy(batch)) => {
-                Ok(Some(self.emit_stream_raw_batch(&batch, capable, out)))
-            }
+            Ok(StreamFdBatch::Copy(batch)) => Ok(Some(self.emit_stream_raw_batch(&batch, out))),
             Err(e) if e.is_fatal() => {
                 reply_err(out, "fatal storage error");
                 Err(SessionError::EngineFatal(e))
@@ -6366,16 +6306,6 @@ fn drive_back_check<
     }
 }
 
-/// Reusable scratch capacity for a per-record `Deliver`/advisory frame body (#826). A hoisted
-/// `frame_body` buffer starts at this size so a small-payload record encodes without a growth
-/// realloc; `frame_body.clear()` retains the capacity across records, so the per-record malloc/free
-/// and growth reallocs are removed and the buffer amortizes to the largest frame the loop has seen.
-/// Covers the fixed 25-byte DELIVER header (offset + generation + flags + timestamp), the two u16
-/// var-length prefixes for key/headers, and a small payload; a larger payload simply grows once and
-/// stays grown for the rest of the batch. Scratch only — the bytes are copied into `out`, so the
-/// value is a pure allocation hint and never affects the encoded frame.
-const DELIVER_FRAME_SCRATCH_CAP: usize = 256;
-
 /// How long an answer to a consumer can be held up by messages that it does not get and is not told about, unless
 /// its request says how long the answer may take. See [`Session::poll_next`].
 const MAX_QUIET_NANOS: u64 = 1_000_000_000;
@@ -6883,6 +6813,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     mod consumer;
+    mod streaming;
     mod waiting;
 
     /// #811 C2 ROUTE-COMPLETENESS LINT — the safety net for the future owner-gated K > 1 append-shard flip.
@@ -9893,6 +9824,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     mod sendfile_zerocopy {
         use super::*;
+        use ironbus_core::compress::{compress_payload, CompressConfig};
         use ironbus_storage::fs::StdFs;
 
         /// A disk-backed engine with a SMALL segment cap so a run SEALS several segments (the raw fd path
@@ -9941,7 +9873,8 @@ pub(crate) mod tests {
                 .unwrap();
         }
 
-        /// A batch-capable Tier-S session over a disk engine, with `sendfile(2)` splicing on or off.
+        /// A batch-capable Tier-S session over a disk engine, with `sendfile(2)` splicing on or off. It reads
+        /// compressed messages, as nothing is spliced otherwise.
         fn disk_batch_session(
             e: &DirectEngine<StdFs, ManualClock>,
             group: &[u8],
@@ -9960,6 +9893,7 @@ pub(crate) mod tests {
                 &mut out,
             )
             .unwrap();
+            s.compressed_delivery_enabled = true;
             out.clear();
             s.process(e, &frame(FrameType::Sub, group), &mut out)
                 .unwrap();
@@ -10099,6 +10033,42 @@ pub(crate) mod tests {
             }
         }
 
+        /// A consumer that cannot read compressed messages gets them decompressed (#1066). So its messages cannot come
+        /// straight from the disk.
+        #[test]
+        fn only_a_consumer_that_reads_compressed_messages_gets_spliced_bodies() {
+            let dir = tempfile::tempdir().unwrap();
+            let e = DirectEngine::new(disk_engine(dir.path()));
+            let text = lz4_compressible_payload();
+            let stored = compress_payload(&text, &CompressConfig::default()).unwrap();
+            for _ in 0..4 {
+                e.engine_mut()
+                    .produce(&Append {
+                        timestamp_ms: 0,
+                        flags: stored.flag(),
+                        key: b"",
+                        headers: b"",
+                        payload: &stored.stored,
+                    })
+                    .unwrap();
+            }
+            for reads_compressed in [false, true] {
+                let mut s = disk_batch_session(&e, b"s", true);
+                s.compressed_delivery_enabled = reads_compressed;
+                let mut out = Vec::new();
+                let request = frame(FrameType::StreamFetch, &stream_fetch_req());
+                s.process(&e, &request, &mut out).unwrap();
+                assert_eq!(s.take_splices().is_empty(), !reads_compressed);
+                if !reads_compressed {
+                    let plain = (RecordFlags::EMPTY.bits(), text.clone());
+                    assert!(
+                        delivered_flags_and_payloads(&out) == vec![plain; 4],
+                        "all of them"
+                    );
+                }
+            }
+        }
+
         #[test]
         fn splice_sits_between_the_batch_header_and_the_tail_no_torn_frames() {
             // (5) NO TORN FRAMES / ORDERING: with several sealed segments + an active tail, the response is
@@ -10167,6 +10137,7 @@ pub(crate) mod tests {
                 &mut scratch,
             )
             .unwrap();
+            s.compressed_delivery_enabled = true;
             scratch.clear();
             s.process(&e, &frame(FrameType::Sub, b"s"), &mut scratch)
                 .unwrap();

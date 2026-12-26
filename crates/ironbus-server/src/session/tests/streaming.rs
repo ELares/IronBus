@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests for what streaming consumers get if there are compressed or damaged messages (#541, #1066).
+
+use super::consumer::{auth, engine_with_stream, new_session, publish_to, unreadable_payload};
+use super::*;
+use ironbus_core::compress::{compress_payload, CompressConfig};
+use ironbus_storage::compaction::CompactionConfig;
+use ironbus_storage::io::RandomAccessFile;
+use ironbus_storage::log::Log;
+use ironbus_storage::naming::{segment_file_name, stream_subdir_name};
+use ironbus_storage::read_plane::RawSealedRead;
+
+/// The kinds of streams that can be streamed.
+const KINDS: [&str; 4] = [
+    "default",
+    "named",
+    "default of a tenant",
+    "named of a tenant",
+];
+
+/// What a consumer gets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Got {
+    /// The offset of a message, its payload, and whether that is compressed.
+    Message(u64, Vec<u8>, bool),
+    /// The messages from this offset up to this one are lost.
+    Lost(u64, u64),
+    Error(String),
+}
+
+/// The payload of a message that is not compressed.
+fn plain(offset: u64) -> Vec<u8> {
+    format!("message {offset}").into_bytes()
+}
+
+/// Such a message, with all parts that a message can have.
+fn append(flags: RecordFlags, payload: &[u8]) -> Append<'_> {
+    Append {
+        timestamp_ms: 7,
+        flags,
+        key: b"key!",
+        headers: b"hd",
+        payload,
+    }
+}
+
+/// Checks the other parts of a delivered message. Streams choose the key themselves here, and some tests the time.
+fn check_parts(timestamp_ms: u64, key: &[u8], headers: &[u8]) {
+    assert_eq!((timestamp_ms % 10, key.len(), headers), (7, 4, &b"hd"[..]));
+}
+
+fn got_plain(offset: u64) -> Got {
+    Got::Message(offset, plain(offset), false)
+}
+
+/// The answer for a message that the broker cannot decompress for a consumer.
+fn unreadable(offset: u64) -> Got {
+    let text = "is compressed, and the broker cannot decompress it for this client";
+    Got::Error(format!("message {offset} {text}"))
+}
+
+/// Seven messages. The third one is compressed, and so is the fifth one, but nobody can decompress that one.
+fn messages() -> Vec<(RecordFlags, Vec<u8>)> {
+    let long = lz4_compressible_payload();
+    let compressed = compress_payload(&long, &CompressConfig::default()).unwrap();
+    let mut messages: Vec<_> = (0..7)
+        .map(|offset| (RecordFlags::EMPTY, plain(offset)))
+        .collect();
+    messages[2] = (compressed.flag(), compressed.stored);
+    messages[4] = (RecordFlags::COMPRESSED, unreadable_payload());
+    messages
+}
+
+/// What a consumer gets that reads all of these messages, and goes on after an error.
+fn expected(reads_compressed: bool) -> Vec<Got> {
+    let mut expected: Vec<_> = (0..7).map(got_plain).collect();
+    if reads_compressed {
+        for offset in [2, 4] {
+            let (_, stored) = messages().swap_remove(offset);
+            expected[offset] = Got::Message(offset as u64, stored, true);
+        }
+    } else {
+        expected[2] = Got::Message(2, lz4_compressible_payload(), false);
+        expected[4] = unreadable(4);
+    }
+    expected
+}
+
+/// A broker with one stream.
+struct Broker {
+    kind: &'static str,
+    disk: InMemoryFs,
+    e: DirectEngine<InMemoryFs, ManualClock>,
+}
+
+impl Broker {
+    fn new(kind: &'static str, max_segment_bytes: u64) -> Self {
+        let mut config = test_config();
+        config.consumer_credit = 192;
+        config.log.max_segment_bytes = max_segment_bytes;
+        let disk = InMemoryFs::new();
+        let e = engine_with_stream(kind, disk.clone(), ManualClock::new(), config);
+        let e = DirectEngine::new(e);
+        Broker { kind, disk, e }
+    }
+
+    fn publish(&self, messages: &[(RecordFlags, Vec<u8>)]) {
+        for (flags, payload) in messages {
+            let message = append(*flags, payload);
+            publish_to(&mut self.e.engine_mut(), self.kind, 0, &message);
+        }
+    }
+
+    /// Changes a byte of this message in the first segment.
+    fn damage(&self, offset: u64) {
+        let name = match self.kind {
+            "named" => "orders",
+            "default of a tenant" => "acme",
+            _ => "acme/orders",
+        };
+        let dir = if self.kind == "default" {
+            self.disk.clone()
+        } else {
+            let streams = self.disk.subdir("streams").unwrap();
+            streams.subdir(&stream_subdir_name(name)).unwrap()
+        };
+        let segment = dir.open(&segment_file_name(0)).unwrap();
+        let (bytes, payload) = (segment.snapshot(), plain(offset));
+        let mut places = bytes.windows(payload.len());
+        let place = places.position(|found| found == payload).unwrap();
+        segment.write_all_at(b"?", place as u64).unwrap();
+    }
+
+    fn consumer(
+        &self,
+        takes_batches: bool,
+        reads_compressed: bool,
+    ) -> Consumer<'_, DirectEngine<InMemoryFs, ManualClock>> {
+        Consumer::new(self.kind, &self.e, takes_batches, reads_compressed)
+    }
+}
+
+/// A streaming consumer.
+struct Consumer<'a, E> {
+    e: &'a E,
+    session: Session,
+    /// So many messages were in each batch.
+    batches: Vec<usize>,
+}
+
+impl<'a, E: EngineAccess<InMemoryFs, ManualClock>> Consumer<'a, E> {
+    fn new(kind: &str, e: &'a E, takes_batches: bool, reads_compressed: bool) -> Self {
+        let (session, connect) = new_session(kind, &auth());
+        let batches = Vec::new();
+        let mut consumer = Consumer {
+            e,
+            session,
+            batches,
+        };
+        consumer.send(&connect);
+        let session = &mut consumer.session;
+        session.streaming_enabled = true;
+        session.default_tier = ConsumeTier::Streaming;
+        session.deliver_batch_enabled = takes_batches;
+        session.compressed_delivery_enabled = reads_compressed;
+        let subscribe = if kind.starts_with("default") {
+            frame(FrameType::Sub, b"w")
+        } else {
+            sub_to_frame(b"orders", b"w")
+        };
+        let reply = consumer.send(&subscribe);
+        assert_eq!(reply[0].0, FrameType::Ok, "{kind}");
+        consumer
+    }
+
+    fn send(&mut self, requests: &[u8]) -> Vec<(FrameType, Vec<u8>)> {
+        let mut out = Vec::new();
+        self.session.process(self.e, requests, &mut out).unwrap();
+        decode_all(&out)
+    }
+
+    /// Asks once for so many messages from this offset on.
+    fn fetch(&mut self, start: u64, count: u32) -> Vec<Got> {
+        self.ask(&stream_fetch_frame(start, count, 0))
+    }
+
+    /// Sends one request for messages.
+    fn ask(&mut self, request: &[u8]) -> Vec<Got> {
+        let mut answer = self.send(request);
+        let (last, end) = answer.pop().unwrap();
+        if last == FrameType::Err {
+            assert_eq!(answer, [], "an error is an answer of its own");
+            return vec![Got::Error(String::from_utf8(end).unwrap())];
+        }
+        assert_eq!(last, FrameType::FlowEnd);
+        let mut got = Vec::new();
+        for (frame_type, body) in answer {
+            match frame_type {
+                FrameType::Truncated => {
+                    let notice = ironbus_proto::message::decode_truncated(&body).unwrap();
+                    let to = notice.earliest_retained;
+                    got.push(Got::Lost(to - notice.skipped, to));
+                }
+                FrameType::DeliverBatch => {
+                    let records = decode_batch_records(&body);
+                    self.batches.push(records.len());
+                    for (offset, _, flags, time, key, headers, payload) in records {
+                        check_parts(time, &key, &headers);
+                        got.push(Got::Message(offset, payload, is_compressed(flags)));
+                    }
+                }
+                _ => {
+                    let one = decode_deliver(&body).unwrap();
+                    assert_eq!(one.generation, 0);
+                    check_parts(one.timestamp_ms, one.key, one.headers);
+                    let payload = one.payload.to_vec();
+                    got.push(Got::Message(one.offset, payload, is_compressed(one.flags)));
+                }
+            }
+        }
+        let messages = got.iter().filter(|got| matches!(got, Got::Message(..)));
+        let count = u32::try_from(messages.count()).unwrap();
+        assert_eq!(end, count.to_le_bytes());
+        got
+    }
+
+    /// Reads until there is nothing more, with requests for so many messages. After an error, it goes on with the next one.
+    fn read(&mut self, count: u32) -> Vec<Got> {
+        let (mut all, mut start) = (Vec::new(), 0);
+        for _ in 0..20 {
+            let got = self.fetch(start, count);
+            start = match got.last() {
+                None => return all,
+                Some(Got::Message(offset, ..)) => offset + 1,
+                Some(Got::Lost(_, to)) => *to,
+                Some(Got::Error(_)) => start + 1,
+            };
+            all.extend(got);
+        }
+        panic!("there is no end: {all:?}");
+    }
+}
+
+fn is_compressed(flags: u8) -> bool {
+    flags & RecordFlags::COMPRESSED.bits() != 0
+}
+
+/// A consumer that cannot read compressed messages gets them decompressed, in whatever way the others come. If the broker
+/// cannot do that, the answer to a request for just this message is an error, and the consumer can go on after it.
+#[test]
+fn a_streaming_consumer_only_gets_messages_that_it_can_read() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            for reads_compressed in [false, true] {
+                let mut batches = 0;
+                // The messages are in several segments, in two, or in one.
+                for max_segment_bytes in [160, 450, 1 << 20] {
+                    let broker = Broker::new(kind, max_segment_bytes);
+                    broker.publish(&messages());
+                    for count in [1, 2, 100] {
+                        let mut consumer = broker.consumer(takes_batches, reads_compressed);
+                        let got = consumer.read(count);
+                        let case = format!(
+                            "{kind}, {takes_batches}, {reads_compressed}, {max_segment_bytes}, {count}"
+                        );
+                        assert!(got == expected(reads_compressed), "{case}: {got:?}");
+                        if max_segment_bytes == 1 << 20 && count == 100 {
+                            // One batch can have all messages, or the two after the unreadable one.
+                            let expected: &[usize] = match (takes_batches, reads_compressed) {
+                                (false, _) => &[],
+                                (true, true) => &[7],
+                                (true, false) => &[2],
+                            };
+                            assert_eq!(consumer.batches, expected, "{case}");
+                        }
+                        batches += consumer.batches.len();
+                    }
+                }
+                // Messages that the consumer can read as they are still come in batches.
+                let has_batches = batches > 0;
+                assert_eq!(has_batches, takes_batches, "{kind}, {reads_compressed}");
+            }
+        }
+    }
+}
+
+/// An answer does not end where a segment ends, whichever way its messages are sent.
+#[test]
+fn an_answer_has_the_messages_of_several_segments() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            for reads_compressed in [false, true] {
+                // The first two are in one segment, and the others in one each.
+                let broker = Broker::new(kind, 160);
+                broker.publish(&messages()[..4]);
+                let mut consumer = broker.consumer(takes_batches, reads_compressed);
+                for start in 0..4 {
+                    let count = consumer.fetch(start, 100).len();
+                    let case = format!("{kind}, {takes_batches}, {reads_compressed}, {start}");
+                    assert_eq!(count as u64, 4 - start, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A damaged message is not passed over without a word if there is a compressed one before it.
+#[test]
+fn a_streaming_consumer_is_told_about_a_damaged_message() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            // The first segment ends with the fifth message.
+            let broker = Broker::new(kind, 450);
+            let mut messages = messages();
+            messages.swap(0, 2);
+            messages[2] = (RecordFlags::EMPTY, plain(2));
+            messages[4] = (RecordFlags::EMPTY, plain(4));
+            broker.publish(&messages);
+            broker.damage(3);
+            let got = broker.consumer(takes_batches, false).read(100);
+            let mut expected: Vec<_> = (0..7).map(got_plain).collect();
+            expected[0] = Got::Message(0, lz4_compressible_payload(), false);
+            expected[1] = Got::Message(1, plain(1), false);
+            expected[3] = Got::Lost(3, 4);
+            assert!(got == expected, "{kind}, {takes_batches}: {got:?}");
+        }
+    }
+}
+
+/// A notice about damage is not lost if there is an unreadable message after it. The error comes with the next answer.
+#[test]
+fn a_notice_comes_before_the_error() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            let broker = Broker::new(kind, 160);
+            broker.publish(&messages()[3..]);
+            broker.publish(&messages()[..2]);
+            broker.damage(3);
+            let mut consumer = broker.consumer(takes_batches, false);
+            let case = format!("{kind}, {takes_batches}");
+            assert_eq!(consumer.fetch(0, 100), [Got::Lost(0, 1)], "{case}");
+            assert_eq!(consumer.fetch(1, 100), [unreadable(1)], "{case}");
+            let next = Got::Message(2, plain(5), false);
+            assert_eq!(consumer.fetch(2, 1), [next], "{case}");
+        }
+    }
+}
+
+/// Where messages were compacted away, there are no batches. But an unreadable message gets the same answer.
+#[test]
+fn a_consumer_is_told_about_an_unreadable_message_after_a_compaction() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            let broker = Broker::new(kind, 160);
+            let compaction = CompactionConfig::enabled();
+            broker.e.engine_mut().set_compaction_config(compaction);
+            // They all have the same key, so the first ones are not kept.
+            broker.publish(&vec![(RecordFlags::COMPRESSED, unreadable_payload()); 20]);
+            let got = broker.consumer(takes_batches, false).fetch(0, 100);
+            let is_told = (1..20).any(|offset| got == [unreadable(offset)]);
+            assert!(is_told, "{kind}, {takes_batches}: {got:?}");
+        }
+    }
+}
+
+/// A consumer can ask for the messages of a time span. It gets just these, also if others were compacted away.
+#[test]
+fn a_time_span_has_only_its_own_messages() {
+    for kind in KINDS {
+        for is_compacted in [false, true] {
+            let broker = Broker::new(kind, 160);
+            if is_compacted {
+                let compaction = CompactionConfig::enabled();
+                broker.e.engine_mut().set_compaction_config(compaction);
+            }
+            // They all have the same key.
+            for number in 0..20 {
+                let message = Append {
+                    timestamp_ms: 10 * number + 7,
+                    ..append(RecordFlags::EMPTY, b"message")
+                };
+                publish_to(&mut broker.e.engine_mut(), kind, 0, &message);
+            }
+            let offset_of = |got: Got| match got {
+                Got::Message(offset, ..) => offset,
+                got => panic!("{got:?}"),
+            };
+            let mut consumer = broker.consumer(false, true);
+            let kept: Vec<_> = consumer.read(100).into_iter().map(offset_of).collect();
+            assert_eq!(kept.len() < 20, is_compacted, "{kind}: {kept:?}");
+            for (first, last) in (0..20).flat_map(|first| (0..20).map(move |last| (first, last))) {
+                let span = ironbus_proto::message::StreamFetchBody {
+                    max_records: 100,
+                    start_time_ms: Some(10 * first + 7),
+                    end_time_ms: Some(10 * last + 7),
+                    ..Default::default()
+                };
+                let mut body = Vec::new();
+                ironbus_proto::message::encode_stream_fetch(&span, &mut body);
+                let got = consumer.ask(&frame(FrameType::StreamFetch, &body));
+                let got: Vec<_> = got.into_iter().map(offset_of).collect();
+                let mut expected = kept.clone();
+                expected.retain(|offset| (first..=last).contains(offset));
+                assert_eq!(got, expected, "{kind}, {is_compacted}, {first} to {last}");
+            }
+        }
+    }
+}
+
+/// An error is the answer to one request, also if the client has sent others with it.
+#[test]
+fn each_request_has_its_own_answer() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            let broker = Broker::new(kind, 1 << 20);
+            broker.publish(&messages());
+            let mut consumer = broker.consumer(takes_batches, false);
+            check_own_answers(&mut consumer, &format!("{kind}, {takes_batches}"));
+        }
+    }
+}
+
+/// Sends three requests at once. The second one is for the message that the consumer cannot read.
+fn check_own_answers<E>(consumer: &mut Consumer<'_, E>, case: &str)
+where
+    E: EngineAccess<InMemoryFs, ManualClock>,
+{
+    let requests = [3, 4, 5].map(|start| stream_fetch_frame(start, 1, 0));
+    let answers = consumer.send(&requests.concat()).into_iter();
+    let types = answers.map(|(frame_type, _)| match frame_type {
+        FrameType::DeliverBatch => FrameType::Deliver,
+        other => other,
+    });
+    let expected = [
+        FrameType::Deliver,
+        FrameType::FlowEnd,
+        FrameType::Err,
+        FrameType::Deliver,
+        FrameType::FlowEnd,
+    ];
+    assert_eq!(types.collect::<Vec<_>>(), expected, "{case}");
+}
+
+/// A consumer gets more at once after it has got as much as it may have, and only then.
+#[test]
+fn a_consumer_that_keeps_up_gets_more_at_once() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            for reads_compressed in [false, true] {
+                let broker = Broker::new(kind, 1 << 20);
+                broker.publish(&vec![(RecordFlags::EMPTY, plain(0)); 10]);
+                let mut consumer = broker.consumer(takes_batches, reads_compressed);
+                let mut start = 0;
+                let mut take = |count| {
+                    let got = consumer.fetch(start, count).len();
+                    start += got as u64;
+                    got
+                };
+                assert_eq!([take(5), take(1000)], [5, 5]);
+                broker.publish(&vec![(RecordFlags::EMPTY, plain(0)); 600]);
+                let got = [1000; 5].map(take);
+                let case = format!("{kind}, {takes_batches}, {reads_compressed}");
+                assert_eq!(got, [64, 128, 192, 192, 24], "{case}");
+            }
+        }
+    }
+}
+
+/// A broker that follows another one and answers from its copy of the default stream.
+struct Follower {
+    broker: Broker,
+    copy: Log<InMemoryFs, ManualClock>,
+}
+
+impl EngineAccess<InMemoryFs, ManualClock> for Follower {
+    fn produce(&self, append: OwnedAppend) -> Result<ProduceOutcome, ActorGone> {
+        self.broker.e.produce(append)
+    }
+
+    fn with<R, J>(&self, job: J) -> Result<R, ActorGone>
+    where
+        R: Send + 'static,
+        J: FnOnce(&mut Engine<InMemoryFs, ManualClock>) -> R + Send + 'static,
+    {
+        self.broker.e.with(job)
+    }
+
+    fn now_monotonic_nanos(&self) -> u64 {
+        self.broker.e.now_monotonic_nanos()
+    }
+
+    fn consumer_credit_caps(&self) -> (u32, u64) {
+        self.broker.e.consumer_credit_caps()
+    }
+
+    fn cluster_follower_consume(
+        &self,
+        _partition: u64,
+        _tier: ReadTier,
+        from: Offset,
+        max_records: usize,
+        max_bytes: Option<usize>,
+    ) -> Option<FollowerReadOutcome> {
+        let read = self.copy.read_range_raw(from, max_records, max_bytes);
+        let (run, fallback_from) = read.unwrap();
+        let fallback_from = fallback_from.map(Offset::get);
+        Some(FollowerReadOutcome::Served(RawSealedRead {
+            run,
+            fallback_from,
+        }))
+    }
+}
+
+/// The consumers of a follower only get messages that they can read, too. It has no batches for them.
+#[test]
+fn a_follower_only_sends_messages_that_its_consumer_can_read() {
+    let config = LogConfig {
+        max_segment_bytes: 160,
+        ..LogConfig::default()
+    };
+    let mut copy = Log::open(InMemoryFs::new(), ManualClock::new(), config).unwrap();
+    // The last one is only there to finish the segment before it.
+    for (flags, payload) in messages().iter().chain(&messages()[..1]) {
+        copy.append(&append(*flags, payload)).unwrap();
+    }
+    copy.sync().unwrap();
+    let broker = Broker::new("default", 160);
+    let follower = Follower { broker, copy };
+    for takes_batches in [false, true] {
+        for reads_compressed in [false, true] {
+            let case = format!("{takes_batches}, {reads_compressed}");
+            let mut consumer = Consumer::new("default", &follower, takes_batches, reads_compressed);
+            let mut got = consumer.read(100);
+            got.truncate(7);
+            assert!(got == expected(reads_compressed), "{case}: {got:?}");
+            assert!(consumer.batches.is_empty(), "{case}");
+            if !reads_compressed {
+                check_own_answers(&mut consumer, &case);
+            }
+        }
+    }
+}

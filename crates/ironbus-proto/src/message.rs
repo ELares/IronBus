@@ -1344,6 +1344,8 @@ pub const CONNECT_FLAG_UNDERSTANDS_STREAMS: u8 = 0b1000_0000;
 /// body) the server DECOMPRESSES a stored-compressed record before delivery and clears the `COMPRESSED`
 /// bit, so a pre-#430 consumer that would mis-decode the descriptor bytes receives the plain payload —
 /// the #1066 silent-corruption fix. It is a pure capability flag (no associated value).
+/// [`CONNECT_FLAG_UNDERSTANDS_DELIVER_BATCH`] does not imply it: without it, a client gets batches only of
+/// records that are not compressed.
 ///
 /// It lives in a SECOND flags byte because the historical `Connect` `flags` byte is FULL — bit 7
 /// ([`CONNECT_FLAG_UNDERSTANDS_STREAMS`]) was its last free bit. `flags2` is an APPENDED in-block byte

@@ -671,6 +671,56 @@ pub struct RawByteRun {
     /// The next offset AFTER the run (the first offset NOT included): where a follow-on read
     /// resumes. Equals `first_offset` when the run is empty.
     pub next_offset: Offset,
+    /// Every flag that at least one of the records has. So it is known without another look at them whether, for example,
+    /// one of them is compressed.
+    pub flags: RecordFlags,
+}
+
+impl RawByteRun {
+    /// A run without records.
+    #[must_use]
+    pub fn empty(at: Offset) -> RawByteRun {
+        RawByteRun {
+            first_offset: at,
+            next_offset: at,
+            ..RawByteRun::default()
+        }
+    }
+
+    /// The records at the start of `bytes`, within the limits of [`walk_frame_run`]. The first one has the offset
+    /// `first_offset`. This is a slice of `bytes`, not a copy.
+    fn at_start_of(
+        bytes: &Bytes,
+        first_offset: Offset,
+        max: usize,
+        max_bytes: Option<usize>,
+    ) -> RawByteRun {
+        let found = walk_frame_run(bytes, max, max_bytes, |_| {});
+        let record_count = found.count as u64;
+        RawByteRun {
+            bytes: bytes.slice(..found.bytes),
+            first_offset,
+            record_count,
+            next_offset: Offset::new(first_offset.get().saturating_add(record_count)),
+            flags: found.flags,
+        }
+    }
+
+    /// The records of this run from the offset `start` on, within the limits of [`walk_frame_run`]. The anchors of the
+    /// index are some records apart, so a run can begin before the record that is wanted.
+    pub(crate) fn starting_at(
+        &self,
+        start: u64,
+        max: usize,
+        max_bytes: Option<usize>,
+    ) -> RawByteRun {
+        let first = self.first_offset.get();
+        let unwanted = usize::try_from(start.saturating_sub(first)).unwrap_or(usize::MAX);
+        let unwanted = walk_frame_run(&self.bytes, unwanted, None, |_| {});
+        let first_offset = Offset::new(first.saturating_add(unwanted.count as u64));
+        let rest = self.bytes.slice(unwanted.bytes..);
+        RawByteRun::at_start_of(&rest, first_offset, max, max_bytes)
+    }
 }
 
 /// The fd sibling of [`RawByteRun`] for the Linux `sendfile(2)` zero-copy Tier-S consume path
@@ -710,11 +760,20 @@ pub struct RawFdRun<'a> {
     pub next_offset: Offset,
 }
 
+/// The frames that [`walk_frame_run`] has admitted.
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameRun {
+    count: usize,
+    bytes: usize,
+    /// Every flag that at least one of them has.
+    flags: RecordFlags,
+}
+
 /// The ONE in-memory frame-boundary walk shared by the copy path ([`SegmentReader::raw_byte_range`])
 /// and the fd path ([`SegmentReader::raw_fd_range`]) (#1198): steps whole, HEADER-CRC-validated
 /// frames through `body` under the identical bounds — at most `max` frames, the `max_bytes` cap with
 /// the first-frame-always rule, a torn/corrupt header or a frame running past `body` ends the run —
-/// invoking `on_frame(frame_len)` for each ADMITTED frame, and returns `(count, byte_total)`.
+/// invoking `on_frame(frame_len)` for each ADMITTED frame.
 ///
 /// Both read paths walking the SAME window bytes through this ONE loop is what makes the fd run's
 /// `[file_offset, file_offset + len)` byte-identical to the copy run's `bytes` by CONSTRUCTION (the
@@ -727,41 +786,38 @@ fn walk_frame_run(
     max: usize,
     max_bytes: Option<usize>,
     mut on_frame: impl FnMut(usize),
-) -> (usize, usize) {
-    let mut cursor = 0usize;
-    let mut byte_total = 0usize;
-    let mut count = 0usize;
-    while cursor < body.len() && count < max {
-        // HEADER-ONLY boundary check: `decoded_len` validates the frame's HEADER CRC and returns the
-        // full frame length WITHOUT touching the body — the cheap half of `codec::decode`. A torn or
-        // corrupt header ends the run, exactly as `scan_range`'s `decode` does, so the admitted bytes
-        // are always whole, header-validated frames.
-        let Ok(consumed) = codec::decoded_len(&body[cursor..]) else {
+) -> FrameRun {
+    let mut run = FrameRun::default();
+    while run.bytes < body.len() && run.count < max {
+        // This validates the header's own checksum and does not touch the body, which is the cheap half of
+        // `codec::decode`. A torn or corrupt header ends the run, exactly as in `scan_range`, so the admitted bytes are
+        // always whole frames with intact headers.
+        let Ok((consumed, flags)) = codec::decoded_len_and_flags(&body[run.bytes..]) else {
             break;
         };
         // The frame must lie WHOLLY within the read region; a frame that would run off the end of
         // the buffer is a torn tail and ends the run (matching `scan_range`, whose `decode` of a
         // short tail returns `Truncated` and breaks).
-        if cursor.saturating_add(consumed) > body.len() {
+        if run.bytes.saturating_add(consumed) > body.len() {
             break;
         }
         // Byte cap: stop BEFORE a frame that would push the accumulated bytes past `max_bytes`,
         // but ALWAYS admit the first frame so a single frame larger than the cap never stalls —
         // the identical rule `scan_range` applies against `OwnedRecord::encoded_len`.
         if let Some(cap) = max_bytes {
-            if count != 0 && byte_total.saturating_add(consumed) > cap {
+            if run.count != 0 && run.bytes.saturating_add(consumed) > cap {
                 break;
             }
         }
-        byte_total = byte_total.saturating_add(consumed);
-        count += 1;
-        cursor += consumed;
+        run.bytes += consumed;
+        run.count += 1;
+        run.flags = run.flags.with(flags);
         on_frame(consumed);
     }
-    (count, byte_total)
+    run
 }
 
-/// The fd sibling of `trim_and_bound_raw_run` (in `log.rs`): given an anchor fd run starting at file
+/// The fd sibling of [`RawByteRun::starting_at`]: given an anchor fd run starting at file
 /// byte `anchor_start` whose admitted frames' lengths are `plan` (in order, as
 /// [`SegmentReader::raw_fd_range_with_plan`] recorded them), drops the leading frames below
 /// `seg_start` and re-bounds the remainder to `max_records` / `max_bytes` (first-frame-always),
@@ -785,7 +841,7 @@ pub(crate) fn trim_fd_run(
     let mut rel = 0usize;
     let mut offset = anchor_first_offset;
     // Drop the leading frames below `seg_start` by stepping their recorded lengths (mirrors the
-    // first loop of `trim_and_bound_raw_run`, bounded by the plan == the anchor run's frames).
+    // first walk of `RawByteRun::starting_at`, bounded by the plan == the anchor run's frames).
     while offset < seg_start && idx < plan.len() {
         rel = rel.saturating_add(plan[idx]);
         idx += 1;
@@ -2843,14 +2899,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         max: usize,
         max_bytes: Option<usize>,
     ) -> Result<RawByteRun, StorageError> {
-        let empty = RawByteRun {
-            bytes: Bytes::new(),
-            first_offset: start_offset,
-            record_count: 0,
-            next_offset: start_offset,
-        };
         if max == 0 || start_byte >= read_end {
-            return Ok(empty);
+            return Ok(RawByteRun::empty(start_offset));
         }
         let len = usize::try_from(read_end.saturating_sub(start_byte))
             .map_err(|_| StorageError::SegmentFull)?;
@@ -2859,17 +2909,9 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         // one syscall + one allocation + zero per-record allocations and zero body decodes.
         // Read straight into fresh (unzeroed) capacity: the read fully overwrites it (#813 / #815).
         let body = self.read_into_fresh(len, start_byte)?;
-        // The boundary walk is the ONE shared in-memory walker (`walk_frame_run`, #1198) — the same
-        // loop the fd path runs over the same window bytes, so the two paths cannot drift.
-        let (count, byte_total) = walk_frame_run(&body, max, max_bytes, |_| {});
-        Ok(RawByteRun {
-            // The admitted prefix: the first `byte_total` bytes are exactly `count` whole frames. A
-            // refcount slice of the shared buffer, never a copy.
-            bytes: body.slice(0..byte_total),
-            first_offset: start_offset,
-            record_count: count as u64,
-            next_offset: Offset::new(start_offset.get().saturating_add(count as u64)),
-        })
+        // The boundary walk is the same as that of the fd path, over the same bytes (`walk_frame_run`, #1198), so the two
+        // paths cannot drift.
+        Ok(RawByteRun::at_start_of(&body, start_offset, max, max_bytes))
     }
 
     /// A borrowed descriptor to `sendfile(2)` this segment's bytes from, or `None` when the backend
@@ -2970,10 +3012,10 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         // and loop `raw_byte_range` runs, so the admitted boundaries are byte-identical by construction.
         let window = self.read_into_fresh(region_len, start_byte)?;
         let mut plan = Vec::new();
-        let (count, byte_total) = walk_frame_run(&window, max, max_bytes, |len| plan.push(len));
-        run.len = byte_total;
-        run.record_count = count as u64;
-        run.next_offset = Offset::new(start_offset.get().saturating_add(count as u64));
+        let found = walk_frame_run(&window, max, max_bytes, |len| plan.push(len));
+        run.len = found.bytes;
+        run.record_count = found.count as u64;
+        run.next_offset = Offset::new(start_offset.get().saturating_add(run.record_count));
         Ok(Some((run, plan, window)))
     }
 
@@ -4370,6 +4412,66 @@ mod tests {
             .unwrap();
         assert_eq!(at_end.record_count, 0);
         assert_eq!(at_end.next_offset.get(), 6);
+    }
+
+    /// A part of a run is the same as a run of only these records. Its flags are those of its own records.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_part_of_a_run_is_a_run() {
+        const FIRST: u64 = 7;
+        let compressed = RecordView {
+            flags: RecordFlags::COMPRESSED,
+            ..rec(1, b"compressed")
+        };
+        let keyed = RecordView {
+            key: b"key",
+            ..rec(3, b"")
+        };
+        // The flags and the bytes of each record.
+        let mut records: Vec<(RecordFlags, Vec<u8>)> = Vec::new();
+        for (record, subject) in [
+            (rec(0, b"plain"), ""),
+            (compressed, ""),
+            (rec(2, b"with a subject"), "orders.new"),
+            (keyed, ""),
+            (rec(4, b"the last one"), ""),
+        ] {
+            let mut frame = Vec::new();
+            codec::encode_with_subject(&record, subject.as_bytes(), &mut frame).unwrap();
+            let (stored, _) = codec::decode(&frame).unwrap();
+            records.push((stored.flags, frame));
+        }
+        let frames: Vec<_> = records.iter().map(|(_, frame)| frame.as_slice()).collect();
+        let all = Bytes::from(frames.concat());
+        let whole = RawByteRun::at_start_of(&all, Offset::new(FIRST), usize::MAX, None);
+        assert_eq!(whole.record_count, 5);
+
+        let mut limits: Vec<_> = (0..=all.len()).map(Some).collect();
+        limits.push(None);
+        for start in 0..FIRST + 7 {
+            let left_out = usize::try_from(start.saturating_sub(FIRST)).unwrap().min(5);
+            for max in 0..=6 {
+                for &max_bytes in &limits {
+                    let mut wanted = RawByteRun::empty(Offset::new(FIRST + left_out as u64));
+                    let mut bytes = Vec::new();
+                    for (flags, frame) in &records[left_out..] {
+                        let is_too_much =
+                            max_bytes.is_some_and(|max| bytes.len() + frame.len() > max);
+                        if wanted.record_count == max || (is_too_much && !bytes.is_empty()) {
+                            break;
+                        }
+                        bytes.extend_from_slice(frame);
+                        wanted.record_count += 1;
+                        wanted.next_offset = wanted.next_offset.checked_next().unwrap();
+                        wanted.flags = wanted.flags.with(*flags);
+                    }
+                    wanted.bytes = Bytes::from(bytes);
+                    let max = usize::try_from(max).unwrap();
+                    let part = whole.starting_at(start, max, max_bytes);
+                    assert!(part == wanted, "{start}, {max}, {max_bytes:?}: {part:?}");
+                }
+            }
+        }
     }
 
     /// A torn/corrupt frame header ENDS the raw run exactly as it ends a scan — a bogus tail is never

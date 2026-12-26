@@ -1441,11 +1441,7 @@ pub struct StreamRawBatch {
 impl StreamRawBatch {
     fn empty(at: Offset) -> StreamRawBatch {
         StreamRawBatch {
-            raw: RawByteRun {
-                first_offset: at,
-                next_offset: at,
-                ..RawByteRun::default()
-            },
+            raw: RawByteRun::empty(at),
             next_offset: at,
             ..StreamRawBatch::default()
         }

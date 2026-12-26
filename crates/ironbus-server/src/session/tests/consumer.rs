@@ -198,7 +198,7 @@ pub(super) fn subscribe_frame(kind: &str, partition: u32) -> Vec<u8> {
 }
 
 /// A broker takes a compressed message without a look at the compressed bytes.
-fn unreadable_payload() -> Vec<u8> {
+pub(super) fn unreadable_payload() -> Vec<u8> {
     raw_descriptor(CODEC_ID_LZ4, 0, 100, b"not compressed")
 }
 
