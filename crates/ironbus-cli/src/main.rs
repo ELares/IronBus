@@ -4162,6 +4162,13 @@ fn parse_serve_flags_with_env_and_reader(
                 .to_string(),
         );
     }
+    if parsed.config.encryption_key_file.is_some() {
+        parsed.config_warnings.push(
+            "there are no dead letters with at-rest encryption, so max_deliver has no effect: a message is delivered \
+             again until a consumer confirms it"
+                .to_string(),
+        );
+    }
     let links_warning = unfinished_links_warning(&parsed);
     parsed.config_warnings.extend(links_warning);
     Ok(parsed)
@@ -5345,6 +5352,13 @@ fn validate_serve_config(config: &ServeConfig) -> Result<(), CliError> {
         return Err(CliError::Usage(
             "`--compact` is not supported with at-rest encryption (`--encryption-key-file`): \
              key-compaction rewrites sealed segments and is not yet crypto-aware. Disable one of them."
+                .to_string(),
+        ));
+    }
+    if config.encryption_key_file.is_some() && !config.dead_letter_exchange.is_empty() {
+        return Err(CliError::Usage(
+            "`--dead-letter-exchange` is not supported with at-rest encryption (`--encryption-key-file`): the dead \
+             letters would not be encrypted. Disable one of them."
                 .to_string(),
         ));
     }
@@ -16125,6 +16139,85 @@ mod tests {
             msg.contains("compact") && msg.contains("encryption"),
             "the startup refusal must name both --compact and encryption, got: {msg}"
         );
+    }
+
+    /// The copies in a dead-letter exchange would not be encrypted.
+    #[cfg(all(unix, feature = "encryption"))]
+    #[test]
+    fn a_dead_letter_exchange_is_refused_under_encryption() {
+        use ironbus_proto::message::AckOp;
+        use ironbus_server::engine::{EngineError, GroupRef, Poll};
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServeConfig {
+            dead_letter_exchange: vec!["audit".to_string()],
+            ..encryption_test_config(&dir.path().join("at-rest.key"))
+        };
+        let refused = validate_serve_config(&config);
+        assert!(
+            matches!(&refused, Err(CliError::Usage(why)) if why.contains("--dead-letter-exchange")),
+            "{refused:?}"
+        );
+        // An engine that is opened in spite of this writes no copy.
+        let data = dir.path().join("data");
+        let mut engine = open_disk_engine(&data, &config, &[], &[]).unwrap();
+        let message = Append {
+            timestamp_ms: 1,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: b"not for everyone",
+        };
+        for stream in ["", "orders"] {
+            engine.produce_in_stream(stream, &message).unwrap();
+            let Poll::Message(got) = engine.poll_in_stream(stream, "g", 0).unwrap() else {
+                panic!("{stream:?}: no message");
+            };
+            let group = GroupRef::of_stream(stream, "g");
+            let refused = engine.settle(&group, &got.token, AckOp::Term, 0);
+            assert!(
+                matches!(refused, Err(EngineError::EncryptedDeadLetterUnsupported)),
+                "{stream:?}: {refused:?}"
+            );
+        }
+        assert_no_plaintext_under(&data, message.payload);
+    }
+
+    /// With encryption there are no dead letters. So a message that nobody confirms is delivered again and again, and it
+    /// does not keep the group from the messages after it.
+    #[cfg(all(unix, feature = "encryption"))]
+    #[test]
+    fn no_message_is_given_up_under_encryption() {
+        use ironbus_server::engine::Poll;
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServeConfig {
+            max_deliver: 1,
+            ..encryption_test_config(&dir.path().join("at-rest.key"))
+        };
+        let mut engine = open_disk_engine(&dir.path().join("data"), &config, &[], &[]).unwrap();
+        for stream in ["", "orders"] {
+            for payload in [b"first", b"other"] {
+                let message = Append {
+                    timestamp_ms: 1,
+                    flags: RecordFlags::EMPTY,
+                    key: b"",
+                    headers: b"",
+                    payload,
+                };
+                engine.produce_in_stream(stream, &message).unwrap();
+            }
+            for deliveries in 1..=3 {
+                // Each time, the leases from before are over.
+                let now = u64::from(deliveries) * 2 * config.visibility_ms * 1_000_000;
+                for payload in [b"first", b"other"] {
+                    let Poll::Message(got) = engine.poll_in_stream(stream, "g", now).unwrap()
+                    else {
+                        panic!("{stream:?}: no message");
+                    };
+                    assert_eq!(&got.record.payload[..], payload, "{stream:?}");
+                    assert_eq!(got.deliveries, deliveries, "{stream:?}");
+                }
+            }
+        }
     }
 
     // --- offline mutating admin verbs (#299) ---

@@ -132,6 +132,14 @@ impl DeliveryConfig {
         self.attempts_flush_redeliveries
     }
 
+    /// The same config, but no message is ever given up.
+    #[must_use]
+    pub fn without_limit(mut self) -> DeliveryConfig {
+        self.max_deliver = 0;
+        self.allow_unlimited = true;
+        self
+    }
+
     /// The configured delivery cap (`0` means unlimited).
     #[must_use]
     pub fn max_deliver(&self) -> u32 {
@@ -209,6 +217,17 @@ mod tests {
         let c = DeliveryConfig::new(0, true, vec![]).unwrap();
         assert_eq!(c.disposition(1), Disposition::Deliver);
         assert_eq!(c.disposition(1_000_000), Disposition::Deliver);
+    }
+
+    #[test]
+    fn a_config_can_lose_its_limit_and_nothing_else() {
+        let c = config(1, vec![10, 50])
+            .with_attempts_flush_redeliveries(7)
+            .without_limit();
+        assert_eq!(c.disposition(1_000_000), Disposition::Deliver);
+        assert_eq!((c.max_deliver(), c.allows_unlimited()), (0, true));
+        assert_eq!((c.nack_backoff(1), c.nack_backoff(2)), (10, 50));
+        assert_eq!(c.attempts_flush_redeliveries(), 7);
     }
 
     #[test]

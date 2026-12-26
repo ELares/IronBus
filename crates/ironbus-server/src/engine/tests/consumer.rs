@@ -7,15 +7,15 @@ use ironbus_proto::message::AckOp;
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::dlq::read_dead_letter_entries;
 
-type Fs = InMemoryFs;
+pub(super) type Fs = InMemoryFs;
 
-const GROUP: &str = "workers";
+pub(super) const GROUP: &str = "workers";
 const OPS: [AckOp; 4] = [AckOp::Ack, AckOp::Nack, AckOp::Term, AckOp::Progress];
 /// Two targets for dead letters, instead of the usual one.
-const TARGETS: [&str; 2] = ["first", "second"];
+pub(super) const TARGETS: [&str; 2] = ["first", "second"];
 
 /// The group that reads the messages of [`Kind::publish`].
-fn group_of<F: Filesystem>(kind: &Kind<F>) -> GroupRef<'static> {
+pub(super) fn group_of<F: Filesystem>(kind: &Kind<F>) -> GroupRef<'static> {
     let part = match kind.name {
         "partitioned" => StreamPart::Partition(1),
         "priority" => StreamPart::Levels,
@@ -26,12 +26,12 @@ fn group_of<F: Filesystem>(kind: &Kind<F>) -> GroupRef<'static> {
 }
 
 /// The kinds of streams that have dead letters.
-fn kinds_with_dead_letters<F: Filesystem + Clone>() -> impl Iterator<Item = Kind<F>> {
+pub(super) fn kinds_with_dead_letters<F: Filesystem + Clone>() -> impl Iterator<Item = Kind<F>> {
     let has_some = |kind: &Kind<F>| group_of(kind).part == StreamPart::Whole;
     kinds().into_iter().filter(has_some)
 }
 
-fn with_targets(config: EngineConfig) -> EngineConfig {
+pub(super) fn with_targets(config: EngineConfig) -> EngineConfig {
     EngineConfig {
         dead_letter_exchange: Some(DeadLetterExchange::new(TARGETS).unwrap()),
         ..config
@@ -39,14 +39,14 @@ fn with_targets(config: EngineConfig) -> EngineConfig {
 }
 
 /// An engine with one stream, and the group that reads it.
-struct Rig<F: Filesystem> {
-    kind: Kind<F>,
-    e: TestEngine<F>,
-    clock: Arc<ManualClock>,
+pub(super) struct Rig<F: Filesystem> {
+    pub(super) kind: Kind<F>,
+    pub(super) e: TestEngine<F>,
+    pub(super) clock: Arc<ManualClock>,
 }
 
 impl<F: Filesystem + Clone> Rig<F> {
-    fn open(kind: Kind<F>, fs: F, config: EngineConfig) -> Rig<F> {
+    pub(super) fn open(kind: Kind<F>, fs: F, config: EngineConfig) -> Rig<F> {
         let storage_mode = kind.storage_mode;
         let clock = Arc::new(ManualClock::new());
         let config = EngineConfig {
@@ -59,7 +59,7 @@ impl<F: Filesystem + Clone> Rig<F> {
     }
 
     /// The stream has two messages, 0 and 1.
-    fn new(kind: Kind<F>, fs: F, config: EngineConfig) -> Rig<F> {
+    pub(super) fn new(kind: Kind<F>, fs: F, config: EngineConfig) -> Rig<F> {
         let mut rig = Rig::open(kind, fs, config);
         for number in 0..2 {
             rig.kind.publish(&mut rig.e, number).unwrap();
@@ -67,12 +67,12 @@ impl<F: Filesystem + Clone> Rig<F> {
         rig
     }
 
-    fn poll(&mut self) -> Poll {
+    pub(super) fn poll(&mut self) -> Poll {
         let now = self.clock.now_monotonic_nanos();
         (self.kind.poll)(&mut self.e, GROUP, now).unwrap()
     }
 
-    fn is_idle(&mut self) -> bool {
+    pub(super) fn is_idle(&mut self) -> bool {
         match self.poll() {
             Poll::Idle => true,
             Poll::Message(_) => false,
@@ -81,7 +81,7 @@ impl<F: Filesystem + Clone> Rig<F> {
     }
 
     /// Gets the next message, which must be this one, for the `deliveries`-th time.
-    fn take(&mut self, number: u32, deliveries: u32) -> LeaseToken {
+    pub(super) fn take(&mut self, number: u32, deliveries: u32) -> LeaseToken {
         let d = message(self.poll());
         let found = u32::from_le_bytes(d.record.payload[..].try_into().unwrap());
         let name = self.kind.name;
@@ -89,23 +89,23 @@ impl<F: Filesystem + Clone> Rig<F> {
         d.token
     }
 
-    fn settle(&mut self, token: &LeaseToken, op: AckOp, delay_ms: u64) -> Settled {
+    pub(super) fn settle(&mut self, token: &LeaseToken, op: AckOp, delay_ms: u64) -> Settled {
         let group = group_of(&self.kind);
         self.e.settle(&group, token, op, delay_ms).unwrap()
     }
 
     /// Checks that `op` does what the consumer wants.
-    fn settles(&mut self, token: &LeaseToken, op: AckOp) {
+    pub(super) fn settles(&mut self, token: &LeaseToken, op: AckOp) {
         let settled = self.settle(token, op, 0);
         assert_eq!(settled, Settled::Done, "{}: {op:?}", self.kind.name);
     }
 
-    fn hold(&self, token: &LeaseToken) -> Hold {
+    pub(super) fn hold(&self, token: &LeaseToken) -> Hold {
         self.e.hold(&group_of(&self.kind), token)
     }
 
     /// Checks that nothing can be done with this token any more.
-    fn is_over(&mut self, token: &LeaseToken) {
+    pub(super) fn is_over(&mut self, token: &LeaseToken) {
         assert_eq!(self.hold(token), Hold::Lost, "{}", self.kind.name);
         for op in OPS {
             let settled = self.settle(token, op, 0);
@@ -114,7 +114,7 @@ impl<F: Filesystem + Clone> Rig<F> {
     }
 
     /// All messages before this offset are done.
-    fn position(&self) -> u64 {
+    pub(super) fn position(&self) -> u64 {
         let GroupRef { stream, part, name } = group_of(&self.kind);
         let position = match part {
             StreamPart::Whole => self.e.committed_offset_in_stream(stream, name),
@@ -127,7 +127,11 @@ impl<F: Filesystem + Clone> Rig<F> {
     }
 
     /// Each dead letter of the target: which message it is, its offset, how often it was delivered, and why it is there.
-    fn dead_letters(&self, fs: &F, target: &str) -> Vec<(u32, u64, u32, DeadLetterReason)> {
+    pub(super) fn dead_letters(
+        &self,
+        fs: &F,
+        target: &str,
+    ) -> Vec<(u32, u64, u32, DeadLetterReason)> {
         let entries = match StreamId::named(self.kind.stream) {
             Ok(id) => {
                 let streams = fs.subdir(STREAMS_SUBDIR).unwrap();
@@ -154,7 +158,7 @@ impl<F: Filesystem + Clone> Rig<F> {
     }
 
     /// The highest offset in each target that is open for which it is remembered that the message has a copy there.
-    fn remembered(&self) -> Vec<Option<u64>> {
+    pub(super) fn remembered(&self) -> Vec<Option<u64>> {
         let sinks = match StreamId::named(self.kind.stream) {
             Ok(id) => self.e.named_dlq.get(&id),
             Err(_) => Some(&self.e.dlq),

@@ -90,7 +90,7 @@ snapshot already dominates the replay increments nothing).
 | `ironbus_produce_rejected_total` | A `produce` to any stream is rejected because its durable log is at or over its byte cap (`max_total_bytes`) or the disk is full, and deleting old messages is not allowed or does not help, or because the daily write budget is used up. Nothing is written and no offset advances. | **Shed** (drop-new backpressure): the broker refuses the *new* write to protect the disk. The producer is told; nothing already durable is lost. |
 | `ironbus_delivered_total` | A delivery is handed out by `poll` (a redelivery counts again). | Delivery baseline. |
 | `ironbus_redelivered_total` | A delivery whose lease had expired and the message was redelivered. | **Redelivery**: at-least-once retry, not loss. The signal that consumers are not acking in time. |
-| `ironbus_dead_lettered_total` | A message is dead-lettered: it exceeds `MaxDeliver`, or (with a dead-letter exchange configured) a TTL-expired/rejected message is routed to it. The message is committed past and moved to the dead-letter sink, recording the reason. | **Dead-letter**: a poison/expired/rejected message is removed from the main flow into the (default or configured) dead-letter sink rather than looping forever or vanishing. |
+| `ironbus_dead_lettered_total` | A message is dead-lettered: it exceeds `MaxDeliver`, or (with a dead-letter exchange configured) a TTL-expired/rejected message is routed to it. The message is committed past and moved to the dead-letter sink, recording the reason. The partitions of a stream and the levels of a priority stream have no such sink, so there the message is only committed past. | **Dead-letter**: a poison/expired/rejected message is removed from the main flow into the (default or configured) dead-letter sink rather than looping forever or vanishing. |
 | `ironbus_expired_total` | A message's per-message/per-stream TTL has passed when a consumer reaches it, so it is skipped on read (never delivered) and committed past — its bytes reclaimed by the segment retention reap. Counts only the **reclaimed** (not dead-lettered) expiries; a TTL expiry routed to a dead-letter exchange increments `dead_lettered` instead. | **Expire-and-reclaim**: a perishable message ages out without delivery. Bounded (no per-message timer; piggybacks the reap) and **accounted** (every expiry is in exactly one of `expired` or `dead_lettered`, never a silent drop). |
 | `ironbus_dlq_records_total` | A record is durably written to the dead-letter sink. | DLQ depth (survives restart): the durable complement of `dead_lettered`. |
 | `ironbus_acks_total` | A commit via `ack` (a `term` commits through the same path). | Commit baseline. |
@@ -611,8 +611,9 @@ Over the **same** fixed registry bucket set as `ironbus_fsync_duration_seconds`:
 - `ironbus_produce_ack_duration_seconds` — the produce→ack request-path latency
   (engine time across the group-commit durability barrier that makes a batch
   durable and ackable). Observed once per real-fsync batch.
-- `ironbus_deliver_duration_seconds` — the deliver request-path latency (a poll
-  that handed out a delivery). A poll that delivered nothing records nothing.
+- `ironbus_deliver_duration_seconds`: the deliver request-path latency (a poll
+  that handed out a delivery, on every kind of stream). A poll that delivered
+  nothing records nothing.
 - `ironbus_consume_duration_seconds` — the consume (ack) request-path latency (an
   ack that committed). A fenced/no-op ack records nothing.
 

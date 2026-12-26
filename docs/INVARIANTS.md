@@ -370,8 +370,9 @@ code, so a subsystem author must hold them too.
   bounded by max-in-flight; the acked-ahead set is bounded by the same window.
   The number of live work-groups is capped by `max_groups`. The durable log can
   be capped by `max_total_bytes` (the drop-new shed) and reclaimed by retention.
-  Where: `EngineConfig` and `Engine::poll_in` / `produce` /
-  `append_making_room` in `crates/ironbus-server/src/engine.rs`; the credit
+  Where: `EngineConfig`, `Engine::produce` and `append_making_room` in
+  `crates/ironbus-server/src/engine.rs`; the window of a group in
+  `crates/ironbus-server/src/engine/poll.rs`; the credit
   accounting via `LeaseTable::holds_active` in `crates/ironbus-core/src/lease.rs`;
   the byte cap in `Log::append` / `LogConfig` in
   `crates/ironbus-storage/src/log.rs`.
@@ -402,8 +403,9 @@ code, so a subsystem author must hold them too.
   the window leaves the source uncommitted (it redelivers and re-poisons) while
   the DLQ record is already durable; on reopen the per-group dead-lettered
   high-water mark, rebuilt from the DLQ sink itself (no sidecar), suppresses the
-  duplicate append. Where: `Engine::dead_letter_in` (the append-fsync-then-commit
-  ordering, the `already_dead_lettered` idempotency check) in
+  duplicate append. Where: `Engine::bury` (the append-fsync-then-commit
+  ordering) in `crates/ironbus-server/src/engine/poll.rs` and
+  `Engine::fan_out_dead_letter` (the `already_dead_lettered` idempotency check) in
   `crates/ironbus-server/src/engine.rs`; the sink and its high-water-mark recovery
   in `crates/ironbus-storage/src/dlq.rs`; the IO-free disposition decision in
   `crates/ironbus-core/src/delivery.rs`. Tested by a fault-injected crash mid-move
@@ -550,7 +552,8 @@ defined as the code uses it.
   they compete to drain the work (each message goes to one live member). A
   broadcast subscriber is its own group, so it sees every message. Groups are
   independent: each named group has its own cursor and lease generation space.
-  `Engine::poll_in` and `WorkGroup` in `crates/ironbus-server/src/engine.rs`.
+  `WorkGroup` in `crates/ironbus-server/src/engine.rs`, and
+  `Engine::poll_in_stream` in `crates/ironbus-server/src/engine/poll.rs`.
 
 - **default group.** The unnamed group `""`, which always exists. Its durable
   cursor is `cursor.ckpt`; it is the floor for retention (its committed offset
@@ -575,14 +578,15 @@ defined as the code uses it.
   second segmented log under `dlq/`, and committed past in its source group rather
   than redelivered forever. The disposition decision is
   `Disposition::DeadLetter`. `crates/ironbus-core/src/delivery.rs`,
-  `crates/ironbus-storage/src/dlq.rs`, `Engine::dead_letter_in`.
+  `crates/ironbus-storage/src/dlq.rs`, `Engine::bury`.
 
 - **truncation signal.** A one-time `Poll::Truncated` a group receives when its
   committed cursor has fallen below the oldest retained record (its data was
   force-reaped by the drop-oldest policy). The cursor resets UP to
   earliest-retained and the truncation surfaces exactly once; a later poll no
-  longer re-truncates the same gap. `Engine::poll_in` (the `committed < earliest`
-  branch) in `crates/ironbus-server/src/engine.rs`. The session maps this one
+  longer re-truncates the same gap. What the group knows about later messages
+  stays. `WorkGroup::move_up_to` in
+  `crates/ironbus-server/src/engine/poll.rs`. The session maps this one
   outcome to the wire `Truncated` frame for a legacy consumer, or to the richer
   consumer-visible `GapMarker` frame (the explicit skipped span `[from, to)` plus
   a reason) for a consumer that negotiated gap-marker support (#346); either way

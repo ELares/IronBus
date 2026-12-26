@@ -3,8 +3,8 @@
 //! back, reject it, or ask for more time. All of this is the same for every kind of stream.
 
 use super::{
-    decompose_priority_offset, AckResult, Engine, EngineError, NackResult, Poll, ProgressResult,
-    WorkGroup,
+    decompose_priority_offset, AckResult, Engine, EngineError, LogId, NackResult, Poll,
+    ProgressResult, WorkGroup,
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::keyshared::MemberId;
@@ -27,21 +27,6 @@ pub enum StreamPart {
     Levels,
 }
 
-impl StreamPart {
-    /// The number of the log that the message with this offset is in, and its offset there. A stream without partitions
-    /// and priority levels has only one log, which has no number.
-    fn locate(self, offset: Offset) -> (Option<u32>, Offset) {
-        match self {
-            StreamPart::Whole => (None, offset),
-            StreamPart::Partition(partition) => (Some(partition), offset),
-            StreamPart::Levels => {
-                let (level, offset) = decompose_priority_offset(offset.get());
-                (Some(level), offset)
-            }
-        }
-    }
-}
-
 /// Names a group of consumers.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupRef<'a> {
@@ -61,12 +46,23 @@ impl<'a> GroupRef<'a> {
         GroupRef { stream, part, name }
     }
 
-    /// `None` if the stream has a name that no stream can have.
-    fn stream_id(&self) -> Option<StreamId> {
-        match self.stream {
-            "" => Some(StreamId::default_stream()),
-            name => StreamId::named(name).ok(),
-        }
+    /// The log that the message with `token` is in, and the token with the offset that the message has there. `None` if
+    /// the stream has a name that no stream can have.
+    fn locate(&self, token: &LeaseToken) -> Option<(LogId, LeaseToken)> {
+        let LeaseToken { offset, generation } = *token;
+        let (part, offset) = match self.part {
+            StreamPart::Whole => (None, offset),
+            StreamPart::Partition(partition) => (Some(partition), offset),
+            StreamPart::Levels => {
+                let (level, offset) = decompose_priority_offset(offset.get());
+                (Some(level), offset)
+            }
+        };
+        let log = LogId {
+            part,
+            ..LogId::whole(self.stream).ok()?
+        };
+        Some((log, LeaseToken { offset, generation }))
     }
 }
 
@@ -214,9 +210,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ) -> Result<AckResult, EngineError> {
         // Partitions and priority levels have no dead letters.
         let is_kept = self.dead_letter_exchange.is_some() && group.part == StreamPart::Whole;
-        let Some(id) = group.stream_id().filter(|_| is_kept) else {
+        let Some((log, _)) = group.locate(token).filter(|_| is_kept) else {
             return Ok(self.confirm(group, token));
         };
+        let id = log.stream;
         // Without a valid token, nothing may be copied.
         let attempt = self
             .group_with(group, token)
@@ -277,15 +274,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         group: &GroupRef<'_>,
         token: &LeaseToken,
     ) -> Option<(&WorkGroup, LeaseToken)> {
-        let id = group.stream_id()?;
-        let (log, offset) = group.part.locate(token.offset);
-        let groups = match log {
-            None if id.is_default() => &self.groups,
-            None => &self.named_streams.get(&id)?.groups,
-            Some(number) => &self.partition_consumers.get(&(id, number))?.groups,
-        };
-        let generation = token.generation;
-        Some((groups.get(group.name)?, LeaseToken { offset, generation }))
+        let (log, token) = group.locate(token)?;
+        Some((self.group_at(&log, group.name)?, token))
     }
 
     /// [`Engine::group_with`] for a change.
@@ -294,17 +284,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         group: &GroupRef<'_>,
         token: &LeaseToken,
     ) -> Option<(&mut WorkGroup, LeaseToken)> {
-        let id = group.stream_id()?;
-        let (log, offset) = group.part.locate(token.offset);
-        let groups = match log {
-            None if id.is_default() => &mut self.groups,
-            None => &mut self.named_streams.get_mut(&id)?.groups,
-            Some(number) => &mut self.partition_consumers.get_mut(&(id, number))?.groups,
-        };
-        let generation = token.generation;
-        Some((
-            groups.get_mut(group.name)?,
-            LeaseToken { offset, generation },
-        ))
+        let (log, token) = group.locate(token)?;
+        Some((self.group_at_mut(&log, group.name)?, token))
     }
 }
