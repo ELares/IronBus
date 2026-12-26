@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests for how consumers get their messages. This is the same for every kind of stream.
 
-use super::consumer::{group_of, kinds_with_key_order, with_targets, Fs, Rig, GROUP, TARGETS};
+use super::consumer::{
+    damage_first_message, group_of, kinds_with_key_order, with_targets, Fs, Rig, GROUP, TARGETS,
+};
 use super::*;
 use ironbus_core::delay::{encode_delay_headers, Delay};
-use ironbus_core::format::SEGMENT_HEADER_LEN;
 use ironbus_core::ttl::encode_ttl_headers;
 use ironbus_proto::message::AckOp;
 use ironbus_storage::compaction::CompactionConfig;
@@ -526,7 +527,7 @@ fn a_key_shared_group_can_have_a_filter() {
 }
 
 /// In a key-shared group, a message waits for the one before it with the same key. That is over once the group has given up
-/// on that one, or once it is too old.
+/// on that one, or once it is too old, or cannot be read any more.
 #[test]
 fn a_message_does_not_wait_for_one_that_nobody_gets_any_more() {
     for kind in kinds_with_key_order() {
@@ -546,6 +547,18 @@ fn a_message_does_not_wait_for_one_that_nobody_gets_any_more() {
         rig.clock.advance_millis(2);
         rig.take(2, 1);
         assert_eq!(rig.position(), 2, "{name}");
+    }
+    for kind in kinds_with_key_order() {
+        let mut rig = Rig::new(kind, Fs::new(), config(10, 5));
+        let name = rig.kind.name;
+        rig.shares_keys();
+        rig.take(0, 1);
+        damage_first_message(rig.kind.log(&rig.e).filesystem());
+        assert!(rig.is_idle(), "{name}");
+        rig.clock.advance_monotonic_nanos(30);
+        assert!(matches!(rig.poll(), Poll::Damaged(_)), "{name}");
+        rig.take(1, 1);
+        assert_eq!(rig.position(), 1, "{name}");
     }
 }
 
@@ -715,9 +728,7 @@ fn each_offset_says_which_level_it_is_about() {
 
     let mut rig = start(2, config(10, 1), false);
     let (_, dir) = upper(&rig);
-    let file = dir.open(&segment_file_name(0)).unwrap();
-    let at = SEGMENT_HEADER_LEN + RECORD_HEADER_LEN;
-    file.write_all_at(&[0xff; 4], at as u64).unwrap();
+    damage_first_message(&dir);
     assert_eq!(ask(&mut rig), ("damaged", vec![0, 1]));
     assert_eq!(ask(&mut rig), ("message", vec![1, 1]));
 }

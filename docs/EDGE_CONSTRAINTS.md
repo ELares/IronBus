@@ -159,11 +159,11 @@ edge record, the STEADY-STATE total is:
 
 ```
 term1 (per-connection in-flight)   ~4 MiB   (min(8 * 16 KiB, 256 KiB) per conn * 32 conns)
-term3 (per-group cursor + leases)  ~1 MiB   (64 groups * 256 in-flight * ~64 bytes)
+term3 (per-group cursor + leases)  ~2 MiB   (64 groups * 256 in-flight * 128 bytes)
 term4 (active segment in RSS)      ~0       (written straight to file, one-record scratch)
 term5 (fixed overhead)            ~4 MiB   (binary resident + runtime + 32 thread stacks; estimate)
 -----------------------------------------
-total                             ~9 MiB   <<  64 MiB ceiling
+total                             ~10 MiB  <<  64 MiB ceiling
 ```
 
 That lands roughly an order of magnitude under the ceiling, with headroom. The

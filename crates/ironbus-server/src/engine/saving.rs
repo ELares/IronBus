@@ -52,10 +52,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Some((g, saved)) = self.group_to_save(log, name) else {
             return Ok(());
         };
-        let has_moved = g.must_save || g.cursor.committed().get() > saved;
+        let has_moved = g.must_save || g.backlog.committed().get() > saved;
         // It can also have confirmed messages after its position, or got some again.
-        let has_ahead = !g.cursor.ahead_ranges().is_empty();
-        let has_leases = g.leases.in_flight() > 0;
+        let has_ahead = !g.backlog.cursor().ahead_ranges().is_empty();
+        let has_leases = g.backlog.leases().in_flight() > 0;
         if has_moved || has_ahead {
             self.write_position(log, name)?;
         }
@@ -72,9 +72,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Some((g, saved)) = self.group_to_save(log, name) else {
             return Ok(false);
         };
-        let moved = g.cursor.committed().get().saturating_sub(saved);
+        let moved = g.backlog.committed().get().saturating_sub(saved);
         let is_position_due = g.must_save || moved >= self.checkpoint_interval.max(1);
-        let is_due = is_position_due || self.attempts_flush_due(&g.leases);
+        let is_due = is_position_due || self.attempts_flush_due(g.backlog.leases());
         if is_position_due {
             self.write_position(log, name)?;
         }
@@ -100,8 +100,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Some((g, _)) = self.group_to_save(log, name) else {
             return Ok(());
         };
-        let committed = g.cursor.committed().get();
-        let payload = snapshot_payload(&g.cursor);
+        let committed = g.backlog.committed().get();
+        let payload = snapshot_payload(g.backlog.cursor());
         let file = group_checkpoint_name(name);
         self.in_dir_of(log, |dir| {
             let file = open_or_create_checkpoint_file(dir, &file)?;
@@ -120,7 +120,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(());
         };
         // Also those from before a restart whose messages have not been delivered again yet (#547).
-        let payload = attempts_snapshot_payload(&g.leases.all_attempt_counts());
+        let payload = attempts_snapshot_payload(&g.backlog.leases().all_attempt_counts());
         let file = group_attempts_name(name);
         self.in_dir_of(log, |dir| {
             let file = open_or_create_checkpoint_file(dir, &file)?;

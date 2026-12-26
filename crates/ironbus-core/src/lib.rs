@@ -10,6 +10,7 @@
 pub(crate) mod raw;
 
 pub mod attempt;
+pub mod backlog;
 pub mod backpressure;
 pub mod binding;
 pub mod clock;

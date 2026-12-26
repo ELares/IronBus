@@ -257,11 +257,9 @@ impl AckCursor {
             return BoundedAck::Duplicate;
         };
         // Only a FRAGMENTING ack (strictly above the watermark, adjacent to no existing run) can
-        // grow the run count, so only it is ever shed. The merge probes mirror `insert` exactly:
-        // the ranges are sorted and `offset` is known absent, so the partition point is the
-        // insertion index and the two neighbors are the only possible merges. An ack at the
-        // watermark is exempt outright: `insert` + `advance` nets the run count to at most its
-        // old value (the transient run is absorbed into `committed` immediately).
+        // grow the run count, so only it is ever shed. The ranges are sorted and `offset` is known
+        // absent, so the partition point is the insertion index and the two neighbors are the only
+        // possible merges. An ack at the watermark is exempt outright: it moves `committed`.
         if self.ahead.len() >= max_runs && offset != self.committed {
             let i = self.ahead.partition_point(|&(s, _)| s <= offset);
             let merges_left = i > 0 && self.ahead[i - 1].1 == offset;
@@ -270,9 +268,32 @@ impl AckCursor {
                 return BoundedAck::Shed;
             }
         }
-        self.insert(offset, next);
-        self.advance();
+        self.ack_range(Offset::new(offset), Offset::new(next));
         BoundedAck::Recorded
+    }
+
+    /// Acks all offsets from `from` up to but not including `to`. Some of them can be acked already. Like
+    /// [`AckCursor::ack`], it never sheds, but it adds at most one run, however many offsets there are.
+    pub fn ack_range(&mut self, from: Offset, to: Offset) {
+        let (mut from, mut to) = (from.get().max(self.committed), to.get());
+        if from >= to {
+            return;
+        }
+        // The runs that the range overlaps or touches become one with it.
+        let first = self.ahead.partition_point(|&(_, end)| end < from);
+        let last = self.ahead.partition_point(|&(start, _)| start <= to);
+        if let [(start, _), ..] = self.ahead[first..last] {
+            from = from.min(start);
+        }
+        if let [.., (_, end)] = self.ahead[first..last] {
+            to = to.max(end);
+        }
+        if from == self.committed {
+            self.committed = to;
+            self.ahead.drain(first..last);
+        } else {
+            self.ahead.splice(first..last, [(from, to)]);
+        }
     }
 
     /// Commits the watermark up to the EXCLUSIVE offset `up_to` (every offset strictly below
@@ -282,45 +303,54 @@ impl AckCursor {
     /// sequence does. Returns `true` if the watermark advanced, `false` if `up_to` was at or below
     /// the current watermark (an idempotent re-ack, a no-op success).
     ///
-    /// The watermark NEVER moves backwards: an `up_to` at or below `committed` is ignored. Any
-    /// acked-ahead ranges the new watermark now subsumes are dropped (their offsets are below the
-    /// watermark, so they are committed); a range straddling `up_to` is clipped to begin at
-    /// `up_to`. The caller is responsible for validating `up_to` against the durable head and the
+    /// The watermark NEVER moves backwards: an `up_to` at or below `committed` is ignored. If the offsets from
+    /// `up_to` on are acked already, it moves on over them, exactly as after an in-order ack. The caller is
+    /// responsible for validating `up_to` against the durable head and the
     /// earliest-retained offset BEFORE calling this (the cursor is pure and has no view of the
     /// log); this method only maintains the cursor's own shape invariants.
     pub fn commit_up_to(&mut self, up_to: Offset) -> bool {
-        let up_to = up_to.get();
-        // Idempotent / monotonic: an up_to at or below the watermark is a no-op success. This is
-        // the re-ack case (the same or a lower offset is acked again) and the only way the cursor
-        // could otherwise regress, so it is refused here.
-        if up_to <= self.committed {
+        let before = self.committed;
+        self.ack_range(Offset::new(before), up_to);
+        self.committed > before
+    }
+
+    /// Forgets the acks from `end` on, because the log ends there now. Returns whether there were any.
+    pub fn forget_from(&mut self, end: Offset) -> bool {
+        let end = end.get();
+        let acked_to = self.ahead.last().map_or(self.committed, |&(_, end)| end);
+        if acked_to <= end {
             return false;
         }
-        self.committed = up_to;
-        // Drop every ahead range now fully below the watermark, and clip a range that straddles
-        // `up_to` so it starts at the watermark (its lower offsets are committed). A range whose
-        // start is at or above `up_to` is untouched; ranges stay sorted, so the first surviving
-        // range bounds the rest. retain_mut keeps the in-place clip and the drop in one pass.
-        self.ahead.retain_mut(|(s, e)| {
-            if *e <= up_to {
-                false
-            } else {
-                *s = (*s).max(up_to);
-                true
-            }
-        });
-        // A range that now begins exactly at the watermark is contiguous: advance over it (and any
-        // further contiguous run), exactly as an in-order ack would, so the cursor's "first ahead
-        // range starts strictly above committed" invariant holds.
-        while let Some(&(start, end)) = self.ahead.first() {
-            if start == self.committed {
-                self.committed = end;
-                self.ahead.remove(0);
-            } else {
-                break;
-            }
+        self.committed = self.committed.min(end);
+        let kept = self.ahead.partition_point(|&(start, _)| start < end);
+        self.ahead.truncate(kept);
+        if let Some((_, last)) = self.ahead.last_mut() {
+            *last = end.min(*last);
         }
         true
+    }
+
+    /// The first offset from `from` on that is not acked.
+    #[must_use]
+    pub fn next_unacked(&self, from: Offset) -> Offset {
+        let from = from.get().max(self.committed);
+        let i = self.ahead.partition_point(|&(_, end)| end <= from);
+        Offset::new(match self.ahead.get(i) {
+            Some(&(start, end)) if start <= from => end,
+            _ => from,
+        })
+    }
+
+    /// The first offset from `from` on that is acked, if there is one.
+    #[must_use]
+    pub fn next_acked(&self, from: Offset) -> Option<Offset> {
+        let from = from.get();
+        if from < self.committed {
+            return Some(Offset::new(from));
+        }
+        let i = self.ahead.partition_point(|&(_, end)| end <= from);
+        let &(start, _) = self.ahead.get(i)?;
+        Some(Offset::new(start.max(from)))
     }
 
     fn contains_ahead(&self, offset: u64) -> bool {
@@ -339,39 +369,6 @@ impl AckCursor {
                 }
             })
             .is_ok()
-    }
-
-    /// Inserts `[offset, next)` (where `next == offset + 1`) into the ahead set, merging
-    /// with adjacent ranges so the set stays disjoint and non-adjacent. `offset` is known
-    /// not to be present and to be at or above `committed`.
-    fn insert(&mut self, offset: u64, next: u64) {
-        // The ranges are sorted by start, so the insertion point is the first index whose start
-        // exceeds `offset`. `offset` is known absent (the caller guards on `contains_ahead`), so a
-        // binary search on the start key always misses and yields exactly that index in O(log R),
-        // replacing the linear `position` scan. `partition_point` returns the same index directly.
-        let i = self.ahead.partition_point(|&(s, _)| s <= offset);
-        let merge_left = i > 0 && self.ahead[i - 1].1 == offset;
-        let merge_right = i < self.ahead.len() && self.ahead[i].0 == next;
-        match (merge_left, merge_right) {
-            (true, true) => {
-                self.ahead[i - 1].1 = self.ahead[i].1;
-                self.ahead.remove(i);
-            }
-            (true, false) => self.ahead[i - 1].1 = next,
-            (false, true) => self.ahead[i].0 = offset,
-            (false, false) => self.ahead.insert(i, (offset, next)),
-        }
-    }
-
-    /// If the lowest ahead range now begins at the watermark, advance the watermark over
-    /// it. Ranges are non-adjacent, so at most one range can ever be contiguous.
-    fn advance(&mut self) {
-        if let Some(&(start, end)) = self.ahead.first() {
-            if start == self.committed {
-                self.committed = end;
-                self.ahead.remove(0);
-            }
-        }
     }
 }
 
@@ -1111,6 +1108,53 @@ mod tests {
                 // No silent skip: every offset below the watermark is acked.
                 for below in c.committed().get().saturating_sub(5)..c.committed().get() {
                     prop_assert!(c.is_acked(off(below)), "offset {below} below committed must be acked");
+                }
+            }
+        }
+
+        /// Whatever happens to it, a cursor knows the same as a plain set of offsets.
+        #[test]
+        #[cfg_attr(miri, ignore = "takes too long")]
+        fn the_cursor_is_a_set_of_offsets(
+            steps in prop::collection::vec((0..5u8, 0u64..40, 0u64..40), 0..60),
+        ) {
+            let mut c = AckCursor::new();
+            let mut acked = std::collections::BTreeSet::new();
+            for (step, a, b) in steps {
+                let is_known = acked.contains(&a);
+                match step {
+                    0 | 1 => {
+                        prop_assert_eq!(c.ack(off(a)), !is_known);
+                        acked.insert(a);
+                    }
+                    2 => {
+                        c.ack_range(off(a), off(b));
+                        acked.extend(a..b);
+                    }
+                    3 => {
+                        let moves = a > c.committed().get();
+                        prop_assert_eq!(c.commit_up_to(off(a)), moves);
+                        acked.extend(0..a);
+                    }
+                    _ => {
+                        let forgets = acked.last().is_some_and(|&last| last >= a);
+                        prop_assert_eq!(c.forget_from(off(a)), forgets);
+                        acked.retain(|&offset| offset < a);
+                    }
+                }
+                // The runs lie after the position, and no two of them touch.
+                let mut prev_end = c.committed().get();
+                for &(start, end) in c.ahead_ranges() {
+                    prop_assert!(prev_end < start && start < end, "{:?}", c);
+                    prev_end = end;
+                }
+                for from in 0..45 {
+                    let is_acked = |offset: &u64| acked.contains(offset);
+                    prop_assert_eq!(c.is_acked(off(from)), is_acked(&from));
+                    let unacked = (from..100).find(|offset| !is_acked(offset)).unwrap();
+                    prop_assert_eq!(c.next_unacked(off(from)).get(), unacked);
+                    let next = c.next_acked(off(from)).map(Offset::get);
+                    prop_assert_eq!(next, (from..45).find(is_acked));
                 }
             }
         }

@@ -22,6 +22,7 @@ use crate::registry::MetricRegistry;
 use ironbus_core::attempt::{
     decode_attempt_snapshot, encode_attempt_snapshot, ATTEMPT_SNAPSHOT_MIN_LEN,
 };
+use ironbus_core::backlog::Backlog;
 use ironbus_core::backpressure::{AimdLimiter, Codel, FsyncHeadroom, RetryBudget, TokenBucket};
 use ironbus_core::binding::{single_home, Resolution};
 use ironbus_core::clock::Clock;
@@ -2856,17 +2857,17 @@ fn resume_cursor<F: Filesystem>(
             "the saved position of a consumer group is lost, and the group gets all messages again"
         );
     }
-    let Some(saved) = saved else {
+    let Some(mut cursor) = saved else {
         return Ok((AckCursor::new(), true));
     };
-    let cursor = limited_to(&saved, flushed);
-    if cursor == saved {
+    let confirmed = cursor.committed().get();
+    if !cursor.forget_from(Offset::new(flushed)) {
         return Ok((cursor, true));
     }
     tracing::warn!(
         log = fs.location(),
         group,
-        confirmed = saved.committed().get(),
+        confirmed,
         end = flushed,
         "the log has lost messages that a consumer group had confirmed; the group goes on with the next message"
     );
@@ -2887,21 +2888,6 @@ fn is_corrected<F: Filesystem>(fs: &F, group: &str, written: &Result<(), Storage
         );
     }
     written.is_ok()
-}
-
-/// The position without what is beyond the end of the log, `flushed`.
-fn limited_to(cursor: &AckCursor, flushed: u64) -> AckCursor {
-    let committed = cursor.committed().get().min(flushed);
-    let ahead: Vec<(u64, u64)> = cursor
-        .ahead_ranges()
-        .iter()
-        .map(|&(start, end)| (start, end.min(flushed)))
-        .filter(|&(start, end)| start < end)
-        .collect();
-    // A valid ahead set stays valid if its end is cut off, so `resume_with_ahead` succeeds; fall back to
-    // a bare resume rather than panic if a future change ever violates that.
-    AckCursor::resume_with_ahead(Offset::new(committed), ahead)
-        .unwrap_or_else(|_| AckCursor::resume(Offset::new(committed)))
 }
 
 /// Builds the checkpoint payload for a group's in-flight attempt counts (#358): the CRC-protected
@@ -2977,8 +2963,9 @@ fn resume_group<F: Filesystem>(
 ) -> Result<WorkGroup, EngineError> {
     let (cursor, is_position_right) = resume_cursor(fs, group, flushed)?;
     let (counts, are_counts_right) = resume_attempts(fs, group, cursor.committed().get(), flushed)?;
-    let mut group = WorkGroup::resume(cursor, lease, opened_at);
-    group.leases.resume_attempts(counts);
+    let mut leases = LeaseTable::new(lease);
+    leases.resume_attempts(counts);
+    let mut group = WorkGroup::resume(Backlog::new(cursor, leases), opened_at);
     group.must_save = !(is_position_right && are_counts_right);
     Ok(group)
 }
@@ -3018,7 +3005,7 @@ fn recover_named_groups<F: Filesystem>(
             continue;
         }
         let g = resume_group(fs, &gname, lease, opened_at, flushed)?;
-        group_last_checkpointed.insert(gname.clone(), g.cursor.committed().get());
+        group_last_checkpointed.insert(gname.clone(), g.backlog.committed().get());
         groups.insert(gname, g);
     }
     Ok(group_last_checkpointed)
@@ -3158,7 +3145,7 @@ fn recover_stream_groups_at<F: Filesystem>(
             continue;
         }
         let g = resume_group(fs, &group, lease, opened_at, flushed)?;
-        let committed = g.cursor.committed().get();
+        let committed = g.backlog.committed().get();
         ns.group_last_checkpointed.insert(group.clone(), committed);
         ns.groups.insert(group, g);
     }
@@ -3526,8 +3513,8 @@ fn splice_meets_min(len: usize, min_splice_bytes: u64) -> bool {
 // bools" suggestion does not apply.
 #[allow(clippy::struct_excessive_bools)]
 struct WorkGroup {
-    cursor: AckCursor,
-    leases: LeaseTable,
+    /// The position of the group, and its leases.
+    backlog: Backlog,
     /// The `key_shared` router (#64), or `None` for the default [`KeyOrdering::None`] (plain
     /// competing distribution). When present, [`Engine::poll_in_member`] routes each record's
     /// key to one live member and enforces per-key serialization; when absent, delivery is the
@@ -3680,16 +3667,16 @@ enum GhostPolicy {
 
 impl WorkGroup {
     fn new(config: LeaseConfig, now: u64) -> WorkGroup {
-        WorkGroup::resume(AckCursor::new(), config, now)
+        let backlog = Backlog::new(AckCursor::new(), LeaseTable::new(config));
+        WorkGroup::resume(backlog, now)
     }
 
-    /// Builds a work-group around an already-recovered `cursor` (the durable-resume path at open,
+    /// Builds a work-group around an already-recovered `backlog` (the durable-resume path at open,
     /// #60), plain competing (`router: None`, `broadcast: false`): the mode is re-applied
     /// server-side after open, never restored from disk here.
-    fn resume(cursor: AckCursor, config: LeaseConfig, now: u64) -> WorkGroup {
+    fn resume(backlog: Backlog, now: u64) -> WorkGroup {
         WorkGroup {
-            cursor,
-            leases: LeaseTable::new(config),
+            backlog,
             router: None,
             broadcast: false,
             subscribers: std::collections::BTreeSet::new(),
@@ -3722,7 +3709,7 @@ impl WorkGroup {
 
     /// The delivery counts have been saved. Whoever saves both checkpoints saves the position first.
     fn note_attempts_saved(&mut self) {
-        self.leases.note_attempts_flushed();
+        self.backlog.note_attempts_flushed();
         self.must_save = false;
     }
 
@@ -3731,8 +3718,7 @@ impl WorkGroup {
     fn is_all_in_checkpoints(&self) -> bool {
         // With all fields, so that nobody forgets a new one here.
         let WorkGroup {
-            cursor,
-            leases,
+            backlog,
             router,
             broadcast,
             subscribers,
@@ -3747,23 +3733,15 @@ impl WorkGroup {
         } = self;
         let is_plain =
             router.is_none() && !broadcast && !streaming && filter.is_none() && !ephemeral;
-        let is_idle = leases.in_flight() == 0 && subscribers.is_empty();
-        let fits = cursor.ahead_ranges().len() <= MAX_SAVED_RUNS;
+        let is_idle = backlog.leases().in_flight() == 0 && subscribers.is_empty();
+        let fits = backlog.cursor().ahead_runs() <= MAX_SAVED_RUNS;
         is_plain && is_idle && paused.is_none() && fits
     }
 
     /// Forgets what the group knows about messages from the end of the log on, `head`. If the log has become shorter,
     /// there will be others in their place, and what is saved must be corrected, too.
     fn forget_from(&mut self, head: u64) {
-        let cursor = limited_to(&self.cursor, head);
-        self.must_save |= cursor != self.cursor;
-        self.cursor = cursor;
-        for (offset, _) in self.leases.all_attempt_counts() {
-            if offset >= head {
-                self.leases.forget(Offset::new(offset), u64::MAX);
-                self.must_save = true;
-            }
-        }
+        self.must_save |= self.backlog.forget_from(Offset::new(head));
         let is_gone = |record: &OwnedRecord| record.offset.get() >= head;
         if self.read_ahead.as_ref().is_some_and(is_gone) {
             self.read_ahead = None;
@@ -3792,7 +3770,7 @@ impl WorkGroup {
         }
         // The window elapsed: auto-resume. Shift the lease clock by exactly the paused span, so
         // the stop-the-clock contract holds (#771), then clear the window.
-        self.leases
+        self.backlog
             .shift_deadlines(p.until.saturating_sub(p.paused_at));
         self.paused = None;
         false
@@ -3831,7 +3809,8 @@ impl WorkGroup {
         if pause_ms == 0 {
             if let Some(p) = self.paused.take() {
                 // Explicit early resume: the clock was stopped for [paused_at, now].
-                self.leases.shift_deadlines(now.saturating_sub(p.paused_at));
+                self.backlog
+                    .shift_deadlines(now.saturating_sub(p.paused_at));
             }
             return now;
         }
@@ -4967,7 +4946,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             opened_at,
             flushed,
         )?;
-        let default_committed = default_group.cursor.committed().get();
+        let default_committed = default_group.backlog.committed().get();
         // Its two checkpoints stay open, and are created if they do not exist. That comes after the group was
         // resumed, because this can write to them.
         let (checkpoint, saved_position): (Checkpoint<_>, _) =
@@ -5739,7 +5718,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.registry.seed_head(flushed);
         for (name, g) in &self.groups {
             self.registry
-                .set_consumer_committed(name.as_bytes(), g.cursor.committed().get());
+                .set_consumer_committed(name.as_bytes(), g.backlog.committed().get());
         }
     }
 
@@ -6052,15 +6031,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Some(group) = self.groups.get(DEFAULT_GROUP) else {
             return Ok(());
         };
-        let committed = group.cursor.committed().get();
+        let committed = group.backlog.committed().get();
         // Persist when the watermark advanced OR there is an acked-ahead set to capture: an
         // out-of-order ack moves the ahead set without advancing the watermark, and the
         // clean-disconnect flush is the right place to record it so those acks are not
         // redelivered after a restart. A forced checkpoint with nothing new (a connection
         // close that did no acking) stays a no-op. Only the default group is durable today.
         let must_save = group.must_save;
-        let has_ahead = !group.cursor.ahead_ranges().is_empty();
-        let has_in_flight = group.leases.in_flight() > 0;
+        let has_ahead = !group.backlog.cursor().ahead_ranges().is_empty();
+        let has_in_flight = group.backlog.leases().in_flight() > 0;
         if committed > self.last_checkpointed || has_ahead || must_save {
             let payload = self.cursor_checkpoint_payload();
             self.checkpoint.write(&payload)?;
@@ -6088,7 +6067,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     fn cursor_checkpoint_payload(&self) -> Vec<u8> {
         self.groups
             .get(DEFAULT_GROUP)
-            .map_or_else(Vec::new, |g| snapshot_payload(&g.cursor))
+            .map_or_else(Vec::new, |g| snapshot_payload(g.backlog.cursor()))
     }
 
     /// Durably writes the default group's attempt-count snapshot to `attempts.ckpt` (#358), via
@@ -6111,7 +6090,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let pairs = self
             .groups
             .get(DEFAULT_GROUP)
-            .map_or_else(Vec::new, |g| g.leases.all_attempt_counts());
+            .map_or_else(Vec::new, |g| g.backlog.leases().all_attempt_counts());
         let payload = attempts_snapshot_payload(&pairs);
         self.attempts_checkpoint.write(&payload)?;
         if let Some(g) = self.groups.get_mut(DEFAULT_GROUP) {
@@ -6234,7 +6213,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Propagates a storage error from writing the checkpoint.
     pub fn maybe_checkpoint(&mut self) -> Result<bool, EngineError> {
         let group = self.groups.get(DEFAULT_GROUP);
-        let committed = group.map_or(0, |g| g.cursor.committed().get());
+        let committed = group.map_or(0, |g| g.backlog.committed().get());
         let must_save = group.is_some_and(|g| g.must_save);
         if must_save
             || committed.saturating_sub(self.last_checkpointed) >= self.checkpoint_interval.max(1)
@@ -6264,7 +6243,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else if self
             .groups
             .get(DEFAULT_GROUP)
-            .is_some_and(|g| self.attempts_flush_due(&g.leases))
+            .is_some_and(|g| self.attempts_flush_due(g.backlog.leases()))
         {
             // The redelivery-driven attempts flush (#547): the cursor did not advance (a poison
             // retry loop never advances it), but enough redelivery grants accumulated that the
@@ -6392,7 +6371,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         //
         // A new group gets no entry, because nothing about it is on the disk. The entry would be a ghost once the group
         // is evicted, and keep all messages for a group that has only been paused.
-        let committed = g.cursor.committed().get();
+        let committed = g.backlog.committed().get();
         if committed > 0 {
             self.group_last_checkpointed
                 .insert(group.to_string(), committed);
@@ -7233,7 +7212,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.partition_consumers
             .get(&(id, partition))
             .and_then(|ns| ns.groups.get(group))
-            .map_or(Offset::ZERO, |g| g.cursor.committed())
+            .map_or(Offset::ZERO, |g| g.backlog.committed())
     }
 
     // ===================================================================================
@@ -8360,7 +8339,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.named_streams
             .get(&id)
             .and_then(|s| s.groups.get(group))
-            .map_or(Offset::ZERO, |g| g.cursor.committed())
+            .map_or(Offset::ZERO, |g| g.backlog.committed())
     }
 
     /// The durable head (flushed offset) of the stream named `stream` (#676): the default stream's
@@ -10444,7 +10423,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .groups
             .values()
             .filter(|g| g.touched)
-            .map(|g| g.cursor.committed().get());
+            .map(|g| g.backlog.committed().get());
         let ghosts = self
             .group_last_checkpointed
             .iter()
@@ -10503,7 +10482,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .iter()
             .filter(|(name, _)| !is_guest(name.as_str()))
             .filter(|(_, g)| g.touched)
-            .map(|(_, g)| g.cursor.committed().get());
+            .map(|(_, g)| g.backlog.committed().get());
         let ghosts = ns
             .group_last_checkpointed
             .iter()
@@ -10666,13 +10645,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Fully caught up: committed at the head with no acked-ahead set. A BEHIND group (committed
         // below the head, or holding an out-of-order acked-ahead set above the head it has not yet
         // bridged) is never evicted, so re-creation can never lose its position or redeliver.
-        let committed = group.cursor.committed().get();
-        if committed != flushed || !group.cursor.ahead_ranges().is_empty() {
+        let committed = group.backlog.committed().get();
+        if committed != flushed || !group.backlog.cursor().ahead_ranges().is_empty() {
             return false;
         }
         // No in-flight lease: no consumer is mid-work (a lease, even an expired-but-unreclaimed one,
         // keeps the group alive so its in-flight bookkeeping is never dropped under a holder).
-        if group.leases.in_flight() != 0 {
+        if group.backlog.leases().in_flight() != 0 {
             return false;
         }
         // Idle for at least the window, measured on the monotonic clock seam. `saturating_sub`
@@ -10900,8 +10879,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // group being newly created here is empty, so the configure-time path is unaffected.
         if broadcast {
             if let Some(g) = self.groups.get(group) {
-                if g.leases.in_flight() != 0
-                    || !g.cursor.ahead_ranges().is_empty()
+                if g.backlog.leases().in_flight() != 0
+                    || !g.backlog.cursor().ahead_ranges().is_empty()
                     || g.subscribers.len() > 1
                 {
                     return Err(EngineError::BroadcastGroupBusy {
@@ -11185,7 +11164,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// is unknown. Mirrors [`Engine::subscriber_count_in`] for tests and operability.
     #[must_use]
     pub fn in_flight_in(&self, group: &str) -> usize {
-        self.groups.get(group).map_or(0, |g| g.leases.in_flight())
+        self.groups
+            .get(group)
+            .map_or(0, |g| g.backlog.leases().in_flight())
     }
 
     /// Whether `group` is a BROADCAST consumer (#288): a group-of-one that sees every record in
@@ -11299,7 +11280,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if let Some(g) = self.groups.get_mut(group) {
             let base = first.get();
             for (i, &from) in staged.iter().enumerate() {
-                g.leases.reseal_from_to(
+                g.backlog.reseal_from_to(
                     Offset::new(base.saturating_add(i as u64)),
                     from,
                     generation,
@@ -11598,7 +11579,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // BROADCAST consumer that drains by fetch + cumulative ack would pile up faster than they expire,
         // the in-flight window would fill, and the consumer would starve its own fetches.
         let advanced = g.move_up_to(up_to);
-        let committed = g.cursor.committed().get();
+        let committed = g.backlog.committed().get();
         self.committed_in_bulk(group, advanced, committed);
         Ok(())
     }
@@ -12528,7 +12509,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // An `up_to` at or below the committed offset is a no-op success, so a re-commit after a redeliver
         // cannot move the group back.
         let advanced = g.move_up_to(up_to);
-        let committed = g.cursor.committed().get();
+        let committed = g.backlog.committed().get();
         self.committed_in_bulk(group, advanced, committed);
         Ok(())
     }
@@ -12723,7 +12704,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn committed_offset_in(&self, group: &str) -> Offset {
         self.groups
             .get(group)
-            .map_or(Offset::ZERO, |g| g.cursor.committed())
+            .map_or(Offset::ZERO, |g| g.backlog.committed())
     }
 
     /// The durable log head: the offset of the next record to be written. Consumer lag is
@@ -12987,7 +12968,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// The number of messages currently in flight (leased, not yet acked).
     #[must_use]
     pub fn in_flight(&self) -> usize {
-        self.groups.values().map(|g| g.leases.in_flight()).sum()
+        self.groups
+            .values()
+            .map(|g| g.backlog.leases().in_flight())
+            .sum()
     }
 
     /// Whether a work-group is currently LIVE in memory (#277): the default group `""` always is,
@@ -13049,8 +13033,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .iter()
             .map(|(group, g)| GroupConsumerStat {
                 group: group.clone(),
-                committed: g.cursor.committed().get(),
-                in_flight: g.leases.in_flight(),
+                committed: g.backlog.committed().get(),
+                in_flight: g.backlog.leases().in_flight(),
             })
             .collect()
     }
@@ -14850,7 +14834,7 @@ mod tests {
             assert_eq!(e.ack(&tokens[i]), AckResult::Acked);
         }
         assert_eq!(e.committed_offset(), Offset::new(0));
-        let default_runs = e.groups[DEFAULT_GROUP].cursor.ahead_runs();
+        let default_runs = e.groups[DEFAULT_GROUP].backlog.cursor().ahead_runs();
         assert!(
             default_runs > 3,
             "the test needs more runs than the slot holds, got {default_runs}"
@@ -17617,7 +17601,11 @@ mod tests {
         // The range set stopped growing at the cap: 4 runs (offsets 1, 3, 5, 7) recorded, the
         // other 12 fragmenting acks (9, 11, ..., 31) shed and counted.
         let g = e.groups.get(DEFAULT_GROUP).unwrap();
-        assert_eq!(g.cursor.ahead_runs(), 4, "the run count is capped at R");
+        assert_eq!(
+            g.backlog.cursor().ahead_runs(),
+            4,
+            "the run count is capped at R"
+        );
         assert_eq!(e.backpressure_snapshot().ack_ahead_shed, 12);
         // The at-least-once safety line: the watermark never passed the unacked gap at 0.
         assert_eq!(e.committed_offset().get(), 0);
@@ -17660,7 +17648,15 @@ mod tests {
             32,
             "every message commits: dup, never loss"
         );
-        assert_eq!(e.groups.get(DEFAULT_GROUP).unwrap().cursor.ahead_runs(), 0);
+        assert_eq!(
+            e.groups
+                .get(DEFAULT_GROUP)
+                .unwrap()
+                .backlog
+                .cursor()
+                .ahead_runs(),
+            0
+        );
         assert_eq!(
             e.backpressure_snapshot().ack_ahead_shed,
             shed_before,

@@ -152,7 +152,10 @@ in `main.rs`): the delivery window is `committed + max_in_flight`
 (`Engine::poll`), so the `LeaseTable` holds at most `max_in_flight` `Lease`
 entries (each a small fixed struct: generation, attempt_start, deadline,
 deliveries) and the `AckCursor`'s acked-ahead `Vec` is bounded by the same
-window.
+window. The table also keeps the leases in the order of their deadlines, and the
+`Backlog` around both (`crates/ironbus-core/src/backlog.rs`) remembers which
+messages have come free again. So the broker finds the next message for a
+consumer without a look at all those that are held.
 
 The durable per-message attempt counter (#358) adds nothing unbounded. At rest
 the attempt counts live INSIDE the `LeaseTable`'s `Lease` entries (the existing
@@ -176,9 +179,10 @@ and never counted): a new named group past the cap is rejected with
 group_state <= max_groups * max_in_flight * sizeof(Lease + cursor-range entry)
 ```
 
-Each lease entry is on the order of tens of bytes (4 x u64-ish fields plus the
-`BTreeMap` node overhead); call it ~64 bytes for a generous estimate including
-the map node. This term is small compared to term 1 unless both `max_groups`
+A message that is held takes up to 112 bytes: 40 for its lease and 16 for its
+place in the order of the deadlines, in tree nodes that are only about half full.
+The estimate is 128 (`PER_LEASE_BYTES`), and a test compares it with what is
+really allocated. This term is small compared to term 1 unless both `max_groups`
 and `max_in_flight` are large.
 
 ### 4. Active segment and page cache (mostly NOT process RSS)
@@ -412,8 +416,8 @@ for larger records). Broker-wide:
 term1 = 128 KiB * max_connections = 128 KiB * 32 = 4096 KiB = 4 MiB
 ```
 
-**Term 3, per-group state.** `max_groups * max_in_flight * ~64 bytes
-= 64 * 256 * 64 bytes = 1,048,576 bytes = 1 MiB`.
+**Term 3, per-group state.** `max_groups * max_in_flight * 128 bytes
+= 64 * 256 * 128 bytes = 2,097,152 bytes = 2 MiB`.
 
 **Term 4, active segment in RSS.** ~0 (written straight to file; only a
 one-record scratch buffer, <= one ~16 KiB record, is transiently resident).
@@ -435,15 +439,19 @@ shipped default (65,536) would be ~1 TiB and refuse.
 **Steady-state total (the bounded-buffer worst case the guard sums):**
 
 ```
-term1 (in-flight)      4 MiB
-term3 (group state)    1 MiB
+term1 (in-flight)      8 MiB
+term3 (group state)    2 MiB
 term4 (active segment) ~0
-term5 (fixed)         ~4 MiB
+term5 (fixed)         ~6 MiB
 term6 (dedup caps)    ~11 MiB
 term7 (prepared txns) ~32 MiB
 ---------------------------
-total                 ~52 MiB   <  64 MiB ceiling
+total                 ~59 MiB   <  64 MiB ceiling
 ```
+
+(The guard does not know how large the records will be, so it counts the whole
+byte budget of each connection in term 1. In term 5, it counts 64 KiB for the
+stack of each connection on top of the 4 MiB.)
 
 The worst case lands under the ceiling. (A non-transactional or no-dedup workload
 allocates zero of terms 6/7 at runtime, but the guard still charges the CAPS, so the
@@ -501,7 +509,7 @@ term1 (per-connection in-flight payloads, the firm RAM bound)
   where per_conn_inflight = consumer_credit_bytes              if it is set, else
                             consumer_credit * MAX_FRAME_LEN     if it is 0 (UNLIMITED)
 term3 (per-group cursor + lease state)
-     = max_groups * max_in_flight * PER_LEASE_BYTES (~64 bytes)
+     = max_groups * max_in_flight * PER_LEASE_BYTES (128 bytes)
 term4mem (the store, ONLY under --storage memory; 0 on disk)
      = IN_MEMORY_STORE_IMAGES (1, post-#492) * max_total_bytes
 term5 (fixed overhead + one OS-thread stack per connection)

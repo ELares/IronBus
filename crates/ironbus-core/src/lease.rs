@@ -24,7 +24,7 @@
 //! claim/max-deliver so orphaned leases are eventually evicted.
 
 use crate::types::Offset;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Visibility-timeout and hard-cap tunables, in nanoseconds of monotonic time.
 ///
@@ -85,6 +85,15 @@ struct Lease {
     attempt_start: u64,
     deadline: u64,
     deliveries: u32,
+}
+
+impl Lease {
+    /// Moves the deadline of the lease, which is the one of the message at `offset`, also in `running`.
+    fn run_until(&mut self, deadline: u64, offset: u64, running: &mut BTreeSet<(u64, u64)>) {
+        running.remove(&(self.deadline, offset));
+        running.insert((deadline, offset));
+        self.deadline = deadline;
+    }
 }
 
 /// The outcome of a [`LeaseTable::claim`].
@@ -149,6 +158,9 @@ pub enum NackOutcome {
 pub struct LeaseTable {
     config: LeaseConfig,
     leases: BTreeMap<u64, Lease>,
+    /// The deadlines and offsets of the leases, in this order, so that nobody has to look through all leases for those that
+    /// are over. [`LeaseTable::take_expired`] takes them out.
+    running: BTreeSet<(u64, u64)>,
     next_generation: u64,
     /// The durable per-message attempt counts CARRIED across a restart (#358): `{offset ->
     /// attempt_count}` for offsets that were in flight (delivered but unacked) at the last
@@ -161,7 +173,7 @@ pub struct LeaseTable {
     /// `leases`, so it never grows unbounded. Acked / committed-past offsets never redeliver (the
     /// cursor gates them), so a stale carried entry is simply never consumed; an acked or
     /// committed-past offset leaves both `leases` and `carried` (see [`LeaseTable::ack`] /
-    /// [`LeaseTable::release_below`]), so it ages out of the durable snapshot too.
+    /// [`LeaseTable::forget_range`]), so it ages out of the durable snapshot too.
     carried: BTreeMap<u64, u32>,
     /// REDELIVERY grants (a [`LeaseTable::claim`] granted at attempt >= 2, including a carried
     /// resume) since the last durable attempt-count flush (#547). This is the delivery-driven
@@ -183,6 +195,7 @@ impl LeaseTable {
         LeaseTable {
             config,
             leases: BTreeMap::new(),
+            running: BTreeSet::new(),
             next_generation: 0,
             carried: BTreeMap::new(),
             redeliveries_since_flush: 0,
@@ -268,17 +281,35 @@ impl LeaseTable {
         self.leases.len()
     }
 
-    /// Releases every lease (and its carried attempt count) strictly below `up_to`, reclaiming
-    /// their in-flight slots in one move. This is the bulk counterpart to [`LeaseTable::ack`]:
-    /// a cumulative ack commits the cursor past a whole range at once, so those offsets are done
-    /// and their leases must be reclaimed immediately rather than left to expire through the
-    /// visibility timeout. A high-rate BROADCAST consumer that drains by fetch + cumulative ack
-    /// would otherwise pile leases up faster than they time out, fill its in-flight window, and
-    /// starve its own fetches. Offsets at or above `up_to` are untouched.
-    pub fn release_below(&mut self, up_to: Offset) {
-        let up = up_to.get();
-        self.leases.retain(|&offset, _| offset >= up);
-        self.carried.retain(|&offset, _| offset >= up);
+    /// Forgets the leases and the delivery counts of the messages from `from` up to but not including `to`, because the
+    /// group is done with them. A consumer that still holds one of them cannot confirm it any more. Returns whether there
+    /// was anything to forget.
+    pub fn forget_range(&mut self, from: Offset, to: Offset) -> bool {
+        if from >= to {
+            return false;
+        }
+        let range = from.get()..to.get();
+        let before = self.leases.len() + self.carried.len();
+        while let Some((&offset, lease)) = self.leases.range(range.clone()).next() {
+            self.running.remove(&(lease.deadline, offset));
+            self.leases.remove(&offset);
+        }
+        while let Some((&offset, _)) = self.carried.range(range.clone()).next() {
+            self.carried.remove(&offset);
+        }
+        self.leases.len() + self.carried.len() < before
+    }
+
+    /// The first message from `from` up to but not including `to` that a consumer holds at `now`, or that waits out the
+    /// delay of a nack.
+    #[must_use]
+    pub fn next_held(&self, from: Offset, to: Offset, now: u64) -> Option<Offset> {
+        if from >= to {
+            return None;
+        }
+        let mut leases = self.leases.range(from.get()..to.get());
+        let held = leases.find(|(_, lease)| now < lease.deadline);
+        held.map(|(&offset, _)| Offset::new(offset))
     }
 
     /// Claims `offset` for delivery at monotonic time `now`. A free offset, or one whose
@@ -308,7 +339,7 @@ impl LeaseTable {
             // Redelivery: a new attempt under a fresh generation, fencing the prior holder.
             lease.generation = generation;
             lease.attempt_start = now;
-            lease.deadline = deadline;
+            lease.run_until(deadline, off, &mut self.running);
             lease.deliveries = lease.deliveries.saturating_add(1);
             // A redelivery grant escalated a durable-relevant count (#547): mark the attempt
             // snapshot dirty so the server's delivery-driven flush trigger can bound the
@@ -343,6 +374,7 @@ impl LeaseTable {
                     deliveries: resumed,
                 },
             );
+            self.running.insert((deadline, off));
             resumed
         };
         Claim::Granted {
@@ -409,23 +441,12 @@ impl LeaseTable {
         let off = token.offset.get();
         match self.leases.get(&off) {
             Some(lease) if lease.generation == token.generation => {
+                self.running.remove(&(lease.deadline, off));
                 self.leases.remove(&off);
                 AckOutcome::Acked
             }
             _ => AckOutcome::Fenced,
         }
-    }
-
-    /// Forgets the lease and the attempt count of `offset`, whose message can no longer be delivered to
-    /// anyone. Changes nothing and returns `false` while a consumer still holds the message, or while it
-    /// waits out the delay of a nack.
-    pub fn forget(&mut self, offset: Offset, now: u64) -> bool {
-        if !self.is_claimable(offset, now) {
-            return false;
-        }
-        self.leases.remove(&offset.get());
-        self.carried.remove(&offset.get());
-        true
     }
 
     /// Extends the lease named by `token` by one visibility window from `now`, clamped to
@@ -442,7 +463,7 @@ impl LeaseTable {
                     ExtendOutcome::CapReached
                 } else {
                     let deadline = now.saturating_add(visibility).min(cap);
-                    lease.deadline = deadline;
+                    lease.run_until(deadline, off, &mut self.running);
                     ExtendOutcome::Extended(deadline)
                 }
             }
@@ -502,7 +523,7 @@ impl LeaseTable {
         let deadline = now.saturating_add(delay_nanos);
         if let Some(lease) = self.leases.get_mut(&off) {
             lease.generation = generation;
-            lease.deadline = deadline;
+            lease.run_until(deadline, off, &mut self.running);
         }
         NackOutcome::Requeued { deadline }
     }
@@ -539,9 +560,11 @@ impl LeaseTable {
     ///
     /// [`nack`]: LeaseTable::nack
     pub fn defer_redelivery(&mut self, offset: Offset, now: u64, delay_nanos: u64) -> bool {
-        match self.leases.get_mut(&offset.get()) {
+        let offset = offset.get();
+        match self.leases.get_mut(&offset) {
             Some(lease) if now >= lease.deadline => {
-                lease.deadline = now.saturating_add(delay_nanos);
+                let deadline = now.saturating_add(delay_nanos);
+                lease.run_until(deadline, offset, &mut self.running);
                 true
             }
             _ => false,
@@ -563,18 +586,20 @@ impl LeaseTable {
             lease.deadline = lease.deadline.saturating_add(delta);
             lease.attempt_start = lease.attempt_start.saturating_add(delta);
         }
+        let running = std::mem::take(&mut self.running).into_iter();
+        let shifted = running.map(|(deadline, offset)| (deadline.saturating_add(delta), offset));
+        self.running = shifted.collect();
     }
 
-    /// The offsets whose visibility has expired at `now` (deadline at or before `now`),
-    /// in ascending order. These are reclaimable: the janitor redelivers them by
-    /// claiming them again.
-    #[must_use]
-    pub fn expired(&self, now: u64) -> Vec<Offset> {
-        self.leases
-            .iter()
-            .filter(|(_, lease)| now >= lease.deadline)
-            .map(|(&off, _)| Offset::new(off))
-            .collect()
+    /// A message whose lease is over at `now` (its deadline is at or before `now`), so that it can be claimed again. Each
+    /// one is returned only once, unless its lease gets a new deadline. `None` if there is no other one.
+    pub fn take_expired(&mut self, now: u64) -> Option<Offset> {
+        let &(deadline, offset) = self.running.first()?;
+        if now < deadline {
+            return None;
+        }
+        self.running.pop_first();
+        Some(Offset::new(offset))
     }
 }
 
@@ -602,6 +627,14 @@ mod tests {
         }
     }
 
+    /// The offsets of all leases that are over at `now`, in order.
+    fn expired(table: &LeaseTable, now: u64) -> Vec<Offset> {
+        let mut table = table.clone();
+        let mut offsets: Vec<_> = std::iter::from_fn(|| table.take_expired(now)).collect();
+        offsets.sort();
+        offsets
+    }
+
     #[test]
     fn a_nack_requeues_and_fences_the_holder() {
         let mut t = LeaseTable::new(cfg());
@@ -614,7 +647,7 @@ mod tests {
         // The nacking holder is fenced: its token can no longer ack.
         assert_eq!(t.ack(&tok0), AckOutcome::Fenced);
         // Reclaimable at the deadline; redelivery bumps the generation and the delivery count.
-        assert_eq!(t.expired(15), vec![off(0)]);
+        assert_eq!(expired(&t, 15), vec![off(0)]);
         match t.claim(off(0), 15) {
             Claim::Granted {
                 token: tok1,
@@ -669,7 +702,7 @@ mod tests {
         );
         // Offset 2's lease expires and is redelivered: the redelivery draws a generation ABOVE the
         // shared one, so the stale shared-generation ack of offset 2 is now FENCED — no double-commit.
-        assert_eq!(t.expired(30), vec![off(2)]);
+        assert_eq!(expired(&t, 30), vec![off(2)]);
         let c2 = token(t.claim(off(2), 30));
         assert!(
             c2.generation > shared,
@@ -700,7 +733,7 @@ mod tests {
         let staged = token(t.claim(off(0), 0));
         // The pathological near-zero visibility window: the staged lease expires mid-drain and a
         // competitor reclaims it.
-        assert_eq!(t.expired(30), vec![off(0)]);
+        assert_eq!(expired(&t, 30), vec![off(0)]);
         let competitor = token(t.claim(off(0), 30));
         assert!(
             competitor.generation > staged.generation,
@@ -809,10 +842,10 @@ mod tests {
         );
         // Not reclaimable until the deferred deadline; the original token is NOT fenced (no generation
         // was consumed), so the still-working holder could even ack it.
-        assert_eq!(t.expired(30), Vec::<Offset>::new(), "deferred past now");
-        assert_eq!(t.expired(129), Vec::<Offset>::new());
+        assert_eq!(expired(&t, 30), Vec::<Offset>::new(), "deferred past now");
+        assert_eq!(expired(&t, 129), Vec::<Offset>::new());
         assert_eq!(
-            t.expired(130),
+            expired(&t, 130),
             vec![off(0)],
             "reclaimable at the deferred deadline"
         );
@@ -862,7 +895,7 @@ mod tests {
         let tok0 = token(t.claim(off(0), 5));
         // delay 0: deadline becomes now, so it is expired immediately.
         assert_eq!(t.nack(&tok0, 5, 0), NackOutcome::Requeued { deadline: 5 });
-        assert_eq!(t.expired(5), vec![off(0)]);
+        assert_eq!(expired(&t, 5), vec![off(0)]);
     }
 
     #[test]
@@ -986,21 +1019,47 @@ mod tests {
     }
 
     #[test]
-    fn forget_drops_everything_about_an_offset_nobody_holds() {
+    fn a_range_of_messages_is_forgotten() {
         let mut t = LeaseTable::new(cfg());
-        t.resume_attempts([(1, 4), (2, 4)]);
-        assert!(matches!(t.claim(off(1), 0), Claim::Granted { .. }));
-        // Held, so its consumer can still ack it.
-        assert!(!t.forget(off(1), 29));
-        assert_eq!(t.all_attempt_counts(), [(1, 5), (2, 4)]);
-        // Its lease has run out.
-        assert!(t.forget(off(1), 30));
-        // Delivered before a restart, not since.
-        assert!(t.forget(off(2), 30));
-        // Never delivered.
-        assert!(t.forget(off(3), 30));
+        // Delivered before a restart, and some of them again since.
+        t.resume_attempts([(1, 4), (2, 4), (5, 4), (6, 4)]);
+        let first = token(t.claim(off(1), 0));
+        let third = token(t.claim(off(3), 0));
+        let last = token(t.claim(off(6), 0));
+        assert!(!t.forget_range(off(3), off(3)));
+        assert!(!t.forget_range(off(3), off(1)));
+        assert!(!t.forget_range(off(4), off(5)), "there is nothing about 4");
+        assert_eq!(
+            t.all_attempt_counts(),
+            [(1, 5), (2, 4), (3, 1), (5, 4), (6, 5)]
+        );
+
+        assert!(t.forget_range(off(2), off(6)));
+        assert_eq!(t.all_attempt_counts(), [(1, 5), (6, 5)]);
+        assert_eq!(expired(&t, 30), [off(1), off(6)]);
+        assert_eq!(t.ack(&third), AckOutcome::Fenced);
+        assert_eq!(t.ack(&first), AckOutcome::Acked);
+        assert_eq!(t.ack(&last), AckOutcome::Acked);
+
+        // Also if there is only a count.
+        t.resume_attempts([(2, 4)]);
+        assert!(t.forget_range(off(2), off(3)));
         assert_eq!(t.all_attempt_counts(), []);
-        assert_eq!(t.in_flight(), 0);
+    }
+
+    #[test]
+    fn the_first_message_that_is_still_held() {
+        let mut t = LeaseTable::new(cfg());
+        for (offset, now) in [(1, 0), (3, 10), (5, 20)] {
+            token(t.claim(off(offset), now));
+        }
+        let held = |from, to, now| t.next_held(off(from), off(to), now).map(Offset::get);
+        assert_eq!(held(0, 9, 29), Some(1));
+        assert_eq!(held(0, 9, 30), Some(3), "the lease of 1 is over");
+        assert_eq!(held(2, 5, 40), None, "the end does not count");
+        assert_eq!(held(2, 6, 40), Some(5));
+        assert_eq!(held(0, 9, 50), None);
+        assert_eq!((held(3, 3, 0), held(3, 1, 0)), (None, None));
     }
 
     #[test]
@@ -1030,8 +1089,8 @@ mod tests {
         t.claim(off(2), 100); // deadline 130
         t.claim(off(3), 0); // deadline 30
                             // At now=50: offsets 1 and 3 are expired, 2 is not.
-        assert_eq!(t.expired(50), vec![off(1), off(3)]);
-        assert_eq!(t.expired(0), Vec::<Offset>::new());
+        assert_eq!(expired(&t, 50), vec![off(1), off(3)]);
+        assert_eq!(expired(&t, 0), Vec::<Offset>::new());
     }
 
     #[test]
@@ -1066,8 +1125,8 @@ mod tests {
         });
         let tok = token(t.claim(off(7), 0));
         // The deadline is clamped to attempt_start + hard_cap = 30, not now + 100.
-        assert!(t.expired(29).is_empty());
-        assert_eq!(t.expired(30), vec![off(7)]);
+        assert!(expired(&t, 29).is_empty());
+        assert_eq!(expired(&t, 30), vec![off(7)]);
         assert_eq!(t.extend(&tok, 10), ExtendOutcome::Extended(30));
         assert_eq!(t.extend(&tok, 30), ExtendOutcome::CapReached);
     }
@@ -1081,6 +1140,55 @@ mod tests {
         let tok2 = token(t.claim(off(7), 200));
         assert_eq!(t.extend(&tok2, 290), ExtendOutcome::Extended(300));
         assert_eq!(t.extend(&tok2, 300), ExtendOutcome::CapReached);
+    }
+
+    proptest! {
+        /// Each lease is reported once when it is over, and again after it got a new deadline.
+        #[test]
+        fn every_lease_that_is_over_is_reported_once(
+            steps in prop::collection::vec((0..8u8, 0u64..6, 0u64..50), 0..60),
+        ) {
+            let mut t = LeaseTable::new(cfg());
+            let mut tokens = BTreeMap::new();
+            let mut reported = BTreeSet::new();
+            let mut now = 0;
+            for (step, offset, time) in steps {
+                now += time;
+                let token = tokens.get(&offset).copied().unwrap_or(token_at(off(offset), 0));
+                let has_new_deadline = match step {
+                    0 | 1 => match t.claim(off(offset), now) {
+                        Claim::Granted { token, .. } => tokens.insert(offset, token) != Some(token),
+                        _ => false,
+                    },
+                    2 => matches!(t.extend(&token, now), ExtendOutcome::Extended(_)),
+                    3 => matches!(t.nack(&token, now, time), NackOutcome::Requeued { .. }),
+                    4 => t.defer_redelivery(off(offset), now, time),
+                    5 => t.ack(&token) == AckOutcome::Acked,
+                    6 => t.forget_range(off(offset), off(offset + 2)),
+                    _ => {
+                        t.shift_deadlines(time);
+                        now += time;
+                        false
+                    }
+                };
+                if has_new_deadline {
+                    reported.remove(&offset);
+                }
+                reported.retain(|offset| t.leases.contains_key(offset));
+                let running = |(&offset, lease): (&u64, &Lease)| (lease.deadline, offset);
+                let is_reported = |(offset, _): &(&u64, &Lease)| reported.contains(offset);
+                let expected = t.leases.iter().filter(|lease| !is_reported(lease)).map(running);
+                prop_assert_eq!(&t.running, &expected.collect::<BTreeSet<_>>());
+                if time % 2 == 0 {
+                    while let Some(offset) = t.take_expired(now) {
+                        prop_assert!(t.is_claimable(offset, now), "{} is not over", offset);
+                        prop_assert!(reported.insert(offset.get()), "{} is reported again", offset);
+                    }
+                    let mut rest = t.running.iter();
+                    prop_assert!(rest.all(|&(deadline, _)| now < deadline), "one is missing");
+                }
+            }
+        }
     }
 
     #[test]

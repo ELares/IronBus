@@ -178,11 +178,10 @@ pub const FIXED_OVERHEAD_BYTES: u64 = 4 * 1024 * 1024;
 /// charging the unrealized virtual reservation.
 pub const PER_CONNECTION_STACK_BYTES: u64 = 64 * 1024;
 
-/// A generous per-lease byte estimate for the per-group cursor + lease state (`docs/RAM_BUDGET.md`
-/// term 3): each `LeaseTable` entry is a small fixed struct plus the `BTreeMap` node overhead, and
-/// the `AckCursor`'s acked-ahead range is bounded by the same window. ~64 bytes per lease covers
-/// both with margin.
-pub const PER_LEASE_BYTES: u64 = 64;
+/// What a message takes that a group has delivered and nobody has confirmed (`docs/RAM_BUDGET.md` term 3): its lease, and
+/// its place in the order of the deadlines. That is up to 112 bytes, because the nodes of the trees are only about half
+/// full. A message that was confirmed out of order takes less.
+pub const PER_LEASE_BYTES: u64 = 128;
 
 /// How many full byte IMAGES of the store the in-memory PRODUCTION backend retains at steady state,
 /// the multiplier the #445 footprint proof charges per stored byte under `--storage memory`. After
@@ -524,6 +523,11 @@ pub fn fits_under_ram_ceiling(config: &RamFootprintConfig) -> RamCeilingVerdict 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::tests::bytes_kept;
+    use ironbus_core::backlog::Backlog;
+    use ironbus_core::cursor::AckCursor;
+    use ironbus_core::lease::{Claim, LeaseConfig, LeaseTable};
+    use ironbus_core::types::Offset;
 
     /// The edge-tiny preset (`docs/EDGE_CONSTRAINTS.md` / `docs/RAM_BUDGET.md`): 32 connections,
     /// 8 / 256 KiB consumer credits, 64 groups, 256 in-flight, under a 64 MiB ceiling.
@@ -543,13 +547,31 @@ mod tests {
             dedup_max_producers: 64,
             dedup_max_ids: 256,
             // The edge-tiny preset LOWERS the prepared cap (#909): each prepared half message is a full
-            // maximal frame (~16 MiB), so with ~26 MiB already spent on the other terms, only a couple of
+            // maximal frame (~16 MiB), so with ~27 MiB already spent on the other terms, only a couple of
             // prepared slots fit under 64 MiB. 2 slots is ~32 MiB — the whole worst case lands just under
             // the ceiling. The shipped default (65_536) would imply ~1 TiB and refuse here.
             max_prepared: 2,
             // The exact byte budget is OFF (#958): edge-tiny fits via the lowered count cap alone.
             max_prepared_bytes: 0,
         }
+    }
+
+    #[test]
+    fn a_held_message_takes_no_more_than_the_budget_counts() {
+        const HELD: u64 = 1024;
+        let (group, bytes) = bytes_kept(|| {
+            let leases = LeaseTable::new(LeaseConfig::from_millis(30_000, 300_000));
+            let mut group = Backlog::new(AckCursor::new(), leases);
+            for now in 0..HELD {
+                let offset = group.next_free(Offset::ZERO, now);
+                assert!(matches!(group.claim(offset, now), Claim::Granted { .. }));
+            }
+            group
+        });
+        assert_eq!(group.leases().in_flight(), 1024);
+        let (bytes, counted) = (u64::try_from(bytes).unwrap(), HELD * PER_LEASE_BYTES);
+        assert!(bytes <= counted, "{bytes} bytes for {HELD} messages");
+        assert!(bytes > counted / 2, "{bytes} bytes for {HELD} messages");
     }
 
     #[test]

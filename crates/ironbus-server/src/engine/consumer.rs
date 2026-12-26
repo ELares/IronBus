@@ -9,7 +9,7 @@ use super::{
 use ironbus_core::clock::Clock;
 use ironbus_core::cursor::BoundedAck;
 use ironbus_core::keyshared::MemberId;
-use ironbus_core::lease::{AckOutcome, ExtendOutcome, LeaseToken, NackOutcome};
+use ironbus_core::lease::{ExtendOutcome, LeaseToken, NackOutcome};
 use ironbus_core::types::Offset;
 use ironbus_proto::message::AckOp;
 use ironbus_storage::dlq::DeadLetterReason;
@@ -163,10 +163,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let now = self.log.now_monotonic();
         match self.group_with(group, token) {
             // While a group is paused, the time does not run (#771).
-            Some((g, token)) if g.leases.holds_active(&token, g.lease_observe_now(now)) => {
+            Some((g, token))
+                if g.backlog
+                    .leases()
+                    .holds_active(&token, g.lease_observe_now(now)) =>
+            {
                 Hold::InTime
             }
-            Some((g, token)) if g.leases.deliveries(&token).is_some() => Hold::Overdue,
+            Some((g, token)) if g.backlog.leases().deliveries(&token).is_some() => Hold::Overdue,
             _ => Hold::Lost,
         }
     }
@@ -189,20 +193,21 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return AckResult::Fenced;
         };
         g.last_activity = now;
-        if g.leases.ack(&token) == AckOutcome::Fenced {
-            return AckResult::Fenced;
-        }
-        if g.cursor.ack_bounded(token.offset, max_runs) == BoundedAck::Shed {
-            // The group has confirmed too many messages out of order to remember this one as well (#543). So it comes
-            // again. Until then, no later message with its key is delivered.
-            self.acked_ahead_shed = self.acked_ahead_shed.saturating_add(1);
-            return AckResult::Acked;
+        match g.backlog.confirm(&token, max_runs) {
+            None => return AckResult::Fenced,
+            Some(BoundedAck::Shed) => {
+                // The group has confirmed too many messages out of order to remember this one as well (#543). So it comes
+                // again. Until then, no later message with its key is delivered.
+                self.acked_ahead_shed = self.acked_ahead_shed.saturating_add(1);
+                return AckResult::Acked;
+            }
+            Some(BoundedAck::Recorded | BoundedAck::Duplicate) => {}
         }
         if let Some(router) = g.router.as_mut() {
             // The next message with this key can be delivered (#64).
             router.clear_offset(token.offset);
         }
-        let committed = g.cursor.committed().get();
+        let committed = g.backlog.committed().get();
         self.counters.acks = self.counters.acks.saturating_add(1);
         self.registry.record_group_consumed(group.name.as_bytes());
         if log.stream.is_default() {
@@ -228,14 +233,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let asked_nanos = (delay_ms != u64::MAX).then(|| delay_ms.saturating_mul(1_000_000));
         let attempt = self
             .group_with(group, token)
-            .and_then(|(g, token)| g.leases.deliveries(&token));
+            .and_then(|(g, token)| g.backlog.leases().deliveries(&token));
         let delay_nanos = self
             .delivery
             .effective_nack_delay(attempt.unwrap_or(0), asked_nanos);
         let Some((g, token)) = self.group_with_mut(group, token) else {
             return Ok(NackResult::Fenced);
         };
-        match g.leases.nack(&token, now, delay_nanos) {
+        match g.backlog.nack(&token, now, delay_nanos) {
             NackOutcome::Requeued { .. } => Ok(NackResult::Requeued),
             NackOutcome::Fenced => Ok(NackResult::Fenced),
             NackOutcome::Exhausted => Err(EngineError::GenerationExhausted),
@@ -247,7 +252,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Some((g, token)) = self.group_with_mut(group, token) else {
             return ProgressResult::Fenced;
         };
-        match g.leases.extend(&token, now) {
+        match g.backlog.extend(&token, now) {
             ExtendOutcome::Extended(_) => ProgressResult::Extended,
             ExtendOutcome::CapReached => ProgressResult::CapReached,
             ExtendOutcome::Fenced => ProgressResult::Fenced,
@@ -264,7 +269,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         // Without a valid token, nothing may be copied.
         let held = self.group_with(group, token);
-        let attempt = held.and_then(|(g, token)| g.leases.deliveries(&token));
+        let attempt = held.and_then(|(g, token)| g.backlog.leases().deliveries(&token));
         let (Some((log, at)), Some(attempt)) = (group.locate(token), attempt) else {
             return Ok(AckResult::Fenced);
         };
@@ -280,7 +285,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         let result = self.confirm(group, token);
         if let Some(g) = self.group_at(&log, group.name) {
-            let committed = g.cursor.committed().get();
+            let committed = g.backlog.committed().get();
             self.dead_letters.prune(&log, group.name, committed);
         }
         Ok(result)
