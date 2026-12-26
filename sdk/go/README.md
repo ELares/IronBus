@@ -35,7 +35,8 @@ for _, m := range res.Messages {
   `SubscribeTo`; subjects incl. `*`/`>` wildcard BIND patterns:
   `BindSubject` / `ProduceSubject` / `SubscribeSubject`. A named-stream or
   subject binding is drained with the per-record Flow verb (tag 10)
-  transparently — the broker's batch Fetch verb polls the default stream only.
+  transparently, because a broker of version 0.1.0 answers the batch Fetch verb
+  with messages of the default stream.
 - Cluster `NotLeader` (tag 42) decoded into the typed
   `NotLeaderError{LeaderHint}`.
 

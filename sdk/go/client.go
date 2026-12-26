@@ -81,8 +81,9 @@ type Client struct {
 	broken  error
 	// namedBinding tracks whether the connection's consume path is bound to a
 	// NAMED stream (via SubscribeTo / SubscribeSubject). A named binding is
-	// consumed with the per-record Flow verb: the broker's batch Fetch verb
-	// polls the default stream only. Fetch routes on this transparently.
+	// consumed with the per-record Flow verb, because a broker of version 0.1.0
+	// answers the batch Fetch verb with messages of the default stream. Fetch
+	// routes on this transparently.
 	namedBinding bool
 }
 

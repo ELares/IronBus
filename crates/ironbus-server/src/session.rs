@@ -22,8 +22,7 @@ use crate::actor::{
 use crate::cluster::dataplane::FollowerReadOutcome;
 use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
-    AckResult, DamageGap, EngineError, NackResult, Poll, ProgressResult, StreamBatch,
-    StreamRawBatch,
+    DamageGap, EngineError, GroupRef, Hold, Poll, Settled, StreamBatch, StreamPart, StreamRawBatch,
 };
 // The Linux `sendfile(2)` zero-copy Tier-S types (#1034 / #658). Gated on `target_os = "linux"` — the
 // only target the splice path compiles on; every other target takes the userspace copy path and never
@@ -190,6 +189,9 @@ struct Lease {
     generation: u64,
     /// The message's byte size (key + headers + payload), for the per-consumer byte budget (#275).
     bytes: u64,
+    /// The time for the message was over when the last Flow or Fetch began. The connection can still settle it until
+    /// somebody else gets it, but it does not count toward the credit any more.
+    is_overdue: bool,
 }
 
 /// A CONTIGUOUS run of leased Tier-W records staged for ONE zero-copy `DeliverBatch` (#546, M1-I8).
@@ -276,15 +278,15 @@ impl StagedRun {
 /// [`Engine::consumer_credit`], read once on the first Flow and cached, default 64, NOT 65535).
 /// The accounting is DERIVED from the connection-scoped `leased` set (#175) rather than a separate
 /// counter, so it can never drift from true ownership: the messages this connection currently holds
-/// ARE exactly the entries in `leased`, so its remaining message credit is always
-/// `credit_ceiling - leased.len()`.
+/// ARE exactly the entries in `leased`. One whose time is over does not count, so the remaining message
+/// credit is always `credit_ceiling - in_flight()`.
 ///
 /// A parallel per-consumer BYTE budget (#275) caps the un-acked PAYLOAD bytes a connection may hold,
 /// the RAM-side companion to the message count (the ceiling comes from
 /// [`Engine::consumer_credit_bytes`], read once on the first Flow and cached, default 8 MiB, `0` =
 /// unlimited). It too is DERIVED from `leased`: each entry carries the byte size of its message, so
-/// the bytes in flight are always the sum of `leased`'s values, and the byte budget cannot drift any
-/// more than the message count can. The EFFECTIVE per-Flow credit is
+/// the bytes in flight are always the sum over the messages that count, and the byte budget cannot drift
+/// any more than the message count can. The EFFECTIVE per-Flow credit is
 /// `min(message credits remaining, byte credits remaining)`, with a hard floor of ONE message: a
 /// single message larger than the whole byte budget is still delivered (so an over-budget message
 /// never wedges the consumer), but no further message is sent until bytes free up.
@@ -294,11 +296,10 @@ impl StagedRun {
 /// makes available)` (subject to the floor of one), so the EFFECTIVE bound is the MIN of the
 /// producer-side group window ([`crate::engine::EngineConfig::max_in_flight`]), this per-consumer
 /// message ceiling, and this per-consumer byte budget. Each delivery inserts into `leased` (occupying
-/// one message slot and its bytes); an ack, a successful nack/term, the per-batch prune of committed
-/// offsets, and the start-of-Flow prune of leases the engine no longer holds (redelivery accounting)
-/// all REMOVE from `leased`, restoring BOTH the message slot and its bytes. At zero remaining message
-/// credit OR a full byte budget a Flow delivers nothing (beyond the floor of one) until the consumer
-/// frees a slot, even if the group has messages and other consumers are draining.
+/// one message slot and its bytes). An ack or a successful nack/term removes it again, and it also stops
+/// counting when its time is over (redelivery accounting). Either way, BOTH the message slot and its bytes
+/// are free again. At zero remaining message credit OR a full byte budget a Flow delivers nothing (beyond
+/// the floor of one) until a slot is free, even if the group has messages and other consumers are draining.
 ///
 /// ## Per-consumer isolation
 ///
@@ -310,16 +311,14 @@ impl StagedRun {
 ///
 /// ## Redelivery accounting
 ///
-/// When one of this session's leases expires, the engine redelivers the message to whoever next
-/// polls (the same or another consumer), under a fresh generation. The stale `(offset, generation)`
-/// this session still holds is no longer a live lease the engine recognizes. At the start of each
-/// Flow, [`Session::release_stale_leases`] drops every `leased` entry the engine no longer holds
-/// ACTIVELY (via [`Engine::holds_active_lease_in`]), which FREES this consumer's slot; the redelivery to whoever
-/// next polls is counted against THAT consumer's credit when their Flow inserts it. No message is
-/// lost or double-counted, and at-least-once is preserved (the message is still leased and will
-/// redeliver until acked). The freed slot restores BOTH the message credit and the message's bytes;
-/// when the message is recounted against whoever next claims it, it re-occupies exactly its bytes
-/// once (the redelivery overwrites the same offset key in `leased`, so the byte total never doubles).
+/// When the time for one of this session's messages is over, the engine redelivers it to whoever next
+/// polls (the same or another consumer), under a fresh generation. At the start of each Flow and Fetch,
+/// [`Session::check_leases`] asks the engine about each entry in `leased` (via [`Engine::hold`]). A message
+/// that is overdue does not count any more, which FREES this consumer's slot and the message's bytes. Its
+/// entry stays until somebody has got the message again, so until then, a late ack still counts. The
+/// redelivery is counted against the credit of THAT consumer to which it goes. No message is lost or
+/// double-counted, and at-least-once is preserved (the message will redeliver until acked). If it goes to
+/// this consumer again, it overwrites the same offset key in `leased`, so the byte total never doubles.
 // Each bool is an INDEPENDENT piece of per-connection protocol state (handshake done, key_shared
 // membership, broadcast registration, gap-marker capability), not a set of related options that
 // would read better as one enum/bitset, so the four-bool count is intentional rather than a smell.
@@ -392,15 +391,14 @@ pub struct Session {
     /// The leases this session was delivered via Flow and may still act on, keyed by offset to the
     /// granted generation AND the message's byte size (#65, #275). Acks are scoped to this map
     /// (#175), so one connection cannot ack a message delivered to another. Keying by offset bounds
-    /// it to one entry per offset (a redelivery overwrites the stale lease), and committed offsets
-    /// are pruned per batch, so it stays within the in-flight window. Its SIZE is this connection's
-    /// in-flight message count and the SUM of its `bytes` is its in-flight byte total, so BOTH the
-    /// per-consumer message credit and the byte budget (#275) are derived from it directly and cannot
-    /// drift.
+    /// it to one entry per offset (a redelivery overwrites the stale lease), and before each batch,
+    /// [`Session::check_leases`] forgets those that the group does not have any more, so it stays within the
+    /// group's in-flight window. BOTH the per-consumer message credit and the byte budget (#275) are derived
+    /// from it directly ([`Session::in_flight`], [`Session::in_flight_bytes`]) and cannot drift.
     leased: HashMap<u64, Lease>,
     /// The per-CONSUMER (per-connection) in-flight credit ceiling (#65), the NEGOTIATED value for this
     /// connection (#292). `None` until it is fixed; once set it never changes for the life of the
-    /// connection, and the remaining message credit at any moment is `ceiling - leased.len()`. It is
+    /// connection, and the remaining message credit at any moment is `ceiling - in_flight()`. It is
     /// fixed at the FIRST of two points: at `Connect` time, to `min(client request, server cap)` when
     /// the client's `Connect` body requested a credit (the #292 negotiation); otherwise lazily on the
     /// first Flow, to the engine default ([`Engine::consumer_credit`]), exactly the pre-#292 behavior
@@ -533,28 +531,22 @@ pub struct Session {
     ephemeral_subscription: bool,
     /// The NAMED stream this connection's consume path is bound to (#588, M2-I10), `""` (the default
     /// stream) until a `SubTo` binds a named one. A `SubTo` sets BOTH this and `subscription` (the
-    /// work-group within the stream); a plain `Sub`/`Unsub` resets it to the default stream. The Flow
-    /// poll loop and the Ack path route through the engine's id-routed `poll_in_stream` /
-    /// `ack_in_stream` when this is non-empty, and through the unchanged default-stream
-    /// `poll_now_in_member` / `ack_in` when it is empty — so an OLD client (which never sends `SubTo`)
-    /// consumes the default stream byte-for-byte. Held as `Arc<str>` (#487) so handing the name to the
-    /// engine job by value across the actor channel is a refcount bump, not an allocation, exactly like
+    /// work-group within the stream); a plain `Sub`/`Unsub` resets it to the default stream, which an OLD
+    /// client (which never sends `SubTo`) always consumes. Held as `Arc<str>` (#487) so handing the name to
+    /// the engine job by value across the actor channel is a refcount bump, not an allocation, exactly like
     /// `subscription`.
     stream: GroupName,
     /// The PARTITION this connection's consume path is addressed to (#693, M2-I11b), or `None` to
     /// consume the bound stream as a whole (the ONLY behavior for a single-partition or default stream,
     /// byte-for-byte the pre-#693 path). A `SubTo` carrying an additive partition selector sets this to
     /// `Some(i)` (validated: the stream must be partitioned and `i < P`); a plain `Sub`/`Unsub`/subject
-    /// subscribe, or a whole-stream `SubTo`, resets it to `None`. When `Some`, the Flow poll loop and the
-    /// Ack path route through the engine's `poll_partition` / `ack_partition` (partition `i`'s OWN sub-log
-    /// on its OWN durable per-partition cursor); when `None` they use the unchanged
-    /// `poll_in_stream_member` / `ack_in_stream`, or the default-stream path when `stream` is empty.
+    /// subscribe, or a whole-stream `SubTo`, resets it to `None`. When `Some`, this connection reads partition
+    /// `i`'s OWN sub-log on its OWN durable per-partition cursor (see [`Session::stream_part`]).
     partition: Option<u32>,
     /// Whether this connection is subscribed to a PRIORITY-LANE stream (#553, M4-I3): set by a
     /// whole-stream `SubTo` onto a priority stream, cleared by any other (re)bind alongside `partition`.
-    /// When `true` the Flow poll loop routes through the engine's `poll_priority` (drain the highest
-    /// non-empty lane first) and the Ack path through `ack_priority` (the composite delivery offset the
-    /// consumer echoes decodes to the lane). A priority stream is consumed as a WHOLE (the broker picks
+    /// When `true`, the broker drains the highest non-empty lane first, and the composite delivery offset that
+    /// the consumer echoes decodes to the lane. A priority stream is consumed as a WHOLE (the broker picks
     /// the lane), so this is mutually exclusive with a bound `partition` — a lane-addressed subscribe on
     /// a priority stream is rejected by `handle_sub_to`. `false` for every non-priority subscription
     /// (byte-for-byte the pre-#553 paths).
@@ -2278,8 +2270,10 @@ impl Session {
         Ok(())
     }
 
-    /// Handles a consumer acknowledgement (ack, nack, term, or progress) for a delivered
-    /// message. Acks are connection-scoped (#175): the session tracks the lease tokens it
+    /// Handles what a consumer does with a message that it got: an ack, a nack, a term, or progress. It
+    /// works in the same way for every kind of stream.
+    ///
+    /// Acks are connection-scoped (#175): the session tracks the lease tokens it
     /// handed out via Flow, and an op whose `(offset, generation)` was not delivered to THIS
     /// session is fenced (status 0) without touching the engine, so a second connection cannot
     /// commit or requeue a message destined for another consumer. The generation token still
@@ -2302,281 +2296,103 @@ impl Session {
             reply_err(out, "malformed ack body");
             return Ok(());
         };
-        let token = LeaseToken {
-            offset: Offset::new(ack.offset),
-            generation: ack.generation,
-        };
-        // Connection-scoped ownership (#175): only the session this lease was delivered to may
-        // act on it. A token this session never received (or whose generation does not match
-        // the one delivered) is fenced (status 0) without touching the engine, so a second
-        // connection cannot commit or requeue another consumer's message.
         if self.leased.get(&ack.offset).map(|l| l.generation) != Some(ack.generation) {
             reply(out, FrameType::AckStatus, &[0]);
             return Ok(());
         }
+        let token = LeaseToken {
+            offset: Offset::new(ack.offset),
+            generation: ack.generation,
+        };
         // The group is sent to the actor by value (the engine job is `'static`); cloning the
         // subscription name per ack is cheap against the round-trip and keeps the session state in
-        // the handler. Each op replies a one-byte status documented per arm below (e.g. progress can
-        // reply 2 = cap reached). A status of 0 always means fenced: the token was stale (the message
-        // already redelivered or was acked), so the client must NOT drop its state.
-        let group = self.subscription.clone();
-        // A NAMED-stream consumer (#588) routes its ACK to the stream's OWN per-stream group cursor via
-        // the engine's id-routed `ack_in_stream` (#676/#679); the nack/term/progress and the egress-AIMD
-        // keep-up are the DEFAULT stream's lease machinery (the named path is plain ack-or-fence this
-        // phase, the #676 scope), so a named-stream consumer that sends one of those gets a fence rather
-        // than a cross-stream effect. The default stream (`self.stream` empty) is byte-for-byte unchanged.
-        let stream = self.stream.clone();
-        // #693: a PARTITION-addressed consumer routes its ACK to that partition's OWN durable cursor via
-        // `ack_partition` (plain ack-or-fence, mirroring the named-stream ack path). Checked before the
-        // whole-stream branch; `stream` is non-empty whenever a partition is bound.
-        if let Some(partition) = self.partition {
-            return self
-                .handle_ack_in_partition(engine, stream, partition, group, ack, &token, out);
-        }
-        // #553: a PRIORITY-bound consumer routes its ACK through `ack_priority`, which decodes the
-        // composite delivery offset (which the consumer echoed) back to the lane it came from. Plain
-        // ack-or-fence, mirroring the partition path; a nack/term/progress fences (as the named/partition
-        // paths do this phase). Mutually exclusive with a bound partition (a priority sub is whole-stream).
-        if self.priority_bound {
-            return self.handle_ack_in_priority(engine, stream, group, ack, &token, out);
-        }
-        if !stream.is_empty() {
-            return self.handle_ack_in_stream(engine, stream, group, ack, &token, out);
-        }
-        match ack.op {
-            AckOp::Ack => {
-                let status = match engine.with(move |e| e.ack_in(&group, &token))? {
-                    AckResult::Acked => {
-                        // EGRESS AIMD keep-up signal (#69, #402): a clean ack is the consumer keeping
-                        // up, so additive-increase the egress limit (a no-op when the AIMD is inert).
-                        // It feeds the SAME limiter the Flow path reads through `egress_grant_within`,
-                        // so a consumer that acks promptly slowly recovers its egress credit.
-                        engine.with(crate::engine::Engine::egress_keep_up)?;
-                        1u8
-                    }
-                    AckResult::Fenced => 0u8,
-                };
-                self.leased.remove(&ack.offset);
-                reply(out, FrameType::AckStatus, &[status]);
-                Ok(())
+        // the handler.
+        let (stream, group) = (self.stream.clone(), self.subscription.clone());
+        let part = self.stream_part();
+        // #811 C2: the leases of a stream are on its shard.
+        let shard = crate::actor::shard_of(&stream, engine.shard_count());
+        let settled = engine.with_on_shard(shard, move |e| {
+            let group = GroupRef {
+                stream: &stream,
+                part,
+                name: &group,
+            };
+            e.settle(&group, &token, ack.op, ack.delay_ms)
+        })?;
+        let settled = match settled {
+            Ok(settled) => settled,
+            // Generation exhaustion is fatal: it wedges every future claim and nack, so
+            // end the session rather than let the client hammer a dead engine, exactly as
+            // the produce path does, instead of masquerading it as a transient failure.
+            Err(e) if e.is_fatal() => {
+                reply_err(out, "fatal storage error");
+                return Err(SessionError::EngineFatal(e));
             }
-            AckOp::Nack => {
-                let delay = ack.delay_ms;
-                match engine.with(move |e| e.nack_in(&group, &token, delay))? {
-                    Ok(NackResult::Requeued) => {
-                        // EGRESS AIMD falling-behind signal (#69, #402): a nack means the consumer
-                        // could not process the message, so multiplicatively-decrease the egress limit
-                        // (a no-op when the AIMD is inert). Repeated nacks throttle the egress credit
-                        // smoothly, the failure half of the AIMD asymmetry.
-                        engine.with(crate::engine::Engine::egress_falling_behind)?;
-                        // CREDIT AUTO-TUNE back-off (#552): a nack is the consumer signalling it could
-                        // NOT process the message — it is not draining what it already holds — so halve
-                        // the per-consumer credit window toward the floor (never below it, so forward
-                        // progress is guaranteed). This is the back-pressure half of the auto-tune: a
-                        // window grown for a keeping-up consumer is shed promptly once it stops draining,
-                        // so a non-draining consumer does not sit on a large in-flight set.
-                        self.credit_back_off();
-                        self.leased.remove(&ack.offset);
-                        reply(out, FrameType::AckStatus, &[1]);
-                        Ok(())
-                    }
-                    Ok(NackResult::Fenced) => {
-                        self.leased.remove(&ack.offset);
-                        reply(out, FrameType::AckStatus, &[0]);
-                        Ok(())
-                    }
-                    // Generation exhaustion is fatal: it wedges every future claim and nack, so
-                    // end the session rather than let the client hammer a dead engine, exactly as
-                    // the produce path does, instead of masquerading it as a transient failure.
-                    Err(e) if e.is_fatal() => {
-                        reply_err(out, "fatal storage error");
-                        Err(SessionError::EngineFatal(e))
-                    }
-                    Err(_) => {
-                        reply_err(out, "nack failed");
-                        Ok(())
-                    }
-                }
+            // For example, there was no space for the copy of a rejected message. The consumer still
+            // holds the message, so it can try again.
+            Err(e) => {
+                reply_err_coded(out, e.code().as_str(), &e.to_string());
+                return Ok(());
             }
-            // Term is an intentional drop: commit past the message (the same mechanism as ack) so
-            // it never redelivers. With a dead-letter EXCHANGE configured it is the explicit REJECT
-            // trigger (#551): the engine fans the forensic copy out to every exchange target
-            // (reason `Rejected`) BEFORE the commit, so a storage error is surfaced (the lease is
-            // intact and the message redelivers; a retried Term resumes idempotently) rather than
-            // silently degrading to an unrecorded drop. 1 = dropped, 0 = fenced.
-            AckOp::Term => match engine.with(move |e| e.term_in(&group, &token))? {
-                Ok(AckResult::Acked) => {
-                    self.leased.remove(&ack.offset);
-                    reply(out, FrameType::AckStatus, &[1]);
-                    Ok(())
-                }
-                Ok(AckResult::Fenced) => {
-                    self.leased.remove(&ack.offset);
-                    reply(out, FrameType::AckStatus, &[0]);
-                    Ok(())
-                }
-                // A fatal engine state wedges every future claim, so end the session rather
-                // than let the client hammer a dead engine — exactly the nack arm's policy.
-                Err(e) if e.is_fatal() => {
-                    reply_err(out, "fatal storage error");
-                    Err(SessionError::EngineFatal(e))
-                }
-                Err(_) => {
-                    reply_err(out, "term failed");
-                    Ok(())
-                }
-            },
-            // Progress extends the lease (the consumer is still working). 1 = extended,
-            // 2 = cap reached (the lease will expire and the message redeliver on schedule),
-            // 0 = fenced.
-            AckOp::Progress => {
-                let status = match engine.with(move |e| e.progress_in(&group, &token))? {
-                    ProgressResult::Extended => 1u8,
-                    ProgressResult::CapReached => 2u8,
-                    ProgressResult::Fenced => {
-                        self.leased.remove(&ack.offset);
-                        0u8
-                    }
-                };
-                reply(out, FrameType::AckStatus, &[status]);
-                Ok(())
-            }
+        };
+        if ack.op == AckOp::Nack && settled == Settled::Done {
+            // CREDIT AUTO-TUNE back-off (#552): a nack is the consumer signalling it could
+            // NOT process the message (it is not draining what it already holds), so halve
+            // the per-consumer credit window toward the floor (never below it, so forward
+            // progress is guaranteed). This is the back-pressure half of the auto-tune: a
+            // window grown for a keeping-up consumer is shed promptly once it stops draining,
+            // so a non-draining consumer does not sit on a large in-flight set.
+            self.credit_back_off();
         }
+        if ack.op != AckOp::Progress {
+            // Otherwise, the next poll would have to ask the engine about it.
+            self.leased.remove(&ack.offset);
+        }
+        let status = match settled {
+            // The token was stale: the message was already redelivered or was acked.
+            Settled::NotHeld => 0,
+            Settled::Done => 1,
+            // The lease will expire, and the message will be redelivered on schedule.
+            Settled::NoMoreTime => 2,
+        };
+        reply(out, FrameType::AckStatus, &[status]);
+        Ok(())
     }
 
-    /// The ACK path for a NAMED-stream consumer (#588, M2-I10): commits the ack `token` in the active
-    /// named stream's OWN per-stream work-group cursor via the engine's id-routed `ack_in_stream`
-    /// (#676/#679), connection-scoped exactly like the default-stream ack (the lease-ownership check ran
-    /// in [`Session::handle_ack`] before this is reached). The named consume path is plain ack-or-fence
-    /// this phase (no nack/term/progress per stream, the #676 scope), so those ops reply FENCED (status
-    /// 0) — a named-stream consumer that re-processes a message simply lets the lease expire and
-    /// redeliver, never crossing into the default stream's lease machinery.
-    fn handle_ack_in_stream<
-        F: Filesystem + Clone + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
-        &mut self,
+    /// Gets the next message for this consumer from what it reads, or what it has to know instead. That is ONE
+    /// round-trip to the actor. It flushes any pending produce batch first, so each poll sees a consistent
+    /// durable head.
+    ///
+    /// The engine routes the messages of a `key_shared` group by this connection's member id (#64). Other
+    /// groups ignore it.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::ActorGone`] if the actor exited before the poll.
+    fn poll_next<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+        &self,
         engine: &E,
-        stream: GroupName,
-        group: GroupName,
-        ack: ironbus_proto::message::AckBody,
-        token: &LeaseToken,
-        out: &mut Vec<u8>,
-    ) -> Result<(), SessionError> {
-        match ack.op {
-            AckOp::Ack => {
-                let token = *token;
-                // #811 C2: route the named-stream ack to the shard that OWNS the stream. With one shard
-                // (today) `shard_of` is 0 and `with_on_shard` is byte-for-byte `with`.
-                let shard = crate::actor::shard_of(&stream, engine.shard_count());
-                let status = match engine
-                    .with_on_shard(shard, move |e| e.ack_in_stream(&stream, &group, &token))?
-                {
-                    AckResult::Acked => 1u8,
-                    AckResult::Fenced => 0u8,
-                };
-                self.leased.remove(&ack.offset);
-                reply(out, FrameType::AckStatus, &[status]);
-                Ok(())
-            }
-            // Nack/Term/Progress are not on the per-stream consume path this phase (#676 scope): fence
-            // them (status 0) rather than acting on the default stream's lease table. The lease expires
-            // and redelivers on schedule, so at-least-once for the named stream is preserved.
-            AckOp::Nack | AckOp::Term | AckOp::Progress => {
-                self.leased.remove(&ack.offset);
-                reply(out, FrameType::AckStatus, &[0]);
-                Ok(())
-            }
-        }
+    ) -> Result<Result<Poll, EngineError>, SessionError> {
+        let (stream, group) = (self.stream.clone(), self.subscription.clone());
+        let (part, member) = (self.stream_part(), self.member_id);
+        // #811 C2: the log of a stream is on its shard.
+        let shard = crate::actor::shard_of(&stream, engine.shard_count());
+        let poll = engine.with_on_shard(shard, move |e| {
+            let group = GroupRef {
+                stream: &stream,
+                part,
+                name: &group,
+            };
+            e.poll_group(&group, member)
+        })?;
+        Ok(poll)
     }
 
-    /// Handles the ACK of a partition-addressed delivery (#693), the per-partition twin of
-    /// [`Session::handle_ack_in_stream`]: routes an `Ack` to partition `partition`'s OWN durable cursor
-    /// via [`Engine::ack_partition`] (which also durably checkpoints it), connection-scoped exactly like
-    /// every other ack (the lease-ownership check ran in [`Session::handle_ack`] before this is reached).
-    /// Nack/Term/Progress are not on the partition consume path this phase (mirroring the named-stream
-    /// scope): they reply FENCED (status 0), so the lease expires and redelivers on schedule.
-    // One more argument than `handle_ack_in_stream` (the partition index): the ack must name the exact
-    // (stream, partition, group) it commits, so the extra parameter is inherent, not incidental.
-    #[allow(clippy::too_many_arguments)]
-    fn handle_ack_in_partition<
-        F: Filesystem + Clone + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
-        &mut self,
-        engine: &E,
-        stream: GroupName,
-        partition: u32,
-        group: GroupName,
-        ack: ironbus_proto::message::AckBody,
-        token: &LeaseToken,
-        out: &mut Vec<u8>,
-    ) -> Result<(), SessionError> {
-        match ack.op {
-            AckOp::Ack => {
-                let token = *token;
-                // #811 C2: a partition's records live on its stream's shard, so route the ack there.
-                let shard = crate::actor::shard_of(&stream, engine.shard_count());
-                let status = match engine.with_on_shard(shard, move |e| {
-                    e.ack_partition(&stream, partition, &group, &token)
-                })? {
-                    AckResult::Acked => 1u8,
-                    AckResult::Fenced => 0u8,
-                };
-                self.leased.remove(&ack.offset);
-                reply(out, FrameType::AckStatus, &[status]);
-                Ok(())
-            }
-            AckOp::Nack | AckOp::Term | AckOp::Progress => {
-                self.leased.remove(&ack.offset);
-                reply(out, FrameType::AckStatus, &[0]);
-                Ok(())
-            }
-        }
-    }
-
-    /// Handles the ACK of a PRIORITY-stream delivery (#553), the priority twin of
-    /// [`Session::handle_ack_in_partition`]: routes an `Ack` to the lane the delivery came from via
-    /// [`Engine::ack_priority`], which decodes the COMPOSITE delivery offset (`token.offset`, which the
-    /// consumer echoed back) into the lane + lane offset and commits that lane's OWN durable cursor. The
-    /// lease-ownership check ran in [`Session::handle_ack`] before this. Nack/Term/Progress are not on
-    /// the priority consume path this phase (mirroring the partition scope): they reply FENCED, so the
-    /// lease expires and redelivers on schedule.
-    fn handle_ack_in_priority<
-        F: Filesystem + Clone + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
-        &mut self,
-        engine: &E,
-        stream: GroupName,
-        group: GroupName,
-        ack: ironbus_proto::message::AckBody,
-        token: &LeaseToken,
-        out: &mut Vec<u8>,
-    ) -> Result<(), SessionError> {
-        match ack.op {
-            AckOp::Ack => {
-                let token = *token;
-                // #811 C2: a priority stream's lanes live on its shard, so route the ack there.
-                let shard = crate::actor::shard_of(&stream, engine.shard_count());
-                let status = match engine
-                    .with_on_shard(shard, move |e| e.ack_priority(&stream, &group, &token))?
-                {
-                    AckResult::Acked => 1u8,
-                    AckResult::Fenced => 0u8,
-                };
-                self.leased.remove(&ack.offset);
-                reply(out, FrameType::AckStatus, &[status]);
-                Ok(())
-            }
-            AckOp::Nack | AckOp::Term | AckOp::Progress => {
-                self.leased.remove(&ack.offset);
-                reply(out, FrameType::AckStatus, &[0]);
-                Ok(())
-            }
+    /// What this connection reads of its stream.
+    fn stream_part(&self) -> StreamPart {
+        match self.partition {
+            Some(partition) => StreamPart::Partition(partition),
+            None if self.priority_bound => StreamPart::Levels,
+            None => StreamPart::Whole,
         }
     }
 
@@ -2658,7 +2474,7 @@ impl Session {
                 // acks gets its in-flight credit back. Per-message ack/nack/term remove from `leased`
                 // one offset at a time; #288 added this bulk commit path but omitted the bookkeeping,
                 // so `leased` only ever GREW and the consumer eventually starved its own fetches (its
-                // remaining message credit is `ceiling - leased.len()`).
+                // remaining message credit is `ceiling - in_flight()`).
                 self.leased.retain(|&offset, _| offset >= up_to_exclusive);
                 reply(out, FrameType::Ok, &[]);
                 Ok(())
@@ -2781,12 +2597,19 @@ impl Session {
         }
     }
 
-    /// The total in-flight PAYLOAD bytes this connection currently holds un-acked (#275): the sum of
-    /// every leased message's byte size. The byte budget is DERIVED from this, never a separate
-    /// counter, so it cannot drift from true ownership. Saturating so it can never wrap.
+    /// How many messages this connection is working on. One whose time is over does not count.
+    fn in_flight(&self) -> u32 {
+        let in_time = self.leased.values().filter(|l| !l.is_overdue);
+        u32::try_from(in_time.count()).unwrap_or(u32::MAX)
+    }
+
+    /// The total PAYLOAD bytes of the messages that [`Session::in_flight`] counts (#275). The byte budget is
+    /// DERIVED from this, never a separate counter, so it cannot drift from true ownership. Saturating so it
+    /// can never wrap.
     fn in_flight_bytes(&self) -> u64 {
         self.leased
             .values()
+            .filter(|l| !l.is_overdue)
             .map(|l| l.bytes)
             .fold(0u64, u64::saturating_add)
     }
@@ -2816,73 +2639,48 @@ impl Session {
         }
     }
 
-    /// Drops every `leased` entry the engine no longer holds as an ACTIVE (live and not expired)
-    /// lease for this exact `(offset, generation)` (#65 redelivery accounting): a lease that was
-    /// committed past, redelivered (to this or another consumer) under a fresh generation, OR has
-    /// merely EXPIRED is no longer actively this connection's, so its slot must be freed before the
-    /// remaining credit is computed. Freeing on expiry is what lets the message be recounted against
-    /// whoever next claims it (possibly this same consumer, which then re-occupies exactly one slot
-    /// because the re-claim overwrites the same offset key). A still-active, unexpired lease keeps
-    /// its slot. Pure bookkeeping: it never mutates engine state.
+    /// Looks up which messages this connection still holds, before a Flow or Fetch counts how many more it
+    /// may get (#65):
     ///
-    /// It batches the whole check into ONE actor round-trip (not one per lease): it sends the live
-    /// `(offset, generation)` pairs, the actor returns the subset the engine still holds active, and
-    /// the session retains only those. A no-op (no round-trip) when nothing is leased.
+    /// - One that was settled or delivered again is forgotten.
+    /// - One whose time is over does not count any more. Otherwise, a consumer that lets as many messages
+    ///   expire as it may hold would never get one again. It can still settle the message, as long as
+    ///   nobody else has got it.
+    ///
+    /// The whole check is ONE actor round-trip (not one per message), and none if there is nothing to check.
+    /// It changes nothing in the engine.
     ///
     /// # Errors
     /// Returns [`SessionError::ActorGone`] if the actor exited before the check.
-    fn release_stale_leases<
-        F: Filesystem + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
+    fn check_leases<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &mut self,
         engine: &E,
     ) -> Result<(), SessionError> {
         if self.leased.is_empty() {
             return Ok(());
         }
-        // A NAMED-stream consumer (#588) prunes its leases by the stream's COMMITTED cursor rather than
-        // the default stream's per-lease active-lease probe: the #676 named consume path exposes the
-        // per-stream committed offset but not a per-stream `holds_active_lease_in`, so an offset at or
-        // below the named stream's committed watermark is dropped (it was acked), and an expired-but-
-        // not-committed lease stays — it is harmlessly re-leased and overwritten in `leased` on its
-        // redelivery. This keeps `leased` bounded for the named path without the default-stream probe.
-        if !self.stream.is_empty() {
-            let stream = self.stream.clone();
-            let group = self.subscription.clone();
-            // #811 C2: read the named stream's committed cursor on its OWN shard.
-            let shard = crate::actor::shard_of(&stream, engine.shard_count());
-            let committed = engine.with_on_shard(shard, move |e| {
-                e.committed_offset_in_stream(&stream, &group).get()
-            })?;
-            self.leased.retain(|&offset, _| offset >= committed);
-            return Ok(());
-        }
-        let group = self.subscription.clone();
-        let pairs: Vec<(u64, u64)> = self
-            .leased
-            .iter()
-            .map(|(&offset, lease)| (offset, lease.generation))
-            .collect();
-        // One job checks every pair on the engine and returns the offsets still held ACTIVE, so the
-        // whole stale-lease prune is a single round-trip rather than one per in-flight message.
-        let live: std::collections::HashSet<u64> = engine.with(move |e| {
-            pairs
-                .into_iter()
-                .filter(|&(offset, generation)| {
-                    e.holds_active_lease_in(
-                        &group,
-                        &LeaseToken {
-                            offset: Offset::new(offset),
-                            generation,
-                        },
-                    )
-                })
-                .map(|(offset, _)| offset)
-                .collect()
+        let (stream, group) = (self.stream.clone(), self.subscription.clone());
+        let part = self.stream_part();
+        let mut leased = std::mem::take(&mut self.leased);
+        // #811 C2: the leases of a stream are on its shard.
+        let shard = crate::actor::shard_of(&stream, engine.shard_count());
+        self.leased = engine.with_on_shard(shard, move |e| {
+            let group = GroupRef {
+                stream: &stream,
+                part,
+                name: &group,
+            };
+            leased.retain(|&offset, lease| {
+                let token = LeaseToken {
+                    offset: Offset::new(offset),
+                    generation: lease.generation,
+                };
+                let hold = e.hold(&group, &token);
+                lease.is_overdue = hold == Hold::Overdue;
+                hold != Hold::Lost
+            });
+            leased
         })?;
-        self.leased.retain(|offset, _| live.contains(offset));
         Ok(())
     }
 
@@ -3228,10 +3026,9 @@ impl Session {
             return Ok(());
         };
         let requested = u32::from_le_bytes(credit_bytes);
-        // Redelivery accounting (#65): free the slots of any leases this connection no longer holds
-        // (expired-and-redelivered, or committed) BEFORE computing remaining credit, so a stuck
-        // consumer's expired leases stop counting against it and its peers stay isolated.
-        self.release_stale_leases(engine)?;
+        // Redelivery accounting (#65), BEFORE computing the remaining credit, so a stuck consumer's
+        // expired leases stop counting against it and its peers stay isolated.
+        self.check_leases(engine)?;
         // The per-consumer remaining credit: the AUTO-TUNED window (#552) minus what this connection
         // already holds un-acked. The effective batch bound is min(requested, remaining); the per-group
         // `max_in_flight` window further caps it inside the engine's poll (a full window returns
@@ -3247,7 +3044,7 @@ impl Session {
         // RAM-guard's worst-case count; the byte budget below stays the firm RAM bound (the count grows
         // UNDER it).
         let window = self.credit_window(engine)?;
-        let held = u32::try_from(self.leased.len()).unwrap_or(u32::MAX);
+        let held = self.in_flight();
         let remaining = window.saturating_sub(held);
         // The per-consumer credit bound, before the egress AIMD. The consumer is COUNT-BOUND by its own
         // window when it asked for at least the whole window's worth and the window (not the requested
@@ -3333,59 +3130,13 @@ impl Session {
             // stale-snapshot avoidance, see above).
             let longpoll_snapshot = longpoll_cell.as_ref().map(|c| c.seq());
             for _ in 0..credits {
-                // The byte budget binds (#275): stop once in-flight bytes have reached the budget, unless
-                // this connection holds nothing in-flight (the floor-of-one). A budget of 0 is unlimited,
-                // so it never binds.
-                if ceiling_bytes != 0
-                    && !self.leased.is_empty()
-                    && self.in_flight_bytes() >= ceiling_bytes
-                {
+                // The byte budget binds (#275): stop once in-flight bytes have reached the budget. So a
+                // connection that holds nothing gets a message of any size (the floor-of-one). A budget of
+                // 0 is unlimited, so it never binds.
+                if ceiling_bytes != 0 && self.in_flight_bytes() >= ceiling_bytes {
                     break;
                 }
-                // Member-aware poll (#64): for a key_shared group this routes by the connection's
-                // member id; for a plain competing group it is identical to poll_now_in, so the
-                // KeyOrdering::None path is unchanged. One poll = one actor round-trip; the actor flushes
-                // any pending produce batch first, so each poll sees a consistent durable head.
-                //
-                // A NAMED-stream consumer (#588) routes to the engine's id-routed `poll_in_stream_member`
-                // instead (its OWN log + per-stream work-group, #676/#679), reading the engine's monotonic
-                // `now` inside the job. That entry is MEMBER-AWARE: a key_shared named group (#64 follow-up)
-                // routes each record's key to its stable member exactly as the default stream does, and a
-                // plain competing named group ignores the member (byte-for-byte the historical named scan).
-                // It returns `Poll::Message`/`Poll::Idle`/an error — plus `Poll::Filtered` for a per-subject
-                // filtered named group (#594-B), handled by the same advisory arm below as the default
-                // stream's. The default stream (`self.stream` empty) is byte-for-byte the existing member-
-                // aware poll.
-                let group = self.subscription.clone();
-                let member = self.member_id;
-                let stream = self.stream.clone();
-                // #693: a PARTITION-addressed consumer (`SubTo` carried a partition selector) drains ONE
-                // partition's sub-log via `poll_partition` (plain competing, its OWN durable per-partition
-                // cursor); `stream` is guaranteed non-empty here (SubTo validated it). #553: a
-                // PRIORITY-bound consumer drains the highest-priority non-empty lane via `poll_priority`
-                // (the composite delivery offset carries the lane). A whole-stream or default-stream
-                // consumer takes the unchanged member-aware paths below.
-                let partition = self.partition;
-                let priority_bound = self.priority_bound;
-                // #811 C2: route every per-record poll to the bound stream's shard. The default
-                // (empty) stream hashes to shard 0 (`poll_now_in_member`); a named/partitioned/priority
-                // stream to its own shard. With one shard (today) this is 0 and `with_on_shard` == `with`.
-                let shard = crate::actor::shard_of(&stream, engine.shard_count());
-                let poll = engine.with_on_shard(shard, move |e| {
-                    if let Some(partition) = partition {
-                        let now = e.now_monotonic();
-                        e.poll_partition(&stream, partition, &group, now)
-                    } else if priority_bound {
-                        let now = e.now_monotonic();
-                        e.poll_priority(&stream, &group, now)
-                    } else if stream.is_empty() {
-                        e.poll_now_in_member(&group, member)
-                    } else {
-                        let now = e.now_monotonic();
-                        e.poll_in_stream_member(&stream, &group, member, now)
-                    }
-                })?;
-                match poll {
+                match self.poll_next(engine)? {
                     Ok(Poll::Message(d)) if batchable => {
                         // BATCHED Tier-W (#546): STAGE this record into the current contiguous run
                         // instead of framing a `Deliver` now. The lease + tracing span are recorded
@@ -3423,6 +3174,7 @@ impl Session {
                             Lease {
                                 generation: d.token.generation,
                                 bytes,
+                                is_overdue: false,
                             },
                         );
                         let staged_generation = d.token.generation;
@@ -3475,6 +3227,7 @@ impl Session {
                             Lease {
                                 generation: d.token.generation,
                                 bytes,
+                                is_overdue: false,
                             },
                         );
                         delivered += 1;
@@ -3612,23 +3365,6 @@ impl Session {
             }
             break;
         }
-        // Drop ownership of any offset now committed (acked here, or committed past on a
-        // dead-letter), keeping `leased` bounded to the in-flight window. A NAMED-stream consumer
-        // (#588) reads its OWN per-stream committed cursor; the default stream reads the default
-        // cursor byte-for-byte.
-        let group = self.subscription.clone();
-        let stream = self.stream.clone();
-        // #811 C2: route the committed-cursor read to the bound stream's shard. The default (empty)
-        // stream hashes to shard 0 (`committed_offset_in`), a named stream to its own shard.
-        let shard = crate::actor::shard_of(&stream, engine.shard_count());
-        let committed = engine.with_on_shard(shard, move |e| {
-            if stream.is_empty() {
-                e.committed_offset_in(&group).get()
-            } else {
-                e.committed_offset_in_stream(&stream, &group).get()
-            }
-        })?;
-        self.leased.retain(|&offset, _| offset >= committed);
         // CREDIT AUTO-TUNE keep-up (#552): the consumer was COUNT-BOUND by its own window (it asked for
         // at least the whole remaining window) AND drained the full grant it was given (`delivered ==
         // credits`, every credit became a real delivery, not an early Idle / advisory). That is the
@@ -3653,7 +3389,7 @@ impl Session {
     /// the batch only changes HOW MANY polls one request performs, never WHAT a poll does.
     ///
     /// The bounds compose as the MIN of: `max_records`, the per-consumer remaining credit
-    /// (`ceiling - leased.len()`, #65), the egress AIMD grant (#69), the group's `max_in_flight` window
+    /// (`ceiling - in_flight()`, #65), the egress AIMD grant (#69), the group's `max_in_flight` window
     /// (the engine returns `Poll::Idle` when it is full, ending the batch early, so the server never
     /// over-delivers), `max_bytes` (the per-consumer byte budget, #275, with the same floor-of-one), and
     /// the `expires` deadline. A `no_wait` fetch makes a SINGLE drain pass and returns whatever is ready
@@ -3681,10 +3417,8 @@ impl Session {
             reply_err(out, "malformed fetch body");
             return Ok(());
         };
-        // Redelivery accounting (#65): free the slots of any leases this connection no longer holds
-        // (expired-and-redelivered, or committed) BEFORE computing remaining credit, exactly as the
-        // per-record Flow path does, so a stuck consumer's expired leases stop counting against it.
-        self.release_stale_leases(engine)?;
+        // Redelivery accounting (#65), as for a Flow.
+        self.check_leases(engine)?;
         // The per-consumer remaining message credit: the AUTO-TUNED window (#552) minus what this
         // connection already holds un-acked (identical to `handle_flow`). The batch is bounded by the
         // MIN of the requested `max_records`, this remaining credit, and the egress AIMD grant, so a
@@ -3693,7 +3427,7 @@ impl Session {
         // up (so a batched/streaming consumer is not pinned at 64/RTT, the #464/#532 floor), bounded by
         // the byte budget (the firm RAM bound the count grows UNDER).
         let window = self.credit_window(engine)?;
-        let held = u32::try_from(self.leased.len()).unwrap_or(u32::MAX);
+        let held = self.in_flight();
         let remaining = window.saturating_sub(held);
         // The requested record cap, clamped to the per-consumer remaining credit (the window binds
         // before the engine ever leases an offset this connection cannot deliver).
@@ -3772,38 +3506,13 @@ impl Session {
                         break;
                     }
                 }
-                // The byte cap binds (#275/#489): stop once delivering would exceed the cap, unless this
-                // connection holds nothing in-flight AND this batch has delivered nothing (the floor-of-one).
-                // A cap of 0 is unlimited, so it never binds. Mirrors the per-record byte-budget check, with
-                // the in-flight total taken as the connection's standing in-flight bytes (the budget is
-                // per-connection, so a fetch's own running total is already included once it leases).
-                if byte_cap != 0
-                    && !(self.leased.is_empty() && delivered == 0)
-                    && self.in_flight_bytes() >= byte_cap
-                {
+                // The byte cap binds (#275/#489): stop once in-flight bytes have reached it, as for a Flow.
+                // This batch's own messages are among them (the budget is per-connection).
+                if byte_cap != 0 && self.in_flight_bytes() >= byte_cap {
                     break;
                 }
-                // Member-aware poll (#64): IDENTICAL to the per-record Flow path — one poll = one actor
-                // round-trip, routing by the connection's member for a key_shared group and behaving as a
-                // plain competing poll otherwise. This is THE shared primitive that makes a batch fetch
-                // deliver the same records, in the same order, leased the same way, as N per-record polls.
-                let group = self.subscription.clone();
-                let member = self.member_id;
-                // #765: route by the consumer's BOUND stream, exactly like `handle_flow`. The root
-                // `poll_now_in_member` is used ONLY for the default (empty) stream; a named/tenant
-                // stream drains its OWN id-routed log via `poll_in_stream_member`. Without this a
-                // multi-tenant Sub+Fetch drained the SHARED root default stream (a cross-tenant leak).
-                let stream = self.stream.clone();
-                // #811 C2: route the batch-fetch poll to the bound stream's shard (default → shard 0).
-                let shard = crate::actor::shard_of(&stream, engine.shard_count());
-                match engine.with_on_shard(shard, move |e| {
-                    if stream.is_empty() {
-                        e.poll_now_in_member(&group, member)
-                    } else {
-                        let now = e.now_monotonic();
-                        e.poll_in_stream_member(&stream, &group, member, now)
-                    }
-                })? {
+                // The same poll as for a Flow, so that a batch fetch delivers the same messages.
+                match self.poll_next(engine)? {
                     Ok(Poll::Message(d)) if batchable => {
                         // BATCHED Tier-W (#546), the `handle_flow` twin: STAGE this record into the
                         // current contiguous run; a non-contiguous delivery flushes the run first. The
@@ -3822,6 +3531,7 @@ impl Session {
                             Lease {
                                 generation: d.token.generation,
                                 bytes,
+                                is_overdue: false,
                             },
                         );
                         let staged_generation = d.token.generation;
@@ -3861,6 +3571,7 @@ impl Session {
                             Lease {
                                 generation: d.token.generation,
                                 bytes,
+                                is_overdue: false,
                             },
                         );
                         delivered += 1;
@@ -3973,21 +3684,6 @@ impl Session {
             }
             break;
         }
-        // Drop ownership of any offset now committed, keeping `leased` bounded — identical to `handle_flow`.
-        // #765: the committed cursor is read from the BOUND stream (root when empty, else the id-routed
-        // named/tenant cursor), mirroring the poll above — not the root-only `committed_offset_in`.
-        let group = self.subscription.clone();
-        let stream = self.stream.clone();
-        // #811 C2: route the committed-cursor read to the bound stream's shard (default → shard 0).
-        let shard = crate::actor::shard_of(&stream, engine.shard_count());
-        let committed = engine.with_on_shard(shard, move |e| {
-            if stream.is_empty() {
-                e.committed_offset_in(&group).get()
-            } else {
-                e.committed_offset_in_stream(&stream, &group).get()
-            }
-        })?;
-        self.leased.retain(|&offset, _| offset >= committed);
         // CREDIT AUTO-TUNE keep-up (#552), identical to `handle_flow`: the consumer was window-bound and
         // drained the full grant, so grow the window toward the ceiling. A deadline-cut batch leaves
         // `delivered < credits`, so it correctly does NOT register as keep-up.
@@ -7679,6 +7375,8 @@ mod tests {
     use ironbus_storage::log::{Append, LogConfig};
     use std::sync::Arc;
 
+    mod consumer;
+
     /// #811 C2 ROUTE-COMPLETENESS LINT — the safety net for the future owner-gated K > 1 append-shard flip.
     ///
     /// Proves that EVERY per-NAMED-stream engine verb dispatched in the PRODUCTION (non-test) code of
@@ -7728,6 +7426,9 @@ mod tests {
             "declare_priority_stream",
             // Whole-stream consume + ack + committed-cursor read on the stream's own work-group.
             "ack_in_stream",
+            "settle",
+            "hold",
+            "poll_group",
             "poll_in_stream",
             "poll_in_stream_member",
             "committed_offset_in_stream",
@@ -17454,6 +17155,7 @@ mod tests {
                 Lease {
                     generation: 1,
                     bytes: 4,
+                    is_overdue: false,
                 },
             );
         }
@@ -17506,6 +17208,7 @@ mod tests {
                 Lease {
                     generation: 1,
                     bytes: 4,
+                    is_overdue: false,
                 },
             );
         }
@@ -21027,6 +20730,7 @@ mod tests {
                 Lease {
                     generation: staged_generation,
                     bytes,
+                    is_overdue: false,
                 },
             );
             run.push(d.record, staged_generation);
@@ -21080,7 +20784,7 @@ mod tests {
         // THE HEADLINE: the competitor's generation survived the flush, so its ack is NOT fenced.
         assert_eq!(
             e.engine_mut().ack_in("g", &competitor.token),
-            AckResult::Acked,
+            crate::engine::AckResult::Acked,
             "the competitor's legitimate ack lands — its reclaim was not clobbered"
         );
         // The rest of the run resealed exactly as before: offsets 1 and 2 ack under the shared

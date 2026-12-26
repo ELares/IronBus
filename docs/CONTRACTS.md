@@ -874,6 +874,10 @@ A one-byte status. From the session: `0` = fenced (stale or not owned by this
 connection), `1` = committed / requeued / extended (success), `2` = progress cap
 reached. (Source: `session.rs`; the `frame.rs` doc comment states the same.)
 
+An `Err` means that the broker could not do it, for example because there is no space for
+the copy of a rejected message in the dead letters. The consumer still holds the message
+then.
+
 ### DeadLetterBody (wire body of `DeadLetter`, fixed 9 bytes)
 
 | field    | type | width | notes |
