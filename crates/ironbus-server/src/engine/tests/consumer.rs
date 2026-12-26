@@ -25,6 +25,13 @@ pub(super) fn kinds_with_key_order<F: Filesystem + Clone>() -> impl Iterator<Ite
     kinds().into_iter().filter(is_whole)
 }
 
+/// Damages the first message in the log of this directory, so that it cannot be read any more.
+pub(super) fn damage_first_message<F: Filesystem>(dir: &F) {
+    let segment = dir.open(&segment_file_name(0)).unwrap();
+    let at = SEGMENT_HEADER_LEN + RECORD_HEADER_LEN;
+    segment.write_all_at(&[0xff; 4], at as u64).unwrap();
+}
+
 pub(super) fn with_targets(config: EngineConfig) -> EngineConfig {
     EngineConfig {
         dead_letter_exchange: Some(DeadLetterExchange::new(TARGETS).unwrap()),
@@ -493,10 +500,7 @@ fn a_message_that_is_gone_can_be_rejected() {
                 read.map(|records| records[0].offset)
             };
             if cause == "damage" {
-                let dir = rig.kind.log(&rig.e).filesystem();
-                let segment = dir.open(&segment_file_name(0)).unwrap();
-                let at = SEGMENT_HEADER_LEN + RECORD_HEADER_LEN;
-                segment.write_all_at(&[0xff; 4], at as u64).unwrap();
+                damage_first_message(rig.kind.log(&rig.e).filesystem());
                 assert!(first(&rig).is_err());
             } else {
                 if cause == "compaction" {

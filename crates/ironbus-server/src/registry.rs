@@ -1532,7 +1532,7 @@ pub fn registry_memory_ceiling_bytes() -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
 
@@ -1569,17 +1569,28 @@ mod tests {
     thread_local! {
         static COUNTING_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static ALLOC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static KEPT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// Records one allocation against THIS thread's counter, but only while this thread is armed.
     /// `try_with` is used so an allocation during thread-local teardown (when the TLS is already
     /// destroyed) is silently ignored rather than panicking inside the allocator.
     fn note_alloc() {
-        let armed = COUNTING_ARMED
-            .try_with(std::cell::Cell::get)
-            .unwrap_or(false);
-        if armed {
+        if is_armed() {
             let _ = ALLOC_COUNT.try_with(|c| c.set(c.get().saturating_add(1)));
+        }
+    }
+
+    fn is_armed() -> bool {
+        COUNTING_ARMED
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(false)
+    }
+
+    /// Records that `new` bytes take the place of `old` ones, but only while this thread is armed.
+    fn note_bytes(old: usize, new: usize) {
+        if is_armed() {
+            let _ = KEPT_BYTES.try_with(|c| c.set(c.get().wrapping_sub(old).wrapping_add(new)));
         }
     }
 
@@ -1594,13 +1605,16 @@ mod tests {
     unsafe impl GlobalAlloc for CountingAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             note_alloc();
+            note_bytes(0, layout.size());
             System.alloc(layout)
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            note_bytes(layout.size(), 0);
             System.dealloc(ptr, layout);
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             note_alloc();
+            note_bytes(layout.size(), new_size);
             System.realloc(ptr, layout, new_size)
         }
     }
@@ -1617,6 +1631,15 @@ mod tests {
         f();
         COUNTING_ARMED.with(|c| c.set(false));
         ALLOC_COUNT.with(std::cell::Cell::get)
+    }
+
+    /// What `make` returns, and how many bytes it has allocated for that and not freed again.
+    pub(crate) fn bytes_kept<T>(make: impl FnOnce() -> T) -> (T, usize) {
+        KEPT_BYTES.with(|c| c.set(0));
+        COUNTING_ARMED.with(|c| c.set(true));
+        let result = make();
+        COUNTING_ARMED.with(|c| c.set(false));
+        (result, KEPT_BYTES.with(std::cell::Cell::get))
     }
 
     #[test]

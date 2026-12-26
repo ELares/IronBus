@@ -862,12 +862,12 @@ One-line rationale each:
   unattended, battery-less ARM box: small 8 MiB segments (erase-block-friendly,
   never recycled), tight per-connection credits (8 messages / 256 KiB), few
   connections and groups, and `drop-new` to avoid the extra force-reap writes of
-  `drop-oldest`. Its steady-state RAM sums to ~9 MiB, well under the 64 MiB edge
+  `drop-oldest`. Its steady-state RAM sums to ~10 MiB, well under the 64 MiB edge
   ceiling (the per-term arithmetic is in [RAM_BUDGET.md](RAM_BUDGET.md) and
   [EDGE_CONSTRAINTS.md](EDGE_CONSTRAINTS.md)). The 8 MiB segment is the
   `EDGE_SEGMENT_BYTES` value. It also sets `ram_ceiling_bytes = 64 MiB`, which arms
   the refuse-to-boot RAM guard (#115): its own caps fit (the worst-case
-  bounded-buffer footprint is well under 64 MiB), so it boots, but a blown-up cap
+  bounded-buffer footprint is ~59 MiB), so it boots, but a blown-up cap
   override (e.g. a server-sized `--max-connections`) is provably refused.
 - **`balanced`** is THE default, and is exactly the set of compiled-in
   `DEFAULT_*` constants in `main.rs` (64 MiB segments, 2048-message / 8 MiB

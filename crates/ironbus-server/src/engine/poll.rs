@@ -25,9 +25,8 @@ use ironbus_storage::streamset::StreamId;
 
 /// What there is at an offset, for one consumer.
 enum Seen {
-    /// Nothing that it could get now. The message is confirmed or leased. Or it is for another consumer of a key-shared
-    /// group, or has to wait for an earlier one with the same key.
-    Taken,
+    /// The message is for another consumer of the key-shared group, or has to wait for an earlier one with the same key.
+    Reserved,
     /// Compaction has removed the messages up to this offset.
     Compacted(Offset),
     Damaged(DamagedRange),
@@ -73,8 +72,7 @@ enum Cause {
 impl WorkGroup {
     /// Moves the group past a message that it does not get, or not any more.
     fn pass(&mut self, offset: Offset) {
-        self.cursor.ack(offset);
-        self.leases.forget(offset, u64::MAX);
+        self.backlog.pass(offset);
         if let Some(router) = self.router.as_mut() {
             router.clear_offset(offset);
         }
@@ -83,12 +81,9 @@ impl WorkGroup {
     /// Moves the group past the messages from `from` up to `to`, which nobody can get. Returns where it goes on. That is
     /// before `to` if a consumer has already confirmed one of them, or still holds it.
     fn skip(&mut self, from: Offset, to: Offset, now: u64) -> Offset {
-        for offset in from.get()..to.get() {
-            let offset = Offset::new(offset);
-            if self.cursor.is_acked(offset) || !self.leases.is_claimable(offset, now) {
-                return offset;
-            }
-            self.pass(offset);
+        let to = self.backlog.skip(from, to, now);
+        if let Some(router) = self.router.as_mut() {
+            router.clear_range(from, to);
         }
         to
     }
@@ -96,13 +91,11 @@ impl WorkGroup {
     /// Moves the group to `to`, because the messages before it are done, or have been deleted. What it knows about later
     /// ones stays. Returns how far its position has moved. It never moves back.
     pub(super) fn move_up_to(&mut self, to: Offset) -> u64 {
-        let before = self.cursor.committed().get();
-        self.cursor.commit_up_to(to);
-        self.leases.release_below(to);
+        let moved = self.backlog.move_up_to(to);
         if let Some(router) = self.router.as_mut() {
             router.retain_above(to);
         }
-        self.cursor.committed().get() - before
+        moved
     }
 }
 
@@ -129,7 +122,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         if self.group.pause_active(self.now) {
             return Ok(Found::Nothing);
         }
-        let from = self.group.cursor.committed();
+        let from = self.group.backlog.committed();
         let to = self.source.earliest();
         if from < to {
             self.group.move_up_to(to);
@@ -140,12 +133,22 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         let pattern = filter
             .as_deref()
             .and_then(|text| SubjectPattern::parse(text).ok());
-        let last = self.source.end().get();
-        let end = from.get().saturating_add(u64::from(window)).min(last);
-        // Where a run of messages begins that the group does not want.
+        let last = self.source.end();
+        let end = from.get().saturating_add(u64::from(window));
+        let end = Offset::new(end).min(last);
+        // Where a run of messages begins that the group does not want. It ends before `at`.
         let mut unwanted_from = None;
-        for offset in from.get()..end {
-            let offset = Offset::new(offset);
+        let mut at = from;
+        loop {
+            let offset = self.group.backlog.next_free(at, self.now);
+            if let Some(from) = unwanted_from.filter(|_| offset > at || offset >= end) {
+                let (to, cause) = (at, Cause::Unwanted);
+                return Ok(Found::Gap { from, to, cause });
+            }
+            if offset >= end {
+                break;
+            }
+            at = Offset::new(offset.get() + 1);
             let seen = self.look_at(offset, member, pattern.as_ref());
             if matches!(seen, Ok(Seen::Unwanted)) {
                 self.pass_unwanted(offset);
@@ -161,7 +164,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
                 return Ok(Found::Gap { from, to, cause });
             }
             let found = match seen? {
-                Seen::Taken | Seen::Unwanted => None,
+                Seen::Reserved | Seen::Unwanted => None,
                 // The messages after it wait, too, so that they stay in order.
                 Seen::NotDue => return Ok(Found::Nothing),
                 Seen::Expired(record) => self.expire(offset, record)?,
@@ -175,14 +178,10 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
                 return Ok(found);
             }
         }
-        Ok(match unwanted_from {
-            Some(from) => {
-                let (to, cause) = (Offset::new(end), Cause::Unwanted);
-                Found::Gap { from, to, cause }
-            }
-            None if end < last && self.group.cursor.committed() > from => Found::Passed,
-            None => Found::Nothing,
-        })
+        if end < last && self.group.backlog.committed() > from {
+            return Ok(Found::Passed);
+        }
+        Ok(Found::Nothing)
     }
 
     fn look_at(
@@ -192,9 +191,6 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         pattern: Option<&SubjectPattern<'_>>,
     ) -> Result<Seen, EngineError> {
         let group = &mut *self.group;
-        if group.cursor.is_acked(offset) || !group.leases.is_claimable(offset, self.now) {
-            return Ok(Seen::Taken);
-        }
         let record = match group.read_ahead.take() {
             Some(record) if record.offset == offset => record,
             _ => match self.source.read(offset)? {
@@ -224,7 +220,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
             Some(router)
                 if router.decide(member, &record.key, offset) != RouteDecision::Deliver =>
             {
-                Ok(Seen::Taken)
+                Ok(Seen::Reserved)
             }
             _ => Ok(Seen::Free(record)),
         }
@@ -302,7 +298,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
     }
 
     fn claim(&mut self, offset: Offset) -> Result<Option<(LeaseToken, u32)>, EngineError> {
-        match self.group.leases.claim(offset, self.now) {
+        match self.group.backlog.claim(offset, self.now) {
             Claim::Granted { token, deliveries } => Ok(Some((token, deliveries))),
             Claim::InFlight => Ok(None),
             Claim::Exhausted => Err(EngineError::GenerationExhausted),
@@ -312,8 +308,11 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
     /// Whether the message must wait because the budget for retries is used up (#402). It is not lost: it comes again
     /// after the delay for its next attempt, and this one does not count. A message that nobody has had yet is no retry.
     fn is_put_off(&mut self, offset: Offset) -> bool {
-        let leases = &mut self.group.leases;
-        let Some(attempts) = leases.pending_redelivery_attempt(offset, self.now) else {
+        let backlog = &mut self.group.backlog;
+        let attempts = backlog
+            .leases()
+            .pending_redelivery_attempt(offset, self.now);
+        let Some(attempts) = attempts else {
             return false;
         };
         if !Engine::<F, C>::retry_budget_throttle(self.backpressure, self.now) {
@@ -321,7 +320,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         }
         let backoff = self.delivery.nack_backoff(attempts.saturating_add(1));
         let delay = backoff.max(self.lease_config.visibility_nanos.max(1));
-        leases.defer_redelivery(offset, self.now, delay);
+        backlog.defer_redelivery(offset, self.now, delay);
         true
     }
 }
@@ -541,7 +540,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let (Some(group), Some(source)) = (groups.and_then(|g| g.get_mut(name)), source) else {
             return Ok(Found::Nothing);
         };
-        let before = group.cursor.committed();
+        let before = group.backlog.committed();
         let mut scan = Scan {
             stream: &log.stream,
             source,
@@ -557,7 +556,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             now_unix_millis,
         };
         let found = scan.next(member, self.max_in_flight);
-        let committed = scan.group.cursor.committed();
+        let committed = scan.group.backlog.committed();
         if log.stream.is_default() && committed != before {
             self.sync_consumer_lag(name, committed.get());
         }
@@ -581,7 +580,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(());
         };
         g.pass(offset);
-        let committed = g.cursor.committed().get();
+        let committed = g.backlog.committed().get();
         self.counters.dead_lettered = self.counters.dead_lettered.saturating_add(1);
         self.last_dead_lettered = Some(offset);
         if log.stream.is_default() {
