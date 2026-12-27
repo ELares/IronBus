@@ -154,9 +154,9 @@ impl<T: ProducerTable> Tables<T> {
         self.known += owner.table.producer_count().saturating_sub(before);
         if self.known > self.limit {
             let mut tables: Vec<_> = self.owners.values_mut().collect();
-            tables
-                .iter_mut()
-                .for_each(|owner| owner.table.forget_expired(now));
+            for owner in &mut tables {
+                owner.table.forget_expired(now);
+            }
             let tables = tables.into_iter().map(|owner| &mut owner.table);
             self.known = limit_producers(tables, self.limit);
         }
