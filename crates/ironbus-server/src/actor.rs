@@ -50,7 +50,7 @@
 //! - No lost replies / no deadlock: every command gets exactly one reply; a closed channel is a typed
 //!   [`ActorGone`], never a panic, so neither side hangs forever if the other dies.
 
-use crate::engine::{AsyncCommit, DiskFullPolicy, Engine, EngineError};
+use crate::engine::{AppendOutcome, AsyncCommit, DiskFullPolicy, Engine, EngineError};
 use crate::flusher::{spawn_flusher, FlushJob, SyncDone};
 use crate::liveness::ActorWatchdog;
 use crate::produce_gate::ProduceCapGate;
@@ -2156,16 +2156,39 @@ impl<F: Filesystem, C: Clock + Clone> EngineAccess<F, C> for SharedEngine<F, C> 
     }
 }
 
-/// Borrows an [`OwnedAppend`]'s dedup identity (#33) as an engine [`DedupRequest`], or `None` for a
-/// no-dedup produce. The borrow is valid for the duration of the engine call (the owned bytes outlive
-/// it), so the engine sees the `producer_id` / `epoch` / `msg_id` without copying again.
-fn dedup_request(append: &OwnedAppend) -> Option<crate::engine::DedupRequest<'_>> {
-    append.dedup.as_ref().map(|d| crate::engine::DedupRequest {
-        producer_id: &d.producer_id,
-        epoch: d.epoch,
-        msg_id: &d.msg_id,
-        seq: d.seq,
-    })
+impl OwnedAppend {
+    /// The message for the engine.
+    pub(crate) fn message(&self) -> Append<'_> {
+        Append {
+            timestamp_ms: self.timestamp_ms,
+            flags: ironbus_core::types::RecordFlags::from_bits(self.flags),
+            key: &self.key,
+            headers: &self.headers,
+            payload: &self.payload,
+        }
+    }
+
+    /// Which message of its producer this is, if the producer has said it.
+    pub(crate) fn dedup_request(&self) -> Option<crate::engine::DedupRequest<'_>> {
+        self.dedup.as_ref().map(|d| crate::engine::DedupRequest {
+            producer_id: &d.producer_id,
+            epoch: d.epoch,
+            msg_id: &d.msg_id,
+            seq: d.seq,
+        })
+    }
+}
+
+/// The outcome of a publish that is on the disk already, as far as it has to be.
+impl From<AppendOutcome> for ProduceOutcome {
+    fn from(outcome: AppendOutcome) -> ProduceOutcome {
+        match outcome {
+            AppendOutcome::Appended(offset) => ProduceOutcome::Appended(offset),
+            AppendOutcome::Duplicate(offset) => ProduceOutcome::AppendedDuplicate(offset),
+            AppendOutcome::Fenced { .. } => ProduceOutcome::Fenced,
+            AppendOutcome::OutOfOrder { expected } => ProduceOutcome::OutOfOrder { expected },
+        }
+    }
 }
 
 /// Performs ONE one-message group commit (`append_no_sync_dedup` + `commit_batch`) on `engine`,
@@ -2209,18 +2232,12 @@ fn produce_once<F: Filesystem, C: Clock + Clone>(
             return ProduceOutcome::WalHeadroomShed;
         }
     }
-    let view = Append {
-        timestamp_ms: append.timestamp_ms,
-        flags: ironbus_core::types::RecordFlags::from_bits(append.flags),
-        key: &append.key,
-        headers: &append.headers,
-        payload: &append.payload,
-    };
-    match engine.append_no_sync_dedup_checked(&view, dedup_request(append), append.body_checksums) {
+    let (message, dedup) = (append.message(), append.dedup_request());
+    match engine.append_no_sync_dedup_checked(&message, dedup, append.body_checksums) {
         // A fresh append: the covering fsync decides durability (I2). A fire-and-forget produce is
         // made durable identically but maps to the no-ack outcome (#11), so the direct path matches
         // the real actor's QoS-0 contract.
-        Ok(crate::engine::AppendOutcome::Appended(offset)) => {
+        Ok(AppendOutcome::Appended(offset)) => {
             engine.retry_budget_record_accept();
             match engine.commit_batch() {
                 Ok(()) if append.fire_and_forget => ProduceOutcome::FireAndForgetAppended(offset),
@@ -2230,16 +2247,14 @@ fn produce_once<F: Filesystem, C: Clock + Clone>(
         }
         // A dedup hit: nothing appended, but still commit (a no-op fsync) so a hit on an id recorded
         // earlier in this same one-message batch is durable before the reply (I2 uniformity).
-        Ok(crate::engine::AppendOutcome::Duplicate(offset)) => match engine.commit_batch() {
+        Ok(AppendOutcome::Duplicate(offset)) => match engine.commit_batch() {
             Ok(()) => ProduceOutcome::AppendedDuplicate(offset),
             Err(e) => ProduceOutcome::Fatal(e),
         },
         // A stale-epoch fence: nothing appended, reject (no fsync needed; nothing changed).
-        Ok(crate::engine::AppendOutcome::Fenced { .. }) => ProduceOutcome::Fenced,
+        Ok(AppendOutcome::Fenced { .. }) => ProduceOutcome::Fenced,
         // An out-of-order idempotent sequence (V2-M8): nothing appended, reject (no fsync needed).
-        Ok(crate::engine::AppendOutcome::OutOfOrder { expected }) => {
-            ProduceOutcome::OutOfOrder { expected }
-        }
+        Ok(AppendOutcome::OutOfOrder { expected }) => ProduceOutcome::OutOfOrder { expected },
         Err(e) if e.is_at_capacity() => ProduceOutcome::AtCapacity,
         Err(e) if e.is_fatal() => ProduceOutcome::Fatal(e),
         Err(e) => ProduceOutcome::Failed(e),
@@ -3644,15 +3659,9 @@ fn process_produce<F, C>(
     }
     // Append (write, NO fsync) and park the reply; the covering fsync is issued once for the whole
     // batch by `flush_pending` below.
-    let view = Append {
-        timestamp_ms: append.timestamp_ms,
-        flags: ironbus_core::types::RecordFlags::from_bits(append.flags),
-        key: &append.key,
-        headers: &append.headers,
-        payload: &append.payload,
-    };
-    match engine.append_no_sync_dedup_checked(&view, dedup_request(append), append.body_checksums) {
-        Ok(crate::engine::AppendOutcome::Appended(offset)) => {
+    let (message, dedup) = (append.message(), append.dedup_request());
+    match engine.append_no_sync_dedup_checked(&message, dedup, append.body_checksums) {
+        Ok(AppendOutcome::Appended(offset)) => {
             // An accepted produce feeds the broker-side retry-budget accept count (#69), so the
             // observed retry ratio stays meaningful under load.
             engine.retry_budget_record_accept();
@@ -3680,18 +3689,18 @@ fn process_produce<F, C>(
         // exactly as for a fresh append. (On the pipelined tier a duplicate of a LONG-DURABLE id on a
         // fully-durable log releases immediately with zero fsyncs — the park's dup-of-durable fast
         // path, #1040; a hit on an id recorded in the current unsynced window still parks, I2 uniform.)
-        Ok(crate::engine::AppendOutcome::Duplicate(offset)) => {
+        Ok(AppendOutcome::Duplicate(offset)) => {
             batch.park(engine, PendingOutcome::Duplicate(offset), reply);
         }
         // A stale-epoch fence (#33): nothing was written, so reply immediately; it does not join the
         // durable batch.
-        Ok(crate::engine::AppendOutcome::Fenced { .. }) => {
+        Ok(AppendOutcome::Fenced { .. }) => {
             send_outcome(&reply, ProduceOutcome::Fenced);
         }
         // An out-of-order idempotent sequence (V2-M8): nothing was written (the gap is rejected so a
         // later retry of the skipped seq cannot double-append), so reply immediately; it does not join
         // the durable batch.
-        Ok(crate::engine::AppendOutcome::OutOfOrder { expected }) => {
+        Ok(AppendOutcome::OutOfOrder { expected }) => {
             send_outcome(&reply, ProduceOutcome::OutOfOrder { expected });
         }
         // A shed or a hard error is known WITHOUT the sync (nothing was written), so reply immediately;
@@ -7226,7 +7235,7 @@ mod tests {
             .append_no_sync_dedup_checked(&view, None, None)
             .unwrap()
         {
-            crate::engine::AppendOutcome::Appended(o) => o,
+            AppendOutcome::Appended(o) => o,
             other => panic!("append failed: {other:?}"),
         };
         let (reply_tx, reply_rx) = sync_channel::<ProduceOutcome>(1);

@@ -79,7 +79,8 @@ the broker's `--durability-level`). Pick the shape by your latency/throughput ne
 | Awaited durable | `produce` | `Produce` | one record, simplest; ~one fsync per record |
 | **Pipelined durable** | `pipelined_producer[_with_window]`, `produce_window` | `ProduceWindow` | high single-producer throughput: a window shares one group-commit fsync |
 | Fire-and-forget (QoS 0) | `produce_fire_and_forget` | `ProduceFireAndForget` | max speed, loss acceptable |
-| Idempotent (dedup) | `produce_dedup` | `ProduceDedup` | safe retries: a repeated `MsgID` returns the original offset |
+| Idempotent (dedup) | `produce_dedup` | `ProduceDedup` | safe retries: a message with a number (`seq`) is stored once, also if the broker crashes in between; a repeated `MsgID` returns the original offset, for two minutes and until the broker restarts |
+| The same for a named stream, or by subject | `publish_to_dedup`, `publish_subject_dedup` | `ProduceToDedup`, `ProduceSubjectDedup` | only for messages with a number |
 
 ```rust
 // Rust: awaited durable produce. The offset is durable on return.

@@ -769,30 +769,11 @@ impl AsyncClient {
         };
         let mut body = Vec::new();
         encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-        self.call(FrameType::Pub, &body, |ty, body| match ty {
-            FrameType::PubAck => {
-                let ack = decode_pub_ack(body).map_err(|_| {
-                    ClientError::BadResponse("produce reply was not an eight-byte offset")
-                })?;
-                Ok(ProduceAck {
-                    offset: ack.offset,
-                    duplicate: false,
-                })
-            }
-            FrameType::PubAckDuplicate => {
-                let ack = decode_pub_ack(body).map_err(|_| {
-                    ClientError::BadResponse("dedup-hit reply was not an eight-byte offset")
-                })?;
-                Ok(ProduceAck {
-                    offset: ack.offset,
-                    duplicate: true,
-                })
-            }
-            // A cluster NotLeader redirect: this node is not the leader, so the produce did NOT land
-            // here. Surface the typed `NotLeader` error; the connection stays usable.
-            FrameType::NotLeader => Err(not_leader_error(body)),
-            other => Err(ClientError::Unexpected(other)),
-        })
+        self.call_produce(
+            FrameType::Pub,
+            &body,
+            "produce reply was not an eight-byte offset",
+        )
         .await
     }
 
@@ -1498,6 +1479,19 @@ impl AsyncClient {
         self.publish_to_with_priority(stream, 0, message).await
     }
 
+    /// Does what [`AsyncClient::publish_to`] does, and also says whether the broker had the message already. The async port
+    /// of [`ironbus_client::Client::publish_to_dedup`].
+    ///
+    /// # Errors
+    /// As [`AsyncClient::publish_to`] and [`AsyncClient::produce_dedup`].
+    pub async fn publish_to_dedup(
+        &mut self,
+        stream: &str,
+        message: &PubBody<'_>,
+    ) -> Result<ProduceAck, ClientError> {
+        self.call_publish_to(stream, 0, message).await
+    }
+
     /// PUBLISH `message` to a PRIORITY-MODE stream at priority `priority` (#553): the async port of
     /// [`ironbus_client::Client::publish_to_with_priority`]. The broker routes the record to the lane of
     /// this priority (higher delivered first; over-max saturates to the top lane). `priority = 0` is
@@ -1511,6 +1505,17 @@ impl AsyncClient {
         priority: u8,
         message: &PubBody<'_>,
     ) -> Result<u64, ClientError> {
+        self.call_publish_to(stream, priority, message)
+            .await
+            .map(|ack| ack.offset)
+    }
+
+    async fn call_publish_to(
+        &mut self,
+        stream: &str,
+        priority: u8,
+        message: &PubBody<'_>,
+    ) -> Result<ProduceAck, ClientError> {
         // Force at-least-once server-ack (Level 1) on the carried body: the named-stream path accepts
         // only that level this phase, mirroring the sync `publish_to` exactly. An old caller never set a
         // level bit, so this is a no-op for them and a guard against a mismatched method/wire for everyone.
@@ -1530,7 +1535,7 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.call_offset(
+        self.call_produce(
             FrameType::PubTo,
             &body,
             "publish-to reply was not an offset",
@@ -1949,11 +1954,27 @@ impl AsyncClient {
         body: &[u8],
         malformed: &'static str,
     ) -> Result<u64, ClientError> {
+        self.call_produce(request, body, malformed)
+            .await
+            .map(|ack| ack.offset)
+    }
+
+    /// [`AsyncClient::call`] for a verb that publishes something.
+    async fn call_produce(
+        &mut self,
+        request: FrameType,
+        body: &[u8],
+        malformed: &'static str,
+    ) -> Result<ProduceAck, ClientError> {
         self.call(request, body, |ty, body| match ty {
-            // A duplicate is stored already, at the offset in the reply.
+            // The type of the frame says whether the message was there already.
             FrameType::PubAck | FrameType::PubAckDuplicate => decode_pub_ack(body)
-                .map(|ack| ack.offset)
+                .map(|ack| ProduceAck {
+                    offset: ack.offset,
+                    duplicate: ty == FrameType::PubAckDuplicate,
+                })
                 .map_err(|_| ClientError::BadResponse(malformed)),
+            // This node of a cluster is not the leader, so nothing was stored. The connection stays usable.
             FrameType::NotLeader => Err(not_leader_error(body)),
             other => Err(ClientError::Unexpected(other)),
         })

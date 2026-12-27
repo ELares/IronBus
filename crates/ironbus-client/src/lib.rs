@@ -2099,34 +2099,11 @@ impl Client {
             ..*message
         };
         encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-        self.call(FrameType::Pub, &body, |ty, body| match ty {
-            // A fresh produce: a PubAck whose body is the 8-byte assigned offset.
-            FrameType::PubAck => {
-                let ack = decode_pub_ack(body).map_err(|_| {
-                    ClientError::BadResponse("produce reply was not an eight-byte offset")
-                })?;
-                Ok(ProduceAck {
-                    offset: ack.offset,
-                    duplicate: false,
-                })
-            }
-            // A dedup hit (#33): a PubAckDuplicate whose body is the 8-byte ORIGINAL offset. The
-            // frame type ALONE signals duplicate = true; the frozen PubAck body is untouched.
-            FrameType::PubAckDuplicate => {
-                let ack = decode_pub_ack(body).map_err(|_| {
-                    ClientError::BadResponse("dedup-hit reply was not an eight-byte offset")
-                })?;
-                Ok(ProduceAck {
-                    offset: ack.offset,
-                    duplicate: true,
-                })
-            }
-            // A cluster NotLeader redirect (#735): this node is not the leader, so the produce did NOT
-            // land here. Surface the typed `NotLeader` error (with the leader hint) so the caller can
-            // reconnect/retry to the leader; the connection stays usable. `produce_to_leader` automates it.
-            FrameType::NotLeader => Err(not_leader_error(body)),
-            other => Err(ClientError::Unexpected(other)),
-        })
+        self.call_produce(
+            FrameType::Pub,
+            &body,
+            "produce reply was not an eight-byte offset",
+        )
     }
 
     /// Produces a message at an EXPLICIT per-publish produce ACK LEVEL (#494, #496, part of the
@@ -3516,6 +3493,23 @@ impl Client {
         self.publish_to_with_priority(stream, 0, message)
     }
 
+    /// Does what [`Client::publish_to`] does, and also says whether the broker had the message already. For that, the
+    /// message must have a number of its producer (`seq` in `message.dedup`). The producer counts its messages separately
+    /// for each stream. See [`Client::produce_dedup`] for what the numbers are good for.
+    ///
+    /// A named stream ignores a `msg_id` without a number. A stream with partitions or priority levels ignores
+    /// numbers, too, and so do all named streams of a broker in the shared-WAL mode. They store the message each time.
+    ///
+    /// # Errors
+    /// As [`Client::publish_to`] and [`Client::produce_dedup`].
+    pub fn publish_to_dedup(
+        &mut self,
+        stream: &str,
+        message: &PubBody<'_>,
+    ) -> Result<ProduceAck, ClientError> {
+        self.call_publish_to(stream, 0, message)
+    }
+
     /// PUBLISH `message` to a PRIORITY-MODE stream at priority `priority` (M4-I3, #553): the broker
     /// routes the record to the lane of this priority (higher = delivered first; a priority above the
     /// stream's top level saturates to the top lane), and it is an ordinary FIFO-by-offset record WITHIN
@@ -3531,6 +3525,16 @@ impl Client {
         priority: u8,
         message: &PubBody<'_>,
     ) -> Result<u64, ClientError> {
+        self.call_publish_to(stream, priority, message)
+            .map(|ack| ack.offset)
+    }
+
+    fn call_publish_to(
+        &mut self,
+        stream: &str,
+        priority: u8,
+        message: &PubBody<'_>,
+    ) -> Result<ProduceAck, ClientError> {
         // Force at-least-once server-ack (Level 1) on the carried body: the named-stream path accepts
         // only that level this phase, and an old caller never set a level bit, so this is a no-op for
         // them and a guard against a mismatched method/wire for everyone.
@@ -3550,7 +3554,7 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.call_offset(
+        self.call_produce(
             FrameType::PubTo,
             &body,
             "publish-to reply was not an offset",
@@ -3987,6 +3991,21 @@ impl Client {
         subject: &str,
         message: &PubBody<'_>,
     ) -> Result<u64, ClientError> {
+        self.publish_subject_dedup(subject, message)
+            .map(|ack| ack.offset)
+    }
+
+    /// Does what [`Client::publish_subject`] does, and also says whether the broker had the message already. The numbers are
+    /// those of the producer in the stream that the subject leads to. For everything else see
+    /// [`Client::publish_to_dedup`].
+    ///
+    /// # Errors
+    /// As [`Client::publish_subject`] and [`Client::produce_dedup`].
+    pub fn publish_subject_dedup(
+        &mut self,
+        subject: &str,
+        message: &PubBody<'_>,
+    ) -> Result<ProduceAck, ClientError> {
         // Force at-least-once server-ack (Level 1) on the carried body, exactly like `publish_to`:
         // the subject-addressed path accepts only that level this phase, and an old caller never set
         // a level bit, so this is a no-op for them and a guard against a mismatched method/wire.
@@ -4005,7 +4024,7 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.call_offset(
+        self.call_produce(
             FrameType::PubSubject,
             &body,
             "publish-subject reply was not an offset",
@@ -4437,11 +4456,27 @@ impl Client {
         body: &[u8],
         malformed: &'static str,
     ) -> Result<u64, ClientError> {
+        self.call_produce(request, body, malformed)
+            .map(|ack| ack.offset)
+    }
+
+    /// [`Client::call`] for a verb that publishes something.
+    fn call_produce(
+        &mut self,
+        request: FrameType,
+        body: &[u8],
+        malformed: &'static str,
+    ) -> Result<ProduceAck, ClientError> {
         self.call(request, body, |ty, body| match ty {
-            // A duplicate is stored already, at the offset in the reply.
+            // The type of the frame says whether the message was there already (#33).
             FrameType::PubAck | FrameType::PubAckDuplicate => decode_pub_ack(body)
-                .map(|ack| ack.offset)
+                .map(|ack| ProduceAck {
+                    offset: ack.offset,
+                    duplicate: ty == FrameType::PubAckDuplicate,
+                })
                 .map_err(|_| ClientError::BadResponse(malformed)),
+            // This node of a cluster is not the leader, so nothing was stored (#735). The connection stays
+            // usable. `produce_to_leader` goes on there by itself.
             FrameType::NotLeader => Err(not_leader_error(body)),
             other => Err(ClientError::Unexpected(other)),
         })

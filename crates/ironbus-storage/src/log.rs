@@ -35,7 +35,7 @@ use ironbus_core::producer_mark::{self, ProducerMark};
 use ironbus_core::producer_seq::SeqConfig;
 use ironbus_core::segment::SegmentHeader;
 use ironbus_core::types::{Offset, RecordFlags, Seq};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The id of the first segment in a fresh log.
 const FIRST_SEGMENT_ID: u64 = 0;
@@ -1368,6 +1368,20 @@ pub(crate) fn remove_new_log<F: Filesystem>(parent: &F, dir: &str) -> std::io::R
     Ok(())
 }
 
+/// Lets several logs keep track of their producers ([`Log::track_producers`]), some of them at the same time. The results
+/// come in the order of `logs`.
+pub fn track_producers<F: Filesystem, C: Clock>(
+    logs: Vec<&mut Log<F, C>>,
+    config: SeqConfig,
+    is_active: impl Fn(&[u8]) -> bool + Send + Sync,
+) -> Vec<Result<(), StorageError>> {
+    let logs: Vec<_> = logs.into_iter().map(Mutex::new).collect();
+    par_recover_open(&logs, RECOVERY_OPEN_MAX_WORKERS, |log| {
+        let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+        log.track_producers(config, &is_active)
+    })
+}
+
 /// Runs `open` for every item across a bounded [`std::thread::scope`] worker set, returning one
 /// result per item in the SAME order as `items` (index-aligned to it), regardless of the order the
 /// workers finished. This is the OUTER, cross-subtree half of recovery (#822): each item is an
@@ -2600,8 +2614,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         } else if scan.record_count > 0 {
             file.sync_data()
         } else {
-            // It can have been created right before that. The first commit syncs only the file.
-            self.fs.sync_dir()
+            // It can have been created right before that. The first commit syncs only the file. And once the older
+            // segments are deleted, nothing but its header says where the log goes on.
+            file.sync_all().and_then(|()| self.fs.sync_dir())
         };
         match synced {
             Err(e) if is_no_space(&e) => {
@@ -9777,6 +9792,36 @@ mod tests {
             }
         }
         panic!("too many segments");
+    }
+
+    /// As soon as the older segments are deleted, only the header of the newest one says at which offset the log goes on. If the
+    /// broker was killed right after it had written that, the system may still have to put it on the disk.
+    #[test]
+    fn a_header_written_right_before_a_kill_does_not_vanish() {
+        let is_done = (0..200).any(|changes| {
+            let fs = InMemoryFs::new();
+            let (faulty, control) = crate::fault::FaultFs::new(fs.clone());
+            let mut log = Log::open(faulty, ManualClock::new(), small_config()).unwrap();
+            control.stop_after(control.change_count() + changes);
+            let is_done = (0..10).all(|_| log.append(&rec(b"old")).is_ok() && log.sync().is_ok());
+            drop(log);
+
+            let mut log = Log::open(fs.clone(), ManualClock::new(), small_config()).unwrap();
+            let next = log.next_offset();
+            let bounds = RetentionBounds {
+                max_bytes: 1,
+                max_age_ms: 0,
+                max_messages: 0,
+            };
+            log.reap(bounds, u64::MAX).unwrap();
+            assert_eq!(log.segment_count(), 1);
+            drop(log);
+            fs.simulate_power_loss();
+            let log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+            assert_eq!(log.next_offset(), next, "{changes}");
+            is_done
+        });
+        assert!(is_done);
     }
 
     /// The last deletion before the start may not be durable yet. If the next one overtook it, a power loss could leave

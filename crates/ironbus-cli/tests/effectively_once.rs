@@ -47,7 +47,7 @@
 )]
 
 use ironbus_client::proto::{PubBody, PubDedup};
-use ironbus_client::{Client, ProduceAck};
+use ironbus_client::{Client, ClientConfig, ProduceAck};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -214,23 +214,58 @@ fn run(args: &[&str]) -> (String, String, i32) {
 /// [`PRODUCER`]/[`EPOCH`] plus the per-producer monotonic `seq`, which routes the produce
 /// through the DURABLE sequence high-water instead of the time-bounded `msg_id` window.
 fn publish_seq(client: &mut Client, seq: u64, payload: &[u8]) -> ProduceAck {
+    publish_seq_to(client, "", seq, payload)
+}
+
+/// Does the same for a named stream. `""` is the default stream.
+fn publish_seq_to(client: &mut Client, stream: &str, seq: u64, payload: &[u8]) -> ProduceAck {
     let msg_id = format!("seq-{seq}");
-    client
-        .produce_dedup(&PubBody {
-            flags: 0,
-            timestamp_ms: 0,
-            key: b"",
-            headers: b"",
-            dedup: Some(PubDedup {
-                producer_id: PRODUCER,
-                epoch: EPOCH,
-                msg_id: msg_id.as_bytes(),
-                seq: Some(seq),
-            }),
-            fire_and_forget: false,
-            payload,
-        })
-        .expect("sequenced produce")
+    let message = PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: Some(PubDedup {
+            producer_id: PRODUCER,
+            epoch: EPOCH,
+            msg_id: msg_id.as_bytes(),
+            seq: Some(seq),
+        }),
+        fire_and_forget: false,
+        payload,
+    };
+    let ack = if stream.is_empty() {
+        client.produce_dedup(&message)
+    } else {
+        client.publish_to_dedup(stream, &message)
+    };
+    ack.expect("sequenced produce")
+}
+
+/// Connects a client that can use named streams.
+fn connect(addr: &str) -> Client {
+    let config = ClientConfig {
+        understands_streams: true,
+        ..ClientConfig::default()
+    };
+    Client::connect_with(addr, &config).expect("connect")
+}
+
+/// All messages of a stream. `""` is the default stream.
+fn consume_all(addr: &str, stream: &str) -> Vec<String> {
+    let mut client = connect(addr);
+    client.subscribe_to(stream, "all").expect("subscribe");
+    let mut payloads = Vec::new();
+    loop {
+        let messages = client.fetch(100).expect("fetch").messages;
+        if messages.is_empty() {
+            return payloads;
+        }
+        for message in messages {
+            payloads.push(String::from_utf8(message.payload).expect("a text"));
+            client.ack(message.offset, message.generation).expect("ack");
+        }
+    }
 }
 
 /// Publishes `payload` on the `msg_id` WINDOW path (`seq: None`): the NATS-`Nats-Msg-Id`-class
@@ -553,35 +588,39 @@ fn unclean_kill_plus_offline_gap_still_dedupes_the_seq_highwater() {
 // producer is up to date then.
 //
 // Each message says in the log which producer has sent it, and as which of its messages. So a start finds in the log what was
-// not saved. A producer can repeat what it has no answer for, and go on with its next message.
+// not saved. A producer can repeat what it has no answer for, and go on with its next message. Each stream has a log of its own,
+// and so numbers of its own.
 // =================================================================================================
 #[test]
 fn unclean_kill_costs_no_message_and_stores_none_twice() {
-    for has_saved in [false, true] {
-        // The producer asks again for its third message, or it has got that answer and goes on.
-        for next in [3, 4] {
-            check_kill(has_saved, next);
+    for stream in ["", "orders"] {
+        for has_saved in [false, true] {
+            // The producer asks again for its third message, or it has got that answer and goes on.
+            for next in [3, 4] {
+                check_kill(stream, has_saved, next);
+            }
         }
     }
 }
 
-fn check_kill(has_saved: bool, next: u64) {
-    let case = format!("{has_saved}, {next}");
+fn check_kill(stream: &str, has_saved: bool, next: u64) {
+    let case = format!("{stream:?}, {has_saved}, {next}");
     let scratch = Scratch::new("killed");
     let dir = scratch.join("data");
     let dir = dir.to_str().expect("utf8 data dir");
     let (mut broker, mut addr, _h) = start_broker(dir, &[]);
-    let mut client = Client::connect(&addr).expect("connect the producer");
-    assert_eq!(publish_seq(&mut client, 1, b"rec-1").offset, 0);
+    let mut client = connect(&addr);
+    let first = publish_seq_to(&mut client, stream, 1, b"rec-1");
+    assert_eq!((first.duplicate, first.offset), (false, 0), "{case}");
     if has_saved {
         // What the broker saves now is not up to date later.
         drop(client);
         stop_gracefully(broker);
         (broker, addr, _) = start_broker(dir, &[]);
-        client = Client::connect(&addr).expect("connect the producer");
+        client = connect(&addr);
     }
     for seq in 2..=3 {
-        let ack = publish_seq(&mut client, seq, format!("rec-{seq}").as_bytes());
+        let ack = publish_seq_to(&mut client, stream, seq, format!("rec-{seq}").as_bytes());
         assert_eq!((ack.duplicate, ack.offset), (false, seq - 1), "{case}");
     }
     drop(client);
@@ -589,22 +628,20 @@ fn check_kill(has_saved: bool, next: u64) {
     // KILL -9 (no drain, no shutdown flush).
     drop(broker);
     let (_broker, addr, _h) = start_broker(dir, &[]);
-    let mut client = Client::connect(&addr).expect("reconnect after the unclean kill");
+    let mut client = connect(&addr);
     let mut last = 3;
     for seq in (next..=5).chain(1..=5) {
         let is_repeated = seq <= last;
         last = last.max(seq);
-        let ack = publish_seq(&mut client, seq, format!("rec-{seq}").as_bytes());
+        let ack = publish_seq_to(&mut client, stream, seq, format!("rec-{seq}").as_bytes());
         assert_eq!(
             (ack.duplicate, ack.offset),
             (is_repeated, last - 1),
             "{case}, {seq}"
         );
     }
-    let (out, _e, code) = run(&["sub", "--addr", &addr, "--max", "100", "--ack"]);
-    assert_eq!(code, 0, "consume the whole log");
     let expected = [1, 2, 3, 4, 5].map(|seq| format!("rec-{seq}"));
-    assert_eq!(payloads(&out), expected, "{case}");
+    assert_eq!(consume_all(&addr, stream), expected, "{case}");
 }
 
 // =================================================================================================

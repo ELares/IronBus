@@ -33,7 +33,9 @@ for _, m := range res.Messages {
   8 MiB cap before allocation plus an aggregate fetch-window ceiling).
 - Named streams: `DeclareStream` / `QueryStream` / `ProduceTo` /
   `SubscribeTo`; subjects incl. `*`/`>` wildcard BIND patterns:
-  `BindSubject` / `ProduceSubject` / `SubscribeSubject`. A named-stream or
+  `BindSubject` / `ProduceSubject` / `SubscribeSubject`. `ProduceToDedup` and
+  `ProduceSubjectDedup` do the same for messages with a number, which the
+  broker stores only once. A named-stream or
   subject binding is drained with the per-record Flow verb (tag 10)
   transparently, because a broker of version 0.1.0 answers the batch Fetch verb
   with messages of the default stream.

@@ -56,8 +56,8 @@ use ironbus_storage::layout::{
     PARTITIONED_STREAMS_SUBDIR, PRIORITY_STREAMS_SUBDIR, SHARED_WAL_SUBDIR, STREAMS_SUBDIR,
 };
 use ironbus_storage::log::{
-    Append, AtRestCrypto, Housekeeping, HousekeepingStep, Log, LogConfig, RetentionBounds,
-    SyncTicket, HOUSEKEEPING_PAUSE_NANOS,
+    track_producers, Append, AtRestCrypto, Housekeeping, HousekeepingStep, Log, LogConfig,
+    RetentionBounds, SyncTicket, HOUSEKEEPING_PAUSE_NANOS,
 };
 use ironbus_storage::loss::{LossEvent, LossReport};
 use ironbus_storage::naming::{parse_stream_subdir_name, stream_subdir_name, MAX_STREAM_NAME_LEN};
@@ -69,7 +69,7 @@ use ironbus_storage::segment::{OwnedRecord, RawByteRun, StorageError};
 use ironbus_storage::shared_wal::{SharedWal, SharedWalRecovery, StorageMode};
 use ironbus_storage::streamset::{CommitOutcome, StreamError, StreamId, StreamRecovery, StreamSet};
 use ironbus_storage::txn::{TxnStore, TxnStoreError};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 mod consumer;
@@ -84,7 +84,7 @@ mod waiting;
 pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
 use logs::LogId;
-pub(crate) use numbered::is_reserved_producer;
+pub(crate) use numbered::{is_reserved_producer, producer_of_importer};
 pub(crate) use waiting::Waiter;
 use waiting::Waiting;
 
@@ -263,6 +263,28 @@ pub struct DedupRequest<'a> {
     pub seq: Option<u64>,
 }
 
+impl<'a> DedupRequest<'a> {
+    /// Which message it is, if the producer numbers its messages.
+    fn mark(&self) -> Option<ProducerMark<'a>> {
+        self.seq.map(|seq| ProducerMark {
+            producer_id: self.producer_id,
+            epoch: self.epoch,
+            seq,
+        })
+    }
+}
+
+/// Where a message goes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Destination<'a> {
+    /// The name of the stream. That of the default stream is empty.
+    pub stream: &'a str,
+    /// The subject that the message was published to, if any. Consumers can filter by it.
+    pub subject: &'a [u8],
+    /// Only counts in a stream with priority levels, which delivers messages with a higher one first.
+    pub priority: u8,
+}
+
 /// The outcome of an [`Engine::append_no_sync_dedup`] (#3, #33, V2-M8): a fresh append, a benign dedup
 /// hit, a stale-epoch fence, or an out-of-order-sequence rejection. The actor maps each to its wire
 /// reply.
@@ -292,6 +314,17 @@ pub enum AppendOutcome {
         /// The sequence the broker expected next (`last_accepted + 1`), so the producer can resync.
         expected: u64,
     },
+}
+
+impl AppendOutcome {
+    /// Where the message is, unless it was refused.
+    #[must_use]
+    pub fn offset(self) -> Option<Offset> {
+        match self {
+            AppendOutcome::Appended(offset) | AppendOutcome::Duplicate(offset) => Some(offset),
+            AppendOutcome::Fenced { .. } | AppendOutcome::OutOfOrder { .. } => None,
+        }
+    }
 }
 
 /// Tunables for an [`Engine`].
@@ -5340,9 +5373,25 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else {
             None
         };
-        // This needs the transactions, because the message of one that is not finished can be in the log already.
-        let is_active = |producer_id: &[u8]| numbered::is_active(producer_id, txn.as_ref());
+        // This needs the transactions, because the message of one that is not finished can be in its stream already.
+        let prepared = txn.iter().flat_map(|store| store.table().all_prepared());
+        let prepared: HashSet<Vec<u8>> = prepared.map(|(txn_id, _)| txn_id).collect();
+        let is_active = |producer_id: &[u8]| {
+            numbered::is_active(producer_id, |txn_id| prepared.contains(txn_id))
+        };
         log.track_producers(SeqConfig::default(), is_active)?;
+        let named: (Vec<StreamId>, Vec<_>) = streams
+            .logs_mut()
+            .map(|(id, log)| (id.clone(), log))
+            .unzip();
+        let tracked = track_producers(named.1, SeqConfig::default(), is_active);
+        for (id, tracked) in named.0.iter().zip(tracked) {
+            let tracked = tracked.map_err(EngineError::from);
+            if without_damaged(id, tracked, &mut unavailable)?.is_none() {
+                streams.close(id);
+                named_streams.remove(id);
+            }
+        }
 
         // Build the backpressure controllers (#68, #69) from the config knobs BEFORE the struct
         // literal, since the literal moves the non-Copy `config.delivery` and field expressions are
@@ -6321,7 +6370,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                  confirmed"
             );
         }
-        done(self.log.save_producers().map_err(EngineError::from));
+        let logs = self.streams.logs_mut().map(|(_, log)| log);
+        for log in std::iter::once(&mut self.log).chain(logs) {
+            done(log.save_producers().map_err(EngineError::from));
+        }
         // Flush the resilience counters LAST. A restart after this clean stop resumes the final
         // counts (#98).
         done(self.checkpoint_counters());
@@ -6438,6 +6490,35 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(offset)
     }
 
+    /// Publishes a message to any stream and makes it durable, all in one step.
+    ///
+    /// If the producer says with `dedup` which of its messages it is, the message is only stored if it is not there
+    /// already ([`Engine::append_no_sync_dedup`]). In a named stream that has a log of its own, this counts for messages
+    /// with a number. Other streams ignore `dedup`, and so do all named streams if there is no number.
+    ///
+    /// # Errors
+    /// As [`Engine::produce_in_stream`].
+    pub fn publish(
+        &mut self,
+        to: &Destination<'_>,
+        message: &Append<'_>,
+        dedup: Option<DedupRequest<'_>>,
+    ) -> Result<AppendOutcome, EngineError>
+    where
+        F: Clone,
+    {
+        if !to.stream.is_empty() {
+            let mark = dedup.and_then(|dedup| dedup.mark());
+            return self.publish_to_named(to, message, mark.as_ref());
+        }
+        let outcome = self.append_deduplicated(message, dedup, None, to.subject)?;
+        if outcome.offset().is_some() {
+            // Also for a repeated message, because the first one may not be on the disk yet.
+            self.commit_batch()?;
+        }
+        Ok(outcome)
+    }
+
     // ===================================================================================
     // ID-ROUTED produce / consume / ack (#676, V2-M2-I2b — thread the StreamSet through the
     // Engine). These entry points carry a STREAM ID. The default stream `""` routes to today's
@@ -6497,7 +6578,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     where
         F: Clone,
     {
-        self.produce_in_stream_inner(stream, message, subject, 0)
+        self.publish_without_number(
+            &Destination {
+                stream,
+                subject,
+                priority: 0,
+            },
+            message,
+        )
     }
 
     /// The PRIORITY-carrying named-stream produce entry (M4-I3, #553): identical to
@@ -6520,34 +6608,51 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     where
         F: Clone,
     {
-        self.produce_in_stream_inner(stream, message, b"", priority)
+        self.publish_without_number(
+            &Destination {
+                stream,
+                subject: b"",
+                priority,
+            },
+            message,
+        )
     }
 
-    /// The shared named-stream produce body behind [`Engine::produce_in_stream_with_subject`] (subject,
-    /// priority 0) and [`Engine::produce_in_stream_prioritized`] (no subject, a priority): resolves the
-    /// delayed-delivery seam once, then routes to the stream's backing — a PRIORITY-mode stream by
-    /// `priority` (#553), a KEY-partitioned stream by key hash (#693), the shared WAL, or the stream's
-    /// own single log — so both entry points share one delay/mirror/cap/retention path.
-    ///
-    /// # Errors
-    /// Same as [`Engine::produce_in_stream`].
-    fn produce_in_stream_inner(
+    fn publish_without_number(
         &mut self,
-        stream: &str,
+        to: &Destination<'_>,
         message: &Append<'_>,
-        subject: &[u8],
-        priority: u8,
     ) -> Result<Offset, EngineError>
     where
         F: Clone,
     {
-        // The default stream is today's root log, byte-for-byte: route straight to the existing
-        // single-log produce on `self.log`, persisting the subject (#594). NOTHING about the default
-        // path changes when a stream id is supplied as `""` — an old client (no stream id) and a new
-        // client naming `""` are indistinguishable from the historical broker.
-        if stream.is_empty() {
-            return self.produce_with_subject(message, subject);
-        }
+        let outcome = self.publish(to, message, None)?;
+        // Nothing but its number is a reason to refuse a message without an error.
+        outcome
+            .offset()
+            .ok_or(EngineError::MissingRecord { offset: 0 })
+    }
+
+    /// Publishes a message to a named stream: resolves the delayed-delivery seam once, then routes to the stream's
+    /// backing, which is a stream with priority levels (#553), one with partitions (#693), the shared WAL, or a log
+    /// of its own. A message with a `mark` is only stored if the stream does not have it yet.
+    ///
+    /// # Errors
+    /// Same as [`Engine::produce_in_stream`].
+    fn publish_to_named(
+        &mut self,
+        to: &Destination<'_>,
+        message: &Append<'_>,
+        mark: Option<&ProducerMark<'_>>,
+    ) -> Result<AppendOutcome, EngineError>
+    where
+        F: Clone,
+    {
+        let &Destination {
+            stream,
+            subject,
+            priority,
+        } = to;
         // READ-ONLY MIRROR guard (#623): a client produce to a configured cross-cluster mirror is
         // rejected fail-closed BEFORE any declare/append, so a mirror's only writer stays the geo
         // mirror-apply path (single-writer preserved). The check is a single set lookup, skipped entirely
@@ -6598,6 +6703,21 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         let id = StreamId::named(stream)?;
         self.check_available(stream)?;
+        let mark = mark.filter(|_| self.has_own_log(&id));
+        let marked_headers;
+        let marked;
+        let message = match mark {
+            None => message,
+            Some(mark) => {
+                // This comes before the limit of the tenant, because a repeated message takes no space.
+                if let Some(outcome) = self.recognise_in_stream(&id, mark)? {
+                    return Ok(outcome);
+                }
+                marked_headers = numbered::marked_headers(mark, message, None);
+                marked = numbered::with_mark(message, &marked_headers);
+                &marked
+            }
+        };
         self.reserve_tenant_bytes(&id, message, subject)?;
         // A priority stream is in the map of the partitioned ones, too, so it comes first (#553).
         let (part, offset) = if self.priority_streams.contains(&id) {
@@ -6613,7 +6733,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             (None, self.produce_in_single_stream(&id, message, subject)?)
         };
         self.wake_all(&LogId { stream: id, part });
-        Ok(offset)
+        Ok(AppendOutcome::Appended(offset))
+    }
+
+    /// Whether the messages of the named stream `id` are in a log of its own, and not in several ones or in one with
+    /// those of other streams. This also counts for a stream that does not exist yet.
+    fn has_own_log(&self, id: &StreamId) -> bool {
+        self.shared_wal.is_none() && !self.partitioned.contains_key(id)
     }
 
     /// Publishes to a named stream that has a log of its own and neither partitions nor priority levels.
@@ -7442,8 +7568,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     // separate logs (the real stream + the `txn/` op-log), and a crash anywhere must NEVER
     // double-append on replay. So `txn_commit` does this, in this order:
     //
-    //   A. It stores the buffered payload in the REAL target stream, and makes it durable. In the default
-    //      stream, the record also says that it is the message of this transaction (`append_numbered`).
+    //   A. It stores the buffered payload in the REAL target stream, and makes it durable. The record also
+    //      says that it is the message of this transaction (`store_prepared`).
     //   B. It appends the COMMITTED op-marker to the `txn/` op-log, with the offset of the record, and makes
     //      that durable.
     //
@@ -7470,9 +7596,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     //       committed-but-empty txn. This is consistent with the relaxed-level acked-loss waiver (I2 is
     //       already waived there), but it is a NEW asymmetry: the lifecycle marker is durable while its
     //       record is not. Use `sync` (the default) for the no-committed-empty guarantee.
-    //   (b) A NAMED (non-default) target stream's commit redrive is at-least-once on a crash, because its
-    //       records do not say that they are the message of a transaction. The follow-up commit appends the
-    //       payload once more.
+    //   (b) If the target stream has partitions or priority levels, or if the streams share one log, the commit
+    //       redrive is at-least-once on a crash, because the records there do not say that they are the message
+    //       of a transaction. The follow-up commit appends the payload once more.
     //
     // The INVISIBILITY invariant holds throughout: the payload lives in `txn/` (never the real stream)
     // until step A, and a consumer never reads `txn/`; a rolled-back txn's payload is never written to
@@ -7669,12 +7795,28 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     {
         let half = self.ensure_txn_store()?.prepared_payload(txn_id).cloned();
         let half = half.ok_or(EngineError::Txn(ironbus_core::txn::TxnError::UnknownTxn))?;
-        if !half.stream.is_empty() {
-            return self.produce_in_stream(&half.stream, &numbered::as_message(&half));
-        }
-        let offset = self.append_prepared(&half)?;
-        self.commit_batch()?;
-        Ok(offset)
+        let producer_id = numbered::producer_of_txn(txn_id);
+        let mark = ProducerMark {
+            producer_id: &producer_id,
+            // The id can have been that of an older transaction, too.
+            epoch: half.prepared_at.get(),
+            seq: 0,
+        };
+        let message = numbered::as_message(&half);
+        let outcome = if half.stream.is_empty() {
+            let outcome = self.append_numbered(&message, None, b"", &mark)?;
+            self.commit_batch()?;
+            outcome
+        } else {
+            let to = Destination {
+                stream: &half.stream,
+                ..Destination::default()
+            };
+            self.publish_to_named(&to, &message, Some(&mark))?
+        };
+        // It is never refused: there is only one number, and nobody has a higher epoch.
+        let offset = outcome.offset();
+        offset.ok_or(EngineError::Txn(ironbus_core::txn::TxnError::UnknownTxn))
     }
 
     /// Writes down that a transaction is committed whose message is in its stream: step B of a commit. If that is done
@@ -7684,22 +7826,27 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let offset = store.table().committed_at(txn_id);
         let offset = offset.ok_or(EngineError::Txn(ironbus_core::txn::TxnError::UnknownTxn))?;
         // The store keeps the message until this is durable.
-        if store.prepared_payload(txn_id).is_some() {
+        if let Some(half) = store.prepared_payload(txn_id) {
+            let stream = half.stream.clone();
             store
                 .mark_committed(txn_id, offset.get())
                 .map_err(txn_store_error_to_engine)?;
-            self.forget_txn(txn_id);
+            self.forget_txn(txn_id, &stream);
         }
         Ok(offset)
     }
 
-    /// Drops what the engine only needs to know about a transaction until it is resolved.
-    fn forget_txn(&mut self, txn_id: &[u8]) {
+    /// Drops what the engine only needs to know about a transaction for `stream` until it is resolved.
+    fn forget_txn(&mut self, txn_id: &[u8], stream: &str) {
         if let Some(store) = self.txn.as_mut() {
             store.back_check_mut().forget(txn_id);
         }
         self.txn_back_check.forget_owner(txn_id);
-        if let Some(producers) = self.log.producers_mut() {
+        let log = match StreamId::named(stream) {
+            Ok(id) => self.streams.get_mut(&id),
+            Err(_) => Some(&mut self.log),
+        };
+        if let Some(producers) = log.and_then(Log::producers_mut) {
             producers.forget(&numbered::producer_of_txn(txn_id));
         }
     }
@@ -7725,13 +7872,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             ironbus_core::txn::ResolveDecision::Resolved => {
                 // The FRESH rollback: durably record the rolled-back op-marker. The buffered payload is
                 // dropped by the store; it never reaches the real stream.
+                let half = store.prepared_payload(txn_id);
+                let stream = half.map_or_else(String::new, |half| half.stream.clone());
                 if let Err(e) = store.mark_rolled_back(txn_id) {
                     // Without the marker, a restart brings the half message back. So the rollback has not
                     // happened, and the next one must not be taken for a repetition.
                     store.table_mut().revert_resolved_to_prepared(txn_id, now);
                     return Err(txn_store_error_to_engine(e));
                 }
-                self.forget_txn(txn_id);
+                self.forget_txn(txn_id, &stream);
                 Ok(())
             }
         }
@@ -8388,6 +8537,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// checkpoints. After an error the stream is closed.
     fn open_named_stream(&mut self, id: &StreamId) -> Result<NamedStream, EngineError> {
         self.streams.declare(id).map_err(EngineError::Storage)?;
+        if let Err(e) = self.track_producers(id) {
+            // An open stream that does not know its producers would store their messages twice.
+            self.streams.close(id);
+            return Err(e);
+        }
         self.limit_tenant_segments(id);
         if !self.known_named_streams.contains(id) {
             return Ok(NamedStream::new());
@@ -8556,7 +8710,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.named_streams.remove(id);
         }
         self.dead_letters.close(id);
-        // 4) Close the log (release fd + buffers); the on-disk subtree is untouched, so a reopen recovers.
+        // 4) Close the log (release fd + buffers); the on-disk subtree is untouched, so a reopen recovers. It has all numbers
+        //    of the producers, so if they cannot be saved now, the reopen only takes longer.
+        if let Some(Err(error)) = self.streams.get_mut(id).map(Log::save_producers) {
+            tracing::debug!(stream = id.name(), %error, "the numbers of the producers are not saved");
+        }
         self.streams.close(id);
         Ok(())
     }
@@ -8925,11 +9083,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             None => (to_append, effective_precomputed),
             Some(mark) => {
                 marked_headers = numbered::marked_headers(mark, to_append, effective_precomputed);
-                marked = Append {
-                    flags: to_append.flags.with(RecordFlags::HAS_PRODUCER),
-                    headers: &marked_headers,
-                    ..*to_append
-                };
+                marked = numbered::with_mark(to_append, &marked_headers);
                 (&marked, None)
             }
         };
@@ -9013,20 +9167,26 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         dedup: Option<DedupRequest<'_>>,
         precomputed: Option<BodyChecksums>,
     ) -> Result<AppendOutcome, EngineError> {
+        self.append_deduplicated(message, dedup, precomputed, b"")
+    }
+
+    /// Does what [`Engine::append_no_sync_dedup_checked`] does, also for a message that was published to a subject.
+    fn append_deduplicated(
+        &mut self,
+        message: &Append<'_>,
+        dedup: Option<DedupRequest<'_>>,
+        precomputed: Option<BodyChecksums>,
+        subject: &[u8],
+    ) -> Result<AppendOutcome, EngineError> {
         let Some(req) = dedup else {
             // No dedup requested: identical to the historical no-dedup append.
             return self
-                .append_no_sync_checked(message, precomputed, b"")
+                .append_no_sync_checked(message, precomputed, subject)
                 .map(AppendOutcome::Appended);
         };
         // A number is enough to recognise a message, however long ago it was. So the `msg_id` does not matter then.
-        if let Some(seq) = req.seq {
-            let mark = ProducerMark {
-                producer_id: req.producer_id,
-                epoch: req.epoch,
-                seq,
-            };
-            return self.append_numbered(message, precomputed, &mark);
+        if let Some(mark) = req.mark() {
+            return self.append_numbered(message, precomputed, subject, &mark);
         }
         let now = self.log.now_monotonic();
         match self
@@ -9048,7 +9208,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                     self.counters.dedup_out_of_window =
                         self.counters.dedup_out_of_window.saturating_add(1);
                 }
-                let offset = self.append_no_sync_checked(message, precomputed, b"")?;
+                let offset = self.append_no_sync_checked(message, precomputed, subject)?;
                 // Record the mapping at append time (offset assigned), so a same-batch duplicate is
                 // caught before the covering fsync. The reply is still parked behind that fsync, so a
                 // dedup hit never returns an offset that is not (or will not be) durable.

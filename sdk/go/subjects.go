@@ -36,6 +36,17 @@ func (c *Client) ProduceSubject(ctx context.Context, subject string, m *Message)
 	return c.produceBody(ctx, wire.TagPubSubject, prefix, m, nil, AckLevelServer)
 }
 
+// ProduceSubjectDedup does what ProduceSubject does for a message with a number
+// of its producer. The numbers are those in the stream that the subject leads
+// to. For everything else see ProduceToDedup.
+func (c *Client) ProduceSubjectDedup(ctx context.Context, subject string, m *Message, d Dedup) (ProduceAck, error) {
+	prefix, err := subjectPrefix(subject)
+	if err != nil {
+		return ProduceAck{}, err
+	}
+	return c.produceBody(ctx, wire.TagPubSubject, prefix, m, &d, AckLevelServer)
+}
+
 // SubscribeSubject subscribes BY SUBJECT: a LITERAL subject that resolves
 // single-home through the binding trie to one bound stream, binding this
 // connection's subsequent Fetch/Ack to that stream's work-group. A wildcard

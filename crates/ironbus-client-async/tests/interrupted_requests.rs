@@ -9,7 +9,9 @@
 mod scripted;
 
 use ironbus_client_async::proto::PubBody;
-use ironbus_client_async::{AsyncClient, ClientConfig, ClientError, StreamConsumerConfig, TxnId};
+use ironbus_client_async::{
+    AsyncClient, ClientConfig, ClientError, ProduceAck, StreamConsumerConfig, TxnId,
+};
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{
@@ -96,6 +98,7 @@ const REQUESTS: &[(&str, Request)] = requests! {
     resume_group: |c| c.resume_group("s", "g"),
     stream_info: |c| c.stream_info("s"),
     publish_to: |c| c.publish_to("s", &message(b"m")),
+    publish_to_dedup: |c| c.publish_to_dedup("s", &message(b"m")),
     publish_to_with_priority: |c| c.publish_to_with_priority("s", 1, &message(b"m")),
     subscribe_to: |c| c.subscribe_to("s", "g"),
     subscribe_ephemeral: |c| c.subscribe_ephemeral("s", "g"),
@@ -232,6 +235,28 @@ async fn a_fire_and_forget_publish_does_not_hide_an_interrupted_request() {
     assert!(matches!(flushed, Err(ClientError::Closed)), "{flushed:?}");
     let sent = client.produce_fire_and_forget(&message(b"m")).await;
     assert!(matches!(sent, Err(ClientError::Closed)), "{sent:?}");
+}
+
+/// Whoever wants to know gets told that a message was there already.
+#[tokio::test]
+async fn a_repeated_message_can_be_told_apart() {
+    let mut client = connect(broker(|peer| {
+        let mut answers = [FrameType::PubAck, FrameType::PubAckDuplicate]
+            .into_iter()
+            .cycle();
+        peer.serve(move |_, _| vec![(answers.next().unwrap(), pub_ack(3).1)]);
+    }))
+    .await;
+    for duplicate in [false, true] {
+        let offset = 3;
+        let expected = ProduceAck { offset, duplicate };
+        let ack = client.publish_to_dedup("s", &message(b"m")).await.unwrap();
+        assert_eq!(ack, expected);
+    }
+    for duplicate in [false, true] {
+        let ack = client.produce_dedup(&message(b"m")).await.unwrap();
+        assert_eq!(ack.duplicate, duplicate);
+    }
 }
 
 #[tokio::test]

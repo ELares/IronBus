@@ -9,7 +9,8 @@ mod scripted;
 
 use ironbus_client::proto::{AckLevel, PubBody};
 use ironbus_client::{
-    Client, ClientConfig, ClientError, ConfirmOutcome, StreamConsumerConfig, TxnDecision, TxnId,
+    Client, ClientConfig, ClientError, ConfirmOutcome, ProduceAck, StreamConsumerConfig,
+    TxnDecision, TxnId,
 };
 use ironbus_core::request_reply;
 use ironbus_proto::frame::FrameType;
@@ -145,6 +146,9 @@ const REQUESTS: &[(&str, Request)] = &[
     ("publish_to", |c| {
         c.publish_to("s", &message(b"m")).map(drop)
     }),
+    ("publish_to_dedup", |c| {
+        c.publish_to_dedup("s", &message(b"m")).map(drop)
+    }),
     ("publish_to_with_priority", |c| {
         c.publish_to_with_priority("s", 1, &message(b"m")).map(drop)
     }),
@@ -165,6 +169,9 @@ const REQUESTS: &[(&str, Request)] = &[
     ("bind_subject", |c| c.bind_subject("s", "a.*")),
     ("publish_subject", |c| {
         c.publish_subject("a.b", &message(b"m")).map(drop)
+    }),
+    ("publish_subject_dedup", |c| {
+        c.publish_subject_dedup("a.b", &message(b"m")).map(drop)
     }),
     ("subscribe_subject", |c| c.subscribe_subject("a.b", "g")),
     ("subscribe_subject_filtered", |c| {
@@ -328,6 +335,30 @@ fn a_fire_and_forget_publish_does_not_hide_an_interrupted_request() {
     drop(producer);
     let sent = client.produce_fire_and_forget(&message(b"m"));
     assert!(matches!(sent, Err(ClientError::Closed)), "{sent:?}");
+}
+
+/// Whoever wants to know gets told that a message was there already.
+#[test]
+fn a_repeated_message_can_be_told_apart() {
+    type Publish = fn(&mut Client) -> Result<ProduceAck, ClientError>;
+    let publishes: [Publish; 3] = [
+        |c| c.produce_dedup(&message(b"m")),
+        |c| c.publish_to_dedup("s", &message(b"m")),
+        |c| c.publish_subject_dedup("a.b", &message(b"m")),
+    ];
+    let mut client = connect(broker(|peer| {
+        let mut answers = [FrameType::PubAck, FrameType::PubAckDuplicate]
+            .into_iter()
+            .cycle();
+        peer.serve(move |_, _| vec![(answers.next().unwrap(), pub_ack(3).1)]);
+    }));
+    for publish in publishes {
+        for duplicate in [false, true] {
+            let offset = 3;
+            let expected = ProduceAck { offset, duplicate };
+            assert_eq!(publish(&mut client).unwrap(), expected);
+        }
+    }
 }
 
 #[test]

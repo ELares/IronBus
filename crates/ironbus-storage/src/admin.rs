@@ -46,6 +46,7 @@ use crate::stream_logs::{LogRange, StreamLog};
 use crate::streamset::{StreamId, StreamSet};
 use ironbus_core::clock::Clock;
 use ironbus_core::cursor::AckCursor;
+use ironbus_core::producer_seq::SeqConfig;
 use ironbus_core::types::Offset;
 
 /// A target offset for an offline consumer reset: an explicit offset, the earliest retained record,
@@ -520,7 +521,8 @@ fn no_such_stream(stream: &str) -> StorageError {
 ///
 /// The log goes on where it was: the next record gets the same offset as without this. So the positions of
 /// consumers stay right, whether the broker keeps them or they do so themselves, and offsets are not used twice
-/// (I5). Its dead letters and what was quarantined of it stay as well.
+/// (I5). Its dead letters and what was quarantined of it stay as well. The broker still recognises a numbered message that
+/// it has got before, although the message itself is gone now.
 ///
 /// This works without the encryption key, and also if records are damaged. If the damage is so bad that the broker
 /// would not open the log with [`DamagedSegments::Accept`](crate::log::DamagedSegments::Accept) either, there is
@@ -542,6 +544,12 @@ pub fn purge_log<F: Filesystem + Clone, C: Clock>(
     let mut log = Log::open_to_purge(dir()?, clock)?;
     // The log also counts damaged records, but it can read a compacted log.
     let records = range.map_or_else(|_| log.durable_record_count(), |range| range.records);
+    // If the broker has crashed, the last numbers of the producers are only in the messages.
+    let saved = log.track_producers(SeqConfig::default(), |_| true);
+    if let Err(e) = saved.and_then(|()| log.save_producers()) {
+        // That is no reason to keep the messages: they can be encrypted, and there is no key here.
+        tracing::warn!(error = %e, "the last numbers of the producers are not saved");
+    }
     let segments_removed = log.purge()?.segments_reaped;
     Ok(LogPurgeOutcome {
         records,
@@ -1264,6 +1272,9 @@ mod tests {
     use crate::segment::OwnedRecord;
     use bytes::Bytes;
     use ironbus_core::clock::ManualClock;
+    use ironbus_core::codec::BodyChecksums;
+    use ironbus_core::producer_mark::ProducerMark;
+    use ironbus_core::producer_seq::SeqDecision;
     use ironbus_core::types::RecordFlags;
     use ironbus_core::types::Seq;
 
@@ -1805,6 +1816,47 @@ mod tests {
         assert_eq!((after.earliest_retained, after.durable_head), (5, 5));
         // The root log is untouched (blast-radius isolation).
         assert_eq!(range_of(&fs, "").records, 2);
+    }
+
+    /// After a crash the last numbers of the producers are only in the messages, and these go.
+    #[test]
+    fn a_purge_keeps_the_numbers_of_the_producers() {
+        let fs = log_with(1);
+        create_stream(&fs, ManualClock::new(), cfg(), "orders").unwrap();
+        let orders = StreamLog::Named("orders".to_string());
+        let open = || {
+            let dir = orders.dir(&fs).unwrap().unwrap();
+            let mut log = Log::open(dir, ManualClock::new(), cfg()).unwrap();
+            log.track_producers(SeqConfig::default(), |_| true).unwrap();
+            log
+        };
+        let mark = |seq| ProducerMark {
+            producer_id: b"p",
+            epoch: 1,
+            seq,
+        };
+        let mut log = open();
+        for seq in 0..3 {
+            let checksums = BodyChecksums::compute(b"", b"", b"payload");
+            log.append(&Append {
+                timestamp_ms: 0,
+                flags: RecordFlags::HAS_PRODUCER,
+                key: b"",
+                headers: &mark(seq).behind(b"", checksums),
+                payload: b"payload",
+            })
+            .unwrap();
+        }
+        log.sync().unwrap();
+        drop(log);
+
+        let purged = purge_log(&fs, ManualClock::new(), &orders).unwrap();
+        assert_eq!(purged.records, 3);
+        let mut log = open();
+        let producers = log.producers_mut().unwrap();
+        let offset = Offset::new(2);
+        assert_eq!(producers.check(&mark(2)), SeqDecision::Duplicate { offset });
+        assert_eq!(producers.check(&mark(3)), SeqDecision::Fresh);
     }
 
     #[test]

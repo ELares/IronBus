@@ -70,6 +70,20 @@ func (c *Client) ProduceTo(ctx context.Context, stream string, m *Message) (Prod
 	return c.produceBody(ctx, wire.TagPubTo, prefix, m, nil, AckLevelServer)
 }
 
+// ProduceToDedup does what ProduceTo does for a message with a number (d.Seq)
+// of its producer: the broker stores it only once, also after a restart or a
+// crash, and Duplicate says whether it was there already. The producer counts
+// its messages separately for each stream. A named stream ignores a MsgID
+// without a number. One with partitions or priority levels ignores numbers,
+// too, and so do all named streams of a broker in the shared-WAL mode.
+func (c *Client) ProduceToDedup(ctx context.Context, stream string, m *Message, d Dedup) (ProduceAck, error) {
+	prefix, err := streamPrefix(stream)
+	if err != nil {
+		return ProduceAck{}, err
+	}
+	return c.produceBody(ctx, wire.TagPubTo, prefix, m, &d, AckLevelServer)
+}
+
 // SubscribeTo joins a NAMED stream's own work-group: the connection's
 // subsequent Fetch/Ack are bound to that stream (the same group name in two
 // streams is two unrelated cursors). The stream must already exist. A

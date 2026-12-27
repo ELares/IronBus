@@ -517,6 +517,10 @@ finished segments behind the last save have at least four times its size, and be
 last save does not cover. A start takes the last save, and then the numbers of the messages from `covered` on. If
 nobody numbers messages, there are no such files.
 
+Each stream has numbers of its own, so these files are next to the segments that they are about: in the data directory
+for the default stream, and in `streams/<hex(stream)>/` for a named one. The broker also saves the numbers of a named
+stream when it closes the stream because too many others are open.
+
 This is NOT the two-slot checkpoint above, because a save can be longer than a slot. Save number `n` goes into the
 file `producers-<n % 2>.ckpt`, so that an interrupted one leaves the save before it alone. The first one goes into both.
 
@@ -926,15 +930,20 @@ is next. The first message of a producer, and of a higher `epoch`, can have any 
 - The broker finds the numbers again after a restart and after a crash, because each message has its own with it in
   the log ([Producer mark](#producer-mark-on-disk-behind-the-headers-conditional)). A producer that has got no answer
   sends the same messages with the same numbers again, in the same order, and then each of them is in the log once.
-- It knows at most 4,096 producers. If there are more, it forgets the one that has been silent for the longest time,
-  and takes any number from it.
+- Each stream has numbers of its own. A producer that publishes to several streams counts separately for each of them.
+- The broker knows at most 4,096 producers for each stream. If there are more, it forgets the one that has been silent
+  for the longest time, and takes any number from it.
 - If the log has lost the last messages of a producer (after a power loss with a relaxed durability level, or if they
   were damaged and given up), the broker expects their numbers again. A producer that does not have these messages
   any more goes on with a higher epoch.
 - Nobody is told if a numbered fire-and-forget message is dropped, and then all later ones are after a gap. So do not
   combine the two.
-- So far this is for the default stream. The other streams ignore the whole block, `msg_id` included. This is also
-  true for the default stream of a tenant.
+- This is for the default stream and for named streams (`PubTo`, `PubSubject`). Streams with partitions or priority levels
+  ignore the numbers so far, and so do all named streams with `--storage-mode shared-wal`.
+- If a tenant may publish to a stream of another tenant, its producers count as others than the ones of the owner, also if
+  they have the same `producer_id`.
+- A `msg_id` without a number only counts in the default stream of a broker, not in named streams, and not in the default
+  stream of a tenant.
 - A `producer_id` that begins with a zero byte and `ironbus-` is refused. Only the broker itself uses such ids, for
   example for transactions.
 
