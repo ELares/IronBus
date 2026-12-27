@@ -1108,18 +1108,18 @@ The `txn_id` is the broker's IDEMPOTENCY KEY (it anchors the lifecycle, the numb
 the message, and the commit/rollback resolution). The client offers two ways to
 choose it (`crates/ironbus-client/src/lib.rs`):
 
-- **Auto-minted** (`Client::prepare`): `<local_addr>#<seq>` — the connection's local
-  socket address plus a monotonic per-connection counter. Unique WITHIN a connection
-  and across concurrently-open connections (distinct local addresses), but NOT durable
-  across a reconnect: an EPHEMERAL local port REUSED by a later connection whose
-  counter has reset to 0 can re-mint an id a still-prepared txn already holds. Because
-  the id is the idempotency key, this surfaces as a broker ERROR (a spent /
-  still-prepared id is refused) — NEVER a silent merge of two distinct half messages.
+- **Auto-minted** (`Client::prepare`): `TxnId::random()`, 128 random bits. No other
+  client comes up with the same id. But a producer that crashes before it has written
+  the id down cannot end the transaction any more, only the back-check can (section 9.4).
 - **Caller-supplied** (`Client::prepare_with_id`): a stable id you control (a UUID, a
   snowflake, a content hash). This is the DURABLE choice for a transaction that must
   survive a reconnect, or that derives its identity from the producer's own local
-  transaction — it makes the cross-connection idempotency explicit instead of relying
-  on the per-connection mint.
+  transaction.
+
+The broker takes a second prepare with the id of an open transaction for a repetition
+(the first answer got lost), but only if stream, key, headers and payload are the same
+(the time can differ). Otherwise it refuses it with `ERR_TXN`, because the second message
+would be lost, and its commit would deliver the first one.
 
 For transactions that span a reconnect, prefer `prepare_with_id` with a stable id.
 

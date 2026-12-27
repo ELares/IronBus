@@ -58,8 +58,10 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# The second checksum of a message of 64 KiB or more takes most of the time that the broker spends on publishing it. This
-# makes that faster, and the binary does not get larger.
+# The checksums go over every byte of a message, so they take a large part of the time for long ones. This makes them
+# faster, and the binary does not get larger.
+[profile.release.package.crc32c]
+opt-level = 3
 [profile.release.package.xxhash-rust]
 opt-level = 3
 

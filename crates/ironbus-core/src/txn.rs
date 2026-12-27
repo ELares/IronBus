@@ -180,6 +180,9 @@ pub enum TxnError {
         /// The terminal outcome the spent id resolved to.
         outcome: TxnOutcome,
     },
+    /// A prepare named the id of a transaction that is still open and has ANOTHER message. If this was taken for a
+    /// repetition, the new message would be lost, and its commit would deliver the other one.
+    TxnIdInUse,
     /// A prepare would exceed [`TxnConfig::max_prepared`] concurrently-prepared transactions. A live
     /// half message is NEVER evicted to make room (it holds an undelivered durable payload), so the
     /// new prepare is refused instead. The producer retries after some in-flight txns resolve.
@@ -220,6 +223,12 @@ impl core::fmt::Display for TxnError {
                 write!(
                     f,
                     "transaction id already spent (resolved {outcome:?}), cannot re-prepare"
+                )
+            }
+            TxnError::TxnIdInUse => {
+                write!(
+                    f,
+                    "transaction id is in use for another message that is still open"
                 )
             }
             TxnError::TooManyPrepared { cap } => {

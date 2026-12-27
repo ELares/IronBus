@@ -7519,11 +7519,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// PREPAREs a transactional half message (#640): durably buffers `message` for `txn_id` targeting
     /// the real `stream`, INVISIBLE to consumers, and acks. The half message survives a restart as
     /// `Prepared` until a [`Engine::txn_commit`] or [`Engine::txn_rollback`] resolves it. Idempotent: a
-    /// re-prepare of a still-prepared id is a benign no-op (the half message is already durable).
+    /// re-prepare of a still-prepared id with the same message is a benign no-op (the half message is
+    /// already durable).
     ///
     /// # Errors
-    /// [`EngineError::Txn`] for an unknown/spent id, too-many-prepared, or an over-long txn id; a
-    /// storage error from creating/opening the `txn/` store or the durable half-record append.
+    /// [`EngineError::Txn`] for a spent id, one that is in use for another message, too-many-prepared, or
+    /// an over-long txn id; a storage error from creating/opening the `txn/` store or the durable
+    /// half-record append.
     pub fn txn_prepare(
         &mut self,
         txn_id: &[u8],
@@ -7561,6 +7563,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .map_err(EngineError::Txn)?
         {
             ironbus_core::txn::PrepareDecision::AlreadyPrepared => {
+                let open = store.prepared_payload(txn_id);
+                if !open.is_some_and(|half| half.is_same(stream, message)) {
+                    return Err(EngineError::Txn(ironbus_core::txn::TxnError::TxnIdInUse));
+                }
                 // A benign duplicate: the half message (and its back-check enrollment) is already
                 // tracked. Refresh the owning listener group in case a re-prepare arrived on a new
                 // connection that registered a different group (the owner follows the latest prepare).
@@ -29670,6 +29676,74 @@ mod tests {
             drain_visible(&mut e),
             vec![b"n0".to_vec(), b"n1".to_vec(), b"txn".to_vec()]
         );
+    }
+
+    #[test]
+    fn an_id_in_use_is_refused_for_another_message() {
+        let message = Append {
+            timestamp_ms: 7,
+            flags: RecordFlags::EMPTY,
+            key: b"key",
+            headers: b"headers",
+            payload: b"payload",
+        };
+        let others = [
+            ("events", message),
+            (
+                "",
+                Append {
+                    flags: RecordFlags::COMPRESSED,
+                    ..message
+                },
+            ),
+            (
+                "",
+                Append {
+                    key: b"",
+                    ..message
+                },
+            ),
+            (
+                "",
+                Append {
+                    headers: b"header",
+                    ..message
+                },
+            ),
+            (
+                "",
+                Append {
+                    payload: b"payloads",
+                    ..message
+                },
+            ),
+        ];
+        let fs = InMemoryFs::new();
+        let clock = ManualClock::new();
+        for is_restarted in [false, true] {
+            let mut e = Engine::open(fs.clone(), clock.clone(), config(10, 5)).unwrap();
+            if !is_restarted {
+                e.txn_prepare(b"tx1", "", &message, b"").unwrap();
+            }
+            for (stream, other) in &others {
+                let refused = e.txn_prepare(b"tx1", stream, other, b"").unwrap_err();
+                let is_right = matches!(
+                    refused,
+                    EngineError::Txn(ironbus_core::txn::TxnError::TxnIdInUse)
+                );
+                assert!(is_right, "{other:?} got {refused}");
+            }
+            // The producer sends its message once more, because it has not got an answer.
+            let again = Append {
+                timestamp_ms: 8,
+                ..message
+            };
+            e.txn_prepare(b"tx1", "", &again, b"").unwrap();
+            assert_eq!(e.txn_prepared_count(), 1);
+        }
+        let mut e = Engine::open(fs, clock, config(10, 5)).unwrap();
+        e.txn_commit(b"tx1").unwrap();
+        assert_eq!(drain_visible(&mut e), [b"payload"]);
     }
 
     #[test]

@@ -2123,6 +2123,22 @@ mod without_producer {
         }
     }
 
+    /// Producers can send any headers, also some that end like a mark.
+    #[test]
+    fn a_frame_without_the_flag_stays_as_it_is() {
+        let headers = MARK.behind(b"hd", BodyChecksums::compute(b"", b"hd", b"hello"));
+        let record = RecordView {
+            seq: Seq::new(77),
+            timestamp_ms: 1234,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: &headers,
+            payload: b"hello",
+        };
+        let frame = encoded(&record, Name::Subject, b"");
+        assert_eq!(for_clients(&frame).as_ref(), Ok(&frame));
+    }
+
     #[test]
     fn a_frame_that_is_not_whole_is_refused() {
         let frame = marked_frame(b"hello");
