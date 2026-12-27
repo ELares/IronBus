@@ -44,6 +44,7 @@ use ironbus_core::subject::{Subject, SubjectError, SubjectPattern};
 use ironbus_core::sublist::{Sublist, SublistBuilder, SublistError, SublistSnapshot};
 use ironbus_core::ttl::{Deadline, Ttl};
 use ironbus_core::types::{Offset, RecordFlags};
+use ironbus_proto::message::MAX_BATCH_LEN;
 use ironbus_storage::checkpoint::{
     record_checkpoint_damage, AttemptsCheckpoint, BindingsCheckpoint, Checkpoint,
     CheckpointArtifact, CountersCheckpoint, ProducerSeqCheckpoint, RecoveredCheckpoint,
@@ -3395,6 +3396,13 @@ struct Window {
     max_bytes: Option<usize>,
 }
 
+impl Window {
+    /// The byte limit for the part of the answer that goes out as one batch. That must also fit into a frame.
+    fn max_batch_bytes(self) -> usize {
+        self.max_bytes.unwrap_or(usize::MAX).min(MAX_BATCH_LEN)
+    }
+}
+
 /// Reads a window with `read`. Damaged messages at its start are stepped over and returned with the batch
 /// behind them, or with `empty` if there is none. Damage further on ends the batch, so the next fetch starts
 /// with it.
@@ -3443,7 +3451,8 @@ fn read_raw_batch<F: Filesystem, C: Clock>(
     log: &Log<F, C>,
     window: Window,
 ) -> Result<StreamRawBatch, StorageError> {
-    let (raw, rest) = log.read_range_raw(window.start, window.max_records, window.max_bytes)?;
+    let max_bytes = Some(window.max_batch_bytes());
+    let (raw, rest) = log.read_range_raw(window.start, window.max_records, max_bytes)?;
     let tail = read_tail(log, window, raw.record_count, rest)?;
     Ok(StreamRawBatch {
         gap: None,
@@ -3462,9 +3471,9 @@ fn read_fd_batch<F: Filesystem, C: Clock>(
 where
     F::File: 'static,
 {
-    let (run, rest) =
-        log.read_range_fd_range(window.start, window.max_records, window.max_bytes)?;
-    let Some(run) = run.filter(|run| splice_meets_min(run.len(), min_splice_bytes)) else {
+    let max_bytes = Some(window.max_batch_bytes());
+    let (run, rest) = log.read_range_fd_range(window.start, window.max_records, max_bytes)?;
+    let Some(run) = run.filter(|run| can_be_spliced(run.len(), min_splice_bytes)) else {
         return read_raw_batch(log, window).map(StreamFdBatch::Copy);
     };
     let tail = read_tail(log, window, run.record_count(), rest)?;
@@ -3501,9 +3510,10 @@ fn read_tail<F: Filesystem, C: Clock>(
 /// The ONE splice-vs-copy SIZE gate (#1198) every `sendfile(2)` decision consults, so that the policy cannot
 /// drift between tiers: whether a run of `len` on-disk bytes is at or above the threshold
 /// ([`EngineConfig::min_splice_bytes`]). A smaller run takes the copy path, which sends the same bytes.
+/// So does a single record that is too large for a batch, because it goes out in a frame of its own there.
 #[cfg(target_os = "linux")]
-fn splice_meets_min(len: usize, min_splice_bytes: u64) -> bool {
-    u64::try_from(len).unwrap_or(u64::MAX) >= min_splice_bytes
+fn can_be_spliced(len: usize, min_splice_bytes: u64) -> bool {
+    len <= MAX_BATCH_LEN && u64::try_from(len).unwrap_or(u64::MAX) >= min_splice_bytes
 }
 
 /// Per-work-group consumer state over the shared log: an independent committed cursor and
@@ -11321,10 +11331,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         first: Offset,
         count: usize,
     ) -> Result<RawByteRun, EngineError> {
-        // `max_bytes: None` — the run was already bounded to `count` records within this consumer's
-        // byte budget during the claim drain, so `count` is the hard bound; the raw read never exceeds
-        // it (`want == count`), and any remainder past a single sealed segment ships per-record.
-        let (raw, _tail_from) = self.log.read_range_raw(first, count, None)?;
+        // The run was already bounded to `count` records within this consumer's byte budget during the
+        // claim drain, so `count` is the hard bound, but one batch cannot have more than fits into a frame.
+        // Any remainder past that or past a single sealed segment ships per-record.
+        let (raw, _tail_from) = self.log.read_range_raw(first, count, Some(MAX_BATCH_LEN))?;
         Ok(raw)
     }
 
@@ -11347,7 +11357,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// [`ironbus_storage::log::Log::read_range_fd_range`] already applies (byte-for-byte the
     /// `read_range_raw` the copy path falls back to). A spliceable run BELOW
     /// [`EngineConfig::min_splice_bytes`] is likewise served as `Copy` (#1198, the shared
-    /// `splice_meets_min` gate): too small for the splice's fixed per-run costs, identical on
+    /// `can_be_spliced` gate): too small for the splice's fixed per-run costs, identical on
     /// the wire. On the fd path the returned [`StreamFdBatch::Fd`]
     /// holds the segment reader ALIVE (via its `Box<dyn SpliceSource>` holder) so a concurrent compaction
     /// retire cannot close the fd mid-splice.
@@ -11366,13 +11376,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         <F as Filesystem>::File: 'static,
     {
         // Try the zero-copy fd path first. `read_range_fd_range` fail-closes (returns `None`) for every
-        // case the copy path must handle, so a `Some` here is a genuine spliceable sealed run. `max_bytes:
-        // None` mirrors `work_batch_raw_in` — the run is already bounded to `count` records.
-        let (fd_run, _tail_from) = self.log.read_range_fd_range(first, count, None)?;
+        // case the copy path must handle, so a `Some` here is a genuine spliceable sealed run. The byte
+        // limit is the one of `work_batch_raw_in`.
+        let (fd_run, _tail_from) =
+            self.log
+                .read_range_fd_range(first, count, Some(MAX_BATCH_LEN))?;
         if let Some(fd_run) = fd_run {
             // The min-splice size gate (#1198): a run below the threshold falls through to the
             // byte-identical copy fallback below — the splice's fixed per-run costs only pay above it.
-            if splice_meets_min(fd_run.len(), self.min_splice_bytes) {
+            if can_be_spliced(fd_run.len(), self.min_splice_bytes) {
                 let file_offset = fd_run.file_offset();
                 let len = fd_run.len();
                 let first_offset = fd_run.first_offset();
@@ -11392,8 +11404,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 });
             }
         }
-        // Copy fallback: byte-for-byte `work_batch_raw_in` (the same single-segment `read_range_raw`).
-        let (raw, _tail_from) = self.log.read_range_raw(first, count, None)?;
+        // Copy fallback: byte-for-byte `work_batch_raw_in`.
+        let raw = self.work_batch_raw_in(first, count)?;
         let next_offset = raw.next_offset;
         Ok(StreamFdBatch::Copy(StreamRawBatch {
             raw,
@@ -12399,7 +12411,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// (offloaded) slot, a no-fd backend (memory / `O_DIRECT`), or a not-yet-indexed active tail — reusing
     /// the exact fail-closed reroutes [`ironbus_storage::log::Log::read_range_fd_range`] already applies.
     /// A spliceable run BELOW [`EngineConfig::min_splice_bytes`] is likewise served through the copy path
-    /// (#1198, the shared `splice_meets_min` gate): too small for the splice's fixed per-run
+    /// (#1198, the shared `can_be_spliced` gate): too small for the splice's fixed per-run
     /// costs, identical on the wire. On
     /// the fd path the returned [`StreamFdBatch::Fd`] holds the segment reader ALIVE (via its
     /// `Box<dyn SpliceSource>` holder) so a concurrent compaction retire cannot close the fd mid-splice.

@@ -175,8 +175,8 @@ A record is intact only when: `magic` matches, `version` == 1, `header_crc` pass
 the trailing `total_len` equals the computed total, `body_crc` passes, (if present) the
 `subject_crc` matches, and (if present) the `xxh3-64` matches.
 
-- `DEFAULT_MAX_RECORD_BYTES` = 16 MiB (`16 * 1024 * 1024`), the default hard cap on a
-  single record's total size.
+- `DEFAULT_MAX_RECORD_BYTES` = 16 MiB (`16 * 1024 * 1024`) is the size of the largest record in
+  the test corpus. It is not a limit: that is what fits into a frame (see "Frame envelope").
 - `MAX_RECORD_BYTES_CEILING` = 1 GiB (`1024 * 1024 * 1024`), bounded by the u32 length
   fields; `decode`/`encode` reject a total over this as `TooLarge`.
 - `XXH3_PAYLOAD_THRESHOLD` = 64 KiB.
@@ -651,6 +651,17 @@ envelope is forward-compatible: an unknown type tag still frames at the envelope
 (the length lets a reader skip it). `MAX_FRAME_LEN` = `16 * 1024 * 1024 + 64 * 1024`
 (16 MiB + 64 KiB); a length prefix over the effective cap is rejected before any
 allocation, and a zero length is `EmptyFrame`.
+
+This limits what can be sent (`message.rs`):
+
+- The key, the headers and the payload of a message have at most `MAX_MESSAGE_LEN` = 16,842,722
+  bytes together, so that the message fits into a `Deliver` frame. That frame has 16 bytes more
+  besides the message than a `Pub` frame. So the broker refuses a message that fits into its `Pub`
+  frame, but not into a `Deliver` frame, with an `Err`. An older version may have stored one. It is
+  not delivered: a consumer group does not get it, and a streaming consumer that asks for messages
+  from there on gets an `Err` that names it.
+- A `DeliverBatch` has at most `MAX_BATCH_LEN` = 16,842,728 bytes of records. If there is more to
+  send, it comes in frames after the batch.
 
 ### FrameType tags (frozen wire bytes)
 

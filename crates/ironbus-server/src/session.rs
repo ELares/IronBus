@@ -56,8 +56,8 @@ use ironbus_proto::message::{
     encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
     parse_connect_auth, produce_confirm_status, pub_ack_level, AckLevel, AckOp, ConsumeTier,
     CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, GapMarkerBody, InfoBody,
-    NotLeaderBody, ProduceConfirmBody, PubAckBody, StreamInfoResponseBody, TruncatedBody,
-    TxnResolveBody, DEAD_LETTER_MAX_DELIVER, PUB_WIRE_ONLY_FLAGS,
+    NotLeaderBody, ProduceConfirmBody, PubAckBody, PubBody, StreamInfoResponseBody, TruncatedBody,
+    TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_BATCH_LEN, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
 };
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
@@ -323,8 +323,17 @@ enum Drained {
 struct Streamed {
     /// So many messages.
     delivered: u32,
-    /// The answer ends before the message with this offset, because the broker cannot decompress it for this client.
-    unreadable: Option<u64>,
+    /// The answer ends before the message with this offset, because it cannot be sent to this client.
+    unsent: Option<(u64, NotSent)>,
+}
+
+/// Why a message cannot be sent to a client.
+#[derive(Clone, Copy)]
+enum NotSent {
+    /// It is compressed, the client cannot read that, and the broker cannot decompress it.
+    Compressed,
+    /// It has more than [`MAX_MESSAGE_LEN`] bytes. Such messages are not accepted any more, but a stream can have old ones.
+    TooLarge,
 }
 
 impl Streamed {
@@ -336,12 +345,17 @@ impl Streamed {
 
     /// Ends the answer, which begins at `began` in `out`.
     fn finish(self, began: usize, out: &mut Vec<u8>) {
-        match self.unreadable {
+        match self.unsent {
             // There is nothing else in the answer. Without an error, the client would take this for the end of the stream.
-            Some(offset) if out.len() == began => reply_err(
-                out,
-                &format!("message {offset} is compressed, and the broker cannot decompress it for this client"),
-            ),
+            Some((offset, why)) if out.len() == began => {
+                let why = match why {
+                    NotSent::Compressed => {
+                        "is compressed, and the broker cannot decompress it for this client"
+                    }
+                    NotSent::TooLarge => "is too large to be delivered",
+                };
+                reply_err(out, &format!("message {offset} {why}"));
+            }
             _ => reply(out, FrameType::FlowEnd, &self.delivered.to_le_bytes()),
         }
     }
@@ -2148,13 +2162,10 @@ impl Session {
                 return Ok(());
             }
         }
-        // Produce-time COMPRESSED-descriptor SHAPE validation (#438), shared with the three other
-        // produce verbs (see `compressed_descriptor_rejection`). Bit 0 of the PUB flags is a REAL
-        // stored record flag the wire legally carries (`PUB_WIRE_ONLY_FLAGS` masks only the wire-only
-        // high bits, never bit 0): a producer may publish a pre-compressed stored object and the
-        // engine's write seam passes it through untouched (#437, never double-wrapped), so without
-        // this gate a producer could durably ack a record no reader can decode.
-        if let Some(reason) = compressed_descriptor_rejection(msg.flags, msg.payload) {
+        // A message that no consumer could get is not stored (#438). The producer may have compressed it: bit 0
+        // of the PUB flags is a REAL stored record flag that the wire legally carries (`PUB_WIRE_ONLY_FLAGS`
+        // masks only the wire-only high bits), and the engine passes such a payload through untouched (#437).
+        if let Some(reason) = reason_to_refuse(&msg) {
             // A failure is a typed, connection-preserving rejection exactly like the wire-boundary
             // rejections above; for a fire-and-forget produce it is a silent drop with NO frame (the
             // QoS-0 no-frame contract, #11) and no counter, matching the dedup-id-cap precedent.
@@ -2760,26 +2771,25 @@ impl Session {
     }
 
     /// Sends one message in a `Deliver` frame of its own. A client that cannot read compressed messages gets them
-    /// decompressed (#1066). Returns `false`, and sends nothing, if the broker cannot do that.
-    fn send_message(&self, message: &DeliverBody<'_>, out: &mut Vec<u8>) -> bool {
+    /// decompressed (#1066). If the message cannot be sent, `out` stays as it was.
+    fn send_message(&self, message: &DeliverBody<'_>, out: &mut Vec<u8>) -> Result<(), NotSent> {
         let Some((flags, payload)) = Self::deliver_encoding_for(
             self.compressed_delivery_enabled,
             message.flags,
             message.payload,
         ) else {
-            return false;
+            return Err(NotSent::Compressed);
         };
         let message = DeliverBody {
             flags,
             payload: &payload,
             ..*message
         };
-        // The key and the headers of a published message always fit. If not, `out` is as it was.
-        encode_deliver_frame(&message, out).is_ok()
+        encode_deliver_frame(&message, out).map_err(|_| NotSent::TooLarge)
     }
 
-    /// Sends the messages of a streaming answer, each in a frame of its own. The answer ends before a message that the
-    /// broker cannot decompress for this client.
+    /// Sends the messages of a streaming answer, each in a frame of its own. The answer ends before a message that cannot
+    /// be sent to this client.
     fn send_streamed<'m>(
         &self,
         messages: impl IntoIterator<Item = DeliverBody<'m>>,
@@ -2787,8 +2797,8 @@ impl Session {
     ) -> Streamed {
         let mut streamed = Streamed::default();
         for message in messages {
-            if !self.send_message(&message, out) {
-                streamed.unreadable = Some(message.offset);
+            if let Err(why) = self.send_message(&message, out) {
+                streamed.unsent = Some((message.offset, why));
                 break;
             }
             streamed.delivered = streamed.delivered.saturating_add(1);
@@ -2890,8 +2900,8 @@ impl Session {
         let mut delivered = 0u32;
         for (i, record) in records.iter().enumerate().skip(from) {
             let offset = first.saturating_add(i as u64);
-            let is_sent = self.send_message(&deliver_body(record, offset, generation), out);
-            delivered = delivered.saturating_add(u32::from(is_sent));
+            let sent = self.send_message(&deliver_body(record, offset, generation), out);
+            delivered = delivered.saturating_add(u32::from(sent.is_ok()));
         }
         delivered
     }
@@ -2901,7 +2911,8 @@ impl Session {
     /// then the ACTIVE-tail remainder `records[sealed..]` per-record. Returns the total delivered. Shared
     /// by [`Session::flush_run`]'s copy path and the `sendfile(2)` path's copy-fallback (#1175), so the
     /// batch framing has ONE source of truth. `sealed == 0` ships the WHOLE run per-record (an encrypted
-    /// log / raw-read-error degrade), never an empty batch frame on the wire.
+    /// log / raw-read-error degrade), never an empty batch frame on the wire. So does a prefix that does
+    /// not fit into a frame, because its first record is too large for a batch.
     fn emit_work_batch_copy(
         &self,
         sealed: usize,
@@ -2911,18 +2922,16 @@ impl Session {
         generation: u64,
         out: &mut Vec<u8>,
     ) -> u32 {
-        let mut delivered = 0u32;
-        if sealed >= 1 {
-            let header = DeliverBatchHeader {
-                first_offset: first,
-                generation,
-                record_count: u32::try_from(sealed).unwrap_or(u32::MAX),
-            };
-            let result = encode_deliver_batch_frame(&header, body, out);
-            debug_assert!(result.is_ok(), "DeliverBatch frame exceeded the frame cap");
-            delivered = delivered.saturating_add(u32::try_from(sealed).unwrap_or(u32::MAX));
+        let header = DeliverBatchHeader {
+            first_offset: first,
+            generation,
+            record_count: u32::try_from(sealed).unwrap_or(u32::MAX),
+        };
+        if sealed == 0 || encode_deliver_batch_frame(&header, body, out).is_err() {
+            return self.emit_work_run_tail(records, 0, first, generation, out);
         }
-        delivered.saturating_add(self.emit_work_run_tail(records, sealed, first, generation, out))
+        let tail = self.emit_work_run_tail(records, sealed, first, generation, out);
+        header.record_count.saturating_add(tail)
     }
 
     /// The Linux `sendfile(2)` zero-copy sibling of [`Session::flush_run`]'s batch emission (#1175, the
@@ -2970,44 +2979,31 @@ impl Session {
                 record_count,
                 ..
             }) => {
-                let sealed = usize::try_from(record_count).unwrap_or(0).min(count);
-                let mut delivered = 0u32;
-                // A zero-record fd run never occurs (the engine reports an empty run as `Copy`), but the
-                // guard mirrors the copy path exactly. Write ONLY the frame header, then record the splice
-                // so the server writes the body straight from the page cache at `out.len()`. The framed
-                // length accounts for the spliced `len` body, so the wire frame is byte-identical to the
-                // copy path's `encode_deliver_batch_frame`.
-                if sealed >= 1 {
-                    let header = DeliverBatchHeader {
-                        first_offset: first,
-                        generation,
-                        record_count: u32::try_from(sealed).unwrap_or(u32::MAX),
-                    };
-                    match ironbus_proto::message::encode_deliver_batch_frame_header(
-                        &header, len, out,
-                    ) {
-                        Ok(()) => {
-                            self.pending_splices.push(SpliceDirective {
-                                out_pos: out.len(),
-                                holder,
-                                file_offset,
-                                len,
-                            });
-                            delivered =
-                                delivered.saturating_add(u32::try_from(sealed).unwrap_or(u32::MAX));
-                        }
-                        Err(_) => {
-                            debug_assert!(false, "DeliverBatch frame exceeded the frame cap");
-                        }
-                    }
-                }
-                delivered.saturating_add(self.emit_work_run_tail(
-                    &run.records,
-                    sealed,
-                    first,
+                let mut sealed = usize::try_from(record_count).unwrap_or(0).min(count);
+                let header = DeliverBatchHeader {
+                    first_offset: first,
                     generation,
-                    out,
-                ))
+                    record_count: u32::try_from(sealed).unwrap_or(u32::MAX),
+                };
+                // Write ONLY the frame header, then record the splice so the server writes the body straight
+                // from the page cache at `out.len()`. The framed length accounts for the spliced `len` body,
+                // so the wire frame is byte-identical to the copy path's `encode_deliver_batch_frame`. The
+                // engine reports an empty run, and one that does not fit into a frame, as `Copy`.
+                let framed = ironbus_proto::message::encode_deliver_batch_frame_header;
+                if framed(&header, len, out).is_ok() {
+                    self.pending_splices.push(SpliceDirective {
+                        out_pos: out.len(),
+                        holder,
+                        file_offset,
+                        len,
+                    });
+                } else {
+                    sealed = 0;
+                }
+                let tail = self.emit_work_run_tail(&run.records, sealed, first, generation, out);
+                u32::try_from(sealed)
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(tail)
             }
             // The fd path was unavailable for this window: serve the materialized batch byte-for-byte as
             // the copy path (the engine already fail-closed to a plain `RawByteRun`).
@@ -3187,11 +3183,12 @@ impl Session {
         let spans = engine.span_sink();
         // A client that knows batches gets messages that follow each other in one frame (#546). They wait in `run` until
         // something else comes. A batch has the messages as they are stored, so there is a compressed one in it only if
-        // the client can read it (#1066).
+        // the client can read it (#1066). The largest messages only fit into a frame without the rest of their records.
         let is_batched = self.tierw_batchable();
         let reads_compressed = self.compressed_delivery_enabled;
         let fits_a_batch = |record: &OwnedRecord| {
-            is_batched && (reads_compressed || !record.flags.contains(RecordFlags::COMPRESSED))
+            let can_be_read = reads_compressed || !record.flags.contains(RecordFlags::COMPRESSED);
+            is_batched && can_be_read && record.encoded_len() <= MAX_BATCH_LEN
         };
         let mut run = StagedRun::new();
         let mut scratch = Vec::new();
@@ -3239,7 +3236,8 @@ impl Session {
                     let (offset, generation) = (d.offset.get(), token.generation);
                     let is_staged = fits_a_batch(&record);
                     if !is_staged {
-                        if !self.send_message(&deliver_body(&record, offset, generation), out) {
+                        let message = deliver_body(&record, offset, generation);
+                        if self.send_message(&message, out).is_err() {
                             // It comes again when its time is over. Another client of the group may be able to read it.
                             self.with_group(engine, move |e, group| {
                                 e.mark_undelivered(group, &token);
@@ -3587,44 +3585,41 @@ impl Session {
     /// Emits a materialized [`StreamRawBatch`] (the COPY path): the contiguous SEALED prefix as ONE
     /// `DeliverBatch` frame whose body is the on-disk frame bytes VERBATIM, then the ACTIVE-tail remainder
     /// as per-record `Deliver`s. If there are compressed records in the prefix and the consumer cannot read
-    /// them (#1066), all records go out as `Deliver`s. Shared by the non-splice `serve_stream_fetch_batch`
-    /// and the `sendfile(2)` path's copy-fallback (#1034), so the framing has one source of truth.
+    /// them (#1066), or the prefix is one record that is too large for a batch, all records go out as
+    /// `Deliver`s. Shared by the non-splice `serve_stream_fetch_batch` and the `sendfile(2)` path's
+    /// copy-fallback (#1034), so the framing has one source of truth.
     fn emit_stream_raw_batch(&self, batch: &StreamRawBatch, out: &mut Vec<u8>) -> Streamed {
         let StreamRawBatch { gap, raw, tail, .. } = batch;
         if let Some(gap) = gap {
             self.emit_damage(out, &mut Vec::new(), gap);
         }
+        let header = DeliverBatchHeader {
+            first_offset: raw.first_offset.get(),
+            // No lease, no fence: a streaming batch carries generation 0, exactly as the per-record
+            // streaming `Deliver`. The consumer commits by offset (StreamCommit).
+            generation: 0,
+            // The record_count is bounded by `want` (a u32 on the wire), so this conversion never
+            // truncates a real batch; saturate defensively rather than wrap.
+            record_count: u32::try_from(raw.record_count).unwrap_or(u32::MAX),
+        };
         let is_compressed = raw.flags.contains(RecordFlags::COMPRESSED);
-        if is_compressed && !self.compressed_delivery_enabled {
-            let mut messages: Vec<_> = messages_in(raw).collect();
-            // A damaged message ends the run. Then the answer ends, too, and the next fetch starts with that message.
-            if messages.len() as u64 == raw.record_count {
-                messages.extend(tail.iter().map(streamed_body));
-            }
-            return self.send_streamed(messages, out);
+        let can_be_read = self.compressed_delivery_enabled || !is_compressed;
+        // A zero-record run is NOT framed (no empty batch on the wire). Any other one is framed DIRECTLY into
+        // `out` in one pass (#812): the zero-copy `raw.bytes` segment slice is copied exactly once.
+        if can_be_read
+            && raw.record_count > 0
+            && encode_deliver_batch_frame(&header, &raw.bytes, out).is_ok()
+        {
+            return self
+                .send_streamed(tail.iter().map(streamed_body), out)
+                .after(header.record_count);
         }
-        let mut delivered: u32 = 0;
-        // A zero-record run is NOT framed (no empty batch on the wire); the tail and the FlowEnd still
-        // terminate the response.
-        if raw.record_count > 0 {
-            let header = DeliverBatchHeader {
-                first_offset: raw.first_offset.get(),
-                // No lease, no fence: a streaming batch carries generation 0, exactly as the per-record
-                // streaming `Deliver`. The consumer commits by offset (StreamCommit).
-                generation: 0,
-                // The record_count is bounded by `want` (a u32 on the wire), so this conversion never
-                // truncates a real batch; saturate defensively rather than wrap.
-                record_count: u32::try_from(raw.record_count).unwrap_or(u32::MAX),
-            };
-            // Frame the batch DIRECTLY into `out` in one pass (#812): the zero-copy `raw.bytes` segment
-            // slice is copied exactly once. Matches `reply`'s cap handling (checked before any write, so
-            // `out` is unchanged on the unreachable over-cap case).
-            let result = encode_deliver_batch_frame(&header, &raw.bytes, out);
-            debug_assert!(result.is_ok(), "DeliverBatch frame exceeded the frame cap");
-            delivered = delivered.saturating_add(header.record_count);
+        let mut messages: Vec<_> = messages_in(raw).collect();
+        // A damaged message ends the run. Then the answer ends, too, and the next fetch starts with that message.
+        if messages.len() as u64 == raw.record_count {
+            messages.extend(tail.iter().map(streamed_body));
         }
-        self.send_streamed(tail.iter().map(streamed_body), out)
-            .after(delivered)
+        self.send_streamed(messages, out)
     }
 
     /// Serves a Tier-S streaming fetch as a RAW-FRAMED `DeliverBatch` (#541, M1-I5), the batch-capable
@@ -3740,40 +3735,32 @@ impl Session {
                 if let Some(gap) = &gap {
                     self.emit_damage(out, &mut Vec::new(), gap);
                 }
-                let mut delivered: u32 = 0;
+                let header = DeliverBatchHeader {
+                    first_offset: first_offset.get(),
+                    generation: 0,
+                    record_count: u32::try_from(record_count).unwrap_or(u32::MAX),
+                };
                 // The SEALED prefix as ONE DeliverBatch delivered by `sendfile(2)`: write only the fixed
                 // frame HEADER into `out`, then record the splice so the server writes the body straight
-                // from the page cache at `out.len()`. A zero-record run is never an `Fd` variant (the
-                // engine reports an empty run as `Copy`), but the guard mirrors the copy path exactly.
-                if record_count > 0 {
-                    let header = DeliverBatchHeader {
-                        first_offset: first_offset.get(),
-                        generation: 0,
-                        record_count: u32::try_from(record_count).unwrap_or(u32::MAX),
-                    };
-                    // The framed length accounts for the spliced `len` body, so the wire frame is
-                    // byte-identical to the copy path's `encode_deliver_batch_frame`. A cap error is
-                    // unreachable for a bounded batch; on it, drop the holder and skip the batch, leaving
-                    // `out` unchanged exactly as the copy path's `debug_assert` path does.
-                    match ironbus_proto::message::encode_deliver_batch_frame_header(
-                        &header, len, out,
-                    ) {
-                        Ok(()) => {
-                            self.pending_splices.push(SpliceDirective {
-                                out_pos: out.len(),
-                                holder,
-                                file_offset,
-                                len,
-                            });
-                            delivered = delivered.saturating_add(header.record_count);
-                        }
-                        Err(_) => {
-                            debug_assert!(false, "DeliverBatch frame exceeded the frame cap");
-                        }
-                    }
+                // from the page cache at `out.len()`. The framed length accounts for the spliced `len` body,
+                // so the wire frame is byte-identical to the copy path's `encode_deliver_batch_frame`. The
+                // engine reports an empty run, and one that does not fit into a frame, as `Copy`.
+                let framed = ironbus_proto::message::encode_deliver_batch_frame_header;
+                if framed(&header, len, out).is_err() {
+                    let unsent = Some((header.first_offset, NotSent::TooLarge));
+                    return Ok(Some(Streamed {
+                        delivered: 0,
+                        unsent,
+                    }));
                 }
+                self.pending_splices.push(SpliceDirective {
+                    out_pos: out.len(),
+                    holder,
+                    file_offset,
+                    len,
+                });
                 let streamed = self.send_streamed(tail.iter().map(streamed_body), out);
-                Ok(Some(streamed.after(delivered)))
+                Ok(Some(streamed.after(header.record_count)))
             }
             // The fd path was unavailable for this window: serve the materialized batch byte-for-byte as
             // the copy path (the engine already fail-closed to a plain `StreamRawBatch`).
@@ -4502,10 +4489,8 @@ impl Session {
                 return Ok(());
             }
         }
-        // Compressed-descriptor SHAPE validation at the wire boundary (#438), the same shared gate as
-        // the default path (`compressed_descriptor_rejection`): a stored compressed object must be
-        // decodable by every reader, or a consumer burns max-deliver cycles on it.
-        if let Some(reason) = compressed_descriptor_rejection(msg.flags, msg.payload) {
+        // A message that no consumer could get is not stored (#438).
+        if let Some(reason) = reason_to_refuse(&msg) {
             reply_err(out, &reason);
             return Ok(());
         }
@@ -4643,12 +4628,8 @@ impl Session {
             reply_err(out, "malformed pub body");
             return Ok(());
         };
-        // Compressed-descriptor SHAPE validation at the wire boundary (#438/#877). This is the FOURTH
-        // produce verb and previously skipped the gate the other three apply: a Publish-scoped producer
-        // could stage and `TxnCommit` a poison compressed record (over-cap claim / unknown codec /
-        // mismatched raw length) that every consumer group then burns max-deliver cycles on. Gate it
-        // BEFORE staging the half message so no poison record is ever prepared, let alone committed.
-        if let Some(reason) = compressed_descriptor_rejection(msg.flags, msg.payload) {
+        // A message that no consumer could get is not prepared, so it can never be committed (#438, #877).
+        if let Some(reason) = reason_to_refuse(&msg) {
             reply_err(out, &reason);
             return Ok(());
         }
@@ -5422,10 +5403,8 @@ impl Session {
                 return Ok(());
             }
         }
-        // Compressed-descriptor SHAPE validation at the wire boundary (#438), the same shared gate as
-        // the other publish paths (`compressed_descriptor_rejection`): a stored compressed object must
-        // be decodable by every reader.
-        if let Some(reason) = compressed_descriptor_rejection(msg.flags, msg.payload) {
+        // A message that no consumer could get is not stored (#438).
+        if let Some(reason) = reason_to_refuse(&msg) {
             reply_err(out, &reason);
             return Ok(());
         }
@@ -6004,6 +5983,18 @@ fn resolve_subject_cached(
             matched,
         }),
     }
+}
+
+/// Why the broker does not take this message from a client, if there is a reason. All four produce verbs ask here before
+/// they store anything: a message that no consumer can get would only be in the way of the others.
+fn reason_to_refuse(message: &PubBody<'_>) -> Option<String> {
+    let len = message.key.len() + message.headers.len() + message.payload.len();
+    if len > MAX_MESSAGE_LEN {
+        return Some(format!(
+            "message too large: key, headers and payload have {len} bytes, and at most {MAX_MESSAGE_LEN} can be delivered"
+        ));
+    }
+    compressed_descriptor_rejection(message.flags, message.payload)
 }
 
 /// The #438 compressed-descriptor SHAPE gate, shared by ALL FOUR produce verbs (`handle_pub`,
@@ -6813,6 +6804,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     mod consumer;
+    mod large;
     mod streaming;
     mod waiting;
 
@@ -9935,7 +9927,7 @@ pub(crate) mod tests {
 
         /// Rebuilds the FULL wire bytes the server would put on the socket: `out` (header-only where a
         /// splice was recorded) with each directive's spliced body `pread` back in at its `out_pos`.
-        fn reconstruct_wire(out: &[u8], splices: &[super::SpliceDirective]) -> Vec<u8> {
+        pub(super) fn reconstruct_wire(out: &[u8], splices: &[super::SpliceDirective]) -> Vec<u8> {
             let mut wire = Vec::new();
             let mut cursor = 0usize;
             for d in splices {
