@@ -3,9 +3,8 @@
 //!
 //! The last number of each producer is in memory ([`ProducerSeqRegistry`]). In the log, a numbered message says who has
 //! published it, and as which of its messages ([`ironbus_core::producer_mark`]), so a start can find out the numbers from
-//! there. But that would take long for a long log, and its oldest messages are deleted at some point. So [`Producers`] also
-//! saves the numbers from time to time, and a start only looks at the messages behind those that the last save covers. It
-//! saves them
+//! there. But that would take long for a long log, and its oldest messages are deleted at some point. So the numbers are also
+//! saved from time to time, and a start only looks at the messages behind those that the last save covers. They are saved
 //!
 //! - when the broker stops,
 //! - after some segments,
@@ -34,9 +33,7 @@ use crate::checkpoint::{record_checkpoint_damage, CheckpointArtifact, ProducerSe
 use crate::compaction::CompactionConfig;
 use crate::fs::Filesystem;
 use crate::io::RandomAccessFile;
-use crate::log::{
-    Append, Housekeeping, Log, ReapOutcome, RetentionBounds, HOUSEKEEPING_PAUSE_NANOS,
-};
+use crate::log::{Housekeeping, Log, RetentionBounds, HOUSEKEEPING_PAUSE_NANOS};
 use crate::segment::{StorageError, RECOVERY_WINDOW_BYTES};
 use ironbus_core::clock::Clock;
 use ironbus_core::crc::crc32c;
@@ -60,8 +57,8 @@ const HEAD_LEN: usize = 8 + 4;
 
 /// The producers of a log that number their messages, and what is saved of them.
 ///
-/// For a message with a number, the broker asks [`Producers::check`] whether to store it. If so, it calls
-/// [`Producers::prepare`], stores it with its mark, and then calls [`Producers::record`].
+/// A log that keeps track of them has one of these ([`Log::track_producers`]). For a message with a number, the broker asks
+/// [`Producers::check`] whether to store it. If so, it appends the message with its mark, and the log does the rest.
 #[derive(Debug)]
 pub struct Producers {
     registry: ProducerSeqRegistry,
@@ -83,7 +80,7 @@ pub struct Producers {
 }
 
 impl Producers {
-    /// Finds out the numbers of all producers that have published to this log.
+    /// Finds out the numbers of all producers that have published to this log ([`Log::track_producers`]).
     ///
     /// They are those that the log says. If it has lost the last messages of a producer, the broker expects the numbers of
     /// these again. If it cannot be said whether there were later messages of a producer, because their numbers were not
@@ -94,7 +91,7 @@ impl Producers {
     /// # Errors
     /// [`StorageError`] if the files or the messages cannot be read. Damage is no error: the broker knows fewer producers
     /// then.
-    pub fn recover<F: Filesystem, C: Clock>(
+    pub(crate) fn recover<F: Filesystem, C: Clock>(
         log: &mut Log<F, C>,
         config: SeqConfig,
         is_active: impl Fn(&[u8]) -> bool,
@@ -172,7 +169,7 @@ impl Producers {
     ///
     /// # Errors
     /// [`StorageError`] if that is not possible. The message must be refused then.
-    pub fn prepare<F: Filesystem, C: Clock>(
+    pub(crate) fn prepare<F: Filesystem, C: Clock>(
         &mut self,
         log: &mut Log<F, C>,
     ) -> Result<(), StorageError> {
@@ -184,7 +181,7 @@ impl Producers {
     }
 
     /// Says that the message with this mark is stored at `offset`.
-    pub fn record(&mut self, mark: &ProducerMark<'_>, offset: Offset) {
+    pub(crate) fn record(&mut self, mark: &ProducerMark<'_>, offset: Offset) {
         let now = self.tick();
         self.registry
             .record(mark.producer_id, mark.epoch, mark.seq, offset, now);
@@ -199,7 +196,7 @@ impl Producers {
     ///
     /// No message goes before the broker has at least tried to save its number. But if that fails, the log does not get
     /// longer than it may.
-    pub fn housekeep<F: Filesystem, C: Clock>(
+    pub(crate) fn housekeep<F: Filesystem, C: Clock>(
         &mut self,
         log: &mut Log<F, C>,
         bounds: RetentionBounds,
@@ -207,12 +204,13 @@ impl Producers {
         compaction: &CompactionConfig,
     ) -> Housekeeping {
         if self.saves == 0 {
-            return log.housekeep(bounds, protect_below_offset, compaction);
+            return log.housekeep_messages(bounds, protect_below_offset, compaction);
         }
         // This only deletes what is covered. But it can finish a segment that is in the way and has to go, too.
         let no_compaction = CompactionConfig::default();
         let covered = self.covered.get();
-        let mut done = log.housekeep(bounds, protect_below_offset.min(covered), &no_compaction);
+        let protected = protect_below_offset.min(covered);
+        let mut done = log.housekeep_messages(bounds, protected, &no_compaction);
         let is_too_far = log.retention_end(bounds, protect_below_offset) > Some(covered);
         if self.must_save || is_too_far || self.is_due(log) {
             self.try_to_save(log);
@@ -223,34 +221,25 @@ impl Producers {
         } else {
             &no_compaction
         };
-        let more = log.housekeep(bounds, protect_below_offset, compaction);
+        let more = log.housekeep_messages(bounds, protect_below_offset, compaction);
         done.reaped.segments_reaped += more.reaped.segments_reaped;
         done.reaped.bytes_reaped += more.reaped.bytes_reaped;
         done.failed = done.failed.or(more.failed);
         done
     }
 
-    /// Deletes the oldest segment to make room for `record` ([`Log::drop_oldest`]), and saves the numbers before that if they
-    /// are not.
-    ///
-    /// # Errors
-    /// As [`Log::drop_oldest`].
-    pub fn drop_oldest<F: Filesystem, C: Clock>(
-        &mut self,
-        log: &mut Log<F, C>,
-        record: &Append<'_>,
-    ) -> Result<Option<ReapOutcome>, StorageError> {
+    /// Saves the numbers of the oldest segment if they are not, because it goes now ([`Log::drop_oldest`]).
+    pub(crate) fn before_drop<F: Filesystem, C: Clock>(&mut self, log: &mut Log<F, C>) {
         if self.saves > 0 && log.second_start() > self.covered {
             self.try_to_save(log);
         }
-        log.drop_oldest(record)
     }
 
     /// Saves what is new since the last save, so that the next start finds everything in the files.
     ///
     /// # Errors
     /// [`StorageError`] if that fails. The next start gets the numbers from the log then.
-    pub fn finish<F: Filesystem, C: Clock>(
+    pub(crate) fn finish<F: Filesystem, C: Clock>(
         &mut self,
         log: &mut Log<F, C>,
     ) -> Result<(), StorageError> {
@@ -524,7 +513,7 @@ mod tests {
     use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
     use crate::limited::LimitedFs;
-    use crate::log::LogConfig;
+    use crate::log::{Append, LogConfig};
     use crate::naming::segment_file_name;
     use crate::sim::SplitMix64;
     use ironbus_core::clock::ManualClock;
@@ -582,7 +571,6 @@ mod tests {
     struct Broker<F: Filesystem> {
         log: Log<F, Arc<ManualClock>>,
         clock: Arc<ManualClock>,
-        producers: Producers,
         published: Published,
     }
 
@@ -594,14 +582,21 @@ mod tests {
         fn start_with(disk: F, config: LogConfig, mut published: Published) -> Broker<F> {
             let clock = Arc::new(ManualClock::new());
             let mut log = Log::open(disk, Arc::clone(&clock), config).unwrap();
-            let producers = Producers::recover(&mut log, SeqConfig::default(), |_| true).unwrap();
+            log.track_producers(SeqConfig::default(), |_| true).unwrap();
             published.split_off(&log.flushed_offset());
             Broker {
                 log,
                 clock,
-                producers,
                 published,
             }
+        }
+
+        fn producers(&self) -> &Producers {
+            self.log.producers().unwrap()
+        }
+
+        fn check(&mut self, mark: &ProducerMark<'_>) -> SeqDecision {
+            self.log.producers_mut().unwrap().check(mark)
         }
 
         /// Stores a numbered message.
@@ -618,7 +613,7 @@ mod tests {
             payload: &[u8],
         ) -> Result<Offset, StorageError> {
             let mark = mark(id, epoch, seq);
-            assert_eq!(self.producers.check(&mark), SeqDecision::Fresh, "{mark:?}");
+            assert_eq!(self.check(&mark), SeqDecision::Fresh, "{mark:?}");
             let checksums = BodyChecksums::compute(key, b"headers", payload);
             let headers = mark.behind(b"headers", checksums);
             let message = Append {
@@ -627,11 +622,8 @@ mod tests {
             };
             // It can be in the log after a crash even if this fails.
             let tried = (id.as_bytes().to_vec(), epoch, seq);
-            self.producers.prepare(&mut self.log)?;
             self.published.insert(self.log.next_offset(), tried);
-            let offset = self.append(&message)?;
-            self.producers.record(&mark, offset);
-            Ok(offset)
+            self.append(&message)
         }
 
         /// Stores a message without a number.
@@ -645,8 +637,7 @@ mod tests {
             loop {
                 match self.log.append(message) {
                     Err(e) if e.is_at_capacity() => {
-                        let dropped = self.producers.drop_oldest(&mut self.log, message)?;
-                        dropped.ok_or(e)?;
+                        self.log.drop_oldest(message)?.ok_or(e)?;
                     }
                     result => return result,
                 }
@@ -655,17 +646,14 @@ mod tests {
 
         fn housekeep(&mut self, bounds: RetentionBounds) -> Housekeeping {
             let compaction = CompactionConfig::default();
-            self.producers
-                .housekeep(&mut self.log, bounds, u64::MAX, &compaction)
+            self.log.housekeep(bounds, u64::MAX, &compaction)
         }
 
         /// Whether the housekeeping has compacted anything.
         fn compact(&mut self) -> bool {
             let segments = self.log.segment_count();
-            let log = &mut self.log;
-            let done = self
-                .producers
-                .housekeep(log, KEEP_ALL, 0, &CompactionConfig::enabled());
+            let compaction = CompactionConfig::enabled();
+            let done = self.log.housekeep(KEEP_ALL, 0, &compaction);
             assert!(done.failed.is_none());
             self.log.segment_count() < segments
         }
@@ -686,11 +674,11 @@ mod tests {
             for number in 0..30 {
                 self.publish(&format!("{number:0>100}"), 1, 0).unwrap();
             }
-            self.producers.finish(&mut self.log).unwrap();
+            self.log.save_producers().unwrap();
         }
 
         fn numbers(&self) -> Numbers {
-            let saved = self.producers.registry.saved().into_iter();
+            let saved = self.producers().registry.saved().into_iter();
             saved.map(|p| (p.producer_id, (p.epoch, p.last))).collect()
         }
 
@@ -710,7 +698,7 @@ mod tests {
         }
 
         fn restart(mut self) -> Broker<InMemoryFs> {
-            self.producers.finish(&mut self.log).unwrap();
+            self.log.save_producers().unwrap();
             self.crash()
         }
     }
@@ -721,12 +709,11 @@ mod tests {
         let clock = Arc::new(ManualClock::new());
         let mut log = Log::open(disk, Arc::clone(&clock), config()).unwrap();
         control.fail_change_on(1);
-        let producers = Producers::recover(&mut log, SeqConfig::default(), |_| true).unwrap();
+        log.track_producers(SeqConfig::default(), |_| true).unwrap();
         assert!(!control.is_failure_pending());
         Broker {
             log,
             clock,
-            producers,
             published,
         }
     }
@@ -752,14 +739,14 @@ mod tests {
         for _ in 0..3 {
             broker = broker.crash();
             assert_eq!(broker.numbers(), broker.expected());
-            assert_eq!(broker.producers.count(), 2);
-            assert_eq!(broker.producers.check(&mark("a", 1, 8)), duplicate(a));
-            assert_eq!(broker.producers.check(&mark("a", 1, 7)), duplicate(a));
-            assert_eq!(broker.producers.check(&mark("b", 3, 0)), duplicate(b));
+            assert_eq!(broker.producers().count(), 2);
+            assert_eq!(broker.check(&mark("a", 1, 8)), duplicate(a));
+            assert_eq!(broker.check(&mark("a", 1, 7)), duplicate(a));
+            assert_eq!(broker.check(&mark("b", 3, 0)), duplicate(b));
             let expected = SeqDecision::OutOfOrder { expected: 9 };
-            assert_eq!(broker.producers.check(&mark("a", 1, 10)), expected);
+            assert_eq!(broker.check(&mark("a", 1, 10)), expected);
             let fenced = SeqDecision::Fenced { current_epoch: 3 };
-            assert_eq!(broker.producers.check(&mark("b", 2, 9)), fenced);
+            assert_eq!(broker.check(&mark("b", 2, 9)), fenced);
         }
         broker.publish("a", 1, 9).unwrap();
         broker.publish("b", 3, 1).unwrap();
@@ -773,13 +760,14 @@ mod tests {
             broker.publish_plain(b"", &[0; 100]).unwrap();
             broker.housekeep(keep(4_000));
         }
-        assert_eq!(broker.producers.count(), 0);
-        broker.producers.finish(&mut broker.log).unwrap();
+        assert_eq!(broker.producers().count(), 0);
+        broker.log.save_producers().unwrap();
         assert_eq!(files(broker.log.filesystem().inner()), [""; 0]);
 
         let read = control.read_bytes();
-        let recovered = Producers::recover(&mut broker.log, SeqConfig::default(), |_| true);
-        assert_eq!(recovered.unwrap().count(), 0);
+        let known = broker.log.track_producers(SeqConfig::default(), |_| true);
+        known.unwrap();
+        assert_eq!(broker.producers().count(), 0);
         assert_eq!(control.read_bytes(), read);
     }
 
@@ -795,8 +783,8 @@ mod tests {
             let (disk, control) = FaultFs::new(disk);
             let mut log = Log::open(disk, ManualClock::new(), config).unwrap();
             let before = control.read_bytes();
-            let producers = Producers::recover(&mut log, SeqConfig::default(), |_| true).unwrap();
-            assert_eq!(producers.count(), 3);
+            log.track_producers(SeqConfig::default(), |_| true).unwrap();
+            assert_eq!(log.producers().unwrap().count(), 3);
             control.read_bytes() - before
         };
         let mut broker = Broker::start_with(InMemoryFs::new(), config, Published::new());
@@ -813,7 +801,7 @@ mod tests {
         assert!(after_a_crash < segments, "{after_a_crash}");
         let mut broker = Broker::start_with(disk, config, Published::new());
         broker.publish("a", 1, 500).unwrap();
-        broker.producers.finish(&mut broker.log).unwrap();
+        broker.log.save_producers().unwrap();
         let after_a_stop = read_at_start(broker.log.into_filesystem());
         assert!(after_a_stop < 1000, "{after_a_stop}");
     }
@@ -829,8 +817,7 @@ mod tests {
             }),
             ("drop-oldest", |broker| loop {
                 let next = message(b"", b"", b"next");
-                let dropped = broker.producers.drop_oldest(&mut broker.log, &next);
-                if dropped.unwrap().is_none() {
+                if broker.log.drop_oldest(&next).unwrap().is_none() {
                     break;
                 }
             }),
@@ -844,7 +831,7 @@ mod tests {
             for _ in 0..20 {
                 broker.publish_plain(b"", &[0; 100]).unwrap();
             }
-            assert!(!broker.producers.is_due(&broker.log));
+            assert!(!broker.producers().is_due(&broker.log));
             delete(&mut broker);
             let silent = *broker.published.last_key_value().unwrap().0;
             assert!(broker.log.earliest_offset() > silent, "{name}");
@@ -862,7 +849,7 @@ mod tests {
             for seq in 0..40 {
                 broker.publish("a", 1, seq).unwrap();
                 if seq == 19 {
-                    broker.producers.finish(&mut broker.log).unwrap();
+                    broker.log.save_producers().unwrap();
                 }
             }
             broker.log.sync().unwrap();
@@ -885,15 +872,15 @@ mod tests {
     fn saves_take_a_quarter_of_what_the_messages_take() {
         let mut broker = Broker::start(InMemoryFs::new());
         broker.save_many();
-        let (saves, bytes) = (broker.producers.saves, broker.log.durable_record_bytes());
+        let (saves, bytes) = (broker.producers().saves, broker.log.durable_record_bytes());
         for seq in 0..400 {
             broker.publish_with("a", 1, seq, b"", &[0; 200]).unwrap();
             broker.log.sync().unwrap();
             broker.housekeep(KEEP_ALL);
         }
-        let saves = broker.producers.saves - saves;
+        let saves = broker.producers().saves - saves;
         let bytes = broker.log.durable_record_bytes() - bytes;
-        let expected = bytes / (4 * broker.producers.saved_len as u64);
+        let expected = bytes / (4 * broker.producers().saved_len as u64);
         assert!(expected > 5);
         assert!(saves.abs_diff(expected) <= 1, "{saves}, not {expected}");
     }
@@ -903,14 +890,14 @@ mod tests {
         let (disk, control) = FaultFs::new(InMemoryFs::new());
         let mut broker = Broker::start(disk);
         broker.publish("a", 1, 0).unwrap();
-        broker.producers.finish(&mut broker.log).unwrap();
+        broker.log.save_producers().unwrap();
         let changes = control.change_count();
-        broker.producers.finish(&mut broker.log).unwrap();
+        broker.log.save_producers().unwrap();
         assert_eq!(control.change_count(), changes);
         // A power loss can take the next message, and then another one can get its place.
         broker.publish_plain(b"", b"not synced").unwrap();
-        broker.producers.finish(&mut broker.log).unwrap();
-        assert_eq!(broker.producers.covered, Offset::new(1));
+        broker.log.save_producers().unwrap();
+        assert_eq!(broker.producers().covered, Offset::new(1));
     }
 
     /// Compaction drops messages, so it waits until their numbers are saved. This also counts for the newest segment if the
@@ -927,7 +914,7 @@ mod tests {
                 broker.publish_with(&id, 1, seq, b"key", b"").unwrap();
             }
             broker.log.seal_active_segment().unwrap();
-            broker.producers.finish(&mut broker.log).unwrap();
+            broker.log.save_producers().unwrap();
             broker.publish_with(&id, 1, 4, b"key", b"").unwrap();
             broker.fill_segment(b"key");
             space.set_free(0);
@@ -936,7 +923,7 @@ mod tests {
             assert_eq!(broker.log.active_start(), broker.log.next_offset());
             space.set_free(1 << 20);
             if is_saved {
-                broker.producers.finish(&mut broker.log).unwrap();
+                broker.log.save_producers().unwrap();
             }
             assert_eq!(broker.compact(), is_saved);
             let broker = Broker::start_with(inner, config(), broker.published);
@@ -952,16 +939,16 @@ mod tests {
             let mut broker = Broker::start(InMemoryFs::new());
             // Without a key, this message stays.
             broker.publish("a", 1, 3).unwrap();
-            broker.producers.finish(&mut broker.log).unwrap();
+            broker.log.save_producers().unwrap();
             broker.publish_with("a", 1, 4, b"key", b"").unwrap();
             for _ in 0..2 {
                 broker.fill_segment(b"key");
                 broker.log.seal_active_segment().unwrap();
             }
-            broker.producers.finish(&mut broker.log).unwrap();
+            broker.log.save_producers().unwrap();
             assert!(broker.compact());
             assert_eq!(broker.log.read_from(Offset::ZERO, 9).unwrap().len(), 2);
-            let last = usize::from(broker.producers.saves % 2 == 1);
+            let last = usize::from(broker.producers().saves % 2 == 1);
             for name in [FILES[last], FILES[1 - last]].iter().take(damaged) {
                 flip(broker.log.filesystem(), name);
             }
@@ -986,7 +973,7 @@ mod tests {
                 let done = broker.housekeep(keep(500 * (seq % 3)));
                 done.failed.map_or(Ok(()), |(_, e)| Err(e))?;
             }
-            broker.producers.finish(&mut broker.log)
+            broker.log.save_producers()
         }
         let power_losses = [None, Some(0), Some(u64::MAX), Some(0x5555), Some(0xaaaa)];
         for power_loss in power_losses {
@@ -1073,7 +1060,7 @@ mod tests {
                         let known = broker.numbers().remove(id.as_bytes()).unwrap_or((1, None));
                         let (epoch, seq) = match known {
                             (epoch, Some((seq, offset))) if random(8) > 0 => {
-                                let answer = broker.producers.check(&mark(id, epoch, seq));
+                                let answer = broker.check(&mark(id, epoch, seq));
                                 assert_eq!(answer, duplicate(offset));
                                 (epoch, seq + 1)
                             }
@@ -1086,19 +1073,15 @@ mod tests {
                     12..=13 => {
                         let bounds = keep(random(4) * 1_000);
                         let head = broker.log.next_offset().get();
-                        let done = broker.producers.housekeep(
-                            &mut broker.log,
-                            bounds,
-                            head - random(head.min(4) + 1),
-                            &compaction,
-                        );
+                        let protected = head - random(head.min(4) + 1);
+                        let done = broker.log.housekeep(bounds, protected, &compaction);
                         done.failed.map_or(Ok(()), |(_, e)| Err(e))
                     }
                     14 => {
                         broker.clock.advance_millis(random(20_000));
                         Ok(())
                     }
-                    _ => broker.producers.finish(&mut broker.log),
+                    _ => broker.log.save_producers(),
                 };
                 assert!(has_faults || result.is_ok(), "{result:?}, seed {seed}");
                 if !broker.log.is_writable() {
@@ -1107,7 +1090,7 @@ mod tests {
             }
             let stop = random(3);
             if stop == 0 {
-                let result = broker.producers.finish(&mut broker.log);
+                let result = broker.log.save_producers();
                 assert!(has_faults || result.is_ok(), "{result:?}, seed {seed}");
             }
             disk = broker.log.into_filesystem().into_inner();
@@ -1184,8 +1167,8 @@ mod tests {
         let segment = segment_file_name(broker.log.active_segment_id());
         let one_message = broker.log.filesystem().open(&segment).unwrap().snapshot();
         broker.publish("a", 1, 1).unwrap();
-        broker.producers.finish(&mut broker.log).unwrap();
-        assert_eq!(broker.producers.covered, Offset::new(2));
+        broker.log.save_producers().unwrap();
+        assert_eq!(broker.producers().covered, Offset::new(2));
 
         let disk = broker.log.into_filesystem();
         let file = disk.open(&segment).unwrap();
@@ -1196,7 +1179,7 @@ mod tests {
         broker.publish_plain(b"", b"in its place").unwrap();
         broker.log.sync().unwrap();
         if is_stopped {
-            broker.producers.finish(&mut broker.log).unwrap();
+            broker.log.save_producers().unwrap();
         } else {
             broker
                 .clock
@@ -1214,7 +1197,7 @@ mod tests {
     fn after_damage_the_numbers_are_saved_before_messages_go() {
         let mut broker = Broker::start(InMemoryFs::new());
         let a = broker.publish("a", 1, 3).unwrap();
-        broker.producers.finish(&mut broker.log).unwrap();
+        broker.log.save_producers().unwrap();
         for name in FILES {
             flip(broker.log.filesystem(), name);
         }
@@ -1246,10 +1229,10 @@ mod tests {
         let bytes = file.snapshot();
         let place = bytes.windows(7).position(|part| part == b"damaged");
         file.write_all_at(b"D", place.unwrap() as u64).unwrap();
-        let known = Producers::recover(&mut broker.log, SeqConfig::default(), |_| true);
-        broker.producers = known.unwrap();
+        let known = broker.log.track_producers(SeqConfig::default(), |_| true);
+        known.unwrap();
         assert_eq!(broker.numbers(), broker.expected());
-        assert_eq!(broker.producers.count(), 2);
+        assert_eq!(broker.producers().count(), 2);
     }
 
     /// Without the files, a start would not look for the number of the message.
@@ -1277,7 +1260,7 @@ mod tests {
             disk.simulate_power_loss();
             let broker = Broker::start_with(disk, config(), broker.published);
             assert_eq!(broker.numbers(), broker.expected(), "{change}");
-            assert_eq!(broker.producers.count(), 1, "{change}");
+            assert_eq!(broker.producers().count(), 1, "{change}");
             Some(control.change_count() - before)
         };
         let failures = (1..50).map_while(with_failure).count();
@@ -1381,8 +1364,8 @@ mod tests {
             let (faulty, control) = FaultFs::new(disk.clone());
             let mut log = Log::open(faulty, ManualClock::new(), config()).unwrap();
             control.stop_after(control.change_count() + changes);
-            let known = Producers::recover(&mut log, SeqConfig::default(), |_| true);
-            assert_eq!(known.unwrap().count(), 2);
+            log.track_producers(SeqConfig::default(), |_| true).unwrap();
+            assert_eq!(log.producers().unwrap().count(), 2);
             let is_done = files(&disk) == FILES;
             let mut broker = Broker::start(disk);
             for _ in 0..3 {
@@ -1432,8 +1415,9 @@ mod tests {
         broker.publish("done too", 1, 0).unwrap();
         broker.log.sync().unwrap();
         let is_active = |id: &[u8]| !id.starts_with(b"done");
-        let recovered = Producers::recover(&mut broker.log, SeqConfig::default(), is_active);
-        assert_eq!(recovered.unwrap().count(), 1);
+        let known = broker.log.track_producers(SeqConfig::default(), is_active);
+        known.unwrap();
+        assert_eq!(broker.producers().count(), 1);
     }
 
     /// A start does not change who makes room for a new producer.

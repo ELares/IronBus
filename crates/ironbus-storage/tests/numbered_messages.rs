@@ -14,7 +14,6 @@ use ironbus_storage::checkpoint::{
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{Append, Log, LogConfig};
-use ironbus_storage::producers::Producers;
 use ironbus_storage::segment::OwnedRecord;
 
 /// So many bytes of a message need a second checksum. Some messages have as many only with their marks.
@@ -144,8 +143,8 @@ fn damage_to_the_file_of_an_older_version_is_counted() {
             file.write_all_at(b"X", payload).unwrap();
         }
         let mut log = Log::open(disk, ManualClock::new(), LogConfig::default()).unwrap();
-        let producers = Producers::recover(&mut log, SeqConfig::default(), |_| true).unwrap();
-        assert_eq!(producers.count(), 0);
+        log.track_producers(SeqConfig::default(), |_| true).unwrap();
+        assert_eq!(log.producers().unwrap().count(), 0);
         // The other half is enough.
         let count = checkpoint_damaged_total(CheckpointArtifact::ProducerSeq);
         assert_eq!(count, u64::from(damaged_halves == 2));

@@ -62,11 +62,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         precomputed: Option<BodyChecksums>,
         mark: &ProducerMark<'_>,
     ) -> Result<AppendOutcome, EngineError> {
-        match self.producers.check(mark) {
+        let known = self.log.producers_mut();
+        match known.map_or(SeqDecision::Fresh, |known| known.check(mark)) {
             SeqDecision::Fresh => {
-                let offset = self.append_to_default(message, precomputed, b"", Some(mark))?;
                 // It can come again before the sync, but its answer waits for the same sync.
-                self.producers.record(mark, offset);
+                let offset = self.append_to_default(message, precomputed, b"", Some(mark))?;
                 Ok(AppendOutcome::Appended(offset))
             }
             SeqDecision::Duplicate { offset } => {

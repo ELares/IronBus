@@ -4714,8 +4714,6 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// serially) and pure (the monotonic clock comes through the seam). Lost on restart by default
     /// (session-scoped); see [`ironbus_core::dedup`].
     dedup: ironbus_core::dedup::DedupRegistry,
-    /// The producers that number their messages (#638, #639), so that none of these is stored twice, also not after a crash.
-    producers: Producers,
     /// The durable subject->stream BINDING TABLE checkpoint (#1106): a CRC'd dual-slot
     /// `bindings.ckpt` at the data-dir ROOT (broker-global routing state, so the SAME artifact in
     /// both storage modes) holding the FULL `(pattern -> stream)` registry. UNLIKE the cadence-driven
@@ -5344,7 +5342,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         // This needs the transactions, because the message of one that is not finished can be in the log already.
         let is_active = |producer_id: &[u8]| numbered::is_active(producer_id, txn.as_ref());
-        let producers = Producers::recover(&mut log, SeqConfig::default(), is_active)?;
+        log.track_producers(SeqConfig::default(), is_active)?;
 
         // Build the backpressure controllers (#68, #69) from the config knobs BEFORE the struct
         // literal, since the literal moves the non-Copy `config.delivery` and field expressions are
@@ -5544,7 +5542,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // The opt-in dedup registry (#33), sized by the configured window. Empty until a
             // producer opts in by sending a `msg_id`, so it costs nothing for a no-dedup workload.
             dedup: ironbus_core::dedup::DedupRegistry::new(config.dedup),
-            producers,
             // The durable binding-table checkpoint handle (#1106), opened above iff `bindings.ckpt`
             // already exists; else `None` until the first bind lazily creates it.
             bindings_checkpoint,
@@ -6324,8 +6321,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                  confirmed"
             );
         }
-        let saved = self.producers.finish(&mut self.log);
-        done(saved.map_err(EngineError::from));
+        done(self.log.save_producers().map_err(EngineError::from));
         // Flush the resilience counters LAST. A restart after this clean stop resumes the final
         // counts (#98).
         done(self.checkpoint_counters());
@@ -7457,7 +7453,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     //       A later commit is a FRESH resolve.
     //       (storage test `crash_after_prepare_before_op_replays_as_prepared`; engine tests below.)
     //   (b) crash after A, before B: the txn replays as Prepared, too. But the start finds its message in the
-    //       log (`Producers::recover`). So the next commit appends NOTHING, and only does B, with the original
+    //       log (`Log::track_producers`). So the next commit appends NOTHING, and only does B, with the original
     //       offset. EXACTLY ONCE (no dup, no loss).
     //   (c) crash AFTER B: the txn replays as Committed; no replay work, and a retried commit is a
     //       benign idempotent no-op returning the recorded offset.
@@ -7703,7 +7699,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             store.back_check_mut().forget(txn_id);
         }
         self.txn_back_check.forget_owner(txn_id);
-        self.producers.forget(&numbered::producer_of_txn(txn_id));
+        if let Some(producers) = self.log.producers_mut() {
+            producers.forget(&numbered::producer_of_txn(txn_id));
+        }
     }
 
     /// ROLLs BACK the prepared half message named by `txn_id` (#640): writes + fsyncs a rolled-back
@@ -8937,9 +8935,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         let offset = self
             .append_making_room(Target::Default, to_append, |engine| {
-                if mark.is_some() {
-                    engine.producers.prepare(&mut engine.log)?;
-                }
                 engine.log_append(to_append, effective_precomputed, subject)
             })
             .map_err(|e| self.append_failed(&LogId::root(), e))?;
@@ -9074,7 +9069,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// tests and introspection: O(active producers), bounded with LRU eviction.
     #[must_use]
     pub fn producer_seq_count(&self) -> usize {
-        self.producers.count()
+        self.log.producers().map_or(0, Producers::count)
     }
 
     /// The current benign dedup-hit count (the `ironbus_dedup_hits_total` counter, #33).
@@ -10060,10 +10055,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(None);
         }
         let (stream, dropped) = match target {
-            Target::Default => {
-                let dropped = self.producers.drop_oldest(&mut self.log, message)?;
-                ("", dropped)
-            }
+            Target::Default => ("", self.log.drop_oldest(message)?),
             Target::Named(id) => {
                 let log = self.streams.get_mut(id);
                 (
@@ -10138,12 +10130,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else {
             self.min_committed_offset()
         };
-        let done = self.producers.housekeep(
-            &mut self.log,
-            self.retention,
-            protect_below,
-            &self.compaction,
-        );
+        let done = self
+            .log
+            .housekeep(self.retention, protect_below, &self.compaction);
         let deleted = self.record_housekeeping("", done);
         // The OPT-IN tiered-storage offload (#643): after compaction, tier the cold sealed prefix out
         // to the object store. A no-op (cheap early return) unless a backend is attached AND offload
