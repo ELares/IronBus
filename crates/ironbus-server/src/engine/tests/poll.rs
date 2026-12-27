@@ -140,10 +140,10 @@ fn a_streaming_consumer_still_gets_old_messages() {
         let (name, stream) = (rig.kind.name, rig.kind.stream);
         rig.clock.set_unix_millis(1);
         rig.e.set_streaming_in_stream(stream, GROUP, true).unwrap();
-        let member = MemberId::default();
+        let window = Window::new(Offset::ZERO, 10, None);
         let batch = rig
             .e
-            .stream_fetch_in_stream(stream, GROUP, member, Offset::ZERO, 10, None)
+            .stream_fetch_in_stream(stream, GROUP, MemberId::default(), window)
             .unwrap();
         assert_eq!(batch.records.len(), 2, "{name}");
         assert!(rig.is_idle(), "{name}");

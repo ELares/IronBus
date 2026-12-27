@@ -310,6 +310,9 @@ working) and a keepalive `ping`, but those are library-only and not yet surfaced
 
 A consumer has the visibility timeout for each message. After that, another consumer of its group can
 get the message. If it needs longer, it asks for more time with `progress`, for up to 5 minutes in all.
+On a slow connection, it can take a while until all messages of an answer have arrived. So the broker
+adds no more of them once half of the visibility timeout has gone by since the first ones, and the
+consumer gets the others with its next request.
 While it works, it need not send anything else to keep its connection
 ([CONTRACTS.md](CONTRACTS.md#how-long-a-client-can-be-silent)).
 

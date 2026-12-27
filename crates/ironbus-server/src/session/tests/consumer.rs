@@ -154,19 +154,34 @@ pub(super) fn publish_to<F: Filesystem + Clone, C: Clock + Clone>(
     partition: u32,
     message: &Append<'_>,
 ) {
-    let partitions = PartitionCount::new(2).unwrap();
-    let mut keys = (0..u32::MAX).map(u32::to_le_bytes);
-    let key = keys.find(|key| partition_for_key(key, partitions).get() == partition);
     let message = &Append {
-        key: &key.unwrap(),
+        key: &key_for(partition, 0),
         ..*message
     };
+    publish_as_it_is(e, kind, partition, message);
+}
+
+/// One of the keys whose messages go to this partition.
+pub(super) fn key_for(partition: u32, number: usize) -> [u8; 4] {
+    let partitions = PartitionCount::new(2).unwrap();
+    let keys = (0..u32::MAX).map(u32::to_le_bytes);
+    let mut keys = keys.filter(|key| partition_for_key(key, partitions).get() == partition);
+    keys.nth(number).unwrap()
+}
+
+/// Publishes a message with the key that it has. `level` is for priority streams.
+pub(super) fn publish_as_it_is<F: Filesystem + Clone, C: Clock + Clone>(
+    e: &mut Engine<F, C>,
+    kind: &str,
+    level: u32,
+    message: &Append<'_>,
+) {
     let published = match kind {
         "default" => e.produce(message),
         "default of a tenant" => e.produce_in_stream("acme", message),
         "named of a tenant" => e.produce_in_stream("acme/orders", message),
         _ => {
-            let level = u8::try_from(partition).unwrap();
+            let level = u8::try_from(level).unwrap();
             e.produce_in_stream_prioritized("orders", message, level)
         }
     };
@@ -248,11 +263,8 @@ struct Consumer<'a, F: Filesystem> {
 }
 
 impl<F: Filesystem + Clone + 'static> Consumer<'_, F> {
-    fn send(&mut self, frame: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let sent = self.session.process(&self.broker.e, frame, &mut out);
-        sent.unwrap();
-        out
+    fn send(&mut self, requests: &[u8]) -> Vec<u8> {
+        answers(&mut self.session, &self.broker.e, requests)
     }
 
     /// Subscribes to the stream, or to this partition of it.
@@ -1037,13 +1049,14 @@ fn an_answer_says_how_many_messages_it_has() {
     }
 }
 
-/// If a message cannot be read, the answer ends with an error. The consumer has got those before it.
+/// If a message cannot be read, the consumer gets those before it. It gets an error if there are none: a client that gets
+/// one does not look at the rest of the answer.
 #[test]
 fn an_answer_ends_when_a_message_cannot_be_read() {
     for kind in KINDS {
         for verb in [FrameType::Flow, FrameType::Fetch] {
             for takes_batches in [false, true] {
-                let mut most = 0;
+                let mut seen = [0; 4];
                 for read in 1..100 {
                     let case = format!("{kind}, {verb:?}, {takes_batches}, {read}");
                     let (fs, control) = FaultFs::new(InMemoryFs::new());
@@ -1058,20 +1071,22 @@ fn an_answer_ends_when_a_message_cannot_be_read() {
                     let mut frames = decode_all(&answer);
                     let is_through = control.is_failure_pending();
                     control.fail_read_on(0);
-                    let (last, body) = frames.pop().unwrap();
-                    if is_through || last == FrameType::FlowEnd {
-                        assert_eq!(body, 3u32.to_le_bytes(), "{case}");
-                    } else {
-                        assert_eq!(last, FrameType::Err, "{case}");
-                        assert_eq!(body, b"fetch failed", "{case}");
-                    }
-                    assert_eq!(is_logged, last == FrameType::Err, "{case}: {events:?}");
+                    let last = frames.pop().unwrap();
                     let messages = frames.iter().map(|(ty, body)| match ty {
                         FrameType::Deliver => 1,
                         FrameType::DeliverBatch => decode_batch_records(body).len(),
                         _ => panic!("{case}: {ty:?}"),
                     });
                     let got: usize = messages.sum();
+                    let expected = if got > 0 {
+                        let count = u32::try_from(got).unwrap();
+                        (FrameType::FlowEnd, count.to_le_bytes().to_vec())
+                    } else {
+                        (FrameType::Err, b"fetch failed".to_vec())
+                    };
+                    assert_eq!(last, expected, "{case}");
+                    assert_eq!(is_logged, got < 3, "{case}: {events:?}");
+                    assert!(got == 3 || !is_through, "{case}");
                     // It got each message that it holds, and it can go on with the next request.
                     assert_eq!(got, consumer.in_flight() as usize, "{case}");
                     let rest = messages_and_batches(&consumer.ask(verb, 10)).0;
@@ -1079,11 +1094,10 @@ fn an_answer_ends_when_a_message_cannot_be_read() {
                     if is_through {
                         break;
                     }
-                    if last == FrameType::Err {
-                        most = most.max(got);
-                    }
+                    seen[got] += 1;
                 }
-                assert_eq!(most, 2, "{kind}, {verb:?}, {takes_batches}");
+                let is_seen = seen[..3].iter().all(|count| *count > 0);
+                assert!(is_seen, "{kind}, {verb:?}, {takes_batches}: {seen:?}");
             }
         }
     }

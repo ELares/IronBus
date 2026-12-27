@@ -97,14 +97,12 @@ struct Consumer<'a> {
 impl Consumer<'_> {
     /// The answers to these requests, which must not take long.
     fn send(&mut self, requests: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
         let started = Instant::now();
-        let engine = &self.broker.engine;
-        self.session.process(engine, requests, &mut out).unwrap();
+        let answers = answers(&mut self.session, &self.broker.engine, requests);
         let took = started.elapsed();
         let is_soon = took < Duration::from_millis(PATIENCE_MS / 2);
         assert!(is_soon, "{}: {took:?}", self.broker.kind);
-        out
+        answers
     }
 
     /// Asks for so many messages.
@@ -153,6 +151,23 @@ fn a_consumer_does_not_wait_for_more_messages() {
             let mut consumer = broker.consumer();
             consumer.session.deliver_batch_enabled = gets_batches;
             only(7, &consumer.get(2));
+        }
+    }
+}
+
+/// A long answer is sent in parts. When the consumer has got one of them, the answer does not wait for more messages.
+#[test]
+fn a_consumer_does_not_wait_in_the_middle_of_an_answer() {
+    for kind in KINDS {
+        for gets_batches in [false, true] {
+            let broker = Broker::new(kind, config(60_000));
+            (7..10).for_each(|number| broker.publish(number, b""));
+            let mut consumer = broker.consumer();
+            consumer.session.deliver_batch_enabled = gets_batches;
+            // Each message is a part of its own.
+            consumer.session.portions = Portions { pass: 1, part: 1 };
+            let numbers: Vec<_> = consumer.get(4).into_iter().map(|got| got.1).collect();
+            assert_eq!(numbers, [7, 8, 9], "{kind}, {gets_batches}");
         }
     }
 }

@@ -21,8 +21,8 @@ use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
 use crate::open_segments::Permit;
 use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
-    add_anchor, window_end, write_footer, Limits, OwnedRecord, Position, RawByteRun, RecoveryScan,
-    Reserving, SegmentReader, SegmentWriter, StorageError,
+    add_anchor, len_between, window_end, write_footer, Limits, OwnedRecord, Position, RawByteRun,
+    RecoveryScan, Reserving, SegmentReader, SegmentWriter, StorageError,
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::{self, BodyChecksums, RecordView};
@@ -4688,6 +4688,35 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             }
         }
         Ok(out)
+    }
+
+    /// Whether the first record that a read from `offset` on finds certainly has more than `len` bytes in its file. Nothing of
+    /// it is read for that: a seek index knows the length of each record that has two strides or more. `false` also if this is
+    /// not known.
+    #[must_use]
+    pub fn is_longer_than(&self, offset: Offset, len: usize) -> bool {
+        let start = offset.get();
+        // A new log on a full disk has no segment yet.
+        let Some(slot) = self.segments.get(self.segment_index_for(start)) else {
+            return false;
+        };
+        let known = match &slot.compacted_covered {
+            None => self.with_segment_index(slot, |idx| {
+                let damage = idx.damage_from(start);
+                let end = damage.map_or(idx.flushed_end, |range| range.start_byte);
+                len_between(&idx.anchors, start, end)
+            }),
+            Some(cover) => self.sealed_reader_for(slot.id).and_then(|reader| {
+                self.with_compacted_index(slot.id, cover, &reader, |idx| {
+                    let at = idx.entries.partition_point(|entry| entry.0 < start);
+                    let next = idx.entries.get(at + 1);
+                    let end = next.map_or(idx.valid_end, |entry| entry.1);
+                    let entry = idx.entries.get(at)?;
+                    Some(end.saturating_sub(entry.1))
+                })
+            }),
+        };
+        matches!(known, Ok(Some(known)) if known > len as u64)
     }
 
     /// The opened [`SegmentReader`] for segment `id`, served from the resident reader cache (#808) for a

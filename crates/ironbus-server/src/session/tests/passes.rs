@@ -93,24 +93,6 @@ impl Way {
     }
 }
 
-/// Goes through the requests as the server does: if a pass does not need more bytes, the next one follows at once. Returns
-/// what there is to send after each pass.
-fn passes(session: &mut Session, e: &TestEngine, mut requests: &[u8]) -> Vec<Vec<u8>> {
-    let (mut passes, mut out) = (Vec::new(), Vec::new());
-    for _ in 0..1000 {
-        let began = out.len();
-        let progress = session.process(e, requests, &mut out).unwrap();
-        requests = &requests[progress.consumed..];
-        passes.push(out[began..].to_vec());
-        if progress.needed > 0 {
-            assert!(requests.len() < progress.needed);
-            return passes;
-        }
-        assert!(progress.consumed > 0, "a pass has to answer something");
-    }
-    panic!("there is no end");
-}
-
 /// A client gets the same answers in the same order, whether it sends its requests one by one or all at once. But the
 /// broker never has more to send at a time than one long answer after 64 KiB of others.
 #[test]
@@ -126,7 +108,7 @@ fn many_requests_are_not_answered_in_one_go() {
         let mut one_by_one = Vec::new();
         let mut longest = 0;
         for request in &requests {
-            let answer = passes(&mut session, &e, request).concat();
+            let answer = answers(&mut session, &e, request);
             longest = longest.max(answer.len());
             one_by_one.extend(answer);
         }
@@ -137,10 +119,11 @@ fn many_requests_are_not_answered_in_one_go() {
         // The last request has not come completely yet.
         requests.push(way.ask(0)[..3].to_vec());
         let at_once = passes(&mut session, &e, &requests.concat());
-        for answers in &at_once {
-            assert!(answers.len() < 64 * 1024 + longest, "{way:?}");
+        for pass in &at_once {
+            assert!(pass.frames.len() < 64 * 1024 + longest, "{way:?}");
         }
-        assert!(at_once.concat() == one_by_one, "{way:?}");
+        let at_once: Vec<_> = at_once.into_iter().flat_map(|pass| pass.frames).collect();
+        assert!(at_once == one_by_one, "{way:?}");
     }
 }
 
@@ -150,8 +133,9 @@ fn many_short_answers_are_sent_at_once() {
     let e = DirectEngine::new(engine());
     let mut session = connected_session(&e);
     let pings = frame(FrameType::Ping, b"").repeat(10_000);
-    let answers = passes(&mut session, &e, &pings);
-    assert_eq!(answers, [frame(FrameType::Pong, b"").repeat(10_000)]);
+    let passes = passes(&mut session, &e, &pings);
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0].frames, frame(FrameType::Pong, b"").repeat(10_000));
 }
 
 /// What the session keeps for the next publishes can be given back in between.
@@ -218,4 +202,21 @@ fn a_session_gives_back_the_memory_for_its_publishes() {
     assert_eq!(answers, [FrameType::PubAck, FrameType::Pong]);
     engine.shutdown().unwrap().unwrap();
     assert_eq!(actor.join().unwrap().flushed_offset().get(), 9);
+}
+
+/// What the caller has left in the buffer does not count, so that every pass does something.
+#[test]
+fn a_pass_ends_with_enough_answers_of_its_own() {
+    let e = DirectEngine::new(engine());
+    let mut session = connected_session(&e);
+    let pong = frame(FrameType::Pong, b"");
+    session.portions.pass = 2 * pong.len();
+    let pings = frame(FrameType::Ping, b"").repeat(5);
+    let (mut rest, mut out) = (&pings[..], vec![0; 100]);
+    for pongs in [2, 2, 1] {
+        let began = out.len();
+        let progress = session.process(&e, rest, &mut out).unwrap();
+        assert_eq!(out[began..], pong.repeat(pongs));
+        rest = &rest[progress.consumed..];
+    }
 }

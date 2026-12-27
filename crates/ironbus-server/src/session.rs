@@ -23,8 +23,8 @@ use crate::actor::{
 use crate::cluster::dataplane::FollowerReadOutcome;
 use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
-    DamageGap, Engine, EngineError, GroupRef, Poll, Settled, StreamBatch, StreamPart,
-    StreamRawBatch, Waiter,
+    DamageGap, Engine, EngineError, GroupRef, Poll, Settled, Size, StreamBatch, StreamPart,
+    StreamRawBatch, Waiter, Window,
 };
 // The Linux `sendfile(2)` zero-copy Tier-S types (#1034 / #658). Gated on `target_os = "linux"` — the
 // only target the splice path compiles on; every other target takes the userspace copy path and never
@@ -59,7 +59,7 @@ use ironbus_proto::message::{
     parse_connect_auth, produce_confirm_status, pub_ack_level, AckLevel, AckOp, ConsumeTier,
     CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, GapMarkerBody, InfoBody,
     NotLeaderBody, ProduceConfirmBody, PubAckBody, PubBody, StreamInfoResponseBody, TruncatedBody,
-    TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_BATCH_LEN, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
+    TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
 };
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
@@ -152,8 +152,8 @@ pub struct Progress {
     pub consumed: usize,
     /// The minimum length the POST-DRAIN buffer (after `consumed` bytes are drained) must reach
     /// before another `process` pass can make progress on the trailing partial frame. `0` if this pass
-    /// has ended early because its answers are long ([`ENOUGH_TO_SEND`]). There can be more complete
-    /// frames then, so the next pass should follow as soon as the answers are sent.
+    /// has ended early because its answers are long ([`Portions::pass`]). There can be more complete
+    /// frames then, and the last answer can go on, so the next pass should follow as soon as this one's answers are sent.
     pub needed: usize,
     /// Whether this pass processed any frame that may have advanced a work-group's committed cursor
     /// (an `Ack`/`Flow`), so the caller knows whether the interval checkpoint is worth running. It is
@@ -226,6 +226,7 @@ pub(crate) enum Silence {
 /// generation and shipped as a single `DeliverBatch` (its sealed prefix zero-copy); a length-1 run ships
 /// as a single per-record `Deliver`, byte-for-byte the unbatched path. For the engine, this consumer
 /// already holds the staged records; flushing only reseals their generation and frames them.
+#[derive(Debug)]
 struct StagedRun {
     /// The log offset of the FIRST staged record; the i-th staged record has offset `first_offset + i`.
     first_offset: u64,
@@ -235,6 +236,8 @@ struct StagedRun {
     /// The decoded records in offset order, held for the per-record tail / length-1 emit (the sealed
     /// prefix ships zero-copy from `read_range_raw`, so those decoded copies are simply dropped).
     records: Vec<OwnedRecord>,
+    /// So many bytes the records have together, as they are stored.
+    bytes: usize,
     /// The run's STAGED generation set (#1168), parallel to `records`: `generations[i]` is the claim
     /// generation THIS session was granted when it staged the record at `first_offset + i`. The
     /// flush-time engine reseal is GATED on it — an offset is resealed to `shared_generation` ONLY
@@ -251,6 +254,7 @@ impl StagedRun {
             first_offset: 0,
             shared_generation: 0,
             records: Vec::new(),
+            bytes: 0,
             generations: Vec::new(),
         }
     }
@@ -276,7 +280,13 @@ impl StagedRun {
     /// extends in LOCKSTEP with the records, so `generations[i]` always names the claim generation of
     /// the record at `first_offset + i` (#1168).
     fn push(&mut self, record: OwnedRecord, generation: u64) {
-        self.records.push(record);
+        let len = record.encoded_len();
+        self.bytes = self.bytes.saturating_add(len);
+        // Each message comes from a read of its own. There can be thousands in a batch, so the short ones must not keep what
+        // was read together with them.
+        let is_short = len < 4096;
+        self.records
+            .push(if is_short { record.detached() } else { record });
         self.generations.push(generation);
     }
 
@@ -284,11 +294,13 @@ impl StagedRun {
     /// a stale staged generation can never leak into a later run's reseal gate (#1168).
     fn clear(&mut self) {
         self.records.clear();
+        self.bytes = 0;
         self.generations.clear();
     }
 }
 
 /// What a client wants with a Flow or a Fetch.
+#[derive(Debug)]
 struct Wanted {
     /// At most this many messages and notices.
     messages: u32,
@@ -301,6 +313,7 @@ struct Wanted {
 }
 
 /// What it can get.
+#[derive(Debug)]
 struct Grant {
     /// At most this many messages and notices.
     messages: u32,
@@ -310,19 +323,100 @@ struct Grant {
     fills_window: bool,
 }
 
+/// How much of the answers is put together before it is sent.
+#[derive(Clone, Copy, Debug)]
+struct Portions {
+    /// With this many bytes of answers, a pass over the requests of a client ends, so that the answers are sent before the
+    /// next requests are looked at. Otherwise, a client could send many requests at once and make the broker hold the answers
+    /// to all of them. One answer to a consumer can also be that long. Then the pass ends in the middle of it ([`Answer`]).
+    /// It also ends once something is to be sent with `sendfile`, because that keeps a file open.
+    pass: usize,
+    /// At most this many bytes of messages are read for a consumer before they are added to its answer, unless it is one
+    /// message.
+    part: usize,
+}
+
+impl Default for Portions {
+    fn default() -> Self {
+        Portions {
+            pass: 64 * 1024,
+            // Each part takes a trip to the engine. With smaller parts, these would take a large share of the time.
+            part: 1024 * 1024,
+        }
+    }
+}
+
+impl Portions {
+    /// The same as [`Portions::part`], but not more than a quarter of the budget that a connection has (#275), of which 0 is
+    /// no limit. Until a batch is sent, it can take this memory three times: as messages, as it is stored, and as a frame.
+    fn part_within(self, budget: u64) -> usize {
+        if budget == 0 {
+            return self.part;
+        }
+        // Even smaller parts would only take time.
+        let least = self.part.min(16 * 1024);
+        let quarter = usize::try_from(budget / 4).unwrap_or(usize::MAX);
+        quarter.clamp(least, self.part)
+    }
+}
+
 /// Why a search for messages has ended.
 enum Drained {
     /// There is nothing, and this is how the client can wait for something.
     Nothing(Waiter),
+    /// There is enough to send. After that, the answer goes on.
+    Paused,
     /// The client gets no more with this answer, although there can be more.
     Enough,
     /// The messages cannot be read. The client has been told, so its answer is complete.
     Failed,
 }
 
-/// The answer to a streaming consumer, as far as it has come.
-#[derive(Clone, Copy, Default)]
-struct Streamed {
+/// An answer to a consumer that goes on with the next pass.
+///
+/// It can have as many bytes as the budget of the connection (#275). The broker does not put all of that together before it
+/// sends anything. So a pass ends once there is enough to send ([`Portions::pass`]), and the next one goes on with the answer
+/// before it looks at the next request.
+#[derive(Debug)]
+enum Answer {
+    /// To a Flow or a Fetch.
+    Group(GroupAnswer),
+    /// To a streaming fetch.
+    Stream(StreamAnswer),
+}
+
+/// The answer to a Flow or a Fetch, as far as it has come.
+#[derive(Debug)]
+struct GroupAnswer {
+    wanted: Wanted,
+    grant: Grant,
+    /// So many messages and notices were found for it. This includes the messages that could not be sent to this client.
+    found: u32,
+    /// So many messages are in it.
+    delivered: u32,
+    /// So many bytes the messages have together.
+    bytes: u64,
+    /// The messages that are to be sent as one batch.
+    run: StagedRun,
+    /// The answer does not go on from this time on ([`Engine::end_of_answer`]). `None` before its first part is sent.
+    until: Option<u64>,
+}
+
+/// The answer to a streaming fetch, as far as it has come.
+#[derive(Debug)]
+struct StreamAnswer {
+    /// What the client can still get. `None` if the answer is complete.
+    rest: Option<Window>,
+    /// The client wants no messages from this offset on (#772).
+    end: Option<Offset>,
+    /// At most this many bytes. Each message counts as its record does, but with the payload that the client gets. The
+    /// window counts the payload as it is stored.
+    max_bytes: Option<usize>,
+    /// With this many messages, the answer fills the window of the connection, and that grows (#552).
+    full_at: Option<u32>,
+    /// Whether the messages come from this node's copy of a partition that another node leads (#735). Before the first
+    /// read, this only says that they can.
+    is_from_copy: bool,
     /// So many messages are in it.
     delivered: u32,
     /// So many bytes these messages have together.
@@ -332,7 +426,7 @@ struct Streamed {
 }
 
 /// Why a message cannot be sent to a client.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum NotSent {
     /// It is compressed, the client cannot read that, and the broker cannot decompress it.
     Compressed,
@@ -340,21 +434,23 @@ enum NotSent {
     TooLarge,
 }
 
-impl Streamed {
-    /// An answer that begins with a batch.
-    fn batch(delivered: u32, bytes: usize) -> Streamed {
-        Streamed {
-            delivered,
-            bytes,
-            unsent: None,
-        }
+impl StreamAnswer {
+    /// Whether the client can get this many bytes more. The first message can have any size.
+    fn has_room_for(&self, bytes: usize) -> bool {
+        let fits = |max| self.bytes.saturating_add(bytes) <= max;
+        self.delivered == 0 || self.max_bytes.map_or(true, fits)
     }
 
-    /// Ends the answer, which begins at `began` in `out`.
-    fn finish(self, began: usize, out: &mut Vec<u8>) {
+    fn add(&mut self, messages: u32, bytes: usize) {
+        self.delivered = self.delivered.saturating_add(messages);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    /// Ends the answer. Its last part begins at `began` in `out`.
+    fn finish(&self, began: usize, out: &mut Vec<u8>) {
         match self.unsent {
             // There is nothing else in the answer. Without an error, the client would take this for the end of the stream.
-            Some((offset, why)) if out.len() == began => {
+            Some((offset, why)) if self.delivered == 0 && out.len() == began => {
                 let why = match why {
                     NotSent::Compressed => {
                         "is compressed, and the broker cannot decompress it for this client"
@@ -381,13 +477,15 @@ fn deliver_body(record: &OwnedRecord, offset: u64, generation: u64) -> DeliverBo
     }
 }
 
-/// A stored message for a streaming consumer. It has no lease, and so no generation: the consumer commits by offset.
-fn streamed_body(record: &OwnedRecord) -> DeliverBody<'_> {
-    deliver_body(record, record.offset.get(), 0)
+/// A stored message for a streaming consumer, and how many bytes it has in its log. It has no lease, and so no generation: the
+/// consumer commits by offset.
+fn streamed(record: &OwnedRecord) -> (DeliverBody<'_>, usize) {
+    let message = deliver_body(record, record.offset.get(), 0);
+    (message, record.encoded_len())
 }
 
-/// The messages in a raw run for a streaming consumer, up to the first damaged one.
-fn messages_in(run: &RawByteRun) -> impl Iterator<Item = DeliverBody<'_>> {
+/// The same for the messages in a raw run, up to the first damaged one.
+fn messages_in(run: &RawByteRun) -> impl Iterator<Item = (DeliverBody<'_>, usize)> {
     let mut rest = &run.bytes[..];
     let mut next = run.first_offset.get();
     std::iter::from_fn(move || {
@@ -395,7 +493,7 @@ fn messages_in(run: &RawByteRun) -> impl Iterator<Item = DeliverBody<'_>> {
         rest = &rest[len..];
         let offset = next;
         next = next.saturating_add(1);
-        Some(DeliverBody {
+        let message = DeliverBody {
             offset,
             generation: 0,
             flags: record.flags.bits(),
@@ -403,7 +501,8 @@ fn messages_in(run: &RawByteRun) -> impl Iterator<Item = DeliverBody<'_>> {
             key: record.key,
             headers: record.headers,
             payload: record.payload,
-        })
+        };
+        Some((message, len))
     })
 }
 
@@ -507,6 +606,9 @@ pub struct Session {
     /// not ready). Bounded at [`MAX_PARKED_PRODUCES`] (the connection block-drains the front when acks
     /// lag arrivals). Empty (the `Default`) for a connection that never at-least-once-publishes.
     parked: VecDeque<ParkedPub>,
+    /// The answer that the next pass goes on with, if the last one has ended in the middle of it.
+    unfinished: Option<Answer>,
+    portions: Portions,
     /// The work-group this connection is subscribed to, set by SUB and cleared by UNSUB.
     /// Empty selects the default group (#9), so an unsubscribed consumer behaves exactly as
     /// before. FLOW fetches and ACKs route to this group.
@@ -1266,16 +1368,19 @@ impl Session {
         #[cfg(target_os = "linux")]
         self.pending_splices.clear();
         let result = loop {
-            #[cfg(target_os = "linux")]
-            let holds_files = !self.pending_splices.is_empty();
-            #[cfg(not(target_os = "linux"))]
-            let holds_files = false;
-            if holds_files || out.len().saturating_sub(began) >= ENOUGH_TO_SEND {
+            if self.has_enough_to_send(began, out) {
                 break Ok(Progress {
                     consumed,
                     needed: 0,
                     committed_progress,
                 });
+            }
+            if let Some(answer) = self.unfinished.take() {
+                match self.go_on(engine, answer, out) {
+                    Ok(c) => committed_progress |= c,
+                    Err(e) => break Err(e),
+                }
+                continue;
             }
             match decode_frame(&input[consumed..]).map_err(SessionError::BadFrame) {
                 Err(e) => break Err(e),
@@ -1391,8 +1496,9 @@ impl Session {
         // `produce_confirmed` tolerates the wait, so the head-of-line property holds for everyone else.
         //
         // The confirm for the one produce whose ack the cluster WITHHOLDS (#719) stays here: its producer
-        // could not place it before it has the ack.
-        if self.produced_l2 {
+        // could not place it before it has the ack. In the middle of an answer, no client expects anything else.
+        let is_in_answer = self.unfinished.is_some();
+        if self.produced_l2 && !is_in_answer {
             let withheld = match parked.front().map(|p| &p.waits_for) {
                 Some(WaitsFor::Replicas(offset)) => Some(*offset),
                 _ => None,
@@ -1408,7 +1514,7 @@ impl Session {
         // the scan or the drain, so a ping-only/consumer/non-transactional connection is byte-for-byte
         // unchanged (no actor round-trip for the scan). The scan itself is a no-op when there are no
         // in-doubt txns, so even a back-checking broker with nothing prepared pays ~nothing.
-        if self.registered_txn_listener() {
+        if self.registered_txn_listener() && !is_in_answer {
             drive_back_check(engine, member_id, self.tenant.as_ref(), out);
         }
         // Persist the (possibly non-empty) pipelined window back onto the session (#1045), so produces
@@ -1493,6 +1599,32 @@ impl Session {
         self.parked.len()
     }
 
+    /// Whether the answers that begin at `began` in `out` are to be sent before anything is added to them
+    /// ([`Portions::pass`]).
+    fn has_enough_to_send(&self, began: usize, out: &[u8]) -> bool {
+        #[cfg(target_os = "linux")]
+        if !self.pending_splices.is_empty() {
+            return true;
+        }
+        out.len().saturating_sub(began) >= self.portions.pass
+    }
+
+    /// Goes on with an answer. What it returns has the same meaning as with [`Session::dispatch`].
+    fn go_on<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+        &mut self,
+        engine: &E,
+        answer: Answer,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, SessionError> {
+        match answer {
+            Answer::Group(answer) => {
+                self.answer_group(engine, answer, out)?;
+                Ok(self.unfinished.is_none())
+            }
+            Answer::Stream(answer) => self.answer_stream(engine, answer, out).map(|()| false),
+        }
+    }
+
     /// Dispatches one decoded frame, returning whether it may have advanced a work-group's committed
     /// cursor (so the caller knows whether to run the interval checkpoint). A `Ping`/`Connect`/`Pub`
     /// returns `false`: a ping changes no cursor (and must not reach the actor's checkpoint path, so a
@@ -1556,14 +1688,16 @@ impl Session {
             }
             Some(FrameType::Flow) => {
                 self.require_scope(crate::auth::Scope::Subscribe, "Flow", out)?;
-                self.handle_flow(engine, body, out).map(|()| true)
+                self.handle_flow(engine, body, out)?;
+                Ok(self.unfinished.is_none())
             }
             // The batch-pull FETCH (#489): the amortized twin of Flow. It runs the SAME per-record poll
             // loop bounded by max_records/max_bytes/expires/no_wait, so it returns `true` to run the
             // interval checkpoint exactly like Flow (it commits cursor progress the same way).
             Some(FrameType::Fetch) => {
                 self.require_scope(crate::auth::Scope::Subscribe, "Fetch", out)?;
-                self.handle_fetch(engine, body, out).map(|()| true)
+                self.handle_fetch(engine, body, out)?;
+                Ok(self.unfinished.is_none())
             }
             // The Tier-S STREAMING fetch (#544): a consumer-managed-offset contiguous read. It grants
             // NO lease and writes NO cursor, so it never commits progress and there is nothing for the
@@ -2495,26 +2629,32 @@ impl Session {
     /// [`Poll::Passed`], and the consumer's next request goes on there. `None` stands for [`MAX_QUIET_NANOS`] from
     /// the first of these polls on.
     ///
-    /// If there is nothing and the consumer `can_wait`, it also learns how ([`Engine::wait_for`]).
+    /// From `end` on, there is nothing. If there is nothing before that and the consumer `can_wait`, it also learns how
+    /// ([`Engine::wait_for`]).
     ///
     /// # Errors
     /// Returns [`SessionError::ActorGone`] if the actor exited before the poll.
     fn poll_next<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &self,
         engine: &E,
+        end: Option<u64>,
         quiet_until: &mut Option<u64>,
         can_wait: bool,
     ) -> Result<(Result<Poll, EngineError>, Option<Waiter>), SessionError> {
         let member = self.member_id.0;
         loop {
             let (poll, waiter, now) = self.with_group(engine, move |e, group| {
+                let now = e.now_monotonic();
+                if end.is_some_and(|end| now >= end) {
+                    return (Ok(Poll::Idle), None, now);
+                }
                 let poll = e.poll_group(group, member);
                 // In the same step, so that nothing can change in between.
                 let waiter = match poll {
                     Ok(Poll::Idle) if can_wait => e.wait_for(group, member),
                     _ => None,
                 };
-                (poll, waiter, e.now_monotonic())
+                (poll, waiter, now)
             })?;
             let is_quiet = match &poll {
                 Ok(Poll::Passed) => true,
@@ -2799,19 +2939,16 @@ impl Session {
             && !self.priority_bound
     }
 
-    /// How many bytes this client gets for a message. The broker decompresses a compressed one for a client that cannot
-    /// read it (#1066).
-    fn size_for_client(&self, message: &DeliverBody<'_>) -> usize {
+    /// How long the payload of this message is for this client. The broker decompresses a compressed one for a client that
+    /// cannot read it (#1066).
+    fn payload_len_for_client(&self, message: &DeliverBody<'_>) -> usize {
         let is_compressed = RecordFlags::from_bits(message.flags).contains(RecordFlags::COMPRESSED);
-        let payload = match read_descriptor(message.payload) {
+        match read_descriptor(message.payload) {
             Ok((_, _, len, _)) if is_compressed && !self.compressed_delivery_enabled => {
                 usize::try_from(len).unwrap_or(usize::MAX)
             }
             _ => message.payload.len(),
-        };
-        payload
-            .saturating_add(message.key.len())
-            .saturating_add(message.headers.len())
+        }
     }
 
     /// Sends one message in a `Deliver` frame of its own. A client that cannot read compressed messages gets them
@@ -2832,30 +2969,41 @@ impl Session {
         encode_deliver_frame(&message, out).map_err(|_| NotSent::TooLarge)
     }
 
-    /// Goes on with a streaming answer and sends these messages, each in a frame of its own. The answer ends before a
-    /// message that cannot be sent to this client. It also ends before one with which it would have more than `max_bytes`,
-    /// unless that is the first one. The engine does not read more than that, but decompressed messages are larger.
+    /// Adds messages to a streaming answer, each in a frame of its own. `size` is what the answer has got from `window` before
+    /// them.
+    ///
+    /// The answer ends before a message that cannot be sent to this client, and before one with which it would have too many
+    /// bytes. The engine does not read more than the client can get, but decompressed messages are larger. They can also be
+    /// too much for one part of the answer. Then the next part starts with the message that comes next, and reads it again.
     fn send_streamed<'m>(
         &self,
-        mut streamed: Streamed,
-        messages: impl IntoIterator<Item = DeliverBody<'m>>,
-        max_bytes: Option<usize>,
+        answer: &mut StreamAnswer,
+        window: Window,
+        mut size: Size,
+        messages: impl IntoIterator<Item = (DeliverBody<'m>, usize)>,
         out: &mut Vec<u8>,
-    ) -> Streamed {
-        for message in messages {
-            streamed.bytes = streamed
-                .bytes
-                .saturating_add(self.size_for_client(&message));
-            if streamed.delivered > 0 && max_bytes.is_some_and(|max| streamed.bytes > max) {
-                break;
+    ) {
+        let began = out.len();
+        for (message, stored_len) in messages {
+            if out.len() - began >= window.part_bytes {
+                answer.rest = Some(window.without(size, Offset::new(message.offset)));
+                return;
+            }
+            let without_payload = stored_len.saturating_sub(message.payload.len());
+            let bytes = without_payload.saturating_add(self.payload_len_for_client(&message));
+            if !answer.has_room_for(bytes) {
+                answer.rest = None;
+                return;
             }
             if let Err(why) = self.send_message(&message, out) {
-                streamed.unsent = Some((message.offset, why));
-                break;
+                answer.unsent = Some((message.offset, why));
+                answer.rest = None;
+                return;
             }
-            streamed.delivered = streamed.delivered.saturating_add(1);
+            answer.add(1, bytes);
+            size.messages += 1;
+            size.bytes += stored_len;
         }
-        streamed
     }
 
     /// Flushes a staged CONTIGUOUS run (#546, M1-I8) and returns how many records it delivered. A
@@ -2871,7 +3019,8 @@ impl Session {
     /// The engine reseal is GATED on the run's STAGED generations (#1168): each offset is resealed ONLY
     /// while its current lease generation is exactly the one THIS session drew when it staged the record
     /// (`run.generations`), so the reseal can never clobber a COMPETING consumer's newer mid-drain
-    /// reclaim (reachable only under a pathological near-zero visibility window). A gate-SKIPPED offset
+    /// reclaim (which takes a near-zero visibility window or a client that is very slow with the parts of
+    /// its answer that came before). A gate-SKIPPED offset
     /// is still DELIVERED in place under the (now stale) shared generation rather than dropped from the
     /// run: the batch frame is POSITIONAL (one `first_offset`, one `generation`), so excising an
     /// interior record would split the frame for zero correctness gain, and the stale token is harmless
@@ -2963,8 +3112,8 @@ impl Session {
     /// then the ACTIVE-tail remainder `records[sealed..]` per-record. Returns the total delivered. Shared
     /// by [`Session::flush_run`]'s copy path and the `sendfile(2)` path's copy-fallback (#1175), so the
     /// batch framing has ONE source of truth. `sealed == 0` ships the WHOLE run per-record (an encrypted
-    /// log / raw-read-error degrade), never an empty batch frame on the wire. So does a prefix that does
-    /// not fit into a frame, because its first record is too large for a batch.
+    /// log / raw-read-error degrade), never an empty batch frame on the wire. A run always fits into a
+    /// frame, because it is no longer than a part of an answer ([`Portions::part`]).
     fn emit_work_batch_copy(
         &self,
         sealed: usize,
@@ -3098,7 +3247,7 @@ impl Session {
             deadline: None,
             patience: Duration::from_millis(self.consume_longpoll_ms),
         };
-        self.deliver(engine, &wanted, out)
+        self.deliver(engine, wanted, out)
     }
 
     /// Handles a Fetch (#489): a Flow with more limits. See [`Session::deliver`].
@@ -3137,7 +3286,7 @@ impl Session {
             deadline,
             patience,
         };
-        self.deliver(engine, &wanted, out)
+        self.deliver(engine, wanted, out)
     }
 
     /// Answers a Flow or a Fetch: with the messages that are ready, with notices about messages that nobody gets any more,
@@ -3150,36 +3299,67 @@ impl Session {
     /// - so long that the client runs out of time for the messages that it holds,
     /// - while the answers to earlier requests are not sent yet.
     ///
+    /// A long answer is sent in parts ([`Answer`]). If the client takes them so slowly that it would run out of time for the
+    /// first messages, the answer ends early ([`Engine::end_of_answer`]).
+    ///
     /// # Errors
     /// [`SessionError::EngineFatal`] or [`SessionError::ActorGone`]. If the messages cannot be read for another reason, an
-    /// `Err` ends the answer instead of the `FlowEnd`.
+    /// `Err` ends the answer instead of the `FlowEnd`, unless there is something in the answer already. Then the next
+    /// request gets the `Err`, because a client that gets one does not look at the rest of the answer.
     fn deliver<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &mut self,
         engine: &E,
-        wanted: &Wanted,
+        wanted: Wanted,
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
-        let grant = self.grant(engine, wanted)?;
+        let grant = self.grant(engine, &wanted)?;
+        let answer = GroupAnswer {
+            wanted,
+            grant,
+            found: 0,
+            delivered: 0,
+            bytes: 0,
+            run: StagedRun::new(),
+            until: None,
+        };
+        self.answer_group(engine, answer, out)
+    }
+
+    /// Goes on with the answer to a Flow or a Fetch. See [`Answer`].
+    fn answer_group<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+        &mut self,
+        engine: &E,
+        mut answer: GroupAnswer,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SessionError> {
         // This is real time, not that of the engine's clock.
         let started = Instant::now();
-        let mut patience = wanted.patience;
-        let mut delivered = 0u32;
         loop {
-            let can_wait = started.elapsed() < patience;
-            match self.drain(engine, wanted, &grant, can_wait, &mut delivered, out)? {
+            let can_wait = started.elapsed() < answer.wanted.patience;
+            match self.drain(engine, &mut answer, can_wait, out)? {
                 Drained::Failed => return Ok(()),
                 Drained::Enough => break,
+                Drained::Paused => {
+                    // The client gets something now, so the answer does not wait for more after that.
+                    answer.wanted.patience = Duration::ZERO;
+                    if answer.until.is_none() {
+                        answer.until = Some(engine.with(|e| e.end_of_answer())?);
+                    }
+                    self.unfinished = Some(Answer::Group(answer));
+                    return Ok(());
+                }
                 Drained::Nothing(waiter) => {
                     let elapsed = started.elapsed();
-                    patience = patience.min(elapsed.saturating_add(waiter.limit()));
+                    let patience = &mut answer.wanted.patience;
+                    *patience = elapsed.saturating_add(waiter.limit()).min(*patience);
                     waiter.sleep(patience.saturating_sub(elapsed), engine.consume_wait_spin());
                 }
             }
         }
-        if grant.fills_window && delivered == grant.messages {
+        if answer.grant.fills_window && answer.delivered == answer.grant.messages {
             self.credit_keep_up();
         }
-        reply(out, FrameType::FlowEnd, &delivered.to_le_bytes());
+        reply(out, FrameType::FlowEnd, &answer.delivered.to_le_bytes());
         Ok(())
     }
 
@@ -3221,44 +3401,44 @@ impl Session {
         Ok(grant)
     }
 
-    /// Sends what is ready, up to the limits, and adds the number of messages to `delivered`. If there is nothing, not even
+    /// Adds what is ready to the answer, up to the limits and as much as should be sent at once. If there is nothing, not even
     /// a notice, the client `can_wait` for something.
     fn drain<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &mut self,
         engine: &E,
-        wanted: &Wanted,
-        grant: &Grant,
+        answer: &mut GroupAnswer,
         can_wait: bool,
-        delivered: &mut u32,
         out: &mut Vec<u8>,
     ) -> Result<Drained, SessionError> {
+        let began = out.len();
         let spans = engine.span_sink();
         // A client that knows batches gets messages that follow each other in one frame (#546). They wait in `run` until
-        // something else comes. A batch has the messages as they are stored, so there is a compressed one in it only if
-        // the client can read it (#1066). The largest messages only fit into a frame without the rest of their records.
+        // something else comes, or the next one would be too much for a batch. A batch has the messages as they are
+        // stored, so there is a compressed one in it only if the client can read it (#1066).
         let is_batched = self.tierw_batchable();
         let reads_compressed = self.compressed_delivery_enabled;
+        let batch_bytes = self
+            .portions
+            .part_within(self.credit_ceiling_bytes(engine)?);
         let fits_a_batch = |record: &OwnedRecord| {
             let can_be_read = reads_compressed || !record.flags.contains(RecordFlags::COMPRESSED);
-            is_batched && can_be_read && record.encoded_len() <= MAX_BATCH_LEN
+            is_batched && can_be_read && record.encoded_len() <= batch_bytes
         };
-        let mut run = StagedRun::new();
+        let end = answer.wanted.deadline.into_iter().chain(answer.until).min();
         let mut scratch = Vec::new();
-        let mut quiet_until = wanted.deadline;
-        let mut bytes = 0u64;
-        for _ in 0..grant.messages {
-            if let Some(deadline) = wanted.deadline {
-                if engine.with(|e| e.now_monotonic())? >= deadline {
-                    break;
-                }
+        let mut quiet_until = answer.wanted.deadline;
+        while answer.found < answer.grant.messages {
+            if self.has_enough_to_send(began, out) {
+                return Ok(Drained::Paused);
             }
             // The size of a message is only known when it is already leased. So the last message can go over the limit,
             // and a client that holds nothing gets a message of any size.
-            if bytes >= grant.bytes {
+            if answer.bytes >= answer.grant.bytes {
                 break;
             }
+            let run = &mut answer.run;
             let can_wait = can_wait && out.is_empty() && run.is_empty();
-            let (found, waiter) = self.poll_next(engine, &mut quiet_until, can_wait)?;
+            let (found, waiter) = self.poll_next(engine, end, &mut quiet_until, can_wait)?;
             let found = match found {
                 Ok(found) => found,
                 Err(e) if e.is_fatal() => {
@@ -3267,26 +3447,36 @@ impl Session {
                 }
                 Err(e) => {
                     self.log_failed_fetch(engine, &e)?;
-                    self.flush_run(engine, &mut run, out)?;
+                    if answer.found > 0 {
+                        break;
+                    }
                     reply_err(out, "fetch failed");
                     return Ok(Drained::Failed);
                 }
             };
             let extends_run = match &found {
-                Poll::Message(d) => d.offset.get() == run.next_offset() && fits_a_batch(&d.record),
+                Poll::Message(d) => {
+                    let bytes = run.bytes.saturating_add(d.record.encoded_len());
+                    let follows = d.offset.get() == run.next_offset();
+                    follows && fits_a_batch(&d.record) && bytes <= batch_bytes
+                }
                 _ => false,
             };
             if !extends_run {
                 // The client gets everything in the order in which it was found.
-                let sent = self.flush_run(engine, &mut run, out)?;
-                *delivered = delivered.saturating_add(sent);
+                let sent = self.flush_run(engine, run, out)?;
+                answer.delivered = answer.delivered.saturating_add(sent);
             }
             match found {
                 Poll::Message(d) => {
+                    answer.found += 1;
                     let (record, token) = (d.record, d.token);
                     let (offset, generation) = (d.offset.get(), token.generation);
                     let message = deliver_body(&record, offset, generation);
-                    let size = self.size_for_client(&message);
+                    let size = self
+                        .payload_len_for_client(&message)
+                        .saturating_add(message.key.len())
+                        .saturating_add(message.headers.len());
                     let is_staged = fits_a_batch(&record);
                     if !is_staged {
                         if self.send_message(&message, out).is_err() {
@@ -3296,12 +3486,13 @@ impl Session {
                             })?;
                             continue;
                         }
-                        *delivered = delivered.saturating_add(1);
+                        answer.delivered = answer.delivered.saturating_add(1);
                     }
                     if let Some(sink) = &spans {
                         emit_consume_span(sink, &record.headers);
                     }
-                    bytes = bytes.saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
+                    let size = u64::try_from(size).unwrap_or(u64::MAX);
+                    answer.bytes = answer.bytes.saturating_add(size);
                     if is_staged {
                         if run.is_empty() {
                             run.begin(offset, generation);
@@ -3315,11 +3506,14 @@ impl Session {
                 },
                 // There is more to look at, but the client should not wait any longer for its answer.
                 Poll::Passed => break,
-                notice => self.send_notice(&notice, &mut scratch, out),
+                notice => {
+                    answer.found += 1;
+                    self.send_notice(&notice, &mut scratch, out);
+                }
             }
         }
-        let sent = self.flush_run(engine, &mut run, out)?;
-        *delivered = delivered.saturating_add(sent);
+        let sent = self.flush_run(engine, &mut answer.run, out)?;
+        answer.delivered = answer.delivered.saturating_add(sent);
         Ok(Drained::Enough)
     }
 
@@ -3396,15 +3590,15 @@ impl Session {
         // loopback streaming consumer is pinned at 64/RTT (the #464/#532 floor). The window AUTO-TUNES:
         // a streaming consumer that keeps pulling full window-bound batches grows it toward the ceiling,
         // filling the pipe. The byte budget (`max_bytes` below) stays the firm bound on bytes-per-fetch.
-        let window = self.credit_window(engine)?;
+        let credit_window = self.credit_window(engine)?;
         let ceiling_bytes = self.credit_ceiling_bytes(engine)?;
         // The number of records to serve: the client's request clamped to the per-consumer credit
         // window. A request of 0 (or a 0 window) serves nothing and replies an empty batch.
-        let mut want = req.max_records.min(window) as usize;
+        let mut want = req.max_records.min(credit_window) as usize;
         // COUNT-BOUND keep-up: the consumer asked for at least the whole window, so the window (not
         // `max_records`) capped this fetch. If it then returns a FULL window's worth, the consumer is
         // keeping up and could pull more per RTT, so the auto-tune grows toward the ceiling.
-        let window_was_binding = req.max_records >= window && window > 0;
+        let window_was_binding = req.max_records >= credit_window && credit_window > 0;
         // The byte cap: the smaller of the negotiated per-consumer byte budget and the client's
         // requested max_bytes (each `0` meaning unbounded), passed to the engine read as the contiguous
         // read's byte bound. `None` means unbounded (only the record count binds).
@@ -3413,14 +3607,6 @@ impl Session {
             cap => Some(usize::try_from(cap).unwrap_or(usize::MAX)),
         };
         let mut start = Offset::new(req.start_offset);
-        let began = out.len();
-        let group = self.subscription.clone();
-        let member = self.member_id.0;
-        // The NAMED stream this streaming fetch targets (#681 follow-up), `""` for the DEFAULT stream. A
-        // named-stream streaming consumer routes its contiguous read to that stream's OWN log via the
-        // engine's `*_in_stream` twins (threaded into the serve helpers below); the default stream is
-        // byte-for-byte unchanged.
-        let stream = self.stream.clone();
         // SEEK-BY-TIME (#772): when the fetch carries a start and/or end time, resolve them to log
         // offsets off the sparse `.tindex` BEFORE the read. `start_time` (when present) takes
         // PRECEDENCE over `start_offset` — it resolves its OWN start offset — and `end_time` resolves
@@ -3432,11 +3618,11 @@ impl Session {
         let mut end_offset: Option<Offset> = None;
         if has_time {
             let (st, et) = (req.start_time_ms, req.end_time_ms);
-            let (s, g) = (stream.clone(), group.clone());
+            let (stream, group) = (self.stream.clone(), self.subscription.clone());
             // #811 C2: resolve the seek-by-time bounds on the target stream's OWN shard.
             let shard = crate::actor::shard_of(&stream, engine.shard_count());
             match engine.with_on_shard(shard, move |e| {
-                e.stream_resolve_time_in_stream(&s, &g, st, et)
+                e.stream_resolve_time_in_stream(&stream, &group, st, et)
             })? {
                 Ok((resolved_start, resolved_end)) => {
                     if let Some(rs) = resolved_start {
@@ -3464,81 +3650,169 @@ impl Session {
                 want = want.min(usize::try_from(span).unwrap_or(usize::MAX));
             }
         }
-        // CLUSTER FOLLOWER-READ over the wire (#735, half B): if this node FOLLOWS the partition, serve the
-        // Tier-S streaming fetch from its OWN follower read plane via the #723 read-consistency tiers —
-        // fail-closed by the SAFE committed watermark `min(own_flushed, known_committed_hw)`, so a follower
-        // NEVER serves a record past the committed bar (CRAQ committed reads off a replica). This is the
-        // lease-FREE, cursor-FREE Tier-S contract, which is exactly the stateless follower-read shape (the
-        // follower serves via the read plane and never writes — single-writer preserved). SINGLE-NODE /
-        // no-cluster is BYTE-IDENTICAL: `cluster_follower_consume` returns `None` via a cheap default (no
-        // gate), so this branch is skipped and the normal (leader/local-engine) Tier-S path runs unchanged.
-        // A `Some` outcome means this node follows the partition: serve from the follower run (or, for a
-        // latest/dirty read above the safe bar, reply an empty batch — never a speculative unconfirmed
-        // serve; the dirty-tier leader confirm over the wire is the flagged follow-up).
-        //
-        // NAMED streams (#681 follow-up) are NOT in the cluster follower-read plane (that plane is the
-        // DEFAULT stream / DEFAULT_PARTITION concern), so only the default stream consults it — a named
-        // streaming fetch falls straight through to the local (leader/local-engine) serve below, keyed by
-        // (stream_id, group).
-        if self.stream.is_empty() && !has_time {
-            if let Some(outcome) = engine.cluster_follower_consume(
-                crate::cluster::client_ack::DEFAULT_PARTITION,
-                ReadTier::FollowerCommitted,
-                start,
-                want,
-                max_bytes,
-            ) {
-                let streamed = match outcome {
-                    // The checksums are verified again here, so a damaged message ends the answer.
-                    FollowerReadOutcome::Served(read) => {
-                        let messages = messages_in(&read.run);
-                        self.send_streamed(Streamed::default(), messages, max_bytes, out)
-                    }
-                    // A read above the safe watermark gets nothing: never a speculative, unconfirmed serve.
-                    // The client reads again. (Asking the leader over the wire is the flagged follow-up.)
-                    FollowerReadOutcome::ConfirmWithLeader { .. } => Streamed::default(),
-                };
-                // The answer ends like that of a leader. There is no keep-up auto-tune on the follower path (the
-                // credit window is the leader engine's concern).
-                streamed.finish(began, out);
+        let part_bytes = self.portions.part_within(ceiling_bytes);
+        let window = Window::new(start, want, max_bytes).in_parts_of(part_bytes);
+        let answer = StreamAnswer {
+            rest: Some(window),
+            end: end_offset,
+            max_bytes,
+            full_at: window_was_binding.then_some(credit_window),
+            // NAMED streams (#681 follow-up) are NOT in the cluster follower-read plane (that plane is the DEFAULT
+            // stream / DEFAULT_PARTITION concern), so only the default stream consults it. A time-bounded fetch
+            // resolves on the LOCAL/leader engine, as said above.
+            is_from_copy: self.stream.is_empty() && !has_time,
+            delivered: 0,
+            bytes: 0,
+            unsent: None,
+        };
+        self.answer_stream(engine, answer, out)
+    }
+
+    /// Goes on with the answer to a streaming fetch. See [`Answer`].
+    fn answer_stream<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+        &mut self,
+        engine: &E,
+        mut answer: StreamAnswer,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SessionError> {
+        let began = out.len();
+        while let Some(window) = answer.rest {
+            if self.has_enough_to_send(began, out) {
+                self.unfinished = Some(Answer::Stream(answer));
                 return Ok(());
             }
+            answer.rest = None;
+            if answer.is_from_copy {
+                if self.send_part_of_copy(engine, window, &mut answer, out) {
+                    continue;
+                }
+                // Not any more. What this node has itself can differ from what the client has got so far.
+                if window.is_rest {
+                    break;
+                }
+                answer.is_from_copy = false;
+            }
+            match self.send_part(engine, window, &mut answer, out)? {
+                Ok(()) => {}
+                // A client that gets an error does not look at the messages before it. The next fetch gets the error.
+                Err(_) if window.is_rest => break,
+                Err(e) if e.is_fatal() => {
+                    // It wedges every future op, so end the session rather than masquerade it as a transient
+                    // rejection (matching the Fetch/cumulative-ack paths).
+                    reply_err(out, "fatal storage error");
+                    return Err(SessionError::EngineFatal(e));
+                }
+                Err(e) => {
+                    // The wrong-mode reject (a non-streaming group) and an out-of-range start are client-visible,
+                    // recoverable rejections: surface the engine's typed reason and keep the connection open. Do NOT
+                    // also send a FlowEnd (the Err is the terminator), matching the Fetch error path.
+                    self.log_failed_fetch(engine, &e)?;
+                    reply_err_coded(out, e.code().as_str(), &e.to_string());
+                    return Ok(());
+                }
+            }
         }
-        // A consumer that advertised the DeliverBatch capability (#541) takes the RAW-FRAMED batch path:
-        // a contiguous run ships as ONE `DeliverBatch` (the on-disk frame bytes verbatim, sendfile-ready
-        // for #658) instead of N per-record `Deliver` frames, with no broker re-encode of the sealed run.
-        // A consumer that did NOT advertise it takes the byte-for-byte-unchanged per-record path below.
-        // Serve the batch (raw-framed if the consumer advertised DeliverBatch, else per-record), getting
-        // back how many records were delivered (`None` = a recoverable reject already replied as an Err,
-        // which is the response terminator, so there is no keep-up and no FlowEnd to add).
-        // A time-bounded fetch with an EXCLUSIVE end offset is served PER-RECORD so the end bound is
-        // enforced exactly per record (including over a compacted/sparse segment); the raw DeliverBatch
-        // path is kept only for the unbounded (offset-only or start-time-only) case, so it stays
-        // byte-identical (#772).
-        let streamed = if self.deliver_batch_enabled && end_offset.is_none() {
-            self.serve_stream_fetch_batch(
-                engine, &stream, &group, member, start, want, max_bytes, out,
-            )?
-        } else {
-            self.serve_stream_fetch_per_record(
-                engine, &stream, &group, member, start, want, max_bytes, end_offset, out,
-            )?
-        };
-        let Some(streamed) = streamed else {
-            // A recoverable engine reject already wrote its Err terminator; nothing more to send.
-            return Ok(());
-        };
         // CREDIT AUTO-TUNE keep-up (#552) on the lease-FREE Tier-S path: the consumer was window-bound
         // and the broker returned a FULL window's worth of records, so the consumer can pull more per
-        // RTT — grow the window toward the ceiling. This is THE removal of the 64/RTT loopback floor for
+        // RTT: grow the window toward the ceiling. This is THE removal of the 64/RTT loopback floor for
         // the streaming default: each successive full fetch grows the per-fetch window, so a fast
         // consumer's steady-state per-fetch size climbs from 64 toward the ceiling. A short batch (the
         // log ran dry) leaves `delivered < window`, so a caught-up consumer does not over-grow.
-        if window_was_binding && streamed.delivered >= window {
+        if answer.full_at.is_some_and(|full| answer.delivered >= full) {
             self.credit_keep_up();
         }
-        streamed.finish(began, out);
+        answer.finish(began, out);
         Ok(())
+    }
+
+    /// Reads the next part of a streaming answer with ONE actor round-trip, and adds it to the answer. That is the heart
+    /// of the Tier-S win versus the N per-record round-trips the Tier-W poll loop makes. The engine reads off the shared
+    /// durable read path, claims no lease, and writes no cursor.
+    ///
+    /// A consumer that advertised the `DeliverBatch` capability (#541) takes the RAW-FRAMED batch path: a contiguous run
+    /// ships as `DeliverBatch`es (the on-disk frame bytes verbatim), with no broker re-encode of the sealed run. When
+    /// this connection is `splice_enabled` (#1034 / #658: a plaintext wire on a Linux build with the operator's zero-copy
+    /// toggle on), their bodies are delivered by `sendfile(2)`. The bytes on the wire are the same. A consumer that cannot
+    /// read compressed messages (#1066) does not get that: only a copy of them can be decompressed.
+    ///
+    /// Any other consumer gets N per-record `Deliver` frames. So does a time-bounded fetch with an EXCLUSIVE end offset,
+    /// so that the end bound is enforced exactly per record (including over a compacted/sparse segment, #772).
+    ///
+    /// The inner error is that of the engine. Then nothing was added.
+    fn send_part<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+        &mut self,
+        engine: &E,
+        window: Window,
+        answer: &mut StreamAnswer,
+        out: &mut Vec<u8>,
+    ) -> Result<Result<(), EngineError>, SessionError> {
+        // The NAMED stream this streaming fetch targets (#681 follow-up), `""` for the DEFAULT stream.
+        let (stream, group) = (self.stream.clone(), self.subscription.clone());
+        let member = self.member_id.0;
+        // #811 C2: serve the contiguous batch from the target stream's OWN shard (default: shard 0).
+        let shard = crate::actor::shard_of(&stream, engine.shard_count());
+        if !self.deliver_batch_enabled || answer.end.is_some() {
+            let batch = engine.with_on_shard(shard, move |e| {
+                e.stream_fetch_in_stream(&stream, &group, member, window)
+            })?;
+            return Ok(batch.map(|batch| self.send_records(&batch, window, answer, out)));
+        }
+        #[cfg(target_os = "linux")]
+        if self.splice_enabled && self.compressed_delivery_enabled {
+            let batch = engine.with_on_shard(shard, move |e| {
+                e.stream_fetch_fd_in_stream(&stream, &group, member, window)
+            })?;
+            return Ok(batch.map(|batch| self.send_spliced_batch(batch, window, answer, out)));
+        }
+        let batch = engine.with_on_shard(shard, move |e| {
+            e.stream_fetch_raw_in_stream(&stream, &group, member, window)
+        })?;
+        Ok(batch.map(|batch| self.send_raw_batch(&batch, window, answer, out)))
+    }
+
+    /// CLUSTER FOLLOWER-READ over the wire (#735, half B): if this node FOLLOWS the partition, it serves the
+    /// Tier-S streaming fetch from its OWN follower read plane via the #723 read-consistency tiers,
+    /// fail-closed by the SAFE committed watermark `min(own_flushed, known_committed_hw)`, so a follower
+    /// NEVER serves a record past the committed bar (CRAQ committed reads off a replica). This is the
+    /// lease-FREE, cursor-FREE Tier-S contract, which is exactly the stateless follower-read shape (the
+    /// follower serves via the read plane and never writes, single-writer preserved).
+    ///
+    /// Adds the next part of the answer, or returns `false` if this node does not follow the partition. SINGLE-NODE /
+    /// no-cluster, that is a cheap default (no gate).
+    fn send_part_of_copy<
+        F: Filesystem + 'static,
+        C: Clock + Clone + 'static,
+        E: EngineAccess<F, C>,
+    >(
+        &self,
+        engine: &E,
+        window: Window,
+        answer: &mut StreamAnswer,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let (max_records, max_bytes) = window.limits();
+        let read = engine.cluster_follower_consume(
+            crate::cluster::client_ack::DEFAULT_PARTITION,
+            ReadTier::FollowerCommitted,
+            window.start,
+            max_records,
+            Some(max_bytes),
+        );
+        match read {
+            None => return false,
+            Some(FollowerReadOutcome::Served(read)) => {
+                let (run, size) = (&read.run, Size::of_run(&read.run));
+                if window.has_room_for(size.bytes) {
+                    // One read only returns messages of one segment, and only an empty one shows where the copy ends.
+                    answer.rest = window.after(size, run.next_offset);
+                    self.send_run(run, &[], window, Size::default(), answer, out);
+                }
+            }
+            // A read above the safe watermark gets nothing: never a speculative, unconfirmed serve.
+            // The client reads again. (Asking the leader over the wire is the flagged follow-up.)
+            Some(FollowerReadOutcome::ConfirmWithLeader { .. }) => {}
+        }
+        true
     }
 
     /// The shared compressed-delivery gate (#1066): given whether the consumer advertised it can decode
@@ -3570,273 +3844,162 @@ impl Session {
         Some((flags & !RecordFlags::COMPRESSED.bits(), Cow::Owned(plain)))
     }
 
-    /// The per-record half of [`Session::handle_stream_fetch`] (the consumer did NOT advertise
-    /// `DeliverBatch`): serves the contiguous run as N per-record `Deliver` frames. Returns what was
-    /// delivered, or `None` when a recoverable engine reject was surfaced as an `Err` terminator (so the
-    /// caller adds nothing). The caller ends the answer, after the shared #552 keep-up check, so both
-    /// batch halves terminate identically.
-    #[allow(clippy::too_many_arguments)]
-    fn serve_stream_fetch_per_record<
-        F: Filesystem + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
+    /// Adds a part of a streaming answer to it as N per-record `Deliver` frames.
+    fn send_records(
         &self,
-        engine: &E,
-        stream: &GroupName,
-        group: &GroupName,
-        member: MemberId,
-        start: Offset,
-        want: usize,
-        max_bytes: Option<usize>,
-        end_offset: Option<Offset>,
+        batch: &StreamBatch,
+        window: Window,
+        answer: &mut StreamAnswer,
         out: &mut Vec<u8>,
-    ) -> Result<Option<Streamed>, SessionError> {
-        let group = group.clone();
-        // Route by stream: a NAMED-stream streaming consumer (#681 follow-up) reads its OWN per-stream log
-        // via `stream_fetch_in_stream`; the DEFAULT stream (`stream` empty) routes to `stream_fetch_in`
-        // BYTE-FOR-BYTE (the engine method itself dispatches on the empty name). Both are the SAME
-        // lease-free contiguous read — only the log differs.
-        let stream = stream.clone();
-        // ONE actor round-trip serves the whole contiguous batch — the heart of the Tier-S win versus
-        // the N per-record round-trips the Tier-W poll loop makes. The engine reads off the shared
-        // durable read path, claims no lease, and writes no cursor.
-        // #811 C2: serve the contiguous batch from the target stream's OWN shard (default → shard 0).
-        let shard = crate::actor::shard_of(&stream, engine.shard_count());
-        match engine.with_on_shard(shard, move |e| {
-            e.stream_fetch_in_stream(&stream, &group, member, start, want, max_bytes)
-        })? {
-            Ok(StreamBatch { gap, records, .. }) => {
-                if let Some(gap) = gap {
-                    self.emit_damage(out, &mut Vec::new(), &gap);
-                }
-                // SEEK-BY-TIME exclusive end bound (#772): stop before the first record at or past
-                // the resolved end offset, so a `[start_time, end_time]` replay delivers exactly
-                // the records in the time window (exact even over a compacted/sparse segment where
-                // the count cap alone would over-read). No-op when there is no end bound.
-                let is_wanted = |r: &&OwnedRecord| end_offset.map_or(true, |end| r.offset < end);
-                let wanted = records.iter().take_while(is_wanted);
-                let messages = wanted.map(streamed_body);
-                let streamed = Streamed::default();
-                Ok(Some(self.send_streamed(streamed, messages, max_bytes, out)))
-            }
-            // A fatal engine error wedges every future op: end the session rather than masquerade it as
-            // a transient rejection (matching the Fetch/cumulative-ack paths).
-            Err(e) if e.is_fatal() => {
-                reply_err(out, "fatal storage error");
-                Err(SessionError::EngineFatal(e))
-            }
-            // The wrong-mode reject (a non-streaming group) and an out-of-range start are client-visible,
-            // recoverable rejections: surface the engine's typed reason and keep the connection open. Do
-            // NOT also send a FlowEnd (the Err is the terminator), matching the Fetch error path.
-            Err(e) => {
-                self.log_failed_fetch(engine, &e)?;
-                reply_err_coded(out, e.code().as_str(), &e.to_string());
-                Ok(None)
-            }
-        }
+    ) {
+        let size = self.send_gap(batch.gap.as_ref(), out);
+        // SEEK-BY-TIME exclusive end bound (#772): stop before the first record at or past the resolved end
+        // offset, so a `[start_time, end_time]` replay delivers exactly the records in the time window (exact
+        // even over a compacted/sparse segment where the count cap alone would over-read).
+        let is_wanted = |r: &OwnedRecord| answer.end.map_or(true, |end| r.offset < end);
+        let wanted = &batch.records[..batch.records.partition_point(is_wanted)];
+        let is_all = wanted.len() == batch.records.len();
+        answer.rest = batch.rest.filter(|_| is_all);
+        self.send_streamed(answer, window, size, wanted.iter().map(streamed), out);
     }
 
-    /// Emits a materialized [`StreamRawBatch`] (the COPY path): the contiguous SEALED prefix as ONE
-    /// `DeliverBatch` frame whose body is the on-disk frame bytes VERBATIM, then the ACTIVE-tail remainder
-    /// as per-record `Deliver`s. If there are compressed records in the prefix and the consumer cannot read
-    /// them (#1066), or the prefix is one record that is too large for a batch, all records go out as
-    /// `Deliver`s. Shared by the non-splice `serve_stream_fetch_batch` and the `sendfile(2)` path's
-    /// copy-fallback (#1034), so the framing has one source of truth.
-    fn emit_stream_raw_batch(
-        &self,
-        batch: &StreamRawBatch,
-        max_bytes: Option<usize>,
-        out: &mut Vec<u8>,
-    ) -> Streamed {
-        let StreamRawBatch { gap, raw, tail, .. } = batch;
+    /// Tells the client about the damaged messages that its answer begins after, and returns how much of the answer's window
+    /// this takes up.
+    fn send_gap(&self, gap: Option<&DamageGap>, out: &mut Vec<u8>) -> Size {
         if let Some(gap) = gap {
             self.emit_damage(out, &mut Vec::new(), gap);
         }
+        Size {
+            notices: usize::from(gap.is_some()),
+            ..Size::default()
+        }
+    }
+
+    /// Adds the messages of a raw run and those that follow it to a streaming answer, each in a frame of its own. `size` is
+    /// what the answer has got from `window` before them.
+    fn send_run(
+        &self,
+        run: &RawByteRun,
+        tail: &[OwnedRecord],
+        window: Window,
+        size: Size,
+        answer: &mut StreamAnswer,
+        out: &mut Vec<u8>,
+    ) {
+        let mut messages: Vec<_> = messages_in(run).collect();
+        if messages.len() as u64 == run.record_count {
+            messages.extend(tail.iter().map(streamed));
+        } else {
+            // A damaged message ends the run. Then the answer ends, too, and the next fetch starts with that message.
+            answer.rest = None;
+        }
+        self.send_streamed(answer, window, size, messages, out);
+    }
+
+    /// Adds a materialized [`StreamRawBatch`] to a streaming answer (the COPY path): the contiguous SEALED prefix as ONE
+    /// `DeliverBatch` frame whose body is the on-disk frame bytes VERBATIM, then the ACTIVE-tail remainder
+    /// as per-record `Deliver`s. If there are compressed records in the prefix and the consumer cannot read
+    /// them (#1066), or the prefix is one record that is too large for a batch, all records go out as
+    /// `Deliver`s. The `sendfile(2)` path uses this as its copy-fallback, too (#1034), so the framing has one
+    /// source of truth.
+    ///
+    /// CRC integrity is end-to-end: the stored bytes ship UNTOUCHED, so each record's header/body CRC is verified
+    /// by the client exactly as for a per-record `Deliver`.
+    fn send_raw_batch(
+        &self,
+        batch: &StreamRawBatch,
+        window: Window,
+        answer: &mut StreamAnswer,
+        out: &mut Vec<u8>,
+    ) {
+        let StreamRawBatch { raw, tail, .. } = batch;
+        let mut size = self.send_gap(batch.gap.as_ref(), out);
+        answer.rest = batch.rest;
         let header = DeliverBatchHeader {
             first_offset: raw.first_offset.get(),
             // No lease, no fence: a streaming batch carries generation 0, exactly as the per-record
             // streaming `Deliver`. The consumer commits by offset (StreamCommit).
             generation: 0,
-            // The record_count is bounded by `want` (a u32 on the wire), so this conversion never
+            // The record_count is bounded by the window (a u32 on the wire), so this conversion never
             // truncates a real batch; saturate defensively rather than wrap.
             record_count: u32::try_from(raw.record_count).unwrap_or(u32::MAX),
         };
         let is_compressed = raw.flags.contains(RecordFlags::COMPRESSED);
         let can_be_read = self.compressed_delivery_enabled || !is_compressed;
+        let bytes = raw.bytes.len();
         // A zero-record run is NOT framed (no empty batch on the wire). Any other one is framed DIRECTLY into
         // `out` in one pass (#812): the zero-copy `raw.bytes` segment slice is copied exactly once.
         if can_be_read
             && raw.record_count > 0
+            && answer.has_room_for(bytes)
             && encode_deliver_batch_frame(&header, &raw.bytes, out).is_ok()
         {
-            let batch = Streamed::batch(header.record_count, raw.bytes.len());
-            return self.send_streamed(batch, tail.iter().map(streamed_body), max_bytes, out);
+            answer.add(header.record_count, bytes);
+            size.messages = Size::of_run(raw).messages;
+            size.bytes = bytes;
+            self.send_streamed(answer, window, size, tail.iter().map(streamed), out);
+            return;
         }
-        let mut messages: Vec<_> = messages_in(raw).collect();
-        // A damaged message ends the run. Then the answer ends, too, and the next fetch starts with that message.
-        if messages.len() as u64 == raw.record_count {
-            messages.extend(tail.iter().map(streamed_body));
-        }
-        self.send_streamed(Streamed::default(), messages, max_bytes, out)
+        self.send_run(raw, tail, window, size, answer, out);
     }
 
-    /// Serves a Tier-S streaming fetch as a RAW-FRAMED `DeliverBatch` (#541, M1-I5), the batch-capable
-    /// half of [`Session::handle_stream_fetch`]. The contiguous SEALED prefix of the run ships as ONE
-    /// `DeliverBatch` frame whose body is the records' on-disk frame bytes VERBATIM (never re-encoded); any
-    /// ACTIVE-tail remainder follows as ordinary per-record `Deliver` frames, so the consumer always
-    /// receives one continuous contiguous run.
-    ///
-    /// When this connection is `splice_enabled` (#1034 / #658 — a plaintext wire on a Linux build with the
-    /// operator's zero-copy toggle on), the SEALED prefix is delivered by `sendfile(2)`: only the batch
-    /// frame HEADER enters `out` and the server splices the body straight from the segment's page cache
-    /// (see [`Session::serve_stream_fetch_batch_spliced`]). Otherwise the whole batch is framed into `out`
-    /// (the byte-identical copy path). Either way the wire bytes are identical and the client is oblivious.
-    ///
-    /// Returns what was delivered in TOTAL, or `None` when a recoverable engine reject was surfaced as an
-    /// `Err` terminator. The caller ends the answer, after the shared #552 keep-up check. CRC integrity is
-    /// end-to-end either way: the stored bytes ship UNTOUCHED, so each record's header/body CRC is verified
-    /// by the client exactly as for a per-record `Deliver`.
-    /// NO lease, NO generation fence, NO cursor write — the batch header's `generation` is `0`.
-    #[allow(clippy::too_many_arguments)]
-    fn serve_stream_fetch_batch<
-        F: Filesystem + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
-        &mut self,
-        engine: &E,
-        stream: &GroupName,
-        group: &GroupName,
-        member: MemberId,
-        start: Offset,
-        want: usize,
-        max_bytes: Option<usize>,
-        out: &mut Vec<u8>,
-    ) -> Result<Option<Streamed>, SessionError> {
-        // The zero-copy `sendfile(2)` path (#1034): a plaintext Linux connection with the operator toggle
-        // on. Every other case (TLS, non-Linux, kill-switch) falls through to the unchanged copy path. So does
-        // a consumer that cannot read compressed messages (#1066): only there they can be decompressed.
-        #[cfg(target_os = "linux")]
-        if self.splice_enabled && self.compressed_delivery_enabled {
-            return self.serve_stream_fetch_batch_spliced(
-                engine, stream, group, member, start, want, max_bytes, out,
-            );
-        }
-        let group = group.clone();
-        // Route by stream (#681 follow-up): a NAMED stream reads its OWN per-stream log via
-        // `stream_fetch_raw_in_stream`; the DEFAULT stream (`stream` empty) routes to `stream_fetch_raw_in`
-        // BYTE-FOR-BYTE. Same lease-free raw contiguous read — only the log differs.
-        let stream = stream.clone();
-        // #811 C2: serve the raw contiguous batch from the target stream's OWN shard (default → shard 0).
-        let shard = crate::actor::shard_of(&stream, engine.shard_count());
-        match engine.with_on_shard(shard, move |e| {
-            e.stream_fetch_raw_in_stream(&stream, &group, member, start, want, max_bytes)
-        })? {
-            Ok(batch) => Ok(Some(self.emit_stream_raw_batch(&batch, max_bytes, out))),
-            Err(e) if e.is_fatal() => {
-                reply_err(out, "fatal storage error");
-                Err(SessionError::EngineFatal(e))
-            }
-            Err(e) => {
-                self.log_failed_fetch(engine, &e)?;
-                reply_err_coded(out, e.code().as_str(), &e.to_string());
-                Ok(None)
-            }
-        }
-    }
-
-    /// The Linux `sendfile(2)` zero-copy sibling of [`Session::serve_stream_fetch_batch`] (#1034 / #658):
-    /// fetches the contiguous SEALED prefix as an FD RUN via [`crate::engine::Engine::stream_fetch_fd_in_stream`]
-    /// and, when one is available, writes ONLY the `DeliverBatch` frame HEADER into `out` and records a
-    /// [`SpliceDirective`] (the segment byte range whose body the server splices at `out.len()`) — the
-    /// batch body never enters userspace. The ACTIVE-tail remainder frames per-record exactly as the copy
-    /// path. When the fd path is not available for the window (encryption / compacted / remote / no-fd /
-    /// unindexed tail), the engine returns [`StreamFdBatch::Copy`] and this serves the materialized batch
-    /// byte-for-byte as the copy path. The two are byte-identical on the wire; the client is oblivious.
+    /// The Linux `sendfile(2)` zero-copy sibling of [`Session::send_raw_batch`] (#1034 / #658): writes ONLY the
+    /// `DeliverBatch` frame HEADER into `out` and records a [`SpliceDirective`] (the segment byte range whose
+    /// body the server splices at `out.len()`), so the batch body never enters `out`. The ACTIVE-tail remainder
+    /// frames per-record exactly as the copy path. When the fd path is not available for the window
+    /// (encryption / compacted / remote / no-fd / unindexed tail), the engine returns [`StreamFdBatch::Copy`],
+    /// and that is sent by the copy path. The two are byte-identical on the wire; the client is oblivious.
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
-    fn serve_stream_fetch_batch_spliced<
-        F: Filesystem + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
+    fn send_spliced_batch(
         &mut self,
-        engine: &E,
-        stream: &GroupName,
-        group: &GroupName,
-        member: MemberId,
-        start: Offset,
-        want: usize,
-        max_bytes: Option<usize>,
+        batch: StreamFdBatch,
+        window: Window,
+        answer: &mut StreamAnswer,
         out: &mut Vec<u8>,
-    ) -> Result<Option<Streamed>, SessionError>
-    where
-        <F as Filesystem>::File: 'static,
-    {
-        let group = group.clone();
-        let stream = stream.clone();
-        // #811 C2: fetch the fd run from the target stream's OWN shard (default → shard 0).
-        let shard = crate::actor::shard_of(&stream, engine.shard_count());
-        match engine.with_on_shard(shard, move |e| {
-            e.stream_fetch_fd_in_stream(&stream, &group, member, start, want, max_bytes)
-        })? {
-            Ok(StreamFdBatch::Fd {
-                holder,
-                file_offset,
-                len,
-                first_offset,
-                record_count,
-                tail,
-                next_offset: _,
-                gap,
-            }) => {
-                if let Some(gap) = &gap {
-                    self.emit_damage(out, &mut Vec::new(), gap);
-                }
-                let header = DeliverBatchHeader {
-                    first_offset: first_offset.get(),
-                    generation: 0,
-                    record_count: u32::try_from(record_count).unwrap_or(u32::MAX),
-                };
-                // The SEALED prefix as ONE DeliverBatch delivered by `sendfile(2)`: write only the fixed
-                // frame HEADER into `out`, then record the splice so the server writes the body straight
-                // from the page cache at `out.len()`. The framed length accounts for the spliced `len` body,
-                // so the wire frame is byte-identical to the copy path's `encode_deliver_batch_frame`. The
-                // engine reports an empty run, and one that does not fit into a frame, as `Copy`.
-                let framed = ironbus_proto::message::encode_deliver_batch_frame_header;
-                if framed(&header, len, out).is_err() {
-                    let unsent = Some((header.first_offset, NotSent::TooLarge));
-                    return Ok(Some(Streamed {
-                        unsent,
-                        ..Streamed::default()
-                    }));
-                }
-                self.pending_splices.push(SpliceDirective {
-                    out_pos: out.len(),
-                    holder,
-                    file_offset,
-                    len,
-                });
-                let batch = Streamed::batch(header.record_count, len);
-                let messages = tail.iter().map(streamed_body);
-                Ok(Some(self.send_streamed(batch, messages, max_bytes, out)))
+    ) {
+        let StreamFdBatch::Fd {
+            holder,
+            file_offset,
+            len,
+            first_offset,
+            record_count,
+            tail,
+            next_offset: _,
+            gap,
+            rest,
+        } = batch
+        else {
+            if let StreamFdBatch::Copy(batch) = batch {
+                self.send_raw_batch(&batch, window, answer, out);
             }
-            // The fd path was unavailable for this window: serve the materialized batch byte-for-byte as
-            // the copy path (the engine already fail-closed to a plain `StreamRawBatch`).
-            Ok(StreamFdBatch::Copy(batch)) => {
-                Ok(Some(self.emit_stream_raw_batch(&batch, max_bytes, out)))
-            }
-            Err(e) if e.is_fatal() => {
-                reply_err(out, "fatal storage error");
-                Err(SessionError::EngineFatal(e))
-            }
-            Err(e) => {
-                self.log_failed_fetch(engine, &e)?;
-                reply_err_coded(out, e.code().as_str(), &e.to_string());
-                Ok(None)
-            }
+            return;
+        };
+        let mut size = self.send_gap(gap.as_ref(), out);
+        let header = DeliverBatchHeader {
+            first_offset: first_offset.get(),
+            generation: 0,
+            record_count: u32::try_from(record_count).unwrap_or(u32::MAX),
+        };
+        // Write only the fixed frame HEADER into `out`, then record the splice so the server writes the body
+        // straight from the page cache at `out.len()`. The framed length accounts for the spliced `len` body, so
+        // the wire frame is byte-identical to the copy path's `encode_deliver_batch_frame`. The engine reports
+        // an empty run, and one that does not fit into a frame, as `Copy`.
+        let framed = ironbus_proto::message::encode_deliver_batch_frame_header;
+        if framed(&header, len, out).is_err() {
+            answer.unsent = Some((header.first_offset, NotSent::TooLarge));
+            return;
         }
+        self.pending_splices.push(SpliceDirective {
+            out_pos: out.len(),
+            holder,
+            file_offset,
+            len,
+        });
+        answer.rest = rest;
+        answer.add(header.record_count, len);
+        size.messages = usize::try_from(record_count).unwrap_or(usize::MAX);
+        size.bytes = len;
+        self.send_streamed(answer, window, size, tail.iter().map(streamed), out);
     }
 
     /// Handles a Tier-S periodic CUMULATIVE COMMIT (the tag-25 `StreamCommit` frame, #544 / M1-I7):
@@ -6359,12 +6522,6 @@ fn drive_back_check<
     }
 }
 
-/// With this many bytes of answers, a pass over the requests of a client ends, so that the answers are sent before the next
-/// requests are looked at. Otherwise, a client could send many requests at once and make the broker hold the answers to all
-/// of them. One answer to a consumer has at most as many bytes as its budget (#275), apart from its last message. A pass
-/// also ends after an answer that is sent with `sendfile`, because that keeps a file open.
-const ENOUGH_TO_SEND: usize = 64 * 1024;
-
 /// How long an answer to a consumer can be held up by messages that it does not get and is not told about, unless
 /// its request says how long the answer may take. See [`Session::poll_next`].
 const MAX_QUIET_NANOS: u64 = 1_000_000_000;
@@ -6873,6 +7030,7 @@ pub(crate) mod tests {
 
     mod consumer;
     mod large;
+    mod parts;
     mod passes;
     mod streaming;
     mod waiting;
@@ -7145,6 +7303,73 @@ pub(crate) mod tests {
             }
         }
         frames
+    }
+
+    /// What a client gets with one pass over its requests.
+    struct Pass {
+        frames: Vec<u8>,
+        /// So many batches came straight from the disk. That is only possible on Linux.
+        spliced: usize,
+        /// Whether the server looks after it if the position of the group has to be saved.
+        committed_progress: bool,
+    }
+
+    /// Goes through the requests of a client as the server does: if a pass does not need more bytes, the next one follows as
+    /// soon as `send` has got what this one has for the client.
+    fn each_pass<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static>(
+        session: &mut Session,
+        engine: &impl EngineAccess<F, C>,
+        mut requests: &[u8],
+        mut send: impl FnMut(&Session, Pass),
+    ) {
+        for _ in 0..10_000 {
+            let mut out = Vec::new();
+            let progress = session.process(engine, requests, &mut out).unwrap();
+            let sends = !out.is_empty();
+            #[cfg(target_os = "linux")]
+            let (frames, spliced) = {
+                let splices = session.take_splices();
+                let frames = sendfile_zerocopy::reconstruct_wire(&out, &splices);
+                (frames, splices.len())
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (frames, spliced) = (out, 0);
+            let pass = Pass {
+                frames,
+                spliced,
+                committed_progress: progress.committed_progress,
+            };
+            send(session, pass);
+            requests = &requests[progress.consumed..];
+            if progress.needed > 0 {
+                assert!(requests.len() < progress.needed);
+                assert!(session.unfinished.is_none(), "an answer has no end");
+                return;
+            }
+            assert!(progress.consumed > 0 || sends, "a pass has to do something");
+        }
+        panic!("there is no end");
+    }
+
+    /// The same without anything in between.
+    fn passes<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static>(
+        session: &mut Session,
+        engine: &impl EngineAccess<F, C>,
+        requests: &[u8],
+    ) -> Vec<Pass> {
+        let mut passes = Vec::new();
+        each_pass(session, engine, requests, |_, pass| passes.push(pass));
+        passes
+    }
+
+    /// The complete answers to these requests.
+    fn answers<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static>(
+        session: &mut Session,
+        engine: &impl EngineAccess<F, C>,
+        requests: &[u8],
+    ) -> Vec<u8> {
+        let passes = passes(session, engine, requests).into_iter();
+        passes.flat_map(|pass| pass.frames).collect()
     }
 
     fn produce<C: Clock + Clone>(e: &DirectEngine<InMemoryFs, C>, payload: &[u8]) {
@@ -13294,10 +13519,7 @@ pub(crate) mod tests {
         e: &DirectEngine<InMemoryFs, C>,
         credit: u32,
     ) -> Vec<(u64, u64)> {
-        let mut out = Vec::new();
-        s.process(e, &frame(FrameType::Flow, &credit.to_le_bytes()), &mut out)
-            .unwrap();
-        delivered_tokens(&out)
+        delivered_tokens(&flow(s, e, credit))
     }
 
     #[test]
@@ -19068,10 +19290,7 @@ pub(crate) mod tests {
         e: &DirectEngine<InMemoryFs, impl Clock + Clone + 'static>,
         credit: u32,
     ) -> Vec<u8> {
-        let mut out = Vec::new();
-        s.process(e, &frame(FrameType::Flow, &credit.to_le_bytes()), &mut out)
-            .unwrap();
-        out
+        answers(s, e, &frame(FrameType::Flow, &credit.to_le_bytes()))
     }
 
     #[test]

@@ -175,9 +175,7 @@ impl<'a, E: EngineAccess<InMemoryFs, ManualClock>> Consumer<'a, E> {
     }
 
     fn send(&mut self, requests: &[u8]) -> Vec<(FrameType, Vec<u8>)> {
-        let mut out = Vec::new();
-        self.session.process(self.e, requests, &mut out).unwrap();
-        decode_all(&out)
+        decode_all(&answers(&mut self.session, self.e, requests))
     }
 
     /// Asks once for so many messages from this offset on.
@@ -323,7 +321,7 @@ fn an_answer_has_the_messages_of_several_segments() {
 }
 
 /// A limit for the bytes of an answer only decides how many messages come at once. If the broker decompresses them, they
-/// count with the size that the consumer gets.
+/// count with the payload that the consumer gets.
 #[test]
 fn a_consumer_gets_the_same_messages_with_a_byte_limit() {
     for kind in KINDS {
@@ -390,12 +388,13 @@ fn an_answer_with_a_decompressed_message_is_as_long_as_its_byte_limit_allows() {
                 broker.publish(&vec![(RecordFlags::EMPTY, plain(0)); 3]);
                 let mut consumer = broker.consumer(takes_batches, false);
                 // Each message has a key with 4 bytes and headers with 2.
-                let mut size = lz4_compressible_payload().len() + 6;
+                let record = RECORD_HEADER_LEN + RECORD_TRAILER_LEN + 6;
+                let mut size = record + lz4_compressible_payload().len();
                 for count in 1..=4 {
                     let case = format!("{kind}, {takes_batches}, {max_segment_bytes}, {count}");
                     let got = consumer.fetch_up_to(0, 100, size as u64);
                     assert_eq!(got.len(), count, "{case}");
-                    size += plain(0).len() + 6;
+                    size += record + plain(0).len();
                     let got = consumer.fetch_up_to(0, 100, size as u64 - 1);
                     assert_eq!(got.len(), count, "{case}");
                 }
@@ -570,6 +569,8 @@ fn a_consumer_that_keeps_up_gets_more_at_once() {
 struct Follower {
     broker: Broker,
     copy: Log<InMemoryFs, ManualClock>,
+    /// It stops to follow after so many reads.
+    reads: std::cell::Cell<usize>,
 }
 
 impl EngineAccess<InMemoryFs, ManualClock> for Follower {
@@ -601,6 +602,7 @@ impl EngineAccess<InMemoryFs, ManualClock> for Follower {
         max_records: usize,
         max_bytes: Option<usize>,
     ) -> Option<FollowerReadOutcome> {
+        self.reads.set(self.reads.get().checked_sub(1)?);
         let read = self.copy.read_range_raw(from, max_records, max_bytes);
         let (run, fallback_from) = read.unwrap();
         let fallback_from = fallback_from.map(Offset::get);
@@ -620,25 +622,91 @@ fn a_follower_only_sends_messages_that_its_consumer_can_read() {
     }
 }
 
-fn check_follower(max_segment_bytes: u64) {
+/// A follower whose copy has all messages and one more. That one is only there to finish the segment before it.
+fn follower(max_segment_bytes: u64) -> Follower {
     let config = LogConfig {
         max_segment_bytes,
         ..LogConfig::default()
     };
     let mut copy = Log::open(InMemoryFs::new(), ManualClock::new(), config).unwrap();
-    // The last one is only there to finish the segment before it.
     for (flags, payload) in messages().iter().chain(&messages()[..1]) {
         copy.append(&append(*flags, payload)).unwrap();
     }
     copy.sync().unwrap();
-    let broker = Broker::new("default", 160);
-    let follower = Follower { broker, copy };
+    Follower {
+        broker: Broker::new("default", 160),
+        copy,
+        reads: std::cell::Cell::new(usize::MAX),
+    }
+}
+
+/// If a node stops to follow in the middle of an answer, the answer ends there. What the node has in its own log can be
+/// something else.
+#[test]
+fn an_answer_has_the_messages_of_one_node() {
+    let follower = follower(160);
+    let own: Vec<_> = (0..8)
+        .map(|number| (RecordFlags::EMPTY, format!("own {number}").into_bytes()))
+        .collect();
+    follower.broker.publish(&own);
+    for takes_batches in [false, true] {
+        let mut consumer = Consumer::new("default", &follower, takes_batches, true);
+        // Each part has one message.
+        consumer.session.portions = Portions { pass: 1, part: 1 };
+        for reads in 0..8 {
+            follower.reads.set(reads);
+            let got = consumer.fetch(0, 100);
+            let expected = if reads == 0 {
+                let own = own.iter().zip(0..);
+                own.map(|((_, payload), offset)| Got::Message(offset, payload.clone(), false))
+                    .collect()
+            } else {
+                expected(true)[..reads].to_vec()
+            };
+            assert!(got == expected, "{takes_batches}, {reads}: {got:?}");
+        }
+    }
+}
+
+/// A consumer that takes all it can get can get more with each request, whichever node answers.
+#[test]
+fn the_answers_of_a_follower_become_longer() {
+    let mut follower = follower(160);
+    let message = append(RecordFlags::EMPTY, b"one more");
+    for _ in 8..700 {
+        follower.copy.append(&message).unwrap();
+    }
+    follower.copy.sync().unwrap();
+    let mut consumer = Consumer::new("default", &follower, false, true);
+    consumer.session.credit_ceiling = Some(200);
+    let (mut start, mut lengths) = (0, Vec::new());
+    for _ in 0..5 {
+        let length = consumer.fetch(start, 1_000).len();
+        lengths.push(length);
+        start += length as u64;
+    }
+    assert_eq!(lengths, [64, 128, 192, 200, 116]);
+}
+
+fn check_follower(max_segment_bytes: u64) {
+    let follower = follower(max_segment_bytes);
     for takes_batches in [false, true] {
         for reads_compressed in [false, true] {
             let case = format!("{max_segment_bytes}, {takes_batches}, {reads_compressed}");
             let mut consumer = Consumer::new("default", &follower, takes_batches, reads_compressed);
             for max_bytes in [0, 1, 100, 200, 300, 8_220, 8_260, 10_000] {
-                let mut got = consumer.answers(100, max_bytes).concat();
+                // It is the same if the answer is sent in small parts.
+                let parts = [(1, 1), (100, 150), (200, 100)].map(|(pass, part)| {
+                    consumer.session.portions = Portions { pass, part };
+                    consumer.answers(100, max_bytes)
+                });
+                consumer.session.portions = Portions::default();
+                let answers = consumer.answers(100, max_bytes);
+                assert!(
+                    parts.iter().all(|parts| *parts == answers),
+                    "{case}: {parts:?}"
+                );
+                let mut got = answers.concat();
                 got.truncate(7);
                 assert!(got == expected(reads_compressed), "{case}: {got:?}");
             }

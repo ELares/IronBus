@@ -2667,6 +2667,7 @@ struct ServeFlags {
     /// The `sendfile(2)` MIN-SPLICE threshold in BYTES (#1198): `--min-splice-bytes <n>`. A spliceable
     /// run below this is served through the byte-identical copy path (the splice's fixed per-run costs
     /// only pay above it). `None` falls back to the 64 KiB default; `0` splices every non-empty run.
+    /// Above 256 KiB, only single long messages are spliced, because a batch has no more than that.
     min_splice_bytes: Option<u64>,
     /// The OTLP collector endpoint (#352): `--otlp-endpoint <url>`, e.g. `http://127.0.0.1:4317`
     /// (plaintext gRPC). `None` falls back to the default endpoint when export is on. Read only when
@@ -5936,6 +5937,7 @@ struct ServeConfig {
     /// a spliceable run below this many on-disk bytes is served through the byte-identical copy path
     /// (the splice's fixed per-run costs — syscall + directive bookkeeping + interleaved socket writes
     /// — only pay once the avoided body copy is large enough). `0` splices every non-empty run.
+    /// Above 256 KiB, only single long messages are spliced, because a batch has no more than that.
     /// Threaded into [`EngineConfig::min_splice_bytes`]; `--no-zero-copy-sendfile` remains the full
     /// kill-switch. See `ironbus_server::engine::DEFAULT_MIN_SPLICE_BYTES` for the measured basis.
     /// Server-only — read ONLY by the `#[cfg(unix)]` serve path (`open_engine_with`), so on a

@@ -66,14 +66,24 @@ bounded by a specific knob or a per-segment constant, cited to the code.
 
 ### 1. Per-connection in-flight messages (the dominant term)
 
-The messages for a consumer are in RAM until the answer that they are in has been
-sent (`Session::drain` in `crates/ironbus-server/src/session.rs`). An answer has
-at most as much as the connection may hold. If the broker decompresses messages
-because the client cannot read compressed ones, they count with their full size
-here. A client can send many requests at once. As soon as the answers have 64 KiB
-(`ENOUGH_TO_SEND`), the broker sends them before it looks at the next request, so
-a connection has no more than one long answer in RAM. Two per-connection knobs
-bound this, and the effective bound is the smaller of the two:
+An answer to a consumer has at most as much as the connection may hold, but it is
+never in RAM as a whole (`Session::process` in
+`crates/ironbus-server/src/session.rs`). The broker reads a part of the messages,
+and sends what it has as soon as that is 64 KiB. Only then does it go on with the
+next part, or with the next request, so it does not matter how long an answer is
+or how many requests a client sends at once. A part has at most a quarter of
+`consumer_credit_bytes` (below), but at least 16 KiB and at most 1 MiB
+(`Portions`), or it is one message that is longer. It can be in RAM up to three
+times: as it was read, as it is stored or decompressed, and in the frames that are
+sent.
+
+This budget, and the guard at the start, still count everything that a connection
+can hold, although most of that has already been sent. This is more than a
+connection takes, unless its messages have more than about a third of
+`consumer_credit_bytes`. If the broker decompresses messages because the client
+cannot read compressed ones, they count with their full size here. Two
+per-connection knobs bound what a connection can hold, and the effective bound is
+the smaller of the two:
 
 - `consumer_credit` (`--consumer-credit`, default **2048** = the auto-tune
   CEILING, `DEFAULT_CONSUMER_CREDIT` in `crates/ironbus-server/src/engine.rs`):
