@@ -1923,6 +1923,8 @@ pub struct HousekeepingFailures {
     pub idle_groups: u64,
     /// Saving the position of a consumer group. If the broker crashes, the group gets some messages again.
     pub positions: u64,
+    /// Deleting what is no longer needed of the transactions.
+    pub transactions: u64,
 }
 
 /// The durable counters-snapshot format version (#98). A future field addition bumps this only if
@@ -6424,7 +6426,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 &marked
             }
         };
-        self.reserve_tenant_bytes(&id, message, subject)?;
+        // For the message of a transaction, there is room since it was prepared.
+        if !dedup.is_some_and(|message| numbered::is_of_txn(message.producer_id)) {
+            self.reserve_tenant_bytes(&id, self.stored_len(&id, message, subject))?;
+        }
         // A priority stream is in the map of the partitioned ones, too, so it comes first (#553).
         let (part, offset) = if self.priority_streams.contains(&id) {
             let (level, offset) = self.produce_priority(&id, message, priority)?;

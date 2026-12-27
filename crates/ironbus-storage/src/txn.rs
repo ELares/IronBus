@@ -10,10 +10,14 @@
 //! A start reads all of them in their order, and so knows the same transactions as before ([`TxnTable`]). It steps over records
 //! that it cannot read.
 //!
+//! Most of these records are not needed for long: an open transaction only until it ends, and a result until there are many
+//! newer ones. So from time to time, the store *cleans* its log ([`TxnStore::clean`]).
+//!
 //! Whatever this store confirms is on the disk. The engine makes sure that this and the log of a stream fit each other.
 
+use crate::compaction::CompactionConfig;
 use crate::fs::Filesystem;
-use crate::log::{Append, Log, LogConfig};
+use crate::log::{Append, Log, LogConfig, RetentionBounds};
 use crate::segment::StorageError;
 use ironbus_core::clock::Clock;
 use ironbus_core::crc::crc32c;
@@ -42,6 +46,20 @@ const OP_KIND_ROLLED_BACK: u8 = 1;
 
 /// This stands for the place of the record itself.
 const HERE: u64 = u64::MAX;
+
+/// The log is cleaned when it has so many bytes more than twice of what is needed. So a cleaning never stores more again than
+/// what it deletes.
+const SPARE_BYTES: u64 = 4 << 20;
+
+/// So much is stored again at once, or twice as much as was stored since the last time if that is more. Otherwise, the log
+/// could grow faster than it is cleaned.
+const BYTES_AT_ONCE: u64 = 64 << 10;
+
+/// At most so many bytes the record of an open transaction has besides its message, its stream and its id.
+const OPEN_OVERHEAD: u64 = 512;
+
+/// So many bytes the record of a result has besides the id.
+const RESULT_OVERHEAD: u64 = 64;
 
 /// The message of an open transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,6 +265,17 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// What the next step of the cleaning is.
+#[derive(Debug)]
+enum NextStep {
+    /// To begin, once there is enough to delete.
+    Begin,
+    /// To store again what is known about these transactions. Then nothing before this place is needed any more.
+    StoreAgain(Offset, Vec<Vec<u8>>),
+    /// To delete everything before this place.
+    DeleteBefore(Offset),
+}
+
 /// The transactions that the broker knows, and their log.
 pub struct TxnStore<F: Filesystem, C: Clock> {
     log: Log<F, C>,
@@ -255,6 +284,11 @@ pub struct TxnStore<F: Filesystem, C: Clock> {
     messages: HashMap<Vec<u8>, HalfMessage>,
     /// All of their [`resident_bytes`].
     message_bytes: u64,
+    next_step: NextStep,
+    /// How much had been written to the log when the last step was over.
+    written: u64,
+    /// [`SPARE_BYTES`], or less in tests.
+    spare_bytes: u64,
 }
 
 impl<F: Filesystem, C: Clock> std::fmt::Debug for TxnStore<F, C> {
@@ -282,6 +316,9 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
             table: TxnTable::new(config),
             messages: HashMap::new(),
             message_bytes: 0,
+            next_step: NextStep::Begin,
+            written: 0,
+            spare_bytes: SPARE_BYTES,
         };
         store.read()?;
         Ok(store)
@@ -401,19 +438,7 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         stream: &str,
         message: &Append<'_>,
     ) -> Result<(), StorageError> {
-        let entry = Entry::Open {
-            txn_id,
-            stream,
-            flags: message.flags,
-            headers: message.headers,
-            group,
-            prepared_at: None,
-        };
-        let prepared_at = self.log.append(&Append {
-            flags: without_key_flag(message.flags),
-            headers: &entry.encode()?,
-            ..*message
-        })?;
+        let prepared_at = append_open(&mut self.log, txn_id, group, stream, message, None)?;
         self.log.sync()?;
         self.table.prepare(txn_id, group, self.log.now_monotonic());
         self.keep(txn_id, stream, message, prepared_at);
@@ -426,8 +451,8 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
             .set_stored(txn_id, offset, self.log.now_monotonic());
     }
 
-    /// Says that other producers can say now what becomes of an open transaction ([`TxnTable::set_group`]). After a restart of
-    /// the broker, these are again those that have prepared it.
+    /// Says that other producers can say now what becomes of an open transaction ([`TxnTable::set_group`]). This is not stored at
+    /// once, so after a restart of the broker, it can be again those that have prepared it.
     pub fn set_group(&mut self, txn_id: &[u8], group: &[u8]) {
         self.table.set_group(txn_id, group);
     }
@@ -478,6 +503,104 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         Ok(())
     }
 
+    /// Deletes what nobody needs any more, once that is more than half of the log and [`SPARE_BYTES`]. To this end, it stores
+    /// again what is still needed, and then deletes everything before that.
+    ///
+    /// That could take long, so each call does only one step. There has to be one after each round of requests. If the broker
+    /// ends in between, the next start finds some transactions twice, which does not matter.
+    ///
+    /// # Errors
+    /// [`StorageError`] if a step fails. Nothing is lost then. The next one is tried again after some seconds.
+    pub fn clean(&mut self) -> Result<(), StorageError> {
+        if !self.log.is_housekeeping_due() {
+            return Ok(());
+        }
+        let written = self.log.physical_bytes_written();
+        let new = written.saturating_sub(self.written);
+        let result = match std::mem::replace(&mut self.next_step, NextStep::Begin) {
+            NextStep::Begin => self.begin_cleaning(),
+            NextStep::StoreAgain(before, left) => {
+                let bytes = new.saturating_mul(2).max(BYTES_AT_ONCE);
+                self.store_again(before, left, written.saturating_add(bytes))
+            }
+            NextStep::DeleteBefore(before) => self.delete_before(before),
+        };
+        self.written = self.log.physical_bytes_written();
+        if result.is_err() {
+            self.log.pause_housekeeping();
+        }
+        result
+    }
+
+    /// At most so many bytes the records have that are needed.
+    fn needed_bytes(&self) -> u64 {
+        let open = self.table.open_count() as u64 * OPEN_OVERHEAD;
+        let results = self.table.result_count() as u64 * RESULT_OVERHEAD;
+        self.message_bytes + open + results + self.table.result_id_bytes() as u64
+    }
+
+    fn begin_cleaning(&mut self) -> Result<(), StorageError> {
+        let enough = self.needed_bytes().saturating_mul(2);
+        if self.log.durable_record_bytes() <= enough.saturating_add(self.spare_bytes) {
+            return Ok(());
+        }
+        // Only whole segments can be deleted.
+        self.log.seal_active_segment()?;
+        let results = self.table.results().map(|(txn_id, ..)| txn_id);
+        let known = self.table.open_ids().chain(results).map(<[u8]>::to_vec);
+        self.next_step = NextStep::StoreAgain(self.log.next_offset(), known.collect());
+        Ok(())
+    }
+
+    /// Goes on until so much has been written to the log. The transactions can have ended since the cleaning began, or can be
+    /// forgotten.
+    fn store_again(
+        &mut self,
+        before: Offset,
+        mut left: Vec<Vec<u8>>,
+        stop_at: u64,
+    ) -> Result<(), StorageError> {
+        let mut result = Ok(());
+        while result.is_ok() && self.log.physical_bytes_written() < stop_at {
+            let Some(txn_id) = left.pop() else {
+                self.log.sync()?;
+                self.next_step = NextStep::DeleteBefore(before);
+                return Ok(());
+            };
+            result = self.append_again(&txn_id);
+            if result.is_err() {
+                left.push(txn_id);
+            }
+        }
+        self.next_step = NextStep::StoreAgain(before, left);
+        result
+    }
+
+    fn append_again(&mut self, txn_id: &[u8]) -> Result<(), StorageError> {
+        if let Some((outcome, at)) = self.table.result(txn_id) {
+            return self.append_result(txn_id, outcome, at);
+        }
+        if let Some(half) = self.messages.get(txn_id) {
+            let group = self.table.group_of(txn_id).unwrap_or_default();
+            let (message, place) = (half.message(), Some(half.prepared_at));
+            append_open(&mut self.log, txn_id, group, &half.stream, &message, place)?;
+        }
+        Ok(())
+    }
+
+    fn delete_before(&mut self, before: Offset) -> Result<(), StorageError> {
+        let nothing = RetentionBounds {
+            max_bytes: 1,
+            ..RetentionBounds::default()
+        };
+        let off = CompactionConfig::default();
+        let done = self.log.housekeep(nothing, before.get(), &off);
+        if self.log.earliest_offset() < before {
+            self.next_step = NextStep::DeleteBefore(before);
+        }
+        done.failed.map_or(Ok(()), |(_, error)| Err(error))
+    }
+
     /// The transactions whose producers have to be asked now ([`TxnTable::questions`]).
     pub fn questions(&mut self, group: &[u8], max: usize) -> Vec<Vec<u8>> {
         self.table.questions(group, self.log.now_monotonic(), max)
@@ -486,6 +609,12 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
     /// The transactions that the broker has to end now ([`TxnTable::overdue`]).
     pub fn overdue(&mut self, max: usize) -> Vec<Vec<u8>> {
         self.table.overdue(self.log.now_monotonic(), max)
+    }
+
+    /// The open transactions: their ids and messages.
+    pub fn messages(&self) -> impl Iterator<Item = (&[u8], &HalfMessage)> {
+        let messages = self.messages.iter();
+        messages.map(|(txn_id, half)| (txn_id.as_slice(), half))
     }
 
     /// The log of the store.
@@ -518,13 +647,39 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
     }
 }
 
+/// Stores the message of an open transaction. `prepared_at` is where this was done for the first time, unless that is now.
+fn append_open<F: Filesystem, C: Clock>(
+    log: &mut Log<F, C>,
+    txn_id: &[u8],
+    group: &[u8],
+    stream: &str,
+    message: &Append<'_>,
+    prepared_at: Option<Offset>,
+) -> Result<Offset, StorageError> {
+    let entry = Entry::Open {
+        txn_id,
+        stream,
+        flags: message.flags,
+        headers: message.headers,
+        group,
+        prepared_at,
+    };
+    log.append(&Append {
+        flags: without_key_flag(message.flags),
+        headers: &entry.encode()?,
+        ..*message
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
     use crate::io::RandomAccessFile;
-    use crate::log::DamagedSegments;
+    use crate::limited::LimitedFs;
+    use crate::log::{DamagedSegments, HOUSEKEEPING_PAUSE_NANOS};
+    use crate::sim::SplitMix64;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::txn::TxnState;
     use std::sync::Arc;
@@ -559,8 +714,18 @@ mod tests {
         assert_eq!(ended, ids);
     }
 
+    /// The id of an open transaction, its group, and its message.
+    type Open = (Vec<u8>, Option<Vec<u8>>, Option<HalfMessage>);
+
     /// Everything that a start has to find out again.
-    fn contents<F: Filesystem>(store: &Store<F>) -> impl PartialEq + std::fmt::Debug {
+    #[derive(Debug, PartialEq)]
+    struct Contents {
+        open: Vec<Open>,
+        results: Vec<(Vec<u8>, TxnOutcome, u64)>,
+        message_bytes: u64,
+    }
+
+    fn contents<F: Filesystem>(store: &Store<F>) -> Contents {
         let table = store.table();
         let open = table.open_ids().map(|id| {
             let group = table.group_of(id).map(<[u8]>::to_vec);
@@ -569,7 +734,11 @@ mod tests {
         let mut open: Vec<_> = open.collect();
         open.sort_by(|a, b| a.0.cmp(&b.0));
         let results = table.results().map(|(id, how, at)| (id.to_vec(), how, at));
-        (open, results.collect::<Vec<_>>(), store.message_bytes)
+        Contents {
+            open,
+            results: results.collect(),
+            message_bytes: store.message_bytes,
+        }
     }
 
     #[test]
@@ -736,12 +905,13 @@ mod tests {
         let fs = InMemoryFs::new();
         let dir = fs.subdir(TXN_SUBDIR).unwrap();
         let mut log = Log::open(dir, ManualClock::new(), LogConfig::default()).unwrap();
-        for headers in [
+        let transactions = [
             &b"TXNH\x01\x01\0\x01\0\x01\0\0ash"[..],
             b"TXNH\x01\x01\0\x01\0\x01\0\0bsh",
-            b"TXNB\x01\x01\0\x02\0\0\0\x04\0\0\0\0\0\0\0a",
             b"TXNO\x01\x01\x01\0\0\0\0\0\0\0\0\0b",
-        ] {
+        ];
+        let question = &b"TXNB\x01\x01\0\x02\0\0\0\x04\0\0\0\0\0\0\0a"[..];
+        for headers in transactions.into_iter().chain([question; 30]) {
             let headers = with_crc(headers);
             log.append(&Append {
                 headers: &headers,
@@ -752,7 +922,7 @@ mod tests {
         log.sync().unwrap();
         drop(log);
 
-        let store = start(&fs).unwrap();
+        let mut store = start(&fs).unwrap();
         assert_eq!(store.table().open_ids().collect::<Vec<_>>(), [b"a"]);
         assert_eq!(store.table().group_of(b"a"), None);
         let open = store.message(b"a").unwrap();
@@ -765,6 +935,15 @@ mod tests {
         assert_eq!(open.prepared_at, Offset::ZERO);
         let rolled_back = TxnState::Ended(TxnOutcome::RolledBack);
         assert_eq!(store.table().state(b"b"), Some(rolled_back));
+
+        // A cleaning stores them again as this version does it.
+        let expected = contents(&store);
+        store.spare_bytes = 0;
+        for _ in 0..3 {
+            store.clean().unwrap();
+        }
+        assert!(store.log().earliest_offset() > Offset::ZERO);
+        assert_eq!(contents(&start(&fs).unwrap()), expected);
     }
 
     #[test]
@@ -944,7 +1123,7 @@ mod tests {
         let mut counts = std::collections::BTreeSet::new();
         for free in (0..600).step_by(20) {
             let disk = InMemoryFs::new();
-            let (fs, space) = crate::limited::LimitedFs::new(disk.clone(), 1 << 30);
+            let (fs, space) = LimitedFs::new(disk.clone(), 1 << 30);
             space.set_reservation(crate::io::Reservation::Nothing);
             let mut store = start(&fs).unwrap();
             let ids: Vec<Vec<u8>> = (0..5_u8).map(|id| vec![id]).collect();
@@ -965,5 +1144,180 @@ mod tests {
             assert_eq!(store.table().open_count(), 0);
         }
         assert!(counts.len() > 3, "{counts:?}");
+    }
+
+    /// The transactions come and go for a long time, and sometimes the power fails. Some are open for longer than others, and
+    /// only some results are remembered.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_log_has_little_more_than_is_needed() {
+        const SPARE_BYTES: u64 = 10_000;
+        const LARGEST: usize = 2_000;
+        let log = LogConfig {
+            max_segment_bytes: 5_000,
+            ..LogConfig::default()
+        };
+        let config = TxnConfig {
+            max_results: 10,
+            ..TxnConfig::default()
+        };
+        let disk = InMemoryFs::new();
+        let start = || {
+            let clock = Arc::new(ManualClock::new());
+            let mut store = TxnStore::open(&disk, clock, log, config).unwrap();
+            store.spare_bytes = SPARE_BYTES;
+            store
+        };
+        let mut random = SplitMix64::new(1);
+        let mut below = |end: usize| usize::try_from(random.next_u64() % end as u64).unwrap();
+        let mut store = start();
+        let mut stored = 0;
+        let mut most = 0;
+        for _ in 0..4_000 {
+            let id = [u8::try_from(below(40)).unwrap()];
+            match store.table().state(&id) {
+                // The first ones stay open for long.
+                Some(TxnState::Open) if id[0] > 5 || below(100) == 0 => {
+                    let outcome = [COMMITTED, TxnOutcome::RolledBack][below(2)];
+                    end(&mut store, &id, outcome);
+                }
+                Some(_) => {}
+                None => {
+                    let payload = vec![b'x'; below(LARGEST)];
+                    let message = message(&payload);
+                    store.prepare(&id, b"group", "s", &message).unwrap();
+                    stored += payload.len();
+                }
+            }
+            store.clean().unwrap();
+            // While the needed ones are stored again, some more can come.
+            let limit = 3 * store.needed_bytes() + SPARE_BYTES + 5 * LARGEST as u64;
+            let bytes = store.log().durable_record_bytes();
+            assert!(bytes <= limit, "{bytes} {limit}");
+            most = most.max(bytes);
+            if below(50) == 0 {
+                let expected = contents(&store);
+                disk.simulate_power_loss_with(below(8) as u64);
+                store = start();
+                assert_eq!(contents(&store), expected);
+            }
+        }
+        assert!(stored as u64 > 10 * most, "{stored} {most}");
+    }
+
+    /// A store in which there is something to delete, and what a start has to find in it.
+    fn start_with_much_to_delete(disk: &InMemoryFs, payload: &[u8]) -> TxnConfig {
+        let config = TxnConfig {
+            max_results: 3,
+            ..TxnConfig::default()
+        };
+        let mut store = start_with(disk, config).unwrap();
+        for id in 0..20_u8 {
+            store
+                .prepare(&[id], b"group", "s", &message(payload))
+                .unwrap();
+            if id % 5 > 0 {
+                end(&mut store, &[id], COMMITTED);
+            }
+        }
+        config
+    }
+
+    /// The power can fail at any time. What is not needed any more can still be there then, but nothing else is missing.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_cleaning_can_be_interrupted() {
+        for written in [0, 1, 2, u64::MAX] {
+            let mut is_done = false;
+            for changes in 0..100 {
+                let disk = InMemoryFs::new();
+                let config = start_with_much_to_delete(&disk, &[b'x'; 1_000]);
+                let expected = contents(&start_with(&disk, config).unwrap());
+                let (fs, control) = FaultFs::new(disk.clone());
+                let mut store = start_with(&fs, config).unwrap();
+                store.spare_bytes = 0;
+                control.stop_after(control.change_count() + changes);
+                is_done = (0..3).all(|_| store.clean().is_ok());
+                assert_eq!(contents(&store), expected);
+                let first = store.log().earliest_offset();
+                assert!(!is_done || first > Offset::ZERO, "{changes}");
+                drop(store);
+                disk.simulate_power_loss_with(written);
+                let store = start_with(&disk, config).unwrap();
+                assert_eq!(contents(&store), expected, "{written} {changes}");
+                if is_done {
+                    break;
+                }
+            }
+            assert!(is_done);
+        }
+    }
+
+    /// The messages have to be stored again before the old ones can be deleted. If there is no space for them, the broker
+    /// tries it again later.
+    #[test]
+    fn a_cleaning_waits_for_space() {
+        let disk = InMemoryFs::new();
+        let config = start_with_much_to_delete(&disk, &[b'x'; 1_000]);
+        let (fs, space) = LimitedFs::new(disk.clone(), 1 << 30);
+        space.set_reservation(crate::io::Reservation::Nothing);
+        let clock = Arc::new(ManualClock::new());
+        let mut store =
+            TxnStore::open(&fs, Arc::clone(&clock), LogConfig::default(), config).unwrap();
+        store.spare_bytes = 0;
+        let expected = contents(&store);
+        store.clean().unwrap();
+        assert!(matches!(store.next_step, NextStep::StoreAgain(..)));
+        space.set_free(2_500);
+        for _ in 0..3 {
+            assert!(store.clean().is_err());
+            // It does not try it all the time.
+            store.clean().unwrap();
+            assert_eq!(contents(&store), expected);
+            assert_eq!(contents(&start_with(&disk, config).unwrap()), expected);
+            clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS);
+        }
+        space.set_free(1 << 30);
+        let before = store.log().durable_record_bytes();
+        store.clean().unwrap();
+        store.clean().unwrap();
+        assert!(store.log().durable_record_bytes() < before / 2);
+        assert_eq!(contents(&start_with(&disk, config).unwrap()), expected);
+    }
+
+    /// Nobody has to wait long because of a cleaning, but it must be faster than the log grows.
+    #[test]
+    fn a_cleaning_is_done_in_steps() {
+        let disk = InMemoryFs::new();
+        let config = start_with_much_to_delete(&disk, &vec![b'x'; 100_000]);
+        let mut store = start_with(&disk, config).unwrap();
+        store.spare_bytes = 0;
+        // The new group of a transaction is stored together with its message.
+        store.set_group(&[0], b"other");
+        store.clean().unwrap();
+        let mut written = || {
+            let before = store.log().physical_bytes_written();
+            store.clean().unwrap();
+            store.log().physical_bytes_written() - before
+        };
+        // There are four messages. One of them is already more than what is stored again at once.
+        for _ in 0..2 {
+            let step = written();
+            assert!((100_000..101_000).contains(&step), "{step}");
+        }
+        store
+            .prepare(b"other", b"", "s", &message(&vec![b'x'; 80_000]))
+            .unwrap();
+        let before = store.log().physical_bytes_written();
+        store.clean().unwrap();
+        let step = store.log().physical_bytes_written() - before;
+        assert!((200_000..201_000).contains(&step), "{step}");
+        assert!(matches!(store.next_step, NextStep::StoreAgain(..)));
+        store.clean().unwrap();
+        assert!(matches!(store.next_step, NextStep::DeleteBefore(..)));
+        store.clean().unwrap();
+        assert!(store.log().durable_record_bytes() < 500_000);
+        let expected = contents(&store);
+        assert_eq!(contents(&start_with(&disk, config).unwrap()), expected);
     }
 }

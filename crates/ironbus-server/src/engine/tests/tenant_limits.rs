@@ -495,44 +495,46 @@ fn an_unavailable_stream_counts() {
     assert!(matches!(third, Err(EngineError::TooManyTenantStreams)));
 }
 
-/// The message counts twice: in the log of the transactions, where it stays, and in the stream.
+/// There is always room for the message of an open transaction, so that it can be committed. If it is rolled back, another one
+/// gets the room.
 #[test]
-fn messages_of_transactions_count() {
-    let one = one_record_bytes();
-    for storage_mode in [StorageMode::PerStreamLogs, StorageMode::SharedWal] {
-        let config = EngineConfig {
-            storage_mode,
-            ..config(100, 5)
-        };
+fn messages_of_open_transactions_count() {
+    for kind in tenant_kinds() {
+        let (fs, config) = (Fs::new(), config_of(&kind));
         let half = txn_half(&[0xab; 16]);
-        let (mut e, _) = start(&Fs::new(), &config, max_bytes(20 * one));
-        let in_transactions =
-            |e: &TestEngine<Fs>| e.txn.as_ref().unwrap().log().durable_record_bytes();
-        let mut ids = 0..100_u8;
-        let refused = ids.find(|&id| !is_accepted(e.txn_prepare(&[id], "s", &half, b"g")));
-        let refused = refused.unwrap();
-        assert!((5..20).contains(&refused), "{refused}");
-        assert_eq!(e.open_transactions(), usize::from(refused));
-        let used = in_transactions(&e);
-        assert!(used <= 20 * one, "{used}");
-        assert!(
-            used + e.stored_len(&sid("s"), &half, b"") > 20 * one,
-            "{used}"
-        );
-        // The producer may repeat a request that was accepted.
-        e.txn_prepare(&[0], "s", &half, b"g").unwrap();
-        // There is not even space for the smallest message, so the transaction stays open.
-        let smallest = try_publish_to(&mut e, "s", b"", b"");
-        if !is_accepted(smallest) {
-            assert!(!is_accepted(e.txn_commit(&[0])));
+        let (mut e, _) = start(&fs, &config, TenantQuotas::default());
+        (kind.declare)(&mut e).unwrap();
+        let one = e.committed_len(&[0], "s", &half);
+        let max = 10 * one;
+        limit(&mut e, max_bytes(max));
+        // Those of others have no limit, and do not count here.
+        for stream in ["", "t"] {
+            e.txn_prepare(stream.as_bytes(), stream, &half, b"g")
+                .unwrap();
         }
-        assert_eq!(e.open_transactions(), usize::from(refused));
-        limit(&mut e, max_bytes(100 * one));
-        e.txn_commit(&[0]).unwrap();
-        assert_eq!(e.open_transactions(), usize::from(refused) - 1);
-        // Other transactions have no limit.
-        e.txn_prepare(b"other", "t", &half, b"g").unwrap();
-        e.txn_prepare(b"operator", "", &half, b"g").unwrap();
+        for id in 0..10 {
+            e.txn_prepare(&[id], "s", &half, b"g").unwrap();
+        }
+        for _ in 0..2 {
+            assert!(!is_accepted(e.txn_prepare(&[10], "s", &half, b"g")));
+            assert!(!is_accepted(try_publish_to(&mut e, "s", b"key", b"")));
+            // A producer that has got no answer can do the same again.
+            e.txn_prepare(&[9], "s", &half, b"g").unwrap();
+            drop(e);
+            e = start(&fs, &config, max_bytes(max)).0;
+        }
+        for id in 0..9 {
+            e.txn_commit(&[id]).unwrap();
+        }
+        if kind.name == "named" {
+            // The others do not say in their streams which transaction a message is from, so there is some room now.
+            assert!(!is_accepted(e.txn_prepare(&[10], "s", &half, b"g")));
+        }
+        e.txn_rollback(&[9]).unwrap();
+        e.txn_prepare(&[10], "s", &half, b"g").unwrap();
+        e.txn_commit(&[10]).unwrap();
+        let stored = stored(&e);
+        assert!(stored <= max && stored > max / 2, "{}: {stored}", kind.name);
     }
 }
 

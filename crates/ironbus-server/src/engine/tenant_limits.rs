@@ -7,6 +7,7 @@
 //! The streams are counted when a new one is created. To count the bytes for each message would take too long, so there
 //! is an upper bound for them, which each message raises. Only when the bound reaches the limit, the bytes are counted.
 
+use super::numbered::max_txn_mark_len;
 use super::{Engine, EngineError};
 use crate::tenant::{owner_of, TenantId, TenantQuotas};
 use ironbus_core::clock::Clock;
@@ -17,6 +18,7 @@ use ironbus_storage::log::{Append, Log};
 use ironbus_storage::segment::frame_len;
 use ironbus_storage::shared_wal::SharedWal;
 use ironbus_storage::streamset::StreamId;
+use ironbus_storage::txn::TxnStore;
 use std::collections::{BinaryHeap, HashMap};
 
 /// How long the messages of a tenant without space are refused before the next look for some, unless messages are
@@ -30,7 +32,7 @@ pub(super) struct TenantLimits {
     /// What counts toward the limit for the bytes is not more than this. The highest number means that it has not been
     /// counted yet.
     pub(super) bytes_at_most: u64,
-    /// How many bytes went to dead letters and transactions since the start. Nothing is ever deleted from their logs.
+    /// How many bytes went to dead letters since the start. Nothing is ever deleted from their logs.
     pub(super) side_bytes: u64,
     /// When to look for space again, on the monotonic clock.
     resumes_at: u64,
@@ -42,6 +44,10 @@ struct TenantLog {
     bytes: u64,
     id: StreamId,
     partition: Option<u32>,
+}
+
+fn body_len(message: &Append<'_>) -> usize {
+    message.key.len() + message.headers.len() + message.payload.len()
 }
 
 fn sum_of(logs: &[TenantLog]) -> u64 {
@@ -108,18 +114,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(())
     }
 
-    /// Counts `message`, which is about to be stored in the stream `id`, toward the limit of its tenant
-    /// ([`TenantQuotas::max_storage_bytes`]), or refuses it if there is no room for it.
+    /// Counts a message that takes up `bytes` in the stream `id`, now or once its transaction is committed, toward the limit
+    /// of the tenant ([`TenantQuotas::max_storage_bytes`]), or refuses it if there is no room for it.
     ///
     /// Before that, this deletes messages that all consumers have read, as far as retention allows it. That otherwise
     /// happens after a message is stored, and a tenant at its limit stores none.
     pub(super) fn reserve_tenant_bytes(
         &mut self,
         id: &StreamId,
-        message: &Append<'_>,
-        subject: &[u8],
+        bytes: u64,
     ) -> Result<(), EngineError> {
-        let bytes = self.stored_len(id, message, subject);
         let tenant = owner_of(id.name());
         let Some(limits) = self.tenant_limits.get_mut(tenant) else {
             return Ok(());
@@ -133,10 +137,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(());
         }
         let now = self.log.now_monotonic();
-        let side_bytes = limits.side_bytes;
+        let is_paused = now < limits.resumes_at;
+        let mut apart = limits.side_bytes;
+        if !is_paused {
+            apart = apart.saturating_add(self.open_transaction_bytes(tenant));
+        }
         // How much may be in the streams, so that there is room for the message. For some there never is.
-        let target = max.checked_sub(side_bytes.saturating_add(bytes));
-        if let Some(target) = target.filter(|_| now >= limits.resumes_at) {
+        let target = max.checked_sub(apart.saturating_add(bytes));
+        if let Some(target) = target.filter(|_| !is_paused) {
             if self.known_named_streams.contains(id) {
                 // The message could be waiting for what this very stream has to give.
                 self.ensure_named_stream_open(id)?;
@@ -144,7 +152,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let stored = self.free_tenant_bytes(tenant, target);
             let fits = stored <= target;
             if let Some(limits) = self.tenant_limits.get_mut(tenant) {
-                limits.bytes_at_most = stored.saturating_add(side_bytes);
+                limits.bytes_at_most = stored.saturating_add(apart);
                 if fits {
                     limits.bytes_at_most = limits.bytes_at_most.saturating_add(bytes);
                 } else {
@@ -179,7 +187,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
-    /// Counts `bytes` toward the limit of the tenant of the stream `id` that went to its dead letters or transactions.
+    /// Counts `bytes` toward the limit of the tenant of the stream `id` that went to its dead letters.
     pub(super) fn count_side_bytes(&mut self, id: &StreamId, bytes: u64) {
         if let Some(limits) = self.tenant_limits.get_mut(owner_of(id.name())) {
             limits.side_bytes = limits.side_bytes.saturating_add(bytes);
@@ -190,15 +198,31 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// How many bytes `message` takes up in the named stream `id`, at most. A partitioned stream does not store the
     /// subject.
     pub(super) fn stored_len(&self, id: &StreamId, message: &Append<'_>, subject: &[u8]) -> u64 {
-        let body = message.key.len() + message.headers.len() + message.payload.len();
+        self.stored_len_of(id.name(), body_len(message), subject)
+    }
+
+    /// The same for the message of a transaction once it is committed.
+    pub(super) fn committed_len(&self, txn_id: &[u8], stream: &str, message: &Append<'_>) -> u64 {
+        self.stored_len_of(stream, body_len(message) + max_txn_mark_len(txn_id), b"")
+    }
+
+    fn stored_len_of(&self, stream: &str, body_len: usize, subject: &[u8]) -> u64 {
         let len = if self.log.is_at_rest_encrypted() {
-            frame_len(body + AEAD_TAG_LEN, b"")
+            frame_len(body_len + AEAD_TAG_LEN, b"")
         } else if self.shared_wal.is_some() {
-            frame_len(body, id.name().as_bytes())
+            frame_len(body_len, stream.as_bytes())
         } else {
-            frame_len(body, subject)
+            frame_len(body_len, subject)
         };
         len as u64
+    }
+
+    /// How many bytes the messages of the open transactions for streams of `tenant` will take up there.
+    fn open_transaction_bytes(&self, tenant: &str) -> u64 {
+        let open = self.txn.iter().flat_map(TxnStore::messages);
+        open.filter(|(_, half)| owner_of(&half.stream) == tenant)
+            .map(|(txn_id, half)| self.committed_len(txn_id, &half.stream, &half.message()))
+            .sum()
     }
 
     /// The logs with messages of `tenant` that are open, and those that are closed. A shared log counts as one for each

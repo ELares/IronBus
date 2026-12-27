@@ -214,6 +214,8 @@ pub struct TxnTable {
     ended: HashMap<Vec<u8>, (TxnOutcome, u64)>,
     /// The same, the oldest first.
     by_age: Due,
+    /// How long the ids of these are together.
+    ended_id_bytes: usize,
 }
 
 impl TxnTable {
@@ -282,6 +284,24 @@ impl TxnTable {
             let (outcome, _) = self.ended.get(txn_id)?;
             Some((txn_id.as_slice(), *outcome, *at))
         })
+    }
+
+    /// What became of a transaction that has ended, and when, or `None` if it is open or unknown.
+    #[must_use]
+    pub fn result(&self, txn_id: &[u8]) -> Option<(TxnOutcome, u64)> {
+        self.ended.get(txn_id).copied()
+    }
+
+    /// How many transactions have ended and are still remembered.
+    #[must_use]
+    pub fn result_count(&self) -> usize {
+        self.ended.len()
+    }
+
+    /// How many bytes the ids of these transactions have together.
+    #[must_use]
+    pub fn result_id_bytes(&self) -> usize {
+        self.ended_id_bytes
     }
 
     /// How far a transaction is, or `None` if it is unknown.
@@ -372,11 +392,12 @@ impl TxnTable {
         self.forget_result(txn_id);
         self.ended.insert(txn_id.to_vec(), (outcome, at));
         self.by_age.insert((at, txn_id.to_vec()));
+        self.ended_id_bytes += txn_id.len();
         while self.ended.len() > self.config.max_results {
-            let Some((_, oldest)) = self.by_age.pop_first() else {
+            let Some((_, oldest)) = self.by_age.first().cloned() else {
                 break;
             };
-            self.ended.remove(&oldest);
+            self.forget_result(&oldest);
         }
     }
 
@@ -438,6 +459,7 @@ impl TxnTable {
     fn forget_result(&mut self, txn_id: &[u8]) {
         if let Some((_, at)) = self.ended.remove(txn_id) {
             self.by_age.remove(&(at, txn_id.to_vec()));
+            self.ended_id_bytes -= txn_id.len();
         }
     }
 }
@@ -841,9 +863,13 @@ mod tests {
                 prop_assert!(!model.ended.iter().any(|(_, id, _)| table.is_open(id)));
                 let results: Vec<_> = table.results().map(|(id, how, at)| (at, id.to_vec(), how)).collect();
                 prop_assert_eq!(&results, &model.ended);
-                for (_, id, outcome) in &model.ended {
+                for (at, id, outcome) in &model.ended {
                     prop_assert_eq!(table.state(id), Some(TxnState::Ended(*outcome)));
+                    prop_assert_eq!(table.result(id), Some((*outcome, *at)));
                 }
+                prop_assert_eq!(table.result_count(), model.ended.len());
+                let id_bytes: usize = model.ended.iter().map(|(_, id, _)| id.len()).sum();
+                prop_assert_eq!(table.result_id_bytes(), id_bytes);
                 // Nothing is left of those that have ended.
                 prop_assert_eq!(table.ends.len(), model.open.len());
                 let asked = model.open.iter().filter(|(_, txn)| txn.can_ask()).count();

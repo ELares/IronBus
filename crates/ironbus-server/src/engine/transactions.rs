@@ -24,7 +24,7 @@ use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
 use ironbus_storage::segment::StorageError;
 use ironbus_storage::streamset::StreamId;
-use ironbus_storage::txn::TxnStore;
+use ironbus_storage::txn::{TxnStore, TXN_SUBDIR};
 
 /// How many transactions the broker ends at once, and about how many it asks at once.
 const MAX_AT_ONCE: usize = 256;
@@ -110,12 +110,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if !self.stream_exists(stream) {
             self.check_stream_cap(&id)?;
         }
-        self.reserve_tenant_bytes(&id, message, b"")?;
-        let store = self.txn_store()?;
-        let before = store.log().durable_record_bytes();
-        store.prepare(txn_id, group, stream, message)?;
-        let bytes = store.log().durable_record_bytes().saturating_sub(before);
-        self.count_side_bytes(&id, bytes);
+        self.reserve_tenant_bytes(&id, self.committed_len(txn_id, stream, message))?;
+        self.txn_store()?.prepare(txn_id, group, stream, message)?;
         Ok(())
     }
 
@@ -233,10 +229,21 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
+    /// Does what is due for the transactions without a request: ends those whose time is over, and deletes what nobody needs any
+    /// more ([`TxnStore::clean`]). The broker does this after each round of requests, never in the middle of one: that could be
+    /// the commit of a transaction that is ended here.
+    pub(crate) fn look_after_transactions(&mut self) {
+        self.end_overdue_transactions();
+        let cleaned = self.txn.as_mut().map_or(Ok(()), TxnStore::clean);
+        if let Err(error) = cleaned {
+            self.housekeeping_failures.transactions += 1;
+            self.log_housekeeping_failure(TXN_SUBDIR, "transactions", &error);
+        }
+    }
+
     /// Rolls back the transactions that nobody has ended in time ([`TxnConfig::timeout_ms`]). Those that are committed, only
-    /// that this could not be written down before, get another try. The broker does this after each round of requests, never in
-    /// the middle of one: that could be the commit of the same transaction.
-    pub(crate) fn end_overdue_transactions(&mut self) {
+    /// that this could not be written down before, get another try.
+    pub(super) fn end_overdue_transactions(&mut self) {
         let store = self.txn.as_mut();
         let overdue = store.map_or_else(Vec::new, |store| store.overdue(MAX_AT_ONCE));
         if overdue.is_empty() {
@@ -335,7 +342,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let streams: Vec<Option<String>> = streams.collect();
         let (ended, result) = store.end(txn_ids, outcome);
         for (txn_id, stream) in ended.iter().zip(streams) {
-            self.forget_number(txn_id, &stream.unwrap_or_default());
+            let stream = stream.unwrap_or_default();
+            self.forget_number(txn_id, &stream);
+            // If it is rolled back, there is room for another message.
+            self.end_tenant_pause(&stream);
         }
         Ok(result?)
     }

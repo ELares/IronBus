@@ -77,6 +77,8 @@ negotiated wire envelope are the stability anchors called out per entry.
 
 ### Fixed
 
+- **The directory `txn/` does not grow for good any more.** Every transaction left its message and its result there, and each start read all of them. Now the broker deletes what nobody needs: it only keeps the messages of the open transactions, and what became of the last 65,536 others (refs #640).
+- A tenant with `max_storage_bytes` can use transactions for longer than until its limit. Each message counted a second time until the broker stopped, even if its transaction was rolled back. Now that of an open transaction counts as if it were in its stream already, so there is always room for it when the transaction is committed, and a rollback gives the room back (refs #640, #765).
 - If a sync fails while the broker writes down that a transaction is rolled back, it cannot be committed any more until the next start. Before, its message could be delivered, although the next start found out that it is rolled back (refs #640).
 - The id of a tenant's transaction can have 256 bytes, as documented. The name of the tenant counted as well, so the broker refused long ids (refs #640, #765).
 - If the broker cannot read at the start whether there are transactions, it does not start. It went on as if there were none (refs #640).
