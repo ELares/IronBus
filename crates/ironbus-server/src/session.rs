@@ -23,8 +23,9 @@ use crate::actor::{
 use crate::cluster::dataplane::FollowerReadOutcome;
 use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
-    is_reserved_producer, DamageGap, Engine, EngineError, GroupRef, Poll, Settled, Size,
-    StreamBatch, StreamPart, StreamRawBatch, Waiter, Window,
+    is_reserved_producer, producer_of_importer, AppendOutcome, DamageGap, Destination, Engine,
+    EngineError, GroupRef, Poll, Settled, Size, StreamBatch, StreamPart, StreamRawBatch, Waiter,
+    Window,
 };
 // The Linux `sendfile(2)` zero-copy Tier-S types (#1034 / #658). Gated on `target_os = "linux"` — the
 // only target the splice path compiles on; every other target takes the userspace copy path and never
@@ -2311,54 +2312,13 @@ impl Session {
         // The codec already normalized the HAS_KEY bit and preserved unknown bits for forward
         // compatibility; the storage layer never acts on unknown bits.
         //
-        // The opt-in dedup block (#33): if the publish carried a `msg_id`, carry the producer id /
-        // epoch / msg_id to the engine's dedup window. Mask the WIRE-only dedup bit OUT of the stored
-        // record flags so it never becomes a record flag (it is a wire signal, not stored state).
-        let dedup = msg.dedup.map(|d| OwnedDedup {
-            producer_id: Bytes::copy_from_slice(d.producer_id),
-            epoch: d.epoch,
-            msg_id: Bytes::copy_from_slice(d.msg_id),
-            // The opt-in idempotent SEQUENCE (V2-M8) rides through to the engine's durable per-producer
-            // high-water; `None` keeps the existing time-bounded `msg_id`-window dedup path.
-            seq: d.seq,
-        });
-        // Carry the produce's bytes as refcounted `Bytes` (#474) so moving/cloning the `OwnedAppend`
-        // across the append-actor channel is a refcount bump, not a `Vec` deep copy. The wire body
-        // still borrows the connection's input buffer (which the actor cannot hold), so this fill
-        // copies the slice ONCE here at the boundary; the FULL zero-copy (a `Bytes` slice OF the read
-        // buffer, retired by refcount) is the follow-on read-buffer rework flagged on #474. The
-        // storage encode copies the payload into the segment buffer when it appends regardless, so
-        // durability and the on-disk image are unchanged.
+        // The opt-in dedup block (#33) rides along, and the WIRE-only flags do not: they are signals, not stored state.
         let append = OwnedAppend {
-            timestamp_ms: msg.timestamp_ms,
-            // Mask the wire-only PUB flag bits (dedup bit 7, fire-and-forget bit 6, the ack-level
-            // field bits 3..=4, and the idempotent-sequence bit 5, #33/#11/#494/#638) out of the
-            // stored record flags: none is record state. The fire-and-forget marker and the sequence
-            // are carried in their own fields, not in the stored flags.
-            flags: msg.flags & !PUB_WIRE_ONLY_FLAGS,
-            key: Bytes::copy_from_slice(msg.key),
-            headers: Bytes::copy_from_slice(msg.headers),
-            payload: Bytes::copy_from_slice(msg.payload),
             // Offload the per-record body CRC32C (and xxh3-64 for a large body) onto THIS producing
-            // connection thread (#830), over the same wire slices copied above, so the single-writer
-            // actor stores the checksum instead of computing it on its serialized path.
+            // connection thread (#830), so the single-writer actor stores the checksum instead of
+            // computing it on its serialized path.
             body_checksums: Some(BodyChecksums::compute(msg.key, msg.headers, msg.payload)),
-            dedup,
-            // Stamp the ENQUEUE instant from the engine's clock seam (a LOCAL read, no actor
-            // round-trip), so the engine can measure the admission SOJOURN for the CoDel shed (#68).
-            // Read just before the produce crosses the channel, so the sojourn captures the queue
-            // wait. CoDel-off (the default) ignores this entirely.
-            enqueue_monotonic_nanos: engine.now_monotonic_nanos(),
-            // The QoS-0 / Level-0 fire-and-forget marker (#11, #402, #495): set for every Level-0
-            // publish (derived from the ack level above, so the canonical faf bit and the level-bit
-            // Level-0 encoding are equivalent). When set, the broker may drop the produce under the
-            // fire-and-forget bucket WITHOUT acking, and otherwise appends it durably but sends NO
-            // PubAck. Level 1 (and the Level-2-as-Level-1 fallback) leave it clear.
-            fire_and_forget,
-            // The produce ACK LEVEL (#571), captured from the wire PUB flags ABOVE (before the
-            // wire-only level bits were masked out of `flags`), so the actor can attribute the
-            // accepted record to its level (c0/c1/c2) for the per-ack-level produce counters.
-            ack_level,
+            ..owned_append(&msg, None, engine.now_monotonic_nanos())
         };
         // DISTRIBUTED-TRACING PRODUCER span (#770): emitted for an ACCEPTED produce (all pre-submit
         // rejections/redirects returned above), CONTINUING the client's trace when the produce carried
@@ -2415,8 +2375,8 @@ impl Session {
     /// `PubTo` uses). Reached ONLY on a multi-tenant
     /// connection, so the single-tenant pipelined root path is byte-for-byte unchanged. A fire-and-
     /// forget (Level-0) publish still receives NO reply; an at-least-once publish gets its `PubAck`
-    /// after the tenant stream's covering fsync. Per-stream dedup / L0-batch / L2-confirm are the same
-    /// documented follow-ups as the `PubTo` named-stream path.
+    /// after the tenant stream's covering fsync. A message with a number from its producer is stored once. Dedup by
+    /// `msg_id` / L0-batch / L2-confirm are the same documented follow-ups as the `PubTo` named-stream path.
     fn produce_to_tenant_default<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
@@ -2428,49 +2388,7 @@ impl Session {
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
         let stream = self.default_stream();
-        let fire_and_forget = append.fire_and_forget;
-        let level = append.ack_level;
-        // #811 C2: a multi-tenant connection's default stream is the NAMED stream `<tenant>`, so this
-        // synchronous id-routed produce must land on `shard_of(stream)` — the same shard the `PubTo`
-        // named-stream produce path routes to. Byte-for-byte `with` at K = 1 (`shard_of` → 0).
-        let shard = crate::actor::shard_of(&stream, engine.shard_count());
-        let outcome = engine.with_on_shard(shard, move |e| {
-            let view = Append {
-                timestamp_ms: append.timestamp_ms,
-                flags: RecordFlags::from_bits(append.flags),
-                key: &append.key,
-                headers: &append.headers,
-                payload: &append.payload,
-            };
-            let result = e.produce_in_stream_prioritized(&stream, &view, 0);
-            if result.is_ok() {
-                e.record_produce_ack_level(level);
-            }
-            result
-        })?;
-        match outcome {
-            Ok(offset) => {
-                if !fire_and_forget {
-                    let ack = PubAckBody {
-                        offset: offset.get(),
-                    };
-                    let mut ack_body = Vec::new();
-                    encode_pub_ack(&ack, &mut ack_body);
-                    reply(out, FrameType::PubAck, &ack_body);
-                }
-                Ok(())
-            }
-            Err(e) if e.is_fatal() => {
-                reply_err(out, "fatal storage error");
-                Err(SessionError::EngineFatal(e))
-            }
-            Err(e) => {
-                if !fire_and_forget {
-                    reply_err_coded(out, e.code().as_str(), &e.to_string());
-                }
-                Ok(())
-            }
-        }
+        publish_and_answer(engine, &stream, b"", 0, append, out)
     }
 
     /// Flushes the pass-scoped Level-0 batch ([`Session::level0_pending`]) to the actor as ONE
@@ -4600,10 +4518,11 @@ impl Session {
     /// fail-closed on a malformed prefix or pub body. Never panics.
     ///
     /// SCOPE (#588): this is EXPLICIT-stream-id addressing only. The Level-2 confirm registry, the
-    /// dedup-id-cap pre-check, the CoDel/headroom shed taxonomy, and the pipelined window are the
-    /// DEFAULT stream's; a named-stream publish here is at-least-once Level-1-equivalent (a `PubAck`
-    /// after the named stream's covering fsync) and rejects an unsupported ack level. Per-stream
-    /// dedup / ack-levels / Tier-S are the flagged follow-ups (#681 and the #676 scope notes).
+    /// CoDel/headroom shed taxonomy, and the pipelined window are the DEFAULT stream's; a named-stream
+    /// publish here is Level-1-equivalent (a `PubAck` after the named stream's covering fsync) and rejects an
+    /// unsupported ack level. A message with a number from its producer is stored once (#638), but a `msg_id` alone
+    /// is ignored: per-stream windows for these / ack-levels / Tier-S are the flagged follow-ups (#681 and the #676
+    /// scope notes).
     #[allow(clippy::too_many_lines)]
     fn handle_pub_to<
         F: Filesystem + Clone + 'static,
@@ -4666,100 +4585,28 @@ impl Session {
             reply_err(out, &reason);
             return Ok(());
         }
-        // Build the OWNED append (the wire body borrows the connection buffer, which the closure
-        // cannot hold), then route it to the NAMED stream via the engine's id-routed produce in ONE
-        // actor job. `produce_in_stream` declares-on-first-produce and commits the named stream's log
-        // with the cross-stream group-commit tick, so the `PubAck` below is ack-implies-durable for the
-        // named stream (I2 per stream). The default stream's batched/pipelined produce path is entirely
-        // untouched — this is a separate, additive route reached only for a non-empty stream id.
-        let dedup = msg.dedup.map(|d| OwnedDedup {
-            producer_id: Bytes::copy_from_slice(d.producer_id),
-            epoch: d.epoch,
-            msg_id: Bytes::copy_from_slice(d.msg_id),
-            // The opt-in idempotent SEQUENCE (V2-M8) rides through to the engine's durable per-producer
-            // high-water; `None` keeps the existing time-bounded `msg_id`-window dedup path.
-            seq: d.seq,
-        });
-        let append = OwnedAppend {
-            timestamp_ms: msg.timestamp_ms,
-            flags: msg.flags & !PUB_WIRE_ONLY_FLAGS,
-            key: Bytes::copy_from_slice(msg.key),
-            headers: Bytes::copy_from_slice(msg.headers),
-            payload: Bytes::copy_from_slice(msg.payload),
-            // The named-stream produce routes through `produce_in_stream` (its own StreamSet log),
-            // NOT the default-stream actor append path that consumes the offloaded checksum (#830), so
-            // computing one here would be discarded work: leave it `None` and let that path checksum as
-            // before.
-            body_checksums: None,
-            dedup,
-            enqueue_monotonic_nanos: engine.now_monotonic_nanos(),
-            fire_and_forget: false,
-            // The produce ACK LEVEL (#571) from the wire PUB flags, for the per-ack-level produce
-            // counters; this named-stream produce path counts it explicitly in the engine job below.
-            ack_level: ironbus_proto::message::pub_ack_level(msg.flags),
-        };
+        // The route below declares the stream on its first message, and commits its log with the cross-stream
+        // group-commit tick, so the `PubAck` is ack-implies-durable for the named stream (I2 per stream). The default
+        // stream's batched/pipelined produce path is entirely untouched: this is a separate, additive route
+        // reached only for a non-empty stream id.
+        //
         // #765/#1163: resolve the stream name through the cross-tenant import/export layer (PUBLISH
         // direction). Own case: SERVER-APPLY the caller's tenant prefix. CROSS case (a matching export
         // granted the write): route to the EXPORTER's stream, where the message counts against the
         // EXPORTER's limits. No matching export (or a subscribe-only export): `ERR_IMPORT_NOT_GRANTED`.
-        let stream = match self.resolve_stream_for(stream, crate::tenant::Access::Publish) {
-            Resolved::Denied => {
-                reply_import_not_granted(out);
-                return Ok(());
-            }
-            Resolved::Cross { name, .. } | Resolved::Local(name) => name,
-        };
-        // #553: the wire PubTo carries an additive PRIORITY byte, threaded to the engine's
-        // priority-carrying produce. It is IGNORED for a non-priority stream (a `priority = 0` call is
-        // byte-for-byte `produce_in_stream`), so only a produce to a declared priority stream routes to
-        // the record's priority lane. Captured before the job moves `stream`.
-        let priority = decoded.priority;
-        // Route the named-stream produce to its append SHARD (#811): hash the name (by ref) BEFORE the
-        // job moves it, so no extra allocation. With one shard (today) this is always 0 and `with_on_shard`
-        // is byte-for-byte `with`.
-        let shard = crate::actor::shard_of(&stream, engine.shard_count());
-        let outcome = engine.with_on_shard(shard, move |e| {
-            let view = Append {
-                timestamp_ms: append.timestamp_ms,
-                flags: RecordFlags::from_bits(append.flags),
-                key: &append.key,
-                headers: &append.headers,
-                payload: &append.payload,
+        let (stream, importer) =
+            match self.resolve_stream_for(stream, crate::tenant::Access::Publish) {
+                Resolved::Denied => {
+                    reply_import_not_granted(out);
+                    return Ok(());
+                }
+                Resolved::Cross { name, .. } => (name, self.tenant.as_ref()),
+                Resolved::Local(name) => (name, None),
             };
-            let level = append.ack_level;
-            let result = e.produce_in_stream_prioritized(&stream, &view, priority);
-            // Per-ack-level PRODUCE throughput (#571) for the named-stream produce path (which does not
-            // route through the actor drain that counts the default path): attribute the accepted record
-            // to its level only on a successful append, so the per-level sum matches the fresh-append
-            // count. Allocation-free under the same engine job.
-            if result.is_ok() {
-                e.record_produce_ack_level(level);
-            }
-            result
-        })?;
-        match outcome {
-            Ok(offset) => {
-                let ack = PubAckBody {
-                    offset: offset.get(),
-                };
-                let mut ack_body = Vec::new();
-                encode_pub_ack(&ack, &mut ack_body);
-                reply(out, FrameType::PubAck, &ack_body);
-                Ok(())
-            }
-            // A fatal storage error on the named stream ends the session, exactly like the default
-            // produce path (a frozen writer / broken invariant is unrecoverable).
-            Err(e) if e.is_fatal() => {
-                reply_err(out, "fatal storage error");
-                Err(SessionError::EngineFatal(e))
-            }
-            // A malformed name or a non-fatal storage error (e.g. a byte-cap shed) is a typed,
-            // connection-preserving reject, never a panic.
-            Err(e) => {
-                reply_err_coded(out, e.code().as_str(), &e.to_string());
-                Ok(())
-            }
-        }
+        let append = owned_append(&msg, importer, engine.now_monotonic_nanos());
+        // #553: the wire PubTo carries an additive PRIORITY byte. It is IGNORED for a non-priority stream, so only a
+        // produce to a declared priority stream routes to the record's priority lane.
+        publish_and_answer(engine, &stream, b"", decoded.priority, append, out)
     }
 
     /// Handles a `TxnPrepare` (#640, V2-M8): durably buffer a transactional HALF (prepared) message
@@ -5562,52 +5409,22 @@ impl Session {
             reply_err(out, &reason);
             return Ok(());
         }
-        // Build the OWNED append (the wire body borrows the connection buffer, which the closure cannot
-        // hold), then RESOLVE + PRODUCE in ONE actor job: the resolve reads the engine's wait-free
-        // routing snapshot through this connection's cache (moved in and back out), and on a single-home
-        // hit the resolved stream's id-routed produce runs in the same job. A NoStream/Ambiguous
-        // resolution is returned as a typed reject WITHOUT touching a log (no silent drop, no partial
-        // write — the fail-closed beat over NATS).
-        let dedup = msg.dedup.map(|d| OwnedDedup {
-            producer_id: Bytes::copy_from_slice(d.producer_id),
-            epoch: d.epoch,
-            msg_id: Bytes::copy_from_slice(d.msg_id),
-            // The opt-in idempotent SEQUENCE (V2-M8) rides through to the engine's durable per-producer
-            // high-water; `None` keeps the existing time-bounded `msg_id`-window dedup path.
-            seq: d.seq,
-        });
-        let append = OwnedAppend {
-            timestamp_ms: msg.timestamp_ms,
-            flags: msg.flags & !PUB_WIRE_ONLY_FLAGS,
-            key: Bytes::copy_from_slice(msg.key),
-            headers: Bytes::copy_from_slice(msg.headers),
-            payload: Bytes::copy_from_slice(msg.payload),
-            // The subject-routed produce resolves to a stream and appends via `produce_in_stream` (its
-            // own StreamSet log), NOT the default-stream actor append path that consumes the offloaded
-            // checksum (#830), so leave it `None` rather than compute a value that path discards.
-            body_checksums: None,
-            dedup,
-            enqueue_monotonic_nanos: engine.now_monotonic_nanos(),
-            fire_and_forget: false,
-            // The produce ACK LEVEL (#571) from the wire PUB flags, for the per-ack-level produce
-            // counters; this subject-routed produce path counts it explicitly in the engine job below.
-            ack_level: ironbus_proto::message::pub_ack_level(msg.flags),
-        };
         // #765/#1163: resolve the subject through the cross-tenant import/export layer (PUBLISH
         // direction). Own case: the subject becomes `<tenant>.<subject>` and resolves ONLY against
         // this tenant's bindings. CROSS case (a matching publish-granting export): the subject becomes
         // `<exporter>.<subject>`, and the record lands in the exporter's subject subtree. A publish
         // concrete subject must MATCH the export pattern: a sibling/deeper subject the grant does not
         // cover is a typed reject. No matching export (or subscribe-only): `ERR_IMPORT_NOT_GRANTED`.
-        let (subject, owner) =
+        let (subject, owner, importer) =
             match self.resolve_subject_for(subject, crate::tenant::Access::Publish) {
                 Resolved::Denied => {
                     reply_import_not_granted(out);
                     return Ok(());
                 }
-                Resolved::Cross { owner, name } => (name, Some(owner)),
-                Resolved::Local(name) => (name, self.tenant.clone()),
+                Resolved::Cross { owner, name } => (name, Some(owner), self.tenant.as_ref()),
+                Resolved::Local(name) => (name, self.tenant.clone(), None),
             };
+        let append = owned_append(&msg, importer, engine.now_monotonic_nanos());
         // #811 C3: resolve the subject to its single bound stream OFF the actor, on THIS connection
         // thread, through the generation-guarded resolve cache against the engine's SHARED wait-free
         // routing snapshot (the SAME `ArcSwap` `bind_subject` publishes to). Then route the produce to
@@ -5629,57 +5446,10 @@ impl Session {
                 }
             }
         };
-        let level = append.ack_level;
-        // Route the append to the resolved stream's shard: the default stream `""` hashes to shard 0
-        // and appends byte-for-byte through the default path; a named stream appends to its own log.
-        let shard = crate::actor::shard_of(stream.name(), engine.shard_count());
-        let outcome = engine.with_on_shard(shard, move |e| {
-            // The literal subject is PERSISTED with the record (#594) so a per-subject filtered consumer
-            // can match it — on the default stream (#594-A) AND the resolved NAMED stream (#594-B); the
-            // subject was validated `Subject::parse_literal` at resolve.
-            let view = Append {
-                timestamp_ms: append.timestamp_ms,
-                flags: RecordFlags::from_bits(append.flags),
-                key: &append.key,
-                headers: &append.headers,
-                payload: &append.payload,
-            };
-            let outcome =
-                e.produce_in_stream_with_subject(stream.name(), &view, subject.as_bytes());
-            // Per-ack-level PRODUCE throughput (#571) for the subject-routed produce path (which runs
-            // synchronously in this engine job, not through the actor drain that counts the default
-            // batched path): count only on a successful append, so the per-level sum matches the
-            // fresh-append count. Allocation-free under the same job.
-            if outcome.is_ok() {
-                e.record_produce_ack_level(level);
-            }
-            outcome
-        })?;
-        match outcome {
-            Ok(offset) => {
-                let ack = PubAckBody {
-                    offset: offset.get(),
-                };
-                let mut ack_body = Vec::new();
-                encode_pub_ack(&ack, &mut ack_body);
-                reply(out, FrameType::PubAck, &ack_body);
-                Ok(())
-            }
-            // A fatal storage error on the resolved stream ends the session, exactly like the other
-            // produce paths (a frozen writer / broken invariant is unrecoverable).
-            Err(e) if e.is_fatal() => {
-                reply_err(out, "fatal storage error");
-                Err(SessionError::EngineFatal(e))
-            }
-            // A non-fatal storage shed on the resolved stream (a byte-cap drop, etc.) is a typed,
-            // connection-preserving reject — never a panic and (critically) NEVER a silent drop. The
-            // resolve rejects (NoStreamForSubject / AmbiguousSubject / InvalidSubject) were already
-            // handled off the actor above, BEFORE the produce, so this arm only sees produce errors.
-            Err(e) => {
-                reply_err_coded(out, e.code().as_str(), &e.to_string());
-                Ok(())
-            }
-        }
+        // The literal subject is PERSISTED with the record (#594) so a per-subject filtered consumer can match it, on
+        // the default stream (#594-A) AND the resolved NAMED stream (#594-B); the subject was validated
+        // `Subject::parse_literal` at resolve.
+        publish_and_answer(engine, stream.name(), subject.as_bytes(), 0, append, out)
     }
 
     /// Handles a `SubSubject` (#585, M2-I9): subscribe BY SUBJECT. Resolves the subject through this
@@ -6825,6 +6595,91 @@ fn write_pub_reply_gated<
     write_pub_reply(outcome, fire_and_forget, out).map(|()| None)
 }
 
+/// The message of a client as the engine gets it. It cannot borrow the wire body, which is in the input buffer of the
+/// connection, so its bytes are copied once, and only referred to from then on (#474).
+///
+/// `importer` is the tenant of the client if the stream belongs to another one.
+fn owned_append(
+    message: &PubBody<'_>,
+    importer: Option<&crate::tenant::TenantId>,
+    enqueue_monotonic_nanos: u64,
+) -> OwnedAppend {
+    // A LEVEL-0 publish is the generalized fire-and-forget, whichever of its two encodings the producer used.
+    let ack_level = pub_ack_level(message.flags);
+    OwnedAppend {
+        timestamp_ms: message.timestamp_ms,
+        // The wire-only bits (dedup bit 7, fire-and-forget bit 6, the ack-level field bits 3..=4, and the
+        // idempotent-sequence bit 5, #33/#11/#494/#638) are no record state. The other fields say the same.
+        flags: message.flags & !PUB_WIRE_ONLY_FLAGS,
+        key: Bytes::copy_from_slice(message.key),
+        headers: Bytes::copy_from_slice(message.headers),
+        payload: Bytes::copy_from_slice(message.payload),
+        body_checksums: None,
+        dedup: message.dedup.map(|d| OwnedDedup {
+            producer_id: match importer {
+                Some(tenant) => producer_of_importer(tenant, d.producer_id).into(),
+                None => Bytes::copy_from_slice(d.producer_id),
+            },
+            epoch: d.epoch,
+            msg_id: Bytes::copy_from_slice(d.msg_id),
+            seq: d.seq,
+        }),
+        // For the admission SOJOURN of the CoDel shed (#68), so it is read just before the message goes to the actor.
+        enqueue_monotonic_nanos,
+        fire_and_forget: matches!(ack_level, AckLevel::NoAck),
+        ack_level,
+    }
+}
+
+/// Publishes a message to a named stream, or with a subject, in ONE actor job, and answers when it is durable. A producer
+/// whose number says that the message is there already gets `PubAckDuplicate`, exactly as from the default stream.
+///
+/// # Errors
+/// [`SessionError::EngineFatal`] if the log of the stream does not take messages any more: that ends the session, exactly
+/// like the default produce path. And [`SessionError::ActorGone`].
+fn publish_and_answer<
+    F: Filesystem + Clone + 'static,
+    C: Clock + Clone + 'static,
+    E: EngineAccess<F, C>,
+>(
+    engine: &E,
+    stream: &str,
+    subject: &[u8],
+    priority: u8,
+    append: OwnedAppend,
+    out: &mut Vec<u8>,
+) -> Result<(), SessionError> {
+    // Every message goes to the shard of its stream (#811). With one shard, that is always 0.
+    let shard = crate::actor::shard_of(stream, engine.shard_count());
+    let fire_and_forget = append.fire_and_forget;
+    let (stream, subject) = (stream.to_owned(), subject.to_vec());
+    let outcome = engine.with_on_shard(shard, move |e| {
+        let to = Destination {
+            stream: &stream,
+            subject: &subject,
+            priority,
+        };
+        let outcome = e.publish(&to, &append.message(), append.dedup_request());
+        if matches!(outcome, Ok(AppendOutcome::Appended(_))) {
+            // The per-ack-level PRODUCE throughput (#571) is the count of all messages that are stored.
+            e.record_produce_ack_level(append.ack_level);
+        }
+        outcome
+    })?;
+    let outcome = match outcome {
+        Ok(outcome) => outcome.into(),
+        Err(e) if e.is_fatal() => ProduceOutcome::Fatal(e),
+        // A non-fatal storage shed (a byte-cap drop, etc.) is a typed, connection-preserving reject, never a silent drop.
+        Err(e) => {
+            if !fire_and_forget {
+                reply_err_coded(out, e.code().as_str(), &e.to_string());
+            }
+            return Ok(());
+        }
+    };
+    write_pub_reply(outcome, fire_and_forget, out)
+}
+
 /// Maps one produce outcome to its wire reply, byte-identical to the pre-pipelining inline match:
 /// exactly one frame for a non-fire-and-forget produce (`PubAck`, `PubAckDuplicate`, or a typed
 /// `Err`), and NO frame for a fire-and-forget one (#11). A fatal outcome ends the session.
@@ -7022,6 +6877,7 @@ pub(crate) mod tests {
     fn every_named_stream_verb_routes_through_with_on_shard() {
         const PER_STREAM_VERBS: &[&str] = &[
             // Synchronous id-routed produce into a named stream's OWN log.
+            "publish",
             "produce_in_stream",
             "produce_in_stream_with_subject",
             "produce_in_stream_prioritized",

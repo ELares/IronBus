@@ -165,6 +165,43 @@ fn a_tenant_stores_as_much_as_it_may_and_no_more() {
     }
 }
 
+/// A producer that has got no answer for a message sends it again, maybe when the tenant is at its limit. As the message is
+/// there, this takes no space.
+#[test]
+fn a_repeated_message_does_not_count() {
+    let kind = tenant_kinds().find(|kind| kind.name == "named").unwrap();
+    let (mut e, _) = start(&Fs::new(), &config_of(&kind), TenantQuotas::default());
+    let send = |e: &mut TestEngine<Fs>, seq| {
+        let number = DedupRequest {
+            producer_id: b"p",
+            epoch: 0,
+            msg_id: b"",
+            seq: Some(seq),
+        };
+        let to = Destination {
+            stream: "s",
+            ..Destination::default()
+        };
+        e.publish(&to, &append_at(b"payload"), Some(number))
+    };
+    send(&mut e, 0).unwrap();
+    let one = stored(&e);
+    // The number belongs to the message, and it counts.
+    assert_eq!(one, kind.log(&e).durable_record_bytes());
+    limit(&mut e, max_bytes(2 * one));
+    send(&mut e, 1).unwrap();
+    for seq in [0, 1] {
+        let again = send(&mut e, seq).unwrap();
+        assert_eq!(again, AppendOutcome::Duplicate(Offset::new(1)));
+    }
+    assert!(!is_accepted(send(&mut e, 2)));
+    assert_eq!(stored(&e), 2 * one);
+    // It can come again when there is space.
+    limit(&mut e, max_bytes(3 * one));
+    let third = send(&mut e, 2).unwrap();
+    assert_eq!(third, AppendOutcome::Appended(Offset::new(2)));
+}
+
 #[test]
 fn a_tenant_at_its_limit_does_not_affect_others() {
     for kind in tenant_kinds() {

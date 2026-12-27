@@ -294,9 +294,14 @@ number, and each one after it has the next. The broker
 
 So a producer that gets no answer connects again and sends everything that is not confirmed
 again, in the same order and with the same numbers. Then each message is in the log once, also if
-the broker was killed or the power was lost in between. So far this works on the default stream;
-the other streams ignore the whole dedup block, and so does the default stream of a tenant. The
-other limits are in [CONTRACTS.md](CONTRACTS.md#pubbody-wire-body-of-pub).
+the broker was killed or the power was lost in between.
+
+This works on the default stream and on named streams (`publish_to_dedup` and
+`publish_subject_dedup` in the Rust client, `ProduceToDedup` and `ProduceSubjectDedup` in the Go
+client). A producer counts its messages separately for each stream. Streams with partitions or
+priority levels ignore the numbers so far, and so do all named streams with
+`--storage-mode shared-wal`: they store a message each time it comes. The other limits are in
+[CONTRACTS.md](CONTRACTS.md#pubbody-wire-body-of-pub).
 
 ## Consume
 

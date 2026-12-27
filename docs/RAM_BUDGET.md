@@ -369,10 +369,11 @@ caps how long any id lingers regardless.
 
 **Producers that number their messages (#638) take much less.** For each of them the
 broker keeps its epoch, its last number and the offset of that message, however many
-messages it sends (`crates/ironbus-core/src/producer_seq.rs`). It knows at most 4,096
-of them (`DEFAULT_MAX_SEQ_PRODUCERS`; `--dedup-max-producers` does not count here).
-Measured with this many: 1.7 MiB with ids of 32 bytes, 4.3 MiB with ids of 256 bytes,
-which is the maximum. While the broker saves them
+messages it sends (`crates/ironbus-core/src/producer_seq.rs`). Each open stream has
+its own, at most 4,096 of them (`DEFAULT_MAX_SEQ_PRODUCERS`; `--dedup-max-producers`
+does not count here). Measured with this many in one stream: 1.7 MiB with ids of 32
+bytes, 4.3 MiB with ids of 256 bytes, which is the maximum. If many producers publish to
+many streams each, `--max-open-streams` limits this. While the broker saves them
 ([CONTRACTS.md](CONTRACTS.md), "Saved producers"), it takes about as much again for a
 moment. The refuse-to-boot guard does not charge this.
 

@@ -427,6 +427,24 @@ func TestLiveStreams(t *testing.T) {
 		t.Fatalf("produce to second: %v", err)
 	}
 
+	// A message with a number of its producer is stored once, however often it is sent. Each stream has numbers of its
+	// own.
+	if err := c.BindSubject(ctx, "invoices", "invoice.>"); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	seq := uint64(0)
+	numbered := Dedup{ProducerID: []byte("go-producer"), Epoch: 1, Seq: &seq}
+	for i, wantDuplicate := range []bool{false, true} {
+		toStream, err := c.ProduceToDedup(ctx, "payments", &Message{Payload: []byte("p")}, numbered)
+		if err != nil || toStream.Offset != 0 || toStream.Duplicate != wantDuplicate {
+			t.Fatalf("numbered produce %d to a stream = (%+v, %v)", i, toStream, err)
+		}
+		bySubject, err := c.ProduceSubjectDedup(ctx, "invoice.us", &Message{Payload: []byte("i")}, numbered)
+		if err != nil || bySubject.Offset != 0 || bySubject.Duplicate != wantDuplicate {
+			t.Fatalf("numbered produce %d by subject = (%+v, %v)", i, bySubject, err)
+		}
+	}
+
 	info, err = c.QueryStream(ctx, "orders")
 	if err != nil {
 		t.Fatalf("query after produce: %v", err)

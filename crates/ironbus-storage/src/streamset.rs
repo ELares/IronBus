@@ -905,6 +905,11 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
         outcome
     }
 
+    /// The logs of all open streams.
+    pub fn logs_mut(&mut self) -> impl Iterator<Item = (&StreamId, &mut Log<F, C>)> {
+        self.streams.iter_mut()
+    }
+
     /// The ids of every open stream, in deterministic (default-first) order.
     #[must_use]
     pub fn stream_ids(&self) -> Vec<StreamId> {

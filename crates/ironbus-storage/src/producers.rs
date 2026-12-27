@@ -74,6 +74,9 @@ pub struct Producers {
     must_save: bool,
     /// Whether a crash can still take away the files as such.
     must_sync_dir: bool,
+    /// The file with the last save if that is from before this start. If the broker was killed right after it had written it,
+    /// the system may still have to put it on the disk.
+    found: Option<&'static str>,
     has_old_file: bool,
     /// A save that can wait waits until then, because the last one has failed.
     resumes_at: u64,
@@ -104,6 +107,7 @@ impl Producers {
             saved_len: 0,
             must_save: true,
             must_sync_dir: true,
+            found: None,
             has_old_file: false,
             resumes_at: 0,
         };
@@ -118,6 +122,7 @@ impl Producers {
             Content::Nothing => {}
             Content::Save(save) if log.is_whole_from(save.state.covered) => {
                 covered = Some(save.state.covered);
+                producers.found = Some(file_of(save.number));
                 producers.saves = save.number;
                 producers.covered = save.state.covered;
                 producers.saved_len = save.len;
@@ -173,6 +178,7 @@ impl Producers {
         &mut self,
         log: &mut Log<F, C>,
     ) -> Result<(), StorageError> {
+        self.keep_found(log.filesystem());
         if self.must_save {
             self.save(log)
         } else {
@@ -206,6 +212,7 @@ impl Producers {
         if self.saves == 0 {
             return log.housekeep_messages(bounds, protect_below_offset, compaction);
         }
+        self.keep_found(log.filesystem());
         // This only deletes what is covered. But it can finish a segment that is in the way and has to go, too.
         let no_compaction = CompactionConfig::default();
         let covered = self.covered.get();
@@ -230,7 +237,8 @@ impl Producers {
 
     /// Saves the numbers of the oldest segment if they are not, because it goes now ([`Log::drop_oldest`]).
     pub(crate) fn before_drop<F: Filesystem, C: Clock>(&mut self, log: &mut Log<F, C>) {
-        if self.saves > 0 && log.second_start() > self.covered {
+        self.keep_found(log.filesystem());
+        if self.saves > 0 && (self.must_save || log.second_start() > self.covered) {
             self.try_to_save(log);
         }
     }
@@ -274,7 +282,26 @@ impl Producers {
         }
     }
 
+    /// Makes sure that a power loss does not take away the save that this start has found. This has to be done before
+    ///
+    /// - the next message with a number: without any save, a start does not look for it,
+    /// - messages are deleted that the save covers, and before it is replaced: their numbers are nowhere else then.
+    ///
+    /// It is not done at the start itself, because a broker can have many logs.
+    fn keep_found<F: Filesystem>(&mut self, fs: &F) {
+        if let Some(name) = self.found.take() {
+            let synced = fs.open(name).and_then(|file| file.sync_all());
+            if synced.and_then(|()| fs.sync_dir()).is_ok() {
+                self.must_sync_dir = false;
+            } else {
+                // Another save has to take its place at once.
+                self.must_save = true;
+            }
+        }
+    }
+
     fn save<F: Filesystem, C: Clock>(&mut self, log: &mut Log<F, C>) -> Result<(), StorageError> {
+        self.keep_found(log.filesystem());
         let producers = self.registry.saved();
         let last_offsets = producers.iter().filter_map(|p| p.last).map(|(_, o)| o);
         // If a power loss took a message, but not its number, the producer could not send it again.
@@ -301,7 +328,7 @@ impl Producers {
     /// Writes the next save into the file whose turn it is.
     fn write<F: Filesystem>(&mut self, fs: &F, producers: &[u8]) -> Result<(), StorageError> {
         let number = self.saves.saturating_add(1);
-        let name = FILES[usize::from(number % 2 == 1)];
+        let name = file_of(number);
         let file = match fs.open(name) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.must_sync_dir = true;
@@ -375,6 +402,11 @@ impl Producers {
         self.now += 1;
         self.now
     }
+}
+
+/// The file for this save.
+fn file_of(number: u64) -> &'static str {
+    FILES[usize::from(number % 2 == 1)]
 }
 
 /// Where the newest segment with messages begins. If there is nothing that a save covers, this is as far as a start looks back.
@@ -958,23 +990,27 @@ mod tests {
         }
     }
 
+    /// Publishes numbered messages, and deletes some of them.
+    fn run(broker: &mut Broker<FaultFs<InMemoryFs>>) -> Result<(), StorageError> {
+        broker.publish_plain(b"", b"without a number")?;
+        broker.log.sync()?;
+        broker.publish("silent", 1, 0)?;
+        for seq in 0..12 {
+            broker.publish("a", 1 + seq / 8, seq)?;
+            broker.log.sync()?;
+            broker.publish_plain(b"", &[0; 150])?;
+            broker.publish("b", 1, seq)?;
+            broker.log.sync()?;
+            let done = broker.housekeep(keep(500 * (seq % 3)));
+            done.failed.map_or(Ok(()), |(_, e)| Err(e))?;
+        }
+        broker.log.save_producers()
+    }
+
     /// The broker is killed after each change to the disk, or it loses power there.
     #[test]
     #[cfg_attr(miri, ignore = "takes too long")]
     fn a_crash_at_any_moment_takes_no_number_away() {
-        fn run(broker: &mut Broker<FaultFs<InMemoryFs>>) -> Result<(), StorageError> {
-            broker.publish("silent", 1, 0)?;
-            for seq in 0..12 {
-                broker.publish("a", 1 + seq / 8, seq)?;
-                broker.log.sync()?;
-                broker.publish_plain(b"", &[0; 150])?;
-                broker.publish("b", 1, seq)?;
-                broker.log.sync()?;
-                let done = broker.housekeep(keep(500 * (seq % 3)));
-                done.failed.map_or(Ok(()), |(_, e)| Err(e))?;
-            }
-            broker.log.save_producers()
-        }
         let power_losses = [None, Some(0), Some(u64::MAX), Some(0x5555), Some(0xaaaa)];
         for power_loss in power_losses {
             let mut is_done = false;
@@ -998,6 +1034,92 @@ mod tests {
             }
             assert!(is_done);
         }
+    }
+
+    /// What a broker does after a start that needs the last save.
+    #[derive(Clone, Copy, Debug)]
+    enum Next {
+        /// It deletes messages because of the retention.
+        Reap,
+        /// It deletes messages because the log is full.
+        Drop,
+        /// It replaces the save before the last one.
+        Save,
+        /// It gets another message.
+        Publish,
+    }
+
+    impl Next {
+        fn run(self, broker: &mut Broker<FaultFs<InMemoryFs>>) -> Result<(), StorageError> {
+            match self {
+                Next::Reap => {
+                    let done = broker.housekeep(keep(1));
+                    done.failed.map_or(Ok(()), |(_, e)| Err(e))?;
+                }
+                Next::Drop => {
+                    for _ in 0..9 {
+                        broker.publish_plain(b"", &[0; 150])?;
+                    }
+                }
+                Next::Save => broker.log.save_producers()?,
+                Next::Publish => {}
+            }
+            broker.publish("c", 1, 0)?;
+            broker.log.sync()?;
+            broker.log.save_producers()
+        }
+    }
+
+    /// If the broker is killed, the system may still have to put on the disk what the next start finds. When the power fails
+    /// after that, this is gone, and the disk can have anything in its place.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_power_loss_after_a_restart_takes_no_number_away() {
+        let mut torn = [0; 3];
+        for next in [Next::Reap, Next::Drop, Next::Save, Next::Publish] {
+            let is_small = matches!(next, Next::Drop);
+            let config = LogConfig {
+                max_total_bytes: if is_small { 1_200 } else { 0 },
+                ..config()
+            };
+            let mut stops = (0..300).flat_map(|first| (0..12).map(move |second| (first, second)));
+            let is_done = stops.any(|(first, second)| {
+                let (disk, control) = FaultFs::new(InMemoryFs::new());
+                let mut broker = Broker::start_with(disk, config, Published::new());
+                control.stop_after(control.change_count() + first);
+                let is_done = run(&mut broker).is_ok();
+                let disk = broker.log.into_filesystem().into_inner();
+
+                let (disk, control) = FaultFs::new(disk);
+                let mut broker = Broker::start_with(disk, config, broker.published);
+                control.stop_after(control.change_count() + second);
+                let _ = next.run(&mut broker);
+                let disk = broker.log.into_filesystem().into_inner();
+
+                let saves = || FILES.map(|name| disk.open(name).ok().map(|file| file.snapshot()));
+                let before = saves();
+                disk.simulate_power_loss();
+                let mut count = 0;
+                for (name, _) in FILES
+                    .iter()
+                    .zip(before.iter().zip(saves()))
+                    .filter(|(_, (before, after))| **before != *after)
+                {
+                    if let Ok(file) = disk.open(name) {
+                        file.write_all_at(&[0xff; 20], 0).unwrap();
+                        count += 1;
+                    }
+                }
+                torn[count] += 1;
+                let broker = Broker::start_with(disk.clone(), config, broker.published);
+                let (mut numbers, expected) = (broker.numbers(), broker.expected());
+                numbers.retain(|_, (_, last)| last.is_some());
+                assert_eq!(numbers, expected, "{next:?}, {first}, {second}");
+                is_done
+            });
+            assert!(is_done);
+        }
+        assert!(torn[1] > 100, "{torn:?}");
     }
 
     /// What a random test has come across at the starts.

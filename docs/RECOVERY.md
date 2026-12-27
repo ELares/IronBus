@@ -1039,7 +1039,7 @@ unchanged). This section ratifies the COMMIT-POINT crash ordering and — becaus
 "SHIP-WITH-DOC" review turned on exactly this — states the THREE durability-scope
 caveats that keep the exactly-once claim honest. The engine code is
 `Engine::txn_commit` in `crates/ironbus-server/src/engine.rs` and
-`Engine::append_prepared` in `crates/ironbus-server/src/engine/numbered.rs`; the
+`Engine::store_prepared` next to it; the
 on-disk op-marker fsync is `TxnStore::append_op` in
 `crates/ironbus-storage/src/txn.rs`.
 
@@ -1049,7 +1049,7 @@ A fresh commit (or the commit of a txn that a restart has replayed as Prepared) 
 ordered steps, designed so the real append is exactly-once across a crash:
 
 - **A**: append the buffered payload to the real stream, and make it durable with the
-  covering fsync. In the default stream the message is a numbered one (#638): its
+  covering fsync. In the default stream and in named streams the message is a numbered one (#638): its
   producer is the transaction, and its number is always 0. So a second A finds out that
   the message is there, and at which offset, and stores nothing. The epoch of this
   producer is the place of the prepared message in `txn/`, so a later transaction with
@@ -1086,15 +1086,15 @@ leave the lifecycle state Committed (B durable) while the unsynced real record i
 asymmetry: the lifecycle marker is durable while its record is not. Use `sync` (the
 default) for the no-committed-empty guarantee.
 
-**(b) Named-stream commit redrive is at-least-once on crash.** Messages have numbers only
-in the DEFAULT stream so far. A NAMED (non-default) target stream is exactly-once in
+**(b) Not all streams have numbers.** Streams with partitions or priority levels, and named
+streams with `--storage-mode shared-wal`, do not have them yet. There, a message is stored once in
 NORMAL operation, but the commit of a txn that a crash interrupted between A and B can
 DUPLICATE the message at a new offset (never loss, never a double-append in normal
 operation). Numbers on all streams will close this.
 
 **(c) The number can be forgotten.** The broker knows the numbers of at most 4,096
-producers. The transactions that were interrupted between A and B are among these, but
-not those that are resolved. If 4,096 other producers publish after the crash and before
+producers for each stream. The transactions that were interrupted between A and B are among
+these, but not those that are resolved. If 4,096 other producers publish after the crash and before
 the commit is sent again, the message is stored a second time (safe: never loss, never a
 flipped outcome). A commit that is sent again soon after the restart is unaffected.
 

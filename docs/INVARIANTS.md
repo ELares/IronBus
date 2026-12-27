@@ -469,11 +469,12 @@ Listed so a contributor does not mistake a spec for a guarantee.
   `durability_level=sync`. Tracking: durability #6, #341, #379. No longer pending.
 
 - **Persistent producer-id high-water (part of I6, #33): IMPLEMENTED for the default
-  stream.** The opt-in per-producer dedup window (`ironbus_core::dedup::DedupRegistry`,
+  stream and for named streams.** The opt-in per-producer dedup window (`ironbus_core::dedup::DedupRegistry`,
   keyed by `msg_id`) stays SESSION-scoped: it is lost on broker restart. But a producer
   can number its messages instead (#638), and each number is in the log with its message,
-  so that dedup survives a restart and a crash. Pending: the same on named, partitioned
-  and priority streams, which ignore the whole dedup block today.
+  so that dedup survives a restart and a crash. Pending: the same on partitioned and
+  priority streams and for the shared WAL, which ignore the whole dedup block today, and
+  the window for a `msg_id` on named streams.
 
 - **The full invariant-checker harness and corpus wiring.** The pure checkers
   exist (`invariants.rs`), but the harness that runs I1 to I8 against the corpus

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests for producers that give their messages numbers, and for the ids that a producer can have.
 
-use super::consumer::{auth, engine_with_stream, new_session};
+use super::consumer::{auth, engine_with_stream, new_session, subscribe_frame, TOKEN};
 use super::*;
 use ironbus_core::compress::Codec;
 use ironbus_core::delay::{encode_delay_headers, Delay};
@@ -170,6 +170,123 @@ fn a_producer_needs_an_id_that_it_can_have() {
     }
 }
 
+/// Whichever way a message is published, and to whichever stream: it is stored once, and the producer gets the same answers.
+#[test]
+fn a_message_that_comes_again_is_confirmed_but_not_stored() {
+    let [publish, publish_to, publish_subject, _] = PUBLISHES;
+    for ((verb, encode), kind, stream) in [
+        (publish, "default", ""),
+        (publish_to, "named", "orders"),
+        (publish_subject, "named", "orders"),
+        (publish, "default of a tenant", "acme"),
+        (publish_to, "named of a tenant", "acme/orders"),
+        (publish_subject, "named of a tenant", "acme/orders"),
+    ] {
+        let mut engine =
+            engine_with_stream(kind, InMemoryFs::new(), ManualClock::new(), test_config());
+        // The subjects of a tenant begin with its name.
+        engine.bind_subject("orders", "a.*").unwrap();
+        engine.bind_subject("acme/orders", "acme.a.*").unwrap();
+        let e = DirectEngine::new(engine);
+        let auth = mt_auth(&[(TOKEN, &[Scope::Publish], "acme")], &[]);
+        let (mut session, connect) = new_session(kind, &auth);
+        answers(&mut session, &e, &connect);
+        let mut send = |epoch, seq| {
+            let mut body = Vec::new();
+            let dedup = PubDedup {
+                epoch,
+                ..number(PRODUCER, seq)
+            };
+            let message = PubBody {
+                dedup: Some(dedup),
+                ..message(b"x")
+            };
+            encode(&encoded(&message), &mut body);
+            ask(&mut session, &e, verb, &body)
+        };
+        let what = format!("{verb:?}, {kind}");
+        let stored = |offset: u64| (FrameType::PubAck, offset.to_le_bytes().to_vec());
+        let is_there = |offset: u64| (FrameType::PubAckDuplicate, offset.to_le_bytes().to_vec());
+        assert_eq!(send(1, 0), stored(0), "{what}");
+        assert_eq!(send(1, 1), stored(1), "{what}");
+        // The answer says where the last message of the producer is.
+        assert_eq!(send(1, 0), is_there(1), "{what}");
+        assert_eq!(send(1, 1), is_there(1), "{what}");
+        let (frame_type, text) = send(1, 3);
+        assert_eq!(frame_type, FrameType::Err, "{what}");
+        assert!(text.ends_with(b"the next one is 2"), "{what}");
+        assert_eq!(send(2, 0), stored(2), "{what}");
+        let (frame_type, text) = send(1, 2);
+        assert_eq!(frame_type, FrameType::Err, "{what}");
+        assert!(text.ends_with(b"stale producer epoch"), "{what}");
+        let mut e = e.engine_mut();
+        assert_eq!(e.stream_head(stream).get(), 3, "{what}");
+        // The metric says how many messages have been stored. For the default stream, the append actor counts them.
+        if kind != "default" {
+            let count = e.registry().ack_levels().count(AckLevel::ServerAck);
+            assert_eq!(count, 3, "{what}");
+        }
+    }
+}
+
+/// Two tenants can have producers with the same id. If one of them may publish to a stream of the other, each of the two
+/// producers has numbers of its own there.
+#[test]
+fn producers_of_two_tenants_do_not_take_each_others_numbers() {
+    use FrameType::{PubAck, PubAckDuplicate};
+    const ACME: &[u8] = b"acme-token";
+    const GLOBEX: &[u8] = b"globex-token";
+    let to = || aud(&["globex"]);
+    let auth = share_auth(
+        &[
+            (ACME, &[Scope::Publish], "acme"),
+            (GLOBEX, &[Scope::Publish], "globex"),
+        ],
+        &[
+            ("acme", export_stream("orders", to(), false, true)),
+            ("acme", export_subject("a.*", to(), false, true)),
+        ],
+        // Under the same names, so that both can send the same requests.
+        &[
+            ("globex", import_stream("acme", "orders", "orders")),
+            ("globex", import_subject("acme", "a", "a")),
+        ],
+    );
+    let [_, by_stream, by_subject, _] = PUBLISHES;
+    for (verb, encode) in [by_stream, by_subject] {
+        let mut engine = engine();
+        engine.declare_stream("acme/orders").unwrap();
+        engine.bind_subject("acme/orders", "acme.a.*").unwrap();
+        let e = DirectEngine::new(engine);
+        let mut clients = [(1, ACME), (2, GLOBEX)]
+            .map(|(member, token)| mt_session(&e, &auth, member, token, true));
+        let mut send = |client: usize, epoch, seq| {
+            let dedup = PubDedup {
+                epoch,
+                ..number(PRODUCER, seq)
+            };
+            let mut body = Vec::new();
+            encode(
+                &encoded(&PubBody {
+                    dedup: Some(dedup),
+                    ..message(b"x")
+                }),
+                &mut body,
+            );
+            ask(&mut clients[client], &e, verb, &body).0
+        };
+        for expected in [PubAck, PubAckDuplicate] {
+            for client in [0, 1] {
+                assert_eq!(send(client, 0, 0), expected, "{verb:?}, {client}");
+            }
+        }
+        // One of them begins again with a new epoch. The other one does not notice.
+        assert_eq!(send(1, 1, 0), PubAck, "{verb:?}");
+        assert_eq!(send(0, 0, 1), PubAck, "{verb:?}");
+        assert_eq!(e.engine_mut().stream_head("acme/orders").get(), 4);
+    }
+}
+
 /// The commit of a transaction stores its message as the first one of a producer. If a client could publish under the id of
 /// that, the commit would take the message of the client for its own.
 #[test]
@@ -237,14 +354,17 @@ fn a_number_changes_nothing_else_about_a_message() {
             reads_compressed: bits & 4 > 0,
         })
         .collect();
-    for way in ways {
-        let [without, with] = [false, true].map(|has_numbers| all_answers(way, has_numbers));
-        assert!(without == with, "{way:?}");
+    for (kind, way) in ["default", "named"]
+        .iter()
+        .flat_map(|kind| ways.iter().map(move |way| (*kind, *way)))
+    {
+        let [without, with] = [false, true].map(|has_numbers| all_answers(kind, way, has_numbers));
+        assert!(without == with, "{kind}, {way:?}");
     }
 }
 
 /// Publishes messages of all kinds, and lets a consumer ask for them for a while. Returns all answers.
-fn all_answers(way: Way, has_numbers: bool) -> Vec<Vec<u8>> {
+fn all_answers(kind: &str, way: Way, has_numbers: bool) -> Vec<Vec<u8>> {
     let clock = Arc::new(ManualClock::new());
     clock.set_unix_millis(1_000);
     let config = EngineConfig {
@@ -253,9 +373,10 @@ fn all_answers(way: Way, has_numbers: bool) -> Vec<Vec<u8>> {
         max_in_flight: 100,
         ..test_config()
     };
-    let engine = Engine::open(InMemoryFs::new(), Arc::clone(&clock), config).unwrap();
+    let engine = engine_with_stream(kind, InMemoryFs::new(), Arc::clone(&clock), config);
     let e = DirectEngine::new(engine);
-    let mut producer = client("default", &e);
+    let mut producer = client(kind, &e);
+    let (verb, encode) = PUBLISHES[usize::from(kind == "named")];
     let has_ttl = |ms| move |headers: &[u8]| encode_ttl_headers(Ttl::from_millis(ms), headers);
     let is_later = |ms| move |headers: &[u8]| encode_delay_headers(Delay::from_millis(ms), headers);
     let headers = [
@@ -272,27 +393,34 @@ fn all_answers(way: Way, has_numbers: bool) -> Vec<Vec<u8>> {
         .iter()
         .flat_map(|h| payloads.iter().map(move |p| (h, p)));
     for (seq, (headers, payload)) in (0..).zip(messages) {
-        let body = encoded(&PubBody {
+        let message = encoded(&PubBody {
             timestamp_ms: 1_000,
             headers,
             dedup: has_numbers.then(|| number(PRODUCER, seq)),
             ..message(payload)
         });
+        let mut body = Vec::new();
+        encode(&message, &mut body);
         for expected in [FrameType::PubAck, FrameType::PubAckDuplicate] {
-            assert_eq!(ask(&mut producer, &e, FrameType::Pub, &body).0, expected);
+            assert_eq!(ask(&mut producer, &e, verb, &body).0, expected);
             if !has_numbers {
                 break;
             }
         }
     }
-    let mut session = client("default", &e);
+    let mut session = client(kind, &e);
     session.deliver_batch_enabled = way.takes_batches;
     session.compressed_delivery_enabled = way.reads_compressed;
     if way.is_streaming {
         session.streaming_enabled = true;
         session.default_tier = ConsumeTier::Streaming;
     }
-    let subscribed = ask(&mut session, &e, FrameType::Sub, b"w");
+    let subscribe = if kind == "named" {
+        subscribe_frame(kind, 0)
+    } else {
+        frame(FrameType::Sub, b"w")
+    };
+    let subscribed = one_response(&answers(&mut session, &e, &subscribe));
     assert_eq!(subscribed.0, FrameType::Ok);
     let request = if way.is_streaming {
         stream_fetch_frame(0, 100, 0)

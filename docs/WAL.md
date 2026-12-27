@@ -215,14 +215,16 @@ directory of self-describing files is the authority, no manifest required").
 
 ### 8. The saved producers (`producers-0.ckpt`, `producers-1.ckpt`, #638, opt-in)
 
-- Present ONLY if a producer has numbered its messages, or if a transaction was committed to
-  the default stream. They are next to the segments of the default stream.
+- Present ONLY if a producer has numbered its messages for the stream, or if a transaction was
+  committed to it. They are next to the segments of the stream: in the data directory for the
+  default stream, and in `streams/<hex(name)>/` for a named one. Streams with partitions or
+  priority levels, and named streams in the shared WAL, do not have them.
 - Purpose: they have the last number of each producer, so that the broker recognises a message
   that is sent again. They only shorten the start: each numbered message has its number with it
   in the log, so what is newer than the last save is read from there, also after a crash.
 - Format: see [CONTRACTS.md](CONTRACTS.md) ("Saved producers"). It is NOT the two-slot file of
   the cursors: a save has no fixed length, so there are two files that take turns.
-- Written: with the first numbered message, when the broker stops, when the finished segments
+- Written: with the first numbered message, when the broker stops or closes the stream, when the finished segments
   behind the last save have at least four times its size, and before a segment is deleted that
   the last save does not cover. If that is not possible, the segment is deleted all the same,
   and the broker says so in its log.
