@@ -1342,6 +1342,16 @@ struct Seek {
     gap: usize,
     /// How many records there are to read, those before the first wanted one included.
     want: usize,
+    /// The offset after the last record of the segment that can be read.
+    end: u64,
+}
+
+impl Seek {
+    /// Where to go on after a raw run that ends with `next`. If that is not the end of the segment, the run has met a limit
+    /// or a damaged record. So the read is complete, and the next one starts there.
+    fn rest_after(&self, next: Offset) -> Option<Offset> {
+        (next.get() >= self.end).then_some(next)
+    }
 }
 
 /// The error for a record that a read finds damaged and a second look at it does not.
@@ -4852,8 +4862,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// so a run that reaches a segment boundary (or a compacted/active-but-unindexed start) stops there
     /// and the returned `tail_from` is `Some(off)` — the next offset the caller serves through the
     /// ordinary materialize path ([`Log::read_range`]). `None` when the read is complete (it hit
-    /// `max_records`, the byte cap, or the flushed frontier within this segment). The seek/clamp logic
-    /// MIRRORS `read_range` exactly, so the run decodes to byte-identical records.
+    /// `max_records`, the byte cap, a damaged record, or the flushed frontier within this segment). The
+    /// seek/clamp logic MIRRORS `read_range` exactly, so the run decodes to byte-identical records.
     ///
     /// Bounds are identical to `read_range`: `max_records`, the optional `max_bytes` (whole-read cap,
     /// first-frame always admitted), and the flushed frontier (no record at/past it is served).
@@ -4907,7 +4917,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return Ok((empty, Some(Offset::new(tail))));
         }
         let seg_start = start_v.max(slot.base_offset);
-        let trimmed = self.read_dense(slot, seg_start, max_records, |reader, seek| {
+        let (trimmed, rest) = self.read_dense(slot, seg_start, max_records, |reader, seek| {
             // No byte cap on the raw read when there is a leading gap: the trimmed frames would mis-charge
             // it. When there is NO gap (`gap == 0`, the common case where the anchor lands exactly on
             // `seg_start`) the byte cap binds the read directly, identical to `read_range`.
@@ -4926,24 +4936,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             let trimmed = run.starting_at(seg_start, max_records, max_bytes);
             // The bodies ship unchecked, the consumer verifies them. But check the first one, so that a run
             // never starts with a damaged record: the consumer could not get past it.
-            Ok(codec::decode(&trimmed.bytes).is_ok().then_some(trimmed))
+            let rest = seek.rest_after(trimmed.next_offset);
+            Ok(codec::decode(&trimmed.bytes)
+                .is_ok()
+                .then_some((trimmed, rest)))
         })?;
-        // Where does the caller resume? If the trimmed run stopped strictly below the flushed head with
-        // records still available in this segment or beyond, the caller continues from `next_offset`
-        // through the materialize path (the next segment, or the active tail). If it reached the flushed
-        // head, the read is complete (`None`).
-        let next = trimmed.next_offset.get();
-        let tail_from = if next < flushed && trimmed.record_count >= max_records as u64 {
-            // Stopped because the record/byte cap bound within this segment: complete (the cap, not the
-            // data, ended it), exactly as `read_range` stops without a fallback.
-            None
-        } else if next < flushed {
-            // More flushed offsets remain past this single-segment raw run (a segment boundary, or a
-            // byte-cap stop with offsets still below flushed): serve the remainder via materialize.
-            Some(Offset::new(next))
-        } else {
-            None
-        };
+        let is_full = trimmed.record_count >= max_records as u64;
+        let tail_from = rest.filter(|rest| !is_full && rest.get() < flushed);
         Ok((trimmed, tail_from))
     }
 
@@ -5013,7 +5012,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return Ok((None, Some(Offset::new(tail))));
         }
         let seg_start = start_v.max(slot.base_offset);
-        let run = self.read_dense(slot, seg_start, max_records, |reader, seek| {
+        let found = self.read_dense(slot, seg_start, max_records, |reader, seek| {
             // The byte cap as in `read_range_raw`.
             let raw_max_bytes = if seek.gap == 0 { max_bytes } else { None };
             // The anchor run over this single segment: ONE bulk window read + an in-memory walk that also
@@ -5046,22 +5045,24 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             if codec::decode(&window[at..at + len]).is_err() {
                 return Ok(None);
             }
-            Ok(Some(Some(FdRun {
+            let next_offset = Offset::new(next);
+            let run = FdRun {
                 reader: Arc::clone(reader),
                 file_offset,
                 len,
                 first_offset: Offset::new(first_offset),
                 record_count,
-                next_offset: Offset::new(next),
-            })))
+                next_offset,
+            };
+            Ok(Some(Some((run, seek.rest_after(next_offset)))))
         })?;
-        let Some(run) = run else {
+        let Some((run, rest)) = found else {
             return Ok((None, Some(start)));
         };
-        // Resume reporting: byte-for-byte the same computation `read_range_raw` performs.
-        let next = run.next_offset;
-        let more = next.get() < flushed && run.record_count < max_records as u64;
-        Ok((Some(run), more.then_some(next)))
+        // Resume reporting: the same as in `read_range_raw`.
+        let is_full = run.record_count >= max_records as u64;
+        let tail_from = rest.filter(|rest| !is_full && rest.get() < flushed);
+        Ok((Some(run), tail_from))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -6732,7 +6733,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             }
             let from = idx.seek_anchor(offset);
             let gap = usize::try_from(offset - from.0).unwrap_or(usize::MAX);
-            let left = idx.covered_end().min(flushed).saturating_sub(from.0);
+            let end = idx.covered_end().min(flushed);
+            let left = end.saturating_sub(from.0);
             Ok(Seek {
                 from,
                 read_end: idx.window_read_end(offset, max, idx.flushed_end),
@@ -6740,6 +6742,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 want: max
                     .saturating_add(gap)
                     .min(usize::try_from(left).unwrap_or(usize::MAX)),
+                end,
             })
         })?
     }
@@ -10660,6 +10663,37 @@ mod tests {
         let (caught_up, tail) = log.read_range_raw(head, 100, None).unwrap();
         assert_eq!(caught_up.record_count, 0);
         assert_eq!(tail, None);
+    }
+
+    /// A raw run that ends at a limit is all that the caller wants. Only one that ends with its segment, before the limits
+    /// are reached, is continued.
+    #[test]
+    fn a_raw_run_is_continued_only_after_the_end_of_its_segment() {
+        let log = rolled_log_unsynced_tail(25);
+        let flushed = log.flushed_offset().get();
+        let (_, finished) = log.segments.split_last().unwrap();
+        let ends = finished
+            .iter()
+            .map(|slot| slot.base_offset + slot.record_count);
+        let ends: Vec<_> = ends.filter(|end| *end < flushed).collect();
+        let mut continued = 0;
+        for start in 0..flushed {
+            for max in [1, 2, 3, 1_000] {
+                for max_bytes in [None, Some(1), Some(50), Some(100), Some(1_000)] {
+                    let window = (start, max, max_bytes);
+                    let (run, rest) = log
+                        .read_range_raw(Offset::new(start), max, max_bytes)
+                        .unwrap();
+                    assert!(run.record_count > 0, "{window:?}");
+                    let next = run.next_offset.get();
+                    let is_continued = ends.contains(&next) && run.record_count < max as u64;
+                    let expected = is_continued.then_some(run.next_offset);
+                    assert_eq!(rest, expected, "{window:?}");
+                    continued += usize::from(is_continued);
+                }
+            }
+        }
+        assert!(continued > 100, "{continued}");
     }
 
     #[test]

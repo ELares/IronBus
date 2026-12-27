@@ -2,7 +2,7 @@
 //! Tests for large messages and long answers. Every frame has to be small enough for the client, and no message may be left
 //! out because of that.
 
-use super::consumer::{auth, engine_with_stream, messages_and_batches, new_session};
+use super::consumer::{auth, engine_with_stream, messages_and_batches, new_session, Received};
 use super::*;
 use ironbus_core::format::RECORD_XXH3_LEN;
 use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
@@ -107,6 +107,18 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
     }
 }
 
+/// What a consumer has got with several answers.
+#[derive(Default)]
+struct Read {
+    messages: Vec<Received>,
+    /// How many messages each batch has.
+    batches: Vec<usize>,
+    /// So many batches came straight from the disk.
+    spliced: usize,
+    /// The length of the largest frame.
+    largest_frame: usize,
+}
+
 struct Consumer<'a, F: Filesystem> {
     e: &'a DirectEngine<F, ManualClock>,
     session: Session,
@@ -114,6 +126,23 @@ struct Consumer<'a, F: Filesystem> {
 }
 
 impl<F: Filesystem + Clone + 'static> Consumer<'_, F> {
+    /// Asks until it has so many messages. A streaming consumer goes on after the last one that it got.
+    fn read(&mut self, count: usize) -> Read {
+        let mut read = Read::default();
+        while read.messages.len() < count {
+            let answer = self.ask(read.messages.len() as u64);
+            let (messages, batches) = messages_and_batches(&answer.frames);
+            assert!(!messages.is_empty(), "{:?}: there is more", self.way);
+            let frames = decode_all(&answer.frames).into_iter();
+            let largest = frames.map(|(_, body)| 1 + body.len()).max();
+            read.largest_frame = read.largest_frame.max(largest.unwrap());
+            read.messages.extend(messages);
+            read.batches.extend(batches);
+            read.spliced += answer.spliced;
+        }
+        read
+    }
+
     /// Asks for a hundred messages. A streaming consumer gets those from this offset on.
     fn ask(&mut self, start: u64) -> Answer {
         if self.way.is_streaming {
@@ -154,7 +183,8 @@ macro_rules! on_each_disk {
     };
 }
 
-/// There can be more to send than fits into one batch.
+/// There can be more to send than fits into one batch. The answer to a streaming consumer ends with a full batch, and a
+/// consumer of a group gets the rest right after it.
 #[test]
 fn a_long_answer_is_complete() {
     for kind in ["default", "named"] {
@@ -171,19 +201,21 @@ where
         broker.store(&vec![number; MIB]);
     }
     for way in WAYS {
-        let answer = broker.consumer(way).ask(0);
-        let (messages, batches) = messages_and_batches(&answer.frames);
-        assert_eq!(messages.len(), 18, "{kind}, {way:?}");
-        for (number, (offset, _, payload)) in (0..18).zip(messages) {
+        let read = broker.consumer(way).read(18);
+        assert_eq!(read.messages.len(), 18, "{kind}, {way:?}");
+        for (number, (offset, _, payload)) in (0..18).zip(read.messages) {
             assert_eq!(offset, u64::from(number), "{kind}, {way:?}");
             assert!(payload == vec![number; MIB], "{kind}, {way:?}, {number}");
         }
         // Only the default stream has batches for groups.
-        let has_batches = way.takes_batches && (way.is_streaming || kind == "default");
-        let expected: &[usize] = if has_batches { &[16] } else { &[] };
-        assert_eq!(batches, expected, "{kind}, {way:?}");
-        let spliced = usize::from(is_spliced && has_batches);
-        assert_eq!(answer.spliced, spliced, "{kind}, {way:?}");
+        let expected: &[usize] = match (way.takes_batches, way.is_streaming) {
+            (true, true) => &[16, 2],
+            (true, false) if kind == "default" => &[16],
+            _ => &[],
+        };
+        assert_eq!(read.batches, expected, "{kind}, {way:?}");
+        let spliced = if is_spliced { expected.len() } else { 0 };
+        assert_eq!(read.spliced, spliced, "{kind}, {way:?}");
     }
 }
 
@@ -203,19 +235,23 @@ where
     broker.store(&vec![1; size]);
     broker.store(&[2]);
     for way in WAYS {
-        let answer = broker.consumer(way).ask(0);
-        let (messages, batches) = messages_and_batches(&answer.frames);
-        let sizes: Vec<_> = messages.iter().map(|message| message.2.len()).collect();
+        let read = broker.consumer(way).read(2);
+        let messages = read.messages.iter();
+        let sizes: Vec<_> = messages.map(|message| message.2.len()).collect();
         assert_eq!(sizes, [size, 1], "{way:?}");
         let is_batched = way.takes_batches && size == LARGEST_IN_A_BATCH;
-        let expected: &[usize] = if is_batched { &[1] } else { &[] };
-        assert_eq!(batches, expected, "{way:?}, {size}");
-        let spliced = usize::from(is_spliced && is_batched);
-        assert_eq!(answer.spliced, spliced, "{way:?}, {size}");
+        // A streaming consumer gets the small message with its next request, and as a batch.
+        let mut expected = vec![1; usize::from(is_batched)];
+        if way.takes_batches && way.is_streaming {
+            expected.push(1);
+        }
+        assert_eq!(read.batches, expected, "{way:?}, {size}");
+        let spliced = if is_spliced { expected.len() } else { 0 };
+        assert_eq!(read.spliced, spliced, "{way:?}, {size}");
         // The largest message fills its frame, and so does the largest one in a batch.
-        let first = 1 + decode_all(&answer.frames).swap_remove(0).1.len();
-        let is_full = is_batched || size == MAX_MESSAGE_LEN;
-        assert_eq!(first == MAX_FRAME_LEN as usize, is_full, "{way:?}, {size}");
+        let fills_a_frame = read.largest_frame == MAX_FRAME_LEN as usize;
+        let expected = is_batched || size == MAX_MESSAGE_LEN;
+        assert_eq!(fills_a_frame, expected, "{way:?}, {size}");
     }
 }
 

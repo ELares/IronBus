@@ -3453,7 +3453,7 @@ fn read_raw_batch<F: Filesystem, C: Clock>(
 ) -> Result<StreamRawBatch, StorageError> {
     let max_bytes = Some(window.max_batch_bytes());
     let (raw, rest) = log.read_range_raw(window.start, window.max_records, max_bytes)?;
-    let tail = read_tail(log, window, raw.record_count, rest)?;
+    let tail = read_tail(log, window, (raw.record_count, raw.bytes.len()), rest)?;
     Ok(StreamRawBatch {
         gap: None,
         next_offset: end_of(&tail, raw.next_offset),
@@ -3476,7 +3476,7 @@ where
     let Some(run) = run.filter(|run| can_be_spliced(run.len(), min_splice_bytes)) else {
         return read_raw_batch(log, window).map(StreamFdBatch::Copy);
     };
-    let tail = read_tail(log, window, run.record_count(), rest)?;
+    let tail = read_tail(log, window, (run.record_count(), run.len()), rest)?;
     Ok(StreamFdBatch::Fd {
         gap: None,
         file_offset: run.file_offset(),
@@ -3489,22 +3489,30 @@ where
     })
 }
 
-/// Reads what is left of a window behind its raw run of `served` records, from `rest` on. The byte limit
-/// applies to it anew.
+/// Reads what is left of a window after its raw run, from `rest` on. `served` is how many records and bytes the run has.
 fn read_tail<F: Filesystem, C: Clock>(
     log: &Log<F, C>,
     window: Window,
-    served: u64,
+    served: (u64, usize),
     rest: Option<Offset>,
 ) -> Result<Vec<OwnedRecord>, StorageError> {
-    let served = usize::try_from(served).unwrap_or(usize::MAX);
-    let Some(rest) = rest.filter(|_| served < window.max_records) else {
+    let (records, bytes) = served;
+    let served = usize::try_from(records).unwrap_or(usize::MAX);
+    let left = window.max_bytes.map(|max| max.saturating_sub(bytes));
+    let is_full = served >= window.max_records || (served > 0 && left == Some(0));
+    let Some(rest) = rest.filter(|_| !is_full) else {
         return Ok(Vec::new());
     };
-    match log.read_range(rest, window.max_records - served, window.max_bytes) {
-        Err(StorageError::Damaged(_)) if served > 0 => Ok(Vec::new()),
-        read => read,
+    let tail = match log.read_range(rest, window.max_records - served, left) {
+        Err(StorageError::Damaged(_)) if served > 0 => return Ok(Vec::new()),
+        read => read?,
+    };
+    // A read returns at least one record, even if it is larger than the limit. But here the window has some already.
+    let is_too_large = |record: &OwnedRecord| left.is_some_and(|left| record.encoded_len() > left);
+    if served > 0 && tail.first().is_some_and(is_too_large) {
+        return Ok(Vec::new());
     }
+    Ok(tail)
 }
 
 /// The ONE splice-vs-copy SIZE gate (#1198) every `sendfile(2)` decision consults, so that the policy cannot
@@ -26520,18 +26528,36 @@ mod tests {
         // offsets) plus the materialized `tail` — to EXACTLY the records `stream_fetch_in` returns for
         // the same window, with the same offsets, in the same order. This is the core correctness proof
         // that a DeliverBatch carries the same delivery a per-record Deliver run would.
-        let mut e = open(config(100, 5));
-        for i in 0..40u8 {
-            produce(&mut e, &[i, i.wrapping_add(1)]);
+        check_raw_fetches(config(100, 5), false);
+        check_raw_fetches(small_segment_config(), false);
+        check_raw_fetches(small_segment_config(), true);
+    }
+
+    /// The window can be limited by the number of messages, by their size, or by both. It can go through several segments,
+    /// and some of the messages can have been compacted away.
+    fn check_raw_fetches(config: EngineConfig, is_compacted: bool) {
+        let mut e = open(config);
+        if is_compacted {
+            e.set_compaction_config(ironbus_storage::compaction::CompactionConfig::enabled());
         }
+        for i in 0..40u8 {
+            let key = [i % 2];
+            let key: &[u8] = if is_compacted { &key } else { b"" };
+            produce_keyed(&mut e, key, &vec![i; usize::from(i % 9) * 10]);
+        }
+        let kept = e.log.read_range(Offset::ZERO, 100, None).unwrap().len();
+        assert_eq!(kept < 40, is_compacted, "{kept}");
         e.set_streaming_in("s", true).unwrap();
-        for start in 0..40u64 {
-            for max in [1usize, 3, 8, 64] {
+        for start in (0..40u64).map(Offset::new) {
+            for (max, max_bytes) in [1usize, 3, 8, 64].into_iter().flat_map(|max| {
+                let limits = [None, Some(1), Some(100), Some(250), Some(251), Some(700)];
+                limits.map(|max_bytes| (max, max_bytes))
+            }) {
                 let materialized = e
-                    .stream_fetch_in("s", member(1), Offset::new(start), max, None)
+                    .stream_fetch_in("s", member(1), start, max, max_bytes)
                     .unwrap();
                 let raw = e
-                    .stream_fetch_raw_in("s", member(1), Offset::new(start), max, None)
+                    .stream_fetch_raw_in("s", member(1), start, max, max_bytes)
                     .unwrap();
                 // Decode `raw` (positional offsets) then append the materialized tail, the way the
                 // session ships them (DeliverBatch then per-record Deliver).
@@ -26553,14 +26579,9 @@ mod tests {
                     .iter()
                     .map(|r| (r.offset.get(), r.payload.to_vec()))
                     .collect();
-                assert_eq!(
-                    got, want,
-                    "raw batch != materialized at start={start} max={max}"
-                );
-                assert_eq!(
-                    raw.next_offset, materialized.next_offset,
-                    "resume offset mismatch at start={start} max={max}"
-                );
+                let window = (start, max, max_bytes);
+                assert_eq!(got, want, "raw batch != materialized at {window:?}");
+                assert_eq!(raw.next_offset, materialized.next_offset, "{window:?}");
             }
         }
     }

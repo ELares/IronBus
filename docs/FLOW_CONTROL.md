@@ -200,7 +200,9 @@ per ack. The accounting is exactly the implemented per-connection model
   A single `Flow` fetch delivers at most
   `min(requested_credits, ceiling - already_held, byte_budget_remaining, what the
   group makes available)`, with a **hard floor of one message** so a single
-  over-budget message never wedges the consumer.
+  over-budget message never wedges the consumer. A client that cannot read
+  compressed messages gets them decompressed. For the size of an answer, they count
+  as the client gets them. What a connection holds always counts as it is stored.
 - **Restore on ack.** An `Ack` (commit) and a successful `Nack`/`Term` each
   restore BOTH the message slot and the message's bytes
   to the connection's available credit. A `Nack` that requeues frees the slot for a

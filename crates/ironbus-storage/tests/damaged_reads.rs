@@ -15,6 +15,7 @@ use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
 use ironbus_storage::loss::LossReport;
+use ironbus_storage::naming::segment_file_name;
 use ironbus_storage::offline::OfflineReader;
 use ironbus_storage::read_plane::ReadPlane;
 use ironbus_storage::segment::StorageError;
@@ -167,7 +168,7 @@ fn decode_run(mut bytes: &[u8], first: Offset, count: u64) -> Vec<(u64, Vec<u8>)
     out
 }
 
-/// Reads raw frames where it can and the rest as records, like a streaming fetch.
+/// Reads raw frames, and goes on with records if they end with their segment, like a streaming fetch.
 fn raw<F: Filesystem>(
     log: &Log<F, ManualClock>,
     from: Offset,
@@ -179,7 +180,8 @@ fn raw<F: Filesystem>(
     let mut out = decode_run(&run.bytes, run.first_offset, count);
     if out.len() as u64 == count {
         if let Some(tail) = tail {
-            match records(log, tail, max - out.len(), max_bytes) {
+            let left = max_bytes.map(|max| max.saturating_sub(run.bytes.len()));
+            match records(log, tail, max - out.len(), left) {
                 Ok(records) => out.extend(records),
                 Err(StorageError::Damaged(_)) if !out.is_empty() => {}
                 Err(e) => return Err(e),
@@ -596,15 +598,17 @@ mod splice {
         max_bytes: Option<usize>,
     ) -> Result<Vec<(u64, Vec<u8>)>, StorageError> {
         let (run, tail) = log.read_range_fd_range(from, max, max_bytes)?;
-        let mut out = Vec::new();
+        let (mut out, mut len) = (Vec::new(), 0);
         let mut whole = true;
         if let Some(run) = run {
             let bytes = run.read_bytes().unwrap();
+            len = bytes.len();
             out = decode_run(&bytes, run.first_offset(), run.record_count());
             whole = out.len() as u64 == run.record_count();
         }
         if let (true, Some(tail)) = (whole, tail) {
-            match records(log, tail, max - out.len(), max_bytes) {
+            let left = max_bytes.map(|max| max.saturating_sub(len));
+            match records(log, tail, max - out.len(), left) {
                 Ok(records) => out.extend(records),
                 Err(StorageError::Damaged(_)) if !out.is_empty() => {}
                 Err(e) => return Err(e),
@@ -789,7 +793,8 @@ mod restart {
                 }
                 fixture.log.sync().unwrap();
                 let frames = fixture.frames();
-                let active = &frames[frames.len() - 1].file;
+                // It can still be empty.
+                let active = segment_file_name(fixture.log.active_segment_id());
                 let mut new = Vec::new();
                 let mut in_active = 0;
                 for _ in 0..rng.next_u64() % 4 {
@@ -798,7 +803,7 @@ mod restart {
                     if !hit.insert(frame.file.clone()) {
                         continue;
                     }
-                    if frame.file == *active {
+                    if frame.file == active {
                         // Nothing says that it was finished, so what is gone at its end was never there.
                         let len = frame.bytes.end - frame.bytes.start;
                         fixture.flip(frame, rng.next_u64() % len, rng.next_u64() % 8);
