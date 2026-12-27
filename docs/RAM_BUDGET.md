@@ -126,17 +126,23 @@ be lowered for the edge.
 
 ### 2. Per-connection read buffer
 
-Each connection thread owns one inbound frame-assembly buffer (`inbuf` in
-`handle_connection`, `crates/ironbus-server/src/server.rs`) that accumulates
+Each connection thread owns one inbound frame-assembly buffer (`Buffers::inbuf`
+in `crates/ironbus-server/src/server.rs`) that accumulates
 bytes off the socket and is drained per fully-decoded frame. It cannot grow
 without bound: the frame decoder rejects any frame whose length prefix exceeds
 `MAX_FRAME_LEN` (**16 MiB + 64 KiB**, `crates/ironbus-proto/src/frame.rs`)
 BEFORE allocating the body (`decode_frame_with_cap`), so a connection's read
-buffer holds at most one almost-complete maximal frame plus a 4 KiB read chunk:
+buffer holds at most one almost-complete maximal frame plus what one read brings.
+That is up to 64 KiB, which are in a buffer of their own first:
 
 ```
-per_conn_read = MAX_FRAME_LEN + 4 KiB ~= 16 MiB + 68 KiB
+per_conn_read = MAX_FRAME_LEN + 2 * 64 KiB = 16 MiB + 192 KiB
 ```
+
+A connection uses this buffer again for the next request, and so it does with the
+one for its answers and with what it needs for publishes. A client can stay for
+days, so every 30 seconds (`CONNECTION_TIMEOUT`) its connection gives back what
+it does not need at that moment.
 
 The ONLY lever on this term is `max_connections`: there is no per-connection
 read-buffer cap knob. That makes `max_connections` the strongest argument for
@@ -199,16 +205,25 @@ stream can have a group with this name.
 
 ### 4. Active segment and page cache (mostly NOT process RSS)
 
-The log keeps one active segment open for append. Crucially, the active segment
-is written STRAIGHT TO FILE, not buffered in RAM: `SegmentWriter::append`
-encodes one record into a short-lived per-record scratch `Vec` and immediately
-does `self.file.write_all_at(&buf, self.write_pos)`
-(`crates/ironbus-storage/src/segment.rs`); there is no in-RAM accumulation of
-the segment. Therefore `max_segment_bytes` (`--max-segment-bytes`, default
-**64 MiB**, `DEFAULT_MAX_SEGMENT_BYTES`) and `max_total_bytes`
-(`--max-total-bytes`, default `0` = unlimited) bound DISK, not process RSS. The
-per-append scratch buffer is bounded by one record (<= `MAX_FRAME_LEN`) and is
-freed immediately.
+A log keeps one active segment open for append. The segment is not in RAM. New
+records only wait in a buffer until the next commit, so that one system call
+writes all of them (`SegmentWriter::pending` in
+`crates/ironbus-storage/src/segment.rs`). Once the buffer has 256 KiB, it is
+written before that, so it never has more than 256 KiB and one record. Therefore
+`max_segment_bytes` (`--max-segment-bytes`, default **64 MiB**,
+`DEFAULT_MAX_SEGMENT_BYTES`) and `max_total_bytes` (`--max-total-bytes`, default
+`0` = unlimited) bound DISK, not process RSS.
+
+After a commit, the buffer keeps at most 64 KiB of its memory for the next
+record. Every log has a buffer of its own: each open stream
+(`--max-open-streams`), each partition, each priority level, and each target for
+dead letters. So 1,024 open streams keep up to 64 MiB. A stream with short
+messages keeps less, about once or twice as much as its longest one.
+
+A log that has more than 64 KiB to write takes a longer buffer for it, and gives
+it back after the commit (`LONG_BUFFER`). All logs that a thread writes share one
+of these, and it keeps at most 2 MiB. One thread writes all streams of a broker.
+In a cluster, each thread that copies a partition from its leader has its own.
 
 What the OS keeps in the PAGE CACHE for the segment files is a separate matter:
 it is reclaimable kernel memory the OS drops under pressure, it is shared, and
@@ -440,8 +455,11 @@ term1 = 128 KiB * max_connections = 128 KiB * 32 = 4096 KiB = 4 MiB
 **Term 3, per-group state.** `max_groups * max_in_flight * 192 bytes
 = 64 * 256 * 192 bytes = 3,145,728 bytes = 3 MiB`.
 
-**Term 4, active segment in RSS.** ~0 (written straight to file; only a
-one-record scratch buffer, <= one ~16 KiB record, is transiently resident).
+**Term 4, active segment in RSS.** ~0 with one stream: only its write buffer,
+which has up to 64 KiB, and the longer one, which has up to 512 KiB with such
+records. Each further stream has one of 16 to 32 KiB here. For all 64 open
+streams that the profile allows, that is up to 2 MiB, which the guard does not
+count.
 
 **Term 5, fixed overhead.** ~4 MiB (binary resident + runtime + 32 thread
 stacks; estimate).
@@ -487,21 +505,20 @@ Term 2 (per-connection read buffers) is the one term not bounded by the credit
 knobs, only by `max_connections`. Its worst case under this config is:
 
 ```
-term2 worst = max_connections * (MAX_FRAME_LEN + 4 KiB)
-            = 32 * (16 MiB + 64 KiB + 4 KiB)
-            ~= 32 * 16.07 MiB
-            ~= 514 MiB
+term2 worst = max_connections * (MAX_FRAME_LEN + 2 * 64 KiB)
+            = 32 * (16 MiB + 192 KiB)
+            = 518 MiB
 ```
 
 This is the honest ceiling, but it is only reached if all 32 connections are
 SIMULTANEOUSLY mid-assembly of a near-16-MiB frame, which an edge workload of
-~16 KiB records never does (a 16 KiB frame is fully read and drained in one or
-two 4 KiB chunks). To make this term provably small you must ALSO cap the
+~16 KiB records never does (one read can bring a whole 16 KiB frame).
+To make this term provably small you must ALSO cap the
 on-the-wire record size, which today means lowering `MAX_FRAME_LEN`'s effective
 cap is not a `serve` knob; the practical lever remains `max_connections`. With
 `max_connections = 32` and edge-sized records the realized read-buffer
 residency is on the order of `32 * ~32 KiB ~= 1 MiB`, well within budget; the
-~514 MiB figure is the adversarial worst case, and bounding it tightly is part
+518 MiB figure is the adversarial worst case, and bounding it tightly is part
 of the auto RAM-guard follow-up
 ([#20](https://github.com/ELares/IronBus/issues/20) /
 [#117](https://github.com/ELares/IronBus/issues/117)).
@@ -554,8 +571,8 @@ term7 (the prepared transactional half messages, #909)
 ```
 
 THE MEMORY-BACKEND STORE FOLD (#445, refs #443): on DISK the store is term 4 of
-the budget above, ~0 in RSS (written straight to file), so the guard does not
-charge it and the disk verdict is the historical one bit-for-bit. Under
+the budget above, so only the write buffers are in RSS. The guard does not
+charge them, and the disk verdict is the historical one bit-for-bit. Under
 `--storage memory` the store ITSELF is RAM: the engine retains up to
 `--max-total-bytes` of stored bytes. Production `--storage memory` now runs the
 single-`Vec` `EphemeralFile`/`EphemeralFs` backend (#492): ONE byte image per file,
@@ -628,6 +645,7 @@ dedup caps whose ~269 GiB worst case the guard charges) pushes it over and is re
 | `MAX_PRODUCER_ID_LEN` / `MAX_MSG_ID_LEN` id caps | ENFORCED (typed wire-boundary rejection, `Session::handle_pub`, #33) |
 | RAM ceiling refuse-to-boot guard | ENFORCED when `ram_ceiling_bytes` is set (`fits_under_ram_ceiling`, CLI `validate_ram_ceiling`, #115); `ram_headroom_bytes` then reports a real value |
 | Edge `tiny` profile (`--profile edge-tiny`) | SHIPPED (#87); also sets `ram_ceiling_bytes = 64 MiB` to arm the guard |
+| Write buffer of each log, and the longer one that they share | ENFORCED (`SegmentWriter::give_back_memory`), but the guard does not count them |
 | `mmap_max_bytes` | N/A (no mmap in storage; the `=0` tiny knob is a no-op) |
 | Per-topic RAM floor + reject-on-no-budget | NOT PRESENT (single queue today) |
 

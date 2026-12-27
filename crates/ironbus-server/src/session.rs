@@ -17,7 +17,8 @@
 //! session.
 
 use crate::actor::{
-    ActorGone, EngineAccess, OwnedAppend, OwnedDedup, ProduceOutcome, ProduceSubmission, TryTake,
+    ActorGone, EngineAccess, EngineHandle, OwnedAppend, OwnedDedup, ProduceOutcome,
+    ProduceSubmission, TryTake,
 };
 use crate::cluster::dataplane::FollowerReadOutcome;
 use crate::cluster::read_consistency::ReadTier;
@@ -2734,6 +2735,16 @@ impl Session {
         if let Some(a) = self.credit_autotune.as_mut() {
             a.back_off();
         }
+    }
+
+    /// Gives back the memory that is kept for the next publishes of the client.
+    pub(crate) fn trim<F: Filesystem + 'static, C: Clock + 'static>(
+        &mut self,
+        engine: &EngineHandle<F, C>,
+    ) {
+        self.level0_pending.shrink_to_fit();
+        self.parked.shrink_to_fit();
+        engine.drop_spares();
     }
 
     /// Whether another client of the same tenant needs the place of this one ([`crate::tenant::ConnGuard::is_needed`]).

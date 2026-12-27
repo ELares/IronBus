@@ -16,13 +16,14 @@ use crate::loss::{CapViolation, LossEvent, ReasonCode};
 use bytes::{Bytes, BytesMut};
 use ironbus_core::codec::{self, BodyChecksums, DecodeError, RecordView};
 use ironbus_core::format::{
-    COMPACTION_META_LEN, RECORD_HEADER_LEN, RECORD_STREAM_TAG_CRC_LEN,
+    AEAD_TAG_LEN, COMPACTION_META_LEN, RECORD_HEADER_LEN, RECORD_STREAM_TAG_CRC_LEN,
     RECORD_STREAM_TAG_LEN_PREFIX, RECORD_SUBJECT_CRC_LEN, RECORD_SUBJECT_LEN_PREFIX,
     RECORD_TRAILER_LEN, RECORD_XXH3_LEN, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN,
     XXH3_PAYLOAD_THRESHOLD,
 };
 use ironbus_core::segment::{CompactionMeta, SegmentError, SegmentFooter, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
+use std::cell::Cell;
 use std::io;
 use std::sync::Arc;
 
@@ -940,6 +941,13 @@ pub fn frame_len(body_len: usize, name: &[u8]) -> usize {
     RECORD_HEADER_LEN + name_field + body_len + xxh3_field + RECORD_TRAILER_LEN
 }
 
+/// The same for a record before it is stored. This is the most that it takes up, because with at-rest encryption it gets a
+/// tag.
+fn room_for(record: &RecordView<'_>, name: &[u8]) -> usize {
+    let body_len = record.key.len() + record.headers.len() + record.payload.len();
+    frame_len(body_len + AEAD_TAG_LEN, name)
+}
+
 /// Appends records to a segment file. The caller assigns monotonic sequence numbers
 /// and rolls to a new segment by size or age.
 #[derive(Debug)]
@@ -972,6 +980,9 @@ pub struct SegmentWriter<F: RandomAccessFile> {
     /// gated on the log's `flushed_offset`, which only advances at those same flush points, so
     /// parked bytes are unreadable until they are in the file. Durability is untouched: `sync`
     /// writes the pending bytes BEFORE its `fdatasync`, so durable means exactly what it meant.
+    ///
+    /// Its memory is bounded: it is written as soon as it has [`PENDING_SPILL_BYTES`], so it never has more than that and
+    /// one record. After a flush point it keeps [`PENDING_KEPT_BYTES`] at most.
     pending: Vec<u8>,
     /// The file position where `pending` begins: everything below it is already in the file.
     pending_base: u64,
@@ -1002,6 +1013,21 @@ pub struct SegmentWriter<F: RandomAccessFile> {
 /// long unsynced window, so the buffer flushes to the file (one write, NO fsync) whenever it
 /// reaches this size, bounding the writer's heap at a constant instead of the unsynced window.
 const PENDING_SPILL_BYTES: usize = 256 * 1024;
+
+/// How much memory the empty pending buffer of a log keeps for the next record. The log can stay open for a long time
+/// without another long one, and there can be thousands of logs.
+const PENDING_KEPT_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    /// The buffer for a log that has to write more than its own keeps the memory for. The log has it until its next flush
+    /// point. All logs that a thread writes share this one.
+    ///
+    /// Without it, each long record would need new memory from the system, and that takes time.
+    static LONG_BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// How much memory [`LONG_BUFFER`] keeps at most.
+const LONG_BUFFER_KEPT_BYTES: usize = 2 * 1024 * 1024;
 
 /// How much space a segment reserves at least, unless that is more than a full one.
 const MIN_RESERVED_BYTES: u64 = 64 * 1024;
@@ -1339,13 +1365,14 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         // Preserve a survivor's stored subject through compaction (#594): a non-empty subject
         // re-encodes with the subject-storing codec path so the compacted copy keeps its subject
         // field; an empty subject is byte-for-byte the historical re-encode.
+        self.make_room(room_for(record, subject));
         let encoded = if subject.is_empty() {
             codec::encode(record, &mut self.pending)
         } else {
             codec::encode_with_subject(record, subject, &mut self.pending)
         };
         if encoded.is_err() {
-            self.pending.truncate(before);
+            self.drop_frame(before);
             return Err(StorageError::SegmentFull);
         }
         self.take_in(before)?;
@@ -1580,6 +1607,12 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         // ordinal is monotonic and u32-bounded). Encryption is uniform per segment and, in v1,
         // mutually exclusive with the optional subject/stream-tag slots. The plaintext CRC offload
         // (`precomputed`) does not apply — the CRC is recomputed over the ciphertext.
+        let name = if subject.is_empty() {
+            stream_tag
+        } else {
+            subject
+        };
+        self.make_room(room_for(record, name));
         #[cfg(feature = "encryption")]
         let encoded = if let Some(crypto) = self.crypto.clone() {
             // Such a record is stored without its subject, so the engine refuses to filter by subject. The shared log,
@@ -1601,7 +1634,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         #[cfg(not(feature = "encryption"))]
         let encoded = encode_plaintext(&mut self.pending, record, subject, stream_tag, precomputed);
         if encoded.is_err() {
-            self.pending.truncate(before);
+            self.drop_frame(before);
             return Err(StorageError::SegmentFull);
         }
         self.take_in(before)?;
@@ -1625,11 +1658,56 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         let pos_before = self.write_pos;
         let accepted = self.advance(before);
         if accepted.is_err() {
-            self.pending.truncate(before);
+            self.drop_frame(before);
             self.write_pos = pos_before;
             self.was_full = true;
         }
         accepted
+    }
+
+    /// Drops the frame that begins at `before` in the pending buffer, and the memory that only a long one needs.
+    fn drop_frame(&mut self, before: usize) {
+        self.pending.truncate(before);
+        self.give_back_memory();
+    }
+
+    /// Gets memory for `len` more bytes in the pending buffer. If that is more than the log keeps, it takes [`LONG_BUFFER`].
+    fn make_room(&mut self, len: usize) {
+        let needed = self.pending.len().saturating_add(len);
+        if needed <= self.pending.capacity() {
+            return;
+        }
+        if needed <= PENDING_KEPT_BYTES {
+            // It grows as every `Vec` does, but not beyond what the log keeps.
+            let doubled = PENDING_KEPT_BYTES.min(2 * self.pending.capacity());
+            let capacity = needed.max(doubled);
+            self.pending.reserve_exact(capacity - self.pending.len());
+            return;
+        }
+        let mut long = LONG_BUFFER.take();
+        if long.capacity() > self.pending.capacity() {
+            long.extend_from_slice(&self.pending);
+            self.pending.clear();
+            std::mem::swap(&mut self.pending, &mut long);
+        }
+        LONG_BUFFER.set(long);
+    }
+
+    /// Lets others have the memory of the pending buffer, except for [`PENDING_KEPT_BYTES`]. While something waits there,
+    /// the log needs it.
+    fn give_back_memory(&mut self) {
+        if !self.pending.is_empty() || self.pending.capacity() <= PENDING_KEPT_BYTES {
+            return;
+        }
+        let mut long = LONG_BUFFER.take();
+        if long.capacity() < self.pending.capacity() {
+            std::mem::swap(&mut self.pending, &mut long);
+            long.shrink_to(LONG_BUFFER_KEPT_BYTES);
+        }
+        LONG_BUFFER.set(long);
+        if self.pending.capacity() > PENDING_KEPT_BYTES {
+            self.pending = Vec::new();
+        }
     }
 
     /// What [`SegmentWriter::take_in`] does, except for the way back.
@@ -1765,6 +1843,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         // place of the codec's re-encode (4 extend_from_slice copies + 2x crc32c + xxh3). The bytes
         // reach the file at the next flush point, exactly like an encoded frame.
         let before = self.pending.len();
+        self.make_room(frame.len());
         self.pending.extend_from_slice(frame);
         self.take_in(before)?;
         self.record_count += 1;
@@ -1827,7 +1906,9 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             _ => self.waiting = Waiting::Unknown,
         }
         self.flushed_count = self.record_count;
-        self.write_pending()
+        self.write_pending()?;
+        self.give_back_memory();
+        Ok(())
     }
 
     /// What [`SegmentWriter::flush_pending`] does, also when the records cannot wait for a flush point.
@@ -3807,6 +3888,191 @@ mod tests {
         assert_eq!(disk.free(), reserved);
     }
 
+    /// A writer whose records can wait for the next flush point.
+    fn patient_writer<F: RandomAccessFile>(file: F) -> SegmentWriter<F> {
+        let reserving = Reserving {
+            full: 1 << 30,
+            others: 0,
+            min_free_bytes: None,
+        };
+        let writer = SegmentWriter::create(file, header()).unwrap();
+        writer.reserving(reserving)
+    }
+
+    /// Appends a record in one of the three ways.
+    fn append<F: RandomAccessFile>(w: &mut SegmentWriter<F>, way: usize, record: &RecordView<'_>) {
+        let appended = match way {
+            0 => w.append(record),
+            1 => w.append_at(w.next_offset(), record, b""),
+            _ => {
+                let mut frame = Vec::new();
+                codec::encode(record, &mut frame).unwrap();
+                w.append_verbatim(&frame, record.seq, record.timestamp_ms)
+            }
+        };
+        appended.unwrap();
+    }
+
+    /// Long records are written from the buffer that all logs share, and no log keeps the memory for them.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn long_records_share_a_buffer() {
+        let files = [(); 3].map(|()| Arc::new(InMemoryFile::new()));
+        let mut writers = files
+            .each_ref()
+            .map(|file| patient_writer(Arc::clone(file)));
+        let shared = Vec::with_capacity(LONG_BUFFER_KEPT_BYTES);
+        let buffer = shared.as_ptr();
+        LONG_BUFFER.set(shared);
+        let (short, long) = (vec![1; 1_000], vec![2; 1 << 20]);
+        for round in 0..3 {
+            for (way, w) in writers.iter_mut().enumerate() {
+                // Two short ones wait when the long one comes.
+                for (number, payload) in [&short, &short, &long, &short].into_iter().enumerate() {
+                    append(w, way, &rec(4 * round + number as u64, payload));
+                }
+                assert_eq!(w.pending.as_ptr(), buffer);
+                w.sync().unwrap();
+                assert!(w.pending.capacity() <= 64 << 10);
+            }
+        }
+        // They can also have long ones at the same time.
+        for (way, w) in writers.iter_mut().enumerate() {
+            append(w, way, &rec(12, &long));
+        }
+        for w in writers.iter_mut().rev() {
+            w.sync().unwrap();
+            assert!(w.pending.capacity() <= 64 << 10);
+        }
+        let long = LONG_BUFFER.take();
+        assert_eq!(long.as_ptr(), buffer);
+        for file in files {
+            let records = SegmentReader::open(file).unwrap().scan().unwrap().records;
+            let lengths = records.iter().map(|record| record.payload.len());
+            let mut expected = [1_000, 1_000, 1 << 20, 1_000].repeat(3);
+            expected.push(1 << 20);
+            assert!(lengths.eq(expected));
+        }
+    }
+
+    /// If a long record is refused, the log does not keep the memory for it either. What waits before it stays.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_refused_long_record_leaves_nothing() {
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 20);
+        let mut w = patient_writer(fs.create_new("a").unwrap());
+        for seq in 0..2 {
+            w.append(&rec(seq, b"short")).unwrap();
+        }
+        disk.set_free(1_000);
+        let refused = w.append(&rec(2, &vec![1; 1 << 20]));
+        assert!(refused.is_err_and(|e| e.is_at_capacity()));
+        w.append(&rec(2, b"last")).unwrap();
+        w.sync().unwrap();
+        assert!(w.pending.capacity() <= 64 << 10);
+        let file = fs.open("a").unwrap();
+        let records = SegmentReader::open(file).unwrap().scan().unwrap().records;
+        let payloads = records.iter().map(|record| &record.payload[..]);
+        assert!(payloads.eq([&b"short"[..], b"short", b"last"]));
+    }
+
+    /// The buffer that they share does not keep the memory for very long ones either.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn the_shared_buffer_has_a_limit() {
+        let mut w = patient_writer(InMemoryFile::new());
+        for len in [3 << 20, 1 << 20, 5 << 20] {
+            w.append(&rec(0, &vec![1; len])).unwrap();
+            w.sync().unwrap();
+            assert!(w.pending.capacity() <= 64 << 10);
+            let long = LONG_BUFFER.take();
+            assert_eq!(long.capacity(), 2 << 20);
+            LONG_BUFFER.set(long);
+        }
+    }
+
+    /// Its own buffer grows with its records, but only as far as it can keep the memory.
+    #[test]
+    fn a_log_keeps_its_own_buffer() {
+        let mut w = patient_writer(InMemoryFile::new());
+        let mut seq = 0;
+        // Each takes up 144 bytes, or 160 with at-rest encryption.
+        for (records, capacity) in [
+            (1, 160),
+            (1, 160),
+            (2, 320),
+            (3, 640),
+            (100, 20_480),
+            (400, 64 << 10),
+        ] {
+            for _ in 0..records {
+                w.append(&rec(seq, &[1; 100])).unwrap();
+                seq += 1;
+            }
+            let buffer = w.pending.as_ptr();
+            w.sync().unwrap();
+            assert_eq!(w.pending.capacity(), capacity, "{records}");
+            assert_eq!(w.pending.as_ptr(), buffer);
+        }
+    }
+
+    /// A log has its own buffer back after a long record, so the next short one does not need new memory.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_log_gets_its_own_buffer_back() {
+        LONG_BUFFER.set(Vec::with_capacity(70_000));
+        let mut w = patient_writer(InMemoryFile::new());
+        // The largest record that its own buffer has room for, one that is a byte longer, and much longer ones.
+        let largest = (64 << 10) - RECORD_HEADER_LEN - AEAD_TAG_LEN - RECORD_TRAILER_LEN;
+        w.append(&rec(0, &vec![1; largest])).unwrap();
+        w.sync().unwrap();
+        let (own, capacity) = (w.pending.as_ptr(), w.pending.capacity());
+        assert_eq!(capacity, 64 << 10);
+        for (seq, len) in [(1, largest + 1), (2, 100_000), (3, 200_000), (4, 100_000)] {
+            w.append(&rec(seq, &vec![1; len])).unwrap();
+            assert_ne!(w.pending.as_ptr(), own, "{len}");
+            w.sync().unwrap();
+            assert_eq!(w.pending.as_ptr(), own, "{len}");
+            assert_eq!(w.pending.capacity(), capacity, "{len}");
+        }
+    }
+
+    /// If two logs have long buffers, the longer one is the one that stays for the next long record.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn the_longer_buffer_is_shared() {
+        for lengths in [[300_000, 100_000], [100_000, 300_000]] {
+            for order in [[0, 1], [1, 0]] {
+                LONG_BUFFER.set(Vec::new());
+                let mut writers = [(); 2].map(|()| patient_writer(InMemoryFile::new()));
+                for (w, len) in writers.iter_mut().zip(lengths) {
+                    w.append(&rec(0, &vec![1; len])).unwrap();
+                }
+                for number in order {
+                    writers[number].sync().unwrap();
+                }
+                let long = LONG_BUFFER.take();
+                assert!(long.capacity() >= 300_000, "{lengths:?}, {order:?}");
+            }
+        }
+    }
+
+    /// A log that has a longer buffer than the shared one goes on with it.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_log_does_not_change_to_a_shorter_buffer() {
+        LONG_BUFFER.set(Vec::new());
+        let mut w = patient_writer(InMemoryFile::new());
+        w.append(&rec(0, &vec![1; 100_000])).unwrap();
+        let shorter = Vec::with_capacity(70_000);
+        let buffer = shorter.as_ptr();
+        LONG_BUFFER.set(shorter);
+        w.append(&rec(1, &vec![1; 100_000])).unwrap();
+        let shorter = LONG_BUFFER.take();
+        assert_eq!(shorter.as_ptr(), buffer);
+        assert_eq!(shorter.capacity(), 70_000);
+    }
+
     #[test]
     fn write_then_scan_roundtrip() {
         let file = Arc::new(InMemoryFile::new());
@@ -5491,6 +5757,19 @@ mod tests {
 
         fn crypto(suite: AeadSuite, key_id: u64, seed: u8) -> Arc<SegmentCrypto> {
             Arc::new(SegmentCrypto::new(suite, key_id, key(seed)))
+        }
+
+        /// Only with its tag is this record too long for the log's own buffer.
+        #[test]
+        fn the_tag_counts_for_the_memory_of_a_record() {
+            let writer = patient_writer(InMemoryFile::new());
+            let mut w = writer.with_crypto(crypto(AeadSuite::ChaCha20Poly1305, 5, 1));
+            let shared = Vec::with_capacity(LONG_BUFFER_KEPT_BYTES);
+            let buffer = shared.as_ptr();
+            LONG_BUFFER.set(shared);
+            let len = PENDING_KEPT_BYTES - RECORD_HEADER_LEN - RECORD_TRAILER_LEN;
+            w.append(&rec(0, &vec![1; len])).unwrap();
+            assert_eq!(w.pending.as_ptr(), buffer);
         }
 
         #[test]

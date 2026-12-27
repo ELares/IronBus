@@ -6,6 +6,7 @@ use super::consumer::{
     engine_with_stream, new_session, publish_to, request, subscribe_frame, KINDS, TOKEN,
 };
 use super::*;
+use crate::actor::{spawn_actor, DEFAULT_CHANNEL_BOUND};
 
 /// Each message is so large that two of them are enough to end a pass.
 const SIZE: usize = 40 * 1024;
@@ -151,4 +152,70 @@ fn many_short_answers_are_sent_at_once() {
     let pings = frame(FrameType::Ping, b"").repeat(10_000);
     let answers = passes(&mut session, &e, &pings);
     assert_eq!(answers, [frame(FrameType::Pong, b"").repeat(10_000)]);
+}
+
+/// What the session keeps for the next publishes can be given back in between.
+#[test]
+fn a_session_gives_back_the_memory_for_its_publishes() {
+    let (engine, actor) = spawn_actor(engine(), DEFAULT_CHANNEL_BOUND);
+    let mut session = Session::new();
+    let connect = frame(FrameType::Connect, b"");
+    session.process(&engine, &connect, &mut Vec::new()).unwrap();
+    let ask = |session: &mut Session, requests: &[u8]| {
+        let mut out = Vec::new();
+        session.process(&engine, requests, &mut out).unwrap();
+        let types = decode_all(&out).into_iter().map(|answer| answer.0);
+        types.collect::<Vec<_>>()
+    };
+    let mut wants_no_answer = Vec::new();
+    let message = PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: true,
+        payload: b"x",
+    };
+    encode_pub(&message, &mut wants_no_answer).unwrap();
+    let ping = frame(FrameType::Ping, b"");
+    let requests = [
+        frame(FrameType::Pub, &wants_no_answer),
+        pub_frame(b"y"),
+        ping.clone(),
+    ];
+    // The second time, it takes the memory again.
+    for _ in 0..2 {
+        for _ in 0..2 {
+            let answers = ask(&mut session, &requests.concat());
+            assert_eq!(answers, [FrameType::PubAck, FrameType::Pong]);
+        }
+        assert!(session.level0_pending.capacity() > 0);
+        assert!(session.parked.capacity() > 0);
+        session.trim(&engine);
+        assert_eq!(session.level0_pending.capacity(), 0);
+        assert_eq!(session.parked.capacity(), 0);
+    }
+
+    // A publish without its answer needs its memory.
+    std::thread::scope(|scope| {
+        let (entered, is_busy) = std::sync::mpsc::channel();
+        let (release, is_over) = std::sync::mpsc::channel::<()>();
+        let engine = &engine;
+        scope.spawn(move || {
+            let job = move |_: &mut Engine<_, _>| {
+                entered.send(()).unwrap();
+                let _ = is_over.recv();
+            };
+            engine.with(job)
+        });
+        is_busy.recv().unwrap();
+        assert!(ask(&mut session, &pub_frame(b"z")).is_empty());
+        session.trim(engine);
+        drop(release);
+    });
+    let answers = ask(&mut session, &ping);
+    assert_eq!(answers, [FrameType::PubAck, FrameType::Pong]);
+    engine.shutdown().unwrap().unwrap();
+    assert_eq!(actor.join().unwrap().flushed_offset().get(), 9);
 }

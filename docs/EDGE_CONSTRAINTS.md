@@ -160,7 +160,7 @@ edge record, the STEADY-STATE total is:
 ```
 term1 (per-connection in-flight)   ~4 MiB   (min(8 * 16 KiB, 256 KiB) per conn * 32 conns)
 term3 (per-group cursor + leases)  ~3 MiB   (64 groups * 256 in-flight * 192 bytes)
-term4 (active segment in RSS)      ~0       (written straight to file, one-record scratch)
+term4 (active segment in RSS)      ~0       (only the write buffers of the open streams)
 term5 (fixed overhead)            ~4 MiB   (binary resident + runtime + 32 thread stacks; estimate)
 -----------------------------------------
 total                             ~11 MiB  <<  64 MiB ceiling
@@ -171,7 +171,7 @@ ONE term not bounded by the credit knobs is the per-connection read buffer
 (`term2`), capped only by `max_connections`; at `max_connections = 32` with
 edge-sized records its realized residency is ~1 MiB, and its adversarial
 worst case (all 32 connections mid-assembly of a near-16-MiB frame) is the
-~514 MiB figure RAM_BUDGET.md reports and is part of the auto RAM-guard
+518 MiB figure RAM_BUDGET.md reports and is part of the auto RAM-guard
 follow-up. Every in-memory buffer in the design is bounded, and there is no
 unbounded queue anywhere (this is #20 criterion 3, satisfied by the
 RAM_BUDGET.md accounting these knobs realize).
