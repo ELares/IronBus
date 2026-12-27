@@ -19,6 +19,7 @@ use crate::io::{cut_off, is_no_space, RandomAccessFile};
 use crate::loss::{LossEvent, LossReport, ReasonCode};
 use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
 use crate::open_segments::Permit;
+use crate::producers::Producers;
 use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
     add_anchor, len_between, window_end, write_footer, Limits, OwnedRecord, Position, RawByteRun,
@@ -30,6 +31,8 @@ use ironbus_core::format::{
     COMPACTION_META_LEN, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SEGMENT_FLAG_ENCRYPTED,
     SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN,
 };
+use ironbus_core::producer_mark::{self, ProducerMark};
+use ironbus_core::producer_seq::SeqConfig;
 use ironbus_core::segment::SegmentHeader;
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use std::sync::Arc;
@@ -413,6 +416,18 @@ enum AppendSource<'a> {
         frame: &'a [u8],
         view: &'a RecordView<'a>,
     },
+}
+
+impl<'a> AppendSource<'a> {
+    /// Who has published the record, and as which message, if the producer numbers its messages.
+    fn mark(self) -> Option<ProducerMark<'a>> {
+        let (flags, headers) = match self {
+            AppendSource::Encode { record, .. } => (record.flags, record.headers),
+            AppendSource::Verbatim { view, .. } => (view.flags, view.headers),
+        };
+        let (_, _, mark) = producer_mark::split(flags, headers);
+        ProducerMark::decode(mark)
+    }
 }
 
 /// The three composable retention bounds the segment reaper enforces (refs #13, #80). A sealed
@@ -1014,6 +1029,8 @@ pub struct Log<F: Filesystem, C: Clock> {
     /// the plaintext default, byte-for-byte unchanged. Always present so every internal segment
     /// create/resume/read site consults it — the structural no-plaintext-leak guard.
     at_rest: AtRestCrypto,
+    /// The producers that number their messages, if the log keeps track of them ([`Log::track_producers`]).
+    producers: Option<Box<Producers>>,
     /// The active segment writer. `None` only after a fatal error froze the writer.
     active: Option<SegmentWriter<F::File>>,
     active_id: u64,
@@ -1788,6 +1805,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     cold_config: ColdStorageConfig::default(),
                     leftovers: Leftovers::default(),
                     is_disk_full: false,
+                    producers: None,
                     housekeeping_resumes_at: 0,
                     fruitless_search: None,
                 };
@@ -2449,6 +2467,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_config: ColdStorageConfig::default(),
             leftovers: Leftovers::from_last_run(Vec::new()),
             is_disk_full: false,
+            producers: None,
             housekeeping_resumes_at: 0,
             fruitless_search: None,
         };
@@ -3069,6 +3088,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_config: ColdStorageConfig::default(),
             leftovers,
             is_disk_full: false,
+            producers: None,
             housekeeping_resumes_at: 0,
             fruitless_search: None,
         };
@@ -3986,9 +4006,64 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         source: AppendSource<'_>,
         allow_roll: bool,
     ) -> Result<Offset, StorageError> {
-        let appended = self.append_if_there_is_space(source, allow_roll);
+        let mark = self.producers.as_ref().and_then(|_| source.mark());
+        let is_prepared = match mark {
+            Some(_) => self.with_producers(Producers::prepare).unwrap_or(Ok(())),
+            None => Ok(()),
+        };
+        let appended = is_prepared.and_then(|()| self.append_if_there_is_space(source, allow_roll));
         self.is_disk_full = matches!(appended, Err(StorageError::DiskFull(_)));
+        if let (Ok(offset), Some(mark), Some(producers)) = (&appended, mark, &mut self.producers) {
+            producers.record(&mark, *offset);
+        }
         appended
+    }
+
+    /// From now on, the log knows the last number of each producer that numbers its messages, also after a crash
+    /// ([`crate::producers`]). `is_active` says of the id of a producer whether anything can still come from it. The others
+    /// are left out.
+    ///
+    /// # Errors
+    /// [`StorageError`] if what is saved of the producers or the messages cannot be read. Damage is no error: the log knows
+    /// fewer producers then.
+    pub fn track_producers(
+        &mut self,
+        config: SeqConfig,
+        is_active: impl Fn(&[u8]) -> bool,
+    ) -> Result<(), StorageError> {
+        let producers = Producers::recover(self, config, is_active)?;
+        self.producers = Some(Box::new(producers));
+        Ok(())
+    }
+
+    /// The producers that number their messages, or `None` if the log does not keep track of them.
+    #[must_use]
+    pub fn producers(&self) -> Option<&Producers> {
+        self.producers.as_deref()
+    }
+
+    /// The same, to ask about the next message of one of them ([`Producers::check`]).
+    pub fn producers_mut(&mut self) -> Option<&mut Producers> {
+        self.producers.as_deref_mut()
+    }
+
+    /// Saves what is new about the producers since the last save, so that the next start finds everything in the files.
+    ///
+    /// # Errors
+    /// [`StorageError`] if that fails. The next start gets the numbers from the messages then.
+    pub fn save_producers(&mut self) -> Result<(), StorageError> {
+        self.with_producers(Producers::finish).unwrap_or(Ok(()))
+    }
+
+    /// Calls `run` with the producers and the log, if it keeps track of them.
+    fn with_producers<T>(
+        &mut self,
+        run: impl FnOnce(&mut Producers, &mut Log<F, C>) -> T,
+    ) -> Option<T> {
+        let mut producers = self.producers.take()?;
+        let result = run(&mut producers, self);
+        self.producers = Some(producers);
+        Some(result)
     }
 
     fn append_if_there_is_space(
@@ -5930,7 +6005,23 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///
     /// A log at its size limit gets no more commits, so it needs a call before a message is refused. It makes
     /// room as soon as what is in the way may be deleted.
+    ///
+    /// If the log keeps track of its producers, it also saves their numbers when that is due, and before the
+    /// messages go that they are from ([`Log::track_producers`]).
     pub fn housekeep(
+        &mut self,
+        bounds: RetentionBounds,
+        protect_below_offset: u64,
+        compaction: &crate::compaction::CompactionConfig,
+    ) -> Housekeeping {
+        let done = self.with_producers(|producers, log| {
+            producers.housekeep(log, bounds, protect_below_offset, compaction)
+        });
+        done.unwrap_or_else(|| self.housekeep_messages(bounds, protect_below_offset, compaction))
+    }
+
+    /// Does what [`Log::housekeep`] does, but nothing for the numbers of the producers.
+    pub(crate) fn housekeep_messages(
         &mut self,
         bounds: RetentionBounds,
         protect_below_offset: u64,
@@ -6124,9 +6215,20 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// The space of a deleted segment need not be free at once, and a snapshot can keep it for long. So the caller
     /// has to see whether it is before it deletes another one, or all messages could go for nothing.
     ///
+    /// If the log keeps track of its producers, it saves the numbers of the messages before they go
+    /// ([`Log::track_producers`]).
+    ///
     /// # Errors
     /// As [`Log::reap_oldest_forced`], and [`StorageError::WriterFrozen`] if finishing the active segment fails.
     pub fn drop_oldest(
+        &mut self,
+        record: &Append<'_>,
+    ) -> Result<Option<ReapOutcome>, StorageError> {
+        self.with_producers(Producers::before_drop);
+        self.drop_oldest_messages(record)
+    }
+
+    fn drop_oldest_messages(
         &mut self,
         record: &Append<'_>,
     ) -> Result<Option<ReapOutcome>, StorageError> {
