@@ -31,7 +31,7 @@ const TOKEN: &[u8] = b"acme-token";
 /// The offset and the generation of a delivered message.
 pub(super) type Token = (u64, u64);
 /// The offset, the flags and the payload of a delivered message.
-type Received = (u64, u8, Vec<u8>);
+pub(super) type Received = (u64, u8, Vec<u8>);
 
 /// A broker with one stream. Its consumers can hold a message for 30 ns, or for 100 ns at most.
 struct Broker<F: Filesystem> {
@@ -755,7 +755,7 @@ fn a_consumer_does_not_wait_for_messages_that_it_cannot_get() {
 }
 
 /// The messages of an answer, and the size of each batch among them.
-fn messages_and_batches(answer: &[u8]) -> (Vec<Received>, Vec<usize>) {
+pub(super) fn messages_and_batches(answer: &[u8]) -> (Vec<Received>, Vec<usize>) {
     let (mut messages, mut batches) = (Vec::new(), Vec::new());
     for (frame_type, body) in decode_all(answer) {
         match frame_type {

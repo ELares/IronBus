@@ -19,6 +19,8 @@ pub enum BodyError {
     BadLength,
     /// A variable field (key or headers) was longer than `u16::MAX`, the wire limit.
     FieldTooLarge,
+    /// The key, the headers and the payload of a message are longer than [`MAX_MESSAGE_LEN`] together.
+    MessageTooLarge,
     /// The acknowledgement op tag was not a known verb.
     BadAckOp {
         /// The unrecognized op byte.
@@ -41,6 +43,7 @@ impl core::fmt::Display for BodyError {
             BodyError::Truncated => write!(f, "message body is truncated"),
             BodyError::BadLength => write!(f, "a length field exceeds the body"),
             BodyError::FieldTooLarge => write!(f, "a variable field exceeds the u16 wire limit"),
+            BodyError::MessageTooLarge => write!(f, "the message does not fit into a frame"),
             BodyError::BadAckOp { op } => write!(f, "unknown ack op {op}"),
             BodyError::TrailingBytes => write!(f, "unexpected trailing bytes in the body"),
             BodyError::BadHandshakeVersion { version } => {
@@ -588,6 +591,14 @@ pub struct DeliverBody<'a> {
     pub payload: &'a [u8],
 }
 
+/// The most bytes that the key, the headers and the payload of a message can have together. The frame in which a consumer
+/// gets a message has 16 bytes more besides these than the one in which it was published. So a larger message could be
+/// published, but not delivered.
+pub const MAX_MESSAGE_LEN: usize = crate::frame::MAX_FRAME_LEN as usize - 1 - DELIVER_FIXED_LEN;
+
+/// How many bytes a DELIVER body has besides the key, the headers and the payload.
+const DELIVER_FIXED_LEN: usize = 8 + 8 + 1 + 8 + 2 + 2;
+
 /// Encodes a DELIVER body onto the end of `out`.
 ///
 /// # Errors
@@ -618,10 +629,15 @@ pub fn encode_deliver(msg: &DeliverBody<'_>, out: &mut Vec<u8>) -> Result<(), Bo
 /// drift), unlike the fixed-size [`encode_deliver_batch_frame`] header which can precompute its length.
 ///
 /// # Errors
-/// Returns [`BodyError::FieldTooLarge`] if the key or headers exceed `u16::MAX` (exactly as
-/// [`encode_deliver`]); on that error the partial frame is rolled back off `out`, leaving the buffer
+/// Returns [`BodyError::MessageTooLarge`] if the message has more than [`MAX_MESSAGE_LEN`] bytes, and
+/// [`BodyError::FieldTooLarge`] if the key or headers exceed `u16::MAX` (exactly as
+/// [`encode_deliver`]); on an error the partial frame is rolled back off `out`, leaving the buffer
 /// byte-for-byte as it was on entry.
 pub fn encode_deliver_frame(msg: &DeliverBody<'_>, out: &mut Vec<u8>) -> Result<(), BodyError> {
+    let message_len = msg.key.len() + msg.headers.len() + msg.payload.len();
+    if message_len > MAX_MESSAGE_LEN {
+        return Err(BodyError::MessageTooLarge);
+    }
     let frame_start = out.len();
     // Reserve the 4-byte length prefix; patched once the body length below is known. The type byte
     // follows it, exactly as `encode_frame`'s `[len:u32][type][body]` envelope.
@@ -634,18 +650,10 @@ pub fn encode_deliver_frame(msg: &DeliverBody<'_>, out: &mut Vec<u8>) -> Result<
         out.truncate(frame_start);
         return Err(e);
     }
-    // The frame length is the type byte plus the body just written. A delivered record's frame is the
-    // produced record's frame plus a tiny fixed prefix, and produce enforces the same `MAX_FRAME_LEN`
-    // cap on ingest, so this can never exceed the cap in practice; a `debug_assert` catches a violated
-    // invariant in test, matching `reply`/`encode_frame`'s debug-assert-only cap contract.
+    // The frame length is the type byte plus the body just written. It is at most `MAX_FRAME_LEN` (a u32), because the
+    // message has at most `MAX_MESSAGE_LEN` bytes. So this conversion never truncates it.
     let body_len = out.len() - body_start;
-    let frame_len = 1 + body_len;
-    debug_assert!(
-        frame_len as u64 <= u64::from(crate::frame::MAX_FRAME_LEN),
-        "Deliver frame exceeded the frame cap"
-    );
-    // `frame_len <= MAX_FRAME_LEN` (a u32) in practice, so this conversion never truncates a real frame.
-    let frame_len = u32::try_from(frame_len).unwrap_or(u32::MAX);
+    let frame_len = u32::try_from(1 + body_len).unwrap_or(u32::MAX);
     out[frame_start..frame_start + 4].copy_from_slice(&frame_len.to_le_bytes());
     Ok(())
 }
@@ -732,6 +740,10 @@ const DELIVER_BATCH_V1_FIELD_LEN: u16 = 8 + 8 + 4;
 /// The fixed `DeliverBatch` HEADER length in bytes (#541): the version byte + the v1 field-block length +
 /// the v1 block (`first_offset` + `generation` + `record_count`). The record bytes follow verbatim.
 pub const DELIVER_BATCH_HEADER_LEN: usize = 1 + 2 + DELIVER_BATCH_V1_FIELD_LEN as usize;
+
+/// The most bytes of records that fit into one `DeliverBatch` frame.
+pub const MAX_BATCH_LEN: usize =
+    crate::frame::MAX_FRAME_LEN as usize - 1 - DELIVER_BATCH_HEADER_LEN;
 
 /// Writes ONLY the fixed [`DELIVER_BATCH_HEADER_LEN`]-byte `DeliverBatch` header onto `out` (the version,
 /// the v1 field-block length, and the v1 block), shared by [`encode_deliver_batch`] and
@@ -4545,6 +4557,48 @@ mod tests {
             vec![0x11, 0x22],
             "a failed encode leaves `out` untouched"
         );
+    }
+
+    /// The largest message fills a frame, and so does the largest batch. One byte more is refused.
+    #[test]
+    fn what_does_not_fit_into_a_frame_is_refused() {
+        use crate::frame::{decode_frame, FrameDecode, FrameError, MAX_FRAME_LEN};
+        let is_full = |written: &[u8]| match decode_frame(&written[1..]).unwrap() {
+            FrameDecode::Frame { body, consumed, .. } => {
+                consumed + 1 == written.len() && body.len() + 1 == MAX_FRAME_LEN as usize
+            }
+            FrameDecode::Incomplete { .. } => false,
+        };
+        let bytes = vec![7; MAX_BATCH_LEN + 1];
+        for (key, headers) in [(0, 0), (3, 0), (0, 5), (3, 5)] {
+            let message = |payload| DeliverBody {
+                offset: 1,
+                generation: 2,
+                flags: 3,
+                timestamp_ms: 4,
+                key: &bytes[..key],
+                headers: &bytes[..headers],
+                payload: &bytes[..payload],
+            };
+            let rest = MAX_MESSAGE_LEN - key - headers;
+            let mut out = vec![9];
+            let refused = encode_deliver_frame(&message(rest + 1), &mut out);
+            assert_eq!(refused, Err(BodyError::MessageTooLarge));
+            assert_eq!(out, [9], "nothing is written");
+            encode_deliver_frame(&message(rest), &mut out).unwrap();
+            assert!(is_full(&out), "{key}, {headers}");
+        }
+        let header = DeliverBatchHeader {
+            first_offset: 1,
+            generation: 2,
+            record_count: 3,
+        };
+        let mut out = vec![9];
+        let refused = encode_deliver_batch_frame(&header, &bytes, &mut out);
+        assert!(matches!(refused, Err(FrameError::FrameTooLarge { .. })));
+        assert_eq!(out, [9], "nothing is written");
+        encode_deliver_batch_frame(&header, &bytes[1..], &mut out).unwrap();
+        assert!(is_full(&out));
     }
 
     #[test]
