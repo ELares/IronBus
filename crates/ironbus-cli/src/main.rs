@@ -1204,9 +1204,10 @@ Notes:
     it cannot open enough files (see Open files in docs/CONFIG.md).
     --group-idle-evict-ms (default 0 = disabled) evicts an idle NAMED work-group from memory after
     it has been idle this many milliseconds, reclaiming its slot against --max-groups. Only a
-    fully-caught-up (committed at the head, no acked-ahead set), lease-free, non-key-shared named
-    group is evicted; the default group is never evicted and a group that is behind is never evicted,
-    so a consumer's committed position is never lost. The durable per-group checkpoint is kept, so a
+    fully-caught-up (committed at the head, no acked-ahead set), lease-free named group is evicted,
+    and none that shares keys, is a broadcast or a streaming group, has a subject filter, or is
+    paused, because the disk does not say so. The default group is never evicted and a group that is
+    behind is never evicted, so a consumer's committed position is never lost. The durable per-group checkpoint is kept, so a
     re-subscribe resumes where it left off. An evicted group's durable position also keeps
     pinning the retention protect floor until the group returns or an explicit unsub releases it
     (#432), so eviction reclaims memory, never retention protection (drop-oldest force-reaps

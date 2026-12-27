@@ -79,7 +79,7 @@ mod tests {
     }
 
     proptest! {
-        /// Only the largest tables lose something, and not much more than they have to.
+        /// Only the largest tables lose something, and not much more than they have to. None of them loses everything.
         #[test]
         fn the_largest_tables_make_room(
             before in proptest::collection::vec(0_usize..200, 0..20),
@@ -92,6 +92,9 @@ mod tests {
             let smallest = before.iter().filter(|&&count| count > 0).count();
             prop_assert!(count <= limit.max(smallest));
             prop_assert!(count == before.iter().sum() || count >= limit.saturating_sub(200 / 8));
+            for (before, after) in before.iter().zip(&after) {
+                prop_assert_eq!(*before == 0, *after == 0);
+            }
 
             let losers = before.iter().zip(&after).filter(|(before, after)| before != after);
             let largest_after = after.iter().copied().max().unwrap_or(0);

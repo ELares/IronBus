@@ -586,25 +586,23 @@ fn a_message_does_not_wait_for_one_that_nobody_gets_any_more() {
     }
 }
 
-/// A group can be evicted if it has nothing to do. But its own request does not evict it. It would lose its filter.
+/// A group can be evicted if it has nothing to do. But its own request does not evict it. It would be written to the disk
+/// and read again each time.
 #[test]
 fn a_group_is_not_evicted_by_its_own_poll() {
-    let kind = kinds_with_subjects().next().unwrap();
-    let mut rig = Rig::open(kind, Fs::new(), config_with_idle_evict_ms(1));
-    rig.wants("orders");
-    rig.publish(0, b"", "orders", b"");
-    let token = rig.take(0, 1);
-    rig.settles(&token, AckOp::Ack);
-    rig.clock.advance_millis(2);
-    assert!(rig.is_idle());
-    rig.publish(1, b"", "bills", b"");
-    rig.passes(1, 2);
+    let (mut e, control, clock) = open_faulty(config_with_idle_evict_ms(1));
+    e.produce(&append_at(b"message")).unwrap();
+    let delivery = message(e.poll_now_in(GROUP).unwrap());
+    assert_eq!(e.ack_in(GROUP, &delivery.token), AckResult::Acked);
+    let before = control.change_count();
+    clock.advance_millis(2);
+    assert!(matches!(e.poll_now_in(GROUP).unwrap(), Poll::Idle));
+    assert_eq!(control.change_count(), before);
     // The request of another group does.
-    rig.clock.advance_millis(2);
-    rig.e
-        .poll_now_in_member("other", MemberId::default())
-        .unwrap();
-    assert!(!rig.e.has_group(GROUP));
+    clock.advance_millis(2);
+    assert!(matches!(e.poll_now_in("other").unwrap(), Poll::Message(_)));
+    assert!(!e.has_group(GROUP));
+    assert!(control.change_count() > before);
 }
 
 /// A poll does not say that there is nothing if it has not looked at all messages. Otherwise, a consumer would wait for new

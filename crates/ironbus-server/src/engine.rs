@@ -6411,11 +6411,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Inserting the live group below also SUPERSEDES any ghost floor pin (#432): once the
         // name is live, `min_committed_offset` reads the touched resumed cursor (exactly the
         // ghost's value) instead of the ghost entry, so the floor follows the returning
-        // consumer's live progress immediately, no checkpoint write needed. This resume-at-ghost
-        // property holds for THIS consumer path only: the serve-flag declared-group paths
-        // (`set_key_ordering_in`, `set_broadcast_in`) create an absent group fresh at offset 0
-        // without resuming, which supersedes the ghost with a LOWER (more conservative) pin
-        // until the declared group drains; the floor can move down there, never up.
+        // consumer's live progress immediately, no checkpoint write needed.
         //
         // A new group gets no entry, because nothing about it is on the disk. The entry would be a ghost once the group
         // is evicted, and keep all messages for a group that has only been paused.
@@ -10566,49 +10562,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(())
     }
 
-    /// Whether a single work-group is safe to evict on an idle sweep (#277): the predicate behind
-    /// [`Engine::sweep_idle_groups`], factored out so the rule is stated and tested in one place.
-    /// See that method for the never-lose-committed-position invariant each clause upholds.
+    /// Whether a group of the default stream need not stay in memory, because nobody has used it for `window` (#277).
+    ///
+    /// It must have confirmed every message, and its checkpoints must say everything about it
+    /// ([`WorkGroup::is_all_in_checkpoints`]). They do not say that it is a broadcast or a streaming group, that it shares
+    /// keys, has a filter, or is paused, nor who has subscribed to it. If such a group went, it would come back as an
+    /// ordinary one. The group without a name always stays.
     fn is_evictable(name: &str, group: &WorkGroup, flushed: u64, now: u64, window: u64) -> bool {
-        // The default group is the durable wire group: never evicted.
-        if name == DEFAULT_GROUP {
-            return false;
-        }
-        // A key_shared group carries live-member routing state: leave it to its membership
-        // lifecycle (leave-on-unsub / disconnect), not the idle sweep.
-        if group.backlog.router().is_some() {
-            return false;
-        }
-        // A PAUSED group is never evicted (#771): the pause is an explicit operator hold on
-        // in-memory group state, and evicting would silently drop it (the mode is not durable).
-        // Callers settle elapsed windows before this predicate, so `Some` means mid-pause.
-        if group.paused.is_some() {
-            return false;
-        }
-        // An EPHEMERAL group is never idle-evicted (#771): its lifecycle is MEMBERSHIP-driven — it
-        // is reaped in full the moment its last subscriber leaves (`unsubscribe_in`), and while a
-        // subscriber holds it, evicting would be a durability leak waiting to happen (the eviction
-        // step persists a checkpoint, and a later poll would re-create the name as a DURABLE
-        // group). A zero-subscriber ephemeral group cannot linger: the reap fires synchronously on
-        // the last departure, so there is nothing for the sweep to reclaim here.
-        if group.ephemeral {
-            return false;
-        }
-        // Fully caught up: committed at the head with no acked-ahead set. A BEHIND group (committed
-        // below the head, or holding an out-of-order acked-ahead set above the head it has not yet
-        // bridged) is never evicted, so re-creation can never lose its position or redeliver.
-        let committed = group.backlog.committed().get();
-        if committed != flushed || !group.backlog.cursor().ahead_ranges().is_empty() {
-            return false;
-        }
-        // No in-flight lease: no consumer is mid-work (a lease, even an expired-but-unreclaimed one,
-        // keeps the group alive so its in-flight bookkeeping is never dropped under a holder).
-        if group.backlog.leases().in_flight() != 0 {
-            return false;
-        }
-        // Idle for at least the window, measured on the monotonic clock seam. `saturating_sub`
-        // guards a non-monotonic `now` (it never under-reports the idle span into a false eviction).
-        now.saturating_sub(group.last_activity) >= window
+        let (committed, ahead) = (group.backlog.committed().get(), group.backlog.cursor());
+        let has_confirmed_all = committed == flushed && ahead.ahead_ranges().is_empty();
+        name != DEFAULT_GROUP
+            && has_confirmed_all
+            && group.is_all_in_checkpoints()
+            && now.saturating_sub(group.last_activity) >= window
     }
 
     /// Evicts a SPECIFIC named work-group RIGHT NOW if it is safe to drop (#277), used by the
@@ -10734,20 +10700,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         group: &str,
         ordering: KeyOrdering,
     ) -> Result<(), EngineError> {
-        if !self.groups.contains_key(group) {
-            validate_group_name(group)?;
-            if self.max_groups != 0 && self.groups.len() >= self.max_groups {
-                return Err(EngineError::TooManyGroups {
-                    max: self.max_groups,
-                });
-            }
-        }
         let now = self.log.now_monotonic();
-        let lease_config = self.lease_config;
-        let g = self
-            .groups
-            .entry(group.to_string())
-            .or_insert_with(|| WorkGroup::new(lease_config, now));
+        let g = self.default_stream_group(group, now)?;
         match ordering {
             // Attach a router only if the group is not already key_shared, so re-applying the mode
             // never wipes the live-member set or the in-flight key map.
@@ -10811,14 +10765,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 group: group.to_string(),
             });
         }
-        if !self.groups.contains_key(group) {
-            validate_group_name(group)?;
-            if self.max_groups != 0 && self.groups.len() >= self.max_groups {
-                return Err(EngineError::TooManyGroups {
-                    max: self.max_groups,
-                });
-            }
-        }
+        let now = self.log.now_monotonic();
+        let g = self.default_stream_group(group, now)?;
         // Guard the flip to broadcast (#288): a group-of-one is only safe if the group is not
         // already carrying competing multi-member in-flight state. An existing group with live
         // in-flight leases, an out-of-order acked-ahead set, or more than one active subscriber
@@ -10827,24 +10775,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // the group's mode untouched; the operator must drain the group (or mark it broadcast
         // before any consumer competes on it) first. A flip to NON-broadcast is always safe, and a
         // group being newly created here is empty, so the configure-time path is unaffected.
-        if broadcast {
-            if let Some(g) = self.groups.get(group) {
-                if g.backlog.leases().in_flight() != 0
-                    || !g.backlog.cursor().ahead_ranges().is_empty()
-                    || g.subscribers.len() > 1
-                {
-                    return Err(EngineError::BroadcastGroupBusy {
-                        group: group.to_string(),
-                    });
-                }
-            }
+        if broadcast
+            && (g.backlog.leases().in_flight() != 0
+                || !g.backlog.cursor().ahead_ranges().is_empty()
+                || g.subscribers.len() > 1)
+        {
+            return Err(EngineError::BroadcastGroupBusy {
+                group: group.to_string(),
+            });
         }
-        let now = self.log.now_monotonic();
-        let lease_config = self.lease_config;
-        let g = self
-            .groups
-            .entry(group.to_string())
-            .or_insert_with(|| WorkGroup::new(lease_config, now));
         g.broadcast = broadcast;
         // A broadcast group is never key_shared: drop any router so the cumulative-ack guard sees a
         // genuine group-of-one, not a competing cursor wearing the broadcast flag.
@@ -11569,21 +11508,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// [`EngineError::InvalidGroupName`] for a malformed name, or [`EngineError::TooManyGroups`] if a
     /// new group would exceed the per-engine cap.
     pub fn set_streaming_in(&mut self, group: &str, streaming: bool) -> Result<(), EngineError> {
-        if !self.groups.contains_key(group) {
-            validate_group_name(group)?;
-            if self.max_groups != 0 && self.groups.len() >= self.max_groups {
-                return Err(EngineError::TooManyGroups {
-                    max: self.max_groups,
-                });
-            }
-        }
         let now = self.log.now_monotonic();
-        let lease_config = self.lease_config;
-        let g = self
-            .groups
-            .entry(group.to_string())
-            .or_insert_with(|| WorkGroup::new(lease_config, now));
-        g.streaming = streaming;
+        self.default_stream_group(group, now)?.streaming = streaming;
         Ok(())
     }
 
@@ -11728,21 +11654,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         pattern: Option<&str>,
     ) -> Result<(), EngineError> {
         self.check_subject_filter(pattern)?;
-        if !self.groups.contains_key(group) {
-            validate_group_name(group)?;
-            if self.max_groups != 0 && self.groups.len() >= self.max_groups {
-                return Err(EngineError::TooManyGroups {
-                    max: self.max_groups,
-                });
-            }
-        }
         let now = self.log.now_monotonic();
-        let lease_config = self.lease_config;
-        let g = self
-            .groups
-            .entry(group.to_string())
-            .or_insert_with(|| WorkGroup::new(lease_config, now));
-        g.set_filter(pattern);
+        self.default_stream_group(group, now)?.set_filter(pattern);
         self.wake(&LogId::root(), group);
         Ok(())
     }
@@ -13035,6 +12948,7 @@ mod tests {
     use ironbus_storage::limited::{Disk, LimitedFs};
 
     mod consumer;
+    mod members;
     mod memory;
     mod numbered;
     mod pause;
@@ -23654,19 +23568,6 @@ mod tests {
         assert!(e.has_group("g"), "a group with an in-flight lease is kept");
         // Acking it later still works (the lease was never dropped by an eviction).
         assert_eq!(e.ack_in("g", &d.token), AckResult::Acked);
-    }
-
-    #[test]
-    fn a_group_that_shares_keys_is_not_evicted() {
-        // Its members would have to join again.
-        let mut e = open(config_with_idle_evict_ms(10));
-        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
-        assert!(e.join_member_in("g", MemberId::new(1)));
-        let _ = e.poll(100 * MS).unwrap();
-        assert_eq!(e.key_ordering_in("g"), KeyOrdering::KeyShared);
-        e.set_key_ordering_in("g", KeyOrdering::None).unwrap();
-        let _ = e.poll(200 * MS).unwrap();
-        assert!(!e.has_group("g"));
     }
 
     #[test]

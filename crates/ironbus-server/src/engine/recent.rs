@@ -88,6 +88,17 @@ impl RecentMessages {
             owner.table.forget(&key(stream, producer_id));
         }
     }
+
+    /// How many producers there are with ids, and how many with numbers.
+    #[cfg(test)]
+    pub(super) fn counts(&self) -> [usize; 2] {
+        let ids = self.ids.owners.values();
+        let numbers = self.numbers.owners.values();
+        [
+            ids.map(|owner| owner.table.producer_count()).sum(),
+            numbers.map(|owner| owner.table.producer_count()).sum(),
+        ]
+    }
 }
 
 fn new_numbers(config: DedupConfig) -> ProducerSeqRegistry {
@@ -208,16 +219,6 @@ mod tests {
         })
     }
 
-    /// How many producers there are with ids, and how many with numbers.
-    fn counts(recent: &RecentMessages) -> [usize; 2] {
-        let ids = recent.ids.owners.values();
-        let numbers = recent.numbers.owners.values();
-        [
-            ids.map(|owner| owner.table.producer_count()).sum(),
-            numbers.map(|owner| owner.table.producer_count()).sum(),
-        ]
-    }
-
     /// However many producers and streams a tenant has, it only loses those of its own.
     #[test]
     fn a_tenant_does_not_make_the_others_lose_their_producers() {
@@ -246,7 +247,7 @@ mod tests {
                 publish(&mut recent, &stream, &producer_id, number),
                 [true; 2]
             );
-            assert!(counts(&recent).into_iter().all(|count| count <= 16));
+            assert!(recent.counts().into_iter().all(|count| count <= 16));
         }
         for (stream, producer_id) in quiet {
             let is_known = publish(&mut recent, stream, producer_id, 200);
@@ -283,7 +284,7 @@ mod tests {
             // This one is always in use.
             let is_known = publish(&mut recent, "", "p", number);
             assert_eq!(is_known, [number > 0; 2]);
-            assert!(counts(&recent).into_iter().all(|count| count <= 4));
+            assert!(recent.counts().into_iter().all(|count| count <= 4));
         }
         for number in (0..20).rev() {
             let is_known = publish(&mut recent, &number.to_string(), "p", 20);

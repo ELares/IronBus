@@ -539,6 +539,28 @@ mod tests {
         );
     }
 
+    /// Those stay that have done something last, whenever they came. One that is about to get its first id is not taken for
+    /// one whose ids are all too old.
+    #[test]
+    fn the_newest_producers_can_be_kept() {
+        let mut r = reg();
+        for i in 0..10 {
+            r.record(&[i], b"m", Offset::new(i.into()), i.into());
+        }
+        r.check(&[3], 0, b"m", 10);
+        r.keep_newest(3);
+        let mut left: Vec<_> = r.producers.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, [[3], [8], [9]]);
+
+        r.check(&[20], 0, b"m", 5_000);
+        r.forget_expired(5_000);
+        let left: Vec<_> = r.producers.keys().cloned().collect();
+        assert_eq!(left, [[20]]);
+        r.forget_expired(5_001);
+        assert_eq!(r.producer_count(), 0);
+    }
+
     #[test]
     fn a_distinct_msg_id_is_always_fresh() {
         let mut r = reg();

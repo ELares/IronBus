@@ -773,7 +773,7 @@ numbers, planes, and purposes:
 
 | tag | FrameType | plane / direction | purpose |
 |-----|-----------|-------------------|---------|
-| 22  | `ProduceConfirm` | server to client | Level-2 consumed-confirmation for an opted-in produce: `offset` (8B LE) + one-byte status (0 consumed, 1 timed-out, 2 dead-lettered) (#494, #497) |
+| 22  | `ProduceConfirm` | server to client | Level-2 consumed-confirmation for an opted-in produce: `offset` (8B LE) + one-byte status (0 consumed, 1 timed-out, 2 dead-lettered). It does not name a stream, so there are none but for the default stream of the broker: a publish with level 2 of a tenant, or to a named stream, gets `Err` (#494, #497) |
 | 23  | `Fetch` | client to server | batched work-group pull; answered with the existing `Deliver`/advisory frames terminated by one `FlowEnd` (#464) |
 | 24  | `StreamFetch` | client to server | Tier-S window fetch: `start_offset` + caps, plus the ADDITIVE optional `start_time_ms`/`end_time_ms` seek-by-time block appended inside `field_len` only when a time bound is present, so an offset-only fetch is byte-identical (#543, #772). The reply starts with one `GapMarker` or `Truncated` if the messages at `start_offset` are damaged (#1074), and ends before damage that comes later, so the next fetch starts with it. Records that compaction removed are left out without one: the offsets jump. The reply also ends before a compressed message that the broker cannot decompress for a client without `CONNECT_FLAG2_COMPRESSED_DELIVERY`. If there is nothing before it, the reply is an `Err` that names the message (#1066) |
 | 25  | `StreamCommit` | client to server | Tier-S cumulative cursor commit for a streaming group (#550) |
