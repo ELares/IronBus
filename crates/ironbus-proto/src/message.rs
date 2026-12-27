@@ -2378,7 +2378,8 @@ pub struct StreamFetchBody {
     /// The maximum total ENCODED record bytes to deliver in this batch. `0` means UNBOUNDED by bytes
     /// (only the record count and the available durable prefix bind). The server stops once delivering
     /// the next record would exceed this, EXCEPT the floor-of-one (a batch always delivers at least one
-    /// ready record so a single over-cap record never wedges the consumer).
+    /// ready record so a single over-cap record never wedges the consumer). If the server decompresses
+    /// records for the client, their keys, headers and decompressed payloads do not have more bytes, either.
     pub max_bytes: u64,
     /// OPTIONAL SEEK-BY-TIME start (#772): when `Some(t)`, delivery begins at the FIRST offset whose
     /// producer timestamp is `>= t` (milliseconds since the Unix epoch), resolved off the sparse

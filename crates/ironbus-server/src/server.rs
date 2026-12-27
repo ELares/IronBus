@@ -1003,38 +1003,43 @@ where
                 if inbuf.len() < needed {
                     continue;
                 }
-
-                out.clear();
-                let Ok(progress) = session.process(engine, &inbuf, &mut out) else {
-                    // A malformed frame, a fatal engine error, or a gone actor: flush any queued response
-                    // (which, on the closing path, already carries the block-drained window) and close (a
-                    // length-prefixed stream cannot resync). Route through `write_response` so a
-                    // `DeliverBatch` whose header was queued before the error still gets its spliced body
-                    // (#1034) rather than shipping a torn frame on the way out.
-                    let _ = write_response(stream, &out, session);
-                    return Ok(());
-                };
-                inbuf.drain(..progress.consumed);
-                // Remember how many bytes the trailing partial frame needs before the next pass.
-                needed = progress.needed;
-                // LEVER 5 — WRITE BEFORE THE CHECKPOINT HOP (median latency): put the response BYTES on
-                // the wire FIRST, then fire the checkpoint actor round-trip. The checkpoint is a lagging
-                // at-least-once optimization — it only bounds how many already-processed messages a crash
-                // REDELIVERS on restart, never correctness — so nothing in the response depends on it, and
-                // the byte can safely hit the wire before it. Writing first removes one cross-thread actor
-                // round-trip from directly in front of the client-visible response, shaving it off the
-                // delivery/ack median (the hop still runs every committing pass, just AFTER the write).
-                if !out.is_empty() {
-                    // Write the response, splicing any zero-copy `DeliverBatch` bodies (#1034) in order
-                    // between the buffered frames; with no directives this is exactly today's
-                    // `write_all(&out)`.
-                    write_response(stream, &out, session)?;
-                }
-                // ONLY when this pass actually advanced a committed cursor (an ack/flow/unsub): a ping- or connect-only
-                // pass skips it entirely, so it never sends a command to the actor and therefore CANNOT be
-                // head-of-line-blocked by another connection's stalled produce fsync (#177 invariant 4).
-                if progress.committed_progress {
-                    save_group_of(session, engine, true);
+                loop {
+                    out.clear();
+                    let Ok(progress) = session.process(engine, &inbuf, &mut out) else {
+                        // A malformed frame, a fatal engine error, or a gone actor: flush any queued response
+                        // (which, on the closing path, already carries the block-drained window) and close (a
+                        // length-prefixed stream cannot resync). Route through `write_response` so a
+                        // `DeliverBatch` whose header was queued before the error still gets its spliced body
+                        // (#1034) rather than shipping a torn frame on the way out.
+                        let _ = write_response(stream, &out, session);
+                        return Ok(());
+                    };
+                    inbuf.drain(..progress.consumed);
+                    // Remember how many bytes the trailing partial frame needs before the next pass.
+                    needed = progress.needed;
+                    // WRITE BEFORE THE CHECKPOINT HOP (median latency): put the response BYTES on
+                    // the wire FIRST, then fire the checkpoint actor round-trip. The checkpoint is a lagging
+                    // at-least-once optimization. It only bounds how many already-processed messages a crash
+                    // REDELIVERS on restart, never correctness, so nothing in the response depends on it, and
+                    // the byte can safely hit the wire before it. Writing first removes one cross-thread actor
+                    // round-trip from directly in front of the client-visible response, shaving it off the
+                    // delivery/ack median (the hop still runs every committing pass, just AFTER the write).
+                    if !out.is_empty() {
+                        // Write the response, splicing any zero-copy `DeliverBatch` bodies (#1034) in order
+                        // between the buffered frames; with no directives this is exactly today's
+                        // `write_all(&out)`.
+                        write_response(stream, &out, session)?;
+                    }
+                    // ONLY when this pass actually advanced a committed cursor (an ack/flow/unsub): a ping- or
+                    // connect-only pass skips it entirely, so it never sends a command to the actor and therefore
+                    // CANNOT be head-of-line-blocked by another connection's stalled produce fsync (#177 invariant 4).
+                    if progress.committed_progress {
+                        save_group_of(session, engine, true);
+                    }
+                    // Otherwise, the answers were long, and there can be more requests in the buffer.
+                    if needed > 0 {
+                        break;
+                    }
                 }
             }
             // A NON-BLOCKING read found no new bytes while the window is non-empty (#1045): a
@@ -2508,6 +2513,40 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         let answer = client.ask(FrameType::Flow, &1u32.to_le_bytes());
         assert_eq!(answer.0, FrameType::FlowEnd);
         assert!(asked.elapsed() >= Duration::from_secs(2));
+        client.can_be_silent();
+        drop(client);
+        server.join().unwrap().unwrap();
+        drop(recover_engine(engine, actor));
+    }
+
+    /// A client can send many requests at once. The answers are too long to be sent together, but it gets all of them, without
+    /// having to send anything else.
+    #[test]
+    fn many_long_answers_arrive() {
+        let (engine, actor) = spawn_inmem();
+        let payload = |number: u8| vec![number; 40 * 1024];
+        let stored = engine.with(move |e| {
+            for number in 0..10 {
+                let message = Append {
+                    timestamp_ms: 0,
+                    flags: RecordFlags::EMPTY,
+                    key: b"",
+                    headers: b"",
+                    payload: &payload(number),
+                };
+                e.produce(&message).unwrap();
+            }
+        });
+        stored.unwrap();
+        let (mut client, server) = serve_silent(&engine, Session::new(), &connect_frame(), true);
+        let requests = frame(FrameType::Flow, &1u32.to_le_bytes()).repeat(10);
+        client.stream.write_all(&requests).unwrap();
+        for number in 0..10 {
+            let (ty, body) = client.answer();
+            assert_eq!(ty, FrameType::Deliver);
+            assert!(decode_deliver(&body).unwrap().payload == payload(number));
+            assert_eq!(client.answer().0, FrameType::FlowEnd);
+        }
         client.can_be_silent();
         drop(client);
         server.join().unwrap().unwrap();

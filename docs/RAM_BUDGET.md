@@ -68,8 +68,12 @@ bounded by a specific knob or a per-segment constant, cited to the code.
 
 The messages for a consumer are in RAM until the answer that they are in has been
 sent (`Session::drain` in `crates/ironbus-server/src/session.rs`). An answer has
-at most as much as the connection may hold. Two per-connection knobs bound this,
-and the effective bound is the smaller of the two:
+at most as much as the connection may hold. If the broker decompresses messages
+because the client cannot read compressed ones, they count with their full size
+here. A client can send many requests at once. As soon as the answers have 64 KiB
+(`ENOUGH_TO_SEND`), the broker sends them before it looks at the next request, so
+a connection has no more than one long answer in RAM. Two per-connection knobs
+bound this, and the effective bound is the smaller of the two:
 
 - `consumer_credit` (`--consumer-credit`, default **2048** = the auto-tune
   CEILING, `DEFAULT_CONSUMER_CREDIT` in `crates/ironbus-server/src/engine.rs`):

@@ -661,7 +661,8 @@ This limits what can be sent (`message.rs`):
   not delivered: a consumer group does not get it, and a streaming consumer that asks for messages
   from there on gets an `Err` that names it.
 - A `DeliverBatch` has at most `MAX_BATCH_LEN` = 16,842,728 bytes of records. If there is more to
-  send, it comes in frames after the batch.
+  send, a consumer group gets it in frames after the batch, and a streaming consumer with its next
+  fetch.
 
 ### FrameType tags (frozen wire bytes)
 

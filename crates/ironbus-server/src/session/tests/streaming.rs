@@ -4,6 +4,7 @@
 use super::consumer::{auth, engine_with_stream, new_session, publish_to, unreadable_payload};
 use super::*;
 use ironbus_core::compress::{compress_payload, CompressConfig};
+use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::Log;
@@ -181,7 +182,12 @@ impl<'a, E: EngineAccess<InMemoryFs, ManualClock>> Consumer<'a, E> {
 
     /// Asks once for so many messages from this offset on.
     fn fetch(&mut self, start: u64, count: u32) -> Vec<Got> {
-        self.ask(&stream_fetch_frame(start, count, 0))
+        self.fetch_up_to(start, count, 0)
+    }
+
+    /// The same, but the answer should have no more than so many bytes. 0 is no limit.
+    fn fetch_up_to(&mut self, start: u64, count: u32, max_bytes: u64) -> Vec<Got> {
+        self.ask(&stream_fetch_frame(start, count, max_bytes))
     }
 
     /// Sends one request for messages.
@@ -226,18 +232,30 @@ impl<'a, E: EngineAccess<InMemoryFs, ManualClock>> Consumer<'a, E> {
 
     /// Reads until there is nothing more, with requests for so many messages. After an error, it goes on with the next one.
     fn read(&mut self, count: u32) -> Vec<Got> {
-        let (mut all, mut start) = (Vec::new(), 0);
+        self.answers(count, 0).concat()
+    }
+
+    /// The same, answer by answer. None of them has more bytes than it should, unless it is a single message.
+    fn answers(&mut self, count: u32, max_bytes: u64) -> Vec<Vec<Got>> {
+        let (mut answers, mut start) = (Vec::new(), 0);
         for _ in 0..20 {
-            let got = self.fetch(start, count);
+            let got = self.fetch_up_to(start, count, max_bytes);
+            let sizes = got.iter().filter_map(|got| match got {
+                // They all have a key with 4 bytes and headers with 2.
+                Got::Message(_, payload, _) => Some(payload.len() as u64 + 6),
+                _ => None,
+            });
+            let is_too_long = max_bytes > 0 && sizes.clone().sum::<u64>() > max_bytes;
+            assert!(!is_too_long || sizes.count() == 1, "{max_bytes}: {got:?}");
             start = match got.last() {
-                None => return all,
+                None => return answers,
                 Some(Got::Message(offset, ..)) => offset + 1,
                 Some(Got::Lost(_, to)) => *to,
                 Some(Got::Error(_)) => start + 1,
             };
-            all.extend(got);
+            answers.push(got);
         }
-        panic!("there is no end: {all:?}");
+        panic!("there is no end: {answers:?}");
     }
 }
 
@@ -298,6 +316,88 @@ fn an_answer_has_the_messages_of_several_segments() {
                     let count = consumer.fetch(start, 100).len();
                     let case = format!("{kind}, {takes_batches}, {reads_compressed}, {start}");
                     assert_eq!(count as u64, 4 - start, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A limit for the bytes of an answer only decides how many messages come at once. If the broker decompresses them, they
+/// count with the size that the consumer gets.
+#[test]
+fn a_consumer_gets_the_same_messages_with_a_byte_limit() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            for reads_compressed in [false, true] {
+                for max_segment_bytes in [160, 450, 1 << 20] {
+                    let broker = Broker::new(kind, max_segment_bytes);
+                    broker.publish(&messages());
+                    // The third message has 8 kB. As it is stored, it has a bit more than 100 bytes.
+                    for max_bytes in [1, 100, 200, 300, 8_220, 8_260, 10_000] {
+                        let mut consumer = broker.consumer(takes_batches, reads_compressed);
+                        let got = consumer.answers(100, max_bytes).concat();
+                        let case = format!(
+                            "{kind}, {takes_batches}, {reads_compressed}, {max_segment_bytes}, {max_bytes}"
+                        );
+                        assert!(got == expected(reads_compressed), "{case}: {got:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The byte limit of an answer is for all of it, whether its messages come in a batch, one by one, or both.
+#[test]
+fn an_answer_is_as_long_as_its_byte_limit_allows() {
+    let record = RECORD_HEADER_LEN + RECORD_TRAILER_LEN + 6 + plain(0).len();
+    let record = record as u64;
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            // There are two messages in a segment, or seven, or all of them.
+            for max_segment_bytes in [160, 450, 1 << 20] {
+                let broker = Broker::new(kind, max_segment_bytes);
+                broker.publish(&vec![(RecordFlags::EMPTY, plain(0)); 10]);
+                let mut consumer = broker.consumer(takes_batches, true);
+                for start in 0..10 {
+                    for whole in 1..=9 {
+                        for (max_bytes, count) in [
+                            (whole * record, whole),
+                            (whole * record + record - 1, whole),
+                        ] {
+                            let got = consumer.fetch_up_to(start, 100, max_bytes);
+                            let case =
+                                format!("{kind}, {takes_batches}, {max_segment_bytes}, {start}");
+                            let expected = count.min(10 - start);
+                            assert_eq!(got.len() as u64, expected, "{case}, {max_bytes}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// This is true to the byte if the broker decompresses a message, too.
+#[test]
+fn an_answer_with_a_decompressed_message_is_as_long_as_its_byte_limit_allows() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            for max_segment_bytes in [160, 450, 1 << 20] {
+                let broker = Broker::new(kind, max_segment_bytes);
+                let compressed = messages().swap_remove(2);
+                broker.publish(&[compressed]);
+                broker.publish(&vec![(RecordFlags::EMPTY, plain(0)); 3]);
+                let mut consumer = broker.consumer(takes_batches, false);
+                // Each message has a key with 4 bytes and headers with 2.
+                let mut size = lz4_compressible_payload().len() + 6;
+                for count in 1..=4 {
+                    let case = format!("{kind}, {takes_batches}, {max_segment_bytes}, {count}");
+                    let got = consumer.fetch_up_to(0, 100, size as u64);
+                    assert_eq!(got.len(), count, "{case}");
+                    size += plain(0).len() + 6;
+                    let got = consumer.fetch_up_to(0, 100, size as u64 - 1);
+                    assert_eq!(got.len(), count, "{case}");
                 }
             }
         }
@@ -514,8 +614,15 @@ impl EngineAccess<InMemoryFs, ManualClock> for Follower {
 /// The consumers of a follower only get messages that they can read, too. It has no batches for them.
 #[test]
 fn a_follower_only_sends_messages_that_its_consumer_can_read() {
+    // The first segment has two messages, or five.
+    for max_segment_bytes in [160, 450] {
+        check_follower(max_segment_bytes);
+    }
+}
+
+fn check_follower(max_segment_bytes: u64) {
     let config = LogConfig {
-        max_segment_bytes: 160,
+        max_segment_bytes,
         ..LogConfig::default()
     };
     let mut copy = Log::open(InMemoryFs::new(), ManualClock::new(), config).unwrap();
@@ -528,11 +635,13 @@ fn a_follower_only_sends_messages_that_its_consumer_can_read() {
     let follower = Follower { broker, copy };
     for takes_batches in [false, true] {
         for reads_compressed in [false, true] {
-            let case = format!("{takes_batches}, {reads_compressed}");
+            let case = format!("{max_segment_bytes}, {takes_batches}, {reads_compressed}");
             let mut consumer = Consumer::new("default", &follower, takes_batches, reads_compressed);
-            let mut got = consumer.read(100);
-            got.truncate(7);
-            assert!(got == expected(reads_compressed), "{case}: {got:?}");
+            for max_bytes in [0, 1, 100, 200, 300, 8_220, 8_260, 10_000] {
+                let mut got = consumer.answers(100, max_bytes).concat();
+                got.truncate(7);
+                assert!(got == expected(reads_compressed), "{case}: {got:?}");
+            }
             assert!(consumer.batches.is_empty(), "{case}");
             if !reads_compressed {
                 check_own_answers(&mut consumer, &case);

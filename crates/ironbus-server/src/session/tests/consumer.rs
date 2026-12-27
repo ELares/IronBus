@@ -6,7 +6,7 @@ use super::*;
 use crate::engine::{decompose_priority_offset, AckResult, NackResult};
 use crate::obs::tests::logged;
 use ironbus_core::backpressure::CreditAutotuner;
-use ironbus_core::compress::{Codec, CODEC_ID_LZ4};
+use ironbus_core::compress::{compress_payload, Codec, CompressConfig, CODEC_ID_LZ4};
 use ironbus_core::partition::{partition_for_key, PartitionCount};
 use ironbus_core::ttl::{encode_ttl_headers, Ttl};
 use ironbus_proto::err::{decode_err_body, ServerErrorCode};
@@ -26,7 +26,7 @@ pub(super) const KINDS: [&str; 7] = [
     "named of a tenant",
 ];
 const OPS: [AckOp; 4] = [AckOp::Ack, AckOp::Nack, AckOp::Term, AckOp::Progress];
-const TOKEN: &[u8] = b"acme-token";
+pub(super) const TOKEN: &[u8] = b"acme-token";
 
 /// The offset and the generation of a delivered message.
 pub(super) type Token = (u64, u64);
@@ -235,7 +235,7 @@ pub(super) fn ack_frame(op: AckOp, (offset, generation): Token) -> Vec<u8> {
 }
 
 /// There are two ways to ask for messages.
-fn request(verb: FrameType, count: u32) -> Vec<u8> {
+pub(super) fn request(verb: FrameType, count: u32) -> Vec<u8> {
     match verb {
         FrameType::Flow => frame(FrameType::Flow, &count.to_le_bytes()),
         _ => fetch_frame(count, 0, 0, true),
@@ -800,6 +800,41 @@ fn a_consumer_can_limit_the_bytes_of_an_answer() {
                 let answer = consumer.send(&fetch_frame(10, max_bytes, 0, true));
                 let case = format!("{kind}, {credit_bytes}, {max_bytes}");
                 assert_eq!(delivered_tokens(&answer).len(), count, "{case}");
+            }
+        }
+    }
+}
+
+/// A message that the broker decompresses for a consumer counts with the size that the consumer gets.
+#[test]
+fn a_decompressed_message_counts_with_its_full_size() {
+    let payload = lz4_compressible_payload();
+    let compressed = compress_payload(&payload, &CompressConfig::default()).unwrap();
+    for kind in KINDS {
+        for verb in [FrameType::Flow, FrameType::Fetch] {
+            for takes_batches in [false, true] {
+                for reads_compressed in [false, true] {
+                    let config = EngineConfig {
+                        consumer_credit_bytes: 20_000,
+                        ..test_config()
+                    };
+                    let broker = Broker::open(kind, InMemoryFs::new(), config, 0);
+                    let headers = [b'h'; 2_000];
+                    for _ in 0..8 {
+                        broker.publish_as(compressed.flag(), 1, &headers, &compressed.stored);
+                    }
+                    let mut consumer = broker.consumer();
+                    consumer.session.deliver_batch_enabled = takes_batches;
+                    consumer.session.compressed_delivery_enabled = reads_compressed;
+                    let got = [(); 2].map(|()| {
+                        let (messages, _) = messages_and_batches(&consumer.ask(verb, 10));
+                        messages.len()
+                    });
+                    // Each message has 10 kB, or 2 kB as it is stored. The last one of an answer can go over the limit.
+                    let expected = if reads_compressed { [8, 0] } else { [2, 2] };
+                    let case = format!("{kind}, {verb:?}, {takes_batches}, {reads_compressed}");
+                    assert_eq!(got, expected, "{case}");
+                }
             }
         }
     }

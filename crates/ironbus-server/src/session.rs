@@ -35,7 +35,8 @@ use ironbus_core::binding::{single_home, Resolution};
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::BodyChecksums;
 use ironbus_core::compress::{
-    decompress_payload, validate_descriptor_shape, NoDictionaries, DEFAULT_MAX_DECOMPRESSED_BYTES,
+    decompress_payload, read_descriptor, validate_descriptor_shape, NoDictionaries,
+    DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
 use ironbus_core::confirm::{ConfirmStatus, ReadyConfirm};
 use ironbus_core::dedup::{MAX_MSG_ID_LEN, MAX_PRODUCER_ID_LEN};
@@ -149,9 +150,9 @@ pub struct Progress {
     /// The number of input bytes consumed (the complete frames at the front were dispatched).
     pub consumed: usize,
     /// The minimum length the POST-DRAIN buffer (after `consumed` bytes are drained) must reach
-    /// before another `process` pass can make progress on the trailing partial frame. `0` when no
-    /// partial frame remains (everything decoded cleanly), so the next pass should run as soon as
-    /// ANY new byte arrives.
+    /// before another `process` pass can make progress on the trailing partial frame. `0` if this pass
+    /// has ended early because its answers are long ([`ENOUGH_TO_SEND`]). There can be more complete
+    /// frames then, so the next pass should follow as soon as the answers are sent.
     pub needed: usize,
     /// Whether this pass processed any frame that may have advanced a work-group's committed cursor
     /// (an `Ack`/`Flow`), so the caller knows whether the interval checkpoint is worth running. It is
@@ -318,11 +319,13 @@ enum Drained {
     Failed,
 }
 
-/// What a streaming consumer has got with an answer.
+/// The answer to a streaming consumer, as far as it has come.
 #[derive(Clone, Copy, Default)]
 struct Streamed {
-    /// So many messages.
+    /// So many messages are in it.
     delivered: u32,
+    /// So many bytes these messages have together.
+    bytes: usize,
     /// The answer ends before the message with this offset, because it cannot be sent to this client.
     unsent: Option<(u64, NotSent)>,
 }
@@ -337,10 +340,13 @@ enum NotSent {
 }
 
 impl Streamed {
-    /// The same after so many messages that were sent before.
-    fn after(mut self, delivered: u32) -> Streamed {
-        self.delivered = self.delivered.saturating_add(delivered);
-        self
+    /// An answer that begins with a batch.
+    fn batch(delivered: u32, bytes: usize) -> Streamed {
+        Streamed {
+            delivered,
+            bytes,
+            unsent: None,
+        }
     }
 
     /// Ends the answer, which begins at `began` in `out`.
@@ -1198,9 +1204,9 @@ impl Session {
     /// Processes the complete frames at the front of `input`, dispatching each to the engine (via
     /// the append actor `engine`) and appending response frames to `out`. Returns a [`Progress`]:
     /// the number of input bytes consumed, plus the `needed` hint, the minimum TOTAL input length
-    /// before the next call can make progress on the partial trailing frame (`0` when nothing
-    /// partial remains). A partial trailing frame is not consumed and should be retried once more
-    /// bytes arrive.
+    /// before the next call can make progress on the partial trailing frame. A partial trailing frame
+    /// is not consumed and should be retried once more bytes arrive. If `needed` is `0`, the answers of
+    /// this pass are long, and should be sent before the next call goes on with the rest of `input`.
     ///
     /// # The `needed` hint (#176 O(n^2) re-decode fix)
     ///
@@ -1239,6 +1245,7 @@ impl Session {
     ) -> Result<Progress, SessionError> {
         let mut consumed = 0;
         let mut committed_progress = false;
+        let began = out.len();
         // This connection's stable id (#64), captured up front (it is `Copy`) so the parked-window
         // drain can register a Level-2 produce's confirm (#497) against this producer without
         // re-borrowing `self` while `handle_pub`/`dispatch` hold it.
@@ -1258,6 +1265,17 @@ impl Session {
         #[cfg(target_os = "linux")]
         self.pending_splices.clear();
         let result = loop {
+            #[cfg(target_os = "linux")]
+            let holds_files = !self.pending_splices.is_empty();
+            #[cfg(not(target_os = "linux"))]
+            let holds_files = false;
+            if holds_files || out.len().saturating_sub(began) >= ENOUGH_TO_SEND {
+                break Ok(Progress {
+                    consumed,
+                    needed: 0,
+                    committed_progress,
+                });
+            }
             match decode_frame(&input[consumed..]).map_err(SessionError::BadFrame) {
                 Err(e) => break Err(e),
                 // The trailing frame is partial: report how many bytes it needs so the caller does
@@ -2770,6 +2788,21 @@ impl Session {
             && !self.priority_bound
     }
 
+    /// How many bytes this client gets for a message. The broker decompresses a compressed one for a client that cannot
+    /// read it (#1066).
+    fn size_for_client(&self, message: &DeliverBody<'_>) -> usize {
+        let is_compressed = RecordFlags::from_bits(message.flags).contains(RecordFlags::COMPRESSED);
+        let payload = match read_descriptor(message.payload) {
+            Ok((_, _, len, _)) if is_compressed && !self.compressed_delivery_enabled => {
+                usize::try_from(len).unwrap_or(usize::MAX)
+            }
+            _ => message.payload.len(),
+        };
+        payload
+            .saturating_add(message.key.len())
+            .saturating_add(message.headers.len())
+    }
+
     /// Sends one message in a `Deliver` frame of its own. A client that cannot read compressed messages gets them
     /// decompressed (#1066). If the message cannot be sent, `out` stays as it was.
     fn send_message(&self, message: &DeliverBody<'_>, out: &mut Vec<u8>) -> Result<(), NotSent> {
@@ -2788,15 +2821,23 @@ impl Session {
         encode_deliver_frame(&message, out).map_err(|_| NotSent::TooLarge)
     }
 
-    /// Sends the messages of a streaming answer, each in a frame of its own. The answer ends before a message that cannot
-    /// be sent to this client.
+    /// Goes on with a streaming answer and sends these messages, each in a frame of its own. The answer ends before a
+    /// message that cannot be sent to this client. It also ends before one with which it would have more than `max_bytes`,
+    /// unless that is the first one. The engine does not read more than that, but decompressed messages are larger.
     fn send_streamed<'m>(
         &self,
+        mut streamed: Streamed,
         messages: impl IntoIterator<Item = DeliverBody<'m>>,
+        max_bytes: Option<usize>,
         out: &mut Vec<u8>,
     ) -> Streamed {
-        let mut streamed = Streamed::default();
         for message in messages {
+            streamed.bytes = streamed
+                .bytes
+                .saturating_add(self.size_for_client(&message));
+            if streamed.delivered > 0 && max_bytes.is_some_and(|max| streamed.bytes > max) {
+                break;
+            }
             if let Err(why) = self.send_message(&message, out) {
                 streamed.unsent = Some((message.offset, why));
                 break;
@@ -3231,12 +3272,12 @@ impl Session {
             }
             match found {
                 Poll::Message(d) => {
-                    let size = u64::try_from(d.size()).unwrap_or(u64::MAX);
                     let (record, token) = (d.record, d.token);
                     let (offset, generation) = (d.offset.get(), token.generation);
+                    let message = deliver_body(&record, offset, generation);
+                    let size = self.size_for_client(&message);
                     let is_staged = fits_a_batch(&record);
                     if !is_staged {
-                        let message = deliver_body(&record, offset, generation);
                         if self.send_message(&message, out).is_err() {
                             // It comes again when its time is over. Another client of the group may be able to read it.
                             self.with_group(engine, move |e, group| {
@@ -3249,7 +3290,7 @@ impl Session {
                     if let Some(sink) = &spans {
                         emit_consume_span(sink, &record.headers);
                     }
-                    bytes = bytes.saturating_add(size);
+                    bytes = bytes.saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
                     if is_staged {
                         if run.is_empty() {
                             run.begin(offset, generation);
@@ -3439,7 +3480,8 @@ impl Session {
                 let streamed = match outcome {
                     // The checksums are verified again here, so a damaged message ends the answer.
                     FollowerReadOutcome::Served(read) => {
-                        self.send_streamed(messages_in(&read.run), out)
+                        let messages = messages_in(&read.run);
+                        self.send_streamed(Streamed::default(), messages, max_bytes, out)
                     }
                     // A read above the safe watermark gets nothing: never a speculative, unconfirmed serve.
                     // The client reads again. (Asking the leader over the wire is the flagged follow-up.)
@@ -3563,7 +3605,9 @@ impl Session {
                 // the count cap alone would over-read). No-op when there is no end bound.
                 let is_wanted = |r: &&OwnedRecord| end_offset.map_or(true, |end| r.offset < end);
                 let wanted = records.iter().take_while(is_wanted);
-                Ok(Some(self.send_streamed(wanted.map(streamed_body), out)))
+                let messages = wanted.map(streamed_body);
+                let streamed = Streamed::default();
+                Ok(Some(self.send_streamed(streamed, messages, max_bytes, out)))
             }
             // A fatal engine error wedges every future op: end the session rather than masquerade it as
             // a transient rejection (matching the Fetch/cumulative-ack paths).
@@ -3588,7 +3632,12 @@ impl Session {
     /// them (#1066), or the prefix is one record that is too large for a batch, all records go out as
     /// `Deliver`s. Shared by the non-splice `serve_stream_fetch_batch` and the `sendfile(2)` path's
     /// copy-fallback (#1034), so the framing has one source of truth.
-    fn emit_stream_raw_batch(&self, batch: &StreamRawBatch, out: &mut Vec<u8>) -> Streamed {
+    fn emit_stream_raw_batch(
+        &self,
+        batch: &StreamRawBatch,
+        max_bytes: Option<usize>,
+        out: &mut Vec<u8>,
+    ) -> Streamed {
         let StreamRawBatch { gap, raw, tail, .. } = batch;
         if let Some(gap) = gap {
             self.emit_damage(out, &mut Vec::new(), gap);
@@ -3610,16 +3659,15 @@ impl Session {
             && raw.record_count > 0
             && encode_deliver_batch_frame(&header, &raw.bytes, out).is_ok()
         {
-            return self
-                .send_streamed(tail.iter().map(streamed_body), out)
-                .after(header.record_count);
+            let batch = Streamed::batch(header.record_count, raw.bytes.len());
+            return self.send_streamed(batch, tail.iter().map(streamed_body), max_bytes, out);
         }
         let mut messages: Vec<_> = messages_in(raw).collect();
         // A damaged message ends the run. Then the answer ends, too, and the next fetch starts with that message.
         if messages.len() as u64 == raw.record_count {
             messages.extend(tail.iter().map(streamed_body));
         }
-        self.send_streamed(messages, out)
+        self.send_streamed(Streamed::default(), messages, max_bytes, out)
     }
 
     /// Serves a Tier-S streaming fetch as a RAW-FRAMED `DeliverBatch` (#541, M1-I5), the batch-capable
@@ -3674,7 +3722,7 @@ impl Session {
         match engine.with_on_shard(shard, move |e| {
             e.stream_fetch_raw_in_stream(&stream, &group, member, start, want, max_bytes)
         })? {
-            Ok(batch) => Ok(Some(self.emit_stream_raw_batch(&batch, out))),
+            Ok(batch) => Ok(Some(self.emit_stream_raw_batch(&batch, max_bytes, out))),
             Err(e) if e.is_fatal() => {
                 reply_err(out, "fatal storage error");
                 Err(SessionError::EngineFatal(e))
@@ -3749,8 +3797,8 @@ impl Session {
                 if framed(&header, len, out).is_err() {
                     let unsent = Some((header.first_offset, NotSent::TooLarge));
                     return Ok(Some(Streamed {
-                        delivered: 0,
                         unsent,
+                        ..Streamed::default()
                     }));
                 }
                 self.pending_splices.push(SpliceDirective {
@@ -3759,12 +3807,15 @@ impl Session {
                     file_offset,
                     len,
                 });
-                let streamed = self.send_streamed(tail.iter().map(streamed_body), out);
-                Ok(Some(streamed.after(header.record_count)))
+                let batch = Streamed::batch(header.record_count, len);
+                let messages = tail.iter().map(streamed_body);
+                Ok(Some(self.send_streamed(batch, messages, max_bytes, out)))
             }
             // The fd path was unavailable for this window: serve the materialized batch byte-for-byte as
             // the copy path (the engine already fail-closed to a plain `StreamRawBatch`).
-            Ok(StreamFdBatch::Copy(batch)) => Ok(Some(self.emit_stream_raw_batch(&batch, out))),
+            Ok(StreamFdBatch::Copy(batch)) => {
+                Ok(Some(self.emit_stream_raw_batch(&batch, max_bytes, out)))
+            }
             Err(e) if e.is_fatal() => {
                 reply_err(out, "fatal storage error");
                 Err(SessionError::EngineFatal(e))
@@ -6297,6 +6348,12 @@ fn drive_back_check<
     }
 }
 
+/// With this many bytes of answers, a pass over the requests of a client ends, so that the answers are sent before the next
+/// requests are looked at. Otherwise, a client could send many requests at once and make the broker hold the answers to all
+/// of them. One answer to a consumer has at most as many bytes as its budget (#275), apart from its last message. A pass
+/// also ends after an answer that is sent with `sendfile`, because that keeps a file open.
+const ENOUGH_TO_SEND: usize = 64 * 1024;
+
 /// How long an answer to a consumer can be held up by messages that it does not get and is not told about, unless
 /// its request says how long the answer may take. See [`Session::poll_next`].
 const MAX_QUIET_NANOS: u64 = 1_000_000_000;
@@ -6805,6 +6862,7 @@ pub(crate) mod tests {
 
     mod consumer;
     mod large;
+    mod passes;
     mod streaming;
     mod waiting;
 
@@ -9993,6 +10051,49 @@ pub(crate) mod tests {
                 out_copy,
                 "the spliced wire == the copy-path wire, byte for byte"
             );
+        }
+
+        /// What is spliced keeps a file open until it is sent. So a pass ends after an answer with a spliced batch, however
+        /// short it is, and the next one goes on with the rest of the requests. Apart from that, a consumer gets the same
+        /// as without `sendfile`, also if it limits how many bytes it wants.
+        #[test]
+        fn a_pass_ends_after_a_spliced_answer() {
+            let (dir_s, dir_c) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let es = DirectEngine::new(disk_engine(dir_s.path()));
+            let ec = DirectEngine::new(disk_engine(dir_c.path()));
+            for number in 0..16u8 {
+                let payload = vec![number; usize::from(number % 5) * 10];
+                produce_disk(&es, &[number], &[number, 1], &payload);
+                produce_disk(&ec, &[number], &[number, 1], &payload);
+            }
+            let mut ss = disk_batch_session(&es, b"s", true);
+            let mut sc = disk_batch_session(&ec, b"s", false);
+            let mut ended_early = 0;
+            for start in 0..16 {
+                for max_bytes in [0, 1, 60, 120, 250, 500] {
+                    let request = stream_fetch_frame(start, 100, max_bytes);
+                    let (requests, mut consumed) = (request.repeat(2), 0);
+                    let (mut answers, mut expected) = (Vec::new(), Vec::new());
+                    for _ in 0..2 {
+                        sc.process(&ec, &request, &mut expected).unwrap();
+                        let mut out = Vec::new();
+                        let rest = &requests[consumed..];
+                        let progress = ss.process(&es, rest, &mut out).unwrap();
+                        let splices = ss.take_splices();
+                        answers.extend(reconstruct_wire(&out, &splices));
+                        if splices.is_empty() {
+                            assert!(progress.needed > 0 && progress.consumed == rest.len());
+                        } else {
+                            assert_eq!((splices.len(), progress.needed), (1, 0));
+                            assert_eq!(progress.consumed, request.len());
+                            ended_early += 1;
+                        }
+                        consumed += progress.consumed;
+                    }
+                    assert_eq!(answers, expected, "from {start}, {max_bytes} bytes");
+                }
+            }
+            assert!(ended_early > 100, "{ended_early}");
         }
 
         #[test]
