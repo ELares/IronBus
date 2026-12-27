@@ -294,7 +294,7 @@ fn a_flood_of_producers_does_not_concern_other_streams() {
     const FLOODED: [&str; 5] = ["a", "b", "c", "x", "y"];
     let mut config = config(10, 5);
     config.dedup.max_producers = 8;
-    for max_open_streams in [0, 3] {
+    for max_open_streams in [0, 5] {
         config.max_open_streams = max_open_streams;
         let disk = Fs::new();
         let mut e = start(&disk, &config);
@@ -338,6 +338,13 @@ fn a_flood_of_producers_does_not_concern_other_streams() {
                 assert_eq!(again, expected, "{max_open_streams}, {end}: {stream:?}");
                 check_limit(&mut e);
             }
+        }
+        for (id, stream) in (50..60).flat_map(|id| FLOODED.map(|stream| (id, stream))) {
+            assert_eq!(
+                send(&mut e, stream, id),
+                AppendOutcome::Appended(Offset::new(id))
+            );
+            check_limit(&mut e);
         }
     }
 }
@@ -530,25 +537,137 @@ fn each_stream_has_numbers_of_its_own() {
     }
 }
 
-/// The other kinds of streams store a repeated message again. The documentation of the clients says so.
+/// Starts a broker with a stream of this kind.
+fn start_with_stream(disk: &Fs, kind: &Kind<Fs>) -> TestEngine<Fs> {
+    let config = EngineConfig {
+        storage_mode: kind.storage_mode,
+        ..config(10, 5)
+    };
+    let mut e = start(disk, &config);
+    (kind.declare)(&mut e).unwrap();
+    e
+}
+
+/// Every kind of stream recognises a number. But only some have it in the log, so that it is still known after a restart.
+/// The documentation of the clients says so.
 #[test]
-fn some_streams_ignore_numbers() {
+fn every_stream_knows_numbers_as_long_as_the_broker_runs() {
     for kind in kinds() {
+        let disk = Fs::new();
+        let mut e = start_with_stream(&disk, &kind);
+        let send = |e: &mut TestEngine<Fs>, epoch, seq| {
+            let to = Destination {
+                stream: kind.stream,
+                ..Destination::default()
+            };
+            let number = DedupRequest {
+                epoch,
+                ..identity(b"p", seq)
+            };
+            let outcome = e.publish(&to, &part_keyed(b"key", b"message"), Some(number));
+            outcome.unwrap()
+        };
+        let appended = |offset| AppendOutcome::Appended(Offset::new(offset));
+        let duplicate = |offset| AppendOutcome::Duplicate(Offset::new(offset));
+        let what = kind.name;
+        assert_eq!(send(&mut e, 0, 5), appended(0), "{what}");
+        assert_eq!(send(&mut e, 0, 5), duplicate(0), "{what}");
+        assert_eq!(send(&mut e, 0, 6), appended(1), "{what}");
+        assert_eq!(send(&mut e, 0, 5), duplicate(1), "{what}");
+        let gap = AppendOutcome::OutOfOrder { expected: 7 };
+        assert_eq!(send(&mut e, 0, 8), gap, "{what}");
+        assert_eq!(send(&mut e, 1, 0), appended(2), "{what}");
+        let fenced = AppendOutcome::Fenced { current_epoch: 1 };
+        assert_eq!(send(&mut e, 0, 7), fenced, "{what}");
+
+        drop(e);
+        let mut e = start_with_stream(&disk, &kind);
+        let again = send(&mut e, 1, 0);
+        let is_in_log = ["default", "named"].contains(&kind.name);
+        assert_eq!(again, if is_in_log { duplicate(2) } else { appended(3) });
+    }
+}
+
+/// A message with an id is stored once in every kind of stream. The same id means another message if it is from another
+/// producer or for another stream, and if the first one is too long ago.
+#[test]
+fn every_stream_knows_message_ids() {
+    for kind in kinds() {
+        let mut e = start_with_stream(&Fs::new(), &kind);
+        let clock = e.log.clock_clone();
+        let mut send = |stream, producer_id, epoch, msg_id| {
+            let to = Destination {
+                stream,
+                ..Destination::default()
+            };
+            let id = DedupRequest {
+                producer_id,
+                epoch,
+                msg_id,
+                seq: None,
+            };
+            let outcome = e.publish(&to, &part_keyed(b"key", b"message"), Some(id));
+            outcome.unwrap()
+        };
+        let stream = kind.stream;
+        let appended = |offset| AppendOutcome::Appended(Offset::new(offset));
+        let duplicate = |offset| AppendOutcome::Duplicate(Offset::new(offset));
+        let what = kind.name;
+        assert_eq!(send(stream, b"p", 0, b"a"), appended(0), "{what}");
+        assert_eq!(send(stream, b"p", 0, b"b"), appended(1), "{what}");
+        assert_eq!(send(stream, b"p", 0, b"a"), duplicate(0), "{what}");
+        assert_eq!(send(stream, b"p", 0, b"b"), duplicate(1), "{what}");
+        assert_eq!(send(stream, b"q", 0, b"a"), appended(2), "{what}");
+        assert_eq!(send(stream, b"", 0, b"a"), appended(3), "{what}");
+        assert_eq!(send(stream, b"", 0, b"a"), duplicate(3), "{what}");
+        assert_eq!(send("other", b"p", 0, b"a"), appended(0), "{what}");
+        assert_eq!(send("other", b"p", 0, b"a"), duplicate(0), "{what}");
+
+        assert_eq!(send(stream, b"p", 1, b"a"), appended(4), "{what}");
+        let fenced = AppendOutcome::Fenced { current_epoch: 1 };
+        assert_eq!(send(stream, b"p", 0, b"c"), fenced, "{what}");
+        clock.advance_monotonic_nanos(ironbus_core::dedup::DEFAULT_WINDOW_NANOS);
+        assert_eq!(send(stream, b"p", 1, b"a"), appended(5), "{what}");
+        assert_eq!(e.dedup_hits(), 4, "{what}");
+        assert_eq!(e.dedup_out_of_window(), 1, "{what}");
+    }
+}
+
+/// A message that could not be stored is not known, so it is stored when it comes again.
+#[test]
+fn a_refused_message_is_not_remembered() {
+    for (kind, seq) in (0..5).flat_map(|kind| [(kind, None), (kind, Some(3))]) {
+        let kind = &kinds::<LimitedFs<Fs>>()[kind];
         let config = EngineConfig {
             storage_mode: kind.storage_mode,
             ..config(10, 5)
         };
-        let disk = Fs::new();
-        let mut e = start(&disk, &config);
+        let (disk, open) = limited_disk(Fs::new(), config);
+        disk.set_reservation(Nothing);
+        let mut e = open();
         (kind.declare)(&mut e).unwrap();
         let mut send = || {
-            let message = part_keyed(b"key", b"message");
-            publish(&mut e, kind.stream, b"p", 0, &message).unwrap()
+            let to = Destination {
+                stream: kind.stream,
+                ..Destination::default()
+            };
+            let request = DedupRequest {
+                producer_id: b"p",
+                epoch: 0,
+                msg_id: b"id",
+                seq,
+            };
+            e.publish(&to, &part_keyed(b"key", b"message"), Some(request))
         };
-        assert_eq!(send(), AppendOutcome::Appended(Offset::ZERO));
-        let is_known = matches!(send(), AppendOutcome::Duplicate(_));
-        let is_expected = ["default", "named"].contains(&kind.name);
-        assert_eq!(is_known, is_expected, "{}", kind.name);
+        disk.set_free(0);
+        for _ in 0..2 {
+            assert!(send().is_err(), "{}", kind.name);
+        }
+        disk.set_free(PLENTY);
+        let stored = AppendOutcome::Appended(Offset::ZERO);
+        assert_eq!(send().unwrap(), stored, "{}", kind.name);
+        let again = AppendOutcome::Duplicate(Offset::ZERO);
+        assert_eq!(send().unwrap(), again, "{}", kind.name);
     }
 }
 

@@ -42,6 +42,7 @@ use ironbus_core::producer_seq::{
     decode_seq_snapshot, ProducerSeqRegistry, SeqConfig, SeqDecision,
 };
 use ironbus_core::producer_state::{SavedProducer, SavedProducers};
+use ironbus_core::producer_table::ProducerTable;
 use ironbus_core::types::Offset;
 use std::io;
 use std::ops::Range;
@@ -196,11 +197,6 @@ impl Producers {
     /// Forgets a producer from which nothing will come any more.
     pub fn forget(&mut self, producer_id: &[u8]) {
         self.registry.forget(producer_id);
-    }
-
-    /// Only knows the `count` producers from now on that have done something last.
-    fn keep_newest(&mut self, count: usize) {
-        self.registry.keep_newest(count);
     }
 
     /// Does the housekeeping of the log ([`Log::housekeep`]), and saves the numbers if that is due.
@@ -412,27 +408,14 @@ impl Producers {
     }
 }
 
-/// Makes sure that several logs together do not know more than `limit` producers. Returns how many they know after that.
-///
-/// It is always the log with the most producers that forgets those which have been silent for the longest time. So whoever
-/// comes to a log with many new ones cannot make the other logs forget theirs. Each log can keep one.
-pub fn limit_producers<'a, F: Filesystem + 'a, C: Clock + 'a>(
-    logs: impl Iterator<Item = &'a mut Log<F, C>>,
-    limit: usize,
-) -> usize {
-    let mut logs: Vec<&mut Producers> = logs.filter_map(Log::producers_mut).collect();
-    let mut known: usize = logs.iter().map(|producers| producers.count()).sum();
-    while known > limit {
-        let largest = logs.iter_mut().max_by_key(|producers| producers.count());
-        let Some(largest) = largest.filter(|producers| producers.count() > 1) else {
-            break;
-        };
-        let count = largest.count();
-        // Some more go at once, because the next new one is likely to come soon.
-        largest.keep_newest(count - count.div_ceil(8));
-        known -= count - largest.count();
+impl ProducerTable for Producers {
+    fn producer_count(&self) -> usize {
+        self.count()
     }
-    known
+
+    fn keep_newest(&mut self, count: usize) {
+        self.registry.keep_newest(count);
+    }
 }
 
 /// The file for this save.

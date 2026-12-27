@@ -99,7 +99,10 @@ fn a_producer_needs_an_id_that_it_can_have() {
         "this producer_id is reserved for the broker itself",
     );
     let without_id = "idempotent sequence requires a non-empty producer_id";
-    let refused: [(Identity<'_>, &str); 7] = [
+    let without_msg_id = "a message without a sequence requires a non-empty msg_id";
+    let refused: [(Identity<'_>, &str); 9] = [
+        ((b"p", b"", None), without_msg_id),
+        ((b"", b"", None), without_msg_id),
         ((&long, b"", None), "producer_id too long"),
         ((&long, b"", Some(0)), "producer_id too long"),
         ((b"p", &long, None), "msg_id too long"),
@@ -191,18 +194,20 @@ fn a_message_that_comes_again_is_confirmed_but_not_stored() {
         let auth = mt_auth(&[(TOKEN, &[Scope::Publish], "acme")], &[]);
         let (mut session, connect) = new_session(kind, &auth);
         answers(&mut session, &e, &connect);
-        let mut send = |epoch, seq| {
+        let mut publish = |dedup: PubDedup<'_>| {
             let mut body = Vec::new();
-            let dedup = PubDedup {
-                epoch,
-                ..number(PRODUCER, seq)
-            };
             let message = PubBody {
                 dedup: Some(dedup),
                 ..message(b"x")
             };
             encode(&encoded(&message), &mut body);
             ask(&mut session, &e, verb, &body)
+        };
+        let mut send = |epoch, seq| {
+            publish(PubDedup {
+                epoch,
+                ..number(PRODUCER, seq)
+            })
         };
         let what = format!("{verb:?}, {kind}");
         let stored = |offset: u64| (FrameType::PubAck, offset.to_le_bytes().to_vec());
@@ -219,20 +224,39 @@ fn a_message_that_comes_again_is_confirmed_but_not_stored() {
         let (frame_type, text) = send(1, 2);
         assert_eq!(frame_type, FrameType::Err, "{what}");
         assert!(text.ends_with(b"stale producer epoch"), "{what}");
+
+        // The same for messages with ids. Here, the answer says where the message itself is.
+        let mut send = |epoch, msg_id: &[u8]| {
+            publish(PubDedup {
+                producer_id: PRODUCER,
+                epoch,
+                msg_id,
+                seq: None,
+            })
+        };
+        assert_eq!(send(1, b"a"), stored(3), "{what}");
+        assert_eq!(send(1, b"b"), stored(4), "{what}");
+        assert_eq!(send(1, b"a"), is_there(3), "{what}");
+        assert_eq!(send(1, b"b"), is_there(4), "{what}");
+        assert_eq!(send(2, b"a"), stored(5), "{what}");
+        let (frame_type, text) = send(1, b"c");
+        assert_eq!(frame_type, FrameType::Err, "{what}");
+        assert!(text.ends_with(b"stale producer epoch"), "{what}");
+
         let mut e = e.engine_mut();
-        assert_eq!(e.stream_head(stream).get(), 3, "{what}");
+        assert_eq!(e.stream_head(stream).get(), 6, "{what}");
         // The metric says how many messages have been stored. For the default stream, the append actor counts them.
         if kind != "default" {
             let count = e.registry().ack_levels().count(AckLevel::ServerAck);
-            assert_eq!(count, 3, "{what}");
+            assert_eq!(count, 6, "{what}");
         }
     }
 }
 
 /// Two tenants can have producers with the same id. If one of them may publish to a stream of the other, each of the two
-/// producers has numbers of its own there.
+/// producers has numbers and message ids of its own there.
 #[test]
-fn producers_of_two_tenants_do_not_take_each_others_numbers() {
+fn producers_of_two_tenants_do_not_count_as_one() {
     use FrameType::{PubAck, PubAckDuplicate};
     const ACME: &[u8] = b"acme-token";
     const GLOBEX: &[u8] = b"globex-token";
@@ -260,11 +284,7 @@ fn producers_of_two_tenants_do_not_take_each_others_numbers() {
         let e = DirectEngine::new(engine);
         let mut clients = [(1, ACME), (2, GLOBEX)]
             .map(|(member, token)| mt_session(&e, &auth, member, token, true));
-        let mut send = |client: usize, epoch, seq| {
-            let dedup = PubDedup {
-                epoch,
-                ..number(PRODUCER, seq)
-            };
+        let mut publish = |client: usize, dedup| {
             let mut body = Vec::new();
             encode(
                 &encoded(&PubBody {
@@ -275,6 +295,24 @@ fn producers_of_two_tenants_do_not_take_each_others_numbers() {
             );
             ask(&mut clients[client], &e, verb, &body).0
         };
+        let with_id = PubDedup {
+            producer_id: PRODUCER,
+            epoch: 0,
+            msg_id: b"id",
+            seq: None,
+        };
+        for expected in [PubAck, PubAckDuplicate] {
+            for client in [0, 1] {
+                assert_eq!(publish(client, with_id), expected, "{verb:?}, {client}");
+            }
+        }
+        let mut send = |client, epoch, seq| {
+            let dedup = PubDedup {
+                epoch,
+                ..number(PRODUCER, seq)
+            };
+            publish(client, dedup)
+        };
         for expected in [PubAck, PubAckDuplicate] {
             for client in [0, 1] {
                 assert_eq!(send(client, 0, 0), expected, "{verb:?}, {client}");
@@ -283,7 +321,7 @@ fn producers_of_two_tenants_do_not_take_each_others_numbers() {
         // One of them begins again with a new epoch. The other one does not notice.
         assert_eq!(send(1, 1, 0), PubAck, "{verb:?}");
         assert_eq!(send(0, 0, 1), PubAck, "{verb:?}");
-        assert_eq!(e.engine_mut().stream_head("acme/orders").get(), 4);
+        assert_eq!(e.engine_mut().stream_head("acme/orders").get(), 6);
     }
 }
 

@@ -73,9 +73,10 @@ func (c *Client) ProduceTo(ctx context.Context, stream string, m *Message) (Prod
 // ProduceToDedup does what ProduceTo does for a message with a number (d.Seq)
 // of its producer: the broker stores it only once, also after a restart or a
 // crash, and Duplicate says whether it was there already. The producer counts
-// its messages separately for each stream. A named stream ignores a MsgID
-// without a number. One with partitions or priority levels ignores numbers,
-// too, and so do all named streams of a broker in the shared-WAL mode.
+// its messages separately for each stream. A MsgID does the same for as long
+// as the broker remembers it, which is until a restart at the most. So do
+// numbers in a stream with partitions or priority levels, and in all named
+// streams of a broker in the shared-WAL mode.
 func (c *Client) ProduceToDedup(ctx context.Context, stream string, m *Message, d Dedup) (ProduceAck, error) {
 	prefix, err := streamPrefix(stream)
 	if err != nil {

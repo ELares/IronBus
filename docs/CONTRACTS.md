@@ -920,6 +920,7 @@ bound, default ~100k ids OR ~2 min on the monotonic clock) is a benign dedup hit
 `PubAckDuplicate` (tag 20) with the ORIGINAL offset and appends no second copy. A produce whose
 `epoch` is below the broker's known high-water for `producer_id` is FENCED (answered an `Err`), so a
 zombie session reusing an old `producer_id` cannot replay stale ids. This window is only in memory.
+Each stream has windows of its own, whatever kind of stream it is. A block with neither a `msg_id` nor a `seq` is refused.
 
 A producer can number its messages instead (`seq`, #638). Then `msg_id` does not count, and `producer_id` must not
 be empty. The broker stores the message with the next number, and answers `PubAck`. A message with an earlier number
@@ -940,12 +941,14 @@ is next. The first message of a producer, and of a higher `epoch`, can have any 
   any more goes on with a higher epoch.
 - Nobody is told if a numbered fire-and-forget message is dropped, and then all later ones are after a gap. So do not
   combine the two.
-- This is for the default stream and for named streams (`PubTo`, `PubSubject`). Streams with partitions or priority levels
-  ignore the numbers so far, and so do all named streams with `--storage-mode shared-wal`.
+- Streams with partitions or priority levels do not have the numbers in their logs yet, and neither do named streams with
+  `--storage-mode shared-wal`. For them the broker only knows the numbers as long as it runs. After that it takes any
+  number, so a message that is sent again then is stored a second time.
 - If a tenant may publish to a stream of another tenant, its producers count as others than the ones of the owner, also if
   they have the same `producer_id`.
-- A `msg_id` without a number only counts in the default stream of a broker, not in named streams, and not in the default
-  stream of a tenant.
+- What the broker only knows as long as it runs is for at most `--dedup-max-producers` producers with a `msg_id`, and for
+  as many with numbers, in all streams together. If there are more, the tenant with the most of them loses some, or the
+  stream with the most if there are no tenants.
 - A `producer_id` that begins with a zero byte and `ironbus-` is refused. Only the broker itself uses such ids, for
   example for transactions.
 

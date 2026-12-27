@@ -1086,11 +1086,12 @@ leave the lifecycle state Committed (B durable) while the unsynced real record i
 asymmetry: the lifecycle marker is durable while its record is not. Use `sync` (the
 default) for the no-committed-empty guarantee.
 
-**(b) Not all streams have numbers.** Streams with partitions or priority levels, and named
-streams with `--storage-mode shared-wal`, do not have them yet. There, a message is stored once in
+**(b) Not all logs have the numbers.** Those of streams with partitions or priority levels, and the
+shared one with `--storage-mode shared-wal`, do not have them yet. The broker knows them only as long
+as it runs. So a message is stored once in
 NORMAL operation, but the commit of a txn that a crash interrupted between A and B can
 DUPLICATE the message at a new offset (never loss, never a double-append in normal
-operation). Numbers on all streams will close this.
+operation). Numbers in all logs will close this.
 
 **(c) The number can be forgotten.** The broker knows the numbers of at most 4,096
 producers for each stream (`--dedup-max-producers`), and of 4 times as many in all open

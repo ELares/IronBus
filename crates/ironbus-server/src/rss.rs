@@ -24,7 +24,8 @@
 //! sentinel ([`RSS_UNAVAILABLE`]) instead of pretending the process uses zero bytes (which would
 //! make the headroom look maximal exactly when we cannot prove it). See [`ram_headroom_bytes`].
 
-use crate::engine::ProducerLimits;
+use crate::engine::{ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN};
+use ironbus_storage::naming::MAX_STREAM_NAME_LEN;
 
 /// The value the `ironbus_ram_headroom_bytes` gauge reports when RSS cannot be read on this
 /// platform: `-1`, the unambiguous "unavailable" sentinel (a real headroom is never negative, and
@@ -220,14 +221,15 @@ pub const IN_MEMORY_STORE_IMAGES: u64 = 1;
 /// slot, so the proof holds regardless of the actual id lengths a producer sends.
 pub const DEDUP_ENTRY_BYTES: u64 = 2 * ironbus_core::dedup::MAX_MSG_ID_LEN as u64 + 192;
 
-/// The per-producer fixed key RAM the dedup proof charges (`docs/RAM_BUDGET.md` term 6, #878): the
-/// `producer_id` key is stored up to THREE times — the `producers` map key plus the approximate-LRU
-/// `BinaryHeap`, which rebuilds at 2x so it can hold two copies of a key — plus the empty
-/// `ProducerWindow` struct + collection headers. `3 *`
-/// [`MAX_MSG_ID_LEN`](ironbus_core::dedup::MAX_MSG_ID_LEN) (768 B) plus 384 B of headers/slack upper-
-/// bounds the real ~1100 B. This is the small `max_producers`-scaled keys term (~few MiB at the shipped
-/// default cap, ~tens of KiB at edge-tiny), dominated by the per-entry term above.
-pub const DEDUP_PRODUCER_KEY_BYTES: u64 = 3 * ironbus_core::dedup::MAX_MSG_ID_LEN as u64 + 384;
+/// What one producer takes in a table of them, besides the ids of its messages (`docs/RAM_BUDGET.md`, term 6).
+///
+/// Its key is there up to three times: in the map, and up to twice in the heap that says who has been silent for the
+/// longest time. It is the id of the producer. That of a producer of another tenant than the stream's has the name of
+/// this tenant with it. And in the tables that are not for one log, the name of the stream comes first.
+pub const DEDUP_PRODUCER_KEY_BYTES: u64 = 3 * MAX_PRODUCER_KEY_LEN as u64 + 384;
+
+/// The name of a stream, a byte that separates the two, and the id of a producer.
+const MAX_PRODUCER_KEY_LEN: usize = MAX_STREAM_NAME_LEN + 1 + MAX_KNOWN_PRODUCER_ID_LEN;
 
 /// The upper bound on ONE prepared transactional half message's RESIDENT bytes, the per-slot charge of
 /// the refuse-to-boot guard's txn term (`docs/RAM_BUDGET.md` term 7, #909). A prepared half message
@@ -350,7 +352,8 @@ pub struct RamFootprintConfig {
 ///   (the `edge-tiny` preset does).
 ///
 ///   Producers that number their messages have no window. But each stream remembers up to `dedup_max_producers` of them,
-///   and all streams together four times as many.
+///   and all streams together four times as many. For streams whose logs do not keep the numbers, it is
+///   `dedup_max_producers` more for all of them together.
 /// - **Term 7, the prepared transactional half messages (#909).** `max_prepared` *
 ///   [`PREPARED_HALF_MESSAGE_BYTES`]. The txn 2PC store buffers the FULL payload of every
 ///   prepared-but-unresolved half message in RAM (`ironbus_storage::txn`'s `prepared_payloads`), keyed
@@ -458,7 +461,7 @@ pub fn worst_case_buffer_bytes(config: &RamFootprintConfig) -> u64 {
     let term6_numbered = config
         .dedup_max_producers
         .max(1)
-        .saturating_mul(ProducerLimits::FULL_STREAMS)
+        .saturating_mul(ProducerLimits::FULL_STREAMS + 1)
         .saturating_mul(DEDUP_PRODUCER_KEY_BYTES);
 
     // Term 7, the PREPARED transactional half messages (`docs/RAM_BUDGET.md` section 8, #909): the txn
