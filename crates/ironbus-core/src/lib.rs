@@ -39,6 +39,7 @@ pub mod placement;
 pub mod producer_mark;
 pub mod producer_seq;
 pub mod producer_state;
+pub mod producer_table;
 pub mod request_reply;
 pub mod resolve_cache;
 pub mod segment;

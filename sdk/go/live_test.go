@@ -427,21 +427,27 @@ func TestLiveStreams(t *testing.T) {
 		t.Fatalf("produce to second: %v", err)
 	}
 
-	// A message with a number of its producer is stored once, however often it is sent. Each stream has numbers of its
-	// own.
+	// A message with a number of its producer or with an id is stored once, however often it is sent. Each stream has
+	// numbers and ids of its own.
 	if err := c.BindSubject(ctx, "invoices", "invoice.>"); err != nil {
 		t.Fatalf("bind: %v", err)
 	}
 	seq := uint64(0)
-	numbered := Dedup{ProducerID: []byte("go-producer"), Epoch: 1, Seq: &seq}
-	for i, wantDuplicate := range []bool{false, true} {
-		toStream, err := c.ProduceToDedup(ctx, "payments", &Message{Payload: []byte("p")}, numbered)
-		if err != nil || toStream.Offset != 0 || toStream.Duplicate != wantDuplicate {
-			t.Fatalf("numbered produce %d to a stream = (%+v, %v)", i, toStream, err)
-		}
-		bySubject, err := c.ProduceSubjectDedup(ctx, "invoice.us", &Message{Payload: []byte("i")}, numbered)
-		if err != nil || bySubject.Offset != 0 || bySubject.Duplicate != wantDuplicate {
-			t.Fatalf("numbered produce %d by subject = (%+v, %v)", i, bySubject, err)
+	producer := []byte("go-producer")
+	for offset, d := range []Dedup{
+		{ProducerID: producer, Epoch: 1, Seq: &seq},
+		{ProducerID: producer, Epoch: 1, MsgID: []byte("go-message")},
+	} {
+		want := uint64(offset)
+		for _, wantDuplicate := range []bool{false, true} {
+			toStream, err := c.ProduceToDedup(ctx, "payments", &Message{Payload: []byte("p")}, d)
+			if err != nil || toStream.Offset != want || toStream.Duplicate != wantDuplicate {
+				t.Fatalf("produce of %+v to a stream = (%+v, %v)", d, toStream, err)
+			}
+			bySubject, err := c.ProduceSubjectDedup(ctx, "invoice.us", &Message{Payload: []byte("i")}, d)
+			if err != nil || bySubject.Offset != want || bySubject.Duplicate != wantDuplicate {
+				t.Fatalf("produce of %+v by subject = (%+v, %v)", d, bySubject, err)
+			}
 		}
 	}
 

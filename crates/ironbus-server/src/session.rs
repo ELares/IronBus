@@ -2375,8 +2375,8 @@ impl Session {
     /// `PubTo` uses). Reached ONLY on a multi-tenant
     /// connection, so the single-tenant pipelined root path is byte-for-byte unchanged. A fire-and-
     /// forget (Level-0) publish still receives NO reply; an at-least-once publish gets its `PubAck`
-    /// after the tenant stream's covering fsync. A message with a number from its producer is stored once. Dedup by
-    /// `msg_id` / L0-batch / L2-confirm are the same documented follow-ups as the `PubTo` named-stream path.
+    /// after the tenant stream's covering fsync. A message with a number from its producer or a `msg_id` is stored once.
+    /// L0-batch / L2-confirm are the same documented follow-ups as the `PubTo` named-stream path.
     fn produce_to_tenant_default<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
@@ -4520,9 +4520,8 @@ impl Session {
     /// SCOPE (#588): this is EXPLICIT-stream-id addressing only. The Level-2 confirm registry, the
     /// CoDel/headroom shed taxonomy, and the pipelined window are the DEFAULT stream's; a named-stream
     /// publish here is Level-1-equivalent (a `PubAck` after the named stream's covering fsync) and rejects an
-    /// unsupported ack level. A message with a number from its producer is stored once (#638), but a `msg_id` alone
-    /// is ignored: per-stream windows for these / ack-levels / Tier-S are the flagged follow-ups (#681 and the #676
-    /// scope notes).
+    /// unsupported ack level. A message with a number from its producer (#638) or a `msg_id` (#33) is stored once.
+    /// Ack-levels / Tier-S are the flagged follow-ups (#681 and the #676 scope notes).
     #[allow(clippy::too_many_lines)]
     fn handle_pub_to<
         F: Filesystem + Clone + 'static,
@@ -5934,6 +5933,9 @@ fn identity_rejection(identity: &PubDedup<'_>) -> Option<&'static str> {
     } else if identity.seq.is_some() && identity.producer_id.is_empty() {
         // Without an id, all of these producers would count as one.
         Some("idempotent sequence requires a non-empty producer_id")
+    } else if identity.seq.is_none() && identity.msg_id.is_empty() {
+        // All of these messages would count as one.
+        Some("a message without a sequence requires a non-empty msg_id")
     } else if is_reserved_producer(identity.producer_id) {
         Some("this producer_id is reserved for the broker itself")
     } else {

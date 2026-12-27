@@ -56,6 +56,7 @@
 //! `max_producers * max_ids * per_entry`, with each `producer_id` itself bounded by
 //! [`MAX_PRODUCER_ID_LEN`]; see `docs/RAM_BUDGET.md`.
 
+use crate::producer_table::ProducerTable;
 use crate::types::Offset;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -305,7 +306,8 @@ impl DedupRegistry {
         }
         self.producers.retain(|_, window| {
             window.evict_expired(window_nanos, now);
-            !window.is_empty()
+            // One that was touched just now is about to get its first id.
+            !window.is_empty() || window.last_touch == now
         });
     }
 
@@ -340,7 +342,12 @@ impl DedupRegistry {
         // only when its `pid` is still tracked AND its window's current `last_touch` still equals
         // the heap entry's recorded touch (otherwise the producer was re-touched or already removed,
         // and a fresher entry for it — if any — sits deeper in the heap).
-        while self.producers.len() >= cap {
+        self.forget_oldest(cap - 1);
+    }
+
+    /// Forgets those producers that have been silent for the longest time, until only `count` are left.
+    fn forget_oldest(&mut self, count: usize) {
+        while self.producers.len() > count {
             let Some(Reverse((touch, pid))) = self.lru.pop() else {
                 // The heap drained without finding a victim (every entry was stale). This is
                 // unreachable while `producers` is non-empty, because every live window pushed at
@@ -483,6 +490,22 @@ impl DedupRegistry {
     #[must_use]
     pub fn window_len(&self, producer_id: &[u8]) -> usize {
         self.producers.get(producer_id).map_or(0, |w| w.index.len())
+    }
+}
+
+impl ProducerTable for DedupRegistry {
+    fn producer_count(&self) -> usize {
+        self.producers.len()
+    }
+
+    fn keep_newest(&mut self, count: usize) {
+        self.forget_oldest(count);
+        self.producers.shrink_to(self.producers.len() * 2);
+        self.lru.shrink_to(self.lru.len() * 2);
+    }
+
+    fn forget_expired(&mut self, now: u64) {
+        self.reap_empty_windows(now);
     }
 }
 

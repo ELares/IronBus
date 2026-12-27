@@ -19,7 +19,7 @@ use crate::io::{cut_off, is_no_space, RandomAccessFile};
 use crate::loss::{LossEvent, LossReport, ReasonCode};
 use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
 use crate::open_segments::Permit;
-use crate::producers::{limit_producers, Producers};
+use crate::producers::Producers;
 use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
     add_anchor, len_between, window_end, write_footer, Limits, OwnedRecord, Position, RawByteRun,
@@ -33,6 +33,7 @@ use ironbus_core::format::{
 };
 use ironbus_core::producer_mark::{self, ProducerMark};
 use ironbus_core::producer_seq::SeqConfig;
+use ironbus_core::producer_table::limit_producers;
 use ironbus_core::segment::SegmentHeader;
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1392,7 +1393,8 @@ pub fn track_producers<F: Filesystem, C: Clock>(
         *known += new;
         if *known > limit {
             let mut logs: Vec<_> = logs.iter().filter_map(|log| log.try_lock().ok()).collect();
-            *known = limit_producers(logs.iter_mut().map(|log| &mut ***log), limit);
+            let known_by = logs.iter_mut().filter_map(|log| log.producers_mut());
+            *known = limit_producers(known_by, limit);
         }
         Ok(())
     })

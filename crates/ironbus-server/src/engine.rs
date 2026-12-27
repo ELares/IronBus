@@ -76,6 +76,7 @@ mod dead_letters;
 mod logs;
 mod numbered;
 mod poll;
+mod recent;
 mod saving;
 mod tenant_limits;
 mod waiting;
@@ -83,7 +84,10 @@ mod waiting;
 pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
 use logs::LogId;
-pub(crate) use numbered::{is_reserved_producer, producer_of_importer, ProducerLimits};
+pub(crate) use numbered::{
+    is_reserved_producer, producer_of_importer, ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN,
+};
+use recent::RecentMessages;
 pub(crate) use waiting::Waiter;
 use waiting::Waiting;
 
@@ -4740,12 +4744,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     housekeeping_failures: HousekeepingFailures,
     /// When [`Engine::sweep_idle_groups`] goes on after a failure, on the monotonic clock.
     idle_sweep_resumes_at: u64,
-    /// The opt-in effectively-once dedup registry (#3, #33): the per-producer bounded windows of
-    /// `(msg_id -> offset)`. Empty until a producer opts in by sending a `msg_id`, so a broker no
-    /// producer dedups against costs nothing here. Consulted on the produce path (the actor thread,
-    /// serially) and pure (the monotonic clock comes through the seam). Lost on restart by default
-    /// (session-scoped); see [`ironbus_core::dedup`].
-    dedup: ironbus_core::dedup::DedupRegistry,
+    /// Which messages have come from the producers that give them ids or numbers, as far as the logs do not say it.
+    recent: RecentMessages,
     /// How many producers that number their messages the broker knows.
     producer_limits: ProducerLimits,
     /// The durable subject->stream BINDING TABLE checkpoint (#1106): a CRC'd dual-slot
@@ -5593,9 +5593,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             owed_space: None,
             housekeeping_failures: HousekeepingFailures::default(),
             idle_sweep_resumes_at: 0,
-            // The opt-in dedup registry (#33), sized by the configured window. Empty until a
-            // producer opts in by sending a `msg_id`, so it costs nothing for a no-dedup workload.
-            dedup: ironbus_core::dedup::DedupRegistry::new(config.dedup),
+            recent: RecentMessages::new(config.dedup),
             producer_limits: limits,
             // The durable binding-table checkpoint handle (#1106), opened above iff `bindings.ckpt`
             // already exists; else `None` until the first bind lazily creates it.
@@ -6499,8 +6497,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Publishes a message to any stream and makes it durable, all in one step.
     ///
     /// If the producer says with `dedup` which of its messages it is, the message is only stored if it is not there
-    /// already ([`Engine::append_no_sync_dedup`]). In a named stream that has a log of its own, this counts for messages
-    /// with a number. Other streams ignore `dedup`, and so do all named streams if there is no number.
+    /// already ([`Engine::append_no_sync_dedup`]).
     ///
     /// # Errors
     /// As [`Engine::produce_in_stream`].
@@ -6514,8 +6511,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         F: Clone,
     {
         if !to.stream.is_empty() {
-            let mark = dedup.and_then(|dedup| dedup.mark());
-            return self.publish_to_named(to, message, mark.as_ref());
+            return self.publish_to_named(to, message, dedup.as_ref());
         }
         let outcome = self.append_deduplicated(message, dedup, None, to.subject)?;
         if outcome.offset().is_some() {
@@ -6641,7 +6637,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Publishes a message to a named stream: resolves the delayed-delivery seam once, then routes to the stream's
     /// backing, which is a stream with priority levels (#553), one with partitions (#693), the shared WAL, or a log
-    /// of its own. A message with a `mark` is only stored if the stream does not have it yet.
+    /// of its own. A message with `dedup` is only stored if the stream does not have it yet.
     ///
     /// # Errors
     /// Same as [`Engine::produce_in_stream`].
@@ -6649,7 +6645,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         &mut self,
         to: &Destination<'_>,
         message: &Append<'_>,
-        mark: Option<&ProducerMark<'_>>,
+        dedup: Option<&DedupRequest<'_>>,
     ) -> Result<AppendOutcome, EngineError>
     where
         F: Clone,
@@ -6709,17 +6705,25 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         let id = StreamId::named(stream)?;
         self.check_available(stream)?;
+        // What the log says is known for longer than what the broker remembers. But not every log can say it.
+        let mark = dedup.and_then(DedupRequest::mark);
         let mark = mark.filter(|_| self.has_own_log(&id));
+        let recent = dedup.filter(|_| mark.is_none());
+        let is_known = match (&mark, recent) {
+            (Some(mark), _) => self.recognise_in_stream(&id, mark)?,
+            (None, Some(message)) => self.recognise_recent(stream, message),
+            (None, None) => None,
+        };
+        // This comes before the limit of the tenant, because a repeated message takes no space.
+        if let Some(outcome) = is_known {
+            return Ok(outcome);
+        }
         let is_first = mark.is_some() && !self.known_named_streams.contains(&id);
         let marked_headers;
         let marked;
-        let message = match mark {
+        let message = match &mark {
             None => message,
             Some(mark) => {
-                // This comes before the limit of the tenant, because a repeated message takes no space.
-                if let Some(outcome) = self.recognise_in_stream(&id, mark)? {
-                    return Ok(outcome);
-                }
                 marked_headers = numbered::marked_headers(mark, message, None);
                 marked = numbered::with_mark(message, &marked_headers);
                 &marked
@@ -6742,6 +6746,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if is_first {
             // Nobody has looked for the producer, because the stream was not there yet.
             self.add_producers(1);
+        }
+        if let Some(message) = recent {
+            self.remember(stream, message, offset);
         }
         self.wake_all(&LogId { stream: id, part });
         Ok(AppendOutcome::Appended(offset))
@@ -7807,24 +7814,18 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let half = self.ensure_txn_store()?.prepared_payload(txn_id).cloned();
         let half = half.ok_or(EngineError::Txn(ironbus_core::txn::TxnError::UnknownTxn))?;
         let producer_id = numbered::producer_of_txn(txn_id);
-        let mark = ProducerMark {
+        let number = DedupRequest {
             producer_id: &producer_id,
             // The id can have been that of an older transaction, too.
             epoch: half.prepared_at.get(),
-            seq: 0,
+            msg_id: b"",
+            seq: Some(0),
         };
-        let message = numbered::as_message(&half);
-        let outcome = if half.stream.is_empty() {
-            let outcome = self.append_numbered(&message, None, b"", &mark)?;
-            self.commit_batch()?;
-            outcome
-        } else {
-            let to = Destination {
-                stream: &half.stream,
-                ..Destination::default()
-            };
-            self.publish_to_named(&to, &message, Some(&mark))?
+        let to = Destination {
+            stream: &half.stream,
+            ..Destination::default()
         };
+        let outcome = self.publish(&to, &numbered::as_message(&half), Some(number))?;
         // It is never refused: there is only one number, and nobody has a higher epoch.
         let offset = outcome.offset();
         offset.ok_or(EngineError::Txn(ironbus_core::txn::TxnError::UnknownTxn))
@@ -7853,12 +7854,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             store.back_check_mut().forget(txn_id);
         }
         self.txn_back_check.forget_owner(txn_id);
+        let producer_id = numbered::producer_of_txn(txn_id);
+        self.recent.forget(stream, &producer_id);
         let log = match StreamId::named(stream) {
             Ok(id) => self.streams.get_mut(&id),
             Err(_) => Some(&mut self.log),
         };
         if let Some(producers) = log.and_then(Log::producers_mut) {
-            producers.forget(&numbered::producer_of_txn(txn_id));
+            producers.forget(&producer_id);
         }
     }
 
@@ -9199,34 +9202,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if let Some(mark) = req.mark() {
             return self.append_numbered(message, precomputed, subject, &mark);
         }
-        let now = self.log.now_monotonic();
-        match self
-            .dedup
-            .check(req.producer_id, req.epoch, req.msg_id, now)
-        {
-            ironbus_core::dedup::DedupDecision::Duplicate { offset } => {
-                // A benign dedup hit: return the original offset, append nothing, count the hit.
-                self.counters.dedup_hits = self.counters.dedup_hits.saturating_add(1);
-                Ok(AppendOutcome::Duplicate(offset))
-            }
-            ironbus_core::dedup::DedupDecision::Fenced { current_epoch } => {
-                Ok(AppendOutcome::Fenced { current_epoch })
-            }
-            ironbus_core::dedup::DedupDecision::Fresh { out_of_window } => {
-                if out_of_window {
-                    // An id aged out of the window by the TIME bound: a future republish of it would
-                    // not be deduped. Count it so an operator can size the window to the retry interval.
-                    self.counters.dedup_out_of_window =
-                        self.counters.dedup_out_of_window.saturating_add(1);
-                }
-                let offset = self.append_no_sync_checked(message, precomputed, subject)?;
-                // Record the mapping at append time (offset assigned), so a same-batch duplicate is
-                // caught before the covering fsync. The reply is still parked behind that fsync, so a
-                // dedup hit never returns an offset that is not (or will not be) durable.
-                self.dedup.record(req.producer_id, req.msg_id, offset, now);
-                Ok(AppendOutcome::Appended(offset))
-            }
+        if let Some(outcome) = self.recognise_recent("", &req) {
+            return Ok(outcome);
         }
+        let offset = self.append_no_sync_checked(message, precomputed, subject)?;
+        // This is before the sync, so that a repeated message in the same batch is recognised. The answers to both wait for the
+        // sync.
+        self.remember("", &req, offset);
+        Ok(AppendOutcome::Appended(offset))
     }
 
     /// The current out-of-order idempotent-sequence rejection count (the

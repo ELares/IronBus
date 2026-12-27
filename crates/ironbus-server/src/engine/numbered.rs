@@ -7,22 +7,25 @@
 //! has. So if the broker crashes before it has written down that the transaction is committed, the next commit finds the
 //! message in the log, and stores no second one.
 //!
-//! Each stream has numbers of its own: a producer counts its messages separately for each one. This works for the default
-//! stream and for named streams that have a log of their own. Streams with partitions or priority levels, and all named
-//! streams if they share one log, ignore the numbers for now.
+//! Each stream has numbers of its own: a producer counts its messages separately for each one. The default stream and named
+//! streams that have a log of their own work like this. For streams with partitions or priority levels, and for named ones
+//! that share a log, the broker only knows the numbers as long as it runs ([`super::recent`]). It also is like this with
+//! the ids that producers can give their messages instead (`msg_id`, #33), in every stream.
 
-use super::{AppendOutcome, Engine, EngineError};
-use crate::tenant::TenantId;
+use super::recent::Recent;
+use super::{AppendOutcome, DedupRequest, Engine, EngineError};
+use crate::tenant::{TenantId, MAX_TENANT_ID_LEN};
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::BodyChecksums;
-use ironbus_core::dedup::DedupConfig;
+use ironbus_core::dedup::{DedupConfig, DedupDecision, MAX_PRODUCER_ID_LEN};
 use ironbus_core::producer_mark::ProducerMark;
 use ironbus_core::producer_seq::{SeqConfig, SeqDecision};
+use ironbus_core::producer_table::limit_producers;
 use ironbus_core::txn::TxnState;
-use ironbus_core::types::RecordFlags;
+use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::{Append, Log};
-use ironbus_storage::producers::{limit_producers, Producers};
+use ironbus_storage::producers::Producers;
 use ironbus_storage::segment::StorageError;
 use ironbus_storage::streamset::StreamId;
 use ironbus_storage::txn::{HalfMessage, TxnStore};
@@ -35,6 +38,10 @@ const TXN_PREFIX: &[u8] = b"\x00ironbus-txn:";
 
 /// What the ids of the producers begin with that belong to another tenant than the stream.
 const IMPORTER_PREFIX: &[u8] = b"\x00ironbus-from:";
+
+/// How long the id of a producer can be here: that of another tenant's is the longest.
+pub(crate) const MAX_KNOWN_PRODUCER_ID_LEN: usize =
+    IMPORTER_PREFIX.len() + MAX_TENANT_ID_LEN + 1 + MAX_PRODUCER_ID_LEN;
 
 /// The producer `producer_id` of `tenant` in a stream that another tenant shares with it. It is somebody else than the
 /// producer with the same id there: neither must take the numbers of the other. The name of a tenant has no slash.
@@ -128,6 +135,41 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if producers.count() > before {
             self.add_producers(1);
         }
+        self.outcome_of(decision)
+    }
+
+    /// The same as [`Engine::recognise`] for a message whose stream does not keep in its log which messages it has: the broker
+    /// only knows what has come since its start, and of messages with an id only the last ones. This is for every stream.
+    pub(super) fn recognise_recent(
+        &mut self,
+        stream: &str,
+        message: &DedupRequest<'_>,
+    ) -> Option<AppendOutcome> {
+        let now = self.log.now_monotonic();
+        let decision = match self.recent.check(stream, message, now) {
+            Recent::Number(decision) => decision,
+            Recent::Id(DedupDecision::Duplicate { offset }) => SeqDecision::Duplicate { offset },
+            Recent::Id(DedupDecision::Fenced { current_epoch }) => {
+                SeqDecision::Fenced { current_epoch }
+            }
+            Recent::Id(DedupDecision::Fresh { out_of_window }) => {
+                // Some ids are too old. If such a message came again, it would be stored again.
+                let lapses = &mut self.counters.dedup_out_of_window;
+                *lapses = lapses.saturating_add(out_of_window.into());
+                SeqDecision::Fresh
+            }
+        };
+        self.outcome_of(decision)
+    }
+
+    /// Remembers that a message for which [`Engine::recognise_recent`] has said `None` is stored now.
+    pub(super) fn remember(&mut self, stream: &str, message: &DedupRequest<'_>, offset: Offset) {
+        let now = self.log.now_monotonic();
+        self.recent.record(stream, message, offset, now);
+    }
+
+    /// What the producer is told, or `None` if the message is new.
+    fn outcome_of(&mut self, decision: SeqDecision) -> Option<AppendOutcome> {
         match decision {
             SeqDecision::Fresh => None,
             SeqDecision::Duplicate { offset } => {
@@ -151,7 +193,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if self.producer_limits.known > limit {
             let named = self.streams.logs_mut().map(|(_, log)| log);
             let logs = std::iter::once(&mut self.log).chain(named);
-            self.producer_limits.known = limit_producers(logs, limit);
+            let producers = logs.filter_map(Log::producers_mut);
+            self.producer_limits.known = limit_producers(producers, limit);
         }
     }
 

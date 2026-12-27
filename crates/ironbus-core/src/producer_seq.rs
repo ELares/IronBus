@@ -63,6 +63,7 @@
 //! wall-clock-INDEPENDENT, the whole point) and persists the snapshot in the storage/server layer.
 
 use crate::producer_state::SavedProducer;
+use crate::producer_table::ProducerTable;
 use crate::types::Offset;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -228,14 +229,6 @@ impl ProducerSeqRegistry {
                 self.producers.remove(&pid);
             }
         }
-    }
-
-    /// Only knows the `count` producers from now on that have done something last, and gives back the memory of the others.
-    /// More can come later.
-    pub fn keep_newest(&mut self, count: usize) {
-        self.forget_oldest(count);
-        self.producers.shrink_to(self.producers.len() * 2);
-        self.lru.shrink_to(self.lru.len() * 2);
     }
 
     /// Records on the LRU heap that `producer_id` was touched at monotonic instant `now`, pushing a
@@ -404,6 +397,18 @@ impl ProducerSeqRegistry {
                 last: producer.last_seq.map(|seq| (seq, producer.last_offset)),
             })
             .collect()
+    }
+}
+
+impl ProducerTable for ProducerSeqRegistry {
+    fn producer_count(&self) -> usize {
+        self.producers.len()
+    }
+
+    fn keep_newest(&mut self, count: usize) {
+        self.forget_oldest(count);
+        self.producers.shrink_to(self.producers.len() * 2);
+        self.lru.shrink_to(self.lru.len() * 2);
     }
 }
 

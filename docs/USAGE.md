@@ -251,9 +251,10 @@ after the record is fsynced, so a printed offset means the message is durable.
 ### Effectively-once dedup (opt-in, #33)
 
 A producer can request effectively-once delivery by attaching a `msg_id` to a publish
-(via the client library's `produce_dedup`; the `pub` CLI sends no `msg_id`, so it never
+(via the client library's `produce_dedup`, or `publish_to_dedup` and `publish_subject_dedup`
+for a named stream; the `pub` CLI sends no `msg_id`, so it never
 dedups, and behavior is unchanged). When a `msg_id` is present the broker keeps a bounded
-per-producer window of `(msg_id -> offset)` and:
+window of `(msg_id -> offset)` for each producer of a stream and:
 
 - A `msg_id` it has NOT seen within the window is a fresh produce: it is appended and
   acked with the assigned offset (`duplicate = false`).
@@ -298,10 +299,10 @@ the broker was killed or the power was lost in between.
 
 This works on the default stream and on named streams (`publish_to_dedup` and
 `publish_subject_dedup` in the Rust client, `ProduceToDedup` and `ProduceSubjectDedup` in the Go
-client). A producer counts its messages separately for each stream. Streams with partitions or
-priority levels ignore the numbers so far, and so do all named streams with
-`--storage-mode shared-wal`: they store a message each time it comes. The other limits are in
-[CONTRACTS.md](CONTRACTS.md#pubbody-wire-body-of-pub).
+client). A producer counts its messages separately for each stream. In streams with partitions or
+priority levels, and in all named streams with `--storage-mode shared-wal`, the broker does not find
+the numbers again after a restart yet: a message that is sent again then is stored a second time.
+The other limits are in [CONTRACTS.md](CONTRACTS.md#pubbody-wire-body-of-pub).
 
 ## Consume
 

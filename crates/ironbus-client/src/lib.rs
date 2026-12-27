@@ -3494,11 +3494,11 @@ impl Client {
     }
 
     /// Does what [`Client::publish_to`] does, and also says whether the broker had the message already. For that, the
-    /// message must have a number of its producer (`seq` in `message.dedup`). The producer counts its messages separately
-    /// for each stream. See [`Client::produce_dedup`] for what the numbers are good for.
+    /// message must have an id or a number (`message.dedup`). The producer counts its messages separately
+    /// for each stream. See [`Client::produce_dedup`] for what ids and numbers are good for.
     ///
-    /// A named stream ignores a `msg_id` without a number. A stream with partitions or priority levels ignores
-    /// numbers, too, and so do all named streams of a broker in the shared-WAL mode. They store the message each time.
+    /// A stream with partitions or priority levels has no numbers in its logs yet, and neither has any named stream of a
+    /// broker in the shared-WAL mode. After a restart of the broker, they store a message again that comes again.
     ///
     /// # Errors
     /// As [`Client::publish_to`] and [`Client::produce_dedup`].
