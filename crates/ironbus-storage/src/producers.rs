@@ -170,6 +170,13 @@ impl Producers {
             .check(mark.producer_id, mark.epoch, mark.seq, now)
     }
 
+    /// The epoch of a producer, and where its last message is, if it has one with this epoch.
+    #[must_use]
+    pub fn last_message_of(&self, producer_id: &[u8]) -> Option<(u64, Offset)> {
+        let (epoch, last, offset) = self.registry.high_water(producer_id)?;
+        last.map(|_| (epoch, offset))
+    }
+
     /// Makes sure that a start looks for the number of the message that is stored next. This has something to do for the
     /// first message with a number, and if the files do not fit the log.
     ///

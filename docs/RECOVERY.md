@@ -1063,12 +1063,16 @@ The crash windows map onto the recovery model of sections 1 to 3:
 |---|---|---|
 | after `prepare`, before A | txn replays as Prepared (only the half record is durable) | a later commit is a FRESH resolve; still invisible |
 | during A | txn replays as Prepared; the message and its number are in the log together, or neither is | a later commit stores the message if it is not there, so it is there exactly once |
-| after A, before B | txn replays as Prepared (no op-marker), payload still buffered | a later commit finds the number of the message in the log, stores nothing, and writes the op-marker with the original offset, so the message is there exactly once |
+| after A, before B | txn replays as Prepared (no op-marker), payload still buffered | the start finds the number of the message in the log and writes the op-marker with the original offset. So the message is there exactly once, also if nobody commits the txn again, and a rollback is refused |
 | after B | txn replays as Committed | no replay work; a retried commit is a benign idempotent no-op returning the recorded offset |
 
 If B fails without a crash, because the disk is full for example, the commit returns the
 error, but the message is delivered. The next commit of the same transaction only writes
 the op-marker, and a rollback is refused.
+
+If a sync fails in A, nobody knows whether the message is on the disk. The stream takes no
+messages any more, and the broker refuses both a commit and a rollback until its next start,
+which finds out. The same is true for a stream that is not available because it is damaged.
 
 This is the recovery half of the I2 ack-implies-durable contract (section 1.3 /
 [DURABILITY.md](DURABILITY.md)), specialized to the 2PC commit point.
@@ -1091,17 +1095,18 @@ shared one with `--storage-mode shared-wal`, do not have them yet. The broker kn
 as it runs. So a message is stored once in
 NORMAL operation, but the commit of a txn that a crash interrupted between A and B can
 DUPLICATE the message at a new offset (never loss, never a double-append in normal
-operation). Numbers in all logs will close this.
+operation). And if nobody commits this txn again, it is recorded as rolled back later, although
+consumers can have its message. Numbers in all logs will close this.
 
 **(c) The number can be forgotten.** The broker knows the numbers of at most 4,096
 producers for each stream (`--dedup-max-producers`), and of 4 times as many in all open
 streams together. The transactions that were interrupted between A and B are among
-these, but not those that are resolved. If 4,096 other producers publish after the crash and before
-the commit is sent again, the message is stored a second time (safe: never loss, never a
-flipped outcome). A commit that is sent again soon after the restart is unaffected.
+these, but not those that are resolved. After a crash, the next start writes the op-marker, so
+nobody can push the number out before. But if B has failed without a crash, and 4,096 other
+producers publish before the broker ends without having written the op-marker, a later commit
+stores the message a second time.
 
-All three caveats are SAFE failure modes (at-least-once or a refused conflict, never a
-silent loss and never a flipped commit/rollback outcome). The crash windows of section
+With (b) and (c), a message can come twice, but none gets lost. The crash windows of section
 9.1 are exercised by `crates/ironbus-server/src/engine/tests/numbered.rs`.
 
 ### 9.3 Transaction-id choice across reconnects (auto-minted vs caller-supplied)
