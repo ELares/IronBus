@@ -931,8 +931,10 @@ is next. The first message of a producer, and of a higher `epoch`, can have any 
   the log ([Producer mark](#producer-mark-on-disk-behind-the-headers-conditional)). A producer that has got no answer
   sends the same messages with the same numbers again, in the same order, and then each of them is in the log once.
 - Each stream has numbers of its own. A producer that publishes to several streams counts separately for each of them.
-- The broker knows at most 4,096 producers for each stream. If there are more, it forgets the one that has been silent
-  for the longest time, and takes any number from it.
+- The broker knows at most 4,096 producers for each stream (`--dedup-max-producers`). If there are more, it forgets the
+  one that has been silent for the longest time, and takes any number from it. All open streams together have at most 4
+  times as many. If this limit is reached, the stream with the most producers forgets some. So many new producers in one
+  stream do not make the others forget theirs.
 - If the log has lost the last messages of a producer (after a power loss with a relaxed durability level, or if they
   were damaged and given up), the broker expects their numbers again. A producer that does not have these messages
   any more goes on with a higher epoch.

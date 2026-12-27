@@ -209,11 +209,12 @@ impl ProducerSeqRegistry {
         if self.producers.contains_key(producer_id) {
             return;
         }
-        let cap = self.config.max_producers;
-        if self.producers.len() < cap {
-            return;
-        }
-        while self.producers.len() >= cap {
+        self.forget_oldest(self.config.max_producers - 1);
+    }
+
+    /// Forgets those producers that have been silent for the longest time, until only `count` are left.
+    fn forget_oldest(&mut self, count: usize) {
+        while self.producers.len() > count {
             let Some(Reverse((touch, pid))) = self.lru.pop() else {
                 // Unreachable while `producers` is non-empty (every live producer pushed an entry
                 // for its current `last_touch`); purely defensive (no panic, no scan fallback).
@@ -227,6 +228,14 @@ impl ProducerSeqRegistry {
                 self.producers.remove(&pid);
             }
         }
+    }
+
+    /// Only knows the `count` producers from now on that have done something last, and gives back the memory of the others.
+    /// More can come later.
+    pub fn keep_newest(&mut self, count: usize) {
+        self.forget_oldest(count);
+        self.producers.shrink_to(self.producers.len() * 2);
+        self.lru.shrink_to(self.lru.len() * 2);
     }
 
     /// Records on the LRU heap that `producer_id` was touched at monotonic instant `now`, pushing a
@@ -569,6 +578,12 @@ mod tests {
         ProducerSeqRegistry::new(SeqConfig::default())
     }
 
+    fn duplicate_at(offset: u64) -> SeqDecision {
+        SeqDecision::Duplicate {
+            offset: Offset::new(offset),
+        }
+    }
+
     #[test]
     fn the_first_sequence_is_fresh_then_a_retry_is_a_duplicate() {
         let mut r = reg();
@@ -676,6 +691,30 @@ mod tests {
             assert!(r.producer_count() <= max, "exceeded cap");
         }
         assert_eq!(r.producer_count(), max);
+    }
+
+    /// Those stay that have done something last, whenever they came.
+    #[test]
+    fn the_newest_producers_can_be_kept() {
+        let mut r = reg();
+        for i in 0..100 {
+            r.record(&[i], 0, 0, Offset::new(i.into()), i.into());
+        }
+        r.check(&[3], 0, 1, 100);
+        r.record(&[7], 0, 1, Offset::new(100), 101);
+        r.keep_newest(4);
+        let left: Vec<_> = r.saved().into_iter().map(|p| p.producer_id).collect();
+        assert_eq!(left, [[98], [99], [3], [7]]);
+        assert!(r.producers.capacity() < 20 && r.lru.capacity() < 20);
+
+        r.keep_newest(5);
+        assert_eq!(r.producer_count(), 4);
+        // There is room for others again.
+        r.record(&[200], 0, 0, Offset::new(101), 102);
+        assert_eq!(r.producer_count(), 5);
+        assert_eq!(r.check(&[3], 0, 0, 103), duplicate_at(3));
+        r.keep_newest(0);
+        assert_eq!(r.producer_count(), 0);
     }
 
     #[test]

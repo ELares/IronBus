@@ -11,16 +11,18 @@
 //! stream and for named streams that have a log of their own. Streams with partitions or priority levels, and all named
 //! streams if they share one log, ignore the numbers for now.
 
-use super::{AppendOutcome, Counters, Engine, EngineError};
+use super::{AppendOutcome, Engine, EngineError};
 use crate::tenant::TenantId;
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::BodyChecksums;
+use ironbus_core::dedup::DedupConfig;
 use ironbus_core::producer_mark::ProducerMark;
 use ironbus_core::producer_seq::{SeqConfig, SeqDecision};
 use ironbus_core::txn::TxnState;
 use ironbus_core::types::RecordFlags;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::{Append, Log};
+use ironbus_storage::producers::{limit_producers, Producers};
 use ironbus_storage::segment::StorageError;
 use ironbus_storage::streamset::StreamId;
 use ironbus_storage::txn::{HalfMessage, TxnStore};
@@ -65,38 +67,96 @@ pub(super) fn is_active(producer_id: &[u8], is_prepared: impl Fn(&[u8]) -> bool)
         .map_or(true, is_prepared)
 }
 
-/// What the producer of a message with this mark is told if `log` has the message already, or if it must not have it:
-///
-/// - [`AppendOutcome::Duplicate`]: the producer has sent it again. The offset is that of its last message.
-/// - [`AppendOutcome::OutOfOrder`]: messages before it are missing. If it was stored, these could not come any more.
-/// - [`AppendOutcome::Fenced`]: somebody else has gone on with a higher epoch under the same id.
-///
-/// `None` means that it has to be stored.
-fn recognise<F: Filesystem, C: Clock>(
-    log: &mut Log<F, C>,
-    mark: &ProducerMark<'_>,
-    counters: &mut Counters,
-) -> Option<AppendOutcome> {
-    debug_assert!(
-        log.producers().is_some(),
-        "the log does not know its producers"
-    );
-    match log.producers_mut()?.check(mark) {
-        SeqDecision::Fresh => None,
-        SeqDecision::Duplicate { offset } => {
-            counters.dedup_hits = counters.dedup_hits.saturating_add(1);
-            Some(AppendOutcome::Duplicate(offset))
+/// How many producers with numbers the broker remembers. If there are more, it forgets those that have been silent for the
+/// longest time, and may store it twice if one of them repeats its last message.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProducerLimits {
+    in_one_stream: usize,
+    /// At least as many as all streams together know. It is only counted again once it is above the limit.
+    known: usize,
+}
+
+impl ProducerLimits {
+    /// In this many streams at the same time, the broker can know as many producers as it can in one.
+    pub(crate) const FULL_STREAMS: u64 = 4;
+
+    /// The operator only sets one limit for both kinds of deduplication.
+    pub(super) fn new(config: &DedupConfig) -> ProducerLimits {
+        let mut limits = ProducerLimits {
+            in_one_stream: config.max_producers.max(1),
+            known: 0,
+        };
+        // The start does not count them, but it does not take over more than this.
+        limits.known = limits.all_streams();
+        limits
+    }
+
+    pub(super) fn one_stream(&self) -> SeqConfig {
+        SeqConfig {
+            max_producers: self.in_one_stream,
         }
-        SeqDecision::OutOfOrder { expected } => {
-            counters.producer_out_of_order = counters.producer_out_of_order.saturating_add(1);
-            Some(AppendOutcome::OutOfOrder { expected })
-        }
-        SeqDecision::Fenced { current_epoch } => Some(AppendOutcome::Fenced { current_epoch }),
+    }
+
+    pub(super) fn all_streams(&self) -> usize {
+        let streams = usize::try_from(ProducerLimits::FULL_STREAMS).unwrap_or(usize::MAX);
+        self.in_one_stream.saturating_mul(streams)
     }
 }
 
 impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
-    /// Appends a message that has a number from its producer to the default stream, unless [`recognise`] says something else.
+    /// What the producer of a message with this mark is told if the stream has the message already, or if it must not have it:
+    ///
+    /// - [`AppendOutcome::Duplicate`]: the producer has sent it again. The offset is that of its last message.
+    /// - [`AppendOutcome::OutOfOrder`]: messages before it are missing. If it was stored, these could not come any more.
+    /// - [`AppendOutcome::Fenced`]: somebody else has gone on with a higher epoch under the same id.
+    ///
+    /// `None` means that it has to be stored. The stream is the default one, or an open one with a log of its own.
+    fn recognise(
+        &mut self,
+        named: Option<&StreamId>,
+        mark: &ProducerMark<'_>,
+    ) -> Option<AppendOutcome> {
+        let log = match named {
+            Some(id) => self.streams.get_mut(id),
+            None => Some(&mut self.log),
+        };
+        let producers = log.and_then(Log::producers_mut);
+        debug_assert!(producers.is_some(), "the log does not know its producers");
+        let producers = producers?;
+        let before = producers.count();
+        let decision = producers.check(mark);
+        if producers.count() > before {
+            self.add_producers(1);
+        }
+        match decision {
+            SeqDecision::Fresh => None,
+            SeqDecision::Duplicate { offset } => {
+                self.counters.dedup_hits = self.counters.dedup_hits.saturating_add(1);
+                Some(AppendOutcome::Duplicate(offset))
+            }
+            SeqDecision::OutOfOrder { expected } => {
+                let gaps = &mut self.counters.producer_out_of_order;
+                *gaps = gaps.saturating_add(1);
+                Some(AppendOutcome::OutOfOrder { expected })
+            }
+            SeqDecision::Fenced { current_epoch } => Some(AppendOutcome::Fenced { current_epoch }),
+        }
+    }
+
+    /// Makes sure that all streams together do not know too many producers ([`limit_producers`]). One of them has `count`
+    /// new ones.
+    pub(super) fn add_producers(&mut self, count: usize) {
+        let limit = self.producer_limits.all_streams();
+        self.producer_limits.known = self.producer_limits.known.saturating_add(count);
+        if self.producer_limits.known > limit {
+            let named = self.streams.logs_mut().map(|(_, log)| log);
+            let logs = std::iter::once(&mut self.log).chain(named);
+            self.producer_limits.known = limit_producers(logs, limit);
+        }
+    }
+
+    /// Appends a message that has a number from its producer to the default stream, unless [`Engine::recognise`] says something
+    /// else.
     ///
     /// # Errors
     /// As [`Engine::append_no_sync`].
@@ -107,7 +167,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         subject: &[u8],
         mark: &ProducerMark<'_>,
     ) -> Result<AppendOutcome, EngineError> {
-        if let Some(outcome) = recognise(&mut self.log, mark, &mut self.counters) {
+        if let Some(outcome) = self.recognise(None, mark) {
             // It can come again before the sync, but its answer waits for the same sync.
             return Ok(outcome);
         }
@@ -116,7 +176,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// What the producer of a message with this mark is told if the named stream `id` has it already, or if it must not have
-    /// it ([`recognise`]). The stream has a log of its own.
+    /// it ([`Engine::recognise`]). The stream has a log of its own.
     ///
     /// # Errors
     /// [`EngineError::StreamUnavailable`] or a storage error if the stream cannot be opened, and
@@ -133,13 +193,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.ensure_named_stream_open(id)?;
         let log = self
             .streams
-            .get_mut(id)
+            .get(id)
             .ok_or(EngineError::MissingRecord { offset: 0 })?;
         if !log.is_writable() {
             // A sync has failed. So nobody can say whether the message that it already has survives a power loss.
             return Err(EngineError::Storage(StorageError::WriterFrozen));
         }
-        Ok(recognise(log, mark, &mut self.counters))
+        Ok(self.recognise(Some(id), mark))
     }
 
     /// Lets the log of the open named stream `id` keep track of its producers.
@@ -152,9 +212,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             transactions.and_then(|table| table.state(txn_id)) == Some(TxnState::Prepared)
         };
         if let Some(log) = self.streams.get_mut(id) {
-            log.track_producers(SeqConfig::default(), |producer_id| {
+            log.track_producers(self.producer_limits.one_stream(), |producer_id| {
                 is_active(producer_id, is_prepared)
             })?;
+            let count = log.producers().map_or(0, Producers::count);
+            self.add_producers(count);
         }
         Ok(())
     }

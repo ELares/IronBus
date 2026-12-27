@@ -1093,7 +1093,8 @@ DUPLICATE the message at a new offset (never loss, never a double-append in norm
 operation). Numbers on all streams will close this.
 
 **(c) The number can be forgotten.** The broker knows the numbers of at most 4,096
-producers for each stream. The transactions that were interrupted between A and B are among
+producers for each stream (`--dedup-max-producers`), and of 4 times as many in all open
+streams together. The transactions that were interrupted between A and B are among
 these, but not those that are resolved. If 4,096 other producers publish after the crash and before
 the commit is sent again, the message is stored a second time (safe: never loss, never a
 flipped outcome). A commit that is sent again soon after the restart is unaffected.

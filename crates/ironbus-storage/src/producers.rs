@@ -198,6 +198,11 @@ impl Producers {
         self.registry.forget(producer_id);
     }
 
+    /// Only knows the `count` producers from now on that have done something last.
+    fn keep_newest(&mut self, count: usize) {
+        self.registry.keep_newest(count);
+    }
+
     /// Does the housekeeping of the log ([`Log::housekeep`]), and saves the numbers if that is due.
     ///
     /// No message goes before the broker has at least tried to save its number. But if that fails, the log does not get
@@ -407,6 +412,29 @@ impl Producers {
     }
 }
 
+/// Makes sure that several logs together do not know more than `limit` producers. Returns how many they know after that.
+///
+/// It is always the log with the most producers that forgets those which have been silent for the longest time. So whoever
+/// comes to a log with many new ones cannot make the other logs forget theirs. Each log can keep one.
+pub fn limit_producers<'a, F: Filesystem + 'a, C: Clock + 'a>(
+    logs: impl Iterator<Item = &'a mut Log<F, C>>,
+    limit: usize,
+) -> usize {
+    let mut logs: Vec<&mut Producers> = logs.filter_map(Log::producers_mut).collect();
+    let mut known: usize = logs.iter().map(|producers| producers.count()).sum();
+    while known > limit {
+        let largest = logs.iter_mut().max_by_key(|producers| producers.count());
+        let Some(largest) = largest.filter(|producers| producers.count() > 1) else {
+            break;
+        };
+        let count = largest.count();
+        // Some more go at once, because the next new one is likely to come soon.
+        largest.keep_newest(count - count.div_ceil(8));
+        known -= count - largest.count();
+    }
+    known
+}
+
 /// The file for this save.
 fn file_of(number: u64) -> &'static str {
     FILES[usize::from(number % 2 == 1)]
@@ -548,7 +576,7 @@ mod tests {
     use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
     use crate::limited::LimitedFs;
-    use crate::log::{Append, LogConfig};
+    use crate::log::{track_producers, Append, LogConfig};
     use crate::naming::segment_file_name;
     use crate::sim::SplitMix64;
     use ironbus_core::clock::ManualClock;
@@ -1039,6 +1067,55 @@ mod tests {
         }
     }
 
+    /// Several logs are read at the same time, and forget producers at the same time if there are too many.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_start_with_many_logs_does_not_take_over_too_many_producers() {
+        let mut logs: Vec<_> = (0..60_u8)
+            .map(|log| {
+                let mut broker = Broker::start(InMemoryFs::new());
+                // Every sixth has only a few.
+                for id in 0..if log % 6 == 0 { 3 } else { 40 } {
+                    broker.publish(&format!("{id}"), 1, 0).unwrap();
+                }
+                broker.log.sync().unwrap();
+                broker.restart().log
+            })
+            .collect();
+        for limit in [usize::MAX, 1_000, 200, 60, 10] {
+            let results = track_producers(
+                logs.iter_mut().collect(),
+                SeqConfig { max_producers: 30 },
+                limit,
+                |_| true,
+            );
+            assert!(results.iter().all(Result::is_ok));
+            let counts: Vec<_> = logs
+                .iter()
+                .map(|log| log.producers().unwrap().count())
+                .collect();
+            let count: usize = counts.iter().sum();
+            assert!(count <= limit.max(60), "{limit}: {count}");
+            assert!(
+                count >= limit.min(10 * 3 + 50 * 30) * 3 / 4,
+                "{limit}: {count}"
+            );
+            let few = if limit < 200 { 1 } else { 3 };
+            for (log, (count, producers)) in counts.iter().zip(&logs).enumerate() {
+                let expected = if log % 6 == 0 { few..=3 } else { few..=30 };
+                assert!(expected.contains(count), "{limit}: {counts:?}");
+                // The last one is always known.
+                let last = if log % 6 == 0 { "2" } else { "39" };
+                let last = producers
+                    .producers()
+                    .unwrap()
+                    .registry
+                    .high_water(last.as_bytes());
+                assert!(last.is_some(), "{limit}, {log}");
+            }
+        }
+    }
+
     /// What a broker does after a start that needs the last save.
     #[derive(Clone, Copy, Debug)]
     enum Next {
@@ -1091,35 +1168,48 @@ mod tests {
         damaged
     }
 
+    /// A broker that is killed when it has written its first or its third save, but the disk does not have it yet.
+    fn kill_after_a_save(is_first: bool) -> (InMemoryFs, Published) {
+        let (disk, control) = FaultFs::new(InMemoryFs::new());
+        let mut broker = Broker::start(disk);
+        if is_first {
+            // The file is new. It is written, but the sync fails, so the message is refused.
+            control.fail_change_on(3);
+            broker.publish("a", 1, 0).unwrap_err();
+        } else {
+            broker.publish("a", 1, 0).unwrap();
+            for _ in 0..2 {
+                broker.fill_segment(b"");
+                broker.publish_plain(b"", b"").unwrap();
+            }
+            broker.log.sync().unwrap();
+            control.fail_change_on(2);
+            broker.log.save_producers().unwrap_err();
+            broker.publish("b", 1, 0).unwrap();
+            broker.log.sync().unwrap();
+        }
+        assert!(!control.is_failure_pending());
+        (broker.log.into_filesystem().into_inner(), broker.published)
+    }
+
     /// A broker was killed when it had written a save that the disk did not have yet. So the next one makes sure that the disk
-    /// has it, before it deletes messages or writes another save. If that does not work, it replaces this save, and not the
-    /// one before it.
+    /// has it, before it deletes messages, writes another save, or stores a message with a number. If that does not work, it
+    /// replaces this save, and not the one before it.
     #[test]
     fn a_save_that_a_start_has_found_does_not_vanish() {
-        for next in [Next::Reap, Next::Drop, Next::Save, Next::Publish] {
+        for (next, is_first) in [Next::Reap, Next::Drop, Next::Save, Next::Publish]
+            .into_iter()
+            .flat_map(|next| [(next, false), (next, true)])
+        {
             for (sync_fails, stop) in (0..12).flat_map(|stop| [(false, stop), (true, stop)]) {
-                let (disk, control) = FaultFs::new(InMemoryFs::new());
-                let mut broker = Broker::start(disk);
-                broker.publish("a", 1, 0).unwrap();
-                for _ in 0..2 {
-                    broker.fill_segment(b"");
-                    broker.publish_plain(b"", b"").unwrap();
-                }
-                broker.log.sync().unwrap();
-                // It writes the save, but the sync fails.
-                control.fail_change_on(2);
-                broker.log.save_producers().unwrap_err();
-                broker.publish("b", 1, 0).unwrap();
-                broker.log.sync().unwrap();
-                let disk = broker.log.into_filesystem().into_inner();
-
+                let (disk, published) = kill_after_a_save(is_first);
                 let (disk, control) = FaultFs::new(disk);
                 let config = LogConfig {
                     max_total_bytes: 500,
                     ..config()
                 };
-                let mut broker = Broker::start_with(disk, config, broker.published);
-                assert_eq!(broker.producers().saves, 3);
+                let mut broker = Broker::start_with(disk, config, published);
+                assert_eq!(broker.producers().saves, if is_first { 1 } else { 3 });
                 if sync_fails {
                     control.fail_change_on(1);
                 }
@@ -1131,7 +1221,10 @@ mod tests {
                 let broker = Broker::start_with(disk, config, broker.published);
                 let (mut numbers, expected) = (broker.numbers(), broker.expected());
                 numbers.retain(|_, (_, last)| last.is_some());
-                assert_eq!(numbers, expected, "{next:?}, {sync_fails}, {stop}");
+                assert_eq!(
+                    numbers, expected,
+                    "{next:?}, {is_first}, {sync_fails}, {stop}"
+                );
             }
         }
     }

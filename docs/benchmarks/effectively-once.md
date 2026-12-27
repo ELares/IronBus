@@ -85,7 +85,7 @@ Duplicate counts are `duplicates appended / retries sent`. **0 = effectively-onc
   exactly-once-append **across restarts, crashes and arbitrarily long gaps**: the bound is
   sequence state, never wall-clock. Its real limits: (a) it is for the default stream and for named
   streams so far; streams with partitions or priority levels, and named streams in a shared WAL,
-  ignore the numbers; (b) the registry tracks at most 4096 producers for each stream
+  ignore the numbers; (b) the registry tracks at most 4096 producers for each stream, and 16,384 for all
   (attacker-chosen ids are LRU-evicted; an evicted producer degrades to at-least-once); (c) a
   retry of an *older* seq is answered with the offset of the *last* message of the producer,
   honoring "already durable, do not re-append" rather than per-seq offset recall; (d) a sequence

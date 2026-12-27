@@ -19,7 +19,7 @@ use crate::io::{cut_off, is_no_space, RandomAccessFile};
 use crate::loss::{LossEvent, LossReport, ReasonCode};
 use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
 use crate::open_segments::Permit;
-use crate::producers::Producers;
+use crate::producers::{limit_producers, Producers};
 use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
     add_anchor, len_between, window_end, write_footer, Limits, OwnedRecord, Position, RawByteRun,
@@ -1370,15 +1370,31 @@ pub(crate) fn remove_new_log<F: Filesystem>(parent: &F, dir: &str) -> std::io::R
 
 /// Lets several logs keep track of their producers ([`Log::track_producers`]), some of them at the same time. The results
 /// come in the order of `logs`.
+///
+/// Together, they know at most `limit` producers after that ([`limit_producers`]). While this works, it can be as many more
+/// as the logs have that are read at the same time.
 pub fn track_producers<F: Filesystem, C: Clock>(
     logs: Vec<&mut Log<F, C>>,
     config: SeqConfig,
+    limit: usize,
     is_active: impl Fn(&[u8]) -> bool + Send + Sync,
 ) -> Vec<Result<(), StorageError>> {
     let logs: Vec<_> = logs.into_iter().map(Mutex::new).collect();
+    let known = Mutex::new(0);
     par_recover_open(&logs, RECOVERY_OPEN_MAX_WORKERS, |log| {
-        let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
-        log.track_producers(config, &is_active)
+        let new = {
+            let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+            log.track_producers(config, &is_active)?;
+            log.producers().map_or(0, Producers::count)
+        };
+        // Only one thread at a time looks at all logs. So a log that is locked is still being read.
+        let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+        *known += new;
+        if *known > limit {
+            let mut logs: Vec<_> = logs.iter().filter_map(|log| log.try_lock().ok()).collect();
+            *known = limit_producers(logs.iter_mut().map(|log| &mut ***log), limit);
+        }
+        Ok(())
     })
 }
 

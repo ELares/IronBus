@@ -38,7 +38,6 @@ use ironbus_core::keyshared::{KeyOrdering, KeyRouter, MemberId, RouteDecision};
 use ironbus_core::lease::{LeaseConfig, LeaseTable, LeaseToken};
 use ironbus_core::partition::{PartitionCount, PartitionIndex};
 use ironbus_core::producer_mark::ProducerMark;
-use ironbus_core::producer_seq::SeqConfig;
 use ironbus_core::subject::{Subject, SubjectError, SubjectPattern};
 use ironbus_core::sublist::{Sublist, SublistBuilder, SublistError, SublistSnapshot};
 use ironbus_core::ttl::{Deadline, Ttl};
@@ -84,7 +83,7 @@ mod waiting;
 pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
 use logs::LogId;
-pub(crate) use numbered::{is_reserved_producer, producer_of_importer};
+pub(crate) use numbered::{is_reserved_producer, producer_of_importer, ProducerLimits};
 pub(crate) use waiting::Waiter;
 use waiting::Waiting;
 
@@ -4747,6 +4746,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// serially) and pure (the monotonic clock comes through the seam). Lost on restart by default
     /// (session-scoped); see [`ironbus_core::dedup`].
     dedup: ironbus_core::dedup::DedupRegistry,
+    /// How many producers that number their messages the broker knows.
+    producer_limits: ProducerLimits,
     /// The durable subject->stream BINDING TABLE checkpoint (#1106): a CRC'd dual-slot
     /// `bindings.ckpt` at the data-dir ROOT (broker-global routing state, so the SAME artifact in
     /// both storage modes) holding the FULL `(pattern -> stream)` registry. UNLIKE the cadence-driven
@@ -5379,14 +5380,18 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let is_active = |producer_id: &[u8]| {
             numbered::is_active(producer_id, |txn_id| prepared.contains(txn_id))
         };
-        log.track_producers(SeqConfig::default(), is_active)?;
         let named: (Vec<StreamId>, Vec<_>) = streams
             .logs_mut()
             .map(|(id, log)| (id.clone(), log))
             .unzip();
-        let tracked = track_producers(named.1, SeqConfig::default(), is_active);
+        let limits = ProducerLimits::new(&config.dedup);
+        let logs = std::iter::once(&mut log).chain(named.1).collect();
+        let mut tracked =
+            track_producers(logs, limits.one_stream(), limits.all_streams(), is_active)
+                .into_iter()
+                .map(|tracked| tracked.map_err(EngineError::from));
+        tracked.next().unwrap_or(Ok(()))?;
         for (id, tracked) in named.0.iter().zip(tracked) {
-            let tracked = tracked.map_err(EngineError::from);
             if without_damaged(id, tracked, &mut unavailable)?.is_none() {
                 streams.close(id);
                 named_streams.remove(id);
@@ -5591,6 +5596,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // The opt-in dedup registry (#33), sized by the configured window. Empty until a
             // producer opts in by sending a `msg_id`, so it costs nothing for a no-dedup workload.
             dedup: ironbus_core::dedup::DedupRegistry::new(config.dedup),
+            producer_limits: limits,
             // The durable binding-table checkpoint handle (#1106), opened above iff `bindings.ckpt`
             // already exists; else `None` until the first bind lazily creates it.
             bindings_checkpoint,
@@ -6704,6 +6710,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let id = StreamId::named(stream)?;
         self.check_available(stream)?;
         let mark = mark.filter(|_| self.has_own_log(&id));
+        let is_first = mark.is_some() && !self.known_named_streams.contains(&id);
         let marked_headers;
         let marked;
         let message = match mark {
@@ -6732,6 +6739,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else {
             (None, self.produce_in_single_stream(&id, message, subject)?)
         };
+        if is_first {
+            // Nobody has looked for the producer, because the stream was not there yet.
+            self.add_producers(1);
+        }
         self.wake_all(&LogId { stream: id, part });
         Ok(AppendOutcome::Appended(offset))
     }
