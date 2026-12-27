@@ -2,7 +2,7 @@
 //! Tests for messages with numbers and for the messages of transactions. None of them is stored twice.
 
 use super::*;
-use ironbus_core::txn::{BackCheckConfig, TxnConfig};
+use ironbus_core::txn::{BackCheckConfig, TxnConfig, TxnError, TxnOutcome};
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::sim::SplitMix64;
 
@@ -112,15 +112,15 @@ fn a_commit_that_a_crash_interrupts_stores_no_second_message() {
                 if !is_first {
                     expected.insert(0, b"other".to_vec());
                 }
-                if stored(&e, stream).len() == expected.len() {
+                let is_stored = stored(&e, stream).len() == expected.len();
+                if is_stored {
                     was_stored += u32::from(confirmed.is_none());
                 } else {
                     was_not += 1;
                     assert_eq!(confirmed, None, "{what}");
                 }
-                if confirmed.is_some() {
-                    assert_eq!(e.txn_prepared_count(), 0, "{what}");
-                }
+                // The start has finished the commit, if there was something to finish.
+                assert_eq!(e.txn_prepared_count(), usize::from(!is_stored), "{what}");
                 let offset = e.txn_commit(b"id").unwrap();
                 assert_eq!(offset.get(), expected.len() as u64 - 1, "{what}");
                 assert_eq!(stored(&e, stream), expected, "{what}");
@@ -181,7 +181,121 @@ fn the_next_commit_finishes_one_that_failed() {
     }
 }
 
-/// The same is true if the stream was closed after the failure, because too many were open.
+/// If nobody commits a transaction again after a crash, it does not stay open, and it cannot be rolled back, because consumers
+/// can have its message already.
+#[test]
+fn a_start_finishes_the_commits_that_a_crash_has_interrupted() {
+    let config = config(10, 5);
+    for stream in STREAMS {
+        let committed = EngineError::Txn(TxnError::AlreadyResolved {
+            outcome: TxnOutcome::Committed,
+        });
+        let mut was_interrupted = false;
+        for free in (0..2_000).step_by(20) {
+            let (disk, open) = limited_disk(Fs::new(), config.clone());
+            disk.set_reservation(Nothing);
+            let mut e = open();
+            for id in [&b"first"[..], b"id", b"open"] {
+                prepare(&mut e, id, stream, id);
+            }
+            e.txn_commit(b"first").unwrap();
+            disk.set_free(free);
+            if e.txn_commit(b"id").is_ok() {
+                break;
+            }
+            drop(e);
+
+            // There can be too little space at the start as well. Then the next one does it.
+            for free in [free, PLENTY, PLENTY] {
+                disk.set_free(free);
+                let mut e = open();
+                let messages = stored(&e, stream);
+                if messages.len() == 1 {
+                    // The commit had not come far enough.
+                    assert_eq!(e.txn_prepared_count(), 2);
+                    continue;
+                }
+                was_interrupted = true;
+                assert_eq!(messages, [&b"first"[..], b"id"]);
+                assert_eq!(e.txn_prepared_count(), 1, "{stream:?}: {free}");
+                assert_eq!(
+                    e.txn_rollback(b"id").unwrap_err().to_string(),
+                    committed.to_string()
+                );
+                if free == PLENTY {
+                    assert_eq!(e.txn_commit(b"id").unwrap(), Offset::new(1));
+                    assert_eq!(stored(&e, stream), messages);
+                }
+            }
+            // Nothing has happened to the others.
+            let mut e = open();
+            e.txn_rollback(b"open").unwrap();
+            assert!(e.txn_rollback(b"first").is_err());
+        }
+        assert!(was_interrupted, "{stream:?}");
+    }
+}
+
+/// While the broker cannot say whether the message is stored, it does not say that the transaction is rolled back.
+#[test]
+fn a_rollback_needs_to_know_whether_the_message_is_stored() {
+    let config = config(10, 5);
+    for stream in STREAMS {
+        for is_stored in [false, true] {
+            let disk = Fs::new();
+            let (fs, control) = FaultFs::new(disk.clone());
+            let mut e = start(&fs, &config);
+            let transactions = [(&b"first"[..], stream), (b"id", stream), (b"other", "o")];
+            for (id, stream) in transactions {
+                prepare(&mut e, id, stream, id);
+            }
+            e.txn_commit(b"first").unwrap();
+            control.set_fail_sync(true);
+            assert!(e.txn_commit(b"id").is_err());
+            control.set_fail_sync(false);
+            assert_eq!(log(&e, stream).next_offset(), Offset::new(2));
+            for _ in 0..2 {
+                let is_refused = e.txn_rollback(b"id").is_err_and(|e| e.is_fatal());
+                assert!(is_refused, "{stream:?}");
+            }
+            e.txn_rollback(b"other").unwrap();
+            drop(e);
+
+            // The next start can say it.
+            if !is_stored {
+                disk.simulate_power_loss();
+            }
+            let mut e = start(&disk, &config);
+            assert_eq!(stored(&e, stream).len(), 1 + usize::from(is_stored));
+            assert_eq!(e.txn_prepared_count(), usize::from(!is_stored));
+            assert_eq!(e.txn_rollback(b"id").is_ok(), !is_stored);
+        }
+    }
+}
+
+/// The message can also be in a stream that is damaged now.
+#[test]
+fn a_transaction_of_a_damaged_stream_stays_open() {
+    let disk = Fs::new();
+    let mut e = start(&disk, &config(10, 5));
+    e.produce_in_stream("s", &append_at(b"before")).unwrap();
+    prepare(&mut e, b"id", "s", b"message");
+    let id = StreamId::named("s").unwrap();
+    let dir = e.named_stream_dir(&id).unwrap().unwrap();
+    drop(e);
+    let segment = dir.open(&segment_file_name(0)).unwrap();
+    segment.write_all_at(&[b'?'; 80], 0).unwrap();
+
+    let mut e = start(&disk, &config(10, 5));
+    for _ in 0..2 {
+        let is_unavailable = |e| matches!(e, EngineError::StreamUnavailable { .. });
+        assert!(e.txn_rollback(b"id").is_err_and(is_unavailable));
+        assert!(e.txn_commit(b"id").is_err_and(is_unavailable));
+        assert_eq!(e.txn_prepared_count(), 1);
+    }
+}
+
+/// The next commit also finishes one that failed if the stream was closed in between, because too many were open.
 #[test]
 fn a_closed_stream_still_has_the_message_of_a_transaction() {
     let config = EngineConfig {

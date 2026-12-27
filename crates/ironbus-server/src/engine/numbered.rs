@@ -229,20 +229,47 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         id: &StreamId,
         mark: &ProducerMark<'_>,
     ) -> Result<Option<AppendOutcome>, EngineError> {
-        if !self.known_named_streams.contains(id) {
-            // Nobody has published to it yet.
+        if self.log_with_numbers(id)?.is_none() {
+            return Ok(None);
+        }
+        Ok(self.recognise(Some(id), mark))
+    }
+
+    /// The log of the named stream `id`, which says which messages of a producer it has. `None`: nobody has published to the
+    /// stream yet, or it has no log of its own.
+    ///
+    /// # Errors
+    /// As [`Engine::recognise_in_stream`].
+    fn log_with_numbers(&mut self, id: &StreamId) -> Result<Option<&Log<F, C>>, EngineError> {
+        if !self.has_own_log(id) || !self.known_named_streams.contains(id) {
             return Ok(None);
         }
         self.ensure_named_stream_open(id)?;
-        let log = self
-            .streams
-            .get(id)
-            .ok_or(EngineError::MissingRecord { offset: 0 })?;
-        if !log.is_writable() {
-            // A sync has failed. So nobody can say whether the message that it already has survives a power loss.
-            return Err(EngineError::Storage(StorageError::WriterFrozen));
-        }
-        Ok(self.recognise(Some(id), mark))
+        let log = self.streams.get(id);
+        let log = log.ok_or(EngineError::MissingRecord { offset: 0 })?;
+        without_failed_sync(log).map(Some)
+    }
+
+    /// Where the message of a transaction is that is still prepared, if its stream has it already. A stream without a log of
+    /// its own does not say this.
+    ///
+    /// # Errors
+    /// If nobody can say it now, as [`Engine::recognise_in_stream`].
+    pub(super) fn where_stored(&mut self, txn_id: &[u8]) -> Result<Option<Offset>, EngineError> {
+        let store = self.txn.as_ref();
+        let Some(half) = store.and_then(|store| store.prepared_payload(txn_id)) else {
+            return Ok(None);
+        };
+        // The id can have been that of an older transaction, too.
+        let epoch = half.prepared_at.get();
+        self.check_available(&half.stream)?;
+        let log = match StreamId::named(&half.stream) {
+            Ok(id) => self.log_with_numbers(&id)?,
+            Err(_) => Some(without_failed_sync(&self.log)?),
+        };
+        let producers = log.and_then(Log::producers);
+        let last = producers.and_then(|p| p.last_message_of(&producer_of_txn(txn_id)));
+        Ok(last.filter(|last| last.0 == epoch).map(|last| last.1))
     }
 
     /// Lets the log of the open named stream `id` keep track of its producers.
@@ -263,6 +290,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         Ok(())
     }
+}
+
+/// Refuses a log with a failed sync: nobody can say whether the messages that it already has survive a power loss.
+fn without_failed_sync<F: Filesystem, C: Clock>(
+    log: &Log<F, C>,
+) -> Result<&Log<F, C>, EngineError> {
+    if !log.is_writable() {
+        return Err(EngineError::Storage(StorageError::WriterFrozen));
+    }
+    Ok(log)
 }
 
 /// The message as it is stored with a mark. `headers` are those that [`marked_headers`] has made for it.

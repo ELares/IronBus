@@ -5593,6 +5593,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             min_splice_bytes: config.min_splice_bytes,
         };
         engine.seed_registry_from_recovered_state(flushed);
+        engine.finish_interrupted_commits();
 
         Ok(engine)
     }
@@ -7533,8 +7534,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     //       A later commit is a FRESH resolve.
     //       (storage test `crash_after_prepare_before_op_replays_as_prepared`; engine tests below.)
     //   (b) crash after A, before B: the txn replays as Prepared, too. But the start finds its message in the
-    //       log (`Log::track_producers`). So the next commit appends NOTHING, and only does B, with the original
-    //       offset. EXACTLY ONCE (no dup, no loss).
+    //       log (`Log::track_producers`), and does B, with the original offset (`finish_interrupted_commits`).
+    //       EXACTLY ONCE (no dup, no loss), also if nobody commits it again.
     //   (c) crash AFTER B: the txn replays as Committed; no replay work, and a retried commit is a
     //       benign idempotent no-op returning the recorded offset.
     //
@@ -7784,6 +7785,57 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(offset)
     }
 
+    /// Finishes the commits that the end of the broker has interrupted. Their messages are in the streams already, so these
+    /// transactions must not count as open any more: if nobody committed them again, they would be rolled back later.
+    fn finish_interrupted_commits(&mut self)
+    where
+        F: Clone,
+    {
+        let Some(store) = &self.txn else {
+            return;
+        };
+        let prepared = store.table().all_prepared().into_iter();
+        let mut prepared: Vec<(String, Vec<u8>)> = prepared
+            .filter_map(|(txn_id, _)| {
+                Some((store.prepared_payload(&txn_id)?.stream.clone(), txn_id))
+            })
+            .collect();
+        // One stream after the other: maybe not all of them can be open at the same time.
+        prepared.sort_unstable();
+        let results = prepared
+            .iter()
+            .map(|(_, txn_id)| self.finish_if_stored(txn_id));
+        let failures: Vec<EngineError> = results.filter_map(Result::err).collect();
+        if let Some(error) = failures.first() {
+            tracing::warn!(
+                transactions = failures.len(),
+                %error,
+                "the broker does not know of some open transactions whether their messages are stored already"
+            );
+        }
+    }
+
+    /// Writes down that a prepared transaction is committed if its stream has the message already.
+    ///
+    /// # Errors
+    /// If nobody can say now whether the stream has it ([`Engine::where_stored`]), or if this cannot be written down. In
+    /// that case, the transaction cannot be rolled back any more, and the next commit tries it again.
+    fn finish_if_stored(&mut self, txn_id: &[u8]) -> Result<(), EngineError> {
+        let table = self.txn.as_ref().map(TxnStore::table);
+        let state = table.and_then(|table| table.state(txn_id));
+        if state != Some(ironbus_core::txn::TxnState::Prepared) {
+            return Ok(());
+        }
+        if let Some(offset) = self.where_stored(txn_id)? {
+            let now = self.log.now_monotonic();
+            let table = self.ensure_txn_store()?.table_mut();
+            table.commit(txn_id, now).map_err(EngineError::Txn)?;
+            table.set_committed_at(txn_id, offset);
+            self.finish_commit(txn_id)?;
+        }
+        Ok(())
+    }
+
     /// Drops what the engine only needs to know about a transaction for `stream` until it is resolved.
     fn forget_txn(&mut self, txn_id: &[u8], stream: &str) {
         if let Some(store) = self.txn.as_mut() {
@@ -7808,8 +7860,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// # Errors
     /// [`EngineError::Txn`] for an unknown id or a rollback-after-commit (refused, never flipped); a
-    /// storage error from the op-marker append or its durability barrier.
+    /// storage error from the op-marker append or its durability barrier. If the last commit has failed so that nobody
+    /// knows whether the message is stored, the rollback is refused as well.
     pub fn txn_rollback(&mut self, txn_id: &[u8]) -> Result<(), EngineError> {
+        self.finish_if_stored(txn_id)?;
         let now = self.log.now_monotonic();
         let store = self.ensure_txn_store()?;
         let decision = store
