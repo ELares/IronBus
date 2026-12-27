@@ -232,6 +232,8 @@ fn a_repeated_commit_says_where_the_message_is() {
             "{}",
             kind.name
         );
+        // It takes the place of no producer from which more can come.
+        assert_eq!(e.recent.counts(), [0, 0], "{}", kind.name);
         for number in 4..6 {
             kind.publish(&mut e, number).unwrap();
         }
@@ -346,6 +348,35 @@ fn a_flood_of_producers_does_not_concern_other_streams() {
             );
             check_limit(&mut e);
         }
+    }
+}
+
+/// A stream brings its producers along when it is opened again. Then others have to go.
+#[test]
+fn the_producers_of_an_opened_stream_count() {
+    let mut config = config(10, 5);
+    config.dedup.max_producers = 8;
+    config.max_open_streams = 1;
+    let disk = Fs::new();
+    let streams: Vec<String> = (0..8).map(|stream| format!("s{stream}")).collect();
+    let publish_all = |e: &mut TestEngine<Fs>, ids: std::ops::Range<u64>| {
+        for (stream, id) in streams
+            .iter()
+            .flat_map(|s| ids.clone().map(move |id| (s, id)))
+        {
+            publish(e, stream, &id.to_le_bytes(), 0, &append_at(b"message")).unwrap();
+            let open = e.streams.logs_mut().map(|(_, log)| &*log);
+            let count: usize = open.map(|log| log.producers().unwrap().count()).sum();
+            assert!(count <= 4 * 8, "{count}");
+        }
+    };
+    publish_all(&mut start(&disk, &config), 0..8);
+    config.max_open_streams = 5;
+    let mut e = start(&disk, &config);
+    // The last producer of a stream is always known, so nothing is added here but what the streams bring along.
+    publish_all(&mut e, 7..8);
+    for stream in &streams {
+        assert_eq!(e.stream_head(stream), Offset::new(8), "{stream}");
     }
 }
 

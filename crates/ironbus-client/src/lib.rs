@@ -2205,6 +2205,9 @@ impl Client {
     /// `LocalTimeout` means the local deadline elapsed first; the record is durable regardless, and the
     /// client stays usable unless the broker had also stopped answering (see [`Client::is_closed`]).
     ///
+    /// Only messages in the default stream of the broker can be confirmed like this. A client that belongs to a tenant
+    /// has a default stream of its own, and gets an error.
+    ///
     /// This is ADDITIVE and SEPARATE from [`Client::produce_with_ack_level`]: that method records the
     /// Level-2 intent on the wire but returns at the durability ack (it does NOT await the consumer-ack
     /// confirmation); this method is the one that awaits the `ProduceConfirm`.

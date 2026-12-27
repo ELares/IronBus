@@ -2251,6 +2251,16 @@ impl Session {
         // parse time, BEFORE the produce is even submitted: it never clears, and it is what keeps the
         // per-pass confirm drain OFF the actor for an L0/L1-only or ping-only connection (#177).
         if wants_confirm {
+            // A confirmation says at which offset the message is, but not in which stream. So there are only some for the
+            // default stream of the broker, and a tenant would wait for one that never comes.
+            if self.tenant.is_some() {
+                drain_parked(engine, member_id, parked, out)?;
+                reply_err(
+                    out,
+                    "a tenant's publish has no confirmation by a consumer (level 2), only server-ack (level 1)",
+                );
+                return Ok(());
+            }
             self.produced_l2 = true;
         }
         // A LEVEL-0 publish is the generalized fire-and-forget: it gets no ack and is governed by the
@@ -2376,7 +2386,7 @@ impl Session {
     /// connection, so the single-tenant pipelined root path is byte-for-byte unchanged. A fire-and-
     /// forget (Level-0) publish still receives NO reply; an at-least-once publish gets its `PubAck`
     /// after the tenant stream's covering fsync. A message with a number from its producer or a `msg_id` is stored once.
-    /// L0-batch / L2-confirm are the same documented follow-ups as the `PubTo` named-stream path.
+    /// L0-batch is the same documented follow-up as on the `PubTo` named-stream path.
     fn produce_to_tenant_default<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
@@ -15621,11 +15631,27 @@ pub(crate) mod tests {
         );
     }
 
+    /// A tenant's messages are in a stream of its own, and only those of the default stream are confirmed by a consumer.
+    /// So the broker says no, instead of letting the producer wait. A producer without a tenant is not concerned.
     #[test]
-    fn level2_falls_back_to_level1_and_acks() {
-        // LEVEL 2 (#495) for THIS phase FALLS BACK to Level 1: the consumer-ack producer-notify is
-        // phase 4 (#497), not yet end-to-end, so an L2 publish is accepted and acked EXACTLY like L1
-        // (a `PubAck` after the fsync, record durable). No ProduceConfirm is emitted here.
+    fn a_tenant_hears_that_no_consumer_confirms_its_messages() {
+        let auth = mt_auth(&[(b"acme-token", &[Scope::Publish], "acme")], &[]);
+        let e = DirectEngine::new(engine());
+        let mut s = mt_session(&e, &auth, 1, b"acme-token", false);
+        for (level, expected) in [(2, FrameType::Err), (1, FrameType::PubAck)] {
+            let flags = level << PUB_FLAG_ACK_LEVEL_SHIFT;
+            let publish = frame(FrameType::Pub, &pub_body_with_flags(flags, b"message"));
+            let mut out = Vec::new();
+            s.process(&e, &publish, &mut out).unwrap();
+            assert_eq!(one_response(&out).0, expected, "{level}");
+            let stored = u64::from(expected == FrameType::PubAck);
+            assert_eq!(e.engine_mut().stream_head("acme").get(), stored, "{level}");
+        }
+    }
+
+    #[test]
+    fn level2_gets_the_same_ack_as_level1() {
+        // The confirmation by a consumer comes later, in a frame of its own (#497).
         let (mut s, e, mut out) = connected_direct();
         // Raw level value 2 in the ack-level field (the Level-2 encoding).
         let flags = 2u8 << PUB_FLAG_ACK_LEVEL_SHIFT;
@@ -15636,17 +15662,13 @@ pub(crate) mod tests {
         assert_eq!(
             ty,
             FrameType::PubAck,
-            "Level 2 falls back to a Level-1 PubAck this phase (the L2 notify is #497)"
+            "a Level-2 publish is acked when its message is durable"
         );
-        assert_eq!(
-            ack_body,
-            0u64.to_le_bytes(),
-            "the fallback PubAck carries offset 0"
-        );
+        assert_eq!(ack_body, 0u64.to_le_bytes(), "the PubAck carries offset 0");
         assert_eq!(
             e.engine_mut().flushed_offset().get(),
             1,
-            "the L2-as-L1 record is durable before the ack (I2)"
+            "the message is durable before the ack (I2)"
         );
     }
 
