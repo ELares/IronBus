@@ -3,7 +3,9 @@
 //! every kind of stream, also for those of a tenant.
 
 use super::*;
-use crate::engine::{decompose_priority_offset, AckResult, NackResult};
+use crate::engine::{
+    decompose_priority_offset, AckResult, AppendOutcome, DedupRequest, NackResult,
+};
 use crate::obs::tests::logged;
 use ironbus_core::backpressure::CreditAutotuner;
 use ironbus_core::compress::{compress_payload, Codec, CompressConfig, CODEC_ID_LZ4};
@@ -16,8 +18,12 @@ use ironbus_storage::fault::FaultFs;
 use ironbus_storage::limited::LimitedFs;
 use ironbus_storage::shared_wal::StorageMode;
 
-pub(super) const KINDS: [&str; 7] = [
+/// The default stream, in which most messages have a number from their producer.
+pub(super) const NUMBERED: &str = "default with numbers";
+
+pub(super) const KINDS: [&str; 8] = [
     "default",
+    NUMBERED,
     "named",
     "shared",
     "partitioned",
@@ -136,7 +142,7 @@ pub(super) fn engine_with_stream<F: Filesystem + Clone, C: Clock + Clone>(
     };
     let mut e = Engine::open(fs, clock, config).unwrap();
     match kind {
-        "default" => {}
+        "default" | NUMBERED => {}
         "partitioned" => drop(e.declare_partitioned_stream("orders", 2).unwrap()),
         "priority" => drop(e.declare_priority_stream("orders", 2).unwrap()),
         "default of a tenant" => drop(e.declare_stream("acme").unwrap()),
@@ -169,6 +175,11 @@ pub(super) fn key_for(partition: u32, number: usize) -> [u8; 4] {
     keys.nth(number).unwrap()
 }
 
+/// Whether a message of the stream [`NUMBERED`] has a number.
+pub(super) fn has_number(offset: u64) -> bool {
+    offset % 3 != 1
+}
+
 /// Publishes a message with the key that it has. `level` is for priority streams.
 pub(super) fn publish_as_it_is<F: Filesystem + Clone, C: Clock + Clone>(
     e: &mut Engine<F, C>,
@@ -178,6 +189,20 @@ pub(super) fn publish_as_it_is<F: Filesystem + Clone, C: Clock + Clone>(
 ) {
     let published = match kind {
         "default" => e.produce(message),
+        NUMBERED => {
+            let offset = e.flushed_offset().get();
+            let identity = DedupRequest {
+                producer_id: PRODUCER,
+                // With a new epoch, a producer can begin with any number.
+                epoch: offset,
+                msg_id: b"",
+                seq: Some(7),
+            };
+            let identity = has_number(offset).then_some(identity);
+            let stored = e.append_no_sync_dedup(message, identity).unwrap();
+            assert_eq!(stored, AppendOutcome::Appended(Offset::new(offset)));
+            e.commit_batch().map(|()| Offset::new(offset))
+        }
         "default of a tenant" => e.produce_in_stream("acme", message),
         "named of a tenant" => e.produce_in_stream("acme/orders", message),
         _ => {
@@ -869,7 +894,7 @@ fn a_message_that_a_consumer_cannot_read_does_not_hold_up_others() {
                 let (messages, batches) = messages_and_batches(&consumer.ask(verb, 10));
                 let payloads: Vec<_> = messages.iter().map(|m| &m.2[..]).collect();
                 assert_eq!(payloads, [[0], [2], [3]], "{case}");
-                let is_batched = takes_batches && kind == "default";
+                let is_batched = takes_batches && ["default", NUMBERED].contains(&kind);
                 assert_eq!(batches, vec![2; usize::from(is_batched)], "{case}");
                 assert_eq!(consumer.in_flight(), 3, "{case}");
                 assert_eq!(consumer.get_by(verb, 10), [], "{case}");

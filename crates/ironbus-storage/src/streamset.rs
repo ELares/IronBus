@@ -1158,16 +1158,16 @@ mod tests {
         let o = set.read_range(&orders, Offset::ZERO, 100, None).unwrap();
         assert_eq!(o.len(), 3);
         assert_eq!(
-            (&*o[0].payload, &*o[0].subject),
+            (&*o[0].payload, o[0].subject()),
             (&b"A"[..], &b"orders.a"[..])
         );
         assert_eq!(
-            (&*o[1].payload, &*o[1].subject),
+            (&*o[1].payload, o[1].subject()),
             (&b"P"[..], &b""[..]),
             "an empty subject stores a subject-less record"
         );
         assert_eq!(
-            (&*o[2].payload, &*o[2].subject),
+            (&*o[2].payload, o[2].subject()),
             (&b"B"[..], &b"orders.b"[..])
         );
     }

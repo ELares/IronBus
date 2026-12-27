@@ -492,7 +492,7 @@ pub fn decode_entry(record: &OwnedRecord) -> Option<DlqEntry> {
         key: record.key.to_vec(),
         headers: meta.original_headers,
         payload: record.payload.to_vec(),
-        subject: record.subject.to_vec(),
+        subject: record.subject().to_vec(),
         original_flags: record.flags,
     })
 }
@@ -787,7 +787,7 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
             payload: &source.payload,
         };
         // Without its subject, nobody who filters by subject would get the message if it is put back.
-        let offset = self.log.append_with_subject(&copy, &source.subject)?;
+        let offset = self.log.append_with_subject(&copy, source.subject())?;
         // Make the dead-letter record durable BEFORE the caller commits the source cursor: this
         // ordering is the crash-safety contract. A failed durability barrier freezes the DLQ writer
         // and is surfaced, so the caller does not commit the source past an un-fsynced record.
@@ -917,8 +917,8 @@ mod tests {
             key: Bytes::copy_from_slice(key),
             headers: Bytes::copy_from_slice(headers),
             payload: Bytes::copy_from_slice(payload),
-            subject: Bytes::new(),
-            stream_tag: Bytes::new(),
+            name: Bytes::new(),
+            producer: Bytes::new(),
         }
     }
 

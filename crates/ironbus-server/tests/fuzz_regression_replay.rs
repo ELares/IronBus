@@ -28,8 +28,10 @@ use std::path::{Path, PathBuf};
 use ironbus_core::codec;
 use ironbus_core::cursor::AckCursor;
 use ironbus_core::format::{SEGMENT_FLAG_COMPACTED, SEGMENT_HEADER_LEN};
+use ironbus_core::producer_mark::{split, ProducerMark};
+use ironbus_core::producer_state::SavedProducers;
 use ironbus_core::segment::SegmentHeader;
-use ironbus_core::types::{Offset, Seq};
+use ironbus_core::types::{Offset, RecordFlags, Seq};
 use ironbus_proto::frame;
 use ironbus_proto::message;
 use ironbus_storage::io::{InMemoryFile, RandomAccessFile};
@@ -76,6 +78,9 @@ fn drive_target(target: &str, file: &Path, data: &[u8]) {
         }),
         "seq_snapshot" => replay(file, || {
             let _ = ironbus_core::producer_seq::decode_seq_snapshot(data);
+            let _ = SavedProducers::decode(data);
+            let _ = split(RecordFlags::HAS_PRODUCER, data);
+            let _ = ProducerMark::decode(data);
         }),
         "segment_scan" => replay(file, || {
             let f = InMemoryFile::new();

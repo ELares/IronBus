@@ -52,6 +52,7 @@ pub mod open_segments;
 /// recovers independently (I1–I4 isolation), has its own cursor/poll/lease (P-way parallel consume),
 /// and folds into a cross-partition group-commit.
 pub mod partitioned;
+pub mod producers;
 pub mod quarantine;
 /// The lock-free, off-actor consume READ plane (#539): an atomic flushed frontier plus an
 /// arc-swapped immutable snapshot of the sealed segments + their seek indexes, so a consumer read

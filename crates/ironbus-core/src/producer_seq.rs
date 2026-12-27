@@ -37,12 +37,11 @@
 //!
 //! ## Durability (the beat over NATS)
 //!
-//! The per-producer `(epoch, last_seq, last_offset)` high-water is SMALL and BOUNDED (one triple
-//! per active producer), so the whole table snapshots into a CRC-protected checkpoint via
-//! [`encode_seq_snapshot`] / [`decode_seq_snapshot`] (the same dual-slot, regress-never-corrupt
-//! discipline the cursor and attempt-count checkpoints use). On a broker restart the table is
-//! REBUILT from the checkpoint, so a replayed retry across the restart is STILL deduped — and
-//! because the bound is sequence state, not wall-clock, a LONG offline gap never drops it. That is
+//! A numbered message takes its producer id, epoch and sequence along into the log
+//! ([`crate::producer_mark`]). So a broker that starts finds out there what each producer has sent, however the one before
+//! it has ended. So that it does not have to read all of the log for that, the table is saved from time to time
+//! ([`crate::producer_state`]); it is SMALL and BOUNDED (one triple per active producer). A retry is deduped after a restart
+//! as it was before, and because the bound is sequence state, not wall-clock, a LONG offline gap never drops it. That is
 //! precisely where NATS's time-bounded `Nats-Msg-Id` window forgets and re-appends.
 //!
 //! ## Memory
@@ -63,6 +62,7 @@
 //! caller supplies a monotonic `now` (for the LRU recency only — the dedup decision itself is
 //! wall-clock-INDEPENDENT, the whole point) and persists the snapshot in the storage/server layer.
 
+use crate::producer_state::SavedProducer;
 use crate::types::Offset;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -95,7 +95,7 @@ impl Default for SeqConfig {
 }
 
 /// One durable producer high-water entry: `(producer_id, epoch, last_seq, last_offset)`. The unit of
-/// the [`encode_seq_snapshot`] / [`decode_seq_snapshot`] codec and [`ProducerSeqRegistry::snapshot_pairs`].
+/// the [`encode_seq_snapshot`] / [`decode_seq_snapshot`] codec.
 pub type SeqHighWater = (Vec<u8>, u64, u64, Offset);
 
 /// The outcome of a [`ProducerSeqRegistry::check`]: what a sequenced produce should do.
@@ -347,48 +347,59 @@ impl ProducerSeqRegistry {
         self.touch_lru(producer_id, now);
     }
 
-    /// Restores one producer's high-water from a durable snapshot (used at broker open). Sets
-    /// `(epoch, last_seq, last_offset)` directly; the LRU clock is seeded to `now`. A restore never
-    /// fences (it is trusted recovered state), so a producer that comes back AT its recovered epoch
-    /// and continues its sequence is deduped EXACTLY as before the restart — the durability beat.
+    /// Takes back what was saved of a producer, or what one of its messages in the log says (used at broker open). Of several
+    /// messages the one with the highest offset counts, whatever its number is, because it was accepted last. So a producer
+    /// that comes back and continues its sequence is deduped EXACTLY as before the restart.
     pub fn restore(
         &mut self,
         producer_id: &[u8],
         epoch: u64,
-        last_seq: u64,
-        last_offset: Offset,
+        last: Option<(u64, Offset)>,
         now: u64,
     ) {
-        self.make_room_for(producer_id);
-        self.producers.insert(
-            producer_id.to_vec(),
-            ProducerSeq {
-                epoch,
-                last_seq: Some(last_seq),
-                last_offset,
-                last_touch: now,
-            },
-        );
+        let restored = ProducerSeq {
+            epoch,
+            last_seq: last.map(|(seq, _)| seq),
+            last_offset: last.map_or(Offset::ZERO, |(_, offset)| offset),
+            last_touch: now,
+        };
+        if let Some(known) = self.producers.get_mut(producer_id) {
+            let is_later = last.is_some_and(|(_, offset)| offset > known.last_offset);
+            if known.last_seq.is_some() && !is_later {
+                return;
+            }
+            *known = restored;
+        } else {
+            self.make_room_for(producer_id);
+            self.producers.insert(producer_id.to_vec(), restored);
+        }
         self.touch_lru(producer_id, now);
     }
 
-    /// Every tracked producer's `(producer_id, epoch, last_seq, last_offset)` with a recorded
-    /// sequence, sorted by `producer_id`, for the durable snapshot. A producer whose `last_seq` is
-    /// still `None` (registered but never accepted a publish) carries no high-water and is omitted —
-    /// its first publish after a restart is fresh anyway.
+    /// Forgets a producer that will not send anything any more, so that it does not take the place of another one.
+    pub fn forget(&mut self, producer_id: &[u8]) {
+        self.producers.remove(producer_id);
+    }
+
+    /// What has to be saved of all producers. The one that has been silent for the longest time comes first, so that it is
+    /// still the first one to make room after they were restored in this order.
     #[must_use]
-    pub fn snapshot_pairs(&self) -> Vec<SeqHighWater> {
-        let mut out: Vec<SeqHighWater> = self
-            .producers
-            .iter()
-            .filter_map(|(pid, p)| p.last_seq.map(|s| (pid.clone(), p.epoch, s, p.last_offset)))
-            .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
+    pub fn saved(&self) -> Vec<SavedProducer> {
+        let mut producers: Vec<_> = self.producers.iter().collect();
+        producers.sort_unstable_by_key(|(id, producer)| (producer.last_touch, *id));
+        producers
+            .into_iter()
+            .map(|(id, producer)| SavedProducer {
+                producer_id: id.clone(),
+                epoch: producer.epoch,
+                last: producer.last_seq.map(|seq| (seq, producer.last_offset)),
+            })
+            .collect()
     }
 }
 
-/// The on-disk snapshot format version for a producer-sequence high-water map.
+/// The on-disk snapshot format version for a producer-sequence high-water map. Version 2 is
+/// [`crate::producer_state`]. The broker still reads this one, but does not write it any more.
 const SNAPSHOT_VERSION: u8 = 1;
 
 /// The minimum length of an [`encode_seq_snapshot`] output: a 1-byte version, a 4-byte entry count,
@@ -398,8 +409,8 @@ pub const SEQ_SNAPSHOT_MIN_LEN: usize = 1 + 4 + 4;
 /// Encodes a durable snapshot of the producer-sequence high-waters: a 1-byte version, the entry
 /// count, then each `(producer_id, epoch, last_seq, last_offset)` as `u16-len producer_id`, `u64
 /// epoch`, `u64 last_seq`, `u64 last_offset`, then a trailing crc32c over everything before it. The
-/// entries MUST be sorted by `producer_id` and distinct (the registry's [`ProducerSeqRegistry::snapshot_pairs`]
-/// guarantees it). Appended to `out`, so the storage layer may frame it after other bytes.
+/// entries MUST be sorted by `producer_id` and distinct. Appended to `out`, so the storage layer may frame it after other
+/// bytes. Only tests need this now.
 ///
 /// The triple is the WHOLE durable state: one fixed-size high-water per producer, so the snapshot is
 /// O(producers) — never O(messages). Each `producer_id` is bounded by
@@ -737,7 +748,7 @@ mod tests {
         // The durability beat in the pure layer: restore the high-water, then a replayed retry is
         // STILL deduped (no time bound to lapse).
         let mut r = reg();
-        r.restore(b"p", 3, 7, Offset::new(70), 0);
+        r.restore(b"p", 3, Some((7, Offset::new(70))), 0);
         // A retry of seq 7 at the recovered epoch is a duplicate at the recovered offset.
         assert_eq!(
             r.check(b"p", 3, 7, 1_000),
@@ -753,31 +764,97 @@ mod tests {
         );
     }
 
-    #[test]
-    fn snapshot_round_trips_through_the_registry() {
-        let mut r = reg();
-        for (pid, seq, off) in [(&b"a"[..], 2u64, 20u64), (b"b", 5, 50)] {
-            r.check(pid, 1, seq, 0);
-            r.record(pid, 1, seq, Offset::new(off), 0);
+    fn saved(producer_id: &[u8], epoch: u64, last: Option<(u64, u64)>) -> SavedProducer {
+        SavedProducer {
+            producer_id: producer_id.to_vec(),
+            epoch,
+            last: last.map(|(seq, offset)| (seq, Offset::new(offset))),
         }
-        let pairs = r.snapshot_pairs();
-        let mut buf = Vec::new();
-        encode_seq_snapshot(&pairs, &mut buf);
-        let decoded = decode_seq_snapshot(&buf).unwrap();
-        assert_eq!(decoded, pairs);
+    }
 
-        // Restore into a fresh registry and confirm cross-restart dedup.
-        let mut r2 = reg();
-        for (pid, epoch, last_seq, last_offset) in &decoded {
-            r2.restore(pid, *epoch, *last_seq, *last_offset, 0);
+    fn restore(registry: &mut ProducerSeqRegistry, producer: &SavedProducer, now: u64) {
+        registry.restore(&producer.producer_id, producer.epoch, producer.last, now);
+    }
+
+    /// The same producers are known after a restart, also one of whose new session there is no message yet, and the one that
+    /// was silent for the longest time is still the first one to be forgotten.
+    #[test]
+    fn what_is_saved_restores_the_registry() {
+        let mut r = reg();
+        for (now, (pid, seq)) in [(b"c", 2), (b"b", 5), (b"a", 1)].into_iter().enumerate() {
+            let now = now as u64;
+            assert_eq!(r.check(pid, 1, seq, now), SeqDecision::Fresh);
+            r.record(pid, 1, seq, Offset::new(seq * 10), now);
         }
+        assert_eq!(r.check(b"c", 2, 0, 3), SeqDecision::Fresh);
+        let producers = [
+            saved(b"b", 1, Some((5, 50))),
+            saved(b"a", 1, Some((1, 10))),
+            saved(b"c", 2, None),
+        ];
+        assert_eq!(r.saved(), producers);
+
+        let mut restored = ProducerSeqRegistry::new(SeqConfig { max_producers: 3 });
+        for (now, producer) in (0..).zip(&producers) {
+            restore(&mut restored, producer, now);
+        }
+        assert_eq!(restored.saved(), producers);
+        let fenced = SeqDecision::Fenced { current_epoch: 2 };
+        assert_eq!(restored.check(b"c", 1, 3, 3), fenced);
+        assert_eq!(restored.check(b"new", 1, 0, 4), SeqDecision::Fresh);
+        assert_eq!(restored.high_water(b"b"), None);
         assert_eq!(
-            r2.check(b"a", 1, 2, 1),
-            SeqDecision::Duplicate {
-                offset: Offset::new(20)
-            }
+            restored.high_water(b"a"),
+            Some((1, Some(1), Offset::new(10)))
         );
-        assert_eq!(r2.check(b"b", 1, 6, 1), SeqDecision::Fresh);
+    }
+
+    /// The log can have messages of more producers than the broker knows at a time.
+    #[test]
+    fn restored_producers_make_room_for_later_ones() {
+        let mut r = ProducerSeqRegistry::new(SeqConfig { max_producers: 2 });
+        let producers = [b"c", b"b", b"a"].map(|id| saved(id, 1, Some((0, 0))));
+        for (now, producer) in (0..).zip(&producers) {
+            restore(&mut r, producer, now);
+        }
+        assert_eq!(r.saved(), producers[1..]);
+    }
+
+    /// The log says it in the order of the offsets. What was saved can be older or newer than that.
+    #[test]
+    fn the_last_message_of_a_producer_counts() {
+        let first = saved(b"p", 1, Some((8, 70)));
+        // The producer was forgotten in between, so it could begin with any number again.
+        let last = saved(b"p", 1, Some((3, 90)));
+        let without_a_message = saved(b"p", 1, None);
+        let all = [&without_a_message, &first, &last];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut r = reg();
+            for index in order {
+                restore(&mut r, all[index], 0);
+            }
+            assert_eq!(r.saved(), std::slice::from_ref(&last), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_forgotten_producer_takes_up_no_place() {
+        let mut r = reg();
+        for seq in 0..100 {
+            r.check(b"p", 1, seq, seq);
+            r.record(b"p", 1, seq, Offset::new(seq), seq);
+            r.forget(b"p");
+            assert_eq!(r.producer_count(), 0);
+            assert!(r.lru.len() <= 4, "{}", r.lru.len());
+        }
+        r.forget(b"unknown");
     }
 
     #[test]
@@ -944,7 +1021,7 @@ mod tests {
             ),
         ) {
             // Dedup by producer_id and sort ascending, the codec's strict-sorted-distinct contract
-            // (the registry's snapshot_pairs guarantees it in production).
+            // (the registry guaranteed it when the broker still wrote this version).
             let mut map = std::collections::BTreeMap::new();
             for (pid, epoch, last_seq, last_offset) in raw {
                 map.insert(pid, (epoch, last_seq, last_offset));

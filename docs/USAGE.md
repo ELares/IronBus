@@ -267,7 +267,8 @@ mis-expires it), whichever is hit first. A republish OUTSIDE the window creates 
 offset and is delivered again, so consumers must stay idempotent regardless. Dedup keys on
 `msg_id` ONLY, never the body. A producer may also carry a stable `producer_id` and a
 monotonic `epoch`: a HIGHER epoch fences an older zombie session reusing the same
-`producer_id`. Dedup is SESSION-scoped (in-memory) and lost on broker restart by default.
+`producer_id`. The window is SESSION-scoped (in-memory) and lost on broker restart; numbered
+messages (below) are not.
 The `ironbus_dedup_hits_total` and `ironbus_dedup_out_of_window_total` metrics expose the
 hit and out-of-window rates.
 
@@ -277,6 +278,25 @@ distinct, attacker-chosen `producer_id`s cannot grow RAM without bound), and the
 and `msg_id` are each capped at 256 bytes (an oversized id is rejected with a typed error, the
 connection stays open). The worst-case bound is `max_producers * max_ids * per_entry`; see
 [RAM_BUDGET.md](RAM_BUDGET.md) for the arithmetic and the edge-safe knob values.
+
+### Numbered messages: no duplicates after a crash (opt-in, #638)
+
+A producer that also needs this after a restart or a crash of the broker numbers its messages:
+`PubDedup::seq` in the Rust clients, `Dedup.Seq` in the Go client. It needs a `producer_id` that
+stays the same, and an `epoch`; the `msg_id` does not count then. The first message can have any
+number, and each one after it has the next. The broker
+
+- stores the message with the next number (`duplicate = false`),
+- answers an earlier number with `duplicate = true` and stores nothing. The offset is that of
+  the last message of this producer,
+- refuses a number after a gap (`ERR_OUT_OF_ORDER_SEQUENCE`) and says which one is next,
+- refuses an older epoch (`ERR_PRODUCER_FENCED`). A higher one starts with any number again.
+
+So a producer that gets no answer connects again and sends everything that is not confirmed
+again, in the same order and with the same numbers. Then each message is in the log once, also if
+the broker was killed or the power was lost in between. So far this works on the default stream;
+the other streams ignore the whole dedup block, and so does the default stream of a tenant. The
+other limits are in [CONTRACTS.md](CONTRACTS.md#pubbody-wire-body-of-pub).
 
 ## Consume
 

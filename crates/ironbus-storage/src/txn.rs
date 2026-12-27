@@ -46,7 +46,7 @@ use ironbus_core::clock::Clock;
 use ironbus_core::txn::{
     BackCheckBook, BackCheckConfig, TxnConfig, TxnOutcome, TxnState, TxnTable,
 };
-use ironbus_core::types::RecordFlags;
+use ironbus_core::types::{Offset, RecordFlags};
 use std::collections::HashMap;
 
 /// The subdirectory of the data directory that holds the transactional half-message store's
@@ -98,6 +98,9 @@ pub struct HalfMessage {
     pub payload: Vec<u8>,
     /// The original record's content flags (preserved verbatim; `HAS_KEY` is re-derived on append).
     pub flags: RecordFlags,
+    /// Where it is in the log of the transactions. The id of a transaction can be used again when that is long over. With
+    /// this, the two are not taken for one.
+    pub prepared_at: Offset,
 }
 
 impl HalfMessage {
@@ -586,6 +589,7 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
                                 headers: h.orig_headers,
                                 payload: record.payload.to_vec(),
                                 flags: h.orig_flags,
+                                prepared_at: record.offset,
                             },
                         );
                     }
@@ -593,12 +597,13 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
                         self.op_records = self.op_records.saturating_add(1);
                         self.table
                             .restore(&o.txn_id, TxnState::Resolved(o.outcome), instant);
+                        self.table
+                            .set_committed_at(&o.txn_id, Offset::new(o.real_offset));
                         // A resolved txn no longer needs its buffered payload (it was either appended
                         // to the real stream on commit, or discarded on rollback), nor its back-check
                         // bookkeeping (it is settled — never back-check it again).
                         self.prepared_payloads.remove(&o.txn_id);
                         restored_attempts.remove(&o.txn_id);
-                        let _ = o.real_offset; // recorded for inspection; the engine dedups the append
                     }
                     TxnRecordMeta::Back(b) => {
                         self.back_records = self.back_records.saturating_add(1);
@@ -706,7 +711,7 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         // original flags for the REAL append are preserved verbatim in the metadata blob instead.
         let stored_flags =
             RecordFlags::from_bits(message.flags.bits() & !RecordFlags::HAS_KEY.bits());
-        self.log.append(&Append {
+        let prepared_at = self.log.append(&Append {
             timestamp_ms: message.timestamp_ms,
             flags: stored_flags,
             key: message.key,
@@ -724,6 +729,7 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
             headers: message.headers.to_vec(),
             payload: message.payload.to_vec(),
             flags: message.flags,
+            prepared_at,
         };
         // Track the resident-byte sum (#958) in lockstep with the buffer insert. The caller (the
         // engine) has ALREADY metered this fresh prepare against the optional `--max-prepared-bytes`

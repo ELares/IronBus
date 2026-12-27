@@ -23,8 +23,8 @@ use crate::actor::{
 use crate::cluster::dataplane::FollowerReadOutcome;
 use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
-    DamageGap, Engine, EngineError, GroupRef, Poll, Settled, Size, StreamBatch, StreamPart,
-    StreamRawBatch, Waiter, Window,
+    is_reserved_producer, DamageGap, Engine, EngineError, GroupRef, Poll, Settled, Size,
+    StreamBatch, StreamPart, StreamRawBatch, Waiter, Window,
 };
 // The Linux `sendfile(2)` zero-copy Tier-S types (#1034 / #658). Gated on `target_os = "linux"` — the
 // only target the splice path compiles on; every other target takes the userspace copy path and never
@@ -43,6 +43,7 @@ use ironbus_core::confirm::{ConfirmStatus, ReadyConfirm};
 use ironbus_core::dedup::{MAX_MSG_ID_LEN, MAX_PRODUCER_ID_LEN};
 use ironbus_core::keyshared::{KeyOrdering, MemberId};
 use ironbus_core::lease::LeaseToken;
+use ironbus_core::producer_mark;
 use ironbus_core::resolve_cache::ResolveCache;
 use ironbus_core::subject::{Subject, SubjectPattern};
 use ironbus_core::sublist::SublistSnapshot;
@@ -53,17 +54,17 @@ use ironbus_proto::message::{
     decode_pause_group, decode_pub, decode_pub_subject, decode_pub_to, decode_stream_commit,
     decode_stream_declare, decode_stream_fetch, decode_stream_info, decode_sub, decode_sub_subject,
     decode_sub_to, decode_txn_check_result, decode_txn_listen, decode_txn_prepare,
-    decode_txn_resolve, encode_dead_letter, encode_deliver_batch_frame, encode_deliver_frame,
+    decode_txn_resolve, encode_dead_letter, encode_deliver_batch_frame_with, encode_deliver_frame,
     encode_gap_marker, encode_info, encode_not_leader, encode_produce_confirm, encode_pub_ack,
     encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
     parse_connect_auth, produce_confirm_status, pub_ack_level, AckLevel, AckOp, ConsumeTier,
     CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, GapMarkerBody, InfoBody,
-    NotLeaderBody, ProduceConfirmBody, PubAckBody, PubBody, StreamInfoResponseBody, TruncatedBody,
-    TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
+    NotLeaderBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup, StreamInfoResponseBody,
+    TruncatedBody, TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
 };
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
-use ironbus_storage::segment::{OwnedRecord, RawByteRun, StorageError};
+use ironbus_storage::segment::{frame_len, OwnedRecord, RawByteRun, StorageError};
 use ironbus_storage::streamset::StreamId;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -409,8 +410,8 @@ struct StreamAnswer {
     rest: Option<Window>,
     /// The client wants no messages from this offset on (#772).
     end: Option<Offset>,
-    /// At most this many bytes. Each message counts as its record does, but with the payload that the client gets. The
-    /// window counts the payload as it is stored.
+    /// At most this many bytes. Each message counts as its record does, but with the payload that the client gets, and
+    /// without the mark of a numbered message (#638). The window counts the record as it is stored.
     max_bytes: Option<usize>,
     /// With this many messages, the answer fills the window of the connection, and that grows (#552).
     full_at: Option<u32>,
@@ -477,11 +478,11 @@ fn deliver_body(record: &OwnedRecord, offset: u64, generation: u64) -> DeliverBo
     }
 }
 
-/// A stored message for a streaming consumer, and how many bytes it has in its log. It has no lease, and so no generation: the
-/// consumer commits by offset.
+/// A stored message for a streaming consumer, and how many bytes it has as a record. It has no lease, and so no generation:
+/// the consumer commits by offset.
 fn streamed(record: &OwnedRecord) -> (DeliverBody<'_>, usize) {
     let message = deliver_body(record, record.offset.get(), 0);
-    (message, record.encoded_len())
+    (message, record.encoded_len_without_producer())
 }
 
 /// The same for the messages in a raw run, up to the first damaged one.
@@ -489,20 +490,29 @@ fn messages_in(run: &RawByteRun) -> impl Iterator<Item = (DeliverBody<'_>, usize
     let mut rest = &run.bytes[..];
     let mut next = run.first_offset.get();
     std::iter::from_fn(move || {
-        let (record, len) = ironbus_core::codec::decode(rest).ok()?;
+        let (record, subject, stream_tag, len) =
+            ironbus_core::codec::decode_with_names(rest).ok()?;
         rest = &rest[len..];
         let offset = next;
         next = next.saturating_add(1);
+        let (flags, headers, _) = producer_mark::split(record.flags, record.headers);
         let message = DeliverBody {
             offset,
             generation: 0,
-            flags: record.flags.bits(),
+            flags: flags.bits(),
             timestamp_ms: record.timestamp_ms,
             key: record.key,
-            headers: record.headers,
+            headers,
             payload: record.payload,
         };
-        Some((message, len))
+        // A record never has both.
+        let name = if subject.is_empty() {
+            stream_tag
+        } else {
+            subject
+        };
+        let body_len = record.key.len() + headers.len() + record.payload.len();
+        Some((message, frame_len(body_len, name)))
     })
 }
 
@@ -2281,40 +2291,6 @@ impl Session {
                 return Ok(());
             }
         }
-        // Enforce the dedup id length caps (#33) at the wire boundary, BEFORE the bytes cross into
-        // owned storage. The `producer_id` keys the per-producer window map and the `msg_id` keys the
-        // per-window ring; both are wire-supplied and attacker-chosen (up to the 64 KiB wire field
-        // limit), so an unbounded id would bloat per-entry memory. A too-long id is a typed,
-        // connection-preserving rejection (NOT a panic, NOT a frame change), like a malformed body.
-        if let Some(d) = msg.dedup.as_ref() {
-            if d.producer_id.len() > MAX_PRODUCER_ID_LEN {
-                if !fire_and_forget {
-                    drain_parked(engine, member_id, parked, out)?;
-                    reply_err(out, "producer_id too long");
-                }
-                return Ok(());
-            }
-            if d.msg_id.len() > MAX_MSG_ID_LEN {
-                if !fire_and_forget {
-                    drain_parked(engine, member_id, parked, out)?;
-                    reply_err(out, "msg_id too long");
-                }
-                return Ok(());
-            }
-            // The idempotent-producer SEQUENCE (V2-M8) requires a NON-EMPTY producer_id: the durable
-            // high-water is keyed by producer_id, so an anonymous (empty) id would collapse every
-            // sequenced producer onto one shared high-water and false-dedup/false-reject across them.
-            // Fail closed (a typed, connection-preserving rejection), exactly like the over-long id
-            // rejections above. A sequenced producer with no identity is a client error, not silently
-            // accepted.
-            if d.seq.is_some() && d.producer_id.is_empty() {
-                if !fire_and_forget {
-                    drain_parked(engine, member_id, parked, out)?;
-                    reply_err(out, "idempotent sequence requires a non-empty producer_id");
-                }
-                return Ok(());
-            }
-        }
         // A message that no consumer could get is not stored (#438). The producer may have compressed it: bit 0
         // of the PUB flags is a REAL stored record flag that the wire legally carries (`PUB_WIRE_ONLY_FLAGS`
         // masks only the wire-only high bits), and the engine passes such a payload through untouched (#437).
@@ -3028,8 +3004,8 @@ impl Session {
     /// by the engine, the correct at-least-once outcome (the extra delivery became inevitable the moment
     /// the competitor reclaimed the offset).
     ///
-    /// The batch body ships the stored bytes VERBATIM. [`Session::drain`] only stages messages that this client can read
-    /// as they are stored (#1066).
+    /// The batch body ships the stored bytes, but without the marks of numbered messages (#638). [`Session::drain`] only
+    /// stages messages with a payload that this client can read as it is stored (#1066).
     fn flush_run<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &mut self,
         engine: &E,
@@ -3071,17 +3047,10 @@ impl Session {
         // Zero-copy raw bytes for the SEALED prefix; an encrypted log (or a raw-read error) yields no raw
         // run, so the whole batch falls to the decrypted per-record tail — never a ciphertext byte.
         let raw = match engine.with(move |e| e.work_batch_raw_in(Offset::new(first), count)) {
-            Ok(Ok(raw)) => Some(raw),
-            Ok(Err(_)) | Err(_) => None,
+            Ok(Ok(raw)) => raw,
+            Ok(Err(_)) | Err(_) => RawByteRun::default(),
         };
-        let (sealed, body): (usize, &[u8]) = raw.as_ref().map_or((0, &[][..]), |r| {
-            (
-                usize::try_from(r.record_count).unwrap_or(0).min(count),
-                r.bytes.as_ref(),
-            )
-        });
-        let delivered =
-            self.emit_work_batch_copy(sealed, body, &run.records, first, generation, out);
+        let delivered = self.emit_work_batch_copy(&raw, &run.records, first, generation, out);
         run.clear();
         Ok(delivered)
     }
@@ -3107,28 +3076,30 @@ impl Session {
         delivered
     }
 
-    /// Emits a materialized Tier-W run (the COPY path): the contiguous SEALED prefix — `sealed` frames of
-    /// `body`, the on-disk record bytes VERBATIM — as ONE `DeliverBatch` carrying the reseal `generation`,
-    /// then the ACTIVE-tail remainder `records[sealed..]` per-record. Returns the total delivered. Shared
+    /// Emits a materialized Tier-W run (the COPY path): the messages at its start that `raw` has go out as ONE
+    /// `DeliverBatch` carrying the reseal `generation`, as they are stored, but without the marks of numbered
+    /// messages. Those after them (the ACTIVE tail) go out one by one. Returns the total delivered. Shared
     /// by [`Session::flush_run`]'s copy path and the `sendfile(2)` path's copy-fallback (#1175), so the
-    /// batch framing has ONE source of truth. `sealed == 0` ships the WHOLE run per-record (an encrypted
-    /// log / raw-read-error degrade), never an empty batch frame on the wire. A run always fits into a
+    /// batch framing has ONE source of truth. If `raw` is empty (an encrypted log, a failed read), all of
+    /// them go out one by one, and never an empty batch frame. A run always fits into a
     /// frame, because it is no longer than a part of an answer ([`Portions::part`]).
     fn emit_work_batch_copy(
         &self,
-        sealed: usize,
-        body: &[u8],
+        raw: &RawByteRun,
         records: &[OwnedRecord],
         first: u64,
         generation: u64,
         out: &mut Vec<u8>,
     ) -> u32 {
+        let sealed = usize::try_from(raw.record_count).unwrap_or(0);
+        let sealed = sealed.min(records.len());
         let header = DeliverBatchHeader {
             first_offset: first,
             generation,
             record_count: u32::try_from(sealed).unwrap_or(u32::MAX),
         };
-        if sealed == 0 || encode_deliver_batch_frame(&header, body, out).is_err() {
+        let write = |out: &mut Vec<u8>| raw.append_without_producers(out);
+        if sealed == 0 || encode_deliver_batch_frame_with(&header, write, out).is_err() {
             return self.emit_work_run_tail(records, 0, first, generation, out);
         }
         let tail = self.emit_work_run_tail(records, sealed, first, generation, out);
@@ -3142,7 +3113,7 @@ impl Session {
     /// server splices at `out.len()`) — the batch body never enters userspace. The ACTIVE-tail remainder
     /// past the sealed prefix (`run.records[sealed..]`) frames per-record exactly as the copy path,
     /// carrying the reseal `generation`. When the fd path is not available for the window
-    /// (encryption / compacted / remote / no-fd / unindexed tail) the engine returns [`StreamFdBatch::Copy`]
+    /// (encryption / compacted / remote / no-fd / unindexed tail / numbered messages) the engine returns [`StreamFdBatch::Copy`]
     /// and this serves the materialized batch byte-for-byte as the copy path; on ANY dispatch/engine error
     /// the whole run degrades to per-record from the decoded records (no record lost), identical to the
     /// copy path's `raw = None` degrade. Byte-identical on the wire to [`Session::flush_run`]'s copy path;
@@ -3209,18 +3180,10 @@ impl Session {
             // The fd path was unavailable for this window: serve the materialized batch byte-for-byte as
             // the copy path (the engine already fail-closed to a plain `RawByteRun`).
             Some(StreamFdBatch::Copy(StreamRawBatch { raw, .. })) => {
-                let sealed = usize::try_from(raw.record_count).unwrap_or(0).min(count);
-                self.emit_work_batch_copy(
-                    sealed,
-                    raw.bytes.as_ref(),
-                    &run.records,
-                    first,
-                    generation,
-                    out,
-                )
+                self.emit_work_batch_copy(&raw, &run.records, first, generation, out)
             }
             // A dispatch/engine error: ship the WHOLE run per-record from the decoded records.
-            None => self.emit_work_batch_copy(0, &[], &run.records, first, generation, out),
+            None => self.emit_work_run_tail(&run.records, 0, first, generation, out),
         };
         run.clear();
         delivered
@@ -3733,7 +3696,8 @@ impl Session {
     /// ships as `DeliverBatch`es (the on-disk frame bytes verbatim), with no broker re-encode of the sealed run. When
     /// this connection is `splice_enabled` (#1034 / #658: a plaintext wire on a Linux build with the operator's zero-copy
     /// toggle on), their bodies are delivered by `sendfile(2)`. The bytes on the wire are the same. A consumer that cannot
-    /// read compressed messages (#1066) does not get that: only a copy of them can be decompressed.
+    /// read compressed messages (#1066) does not get that: only a copy of them can be decompressed. The same goes for
+    /// numbered messages (#638), because no client gets their marks: they are copied without them.
     ///
     /// Any other consumer gets N per-record `Deliver` frames. So does a time-bounded fetch with an EXCLUSIVE end offset,
     /// so that the end bound is enforced exactly per record (including over a compacted/sparse segment, #772).
@@ -3897,14 +3861,16 @@ impl Session {
     }
 
     /// Adds a materialized [`StreamRawBatch`] to a streaming answer (the COPY path): the contiguous SEALED prefix as ONE
-    /// `DeliverBatch` frame whose body is the on-disk frame bytes VERBATIM, then the ACTIVE-tail remainder
+    /// `DeliverBatch` frame whose body is the on-disk frame bytes VERBATIM (but without the marks of numbered
+    /// messages), then the ACTIVE-tail remainder
     /// as per-record `Deliver`s. If there are compressed records in the prefix and the consumer cannot read
     /// them (#1066), or the prefix is one record that is too large for a batch, all records go out as
     /// `Deliver`s. The `sendfile(2)` path uses this as its copy-fallback, too (#1034), so the framing has one
     /// source of truth.
     ///
-    /// CRC integrity is end-to-end: the stored bytes ship UNTOUCHED, so each record's header/body CRC is verified
-    /// by the client exactly as for a per-record `Deliver`.
+    /// CRC integrity is end-to-end: the client verifies each record's header/body CRC, and nobody has computed the body's
+    /// since the message was stored, also not for one that loses its mark here
+    /// ([`ironbus_core::codec::append_without_producer`]).
     fn send_raw_batch(
         &self,
         batch: &StreamRawBatch,
@@ -3926,19 +3892,18 @@ impl Session {
         };
         let is_compressed = raw.flags.contains(RecordFlags::COMPRESSED);
         let can_be_read = self.compressed_delivery_enabled || !is_compressed;
-        let bytes = raw.bytes.len();
         // A zero-record run is NOT framed (no empty batch on the wire). Any other one is framed DIRECTLY into
-        // `out` in one pass (#812): the zero-copy `raw.bytes` segment slice is copied exactly once.
-        if can_be_read
-            && raw.record_count > 0
-            && answer.has_room_for(bytes)
-            && encode_deliver_batch_frame(&header, &raw.bytes, out).is_ok()
-        {
-            answer.add(header.record_count, bytes);
-            size.messages = Size::of_run(raw).messages;
-            size.bytes = bytes;
-            self.send_streamed(answer, window, size, tail.iter().map(streamed), out);
-            return;
+        // `out` in one pass (#812): the zero-copy `raw.bytes` segment slice is copied exactly once. Without the
+        // marks it only gets shorter, so there is room for it if there is room for what is stored.
+        if can_be_read && raw.record_count > 0 && answer.has_room_for(raw.bytes.len()) {
+            let write = |out: &mut Vec<u8>| raw.append_without_producers(out);
+            if let Ok(bytes) = encode_deliver_batch_frame_with(&header, write, out) {
+                answer.add(header.record_count, bytes);
+                size.messages = Size::of_run(raw).messages;
+                size.bytes = bytes;
+                self.send_streamed(answer, window, size, tail.iter().map(streamed), out);
+                return;
+            }
         }
         self.send_run(raw, tail, window, size, answer, out);
     }
@@ -3947,7 +3912,7 @@ impl Session {
     /// `DeliverBatch` frame HEADER into `out` and records a [`SpliceDirective`] (the segment byte range whose
     /// body the server splices at `out.len()`), so the batch body never enters `out`. The ACTIVE-tail remainder
     /// frames per-record exactly as the copy path. When the fd path is not available for the window
-    /// (encryption / compacted / remote / no-fd / unindexed tail), the engine returns [`StreamFdBatch::Copy`],
+    /// (encryption / compacted / remote / no-fd / unindexed tail / numbered messages), the engine returns [`StreamFdBatch::Copy`],
     /// and that is sent by the copy path. The two are byte-identical on the wire; the client is oblivious.
     #[cfg(target_os = "linux")]
     fn send_spliced_batch(
@@ -4695,24 +4660,6 @@ impl Session {
                 "named-stream publish supports only server-ack (level 1) this phase",
             );
             return Ok(());
-        }
-        // The dedup-id wire caps (#33), enforced at the boundary exactly as the default `handle_pub`
-        // does, BEFORE the bytes cross into owned storage.
-        if let Some(d) = msg.dedup.as_ref() {
-            if d.producer_id.len() > MAX_PRODUCER_ID_LEN {
-                reply_err(out, "producer_id too long");
-                return Ok(());
-            }
-            if d.msg_id.len() > MAX_MSG_ID_LEN {
-                reply_err(out, "msg_id too long");
-                return Ok(());
-            }
-            // The idempotent SEQUENCE (V2-M8) requires a non-empty producer_id (the durable high-water
-            // is keyed by it), same fail-closed gate as the default `handle_pub`.
-            if d.seq.is_some() && d.producer_id.is_empty() {
-                reply_err(out, "idempotent sequence requires a non-empty producer_id");
-                return Ok(());
-            }
         }
         // A message that no consumer could get is not stored (#438).
         if let Some(reason) = reason_to_refuse(&msg) {
@@ -5610,24 +5557,6 @@ impl Session {
             );
             return Ok(());
         }
-        // The dedup-id wire caps (#33), enforced at the boundary exactly as the default `handle_pub` and
-        // `handle_pub_to` do, BEFORE the bytes cross into owned storage.
-        if let Some(d) = msg.dedup.as_ref() {
-            if d.producer_id.len() > MAX_PRODUCER_ID_LEN {
-                reply_err(out, "producer_id too long");
-                return Ok(());
-            }
-            if d.msg_id.len() > MAX_MSG_ID_LEN {
-                reply_err(out, "msg_id too long");
-                return Ok(());
-            }
-            // The idempotent SEQUENCE (V2-M8) requires a non-empty producer_id (the durable high-water
-            // is keyed by it), same fail-closed gate as `handle_pub` / `handle_pub_to`.
-            if d.seq.is_some() && d.producer_id.is_empty() {
-                reply_err(out, "idempotent sequence requires a non-empty producer_id");
-                return Ok(());
-            }
-        }
         // A message that no consumer could get is not stored (#438).
         if let Some(reason) = reason_to_refuse(&msg) {
             reply_err(out, &reason);
@@ -6219,7 +6148,27 @@ fn reason_to_refuse(message: &PubBody<'_>) -> Option<String> {
             "message too large: key, headers and payload have {len} bytes, and at most {MAX_MESSAGE_LEN} can be delivered"
         ));
     }
-    compressed_descriptor_rejection(message.flags, message.payload)
+    let identity = message.dedup.as_ref().and_then(identity_rejection);
+    identity
+        .map(str::to_owned)
+        .or_else(|| compressed_descriptor_rejection(message.flags, message.payload))
+}
+
+/// Why a producer cannot use this identity, if there is a reason.
+fn identity_rejection(identity: &PubDedup<'_>) -> Option<&'static str> {
+    // The broker remembers the ids (#33), so their length is limited.
+    if identity.producer_id.len() > MAX_PRODUCER_ID_LEN {
+        Some("producer_id too long")
+    } else if identity.msg_id.len() > MAX_MSG_ID_LEN {
+        Some("msg_id too long")
+    } else if identity.seq.is_some() && identity.producer_id.is_empty() {
+        // Without an id, all of these producers would count as one.
+        Some("idempotent sequence requires a non-empty producer_id")
+    } else if is_reserved_producer(identity.producer_id) {
+        Some("this producer_id is reserved for the broker itself")
+    } else {
+        None
+    }
 }
 
 /// The #438 compressed-descriptor SHAPE gate, shared by ALL FOUR produce verbs (`handle_pub`,
@@ -6925,13 +6874,13 @@ fn write_pub_reply(
         // An out-of-order idempotent SEQUENCE (V2-M8): a sequenced publish skipped past the
         // next-expected sequence (the Kafka OutOfOrderSequence rejection), so nothing was appended and
         // a later retry of the skipped seq cannot double-append. Reject it with a distinct, stable
-        // message; the connection stays open so the producer can resync from the expected sequence.
-        ProduceOutcome::OutOfOrder => {
+        // code; the connection stays open so the producer can resync from the expected sequence.
+        ProduceOutcome::OutOfOrder { expected } => {
             if !fire_and_forget {
                 reply_err_coded(
                     out,
                     crate::codes::ErrorCode::ERR_OUT_OF_ORDER_SEQUENCE.as_str(),
-                    "out-of-order producer sequence",
+                    &format!("out-of-order producer sequence: the next one is {expected}"),
                 );
             }
             Ok(())
@@ -7030,6 +6979,7 @@ pub(crate) mod tests {
 
     mod consumer;
     mod large;
+    mod numbered;
     mod parts;
     mod passes;
     mod streaming;
@@ -7305,6 +7255,34 @@ pub(crate) mod tests {
         frames
     }
 
+    /// The producer of the messages with numbers. A client that gets such a message does not get the mark of its producer.
+    const PRODUCER: &[u8] = b"\xf5 producer";
+
+    /// Whether a client would find [`PRODUCER`] in its messages. It cannot read what comes after a damaged message in a batch.
+    fn shows_a_mark(frames: &[u8]) -> bool {
+        let has_id = |bytes: &[u8]| {
+            let mut places = bytes.windows(PRODUCER.len());
+            bytes.contains(&PRODUCER[0]) && places.any(|found| found == PRODUCER)
+        };
+        let is_in_batch = |body| {
+            let (_, mut rest) = ironbus_proto::message::decode_deliver_batch(body).unwrap();
+            while let Ok((message, len)) = ironbus_core::codec::decode(rest) {
+                if has_id(message.headers) {
+                    return true;
+                }
+                rest = &rest[len..];
+            }
+            false
+        };
+        has_id(frames)
+            && decode_all(frames)
+                .iter()
+                .any(|(frame_type, body)| match frame_type {
+                    FrameType::DeliverBatch => is_in_batch(body),
+                    _ => has_id(body),
+                })
+    }
+
     /// What a client gets with one pass over its requests.
     struct Pass {
         frames: Vec<u8>,
@@ -7334,6 +7312,7 @@ pub(crate) mod tests {
             };
             #[cfg(not(target_os = "linux"))]
             let (frames, spliced) = (out, 0);
+            assert!(!shows_a_mark(&frames), "this is not for clients");
             let pass = Pass {
                 frames,
                 spliced,
@@ -12348,11 +12327,16 @@ pub(crate) mod tests {
             &mut out,
         )
         .unwrap();
+        let (ty, body) = one_response(&out);
         assert_eq!(
-            one_response(&out).0,
+            ty,
             FrameType::Err,
             "an out-of-order sequence is rejected with an Err"
         );
+        let code = ironbus_proto::err::ServerErrorCode::OutOfOrderSequence;
+        assert_eq!(err_code(&out), Some(code));
+        // The producer learns which one is missing.
+        assert!(body.ends_with(b"the next one is 1"));
         assert_eq!(
             e.engine_mut().flushed_offset().get(),
             1,

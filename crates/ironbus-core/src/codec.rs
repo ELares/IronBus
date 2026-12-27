@@ -22,6 +22,7 @@ use crate::format::{
     RECORD_STREAM_TAG_LEN_PREFIX, RECORD_SUBJECT_CRC_LEN, RECORD_SUBJECT_LEN_PREFIX,
     RECORD_TRAILER_LEN, RECORD_XXH3_LEN, XXH3_PAYLOAD_THRESHOLD,
 };
+use crate::producer_mark::{self, Marked};
 use crate::raw::{read_u16, read_u32, read_u64};
 use crate::types::{RecordFlags, Seq};
 use xxhash_rust::xxh3::{xxh3_64, Xxh3};
@@ -1073,6 +1074,63 @@ pub fn decode_with_names(input: &[u8]) -> Result<DecodedFrame<'_>, DecodeError> 
     Ok((view, subject, stream_tag, total))
 }
 
+/// Appends the record frame at the start of `input` to `out` as clients get it, and returns how long it is in `input`. That
+/// is the same record without the mark of a numbered message ([`crate::producer_mark`]). Any other frame is copied as it
+/// is.
+///
+/// The new frame has the checksums that are in the mark, so they are those of the message as the broker has got it. If it
+/// is damaged here, whoever decodes the frame notices that. This function does not.
+///
+/// # Errors
+/// As [`decoded_len`], or [`DecodeError::Truncated`] if the record is longer than `input`. Nothing is appended then.
+pub fn append_without_producer(input: &[u8], out: &mut Vec<u8>) -> Result<usize, DecodeError> {
+    let (total, stored_flags) = decoded_len_and_flags(input)?;
+    let frame = input.get(..total).ok_or(DecodeError::Truncated)?;
+    let xxh3_len = |is_there| if is_there { RECORD_XXH3_LEN } else { 0 };
+    let stored_xxh3_len = xxh3_len(stored_flags.contains(RecordFlags::HAS_XXH3));
+    // `total` is the sum of all these lengths, so none of the positions is negative.
+    let payload_end = total - RECORD_TRAILER_LEN - stored_xxh3_len;
+    let payload_start = payload_end - read_u32(frame, off::PAYLOAD_LEN) as usize;
+    let headers_start = payload_start - read_u32(frame, off::HDR_LEN) as usize;
+    let is_marked = stored_flags.contains(RecordFlags::HAS_PRODUCER)
+        && !stored_flags.contains(RecordFlags::ENCRYPTED);
+    let found = if is_marked {
+        producer_mark::read(&frame[headers_start..payload_start])
+    } else {
+        None
+    };
+    let Some(found) = found else {
+        out.extend_from_slice(frame);
+        return Ok(total);
+    };
+
+    let flags = found.flags_without(stored_flags);
+    let Marked {
+        headers, checksums, ..
+    } = found;
+    let headers_end = headers_start + headers.len();
+    let payload = &frame[payload_start..payload_end];
+    let new_total =
+        headers_end + payload.len() + xxh3_len(checksums.xxh3.is_some()) + RECORD_TRAILER_LEN;
+    let hdr_len = u32::try_from(headers.len()).map_err(|_| DecodeError::TooLarge)?;
+    let total_len = u32::try_from(new_total).map_err(|_| DecodeError::TooLarge)?;
+    let began = out.len();
+    out.reserve(new_total);
+    out.extend_from_slice(&frame[..headers_end]);
+    let header = &mut out[began..began + RECORD_HEADER_LEN];
+    header[off::FLAGS] = flags.bits();
+    header[off::HDR_LEN..off::HDR_LEN + 4].copy_from_slice(&hdr_len.to_le_bytes());
+    let header_crc = crc32c::crc32c(&header[RECORD_HEADER_CRC_RANGE]);
+    header[off::HEADER_CRC..off::HEADER_CRC + 4].copy_from_slice(&header_crc.to_le_bytes());
+    out.extend_from_slice(payload);
+    if let Some(xxh3) = checksums.xxh3 {
+        out.extend_from_slice(&xxh3.to_le_bytes());
+    }
+    out.extend_from_slice(&checksums.body_crc.to_le_bytes());
+    out.extend_from_slice(&total_len.to_le_bytes());
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1898,6 +1956,212 @@ mod tests {
     }
 }
 
+/// Numbered messages as clients get them.
+#[cfg(test)]
+mod without_producer {
+    use super::*;
+    use crate::producer_mark::ProducerMark;
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
+
+    const HAS_PRODUCER: RecordFlags = RecordFlags::HAS_PRODUCER;
+
+    const THRESHOLD: usize = XXH3_PAYLOAD_THRESHOLD as usize;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Name {
+        Subject,
+        StreamTag,
+    }
+
+    fn encoded(record: &RecordView<'_>, name: Name, bytes: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        match name {
+            Name::Subject => encode_with_subject(record, bytes, &mut frame).unwrap(),
+            Name::StreamTag => encode_with_stream_tag(record, bytes, &mut frame).unwrap(),
+        };
+        frame
+    }
+
+    /// The frame of a record and that of the same one with a mark.
+    fn frames(
+        record: &RecordView<'_>,
+        name: (Name, &[u8]),
+        mark: &ProducerMark<'_>,
+    ) -> [Vec<u8>; 2] {
+        let checksums = BodyChecksums::compute(record.key, record.headers, record.payload);
+        let marked = RecordView {
+            flags: record.flags.with(HAS_PRODUCER),
+            headers: &mark.behind(record.headers, checksums),
+            ..*record
+        };
+        [*record, marked].map(|record| encoded(&record, name.0, name.1))
+    }
+
+    /// What a client gets instead of the frame at the start of `input`.
+    fn for_clients(input: &[u8]) -> Result<Vec<u8>, DecodeError> {
+        let mut out = b"before".to_vec();
+        let found = append_without_producer(input, &mut out);
+        let frame = out.split_off(6);
+        assert_eq!(out, b"before");
+        match found {
+            Ok(len) => assert_eq!(len, decoded_len(input).unwrap()),
+            Err(_) => assert_eq!(frame, b""),
+        }
+        found.map(|_| frame)
+    }
+
+    fn payload_len() -> impl Strategy<Value = usize> {
+        prop_oneof![0..300_usize, THRESHOLD - 400..THRESHOLD + 100]
+    }
+
+    proptest! {
+        #[test]
+        fn a_client_gets_the_frame_of_the_same_record_without_a_mark(
+            flags in prop_oneof![Just(0), Just(1), Just(0b1000_0000)],
+            key in proptest::collection::vec(any::<u8>(), 0..20),
+            headers in proptest::collection::vec(any::<u8>(), 0..300),
+            payload_len in payload_len(),
+            producer_id in proptest::collection::vec(any::<u8>(), 0..300),
+            name in prop_oneof![Just(Name::Subject), Just(Name::StreamTag)],
+            name_len in 0..20_usize,
+        ) {
+            let payload: Vec<u8> = (0..=250).cycle().take(payload_len).collect();
+            let record = RecordView {
+                seq: Seq::new(77),
+                timestamp_ms: 1234,
+                flags: RecordFlags::from_bits(flags),
+                key: &key,
+                headers: &headers,
+                payload: &payload,
+            };
+            let mark = ProducerMark { producer_id: &producer_id, epoch: 3, seq: 9 };
+            let [plain, marked] = frames(&record, (name, &vec![b'n'; name_len]), &mark);
+            for frame in [&plain, &marked] {
+                // Other frames follow it.
+                let input = [&frame[..], b"something else"].concat();
+                prop_assert!(for_clients(&input).as_ref() == Ok(&plain), "not the same bytes");
+            }
+        }
+    }
+
+    const MARK: ProducerMark<'_> = ProducerMark {
+        producer_id: b"billing",
+        epoch: 3,
+        seq: 9,
+    };
+
+    fn marked_frame(payload: &[u8]) -> Vec<u8> {
+        let record = RecordView {
+            seq: Seq::new(77),
+            timestamp_ms: 1234,
+            flags: RecordFlags::EMPTY,
+            key: b"key",
+            headers: b"hd",
+            payload,
+        };
+        let [_, marked] = frames(&record, (Name::Subject, b"orders.new"), &MARK);
+        marked
+    }
+
+    /// Flips single bits of a stored record. A client that gets it then either notices that, or it gets the message as it
+    /// was. Returns the bytes for which it is the latter.
+    fn damage(frame: &[u8], bits: impl Iterator<Item = (usize, u8)>) -> BTreeSet<usize> {
+        let intact = for_clients(frame).unwrap();
+        assert!(decode(&intact).is_ok());
+        let mut harmless = BTreeSet::new();
+        for (at, bit) in bits {
+            let mut damaged = frame.to_vec();
+            damaged[at] ^= 1 << bit;
+            let Ok(found) = for_clients(&damaged) else {
+                continue;
+            };
+            if found == intact {
+                harmless.insert(at);
+            } else {
+                assert!(decode(&found).is_err(), "bit {bit} of byte {at}");
+            }
+        }
+        harmless
+    }
+
+    /// The bytes of a stored record that a client does not need: who has published it, as which message, and the checksums
+    /// and the length of the record as it is stored.
+    fn not_for_clients(frame: &[u8], payload_len: usize, has_xxh3: [bool; 2]) -> BTreeSet<usize> {
+        let [stored, own] = has_xxh3.map(|is_there| if is_there { RECORD_XXH3_LEN } else { 0 });
+        let payload_end = frame.len() - RECORD_TRAILER_LEN - stored;
+        let fixed = payload_end - payload_len - 5;
+        let number = fixed - 16..fixed;
+        let id_end = number.start - 4 - own;
+        let id = id_end - MARK.producer_id.len()..id_end;
+        id.chain(number).chain(payload_end..frame.len()).collect()
+    }
+
+    #[test]
+    fn a_client_notices_damage() {
+        let frame = marked_frame(b"hello");
+        let bits = (0..frame.len()).flat_map(|at| (0..8).map(move |bit| (at, bit)));
+        let harmless = damage(&frame, bits);
+        assert_eq!(harmless, not_for_clients(&frame, 5, [false, false]));
+        assert_eq!(harmless.len(), 7 + 16 + 8);
+    }
+
+    /// The first of these has no second checksum any more when it is without its mark.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_client_notices_damage_to_a_long_message() {
+        for payload_len in [THRESHOLD - 20, THRESHOLD] {
+            let frame = marked_frame(&vec![7; payload_len]);
+            let has_xxh3 = payload_len == THRESHOLD;
+            let flags = decode(&for_clients(&frame).unwrap()).unwrap().0.flags;
+            assert_eq!(flags.contains(RecordFlags::HAS_XXH3), has_xxh3);
+            let around_payload = (0..120).chain(frame.len() - 30..frame.len());
+            let all = around_payload.chain([30_000, 60_000]);
+            let bits = all.map(|at| (at, u8::try_from(at % 8).unwrap()));
+            let expected = not_for_clients(&frame, payload_len, [true, has_xxh3]);
+            assert_eq!(damage(&frame, bits), expected);
+        }
+    }
+
+    #[test]
+    fn a_frame_that_is_not_whole_is_refused() {
+        let frame = marked_frame(b"hello");
+        for len in 0..frame.len() {
+            assert_eq!(for_clients(&frame[..len]), Err(DecodeError::Truncated));
+        }
+    }
+
+    /// Only the key opens an encrypted frame, so what is in it stays together. This also holds if it looks like a mark
+    /// wherever one could end.
+    #[test]
+    fn an_encrypted_frame_stays_as_it_is() {
+        let mark = MARK.behind(b"", BodyChecksums::compute(b"", b"", b""));
+        let (key_len, payload_len) = (2, 5);
+        let sealed_len = key_len + mark.len() + payload_len + AEAD_TAG_LEN;
+        for end in mark.len()..=sealed_len {
+            let mut sealed = vec![7; sealed_len];
+            sealed[end - mark.len()..end].copy_from_slice(&mark);
+            let (ciphertext, tag) = sealed.split_last_chunk::<AEAD_TAG_LEN>().unwrap();
+            let [key_len, hdr_len, payload_len] =
+                [key_len, mark.len(), payload_len].map(|len| u32::try_from(len).unwrap());
+            let mut frame = Vec::new();
+            encode_encrypted(
+                Seq::new(1),
+                0,
+                HAS_PRODUCER,
+                key_len,
+                hdr_len,
+                payload_len,
+                ciphertext,
+                tag,
+                &mut frame,
+            )
+            .unwrap();
+            assert_eq!(for_clients(&frame).as_ref(), Ok(&frame));
+        }
+    }
+}
+
 #[cfg(test)]
 mod proptests {
     use super::*;
@@ -1924,7 +2188,7 @@ mod proptests {
         ) {
             // Only COMPRESSED is a caller-controlled bit here; HAS_KEY is derived.
             let mut flags = if extra_flag { RecordFlags::COMPRESSED } else { RecordFlags::EMPTY };
-            if unknown_bit { flags = RecordFlags::from_bits(flags.bits() | 0b0100_0000); }
+            if unknown_bit { flags = RecordFlags::from_bits(flags.bits() | 0b1000_0000); }
             let rec = RecordView {
                 seq: Seq::new(seq), timestamp_ms: ts, flags,
                 key: &key, headers: &headers, payload: &payload,
@@ -1941,7 +2205,7 @@ mod proptests {
             prop_assert_eq!(got.payload, &payload[..]);
             prop_assert_eq!(got.flags.contains(RecordFlags::COMPRESSED), extra_flag);
             prop_assert_eq!(got.flags.contains(RecordFlags::HAS_KEY), !key.is_empty());
-            prop_assert_eq!(got.flags.unknown_bits().bits(), if unknown_bit { 0b0100_0000 } else { 0 });
+            prop_assert_eq!(got.flags.unknown_bits().bits(), if unknown_bit { 0b1000_0000 } else { 0 });
         }
 
         #[test]

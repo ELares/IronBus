@@ -520,21 +520,21 @@ mod tests {
     impl<F: Filesystem + Clone> Rig<F> {
         fn message(&self, offset: u64) -> OwnedRecord {
             // A stream in the shared log has none.
-            let subject = if self.is_shared {
-                String::new()
+            let (flags, subject) = if self.is_shared {
+                (RecordFlags::EMPTY, String::new())
             } else {
-                format!("jobs.{offset}")
+                (RecordFlags::HAS_SUBJECT, format!("jobs.{offset}"))
             };
             OwnedRecord {
                 offset: Offset::new(offset),
                 seq: Seq::new(offset),
                 timestamp_ms: 1000 + offset,
-                flags: RecordFlags::EMPTY,
+                flags,
                 key: Bytes::from(format!("key-{offset}")),
                 headers: Bytes::from(format!("headers-{offset}")),
                 payload: Bytes::from(format!("payload-{offset}")),
-                subject: Bytes::from(subject),
-                stream_tag: Bytes::new(),
+                name: Bytes::from(subject),
+                producer: Bytes::new(),
             }
         }
 
@@ -689,7 +689,7 @@ mod tests {
                     };
                     assert_eq!(found.timestamp_ms, time, "{context}");
                     let parts = |m: &OwnedRecord| {
-                        [&m.key, &m.headers, &m.payload, &m.subject].map(Bytes::clone)
+                        [&m.key[..], &m.headers, &m.payload, m.subject()].map(<[u8]>::to_vec)
                     };
                     assert_eq!(parts(found), parts(message), "{context}");
                 }
@@ -877,7 +877,7 @@ mod tests {
                             key: Bytes::new(),
                             headers: Bytes::new(),
                             payload: Bytes::new(),
-                            subject: Bytes::new(),
+                            name: Bytes::new(),
                             ..rig.message(offset)
                         };
                         sink.append_poison("a", &message, 6).unwrap();

@@ -111,7 +111,6 @@ use crate::offline::OfflineReader;
 use crate::segment::{OwnedRecord, StorageError, RECOVERY_WINDOW_BYTES};
 use crate::stream_logs::LogRange;
 use crate::streamset::{StreamError, StreamId};
-use bytes::Bytes;
 use ironbus_core::clock::Clock;
 use ironbus_core::codec;
 use ironbus_core::types::{Offset, RecordFlags};
@@ -581,22 +580,14 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             )));
         }
         // The blobs are refcounted slices of the shared read buffer the view borrows (zero-copy). A
-        // shared-WAL record carries a tag, never a subject, so `subject` is empty. The tag itself is
-        // carried in `stream_tag` so byte-capped read paths account the STORED frame size exactly
+        // shared-WAL record carries a tag, never a subject. The tag itself is
+        // its `name`, so byte-capped read paths account the STORED frame size exactly
         // (#1123 item 2), while the `HAS_STREAM_TAG` bit is CLEARED on the materialized record: the
         // tag is storage-internal demux state, and a downstream re-encode of this record (the
         // per-stream DLQ sink's forensic copy) must not claim a tag field it does not carry.
-        Ok(OwnedRecord {
-            offset,
-            seq: view.seq,
-            timestamp_ms: view.timestamp_ms,
-            flags: RecordFlags::from_bits(view.flags.bits() & !RecordFlags::HAS_STREAM_TAG.bits()),
-            key: run.bytes.slice_ref(view.key),
-            headers: run.bytes.slice_ref(view.headers),
-            payload: run.bytes.slice_ref(view.payload),
-            subject: Bytes::new(),
-            stream_tag: run.bytes.slice_ref(tag),
-        })
+        let mut record = OwnedRecord::from_view(offset, &run.bytes, &view, &[], tag);
+        record.flags = record.flags.without(RecordFlags::HAS_STREAM_TAG);
+        Ok(record)
     }
 
     /// This stream's DURABLE head in its stream-relative POSITION space: the position one past its
@@ -980,7 +971,8 @@ pub(crate) fn ranges_of_streams<F: Filesystem>(
             if record.offset.get() < reaped.logical_earliest {
                 continue;
             }
-            if let Some(id) = tag_to_stream_id(&record.stream_tag) {
+            // In the shared log, a record has the name of its stream.
+            if let Some(id) = tag_to_stream_id(&record.name) {
                 let name = id.name().to_string();
                 let range = ranges.entry(name).or_insert_with(|| after(0));
                 range.durable_head += 1;
@@ -2083,7 +2075,7 @@ mod tests {
     }
 
     /// The demuxed record CLEARS the storage-internal `HAS_STREAM_TAG` bit and carries the stored
-    /// tag in `stream_tag`, so `encoded_len` accounts the tag field's STORED bytes exactly (#1123
+    /// tag as its `name`, so `encoded_len` accounts the tag field's STORED bytes exactly (#1123
     /// item 2) while a downstream re-encode never claims a tag field it does not carry.
     #[test]
     fn demuxed_record_accounts_the_tag_field_and_clears_the_flag() {
@@ -2095,7 +2087,8 @@ mod tests {
         wal.sync().unwrap();
         let got = wal.read_at(&a, 0).unwrap().unwrap();
         assert!(!got.flags.contains(RecordFlags::HAS_STREAM_TAG));
-        assert_eq!(got.stream_tag.as_ref(), b"alpha");
+        assert_eq!(got.name.as_ref(), b"alpha");
+        assert_eq!(got.subject(), b"", "that is no subject");
         // The frame on disk is exactly one record: the accounted length must equal the durable
         // record bytes the log measured for it (the single source of truth for stored size).
         assert_eq!(

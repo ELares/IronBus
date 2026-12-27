@@ -66,6 +66,7 @@
 //! lives in the storage layer. The CI `ironbus-core is IO-free` gate enforces the no-IO rule.
 
 use crate::dedup::MAX_PRODUCER_ID_LEN;
+use crate::types::Offset;
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::collections::BinaryHeap;
@@ -255,6 +256,18 @@ struct TxnEntry {
     /// (the [`TxnTable::unresolved_before`] scan key), the RESOLVE instant once resolved (the
     /// tombstone-LRU recency key). Caller-injected; this module reads no clock.
     instant: u64,
+    /// Where the message of a committed transaction is, once it is stored.
+    committed_at: Option<Offset>,
+}
+
+impl TxnEntry {
+    fn new(state: TxnState, instant: u64) -> TxnEntry {
+        TxnEntry {
+            state,
+            instant,
+            committed_at: None,
+        }
+    }
 }
 
 /// The pure transactional-half-message lifecycle table (V2-M8, #640 part 1): the broker-side owner
@@ -347,6 +360,22 @@ impl TxnTable {
         self.resolved.get(txn_id).map(|e| e.state)
     }
 
+    /// Says where the message of a committed transaction is in its stream.
+    pub fn set_committed_at(&mut self, txn_id: &[u8], offset: Offset) {
+        let entry = self.resolved.get_mut(txn_id);
+        let is_committed = |e: &&mut TxnEntry| e.state == TxnState::Resolved(TxnOutcome::Committed);
+        if let Some(entry) = entry.filter(is_committed) {
+            entry.committed_at = Some(offset);
+        }
+    }
+
+    /// Where the message of a committed transaction is in its stream, as [`TxnTable::set_committed_at`] has said. A commit
+    /// that is repeated has the same answer as the first one.
+    #[must_use]
+    pub fn committed_at(&self, txn_id: &[u8]) -> Option<Offset> {
+        self.resolved.get(txn_id)?.committed_at
+    }
+
     /// Validates the id length at the boundary, the one structural reject shared by every verb.
     fn check_id_len(txn_id: &[u8]) -> Result<(), TxnError> {
         if txn_id.len() > MAX_TXN_ID_LEN {
@@ -387,13 +416,8 @@ impl TxnTable {
                 cap: self.config.max_prepared,
             });
         }
-        self.prepared.insert(
-            txn_id.to_vec(),
-            TxnEntry {
-                state: TxnState::Prepared,
-                instant: now,
-            },
-        );
+        self.prepared
+            .insert(txn_id.to_vec(), TxnEntry::new(TxnState::Prepared, now));
         self.prepared_by_age.insert((now, txn_id.to_vec()));
         Ok(PrepareDecision::Prepared)
     }
@@ -490,13 +514,8 @@ impl TxnTable {
     /// like any evicted tombstone.
     pub fn revert_resolved_to_prepared(&mut self, txn_id: &[u8], now: u64) {
         if self.resolved.remove(txn_id).is_some() {
-            self.prepared.insert(
-                txn_id.to_vec(),
-                TxnEntry {
-                    state: TxnState::Prepared,
-                    instant: now,
-                },
-            );
+            self.prepared
+                .insert(txn_id.to_vec(), TxnEntry::new(TxnState::Prepared, now));
             self.prepared_by_age.insert((now, txn_id.to_vec()));
         }
     }
@@ -536,13 +555,8 @@ impl TxnTable {
                 }
             }
         }
-        self.resolved.insert(
-            txn_id.to_vec(),
-            TxnEntry {
-                state: TxnState::Resolved(outcome),
-                instant: now,
-            },
-        );
+        let entry = TxnEntry::new(TxnState::Resolved(outcome), now);
+        self.resolved.insert(txn_id.to_vec(), entry);
         self.touch_resolved_lru(txn_id, now);
     }
 
@@ -610,28 +624,17 @@ impl TxnTable {
             self.prepared_by_age
                 .remove(&(prev.instant, txn_id.to_vec()));
         }
+        let entry = TxnEntry::new(state, instant);
         match state {
             TxnState::Prepared => {
-                self.prepared.insert(
-                    txn_id.to_vec(),
-                    TxnEntry {
-                        state: TxnState::Prepared,
-                        instant,
-                    },
-                );
+                self.prepared.insert(txn_id.to_vec(), entry);
                 self.prepared_by_age.insert((instant, txn_id.to_vec()));
             }
-            TxnState::Resolved(outcome) => {
+            TxnState::Resolved(_) => {
                 // A resolved restore supersedes any prepared restore for the same id and is NOT
                 // bounded by the tombstone cap (recovery rebuilds the durable truth); the cap applies
                 // only to live resolves. Insert directly and seed the LRU.
-                self.resolved.insert(
-                    txn_id.to_vec(),
-                    TxnEntry {
-                        state: TxnState::Resolved(outcome),
-                        instant,
-                    },
-                );
+                self.resolved.insert(txn_id.to_vec(), entry);
                 self.touch_resolved_lru(txn_id, instant);
             }
         }
@@ -921,6 +924,26 @@ mod tests {
         // It left the prepared set, entered the tombstone.
         assert_eq!(t.prepared_count(), 0);
         assert_eq!(t.resolved_tombstone_count(), 1);
+    }
+
+    /// Only a committed transaction has a message somewhere.
+    #[test]
+    fn a_commit_can_say_later_where_the_message_is() {
+        let mut t = table();
+        let id = b"tx1";
+        for resolve in [TxnTable::commit, TxnTable::rollback] {
+            t.set_committed_at(id, Offset::new(6));
+            assert_eq!(t.committed_at(id), None);
+            t.prepare(id, 10).unwrap();
+            t.set_committed_at(id, Offset::new(6));
+            assert_eq!(t.committed_at(id), None);
+            resolve(&mut t, id, 20).unwrap();
+            assert_eq!(t.committed_at(id), None);
+            t.set_committed_at(id, Offset::new(7));
+            let is_committed = t.state(id) == Some(TxnState::Resolved(TxnOutcome::Committed));
+            assert_eq!(t.committed_at(id), is_committed.then_some(Offset::new(7)));
+            t = table();
+        }
     }
 
     #[test]

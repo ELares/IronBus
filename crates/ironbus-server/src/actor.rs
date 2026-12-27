@@ -292,7 +292,8 @@ pub enum ProduceOutcome {
     /// The record is durable (the covering `commit_batch` completed); reply `PubAck` with this offset.
     Appended(Offset),
     /// A BENIGN dedup hit (#33): the `msg_id` was already in the producer's window, so nothing was
-    /// appended and this is the ORIGINAL offset. Reply `PubAckDuplicate` (`duplicate = true`,
+    /// appended and this is the ORIGINAL offset (or, for a repeated number, that of the producer's last
+    /// message). Reply `PubAckDuplicate` (`duplicate = true`,
     /// `rc = 0`), keep the session. Released only after the covering `commit_batch` (I2), so a hit on
     /// an id recorded earlier in the SAME uncommitted batch never replies before that id is durable.
     AppendedDuplicate(Offset),
@@ -305,7 +306,10 @@ pub enum ProduceOutcome {
     /// (the Kafka `OutOfOrderSequence` semantics), so a later retry of a skipped seq cannot
     /// double-append. Reply a stable error, keep the session (the producer can resync from the
     /// expected sequence). NOTHING was appended.
-    OutOfOrder,
+    OutOfOrder {
+        /// The number that is missing.
+        expected: u64,
+    },
     /// The durable-log byte cap shed (drop-new), or the disk is full: reply a stable "at capacity" error,
     /// keep the session.
     AtCapacity,
@@ -2233,7 +2237,9 @@ fn produce_once<F: Filesystem, C: Clock + Clone>(
         // A stale-epoch fence: nothing appended, reject (no fsync needed; nothing changed).
         Ok(crate::engine::AppendOutcome::Fenced { .. }) => ProduceOutcome::Fenced,
         // An out-of-order idempotent sequence (V2-M8): nothing appended, reject (no fsync needed).
-        Ok(crate::engine::AppendOutcome::OutOfOrder { .. }) => ProduceOutcome::OutOfOrder,
+        Ok(crate::engine::AppendOutcome::OutOfOrder { expected }) => {
+            ProduceOutcome::OutOfOrder { expected }
+        }
         Err(e) if e.is_at_capacity() => ProduceOutcome::AtCapacity,
         Err(e) if e.is_fatal() => ProduceOutcome::Fatal(e),
         Err(e) => ProduceOutcome::Failed(e),
@@ -3685,8 +3691,8 @@ fn process_produce<F, C>(
         // An out-of-order idempotent sequence (V2-M8): nothing was written (the gap is rejected so a
         // later retry of the skipped seq cannot double-append), so reply immediately; it does not join
         // the durable batch.
-        Ok(crate::engine::AppendOutcome::OutOfOrder { .. }) => {
-            send_outcome(&reply, ProduceOutcome::OutOfOrder);
+        Ok(crate::engine::AppendOutcome::OutOfOrder { expected }) => {
+            send_outcome(&reply, ProduceOutcome::OutOfOrder { expected });
         }
         // A shed or a hard error is known WITHOUT the sync (nothing was written), so reply immediately;
         // it does not join the durable batch.
@@ -5457,6 +5463,67 @@ mod tests {
             handle.with(|e| e.dedup_hits()).unwrap(),
             1,
             "one dedup hit counted"
+        );
+        let _ = recover(handle, actor);
+    }
+
+    /// A producer that sends a message again gets its answer when the first one is on the disk. In the meantime, the messages
+    /// after it can come.
+    #[test]
+    fn a_repeated_number_waits_for_the_sync_of_the_first_one() {
+        let (handle, actor, control) = rig();
+        let send = |seq| {
+            let identity = OwnedDedup {
+                producer_id: Bytes::from_static(b"p"),
+                epoch: 0,
+                msg_id: Bytes::new(),
+                seq: Some(seq),
+            };
+            let message = OwnedAppend {
+                dedup: Some(identity),
+                // Those of `append` are for a message without a number.
+                body_checksums: None,
+                ..append(b"with a number")
+            };
+            handle.produce_async(message).unwrap()
+        };
+        // With the first number, the broker makes the files for its producers. That takes syncs of its own.
+        let first = send(0).recv().unwrap();
+        assert!(matches!(first, ProduceOutcome::Appended(Offset::ZERO)));
+
+        control.close_sync_gate();
+        let (entered, release) = send_blocking_job(&handle);
+        entered.recv().unwrap();
+        let answers = [1, 1, 2, 4, 3, 0].map(send);
+        release.send(()).unwrap();
+        // The sync comes after all of them.
+        control.wait_for_sync_gate_entered(1);
+        let is_refused = |answer: &Receiver<_>| match answer.try_recv() {
+            Ok(ProduceOutcome::OutOfOrder { expected: 3 }) => true,
+            Ok(other) => panic!("{other:?} is too early"),
+            Err(_) => false,
+        };
+        assert_eq!(
+            answers.each_ref().map(is_refused),
+            [false, false, false, true, false, false]
+        );
+        control.open_sync_gate();
+        let offsets = answers.map(|answer| match answer.recv() {
+            Ok(ProduceOutcome::Appended(offset)) => Some((offset.get(), true)),
+            Ok(ProduceOutcome::AppendedDuplicate(offset)) => Some((offset.get(), false)),
+            _ => None,
+        });
+        let [stored, repeated] = [true, false].map(|is_new| move |offset| Some((offset, is_new)));
+        assert_eq!(
+            offsets,
+            [
+                stored(1),
+                repeated(1),
+                stored(2),
+                None,
+                stored(3),
+                repeated(3)
+            ]
         );
         let _ = recover(handle, actor);
     }

@@ -121,10 +121,10 @@ preservation guarantee for unknown flag bits is enforced on the storage side (ne
 and the wire codec does not strip bits, so a flag a newer producer sets is not silently
 dropped at the framing layer.
 
-Two exceptions are now DEFINED, both WIRE-ONLY producer-flag bits that the server STRIPS
+The exceptions are the WIRE-ONLY producer-flag bits 3 to 7, which the server STRIPS
 (`PUB_WIRE_ONLY_FLAGS`) before the byte becomes a stored `RecordFlags` (`Session::handle_pub` masks
-them off), and both sitting well above `RecordFlags::KNOWN` (`0b111`) so neither collides with any
-storage flag:
+them off). In a stored record most of these bits mean something else ([CONTRACTS.md](CONTRACTS.md),
+"RecordFlags"), and only the broker sets them there:
 
 - `PubBody.flags` bit 7 (`PUB_FLAG_HAS_DEDUP`, `0b1000_0000`) is the #33 wire-only signal that an
   opt-in dedup block follows the headers. A pre-#33 client that happened to set bit 7 on a no-dedup
@@ -136,6 +136,10 @@ storage flag:
   default (bit clear) is the unchanged at-least-once `PubAck` path, so an old client is byte-for-byte
   unchanged. It is an ADDITIVE flag only: the `FrameType` tag vocabulary is unchanged (the
   `type_tags_have_their_exact_frozen_wire_values` pin still holds).
+- `PubBody.flags` bit 5 (`PUB_FLAG_HAS_SEQ`, `0b0010_0000`) says that the dedup block ends with the
+  number of the message (#639). It only counts together with bit 7.
+- `PubBody.flags` bits 3 and 4 (`PUB_FLAG_ACK_LEVEL_MASK`, `0b0001_1000`) are the ack level of the
+  message (#494).
 
 ### Mixed-version rollout with write-path compression (#430, gated by #1066)
 
@@ -300,11 +304,11 @@ Distinct from an unknown VERSION (a hard refuse), an unknown FLAG BIT within a k
 is tolerated and preserved. This is the forward-compatibility seam that lets a future writer
 add a record flag without an older reader corrupting it.
 
-- `RecordFlags` (`crates/ironbus-core/src/types.rs`) defines `KNOWN` = `COMPRESSED | HAS_KEY
-  | HAS_XXH3` (= `0b111`). `unknown_bits()` returns the set bits outside that mask, and the
+- `RecordFlags` (`crates/ironbus-core/src/types.rs`) defines `KNOWN` as all flags that this
+  version has (`0b111_1111`). `unknown_bits()` returns the set bits outside that mask, and the
   raw byte is kept verbatim by `from_bits` / `bits`.
 - `codec::decode` reads `flags` from the CRC-protected header byte and carries it through
-  unchanged; the `roundtrip` proptest in `codec.rs` sets a high bit (`0b0100_0000`),
+  unchanged; the `roundtrip` proptest in `codec.rs` sets the free bit (`0b1000_0000`),
   round-trips a record through encode/decode, and asserts `unknown_bits()` reports exactly
   that bit while the known bits still decode correctly. The unit test
   `flags_unknown_bits_detected_and_preserved` pins the same property at the type level.

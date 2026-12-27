@@ -337,8 +337,8 @@ fn three_partitions(data: &Path) {
             key: Bytes::new(),
             headers: Bytes::new(),
             payload: Bytes::from(vec![b'a'; number as usize + 1]),
-            subject: Bytes::new(),
-            stream_tag: Bytes::new(),
+            name: Bytes::new(),
+            producer: Bytes::new(),
         };
         sink.append_poison("workers", &source, 6).unwrap();
     }
