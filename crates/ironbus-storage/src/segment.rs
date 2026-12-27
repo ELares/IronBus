@@ -1046,7 +1046,7 @@ pub(crate) struct Reserving {
 /// re-read per frame that straddles a window boundary). Peak recovery heap stays bounded by this
 /// window, except that a single frame larger than the window grows it just enough to fit that one
 /// frame — the same one-record bound the previous per-record path already tolerated.
-const RECOVERY_WINDOW_BYTES: usize = 256 * 1024;
+pub(crate) const RECOVERY_WINDOW_BYTES: usize = 256 * 1024;
 
 /// The byte stride between [`SegmentIndex`](crate::log) anchors (#537): one sparse anchor per this many
 /// bytes of frame data, Kafka's `.index` default interval. It bounds a resident dense-segment index's RAM to
@@ -1056,6 +1056,9 @@ const RECOVERY_WINDOW_BYTES: usize = 256 * 1024;
 /// budget while keeping the bounded scan tiny (~114 minimum-size frames). NOT an on-disk constant:
 /// the index is in-memory only, rebuilt from the durable frames on reopen, so changing it is a pure
 /// memory/latency trade with no format or recovery impact.
+///
+/// A record that has as many bytes itself has an anchor, too. So there can be up to twice as many anchors, if every other
+/// record is that long.
 pub(crate) const SEGMENT_INDEX_STRIDE_BYTES: u64 = 4096;
 
 /// An offset and the position in the segment file where the record with that offset starts. For the offset
@@ -1063,14 +1066,50 @@ pub(crate) const SEGMENT_INDEX_STRIDE_BYTES: u64 = 4096;
 pub(crate) type Position = (u64, u64);
 
 /// Adds the position of a record to the anchors of a seek index, unless the last anchor is less than
-/// [`SEGMENT_INDEX_STRIDE_BYTES`] before it.
-pub(crate) fn add_anchor(anchors: &mut Vec<Position>, at: Position) {
-    if anchors
-        .last()
-        .map_or(true, |last| at.1 >= last.1 + SEGMENT_INDEX_STRIDE_BYTES)
-    {
+/// [`SEGMENT_INDEX_STRIDE_BYTES`] before it. A record that has as many bytes itself always gets one, so that nobody has to
+/// read it who only wants the records before it.
+pub(crate) fn add_anchor(anchors: &mut Vec<Position>, at: Position, len: u64) {
+    let is_far = |last: &Position| at.1 >= last.1 + SEGMENT_INDEX_STRIDE_BYTES;
+    if len >= SEGMENT_INDEX_STRIDE_BYTES || anchors.last().map_or(true, is_far) {
         anchors.push(at);
     }
+}
+
+/// How many records a read wants at most, and how many bytes they can have together. The first one can have any size.
+pub(crate) type Limits = (usize, Option<usize>);
+
+/// How far a read has to go in the file for the records from the offset `start` on (#664). It starts at `from`, the last
+/// anchor that is not behind `start`, and `end` is where the last record ends that it may see. All records that the limits
+/// allow are in there, and always the one at `start`. What else is in there has a few KiB. Only if `start` has no anchor, it
+/// can be one long record that misses the limit by less than a stride.
+pub(crate) fn window_end(
+    anchors: &[Position],
+    from: Position,
+    start: u64,
+    (max_records, max_bytes): Limits,
+    end: u64,
+) -> u64 {
+    let position = |anchor: usize| anchors.get(anchor).map_or(end, |anchor| anchor.1.min(end));
+    // The record at `offset` ends where the next one starts that has an anchor, or before.
+    let behind = |offset: u64| position(anchors.partition_point(|anchor| anchor.0 <= offset));
+    let last = start.saturating_add((max_records as u64).saturating_sub(1));
+    let by_number = behind(last);
+    let by_size = max_bytes.map_or(end, |max| {
+        // The record at `start` is less than one stride after the last anchor.
+        let gap = if from.0 == start {
+            0
+        } else {
+            SEGMENT_INDEX_STRIDE_BYTES
+        };
+        let most = from.1.saturating_add(gap).saturating_add(max as u64);
+        let next = anchors.partition_point(|anchor| anchor.1 <= most);
+        let (before, after) = (position(next.saturating_sub(1)), position(next));
+        // So much between two anchors is one record. If it goes on beyond that point, it is too long.
+        let is_one = after.saturating_sub(before) >= 2 * SEGMENT_INDEX_STRIDE_BYTES;
+        let is_too_long = is_one && after > most;
+        behind(start).max(if is_too_long { before } else { most })
+    });
+    by_number.min(by_size)
 }
 
 /// Frames one PLAINTEXT record into `pending`, dispatching on the optional subject (#594) / stream-tag
@@ -3370,7 +3409,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         // trusted (identical to `scan`).
         if let Some(footer) = self.stored_footer()? {
             let body_end = self.file_len - footer_len;
-            let walk = self.scan_body_streaming(header_end, body_end, |_| {})?;
+            let walk = self.scan_body_streaming(header_end, body_end, |_, _| {})?;
             let ends_at_footer = walk.clean && header_end + walk.cursor == body_end;
             let body_matches =
                 u64::from(footer.record_count) == walk.count && footer.last_seq == walk.last_seq;
@@ -3403,8 +3442,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         }
 
         let mut anchors = Vec::new();
-        let walk = self.scan_body_streaming(header_end, self.file_len, |at| {
-            add_anchor(&mut anchors, at);
+        let walk = self.scan_body_streaming(header_end, self.file_len, |at, len| {
+            add_anchor(&mut anchors, at, len);
         })?;
         Ok(RecoveryScan {
             header: self.header,
@@ -3427,7 +3466,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
     /// Streams `[start, end)` one record at a time, validating each frame and the
     /// sequence run, stopping at the first torn or corrupt frame. Peak memory is one
     /// bounded read window (`RECOVERY_WINDOW_BYTES`), or a single over-window frame,
-    /// never the whole region. Calls `on_record` with the position of each valid record. Returns the valid
+    /// never the whole region. Calls `on_record` with the position and the length of each valid record. Returns the valid
     /// record count, the maximum record timestamp, the last valid sequence, the bytes
     /// consumed, and whether the region decoded cleanly. A valid frame with an
     /// out-of-order sequence is a hard error, the same structural check `Log::recover`
@@ -3436,7 +3475,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         &self,
         start: u64,
         end: u64,
-        mut on_record: impl FnMut(Position),
+        mut on_record: impl FnMut(Position, u64),
     ) -> Result<BodyWalk, StorageError> {
         // The reused read window: `win` holds the file bytes `[win_start, win_start + win.len())`.
         // Frames are decoded out of this window (byte-for-byte the same header/body/CRC/sequence
@@ -3543,7 +3582,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             // timestamps are not monotonic, so recovery must reconstruct the same max the writer
             // tracked, for the age-retention reaper.
             max_timestamp_ms = max_timestamp_ms.max(timestamp_ms);
-            on_record((self.header.base_offset.get() + count, pos));
+            let offset = self.header.base_offset.get() + count;
+            on_record((offset, pos), consumed as u64);
             count += 1;
             pos += consumed as u64;
         }

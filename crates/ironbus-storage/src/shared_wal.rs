@@ -108,7 +108,7 @@ use crate::log::{
 };
 use crate::loss::LossReport;
 use crate::offline::OfflineReader;
-use crate::segment::{OwnedRecord, StorageError};
+use crate::segment::{OwnedRecord, StorageError, RECOVERY_WINDOW_BYTES};
 use crate::stream_logs::LogRange;
 use crate::streamset::{StreamError, StreamId};
 use bytes::Bytes;
@@ -254,11 +254,6 @@ impl<F: Filesystem, C: Clock> std::fmt::Debug for SharedWal<F, C> {
     }
 }
 
-/// The chunk size (in records) of the recovery demux scan: read this many raw frames per positioned
-/// read while rebuilding the per-stream index, so recovery is O(records) with a bounded per-read
-/// buffer rather than one syscall per record or one buffer for the whole log.
-const RECOVERY_SCAN_CHUNK: usize = 1024;
-
 /// The file name of the shared WAL's crash-safe REAP (demux-floor) checkpoint, under
 /// [`SHARED_WAL_SUBDIR`] beside the shared log's segments. See the module docs: written and fsynced
 /// BEFORE any segment is unlinked, so per-stream positions survive a crash anywhere in a reap.
@@ -337,8 +332,8 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     /// demultiplexing each record's stored tag into the per-stream index and numbering each stream's
     /// survivors from its checkpointed base in `bases`. Returns the count of records whose tag was
     /// absent or not a valid stream name (undecodable — placed under no stream). The scan reads at
-    /// most [`RECOVERY_SCAN_CHUNK`] raw frames per positioned read, so peak memory is one chunk, not
-    /// the whole log. Only the DURABLE prefix (below the flushed head) is scanned, which is exactly
+    /// most [`RECOVERY_WINDOW_BYTES`] at a time, or one record if that is longer, and not the whole
+    /// log at once. Only the DURABLE prefix (below the flushed head) is scanned, which is exactly
     /// the longest valid prefix the shared log's own recovery already established.
     ///
     /// A stream present in `bases` but with NO surviving record still gets a slot (its base alone):
@@ -359,9 +354,9 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         let flushed = self.log.flushed_offset().get();
         let mut cursor = self.logical_earliest;
         while cursor < flushed {
-            let (run, _next) =
-                self.log
-                    .read_range_raw(Offset::new(cursor), RECOVERY_SCAN_CHUNK, None)?;
+            let window = Some(RECOVERY_WINDOW_BYTES);
+            let from = Offset::new(cursor);
+            let (run, _next) = self.log.read_range_raw(from, usize::MAX, window)?;
             if run.record_count == 0 {
                 // The durable range `[logical_earliest, flushed)` of the shared commit log is
                 // contiguous BY CONSTRUCTION: the only prefix remover is the checkpointed reap

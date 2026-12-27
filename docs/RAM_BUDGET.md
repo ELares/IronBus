@@ -214,10 +214,15 @@ What the OS keeps in the PAGE CACHE for the segment files is a separate matter:
 it is reclaimable kernel memory the OS drops under pressure, it is shared, and
 it is not the broker's private RSS. It can show up in coarse "used memory"
 tools but does not count against the broker's resident heap the way terms 1 to
-3 do. The read path (`Log::read_from`) materializes at most one record at a
-time into a batch `Vec` (`Engine::poll` reads `read_from(off, 1)`), so a
-delivery never pulls a credit-sized batch into RAM at once; the in-flight RAM
-is accounted in term 1, not here.
+3 do.
+
+A read takes from the file what it returns, and a few KiB more (`window_end` in
+`crates/ironbus-storage/src/segment.rs`). For a consumer group, that is one
+message at a time (`Engine::poll`). For a batch, a streaming consumer or a
+follower, it is as much as the request allows, and one message at least. The
+answers that the messages go into are in section 1. A search by time and the
+start of a shared log have to look at many messages. They take 256 KiB at a time,
+or one message if it is longer.
 
 ### 5. Fixed overhead
 
@@ -337,7 +342,7 @@ segment on every delivery
 ([#483](https://github.com/ELares/IronBus/issues/483),
 [#537](https://github.com/ELares/IronBus/issues/537);
 `crates/ironbus-storage/src/log.rs`, `SegmentIndex` / `CompactedIndex`). It is
-SPARSE — Kafka's `.index` design — holding ONE `(offset, byte position)` anchor per
+SPARSE, like Kafka's `.index`: it holds ONE `(offset, byte position)` anchor per
 `SEGMENT_INDEX_STRIDE_BYTES` (**4 KiB**) of frame data, NOT one per record, so its
 RAM is `O(region_bytes / stride)` **independent of the record count**:
 
@@ -347,16 +352,20 @@ edge-tiny (max_segment_bytes = 8 MiB):
                   = (8 MiB / 4 KiB) x 16 B = 2048 x 16 B = 32 KiB per resident segment
 ```
 
+A record that has 4 KiB or more itself always gets an anchor, so that a read can
+end before it. In the worst case, short and long records take turns, and there are
+up to twice as many anchors: 64 KiB per resident segment for edge-tiny.
+
 This matters because the index is built per OPEN segment and held while it is read,
 so a slow or replaying consumer (or a follower read) can pin SEVERAL sealed segments
 resident at once. A DENSE one-entry-per-record index — the pre-#537 shape — would
 have cost one `u64` per record: a fully-packed 8 MiB edge segment of 36-byte frames
 is ~233k records ~= **1.86 MiB** of index PER segment, scaling with the record count
 and the read working set, and was UNACCOUNTED here. The sparse index replaces that
-with a flat ~32 KiB/segment that does not grow as small records pack in; the read
+with at most 64 KiB/segment, and it does not grow as small records pack in; the read
 seeks to the nearest anchor and forward-scans at most one stride (~114 minimum-size
-frames), a bounded constant. Even pinning, say, 16 resident segments is ~512 KiB —
-under 1% of the 64 MiB ceiling.
+frames), a bounded constant. Even pinning, say, 16 resident segments takes at most
+1 MiB, under 2% of the 64 MiB ceiling.
 
 It is RESIDENT-ONLY and never persisted: built on first read (or seeded as the
 active segment appends), EVICTED the instant a segment is retired (reap, force-reap,

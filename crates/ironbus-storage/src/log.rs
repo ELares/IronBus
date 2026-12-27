@@ -21,8 +21,8 @@ use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
 use crate::open_segments::Permit;
 use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
-    add_anchor, write_footer, OwnedRecord, Position, RawByteRun, RecoveryScan, Reserving,
-    SegmentReader, SegmentWriter, StorageError,
+    add_anchor, window_end, write_footer, Limits, OwnedRecord, Position, RawByteRun, RecoveryScan,
+    Reserving, SegmentReader, SegmentWriter, StorageError,
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::{self, BodyChecksums, RecordView};
@@ -474,6 +474,9 @@ pub enum HousekeepingStep {
 /// pause a disk in trouble would get no rest.
 pub const HOUSEKEEPING_PAUSE_NANOS: u64 = 10_000_000_000;
 
+/// How many bytes of records a search by time takes into memory at a time. It can have to look at many.
+const SEARCH_WINDOW_BYTES: usize = 256 * 1024;
+
 /// What is left to do about segment files that are not, or no longer, part of the log.
 ///
 /// Such a file does no harm as long as the segments are there whose messages it has too: [`Log::open`] knows
@@ -686,7 +689,7 @@ struct SegmentIndex {
     /// anchor's offset, so any in-range offset resolves to an anchor at or before it.
     base_offset: u64,
     /// The SPARSE `(offset, frame START byte position)` anchors, ascending by offset: one per
-    /// `stride` bytes of frame data, NOT one per record (#537).
+    /// `stride` bytes of frame data, NOT one per record (#537), and one for each record that is as long.
     anchors: Vec<(u64, u64)>,
     /// How many records this index covers: the covered offset range is `[base_offset, base_offset +
     /// record_count)`. Tracked separately from `anchors.len()` because the index is SPARSE (far
@@ -739,18 +742,15 @@ impl SegmentIndex {
     /// Takes in the record appended at `offset`, whose frame starts at `pos` and is `len` bytes long.
     fn append(&mut self, offset: u64, pos: u64, len: u64) {
         debug_assert_eq!(self.covered_end(), offset, "the index covers every record");
-        add_anchor(&mut self.anchors, (offset, pos));
+        add_anchor(&mut self.anchors, (offset, pos), len);
         self.record_count = self.record_count.saturating_add(1);
         self.valid_end = pos.saturating_add(len);
     }
 
-    /// The damaged range that `offset` lies in, if any.
-    fn damage_at(&self, offset: u64) -> Option<DamagedRange> {
+    /// The damaged range that `offset` lies in, or else the next one behind it.
+    fn damage_from(&self, offset: u64) -> Option<DamagedRange> {
         let next = self.damaged.partition_point(|range| range.to <= offset);
-        self.damaged
-            .get(next)
-            .copied()
-            .filter(|range| range.from <= offset)
+        self.damaged.get(next).copied()
     }
 
     /// The SEEK target for log offset `offset`: the `(anchor offset, anchor byte position)` of the
@@ -772,44 +772,6 @@ impl SegmentIndex {
     /// the next appended record to the active segment will carry.
     fn covered_end(&self) -> u64 {
         self.base_offset.saturating_add(self.record_count)
-    }
-
-    /// The WINDOW-BOUNDED read-end (#664): the byte position past which a read that wants the
-    /// records in `[from_offset, from_offset + want_records)` need not look. A seek-and-scan-forward
-    /// reads `[anchor_byte, read_end)` into one buffer up front; before #664 `read_end` was the
-    /// SEGMENT-WIDE `flushed_end`, so a forward streaming drain read `O(distance-to-segment-end)`
-    /// bytes per fetch and was `O(N^2)` overall. This bounds the read to the FIRST sparse anchor
-    /// STRICTLY ABOVE the last wanted offset (`from_offset + want_records`): every wanted record lies
-    /// below that anchor's byte position, so the read covers the window plus at most one extra stride
-    /// of slack — `O(want + stride)` bytes, INDEPENDENT of how far `from_offset` sits from the
-    /// segment end. When no anchor lies above the window (the window reaches the indexed tail) the
-    /// bound is the full `flushed_end`, exactly the pre-#664 behavior for that (final) window.
-    ///
-    /// `want_records == 0` (or a `want` that overflows) falls back to `flushed_end`: the caller
-    /// returns nothing anyway, and a conservative (larger) read-end is always correct — it only ever
-    /// reads MORE bytes, never wrong ones (the per-record `max`/`flushed` filters still bound the
-    /// returned run). The result is clamped to `flushed_end`, so a window-bounded read never reaches
-    /// past the durable, in-file prefix.
-    fn window_read_end(&self, from_offset: u64, want_records: usize, flushed_end: u64) -> u64 {
-        let want = want_records as u64;
-        if want == 0 {
-            return flushed_end;
-        }
-        // The first offset PAST the window. Saturating: an enormous `want` (e.g. `usize::MAX`)
-        // resolves to `u64::MAX`, for which no anchor is strictly above => the bound is `flushed_end`
-        // (the whole prefix), correctly degrading to "read to the end" for an unbounded fetch.
-        let window_end = from_offset.saturating_add(want);
-        // The first anchor whose OFFSET is strictly greater than `window_end`. Its byte position is a
-        // safe upper bound: every record with offset `< window_end` has its frame entirely below it
-        // (anchors mark frame STARTS, ascending). `partition_point` is O(log anchors).
-        let idx = self
-            .anchors
-            .partition_point(|&(anchor_off, _)| anchor_off <= window_end);
-        let bound = self
-            .anchors
-            .get(idx)
-            .map_or(flushed_end, |&(_, byte_pos)| byte_pos);
-        bound.min(flushed_end)
     }
 }
 
@@ -4713,7 +4675,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 // This segment, and every later one, begins beyond the durable end.
                 break;
             }
-            if out.len() >= max {
+            let is_full = max_bytes.is_some_and(|cap| byte_total >= cap) && !out.is_empty();
+            if is_full || out.len() >= max {
                 break;
             }
             match self.read_slot_into(slot, &bounds, &mut out, &mut byte_total) {
@@ -4798,16 +4761,16 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             self.ensure_segment_local(slot.id)?;
         }
         let remaining = bounds.max - out.len();
+        let budget = bounds.max_bytes.map(|cap| cap.saturating_sub(*byte_total));
         let seg_start = bounds.start_v.max(slot.covered_base_offset());
         // A read that falls short of what the segment holds has met the byte cap or a damaged record. Either
         // way it ends there, and the next one goes on from there or reports the damage.
         let (records, gap, complete) = if let Some(cover) = &slot.compacted_covered {
-            let budget = bounds.max_bytes.map(|cap| cap.saturating_sub(*byte_total));
             let (records, complete) =
                 self.read_compacted(slot.id, cover, seg_start, remaining, budget)?;
             (records, 0, complete)
         } else {
-            self.read_dense(slot, seg_start, remaining, |reader, seek| {
+            self.read_dense(slot, seg_start, (remaining, budget), |reader, seek| {
                 // No byte cap here: the records before `seg_start` would be charged to it.
                 // `push_record` applies it.
                 let first = Offset::new(seek.from.0);
@@ -4917,7 +4880,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return Ok((empty, Some(Offset::new(tail))));
         }
         let seg_start = start_v.max(slot.base_offset);
-        let (trimmed, rest) = self.read_dense(slot, seg_start, max_records, |reader, seek| {
+        let limits = (max_records, max_bytes);
+        let (trimmed, rest) = self.read_dense(slot, seg_start, limits, |reader, seek| {
             // No byte cap on the raw read when there is a leading gap: the trimmed frames would mis-charge
             // it. When there is NO gap (`gap == 0`, the common case where the anchor lands exactly on
             // `seg_start`) the byte cap binds the read directly, identical to `read_range`.
@@ -5012,7 +4976,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return Ok((None, Some(Offset::new(tail))));
         }
         let seg_start = start_v.max(slot.base_offset);
-        let found = self.read_dense(slot, seg_start, max_records, |reader, seek| {
+        let limits = (max_records, max_bytes);
+        let found = self.read_dense(slot, seg_start, limits, |reader, seek| {
             // The byte cap as in `read_range_raw`.
             let raw_max_bytes = if seek.gap == 0 { max_bytes } else { None };
             // The anchor run over this single segment: ONE bulk window read + an in-memory walk that also
@@ -6711,11 +6676,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(result)
     }
 
-    /// Where a read of up to `max` records from `offset` on starts in the file and how far it goes (#483,
-    /// #537): at the nearest anchor at or before `offset`, and past the last wanted record by one stride at
-    /// most (#664), so that it reads `O(max + stride)` bytes wherever in the segment it starts. It stays
-    /// below the flushed end in any case: an appended record is in the index at once, but maybe not in the
-    /// file yet.
+    /// Where a read of the records from `offset` on starts in the file and how far it goes (#483, #537): at the
+    /// nearest anchor at or before `offset`, and not much further than its limits allow ([`window_end`]),
+    /// wherever in the segment it starts. It stays below the flushed end in any case: an appended record is in
+    /// the index at once, but maybe not in the file yet.
     ///
     /// # Errors
     /// Returns [`StorageError::Damaged`] if the record at `offset` is known to be damaged, or an IO error
@@ -6724,32 +6688,33 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         &self,
         slot: &SegmentSlot,
         offset: u64,
-        max: usize,
+        limits: Limits,
     ) -> Result<Seek, StorageError> {
         let flushed = self.flushed_offset.get();
         self.with_segment_index(slot, |idx| {
-            if let Some(range) = idx.damage_at(offset) {
+            let damage = idx.damage_from(offset);
+            if let Some(range) = damage.filter(|range| range.from <= offset) {
                 return Err(StorageError::Damaged(range));
             }
+            // A read ends before a damaged record, however many bytes that has.
+            let readable_end = damage.map_or(idx.flushed_end, |range| range.start_byte);
             let from = idx.seek_anchor(offset);
             let gap = usize::try_from(offset - from.0).unwrap_or(usize::MAX);
             let end = idx.covered_end().min(flushed);
-            let left = end.saturating_sub(from.0);
+            let left = usize::try_from(end.saturating_sub(from.0)).unwrap_or(usize::MAX);
             Ok(Seek {
                 from,
-                read_end: idx.window_read_end(offset, max, idx.flushed_end),
+                read_end: window_end(&idx.anchors, from, offset, limits, readable_end),
                 gap,
-                want: max
-                    .saturating_add(gap)
-                    .min(usize::try_from(left).unwrap_or(usize::MAX)),
+                want: limits.0.saturating_add(gap).min(left),
                 end,
             })
         })?
     }
 
-    /// Reads up to `max` records of the dense segment `slot` from `offset` on. `read` does the reading and
-    /// returns `None` if it cannot get at the record at `offset`. That record, or one the read had to step
-    /// over, is damaged then: this finds out which, and tries again if it was one before `offset`.
+    /// Reads the records of the dense segment `slot` from `offset` on, as many as the limits allow. `read` does the
+    /// reading and returns `None` if it cannot get at the record at `offset`. That record, or one the read had to
+    /// step over, is damaged then: this finds out which, and tries again if it was one before `offset`.
     ///
     /// # Errors
     /// Returns [`StorageError::Damaged`] if the record at `offset` is damaged, or an IO error.
@@ -6757,18 +6722,18 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         &self,
         slot: &SegmentSlot,
         offset: u64,
-        max: usize,
+        limits: Limits,
         read: impl Fn(&Arc<SegmentReader<F::File>>, &Seek) -> Result<Option<T>, StorageError>,
     ) -> Result<T, StorageError> {
         // #808: reuse an opened reader for a SEALED segment (the consume hot path: Tier-W polls
         // `read_from(off, 1)` per delivered message), re-opening only the growing active segment.
         let reader = self.sealed_reader_for(slot.id)?;
-        let seek = self.seek_in_segment(slot, offset, max)?;
+        let seek = self.seek_in_segment(slot, offset, limits)?;
         if let Some(found) = read(&reader, &seek)? {
             return Ok(found);
         }
         self.survey_damage(slot, offset, &reader)?;
-        let seek = self.seek_in_segment(slot, offset, max)?;
+        let seek = self.seek_in_segment(slot, offset, limits)?;
         read(&reader, &seek)?.ok_or_else(|| unstable_read(slot.id))
     }
 
@@ -6909,11 +6874,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 return Ok((Vec::new(), true));
             };
             let end_of = |n: usize| survivors.get(n).map_or(idx.valid_end, |next| next.1);
+            let limit = max_bytes.map_or(u64::MAX, |max| start.saturating_add(max as u64));
+            let wanted = survivors.len().min(max);
+            let fits = |n: &usize| end_of(*n) <= limit;
+            let count = (1..=wanted).take_while(fits).count().max(1);
             let records = reader.scan_compacted_range(
                 start,
                 reader.header().base_offset.get(),
                 reader.header().base_seq.get(),
-                end_of(max),
+                end_of(count),
                 max,
                 max_bytes,
             )?;
@@ -6926,7 +6895,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     .first()
                     .map_or_else(|| unstable_read(id), |range| StorageError::Damaged(*range)));
             }
-            let complete = records.len() == survivors.len().min(max);
+            let complete = records.len() == wanted;
             Ok((records, complete))
         })?
     }
@@ -7171,14 +7140,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 // No anchors (a compacted segment, or a resumed active one): scan the whole readable range.
                 (base, seg_end)
             };
-        // Read the bounded window (CRC-validated, compaction-hole-aware) and return the first match. A read
-        // ends at a damaged record. If the match that must lie in the window was that one, the next match can
-        // be anywhere behind it.
+        // Read the bounded window (CRC-validated, compaction-hole-aware) and return the first match. That goes
+        // bit by bit, because the records in it can have any size. A read also ends at a damaged record. If the
+        // match that must lie in the window was that one, the next match can be anywhere behind it.
         let mut from = scan_from;
         let mut scan_bound = scan_bound.min(seg_end);
         while from < scan_bound {
             let want = usize::try_from(scan_bound - from).unwrap_or(usize::MAX);
-            let records = match self.read_range(Offset::new(from), want, None) {
+            let window = Some(SEARCH_WINDOW_BYTES);
+            let records = match self.read_range(Offset::new(from), want, window) {
                 Err(StorageError::Damaged(range)) => {
                     from = range.to;
                     scan_bound = seg_end;

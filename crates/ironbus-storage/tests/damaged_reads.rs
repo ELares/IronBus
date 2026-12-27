@@ -215,6 +215,26 @@ fn lock_free<F: Filesystem>(
     Ok(out)
 }
 
+/// The same with raw frames. Nobody checks these, not even the first one. So a reader that cannot use it asks the log.
+fn lock_free_raw<F: Filesystem>(
+    plane: &ReadPlane<F>,
+    log: &Log<F, ManualClock>,
+    from: Offset,
+    max: usize,
+    max_bytes: Option<usize>,
+) -> Result<Vec<(u64, Vec<u8>)>, StorageError> {
+    let read = plane.read_range_raw(from, max, max_bytes)?;
+    if read.run.record_count == 0 {
+        // There is something, so this is not the end.
+        assert_eq!(read.fallback_from, Some(from.get()));
+    }
+    if codec::decode(&read.run.bytes).is_err() {
+        return raw(log, from, max, max_bytes);
+    }
+    let first = read.run.first_offset;
+    Ok(decode_run(&read.run.bytes, first, read.run.record_count))
+}
+
 /// Checks that every way to read the log reports the same records as lost, now and when it is read again.
 fn check_every_read<F: Filesystem + Clone>(
     fixture: &Fixture<F>,
@@ -222,6 +242,9 @@ fn check_every_read<F: Filesystem + Clone>(
     lost: &[u64],
 ) {
     let mut below = |n: u64| usize::try_from(rng.next_u64() % n).unwrap();
+    // A read can have a few messages, or a part of a long one.
+    let longest = fixture.written.iter().map(Vec::len).max().unwrap();
+    let limit = 4 * longest as u64;
     let plane = &fixture.log.read_plane().unwrap();
     for _ in 0..2 {
         assert_eq!(
@@ -229,7 +252,23 @@ fn check_every_read<F: Filesystem + Clone>(
             lost
         );
         assert_eq!(
-            fixture.drain(|log, from| lock_free(plane, log, from, 1 + below(9), Some(below(900)))),
+            fixture.drain(|log, from| lock_free(
+                plane,
+                log,
+                from,
+                1 + below(9),
+                Some(below(limit))
+            )),
+            lost
+        );
+        assert_eq!(
+            fixture.drain(|log, from| lock_free_raw(
+                plane,
+                log,
+                from,
+                1 + below(9),
+                Some(below(limit))
+            )),
             lost
         );
         assert_eq!(fixture.drain(|log, from| records(log, from, 1, None)), lost);
@@ -239,22 +278,28 @@ fn check_every_read<F: Filesystem + Clone>(
         );
         assert_eq!(fixture.drain(|log, from| raw(log, from, 1_000, None)), lost);
         assert_eq!(
-            fixture.drain(|log, from| records(log, from, 1 + below(20), Some(below(900)))),
+            fixture.drain(|log, from| records(log, from, 1 + below(20), Some(below(limit)))),
             lost
         );
         assert_eq!(
-            fixture.drain(|log, from| raw(log, from, 1 + below(20), Some(below(900)))),
+            fixture.drain(|log, from| raw(log, from, 1 + below(20), Some(below(limit)))),
             lost
         );
     }
 }
 
-fn check_random_damage(seed: u64) {
+fn check_random_damage(seed: u64, has_long_messages: bool) {
     let mut rng = SplitMix64::new(seed);
     let mut below = |n: u64| rng.next_u64() % n;
-    let mut fixture = Fixture::new(InMemoryFs::new(), 200 + below(3_000));
+    let max_segment_bytes = if has_long_messages { 100_000 } else { 3_000 };
+    let mut fixture = Fixture::new(InMemoryFs::new(), 200 + below(max_segment_bytes));
     for _ in 0..10 + below(80) {
-        let len = below(150);
+        let len = match below(4) {
+            // The seek index has a place for each message with 4 KiB or more.
+            0 if has_long_messages => below(20_000),
+            1 if has_long_messages => 3_950 + below(200),
+            _ => below(150),
+        };
         fixture.append(usize::try_from(len).unwrap());
     }
     fixture.log.sync().unwrap();
@@ -288,7 +333,14 @@ fn check_random_damage(seed: u64) {
 #[test]
 fn every_offset_is_delivered_or_reported_exactly_once() {
     for seed in 0..150 {
-        check_random_damage(seed);
+        check_random_damage(seed, false);
+    }
+}
+
+#[test]
+fn every_offset_is_delivered_or_reported_exactly_once_among_long_messages() {
+    for seed in 0..100 {
+        check_random_damage(seed, true);
     }
 }
 

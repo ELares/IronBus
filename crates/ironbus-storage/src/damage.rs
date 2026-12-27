@@ -173,7 +173,7 @@ impl Survey {
     /// Takes in the intact record at `at`.
     fn add_intact(&mut self, at: Position, len: u64, timestamp_ms: u64) {
         if at.0 == self.next {
-            add_anchor(&mut self.anchors, at);
+            add_anchor(&mut self.anchors, at, len);
         } else {
             self.anchors.push(at);
         }
