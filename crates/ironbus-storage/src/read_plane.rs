@@ -90,7 +90,9 @@ fn plane_reader_cache_cap() -> usize {
 }
 use crate::naming::segment_file_name;
 use crate::open_segments::Permit;
-use crate::segment::{OwnedRecord, RawByteRun, SegmentReader, StorageError};
+use crate::segment::{
+    window_end, Limits, OwnedRecord, Position, RawByteRun, SegmentReader, StorageError,
+};
 use ironbus_core::types::Offset;
 
 /// The lazily-opened [`SegmentReader`] cache for a [`SealedSnapshot`] (#808): one `OnceLock` per sealed
@@ -171,8 +173,9 @@ pub(crate) struct SealedSegment {
     /// anchors) so the snapshot's offset-to-segment search stays exact across the offloaded range.
     pub(crate) remote: bool,
     /// The SPARSE `(offset, frame START byte position)` anchors, ascending by offset: one per
-    /// `stride` bytes of frame data (#537). Empty for a compacted slot. A read seeks to the nearest
-    /// anchor at or before the target and scans forward at most one stride to it.
+    /// `stride` bytes of frame data (#537), and one for each record that is as long. Empty for a
+    /// compacted slot. A read seeks to the nearest anchor at or before the target and scans forward at
+    /// most one stride to it.
     pub(crate) anchors: Vec<(u64, u64)>,
     /// The byte offset at which the segment's durable record region ends (its footer start): the
     /// read-forward upper bound, so a seek never materializes the trailing footer as a record. For a
@@ -202,30 +205,9 @@ impl SealedSegment {
             .copied()
     }
 
-    /// The WINDOW-BOUNDED read-end (#664), the off-actor twin of [`SegmentIndex::window_read_end`]:
-    /// the byte position past which a read wanting `[from_offset, from_offset + want_records)` need
-    /// not look. Before #664 the off-actor sealed read passed the segment-wide `valid_end` as the
-    /// read-end, so a forward streaming drain over a large sealed segment read
-    /// `O(distance-to-segment-end)` bytes per fetch (`O(N^2)` overall). This bounds the read to the
-    /// FIRST sparse anchor STRICTLY ABOVE `from_offset + want_records`, clamped to the segment's
-    /// `valid_end`: every wanted frame lies below that anchor, so the read covers the window plus at
-    /// most one stride of slack — `O(want + stride)` bytes. `want_records == 0` (or an overflowing
-    /// `want`) falls back to `valid_end`; a conservative (larger) read-end only ever reads MORE
-    /// bytes, never wrong ones (the per-record `max`/`flushed` filters bound the returned run).
-    fn window_read_end(&self, from_offset: u64, want_records: usize) -> u64 {
-        let want = want_records as u64;
-        if want == 0 {
-            return self.valid_end;
-        }
-        let window_end = from_offset.saturating_add(want);
-        let idx = self
-            .anchors
-            .partition_point(|&(anchor_off, _)| anchor_off <= window_end);
-        let bound = self
-            .anchors
-            .get(idx)
-            .map_or(self.valid_end, |&(_, byte_pos)| byte_pos);
-        bound.min(self.valid_end)
+    /// How far a read goes in this segment that starts at the anchor `from`. See [`window_end`].
+    fn window_end(&self, from: Position, start: u64, limits: Limits) -> u64 {
+        window_end(&self.anchors, from, start, limits, self.valid_end)
     }
 }
 
@@ -268,10 +250,21 @@ pub struct SealedRead {
     pub records: Vec<OwnedRecord>,
     /// `Some(off)` when the read stopped at a boundary the off-actor plane does not serve (the
     /// sealed prefix is exhausted at `off` but `off < flushed`, `off` lands on a compacted slot, or
-    /// the record at `off` is damaged):
+    /// the read starts with a damaged record at `off`):
     /// the caller resumes the read at `off` through the actor. `None` when the read is COMPLETE
-    /// off-actor (it hit `max`, the byte cap, or the flushed frontier within the sealed prefix).
+    /// off-actor (within the sealed prefix, it hit `max`, the byte cap, the flushed frontier, or a
+    /// damaged record after others).
     pub fallback_from: Option<u64>,
+}
+
+impl SealedRead {
+    /// A read that needs nothing from the log.
+    fn complete(records: Vec<OwnedRecord>) -> SealedRead {
+        SealedRead {
+            records,
+            fallback_from: None,
+        }
+    }
 }
 
 /// The outcome of a [`ReadPlane::read_range_raw`]: the ZERO-COPY raw byte run served off-actor from
@@ -291,10 +284,11 @@ pub struct RawSealedRead {
     /// `flushed`.
     pub run: RawByteRun,
     /// `Some(off)` when more flushed offsets remain that this single-segment raw read did not serve
-    /// (the run hit its segment's end below `flushed`, or the start landed on the active tail or a
-    /// compacted slot): the caller resumes at `off` (another raw read for the next sealed segment, or
-    /// the through-actor path for the active tail). `None` when the read is COMPLETE off-actor (it hit
-    /// `max`, the byte cap, or the flushed frontier within this segment).
+    /// (the run hit its segment's end below `flushed`, or the start landed on the active tail, a
+    /// compacted slot or a record with a damaged header): the caller resumes at `off` (another raw read
+    /// for the next sealed segment, or the through-actor path for the active tail). `None` when the read
+    /// is COMPLETE off-actor (within this segment, it hit `max`, the byte cap, the flushed frontier or a
+    /// record with a damaged header).
     pub fallback_from: Option<u64>,
 }
 
@@ -394,7 +388,7 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
     /// `Log::read_range` exactly (the differential test asserts identical results).
     ///
     /// Returns a [`SealedRead`] whose `fallback_from` is `Some(off)` when the run reached the active
-    /// tail (or a compacted slot, or a damaged record) below `flushed`, so the caller serves
+    /// tail (or a compacted slot) below `flushed`, or starts with a damaged record, so the caller serves
     /// `[off, flushed)` through the actor; `None` when the read completed within the sealed prefix.
     fn read_range(
         &self,
@@ -408,10 +402,7 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
         // snapshot race) still only ever serves the read-visible prefix.
         let visible_sealed_end = self.sealed_end.min(flushed);
         if max_records == 0 || start >= flushed {
-            return Ok(SealedRead {
-                records: Vec::new(),
-                fallback_from: None,
-            });
+            return Ok(SealedRead::complete(Vec::new()));
         }
         if start < self.oldest {
             return Err(StorageError::OffsetOutOfRange {
@@ -439,6 +430,10 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
             if out.len() >= max_records {
                 break;
             }
+            let left = max_bytes.map(|cap| cap.saturating_sub(byte_total));
+            if left == Some(0) && !out.is_empty() {
+                return Ok(SealedRead::complete(out));
+            }
             // A COMPACTED (v2, sparse) slot is served by the through-actor v2 scan, not this plane;
             // a REMOTE (offloaded, #643) slot is likewise served by the actor (which restores it from
             // the cold store). Either way hand the remainder back from this segment's covered base
@@ -454,9 +449,9 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
                 break;
             };
             let remaining = max_records - out.len();
-            // #664: bound the read span to the WINDOW (`remaining` records from `seg_start`), not the
-            // whole sealed segment, so a forward off-actor drain reads O(window) bytes per fetch.
-            let read_end = slot.window_read_end(seg_start, remaining);
+            // Read what is wanted, and not the whole rest of the segment (#664).
+            let from = (anchor_offset, byte_pos);
+            let read_end = slot.window_end(from, seg_start, (remaining, left));
             let gap = usize::try_from(seg_start.saturating_sub(anchor_offset)).unwrap_or(0);
             let visible_end = slot.covered_end().min(flushed);
             let below_visible =
@@ -487,16 +482,17 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
                 ) {
                     // A record/byte/flushed bound stopped the read WITHIN the sealed prefix: it is
                     // complete off-actor, no fallback.
-                    return Ok(SealedRead {
-                        records: out,
-                        fallback_from: None,
-                    });
+                    return Ok(SealedRead::complete(out));
                 }
             }
             if read < want {
-                // The next record is damaged. The log can tell how far that goes.
-                fallback_from = Some(seg_start.max(anchor_offset + read as u64));
-                break;
+                // The next record does not fit, or it is damaged. If there is nothing before it, it is damaged, and the log
+                // can tell how far that goes. Otherwise the read is complete, and the next one starts there.
+                fallback_from = out.is_empty().then_some(seg_start);
+                return Ok(SealedRead {
+                    records: out,
+                    fallback_from,
+                });
             }
         }
         // Drained the sealed prefix without hitting `max`/`max_bytes`/`flushed`. If the flushed
@@ -568,11 +564,9 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
             // The snapshot's anchors do not cover `seg_start`: serve nothing raw, resume past here.
             return Ok(empty(Some(seg_start)));
         };
-        // #664: bound the read span to the WINDOW (`max_records` records from `seg_start`), not the
-        // whole sealed segment, so a forward off-actor Tier-S raw drain reads O(window) bytes per
-        // fetch (not O(distance-to-segment-end) => O(N^2) overall). The `want`/`max_records` clamp
-        // below still governs the frames returned.
-        let read_end = slot.window_read_end(seg_start, max_records);
+        // Read what is wanted, and not the whole rest of the segment (#664).
+        let from = (anchor_offset, byte_pos);
+        let read_end = slot.window_end(from, seg_start, (max_records, max_bytes));
         // Cap the raw read at the flushed frontier and the segment's covered end: never carry a frame
         // at or past `flushed`, and bound the want by how many frames lie below the frontier from the
         // anchor (the gap the anchor preceded `seg_start` by is dropped after the read).
@@ -595,16 +589,13 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
         // body decode), preserving the zero-copy property.
         let trimmed = run.starting_at(seg_start, max_records, max_bytes);
         let run_end = trimmed.next_offset.get();
-        // Resume reporting: if this single-segment run stopped strictly below the visible frontier
-        // without hitting `max`/`max_bytes`, the caller resumes at `run_end` (the next segment or the
-        // active tail). If it hit `max`/the byte cap within the segment, it is complete off-actor.
-        let hit_count = trimmed.record_count >= max_records as u64;
-        let hit_bytes = max_bytes.is_some_and(|cap| (trimmed.bytes.len()) >= cap);
-        let fallback_from = if !hit_count && !hit_bytes && run_end < flushed {
-            Some(run_end.max(start))
-        } else {
-            None
-        };
+        // If there is more, the caller goes on where the segment ends. If the run ends before that, it has met a limit or a
+        // damaged header. So the read is complete, as in `Log::read_range_raw`, and the next one starts there. If it is the
+        // damaged record, that one gets nothing here and goes on with the log, which can tell how far the damage goes.
+        let is_full = trimmed.record_count >= max_records as u64;
+        let is_at_end = trimmed.record_count == 0 || run_end >= seg_visible_end;
+        let rest = (is_at_end && !is_full).then_some(run_end.max(start));
+        let fallback_from = rest.filter(|rest| *rest < flushed);
         Ok(RawSealedRead {
             run: trimmed,
             fallback_from,
@@ -1058,9 +1049,9 @@ mod tests {
         TEST_PLANE_READER_CACHE_CAP.store(0, Ordering::Relaxed);
     }
 
-    /// #664: the off-actor WINDOW-BOUNDED read-end (`SealedSegment::window_read_end`) is correct over
+    /// #664: the off-actor WINDOW-BOUNDED read-end (`SealedSegment::window_end`) is correct over
     /// a MULTI-SEGMENT sealed prefix for both the materialized (`read_range`) and raw
-    /// (`read_range_raw`) off-actor reads — byte-identical to the through-actor `read_from` for every
+    /// (`read_range_raw`) off-actor reads: byte-identical to the through-actor `read_from` for every
     /// (start, window). Before #664 the off-actor read buffered the whole sealed segment per fetch
     /// (O(distance-to-segment-end)); the window bound must not change WHICH records are served.
     #[test]
@@ -1519,6 +1510,59 @@ mod tests {
             "raw chain served past the flushed frontier"
         );
         assert!(seen > 0, "raw chain served nothing");
+    }
+
+    /// Limits mean the same with and without the log: a read has the same messages, and is continued in the same cases.
+    #[test]
+    fn a_read_is_the_same_with_and_without_the_log() {
+        let mut log = small_log();
+        for number in 0..30u8 {
+            let payload = vec![number; usize::from(number % 7) * 5];
+            log.append(&rec(&payload)).unwrap();
+        }
+        log.sync().unwrap();
+        let plane = log.read_plane().unwrap();
+        let flushed = log.flushed_offset().get();
+        let sealed_end = plane.sealed.load().sealed_end;
+        let (mut continued, mut complete, mut unfinished) = (0, 0, 0);
+        for start in 0..flushed {
+            for max in [1, 2, 3, 1_000] {
+                for max_bytes in [None, Some(1), Some(50), Some(100), Some(150), Some(1_000)] {
+                    let window = (start, max, max_bytes);
+                    let from = Offset::new(start);
+                    let sealed = plane.read_range(from, max, max_bytes).unwrap();
+                    let records = log.read_range(from, max, max_bytes).unwrap();
+                    let (served, rest) = records.split_at(sealed.records.len());
+                    assert_eq!(sealed.records, served, "{window:?}");
+                    // Only the log has the unfinished segment.
+                    let next = start + served.len() as u64;
+                    let is_at_end = next >= sealed_end && served.len() < max;
+                    let expected = is_at_end.then_some(next);
+                    assert_eq!(sealed.fallback_from, expected, "{window:?}");
+                    assert!(is_at_end || rest.is_empty(), "{window:?}");
+
+                    let read = plane.read_range_raw(from, max, max_bytes).unwrap();
+                    if start >= sealed_end {
+                        assert_eq!(read.run.record_count, 0, "{window:?}");
+                        assert_eq!(read.fallback_from, Some(start), "{window:?}");
+                        unfinished += 1;
+                        continue;
+                    }
+                    let (run, rest) = log.read_range_raw(from, max, max_bytes).unwrap();
+                    assert_eq!(read.run, run, "{window:?}");
+                    assert_eq!(read.fallback_from, rest.map(Offset::get), "{window:?}");
+                    match rest {
+                        Some(_) => continued += 1,
+                        None => complete += 1,
+                    }
+                }
+            }
+        }
+        let counts = (continued, complete, unfinished);
+        assert!(
+            continued > 50 && complete > 100 && unfinished > 20,
+            "{counts:?}"
+        );
     }
 
     /// CRC INTEGRITY: each frame in the raw run carries its OWN body CRC verbatim, so a consumer that

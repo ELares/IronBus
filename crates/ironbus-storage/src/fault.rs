@@ -118,6 +118,10 @@ pub struct FaultControl {
     fail_remove_on: Arc<AtomicU64>,
     /// The name of a file that cannot be deleted, in whatever directory it is.
     undeletable: Arc<Mutex<Option<String>>>,
+    /// How many bytes have been read.
+    read_bytes: Arc<AtomicU64>,
+    /// How many bytes the largest single read has taken.
+    largest_read: Arc<AtomicU64>,
     /// How many operations that change the disk have been tried.
     change_count: Arc<AtomicU64>,
     /// While non-zero, every such operation whose 1-based ordinal is at or above this threshold fails.
@@ -363,6 +367,18 @@ impl FaultControl {
     #[must_use]
     pub fn open_count(&self) -> u64 {
         self.open_count.load(Ordering::SeqCst)
+    }
+
+    /// How many bytes have been read from all files so far.
+    #[must_use]
+    pub fn read_bytes(&self) -> u64 {
+        self.read_bytes.load(Ordering::SeqCst)
+    }
+
+    /// How many bytes the largest single read has taken since this was called last.
+    #[must_use]
+    pub fn take_largest_read(&self) -> u64 {
+        self.largest_read.swap(0, Ordering::SeqCst)
     }
 
     fn record_open(&self) {
@@ -952,7 +968,11 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
             let cap = usize::try_from(limit).unwrap_or(usize::MAX).min(buf.len());
             return self.inner.read_at(&mut buf[..cap], offset);
         }
-        self.inner.read_at(buf, offset)
+        let len = self.inner.read_at(buf, offset)?;
+        let control = &self.control;
+        control.read_bytes.fetch_add(len as u64, Ordering::SeqCst);
+        control.largest_read.fetch_max(len as u64, Ordering::SeqCst);
+        Ok(len)
     }
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
@@ -1028,6 +1048,12 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
 
     fn disk_space(&self) -> Option<DiskSpace> {
         self.inner.disk_space()
+    }
+
+    /// Nothing counts what the kernel reads itself, and no fault can be injected there.
+    #[cfg(unix)]
+    fn splice_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.inner.splice_fd()
     }
 }
 
