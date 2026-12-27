@@ -238,7 +238,7 @@ impl Producers {
     /// Saves the numbers of the oldest segment if they are not, because it goes now ([`Log::drop_oldest`]).
     pub(crate) fn before_drop<F: Filesystem, C: Clock>(&mut self, log: &mut Log<F, C>) {
         self.keep_found(log.filesystem());
-        if self.saves > 0 && (self.must_save || log.second_start() > self.covered) {
+        if self.saves > 0 && log.second_start() > self.covered {
             self.try_to_save(log);
         }
     }
@@ -294,7 +294,10 @@ impl Producers {
             if synced.and_then(|()| fs.sync_dir()).is_ok() {
                 self.must_sync_dir = false;
             } else {
-                // Another save has to take its place at once.
+                // It counts as if it was not there. The next one takes its place, and not that of the save before it, which
+                // is on the disk.
+                self.saves = self.saves.saturating_sub(1);
+                self.covered = Offset::ZERO;
                 self.must_save = true;
             }
         }
@@ -1070,12 +1073,75 @@ mod tests {
         }
     }
 
+    /// Takes the power away. If a save was not on the disk yet, there can be anything in its place then. Returns how many files
+    /// this is true for.
+    fn lose_power(disk: &InMemoryFs) -> usize {
+        let saves = || FILES.map(|name| disk.open(name).ok().map(|file| file.snapshot()));
+        let before = saves();
+        disk.simulate_power_loss();
+        let mut damaged = 0;
+        for (name, (before, after)) in FILES.iter().zip(before.iter().zip(saves())) {
+            if *before != after {
+                if let Ok(file) = disk.open(name) {
+                    file.write_all_at(&[0xff; 20], 0).unwrap();
+                    damaged += 1;
+                }
+            }
+        }
+        damaged
+    }
+
+    /// A broker was killed when it had written a save that the disk did not have yet. So the next one makes sure that the disk
+    /// has it, before it deletes messages or writes another save. If that does not work, it replaces this save, and not the
+    /// one before it.
+    #[test]
+    fn a_save_that_a_start_has_found_does_not_vanish() {
+        for next in [Next::Reap, Next::Drop, Next::Save, Next::Publish] {
+            for (sync_fails, stop) in (0..12).flat_map(|stop| [(false, stop), (true, stop)]) {
+                let (disk, control) = FaultFs::new(InMemoryFs::new());
+                let mut broker = Broker::start(disk);
+                broker.publish("a", 1, 0).unwrap();
+                for _ in 0..2 {
+                    broker.fill_segment(b"");
+                    broker.publish_plain(b"", b"").unwrap();
+                }
+                broker.log.sync().unwrap();
+                // It writes the save, but the sync fails.
+                control.fail_change_on(2);
+                broker.log.save_producers().unwrap_err();
+                broker.publish("b", 1, 0).unwrap();
+                broker.log.sync().unwrap();
+                let disk = broker.log.into_filesystem().into_inner();
+
+                let (disk, control) = FaultFs::new(disk);
+                let config = LogConfig {
+                    max_total_bytes: 500,
+                    ..config()
+                };
+                let mut broker = Broker::start_with(disk, config, broker.published);
+                assert_eq!(broker.producers().saves, 3);
+                if sync_fails {
+                    control.fail_change_on(1);
+                }
+                control.stop_after(control.change_count() + stop);
+                let _ = next.run(&mut broker);
+                let disk = broker.log.into_filesystem().into_inner();
+
+                lose_power(&disk);
+                let broker = Broker::start_with(disk, config, broker.published);
+                let (mut numbers, expected) = (broker.numbers(), broker.expected());
+                numbers.retain(|_, (_, last)| last.is_some());
+                assert_eq!(numbers, expected, "{next:?}, {sync_fails}, {stop}");
+            }
+        }
+    }
+
     /// If the broker is killed, the system may still have to put on the disk what the next start finds. When the power fails
     /// after that, this is gone, and the disk can have anything in its place.
     #[test]
     #[cfg_attr(miri, ignore = "takes too long")]
     fn a_power_loss_after_a_restart_takes_no_number_away() {
-        let mut torn = [0; 3];
+        let mut damaged = [0; 3];
         for next in [Next::Reap, Next::Drop, Next::Save, Next::Publish] {
             let is_small = matches!(next, Next::Drop);
             let config = LogConfig {
@@ -1096,22 +1162,8 @@ mod tests {
                 let _ = next.run(&mut broker);
                 let disk = broker.log.into_filesystem().into_inner();
 
-                let saves = || FILES.map(|name| disk.open(name).ok().map(|file| file.snapshot()));
-                let before = saves();
-                disk.simulate_power_loss();
-                let mut count = 0;
-                for (name, _) in FILES
-                    .iter()
-                    .zip(before.iter().zip(saves()))
-                    .filter(|(_, (before, after))| **before != *after)
-                {
-                    if let Ok(file) = disk.open(name) {
-                        file.write_all_at(&[0xff; 20], 0).unwrap();
-                        count += 1;
-                    }
-                }
-                torn[count] += 1;
-                let broker = Broker::start_with(disk.clone(), config, broker.published);
+                damaged[lose_power(&disk)] += 1;
+                let broker = Broker::start_with(disk, config, broker.published);
                 let (mut numbers, expected) = (broker.numbers(), broker.expected());
                 numbers.retain(|_, (_, last)| last.is_some());
                 assert_eq!(numbers, expected, "{next:?}, {first}, {second}");
@@ -1119,7 +1171,7 @@ mod tests {
             });
             assert!(is_done);
         }
-        assert!(torn[1] > 100, "{torn:?}");
+        assert!(damaged[1] > 100, "{damaged:?}");
     }
 
     /// What a random test has come across at the starts.
