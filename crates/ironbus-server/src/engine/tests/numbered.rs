@@ -2,7 +2,6 @@
 //! Tests for messages with numbers and for the messages of transactions. None of them is stored twice.
 
 use super::*;
-use ironbus_core::producer_seq::DEFAULT_MAX_SEQ_PRODUCERS;
 use ironbus_core::txn::{BackCheckConfig, TxnConfig};
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::sim::SplitMix64;
@@ -287,16 +286,95 @@ fn an_id_can_be_used_for_another_transaction() {
     }
 }
 
+/// The broker can only remember some producers in all streams together. If somebody comes with many new ones, only the
+/// streams that get them forget others.
+#[test]
+fn a_flood_of_producers_does_not_concern_other_streams() {
+    const QUIET: [&str; 2] = ["", "quiet"];
+    const FLOODED: [&str; 5] = ["a", "b", "c", "x", "y"];
+    let mut config = config(10, 5);
+    config.dedup.max_producers = 8;
+    for max_open_streams in [0, 3] {
+        config.max_open_streams = max_open_streams;
+        let disk = Fs::new();
+        let mut e = start(&disk, &config);
+        let send = |e: &mut _, stream, id: u64| {
+            publish(e, stream, &id.to_le_bytes(), 0, &append_at(b"message")).unwrap()
+        };
+        let check_limit = |e: &mut TestEngine<Fs>| {
+            let open = e.streams.logs_mut().map(|(_, log)| &*log);
+            let counts: Vec<_> = open.map(|log| log.producers().unwrap().count()).collect();
+            let count = e.log.producers().unwrap().count() + counts.iter().sum::<usize>();
+            assert!(count <= 4 * 8, "{count}: {counts:?}");
+            // The limit is not much lower than it says.
+            count
+        };
+        for (stream, id) in QUIET.iter().flat_map(|s| (0..3).map(move |id| (s, id))) {
+            send(&mut e, stream, id);
+        }
+        let mut most = 0;
+        for (id, stream) in (0..50).flat_map(|id| FLOODED.map(|stream| (id, stream))) {
+            assert_eq!(
+                send(&mut e, stream, id),
+                AppendOutcome::Appended(Offset::new(id))
+            );
+            most = most.max(check_limit(&mut e));
+        }
+        assert!(most >= 3 * 8, "{max_open_streams}: {most}");
+
+        for end in ["none", "crash", "stop"] {
+            if end == "stop" {
+                e.checkpoint_all_groups().unwrap();
+            }
+            if end != "none" {
+                drop(e);
+                e = start(&disk, &config);
+                check_limit(&mut e);
+            }
+            let quiet = QUIET.iter().flat_map(|s| (0..3).map(move |id| (*s, id)));
+            for (stream, id) in quiet.chain(FLOODED.map(|stream| (stream, 49))) {
+                let again = send(&mut e, stream, id);
+                let expected = AppendOutcome::Duplicate(Offset::new(id));
+                assert_eq!(again, expected, "{max_open_streams}, {end}: {stream:?}");
+                check_limit(&mut e);
+            }
+        }
+    }
+}
+
+/// Each stream can remember one producer, however many streams there are.
+#[test]
+fn every_stream_remembers_its_last_producer() {
+    let mut config = config(10, 5);
+    config.dedup.max_producers = 0;
+    let disk = Fs::new();
+    let mut e = start(&disk, &config);
+    let streams: Vec<String> = (0..9).map(|stream| format!("s{stream}")).collect();
+    for id in [b"p", b"q"] {
+        for (stream, expected) in streams.iter().flat_map(|s| [(s, false), (s, true)]) {
+            let outcome = publish(&mut e, stream, id, 0, &append_at(b"message")).unwrap();
+            assert_eq!(matches!(outcome, AppendOutcome::Duplicate(_)), expected);
+        }
+        drop(e);
+        e = start(&disk, &config);
+        for stream in &streams {
+            let outcome = publish(&mut e, stream, id, 0, &append_at(b"message")).unwrap();
+            assert!(matches!(outcome, AppendOutcome::Duplicate(_)), "{stream}");
+        }
+    }
+}
+
 /// The broker can only remember some producers of each stream. Transactions that are over do not count.
 #[test]
 fn transactions_push_out_no_producer() {
-    let config = config(10, 5);
+    let mut config = config(10, 5);
+    config.dedup.max_producers = 50;
     for stream in STREAMS {
         let disk = Fs::new();
         let mut e = start(&disk, &config);
         let first = publish(&mut e, stream, b"p", 0, &append_at(b"first")).unwrap();
         assert_eq!(first, AppendOutcome::Appended(Offset::ZERO));
-        for id in 0..=DEFAULT_MAX_SEQ_PRODUCERS as u64 {
+        for id in 0..100_u64 {
             let id = id.to_le_bytes();
             prepare(&mut e, &id, stream, b"");
             // Some of them are rolled back.
@@ -305,6 +383,7 @@ fn transactions_push_out_no_producer() {
             } else {
                 e.txn_commit(&id).unwrap();
             }
+            assert_eq!(log(&e, stream).producers().unwrap().count(), 1);
         }
         // The same counts when the stream is opened again, and after a start.
         if let Ok(id) = StreamId::named(stream) {

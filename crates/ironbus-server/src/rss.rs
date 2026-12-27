@@ -24,6 +24,8 @@
 //! sentinel ([`RSS_UNAVAILABLE`]) instead of pretending the process uses zero bytes (which would
 //! make the headroom look maximal exactly when we cannot prove it). See [`ram_headroom_bytes`].
 
+use crate::engine::ProducerLimits;
+
 /// The value the `ironbus_ram_headroom_bytes` gauge reports when RSS cannot be read on this
 /// platform: `-1`, the unambiguous "unavailable" sentinel (a real headroom is never negative, and
 /// `0` would be indistinguishable from "exactly at the ceiling"). Mirrors the `-1`-means-none
@@ -346,6 +348,9 @@ pub struct RamFootprintConfig {
 ///   until a consumer connects). At the shipped defaults (`4096 * 100_000 * ~704 ~= 269 GiB`) this
 ///   refuses any small ceiling, so an edge profile MUST lower `--dedup-max-ids`/`--dedup-max-producers`
 ///   (the `edge-tiny` preset does).
+///
+///   Producers that number their messages have no window. But each stream remembers up to `dedup_max_producers` of them,
+///   and all streams together four times as many.
 /// - **Term 7, the prepared transactional half messages (#909).** `max_prepared` *
 ///   [`PREPARED_HALF_MESSAGE_BYTES`]. The txn 2PC store buffers the FULL payload of every
 ///   prepared-but-unresolved half message in RAM (`ironbus_storage::txn`'s `prepared_payloads`), keyed
@@ -449,6 +454,12 @@ pub fn worst_case_buffer_bytes(config: &RamFootprintConfig) -> u64 {
                 .dedup_max_producers
                 .saturating_mul(DEDUP_PRODUCER_KEY_BYTES),
         );
+    // A producer with numbers takes as much as the key of a window, however many messages it sends.
+    let term6_numbered = config
+        .dedup_max_producers
+        .max(1)
+        .saturating_mul(ProducerLimits::FULL_STREAMS)
+        .saturating_mul(DEDUP_PRODUCER_KEY_BYTES);
 
     // Term 7, the PREPARED transactional half messages (`docs/RAM_BUDGET.md` section 8, #909): the txn
     // 2PC store buffers up to `max_prepared` full half-message records in RAM, keyed by the wire-supplied
@@ -476,6 +487,7 @@ pub fn worst_case_buffer_bytes(config: &RamFootprintConfig) -> u64 {
         .saturating_add(term4_memory_store)
         .saturating_add(term5)
         .saturating_add(term6_dedup)
+        .saturating_add(term6_numbered)
         .saturating_add(term7_prepared)
 }
 

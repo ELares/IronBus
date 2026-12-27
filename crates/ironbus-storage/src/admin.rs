@@ -545,7 +545,10 @@ pub fn purge_log<F: Filesystem + Clone, C: Clock>(
     // The log also counts damaged records, but it can read a compacted log.
     let records = range.map_or_else(|_| log.durable_record_count(), |range| range.records);
     // If the broker has crashed, the last numbers of the producers are only in the messages.
-    let saved = log.track_producers(SeqConfig::default(), |_| true);
+    let all = SeqConfig {
+        max_producers: usize::MAX,
+    };
+    let saved = log.track_producers(all, |_| true);
     if let Err(e) = saved.and_then(|()| log.save_producers()) {
         // That is no reason to keep the messages: they can be encrypted, and there is no key here.
         tracing::warn!(error = %e, "the last numbers of the producers are not saved");
