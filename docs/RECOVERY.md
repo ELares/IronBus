@@ -925,7 +925,8 @@ oracle for a restore exactly as it is for a repair.
 
 - **`ironbus backup --data-dir <dir> --out <backup> [--json]`** — a **point-consistent**
   snapshot of the log + the consumer cursors + the DLQ (and every other durable
-  artifact: `counters.ckpt`, `layout.meta`, the `dlq-redrive.ckpt` watermark, any
+  artifact: `counters.ckpt`, `layout.meta`, the saved producers (`producers-0.ckpt`,
+  `producers-1.ckpt`), the `dlq-redrive.ckpt` watermark, any
   `streams/<name>/` subtree, the `quarantine/` store, and — when tiered storage (#643)
   is enabled — the `cold-manifest.ckpt` that records which sealed segments are offloaded
   REMOTE) captured at ONE logical point. It
@@ -1037,24 +1038,23 @@ materialized until the first `prepare` (a non-transactional broker is byte-for-b
 unchanged). This section ratifies the COMMIT-POINT crash ordering and — because the
 "SHIP-WITH-DOC" review turned on exactly this — states the THREE durability-scope
 caveats that keep the exactly-once claim honest. The engine code is
-`Engine::txn_commit` / `commit_real_append` / `flush_txn_commit_dedup` and the clamp
-`seed_producer_seq_from_recovered` in `crates/ironbus-server/src/engine.rs`; the
+`Engine::txn_commit` in `crates/ironbus-server/src/engine.rs` and
+`Engine::append_prepared` in `crates/ironbus-server/src/engine/numbered.rs`; the
 on-disk op-marker fsync is `TxnStore::append_op` in
 `crates/ironbus-storage/src/txn.rs`.
 
 ### 9.1 The commit-point ordering
 
-A fresh commit (or a crash-recovery redrive of a Prepared txn) runs four ordered
-steps, designed so the real append is exactly-once across a crash:
+A fresh commit (or the commit of a txn that a restart has replayed as Prepared) runs two
+ordered steps, designed so the real append is exactly-once across a crash:
 
-- **A** — WRITE the buffered payload to the real stream, no fsync (assigns the
-  offset, records the txn-id seq high-water IN MEMORY), DEDUPED by the durable
-  txn-id producer-seq (#639) so a redrive re-write is a duplicate at the original
-  offset.
-- **A2** — fsync the producer-seq CHECKPOINT (`producer-seq.ckpt`), making the
-  dedup identity durable BEFORE the record.
-- **A3** — the COMMIT-BATCH covering fsync, making the real record durable.
-- **B** — append + fsync the COMMITTED op-marker (the COMMIT POINT, carrying the
+- **A**: append the buffered payload to the real stream, and make it durable with the
+  covering fsync. In the default stream the message is a numbered one (#638): its
+  producer is the transaction, and its number is always 0. So a second A finds out that
+  the message is there, and at which offset, and stores nothing. The epoch of this
+  producer is the place of the prepared message in `txn/`, so a later transaction with
+  the same id is not taken for this one.
+- **B**: append + fsync the COMMITTED op-marker (the COMMIT POINT, carrying the
   real offset).
 
 The crash windows map onto the recovery model of sections 1 to 3:
@@ -1062,52 +1062,50 @@ The crash windows map onto the recovery model of sections 1 to 3:
 | Crash window | On reopen | Outcome |
 |---|---|---|
 | after `prepare`, before A | txn replays as Prepared (only the half record is durable) | a later commit is a FRESH resolve; still invisible |
-| after A3, before B | txn replays as Prepared (no op-marker), payload still buffered | recovery re-commits; A re-writes the SAME payload under the SAME txn-id seq, which the durable high-water (made durable in A2) recognizes as a DUPLICATE at the original offset → exactly once |
-| between A2 and A3 | high-water durable, real record LOST in the torn tail | recovery's `seed_producer_seq_from_recovered` CLAMPS a high-water whose offset is at/past the durable head and DROPS it, so the redrive re-writes FRESH at the real head → no double (the first write was lost), no loss (the redrive lands it) |
+| during A | txn replays as Prepared; the message and its number are in the log together, or neither is | a later commit stores the message if it is not there, so it is there exactly once |
+| after A, before B | txn replays as Prepared (no op-marker), payload still buffered | a later commit finds the number of the message in the log, stores nothing, and writes the op-marker with the original offset, so the message is there exactly once |
 | after B | txn replays as Committed | no replay work; a retried commit is a benign idempotent no-op returning the recorded offset |
 
-A2 is ordered BEFORE A3 specifically so the between-A2-and-A3 window degrades to the
-CLAMP (drop a phantom high-water), not to a double-append. This is the recovery half
-of the I2 ack-implies-durable contract (section 1.3 / [DURABILITY.md](DURABILITY.md)),
-specialized to the 2PC commit point.
+If B fails without a crash, because the disk is full for example, the commit returns the
+error, but the message is delivered. The next commit of the same transaction only writes
+the op-marker, and a rollback is refused.
+
+This is the recovery half of the I2 ack-implies-durable contract (section 1.3 /
+[DURABILITY.md](DURABILITY.md)), specialized to the 2PC commit point.
 
 ### 9.2 The three durability-scope caveats (post-review, stated honestly)
 
 **(a) Exactly-once is SCOPED to `DurabilityLevel::Sync` (the default).** The
-default-stream exactly-once / no-committed-empty guarantee rests on A3 (the real
-record's covering fsync) happening BEFORE B (the op-marker, which ALWAYS
-force-fsyncs). Under a RELAXED durability level (`interval`/`async`/`none`) A3 is a
-no-fsync `flush_no_sync` while the op-marker B still force-fsyncs — so a power cut can
+default-stream exactly-once / no-committed-empty guarantee rests on the covering fsync
+of A happening BEFORE B (the op-marker, which ALWAYS force-fsyncs). Under a RELAXED
+durability level (`interval`/`async`/`none`) A ends with a no-fsync `flush_no_sync`
+while the op-marker B still force-fsyncs, so a power cut can
 leave the lifecycle state Committed (B durable) while the unsynced real record is lost
 (committed-but-empty). This is consistent with the relaxed-level acked-loss waiver
 (I2 is already waived there, [DURABILITY.md](DURABILITY.md)), but it is a NEW
 asymmetry: the lifecycle marker is durable while its record is not. Use `sync` (the
 default) for the no-committed-empty guarantee.
 
-**(b) Named-stream commit redrive is at-least-once on crash.** Only the DEFAULT stream
-carries the durable txn-id seq dedup. A NAMED (non-default) target stream is
-exactly-once in NORMAL operation, but a crash-recovery redrive (a Prepared replay
-re-appending) can DUPLICATE at a new offset (never loss, never a double-append in
-normal operation). Closing this is a flagged follow-up: thread the engine producer-seq
-dedup through `StreamSet::append_to` with a per-stream-namespaced high-water.
+**(b) Named-stream commit redrive is at-least-once on crash.** Messages have numbers only
+in the DEFAULT stream so far. A NAMED (non-default) target stream is exactly-once in
+NORMAL operation, but the commit of a txn that a crash interrupted between A and B can
+DUPLICATE the message at a new offset (never loss, never a double-append in normal
+operation). Numbers on all streams will close this.
 
-**(c) The dedup high-water can age out.** The txn-id dedup high-water shares the
-bounded (LRU, ~4096-entry) `producer-seq.ckpt` slot. A VERY late default-stream
-redrive whose high-water was EVICTED by newer producers before it runs degrades to
-at-least-once (safe — never loss, never a flipped outcome). An IMMEDIATE
-crash-recovery redrive is unaffected: the txn pseudo-ids were just written and sort to
-the front of the LRU, so they are still present when recovery replays the Prepared txn.
+**(c) The number can be forgotten.** The broker knows the numbers of at most 4,096
+producers. The transactions that were interrupted between A and B are among these, but
+not those that are resolved. If 4,096 other producers publish after the crash and before
+the commit is sent again, the message is stored a second time (safe: never loss, never a
+flipped outcome). A commit that is sent again soon after the restart is unaffected.
 
 All three caveats are SAFE failure modes (at-least-once or a refused conflict, never a
-silent loss and never a flipped commit/rollback outcome). They are pinned in the engine
-doc comments (the module-level crash-safety argument and the `txn_commit` /
-`commit_real_append` doc) and exercised by the engine txn tests (the clamp branch by
-`crash_between_a2_and_a3_clamps_the_phantom_high_water_and_redrives_fresh`).
+silent loss and never a flipped commit/rollback outcome). The crash windows of section
+9.1 are exercised by `crates/ironbus-server/src/engine/tests/numbered.rs`.
 
 ### 9.3 Transaction-id choice across reconnects (auto-minted vs caller-supplied)
 
-The `txn_id` is the broker's IDEMPOTENCY KEY (it anchors the lifecycle, the dedup
-high-water, and the commit/rollback resolution). The client offers two ways to
+The `txn_id` is the broker's IDEMPOTENCY KEY (it anchors the lifecycle, the number of
+the message, and the commit/rollback resolution). The client offers two ways to
 choose it (`crates/ironbus-client/src/lib.rs`):
 
 - **Auto-minted** (`Client::prepare`): `<local_addr>#<seq>` — the connection's local

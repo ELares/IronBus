@@ -176,6 +176,16 @@ printf '\001' | place seq_snapshot                                  # one stray 
 printf '\377\377\377\377\377\377\377\377' | place seq_snapshot      # all-ones header bytes
 printf '\001\001\000\000\000\377\377\000\000\000\000\000' | place seq_snapshot  # v1, count=1, plen=0xffff overruns
 printf '\001\000\000\000\000\000\000\000\000' | place seq_snapshot  # v1, count=0, lone stub byte before crc
+# Version 2 has no checksum of its own: `[ version:u8 ][ covered:u64 LE ][ count:u32 LE ][ entry* ]`, each entry
+# `[ plen:u32 LE ][ pid ][ epoch:u64 ][ has_last:u8 ][ last_seq:u64 ][ last_offset:u64 ]`.
+printf '\002\005\000\000\000\000\000\000\000\001\000\000\000\001\000\000\000p\001\000\000\000\000\000\000\000\001\004\000\000\000\000\000\000\000\004\000\000\000\000\000\000\000' | place seq_snapshot  # v2, one producer
+printf '\002\000\000\000\000\000\000\000\000\377\377\377\377' | place seq_snapshot  # v2, 2^32 - 1 producers, none there
+printf '\002\000\000\000\000\000\000\000\000\001\000\000\000\377\377\377\377p' | place seq_snapshot  # v2, plen=2^32 - 1 overruns
+# The mark behind the headers of a numbered message is read from its end:
+# `[ pid ][ xxh3:u64 LE, only with kind 2 ][ body_crc:u32 LE ][ epoch:u64 LE ][ seq:u64 LE ][ plen:u32 LE ][ kind:u8 ]`.
+printf 'hdpCRC.\001\000\000\000\000\000\000\000\004\000\000\000\000\000\000\000\001\000\000\000\001' | place seq_snapshot  # a mark behind headers
+printf 'hdpXXH3-64.CRC.\001\000\000\000\000\000\000\000\004\000\000\000\000\000\000\000\001\000\000\000\002' | place seq_snapshot  # the longer kind
+printf 'pCRC.\001\000\000\000\000\000\000\000\004\000\000\000\000\000\000\000\377\377\377\377\001' | place seq_snapshot  # a mark, plen=2^32 - 1 overruns
 
 # segment_scan_compacted (#847): the target PREPENDS a valid v2 COMPACTED header, then treats the
 # input as `[ 12-byte control ][ trailing survivor-body + footer + meta ]`, where the control drives

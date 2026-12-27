@@ -11,14 +11,11 @@
 //!     window (default 2 minutes), held IN MEMORY ONLY. It is the same primitive class as the
 //!     NATS `Nats-Msg-Id` duplicate window: a republish outside the window (or after the state
 //!     is lost) reads FRESH and is appended again — measured below, not hidden;
-//!   - the idempotent-producer SEQUENCE (V2-M8, #638/#639): a per-producer
-//!     `(producer_id, epoch, last_seq, last_offset)` high-water, persisted to
-//!     `producer-seq.ckpt` on the cursor-checkpoint cadence, the graceful-shutdown flush, and
-//!     inline at txn commit. The bound is SEQUENCE STATE, not wall-clock, so a retry is deduped
-//!     across a restart AND an arbitrarily long gap — the effectively-once survival this
-//!     head-to-head exists to demonstrate. Its honest durability bound is also measured: an
-//!     UNCLEAN kill before any checkpoint tick loses the un-flushed high-water and degrades
-//!     exactly those retries to at-least-once (`unclean_kill_before_any_checkpoint_...` below).
+//!   - the idempotent-producer SEQUENCE (V2-M8, #638/#639): the broker knows the last number of each
+//!     producer. It saves that from time to time, and each message says in the log who has sent it, and as
+//!     which of its messages. The bound is SEQUENCE STATE, not wall-clock, so a retry is deduped
+//!     across a restart, also after an UNCLEAN kill, AND an arbitrarily long gap. That is the effectively-once
+//!     survival this head-to-head exists to demonstrate.
 //!
 //! The NATS side of the head-to-head is scripted in
 //! `docs/benchmarks/effectively_once_nats.sh`, and the measured results table lives in
@@ -111,7 +108,7 @@ impl Drop for Scratch {
 
 /// Boots `ironbus serve` on ephemeral loopback wire + health ports over `data_dir`, returning a
 /// kill-guard and the parsed `(wire, health)` addresses. `--checkpoint-interval 1` persists the
-/// cursor (and, on the same tick, the producer-seq high-water) synchronously per ack, so a
+/// cursor synchronously per ack, so a
 /// restart resume is deterministic. Same pattern as `corruption_recovery.rs`.
 fn start_broker(data_dir: &str, extra: &[&str]) -> (ChildGuard, String, String) {
     let mut args: Vec<String> = vec![
@@ -179,8 +176,8 @@ fn start_broker(data_dir: &str, extra: &[&str]) -> (ChildGuard, String, String) 
     (guard, wire, health)
 }
 
-/// Stops the broker GRACEFULLY (SIGTERM: the #637 drain flushes the pending batch and
-/// checkpoints every group, INCLUDING the producer-seq high-water) and waits for the exit.
+/// Stops the broker GRACEFULLY (SIGTERM: the #637 drain flushes the pending batch, and saves
+/// every group and the producers) and waits for the exit.
 /// The clean operational restart, as opposed to the guard-drop SIGKILL.
 fn stop_gracefully(mut guard: ChildGuard) {
     let pid = guard.0.id().to_string();
@@ -326,9 +323,8 @@ fn payloads(out: &str) -> Vec<String> {
 // SCENARIO 1: RETRY AFTER A CLEAN RESTART — a producer whose acks were lost in transit retries
 // every publish after the broker comes back.
 //
-// IronBus measured behavior, sequence path: the graceful-shutdown flush persisted the
-// `(producer_id, epoch, last_seq, last_offset)` high-water to `producer-seq.ckpt`, so every
-// retry is a BENIGN duplicate (`duplicate = true`, nothing appended) — 0 duplicate records
+// IronBus measured behavior, sequence path: the graceful shutdown saved the producer with its last
+// number, so every retry is a BENIGN duplicate (`duplicate = true`, nothing appended): 0 duplicate records
 // out of 10 retries. Per the high-water contract, a retry of an OLDER seq returns the
 // LAST-accepted offset ("already durable, do not re-append"), not the per-seq original.
 //
@@ -487,14 +483,13 @@ fn offline_gap_lapses_the_msg_id_window_but_never_the_seq_highwater() {
 // SCENARIO 3: the COMBINED injection — an UNCLEAN kill (SIGKILL, no shutdown flush) PLUS an
 // offline gap past the window, the worst case of the head-to-head.
 //
-// IronBus measured behavior: the sequenced corpus was consumed and acked before the kill, so the
-// cursor-checkpoint tick (`--checkpoint-interval 1`) had already persisted the producer-seq
-// high-water; every sequenced retry after kill + gap is STILL deduped (0 duplicates out of 5).
+// IronBus measured behavior: the start after the kill finds the numbers of the messages in the log,
+// so every sequenced retry after kill + gap is STILL deduped (0 duplicates out of 5).
 // The `msg_id` window loses on BOTH axes at once (state gone AND time lapsed): its retry
 // re-appends, measured.
 // =================================================================================================
 #[test]
-fn unclean_kill_plus_offline_gap_still_dedupes_the_checkpointed_seq_highwater() {
+fn unclean_kill_plus_offline_gap_still_dedupes_the_seq_highwater() {
     let scratch = Scratch::new("combined");
     let dir = scratch.join("data");
     let dir = dir.to_str().expect("utf8 data dir");
@@ -512,8 +507,7 @@ fn unclean_kill_plus_offline_gap_still_dedupes_the_checkpointed_seq_highwater() 
     assert_eq!(ack.offset, 5);
     drop(client);
 
-    // A downstream consumer drains and acks the corpus: each ack's checkpoint tick persists the
-    // cursor AND the producer-seq high-water (the cadence a real pipeline runs on).
+    // A downstream consumer drains and acks the corpus, as in a real pipeline.
     let (out, _e, code) = run(&["sub", "--addr", &addr, "--max", "6", "--ack"]);
     assert_eq!(code, 0, "the consumer drains the corpus: {out}");
     assert_eq!(
@@ -532,8 +526,8 @@ fn unclean_kill_plus_offline_gap_still_dedupes_the_checkpointed_seq_highwater() 
         let ack = publish_seq(&mut client, seq, format!("rec-{seq}").as_bytes());
         assert!(
             ack.duplicate,
-            "seq {seq} retried across kill -9 PLUS the gap is still deduped: the checkpointed \
-             high-water survives both"
+            "seq {seq} retried across kill -9 PLUS the gap is still deduped: the high-water \
+             survives both"
         );
         assert_eq!(
             ack.offset, 4,
@@ -555,64 +549,67 @@ fn unclean_kill_plus_offline_gap_still_dedupes_the_checkpointed_seq_highwater() 
 }
 
 // =================================================================================================
-// SCENARIO 4 (the HONEST BOUND of the sequence path): an unclean kill BEFORE any checkpoint
-// tick, graceful flush, or txn commit has persisted the high-water.
+// SCENARIO 4: an UNCLEAN kill (SIGKILL) while the producer is publishing. Nothing that the broker has saved about the
+// producer is up to date then.
 //
-// IronBus measured behavior: the high-water recorded since the last durability point is LOST —
-// the retries read FRESH and re-append (3 duplicates out of 3), the documented at-least-once
-// degrade. The bound on the durable seq path is CHECKPOINT LAG (an unclean kill may lose
-// high-waters newer than the last ack-driven checkpoint tick / graceful shutdown / txn-commit
-// flush), plus the [`ironbus_core::producer_seq::DEFAULT_MAX_SEQ_PRODUCERS`] LRU cap on tracked
-// producers — never wall-clock. This leg exists so the results table states the real contract
-// instead of claiming infinity.
+// Each message says in the log which producer has sent it, and as which of its messages. So a start finds in the log what was
+// not saved. A producer can repeat what it has no answer for, and go on with its next message.
 // =================================================================================================
 #[test]
-fn unclean_kill_before_any_checkpoint_degrades_unflushed_highwaters_to_at_least_once() {
-    let scratch = Scratch::new("unflushed");
+fn unclean_kill_costs_no_message_and_stores_none_twice() {
+    for has_saved in [false, true] {
+        // The producer asks again for its third message, or it has got that answer and goes on.
+        for next in [3, 4] {
+            check_kill(has_saved, next);
+        }
+    }
+}
+
+fn check_kill(has_saved: bool, next: u64) {
+    let case = format!("{has_saved}, {next}");
+    let scratch = Scratch::new("killed");
     let dir = scratch.join("data");
     let dir = dir.to_str().expect("utf8 data dir");
-
-    let (broker, addr, _h) = start_broker(dir, &[]);
+    let (mut broker, mut addr, _h) = start_broker(dir, &[]);
     let mut client = Client::connect(&addr).expect("connect the producer");
-    for seq in 1..=3_u64 {
+    assert_eq!(publish_seq(&mut client, 1, b"rec-1").offset, 0);
+    if has_saved {
+        // What the broker saves now is not up to date later.
+        drop(client);
+        stop_gracefully(broker);
+        (broker, addr, _) = start_broker(dir, &[]);
+        client = Client::connect(&addr).expect("connect the producer");
+    }
+    for seq in 2..=3 {
         let ack = publish_seq(&mut client, seq, format!("rec-{seq}").as_bytes());
-        assert!(!ack.duplicate);
-        assert_eq!(ack.offset, seq - 1);
+        assert_eq!((ack.duplicate, ack.offset), (false, seq - 1), "{case}");
     }
     drop(client);
 
-    // KILL -9 with ZERO durability points for the high-water: no consumer ever acked (no
-    // checkpoint tick), no SIGTERM (no shutdown flush), no txn. The RECORDS are durable (each
-    // PubAck is fsync-backed); only the dedup high-water since the last tick is not.
+    // KILL -9 (no drain, no shutdown flush).
     drop(broker);
-    let (_broker2, addr2, _h2) = start_broker(dir, &[]);
-    let mut client = Client::connect(&addr2).expect("reconnect after the unclean kill");
-
-    for (i, seq) in (1..=3_u64).enumerate() {
+    let (_broker, addr, _h) = start_broker(dir, &[]);
+    let mut client = Client::connect(&addr).expect("reconnect after the unclean kill");
+    let mut last = 3;
+    for seq in (next..=5).chain(1..=5) {
+        let is_repeated = seq <= last;
+        last = last.max(seq);
         let ack = publish_seq(&mut client, seq, format!("rec-{seq}").as_bytes());
-        assert!(
-            !ack.duplicate,
-            "seq {seq}: the un-checkpointed high-water was lost with the unclean kill, so the \
-             retry reads fresh — the measured at-least-once degrade, recorded honestly"
-        );
         assert_eq!(
-            ack.offset,
-            3 + i as u64,
-            "the degraded retry re-appends at the head"
+            (ack.duplicate, ack.offset),
+            (is_repeated, last - 1),
+            "{case}, {seq}"
         );
     }
-    // Ground truth: all three retries re-appended (3 originals + 3 duplicates + this probe).
-    assert_eq!(
-        publish_plain(&mut client, b"fresh-after-degrade"),
-        6,
-        "every un-checkpointed retry re-appended: the honest bound is checkpoint lag"
-    );
+    let (out, _e, code) = run(&["sub", "--addr", &addr, "--max", "100", "--ack"]);
+    assert_eq!(code, 0, "consume the whole log");
+    let expected = [1, 2, 3, 4, 5].map(|seq| format!("rec-{seq}"));
+    assert_eq!(payloads(&out), expected, "{case}");
 }
 
 // =================================================================================================
 // SCENARIO 5 (the CONSUMER-side twin of scenario 4, #547): MaxDeliver -> DLQ fires ACROSS a
-// kill -9 mid-retry — the durable per-message DELIVERY COUNT survival that scenario 4's
-// producer-side measurement left unasserted.
+// kill -9 mid-retry: the per-message DELIVERY COUNT is durable, too.
 //
 // IronBus measured behavior: a poison message nacked K times before an UNCLEAN kill (SIGKILL, no
 // drain) resumes its delivery count at the durable floor after the restart, so it dead-letters

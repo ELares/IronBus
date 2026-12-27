@@ -298,6 +298,8 @@ where
     let mut writer = SegmentWriter::create_compacted(file, header)?;
     let mut last_seq = Seq::new(base_seq);
     for rec in &survivors.keep {
+        // This leaves out the mark of a numbered message ([`crate::producers`]). The last message of its producer can be
+        // among those that are dropped here, so its number would be too low.
         let view = RecordView {
             seq: rec.seq,
             timestamp_ms: rec.timestamp_ms,
@@ -310,7 +312,7 @@ where
         // Write each survivor at its ORIGINAL offset/seq (no renumber). The writer keeps the
         // sparse last_seq so the footer pins the last survivor's true sequence. The survivor's
         // stored subject (#594) is preserved so a compacted record still matches subject filters.
-        writer.append_at(rec.offset, &view, &rec.subject)?;
+        writer.append_at(rec.offset, &view, rec.subject())?;
         last_seq = rec.seq;
     }
     let footer = SegmentFooter {

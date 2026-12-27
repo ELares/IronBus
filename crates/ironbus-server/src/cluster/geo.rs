@@ -570,7 +570,7 @@ const GEO_HWM_MARKER_MAGIC: &[u8] = b"\x00IBGEOHWM\x00";
 /// is the geo analogue of a consumer's committed checkpoint.
 ///
 /// It is backed by the SAME crash-safe dual-slot, CRC-validated [`SlotCheckpoint`] the broker's consumer
-/// cursor / counters / producer-seq checkpoints use: each commit writes the FULL `(origin_key ->
+/// cursor / counters checkpoints use: each commit writes the FULL `(origin_key ->
 /// applied_origin_offset)` snapshot to the alternate slot and fsyncs, so a crash mid-write reverts to the
 /// prior durable slot (never a torn cursor), and a torn / missing file recovers as "no cursors" — every
 /// origin resumes from offset 0, the safe degrade (a fresh mirror re-pulls from the origin's start; the

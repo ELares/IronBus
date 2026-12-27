@@ -53,8 +53,8 @@
 //! receives a complete point-in-time cut instead of the whole log. The snapshot is persisted
 //! durably to a DUAL-SLOT CRC checkpoint
 //! ([`MetadataSnapshotCheckpoint`](ironbus_storage::checkpoint::MetadataSnapshotCheckpoint)) in the
-//! `metaraft/` subdirectory — the same crash-safe discipline as the cursor/attempts/producer-seq
-//! checkpoints — and the in-memory mirror is COMPACTED (its log prefix at or below the snapshot
+//! `metaraft/` subdirectory (the same crash-safe discipline as the cursor/attempts
+//! checkpoints), and the in-memory mirror is COMPACTED (its log prefix at or below the snapshot
 //! index is dropped) and the underlying log's now-superseded prefix segments are physically
 //! reclaimed. The crash-safe ORDER is non-negotiable: the snapshot is fsynced to its checkpoint
 //! BEFORE the log prefix is dropped, so a crash mid-compaction leaves either {prior snapshot + full
@@ -359,7 +359,7 @@ impl<F: Filesystem, C: Clock> MetadataLogStorage<F, C> {
         // RECOVER THE SNAPSHOT FIRST (#660), so the log replay below folds only the TAIL above the
         // snapshot index onto it. The checkpoint is opened (creating it if absent) through the
         // metadata log's OWN filesystem (the `metaraft/` subdir), the same create-then-dir-sync
-        // discipline the engine uses for its cursor/attempts/producer-seq checkpoints. A torn or
+        // discipline the engine uses for its cursor/attempts checkpoints. A torn or
         // missing snapshot recovers as None, so the node falls back to a full-log replay — the
         // snapshot is never load-bearing for correctness on its own.
         let snapshot_checkpoint = {

@@ -37,9 +37,8 @@ use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
 use ironbus_core::keyshared::{KeyOrdering, KeyRouter, MemberId, RouteDecision};
 use ironbus_core::lease::{LeaseConfig, LeaseTable, LeaseToken};
 use ironbus_core::partition::{PartitionCount, PartitionIndex};
-use ironbus_core::producer_seq::{
-    decode_seq_snapshot, encode_seq_snapshot, ProducerSeqRegistry, SeqConfig, SeqDecision,
-};
+use ironbus_core::producer_mark::ProducerMark;
+use ironbus_core::producer_seq::SeqConfig;
 use ironbus_core::subject::{Subject, SubjectError, SubjectPattern};
 use ironbus_core::sublist::{Sublist, SublistBuilder, SublistError, SublistSnapshot};
 use ironbus_core::ttl::{Deadline, Ttl};
@@ -47,8 +46,8 @@ use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_proto::message::MAX_BATCH_LEN;
 use ironbus_storage::checkpoint::{
     record_checkpoint_damage, AttemptsCheckpoint, BindingsCheckpoint, Checkpoint,
-    CheckpointArtifact, CountersCheckpoint, ProducerSeqCheckpoint, RecoveredCheckpoint,
-    SlotCheckpoint, ATTEMPTS_PAYLOAD, BINDINGS_PAYLOAD, MAX_PAYLOAD, PRODUCER_SEQ_PAYLOAD,
+    CheckpointArtifact, CountersCheckpoint, RecoveredCheckpoint, SlotCheckpoint, ATTEMPTS_PAYLOAD,
+    BINDINGS_PAYLOAD, MAX_PAYLOAD,
 };
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::DeadLetterExchange;
@@ -65,6 +64,7 @@ use ironbus_storage::naming::{parse_stream_subdir_name, stream_subdir_name, MAX_
 use ironbus_storage::partitioned::{
     partition_count_in, PartitionRecovery, PartitionedStream, MAX_PARTITIONS,
 };
+use ironbus_storage::producers::Producers;
 use ironbus_storage::segment::{OwnedRecord, RawByteRun, StorageError};
 use ironbus_storage::shared_wal::{SharedWal, SharedWalRecovery, StorageMode};
 use ironbus_storage::streamset::{CommitOutcome, StreamError, StreamId, StreamRecovery, StreamSet};
@@ -75,6 +75,7 @@ use std::sync::Arc;
 mod consumer;
 mod dead_letters;
 mod logs;
+mod numbered;
 mod poll;
 mod saving;
 mod tenant_limits;
@@ -83,6 +84,7 @@ mod waiting;
 pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
 use logs::LogId;
+pub(crate) use numbered::is_reserved_producer;
 pub(crate) use waiting::Waiter;
 use waiting::Waiting;
 
@@ -257,7 +259,7 @@ pub struct DedupRequest<'a> {
     /// carried a `seq`. When present, the broker routes the produce through the DURABLE per-producer
     /// sequence high-water (deduplicate a retry to exactly-once-append, fence a zombie epoch, reject an
     /// out-of-order gap) INSTEAD of the time-bounded `msg_id` window — the effectively-once path that
-    /// survives a restart + a long offline gap. `None` is exactly today's `msg_id`-window dedup.
+    /// survives a restart, a crash, and a long offline gap. `None` is exactly today's `msg_id`-window dedup.
     pub seq: Option<u64>,
 }
 
@@ -273,6 +275,9 @@ pub enum AppendOutcome {
     /// reply `PubAckDuplicate` with this ORIGINAL offset (`duplicate = true`, `rc = 0`). Park it
     /// behind the covering commit too, so a hit on an id recorded earlier in the SAME uncommitted
     /// batch never replies before that id's offset is durable (I2).
+    ///
+    /// Of a producer that numbers its messages, the broker only knows where the last one is. So this is the offset of that
+    /// one, also for a repeated message before it.
     Duplicate(Offset),
     /// The produce presented a STALE epoch (a zombie session reusing an old `producer_id`): reject
     /// it. NOTHING was appended.
@@ -1474,8 +1479,9 @@ where
 
 /// The result of [`Engine::stream_fetch_fd_in_stream`] (#1034 / #658): EITHER an fd run to `sendfile(2)`
 /// splice, OR a materialized copy-path batch when the zero-copy path was not available for the window
-/// (at-rest encryption, a compacted/remote slot, a no-fd backend, or a not-yet-indexed active tail — the
-/// SAME fail-closed reroutes [`ironbus_storage::log::Log::read_range_fd_range`] applies). The `Fd` variant
+/// (at-rest encryption, a compacted/remote slot, a no-fd backend, numbered messages, or a not-yet-indexed
+/// active tail: the SAME fail-closed reroutes
+/// [`ironbus_storage::log::Log::read_range_fd_range`] applies). The `Fd` variant
 /// is type-ERASED (its holder is a `Box<dyn SpliceSource>`), so the filesystem type never enters the
 /// session/server writer types; the `Copy` variant carries the ordinary [`StreamRawBatch`] so the caller
 /// serves it byte-for-byte as [`Engine::stream_fetch_raw_in_stream`] would.
@@ -2260,28 +2266,6 @@ pub struct EngineConfigSnapshot {
 /// The durable, unnamed default work-group: the one the wire protocol uses today, the one
 /// persisted in `cursor.ckpt`. Named groups (#9) are independent in-memory cursors.
 const DEFAULT_GROUP: &str = "";
-
-/// The RESERVED internal dedup `producer_id` PREFIX for transactional-commit real-stream appends
-/// (#640, V2-M8). A txn commit appends the buffered payload to the real stream through the DURABLE
-/// effectively-once producer-SEQUENCE dedup keyed on `prefix + txn_id` (seq 0), so a crash-recovery
-/// re-commit re-append is recognized as a benign duplicate at the original offset and the dedup
-/// SURVIVES a restart (the crash-window-(b) guarantee). The leading NUL byte cannot appear in a wire
-/// producer id (graphic bytes only), so a txn's dedup high-water is ISOLATED in its own per-producer
-/// entry and never collides with, evicts, or is evicted by a real producer's window. Each distinct txn
-/// id is its OWN single-sequence producer (seq 0), so txns resolving out of order never trip the
-/// producer-seq out-of-order guard.
-const TXN_DEDUP_PRODUCER_PREFIX: &[u8] = b"\x00ironbus-txn:";
-
-/// Builds the reserved-namespace producer id for a txn-commit real-stream append (#640):
-/// [`TXN_DEDUP_PRODUCER_PREFIX`] followed by the txn id. The txn id is bounded by the wire/lifecycle
-/// `MAX_TXN_ID_LEN` (256), and the prefix is short, so the result stays well within
-/// `ironbus_core::dedup::MAX_PRODUCER_ID_LEN`.
-fn txn_dedup_producer_id(txn_id: &[u8]) -> Vec<u8> {
-    let mut pid = Vec::with_capacity(TXN_DEDUP_PRODUCER_PREFIX.len() + txn_id.len());
-    pid.extend_from_slice(TXN_DEDUP_PRODUCER_PREFIX);
-    pid.extend_from_slice(txn_id);
-    pid
-}
 
 /// Maps a [`TxnStoreError`] (a durable txn-store IO/framing failure) to an [`EngineError`]: a storage
 /// error propagates as [`EngineError::Storage`]; an unframable record (unreachable from the bounded
@@ -4730,27 +4714,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// serially) and pure (the monotonic clock comes through the seam). Lost on restart by default
     /// (session-scoped); see [`ironbus_core::dedup`].
     dedup: ironbus_core::dedup::DedupRegistry,
-    /// The idempotent-producer SEQUENCE registry (V2-M8, #638/#639): the per-producer
-    /// `(epoch, last_seq, last_offset)` high-water that deduplicates a Kafka-style sequenced retry to
-    /// exactly-once-append, fences a zombie epoch, and rejects an out-of-order gap. Empty until a
-    /// producer opts in by sending a `seq`, so a broker no producer sequences against costs nothing.
-    /// Consulted on the produce path (the actor thread, serially) and pure. UNLIKE [`Self::dedup`],
-    /// its state is DURABLE: the high-water is snapshotted to [`Self::producer_seq_checkpoint`] and
-    /// RESTORED at open, so dedup survives a broker restart AND a long offline gap (the beat over
-    /// NATS's time-bounded window). The state is O(active producers), bounded with LRU eviction; a
-    /// long-dead producer is reclaimed under cap pressure. See [`ironbus_core::producer_seq`].
-    producer_seq: ironbus_core::producer_seq::ProducerSeqRegistry,
-    /// The durable idempotent-producer SEQUENCE checkpoint (V2-M8, #638/#639): a CRC'd dual-slot
-    /// `producer-seq.ckpt` holding every active producer's `(epoch, last_seq, last_offset)`
-    /// high-water, written on the same cursor-checkpoint cadence and the graceful-shutdown flush.
-    /// On [`Engine::open`] its snapshot RESTORES [`Self::producer_seq`], so a replayed retry across
-    /// a broker restart is STILL deduped and a long offline gap never drops it. It is CORRECTNESS
-    /// state but tolerant: a torn or missing snapshot recovers as no carried high-waters (every
-    /// producer resumes at-least-once, the safe degrade), so it can never block open. The map is
-    /// O(active producers) and the snapshot is capped to a slot (the most-recently-active producers
-    /// that fit), so it never grows unbounded. `None` until the first sequenced produce, so a broker
-    /// no producer sequences against never creates the file (the disk image is unchanged).
-    producer_seq_checkpoint: Option<ProducerSeqCheckpoint<F::File>>,
+    /// The producers that number their messages (#638, #639), so that none of these is stored twice, also not after a crash.
+    producers: Producers,
     /// The durable subject->stream BINDING TABLE checkpoint (#1106): a CRC'd dual-slot
     /// `bindings.ckpt` at the data-dir ROOT (broker-global routing state, so the SAME artifact in
     /// both storage modes) holding the FULL `(pattern -> stream)` registry. UNLIKE the cadence-driven
@@ -4853,15 +4818,9 @@ const COUNTERS_CHECKPOINT: &str = "counters.ckpt";
 /// and named groups use `attempts-<hex>.ckpt`.
 const ATTEMPTS_CHECKPOINT: &str = "attempts.ckpt";
 
-/// The file name of the durable idempotent-producer SEQUENCE checkpoint (V2-M8, #638/#639). It never
-/// collides with the cursor/counters/attempts checkpoints (`producer-seq.` vs `cursor.`/`counters.`/
-/// `attempts.`). UNLIKE the others it is opened lazily: a broker no producer sequences against never
-/// creates it, so the disk image of a non-idempotent workload is unchanged.
-const PRODUCER_SEQ_CHECKPOINT: &str = "producer-seq.ckpt";
-
 /// The file name of the durable subject->stream BINDING TABLE checkpoint (#1106). It never collides
 /// with the other root checkpoints (`bindings.` vs `cursor.`/`counters.`/`attempts.`/
-/// `producer-seq.`). Like the producer-seq checkpoint it is opened LAZILY: a broker that never binds
+/// `producers-`). It is opened LAZILY: a broker that never binds
 /// a subject never creates it, so the disk image of a deployment that never uses subject routing is
 /// byte-for-byte unchanged. It lives at the data-dir ROOT in BOTH storage modes (per-stream and
 /// shared-WAL): the binding table is broker-global routing state, not per-stream state.
@@ -4871,11 +4830,6 @@ const BINDINGS_CHECKPOINT: &str = "bindings.ckpt";
 /// be told apart fail-closed: a v1 broker REFUSES to open a snapshot with an unknown version rather
 /// than mis-decoding it (the binding table is load-bearing routing state).
 const BINDINGS_SNAPSHOT_VERSION: u8 = 1;
-
-/// The result of opening the durable idempotent-producer SEQUENCE checkpoint (V2-M8): the dual-slot
-/// handle (only `Some` if the file already existed at open) plus the recovered snapshot bytes (decoded
-/// and clamped by the caller), or `None` if the file was absent or its slots were torn.
-type RecoveredProducerSeq<File> = (Option<ProducerSeqCheckpoint<File>>, Option<Vec<u8>>);
 
 /// The result of opening the durable subject->stream BINDING TABLE checkpoint (#1106): the dual-slot
 /// handle (only `Some` if the file already existed at open — it is created lazily on the first bind)
@@ -5122,7 +5076,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // to `unavailable`, here and in every step below. Damage in the root log, which holds the default
         // stream and the settings of the broker, still ends the start.
         let mut unavailable = UnavailableStreams::new();
-        let (log, mut streams, mut shared_wal, stream_recoveries, shared_recovery) =
+        let (mut log, mut streams, mut shared_wal, stream_recoveries, shared_recovery) =
             if config.storage_mode == StorageMode::SharedWal {
                 let (log, streams, wal, recovery) =
                     Self::open_log_and_shared_wal(fs, clock, config.log)?;
@@ -5182,16 +5136,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // recovery-loss family with the durable log / loss report (#307). Factored out to keep `open`
         // readable; the never-block-recovery contract and the checkpoint-plus-replay max live there.
         let (counters_checkpoint, mut counters) = Self::open_counters_checkpoint(&log)?;
-
-        // Recover the durable idempotent-producer SEQUENCE high-waters (V2-M8). If the
-        // `producer-seq.ckpt` file exists, open its dual-slot handle and decode the last fully-durable
-        // snapshot; a torn or corrupt snapshot decodes to nothing (every producer resumes
-        // at-least-once, the safe degrade), never blocking open. The decoded high-waters are RESTORED
-        // into the registry after construction (seed_producer_seq_from_recovered), so a replayed retry
-        // across this restart is STILL deduped — and because the bound is sequence state, not
-        // wall-clock, a long offline gap never drops it (the beat over NATS). A broker that never had a
-        // sequenced producer has no file and opens with an empty registry + no handle (disk unchanged).
-        let (producer_seq_checkpoint, recovered_seq) = Self::open_producer_seq_checkpoint(&log)?;
 
         // The broker start time as Unix SECONDS for `ironbus_start_time_seconds` (#97), read ONCE
         // from the clock seam (never a raw `SystemTime::now`); uptime derives from `opened_at`.
@@ -5398,6 +5342,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else {
             None
         };
+        // This needs the transactions, because the message of one that is not finished can be in the log already.
+        let is_active = |producer_id: &[u8]| numbered::is_active(producer_id, txn.as_ref());
+        let producers = Producers::recover(&mut log, SeqConfig::default(), is_active)?;
 
         // Build the backpressure controllers (#68, #69) from the config knobs BEFORE the struct
         // literal, since the literal moves the non-Copy `config.delivery` and field expressions are
@@ -5597,16 +5544,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // The opt-in dedup registry (#33), sized by the configured window. Empty until a
             // producer opts in by sending a `msg_id`, so it costs nothing for a no-dedup workload.
             dedup: ironbus_core::dedup::DedupRegistry::new(config.dedup),
-            // The idempotent-producer SEQUENCE registry (V2-M8). Self-bounded by `SeqConfig` internal
-            // defaults (NOT a new `EngineConfig` field, like the confirm registry), so every config
-            // construction site is unchanged; a knob can be threaded later. Empty here, then RESTORED
-            // from the recovered `producer-seq.ckpt` snapshot by `seed_producer_seq_from_recovered`
-            // below, so a sequenced retry is deduped across this restart.
-            producer_seq: ProducerSeqRegistry::new(SeqConfig::default()),
-            // The durable idempotent-SEQUENCE checkpoint handle: `Some` iff a `producer-seq.ckpt`
-            // already existed at open (recovered above), else `None` until the FIRST sequenced produce
-            // creates it. A broker no producer sequences against never creates the file.
-            producer_seq_checkpoint,
+            producers,
             // The durable binding-table checkpoint handle (#1106), opened above iff `bindings.ckpt`
             // already exists; else `None` until the first bind lazily creates it.
             bindings_checkpoint,
@@ -5657,13 +5595,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             min_splice_bytes: config.min_splice_bytes,
         };
         engine.seed_registry_from_recovered_state(flushed);
-        // RESTORE the durable idempotent-producer SEQUENCE high-waters (V2-M8) into the registry, so a
-        // replayed sequenced retry across this broker restart is STILL deduped to the original offset
-        // and a long offline gap never drops it. A `None`/torn snapshot restores nothing (every
-        // producer resumes at-least-once). Clamped to the durable head so a high-water can never point
-        // past a record the log actually holds (a snapshot written slightly ahead of a torn-tail
-        // recovery degrades to at-least-once for that producer rather than returning a phantom offset).
-        engine.seed_producer_seq_from_recovered(recovered_seq.as_deref(), flushed, opened_at);
 
         Ok(engine)
     }
@@ -5706,7 +5637,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // the COORDINATOR (shard 0), so its predicate is `|_| true`: it opens the root default log
         // (above) plus EVERY named stream.
         // The K > 1 flip that gives each shard a real `shard_of`-derived predicate (and has the LEAN
-        // shards skip the root log + the global producer-seq/counters/bindings/txn checkpoints so the
+        // shards skip the root log + its producers, and the global counters/bindings/txn checkpoints so the
         // coordinator opens them ONCE) is C6/C8 and is NOT done here.
         let ((streams, stream_recoveries), damaged) =
             StreamSet::open_named(&fs_for_streams, clock, config, at_rest, max_open, |_| true)?;
@@ -5946,64 +5877,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         TxnStore::<F, C>::dir_exists(log.filesystem()).unwrap_or(false)
     }
 
-    /// Opens the durable idempotent-producer SEQUENCE checkpoint (V2-M8) IF it already exists, and
-    /// recovers the last snapshot bytes, returning `(Some(handle), recovered)`; if the file is absent
-    /// it returns `(None, None)` WITHOUT creating it (a broker no producer sequences against never
-    /// materializes the file, so a non-idempotent workload's disk image is unchanged — the handle is
-    /// created lazily on the first sequenced produce by [`Engine::ensure_producer_seq_checkpoint`]).
-    /// A torn or missing snapshot is surfaced as `None` by the dual-slot fallback, so it never blocks
-    /// open; the only errors are genuine IO failures from opening or reading the file.
-    ///
-    /// # Errors
-    /// Propagates a genuine IO error from opening the producer-seq checkpoint file.
-    fn open_producer_seq_checkpoint(
-        log: &Log<F, C>,
-    ) -> Result<RecoveredProducerSeq<F::File>, EngineError> {
-        let fs = log.filesystem();
-        if !fs.exists(PRODUCER_SEQ_CHECKPOINT)? {
-            return Ok((None, None));
-        }
-        let file = fs.open(PRODUCER_SEQ_CHECKPOINT)?;
-        let (checkpoint, state) = ProducerSeqCheckpoint::open(file)?;
-        Ok((
-            Some(checkpoint),
-            observe_checkpoint_damage(state, CheckpointArtifact::ProducerSeq),
-        ))
-    }
-
-    /// RESTORES the recovered idempotent-producer SEQUENCE high-waters (V2-M8) into the registry at
-    /// open, so a replayed sequenced retry across this broker restart is STILL deduped to its original
-    /// offset and a long offline gap never drops it (the durability beat over NATS's time-bounded
-    /// window). A `None` or torn snapshot restores nothing — every producer resumes at-least-once, the
-    /// safe degrade. Each high-water is CLAMPED to the durable head `flushed`: a snapshot whose
-    /// `last_offset` points PAST a record the log actually holds (e.g. it was written slightly ahead of
-    /// a torn-tail recovery) is dropped for that producer rather than returning a phantom offset, so a
-    /// recovered duplicate can never point past the durable log. `now` seeds the LRU recency.
-    fn seed_producer_seq_from_recovered(
-        &mut self,
-        recovered: Option<&[u8]>,
-        flushed: u64,
-        now: u64,
-    ) {
-        let Some(bytes) = recovered else {
-            return;
-        };
-        let Ok(entries) = decode_seq_snapshot(bytes) else {
-            // A torn or corrupt snapshot: restore nothing (at-least-once), never trust bad state.
-            return;
-        };
-        for (producer_id, epoch, last_seq, last_offset) in entries {
-            // Clamp: a high-water offset must point at a record the durable log holds. `flushed` is
-            // the count of durable records, so a valid record offset is strictly below it. Drop a
-            // high-water whose offset is past the durable head (degrade that producer to at-least-once).
-            if last_offset.get() >= flushed {
-                continue;
-            }
-            self.producer_seq
-                .restore(&producer_id, epoch, last_seq, last_offset, now);
-        }
-    }
-
     /// Opens the durable subject->stream BINDING TABLE checkpoint (#1106) at [`Engine::open`] and
     /// recovers the last durable snapshot. Only opened if the file EXISTS (it is created lazily on
     /// the first bind by [`Engine::ensure_bindings_checkpoint`], so a broker that never binds a
@@ -6030,7 +5903,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// Opens (creating + directory-fsyncing if absent) the durable binding-table checkpoint (#1106)
-    /// on the FIRST bind, mirroring [`Engine::ensure_producer_seq_checkpoint`]: lazy creation keeps
+    /// on the FIRST bind: lazy creation keeps
     /// the disk image of a deployment that never binds a subject byte-for-byte unchanged. A no-op
     /// once the handle exists.
     ///
@@ -6313,88 +6186,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(())
     }
 
-    /// Builds the CRC-protected idempotent-producer SEQUENCE snapshot payload (V2-M8), capped to a
-    /// checkpoint slot. The high-waters come from the registry SORTED by `producer_id`; if the snapshot
-    /// would overflow a slot (more active producers than fit), only the leading entries that fit are
-    /// kept — dropping the overflow tail only resets those few producers to at-least-once after a
-    /// restart (a later publish reads fresh), never a correctness break, and the registry's
-    /// `max_producers` cap bounds the count anyway. Sorting is stable, so the SAME producers persist
-    /// each flush rather than thrashing. (A future refinement could prefer the most-recently-active
-    /// producers; sorted-prefix is the simple, deterministic bound today.)
-    fn producer_seq_snapshot_payload(&self) -> Vec<u8> {
-        let entries = self.producer_seq.snapshot_pairs();
-        let mut buf = Vec::new();
-        encode_seq_snapshot(&entries, &mut buf);
-        if buf.len() <= PRODUCER_SEQ_PAYLOAD {
-            return buf;
-        }
-        // Trim to the leading entries that fit. Each entry is `2 + producer_id + 24` bytes; we cannot
-        // assume a fixed size, so grow the kept prefix until the encoded size would exceed the cap.
-        let mut kept: Vec<ironbus_core::producer_seq::SeqHighWater> = Vec::new();
-        let mut probe = Vec::new();
-        for entry in entries {
-            probe.clear();
-            let mut candidate = kept.clone();
-            candidate.push(entry.clone());
-            encode_seq_snapshot(&candidate, &mut probe);
-            if probe.len() > PRODUCER_SEQ_PAYLOAD {
-                break;
-            }
-            kept.push(entry);
-        }
-        let mut out = Vec::new();
-        encode_seq_snapshot(&kept, &mut out);
-        out
-    }
-
-    /// Lazily opens (creating if absent) the durable idempotent-producer SEQUENCE checkpoint handle
-    /// (V2-M8) on the FIRST sequenced produce, so a broker no producer sequences against never creates
-    /// `producer-seq.ckpt` (its disk image is unchanged). A no-op once the handle exists.
-    ///
-    /// # Errors
-    /// Propagates a genuine IO error from creating or opening the checkpoint file.
-    fn ensure_producer_seq_checkpoint(&mut self) -> Result<(), EngineError> {
-        if self.producer_seq_checkpoint.is_some() {
-            return Ok(());
-        }
-        let file = {
-            let fs = self.log.filesystem();
-            if fs.exists(PRODUCER_SEQ_CHECKPOINT)? {
-                fs.open(PRODUCER_SEQ_CHECKPOINT)?
-            } else {
-                let f = fs.create_new(PRODUCER_SEQ_CHECKPOINT)?;
-                fs.sync_dir()?; // the new file's directory entry must be durable
-                f
-            }
-        };
-        let (checkpoint, _) = ProducerSeqCheckpoint::open(file)?;
-        self.producer_seq_checkpoint = Some(checkpoint);
-        Ok(())
-    }
-
-    /// Durably writes the idempotent-producer SEQUENCE high-water snapshot to `producer-seq.ckpt`
-    /// (V2-M8), via the same CRC'd dual-slot checkpoint discipline the cursor and attempt counts use.
-    /// This is what makes a replayed sequenced retry across a broker restart STILL deduped and a long
-    /// offline gap never drop it — the durability beat over NATS's time-bounded window. A NO-OP when no
-    /// producer has ever sequenced (the handle is `None`), so a non-idempotent workload pays nothing.
-    /// CORRECTNESS state (like the attempt counts), so a write error propagates.
-    ///
-    /// # Errors
-    /// Propagates a storage error from writing the checkpoint.
-    fn checkpoint_producer_seq(&mut self) -> Result<(), EngineError> {
-        if self.producer_seq_checkpoint.is_none() {
-            return Ok(()); // no sequenced producer has ever published; nothing durable to write
-        }
-        // Build the (slot-capped) payload BEFORE taking the mutable handle borrow, so the immutable
-        // `self.producer_seq` read does not overlap the `&mut self.producer_seq_checkpoint` write.
-        let payload = self.producer_seq_snapshot_payload();
-        // The handle is `Some` (checked above); the cap-trimmed payload always fits the slot.
-        if let Some(cp) = self.producer_seq_checkpoint.as_mut() {
-            cp.write(&payload)?;
-        }
-        Ok(())
-    }
-
     /// Whether a group's durable attempt snapshot is DUE under the redelivery-driven trigger
     /// (#547): the configured threshold ([`DeliveryConfig::attempts_flush_redeliveries`],
     /// default 1) is enabled AND at least that many REDELIVERY grants have accumulated since
@@ -6421,7 +6212,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// message's rising delivery count becomes durable on a cadence bounded in REDELIVERIES —
     /// `MaxDeliver -> DLQ` then holds across an unclean restart even though a retry loop never
     /// advances the cursor. That flush is one targeted `attempts.ckpt` write (no cursor, no
-    /// counters, no producer-seq piggyback), and returns `true` like any other written checkpoint.
+    /// counters), and returns `true` like any other written checkpoint.
     ///
     /// # Errors
     /// Propagates a storage error from writing the checkpoint.
@@ -6441,12 +6232,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // write failure propagates rather than being swallowed.
             self.checkpoint_default_attempts()?;
             self.last_attempts_checkpointed = committed;
-            // Persist the idempotent-producer SEQUENCE high-waters on the same cadence (V2-M8): a
-            // sequenced producer's `(epoch, last_seq, last_offset)` must stay durable so a retry is
-            // deduped across an unclean restart AND a long offline gap (the beat over NATS's
-            // time-bounded window). CORRECTNESS state, so a write failure propagates. A no-op when no
-            // producer has ever sequenced (the handle is `None`).
-            self.checkpoint_producer_seq()?;
             // Piggyback the resilience-counters snapshot on the cursor-checkpoint cadence (#98), so
             // the counters become durable on the same low-frequency rhythm without a per-increment
             // fsync. Best-effort: a counters write failure only loses some observability history on
@@ -6539,11 +6324,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                  confirmed"
             );
         }
-        // Flush the idempotent-producer SEQUENCE high-waters (V2-M8) on the clean-shutdown barrier too,
-        // AFTER the cursors are flushed (so the durable head the high-waters clamp against is advanced)
-        // and BEFORE the observability-only counters. CORRECTNESS state: a restart after a clean stop
-        // resumes dedup exactly where it left off. A no-op when no producer has ever sequenced.
-        done(self.checkpoint_producer_seq());
+        let saved = self.producers.finish(&mut self.log);
+        done(saved.map_err(EngineError::from));
         // Flush the resilience counters LAST. A restart after this clean stop resumes the final
         // counts (#98).
         done(self.checkpoint_counters());
@@ -7662,56 +7444,39 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     //
     // The commit must move the buffered payload to the real stream AND record the resolution across TWO
     // separate logs (the real stream + the `txn/` op-log), and a crash anywhere must NEVER
-    // double-append on replay. The ORDERING (in `txn_commit`'s fresh-resolve path) is:
+    // double-append on replay. So `txn_commit` does this, in this order:
     //
-    //   commit(txn):
-    //     A.  WRITE the buffered payload to the REAL target stream (NO fsync), DEDUPED by the DURABLE
-    //         producer-SEQUENCE high-water keyed on the txn id (`txn_dedup_producer_id(txn)`, seq 0).
-    //         This assigns `real_offset` and records the txn-id high-water IN MEMORY.
-    //     A2. FLUSH the producer-seq checkpoint (fsync the high-water) — BEFORE the record's own fsync.
-    //     A3. COMMIT-BATCH (fsync the record), making the real append durable.
-    //     B.  append + fsync the COMMITTED op-marker (carrying `real_offset`) to the `txn/` op-log.
+    //   A. It stores the buffered payload in the REAL target stream, and makes it durable. In the default
+    //      stream, the record also says that it is the message of this transaction (`append_numbered`).
+    //   B. It appends the COMMITTED op-marker to the `txn/` op-log, with the offset of the record, and makes
+    //      that durable.
     //
     // The op-marker (B) is the COMMIT POINT: a txn is committed iff its op-marker is durable. The crash
     // windows, each proven by a test:
-    //   (a) crash AFTER prepare, BEFORE A: only the half record is durable, so on reopen the txn
-    //       replays as Prepared (unresolved, recoverable). A later commit is a FRESH resolve.
+    //   (a) crash before the record of A is durable: the txn replays as Prepared (unresolved, recoverable).
+    //       A later commit is a FRESH resolve.
     //       (storage test `crash_after_prepare_before_op_replays_as_prepared`; engine tests below.)
-    //   (b) crash AFTER A3 (real record durable), BEFORE B: the txn replays as Prepared (no op-marker),
-    //       payload buffered, so recovery re-commits. Its step A re-WRITEs the SAME payload under the
-    //       SAME txn-id seq, which the DURABLE producer-seq high-water (made durable in A2, restored
-    //       from `producer-seq.ckpt` on open) recognizes as a DUPLICATE — original offset, appends
-    //       NOTHING. EXACTLY ONCE (no dup, no loss).
+    //   (b) crash after A, before B: the txn replays as Prepared, too. But the start finds its message in the
+    //       log (`Producers::recover`). So the next commit appends NOTHING, and only does B, with the original
+    //       offset. EXACTLY ONCE (no dup, no loss).
     //   (c) crash AFTER B: the txn replays as Committed; no replay work, and a retried commit is a
     //       benign idempotent no-op returning the recorded offset.
     //
-    // The two-fsync sub-window A2<->A3 is why A2 (the high-water fsync) is ordered BEFORE A3 (the
-    // record fsync), NOT after:
-    //   - crash between A2 and A3 (high-water durable, record NOT): the record is lost in the torn
-    //     tail; on recovery `seed_producer_seq_from_recovered` CLAMPS a high-water whose offset is at
-    //     or past the durable head and DROPS it, so the redrive re-writes FRESH at the real head — no
-    //     double (the first write was lost), no loss (the redrive lands it).
-    //   - crash after A3 (record durable): the high-water was fsync'd first, so it is durable too, and
-    //     the redrive dedups to the original offset.
-    // Either way the real append is exactly-once across a crash. (A NAMED target stream does not yet
-    // carry the durable txn dedup — a flagged follow-up — so its commit redrive is at-least-once; the
-    // default stream, the common case, is exactly-once.)
+    // If A or B fails without a crash, the next commit goes on with the step that has failed.
     //
     // DURABILITY-SCOPE CAVEATS (be honest about what the guarantee rests on — see docs/RECOVERY.md
     // "Transactional messages (2PC)"):
     //   (a) The default-stream exactly-once / no-committed-empty guarantee is SCOPED to
-    //       `DurabilityLevel::Sync` (the default). It rests on A3 (the real record's covering fsync)
+    //       `DurabilityLevel::Sync` (the default). It rests on the real record's covering fsync in A
     //       running BEFORE B (the op-marker, which ALWAYS force-fsyncs). Under a RELAXED level
-    //       (`interval`/`async`/`none`) A3 is a no-fsync `flush_no_sync`, so a power cut can leave the
+    //       (`interval`/`async`/`none`) A ends with a no-fsync `flush_no_sync`, so a power cut can leave the
     //       lifecycle state Committed (B fsync'd) while the unsynced real record is lost — a
     //       committed-but-empty txn. This is consistent with the relaxed-level acked-loss waiver (I2 is
     //       already waived there), but it is a NEW asymmetry: the lifecycle marker is durable while its
     //       record is not. Use `sync` (the default) for the no-committed-empty guarantee.
-    //   (b) A NAMED (non-default) target stream's commit redrive is at-least-once on a crash (only the
-    //       default stream carries the durable txn-id seq dedup), as noted above.
-    //   (c) The txn-id dedup high-water shares the bounded LRU `producer-seq.ckpt` slot, so a VERY late
-    //       default-stream redrive whose high-water was evicted degrades to at-least-once (safe — never
-    //       loss, never a flip); immediate redrives are unaffected (see `commit_real_append`).
+    //   (b) A NAMED (non-default) target stream's commit redrive is at-least-once on a crash, because its
+    //       records do not say that they are the message of a transaction. The follow-up commit appends the
+    //       payload once more.
     //
     // The INVISIBILITY invariant holds throughout: the payload lives in `txn/` (never the real stream)
     // until step A, and a consumer never reads `txn/`; a rolled-back txn's payload is never written to
@@ -7858,19 +7623,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
-    /// COMMITs the prepared half message named by `txn_id` (#640): appends the buffered payload to the
-    /// real target stream (DEDUPED by the txn id) and fsyncs it, writes + fsyncs the committed
-    /// op-marker, then advances the lifecycle to Committed. Returns the committed real offset. The half
-    /// message becomes VISIBLE to consumers only here. Idempotent: a retried commit of an
-    /// already-committed txn returns the original offset and appends nothing; a commit of an
-    /// already-rolled-back txn is REFUSED. See the module-level crash-safety argument above.
+    /// COMMITs the prepared half message named by `txn_id` (#640): stores it in its real target stream, where
+    /// it becomes VISIBLE to consumers, and writes down that the transaction is committed. Returns the offset
+    /// of the message. Idempotent: a retried commit of an already-committed txn returns the original offset
+    /// and appends nothing; a commit of an already-rolled-back txn is REFUSED. See the crash-safety argument
+    /// above.
     ///
     /// DURABILITY SCOPE: the no-committed-empty guarantee (a durable Committed marker always has its
-    /// real record durable too) holds under [`DurabilityLevel::Sync`] (the default), where A3 force-
-    /// fsyncs the record before the op-marker B. Under a RELAXED level A3 is a no-fsync flush while B
-    /// always fsyncs, so a power cut can leave a Committed lifecycle over a lost (unsynced) record — a
-    /// committed-but-empty txn, consistent with that level's acked-loss waiver. See caveat (a) in the
-    /// module-level argument and docs/RECOVERY.md.
+    /// real record durable too) holds under [`DurabilityLevel::Sync`] (the default). Under a RELAXED level,
+    /// a power cut can leave a Committed lifecycle over a lost (unsynced) record: a committed-but-empty txn,
+    /// consistent with that level's acked-loss waiver. See caveat (a) above and docs/RECOVERY.md.
     ///
     /// # Errors
     /// [`EngineError::Txn`] for an unknown id or a commit-after-rollback (refused, never flipped); a
@@ -7880,204 +7642,62 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         F: Clone,
     {
         let now = self.log.now_monotonic();
-        // Decide on the pure lifecycle FIRST (no IO). A fresh resolve must do the real append + marker;
-        // a benign duplicate returns the prior committed offset (recorded in the op-marker, recovered
-        // on replay) WITHOUT re-appending; a conflicting flip is refused.
-        let decision = {
-            let store = self.ensure_txn_store()?;
-            store
-                .table_mut()
-                .commit(txn_id, now)
-                .map_err(EngineError::Txn)?
-        };
-        match decision {
-            ironbus_core::txn::ResolveDecision::AlreadyResolved => {
-                // A retried commit of an already-committed txn (the in-memory table or the replayed
-                // op-marker already says Committed). The payload is already on the real stream and was
-                // dropped from the buffer on the first commit, so we return the recorded real offset
-                // from the DURABLE producer-seq high-water WITHOUT re-appending — exactly idempotent.
-                Ok(self.dedup_offset_for(txn_id))
-            }
-            ironbus_core::txn::ResolveDecision::Resolved => {
-                // The FRESH commit (or the crash-recovery redrive of a Prepared txn). Pull the buffered
-                // half message and run the crash-safe ordering (see the module-level argument):
-                //   STEP A:  WRITE the payload to the real stream (no fsync), DEDUPED by the durable
-                //            txn-id seq — this assigns the offset and records the seq high-water in
-                //            memory. A redrive re-write reads seq 0 as a duplicate at the original offset.
-                //   STEP A2: FLUSH the producer-seq checkpoint (fsync the high-water) BEFORE the record's
-                //            fsync, so the dedup identity is durable no later than the record (and a crash
-                //            that loses the record clamps the over-the-head high-water away on recovery).
-                //   STEP A3: COMMIT-BATCH (fsync the record), making the real append durable.
-                //   STEP B:  append + fsync the COMMITTED op-marker (the commit point), carrying the offset.
-                let half = self
-                    .txn
-                    .as_ref()
-                    .and_then(|s| s.prepared_payload(txn_id).cloned())
-                    .ok_or(EngineError::Txn(ironbus_core::txn::TxnError::UnknownTxn))?;
-                // STEP A/A2/A3 make the real record durable. `commit()` above ALREADY moved the in-memory
-                // lifecycle to Committed, so on ANY failure here — including a NON-FATAL shed like
-                // `StorageError::AtCapacity` that leaves the engine alive — the table would wrongly read
-                // Committed over a record that is NOT durable. ROLL BACK the resolve to Prepared (#801),
-                // so a same-process retry re-enters this fresh `Resolved` arm and re-drives the append
-                // instead of taking the benign `AlreadyResolved` arm and fabricating a success offset
-                // (`dedup_offset_for`'s head fallback) for a message that was never written. (Same spirit
-                // as `txn_prepare`'s undo-the-in-memory-effect-of-a-failed-durable-step, but to the
-                // RE-DRIVABLE `Prepared` state, NOT `txn_prepare`'s spent `RolledBack` tombstone.) The
-                // buffered payload is untouched (it is dropped only in `mark_committed`, STEP B), so the
-                // retry re-appends it; if STEP A had already recorded the txn-id seq high-water, the
-                // retry's dedup returns the same offset and just fsyncs the still-buffered record — exactly
-                // one durable record either way.
-                let real_offset = match self.commit_durable_steps(txn_id, &half) {
-                    Ok(offset) => offset,
-                    Err(e) => {
-                        // The txn store is GUARANTEED open here — `commit()` at the top of this method
-                        // read it to get the decision — so `ensure_txn_store` cannot fail; the `if let`
-                        // is a borrow-free way to take the handle, not error-swallowing (a silent no-op
-                        // would reinstate the #801 leak, which the just-read store rules out).
-                        if let Ok(store) = self.ensure_txn_store() {
-                            store.table_mut().revert_resolved_to_prepared(txn_id, now);
-                        }
-                        return Err(e);
-                    }
-                };
-                // STEP B: the commit point. On its failure the in-memory table already says Committed but
-                // no marker is durable; a reopen replays as Prepared and re-commits, deduped by the
-                // (now-durable, from A2) txn-id seq — safe, and a same-process retry takes `AlreadyResolved`
-                // and returns the now-correct durable offset from `dedup_offset_for`. We surface the error.
-                let store = self.ensure_txn_store()?;
-                store
-                    .mark_committed(txn_id, real_offset.get())
-                    .map_err(txn_store_error_to_engine)?;
-                // The txn is resolved: drop its back-check bookkeeping (never back-check it again) and
-                // its routing owner. The durable BACK record (if any was written) is superseded by the
-                // committed op-marker on a future replay, so no durable cleanup is needed here.
-                store.back_check_mut().forget(txn_id);
-                self.txn_back_check.forget_owner(txn_id);
-                Ok(real_offset)
-            }
-        }
-    }
-
-    /// Runs the durable commit steps A/A2/A3 for a freshly-resolved txn (#801): WRITE the buffered
-    /// payload to the real stream (no fsync, deduped by the txn-id seq), FLUSH the dedup seq high-water
-    /// BEFORE the record, then COMMIT-BATCH (fsync) so the record is durable. Returns the assigned real
-    /// offset. Factored out of [`Engine::txn_commit`] so a failure of ANY step is handled atomically —
-    /// the caller rolls the in-memory resolve back to `Prepared` — without duplicating the sequence or
-    /// leaving a step half-applied on the error path.
-    fn commit_durable_steps(
-        &mut self,
-        txn_id: &[u8],
-        half: &ironbus_storage::txn::HalfMessage,
-    ) -> Result<Offset, EngineError>
-    where
-        F: Clone,
-    {
-        let real_offset = self.commit_real_append(txn_id, half)?; // STEP A (write, no fsync)
-        self.flush_txn_commit_dedup()?; // STEP A2: dedup identity durable before the record
-        self.commit_batch()?; // STEP A3: the real record is now durable
-        Ok(real_offset)
-    }
-
-    /// Appends a committed half message's payload to its real target stream, DEDUPED by the txn id via
-    /// the DURABLE producer-SEQUENCE high-water (#639), so a crash-recovery re-commit re-appending the
-    /// same payload is recognized as a duplicate at the original offset, never a second copy — and the
-    /// dedup SURVIVES a restart (unlike the in-memory `msg_id` window). The txn id is used as the
-    /// `producer_id` (in the reserved [`TXN_DEDUP_PRODUCER_ID`]-prefixed namespace), epoch 0, seq 0:
-    /// every txn is its own single-sequence producer, so resolving txns out of order never trips the
-    /// out-of-order guard. After the append the durable seq high-water is FLUSHED (the caller's
-    /// responsibility, via [`Engine::flush_txn_commit_dedup`]) before the op-marker, so the dedup
-    /// identity is durable before the commit point.
-    ///
-    /// DEDUP HIGH-WATER AGING (caveat (c)): the txn-id high-water shares the bounded (LRU, ~4096-entry)
-    /// `producer-seq.ckpt` slot. A VERY late default-stream redrive whose high-water was EVICTED by
-    /// newer producers before the redrive runs degrades to at-least-once (it re-appends a fresh copy) —
-    /// which is SAFE (never loss, never a flipped outcome). An immediate crash-recovery redrive is
-    /// unaffected: the txn pseudo-ids were just written and sort to the front of the LRU, so they are
-    /// still present when recovery replays the Prepared txn.
-    fn commit_real_append(
-        &mut self,
-        txn_id: &[u8],
-        half: &ironbus_storage::txn::HalfMessage,
-    ) -> Result<Offset, EngineError>
-    where
-        F: Clone,
-    {
-        // Build the real-stream append from the preserved half message, with HAS_KEY cleared (the
-        // segment codec re-derives it from the key length).
-        let flags = RecordFlags::from_bits(half.flags.bits() & !RecordFlags::HAS_KEY.bits());
-        let append = Append {
-            timestamp_ms: half.timestamp_ms,
-            flags,
-            key: &half.key,
-            headers: &half.headers,
-            payload: &half.payload,
-        };
-        let pid = txn_dedup_producer_id(txn_id);
-        // The default stream routes through the DURABLE producer-sequence dedup (seq 0). A NAMED target
-        // stream does not yet carry per-stream dedup (a flagged follow-up), so its commit append is
-        // at-least-once on a crash-recovery redrive; for the default (and most common) target the
-        // durable seq high-water makes the commit replay exactly-once across a restart.
-        //
-        // The ORDERING here is the crash-safety crux (see the module-level argument). The append is a
-        // WRITE-only (no fsync): it assigns the offset and records the txn-id seq high-water IN MEMORY.
-        // The caller (`txn_commit`) then flushes the seq checkpoint (fsync the high-water) BEFORE
-        // `commit_batch` fsyncs the record, so:
-        //   - crash after the high-water fsync but before the record fsync: the record is lost in the
-        //     torn tail; recovery CLAMPS the recovered high-water (its offset >= the durable head) and
-        //     DROPS it, so the redrive re-appends FRESH (no double, no loss).
-        //   - crash after the record fsync: the high-water is already durable (flushed first), so the
-        //     redrive reads seq 0 as a DUPLICATE at the original offset (no double).
-        // Either way the real append is exactly-once across a crash.
-        if half.stream.is_empty() {
-            let dedup = DedupRequest {
-                producer_id: &pid,
-                epoch: 0,
-                msg_id: txn_id,
-                seq: Some(0),
-            };
-            let outcome = self.append_no_sync_dedup(&append, Some(dedup))?;
-            match outcome {
-                AppendOutcome::Appended(offset) | AppendOutcome::Duplicate(offset) => Ok(offset),
-                // The txn seq dedup never fences or rejects out-of-order (epoch 0, single seq 0), so
-                // these are unreachable; surface a typed error rather than panic if a future change
-                // reaches them.
-                AppendOutcome::Fenced { .. } | AppendOutcome::OutOfOrder { .. } => {
-                    Err(EngineError::Txn(ironbus_core::txn::TxnError::UnknownTxn))
+        let table = self.ensure_txn_store()?.table_mut();
+        let decision = table.commit(txn_id, now).map_err(EngineError::Txn)?;
+        if decision == ironbus_core::txn::ResolveDecision::Resolved {
+            let stored = self.store_prepared(txn_id);
+            let table = self.ensure_txn_store()?.table_mut();
+            match stored {
+                Ok(offset) => table.set_committed_at(txn_id, offset),
+                Err(e) => {
+                    // The transaction is not committed. The next commit has to store the message, and must not be
+                    // taken for a repetition (#801).
+                    table.revert_resolved_to_prepared(txn_id, now);
+                    return Err(e);
                 }
             }
-        } else {
-            // A named target stream: produce-in-stream is its own append+commit (no durable txn dedup
-            // yet); at-least-once on a crash-recovery redrive (flagged follow-up).
-            self.produce_in_stream(&half.stream, &append)
         }
+        self.finish_commit(txn_id)
     }
 
-    /// Durably flushes the producer-sequence high-water so the txn-commit real-append dedup SURVIVES a
-    /// restart (#640). Called by [`Engine::txn_commit`] AFTER the (write-only) real append records the
-    /// txn-id high-water in memory and BEFORE the record's covering fsync, so the dedup identity is
-    /// durable no later than the record itself (and a crash that loses the record also has its
-    /// over-the-head high-water clamped away on recovery). A no-op if no txn (or sequenced producer)
-    /// has ever committed.
-    ///
-    /// # Errors
-    /// Propagates a storage error from creating or writing the producer-seq checkpoint.
-    fn flush_txn_commit_dedup(&mut self) -> Result<(), EngineError> {
-        self.ensure_producer_seq_checkpoint()?;
-        self.checkpoint_producer_seq()
+    /// Stores the message of a transaction in the stream that it is for: step A of a commit.
+    fn store_prepared(&mut self, txn_id: &[u8]) -> Result<Offset, EngineError>
+    where
+        F: Clone,
+    {
+        let half = self.ensure_txn_store()?.prepared_payload(txn_id).cloned();
+        let half = half.ok_or(EngineError::Txn(ironbus_core::txn::TxnError::UnknownTxn))?;
+        if !half.stream.is_empty() {
+            return self.produce_in_stream(&half.stream, &numbered::as_message(&half));
+        }
+        let offset = self.append_prepared(&half)?;
+        self.commit_batch()?;
+        Ok(offset)
     }
 
-    /// Looks up the durable offset the producer-sequence high-water holds for a txn id's committed real
-    /// append (the effectively-once identity used by [`Engine::commit_real_append`]). Used to return a
-    /// stable offset on an idempotent re-commit whose buffered payload is already gone. Falls back to
-    /// the log's flushed head if the high-water aged out (a bounded staleness — the txn is committed
-    /// regardless).
-    fn dedup_offset_for(&self, txn_id: &[u8]) -> Offset {
-        let pid = txn_dedup_producer_id(txn_id);
-        match self.producer_seq.high_water(&pid) {
-            // The recorded last-accepted offset for this txn's single seq 0 IS its committed offset.
-            Some((_epoch, Some(_seq), last_offset)) => last_offset,
-            _ => self.log.flushed_offset(),
+    /// Writes down that a transaction is committed whose message is in its stream: step B of a commit. If that is done
+    /// already, this only says where the message is.
+    fn finish_commit(&mut self, txn_id: &[u8]) -> Result<Offset, EngineError> {
+        let store = self.ensure_txn_store()?;
+        let offset = store.table().committed_at(txn_id);
+        let offset = offset.ok_or(EngineError::Txn(ironbus_core::txn::TxnError::UnknownTxn))?;
+        // The store keeps the message until this is durable.
+        if store.prepared_payload(txn_id).is_some() {
+            store
+                .mark_committed(txn_id, offset.get())
+                .map_err(txn_store_error_to_engine)?;
+            self.forget_txn(txn_id);
         }
+        Ok(offset)
+    }
+
+    /// Drops what the engine only needs to know about a transaction until it is resolved.
+    fn forget_txn(&mut self, txn_id: &[u8]) {
+        if let Some(store) = self.txn.as_mut() {
+            store.back_check_mut().forget(txn_id);
+        }
+        self.txn_back_check.forget_owner(txn_id);
+        self.producers.forget(&numbered::producer_of_txn(txn_id));
     }
 
     /// ROLLs BACK the prepared half message named by `txn_id` (#640): writes + fsyncs a rolled-back
@@ -8107,11 +7727,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                     store.table_mut().revert_resolved_to_prepared(txn_id, now);
                     return Err(txn_store_error_to_engine(e));
                 }
-                // The txn is resolved: drop its back-check bookkeeping (never back-check it again) and
-                // its routing owner. (Same cleanup as the commit path; the rolled-back op-marker
-                // supersedes any durable BACK record on a future replay.)
-                store.back_check_mut().forget(txn_id);
-                self.txn_back_check.forget_owner(txn_id);
+                self.forget_txn(txn_id);
                 Ok(())
             }
         }
@@ -9188,6 +8804,18 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         precomputed: Option<BodyChecksums>,
         subject: &[u8],
     ) -> Result<Offset, EngineError> {
+        self.append_to_default(message, precomputed, subject, None)
+    }
+
+    /// Appends a message to the default stream. With a `mark`, the message says there who has published it. The
+    /// `precomputed` checksums are those of the message without it.
+    fn append_to_default(
+        &mut self,
+        message: &Append<'_>,
+        precomputed: Option<BodyChecksums>,
+        subject: &[u8],
+        mark: Option<&ProducerMark<'_>>,
+    ) -> Result<Offset, EngineError> {
         // The DELAYED-delivery resolution seam (V2-M4, #555), the default-stream produce
         // chokepoint: a `DLY1` wire request in the headers is REJECTED over the configured max or
         // rewritten IN PLACE to the broker-clock-anchored absolute `DUE1` due-instant, BEFORE the
@@ -9285,8 +8913,27 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else {
             None
         };
+        // The mark comes last, because it has the checksums of everything else as it is stored. Besides, a delay that is cut
+        // off at the end of the headers must not go on in it.
+        let marked_headers;
+        let marked;
+        let (to_append, effective_precomputed) = match mark {
+            None => (to_append, effective_precomputed),
+            Some(mark) => {
+                marked_headers = numbered::marked_headers(mark, to_append, effective_precomputed);
+                marked = Append {
+                    flags: to_append.flags.with(RecordFlags::HAS_PRODUCER),
+                    headers: &marked_headers,
+                    ..*to_append
+                };
+                (&marked, None)
+            }
+        };
         let offset = self
             .append_making_room(Target::Default, to_append, |engine| {
+                if mark.is_some() {
+                    engine.producers.prepare(&mut engine.log)?;
+                }
                 engine.log_append(to_append, effective_precomputed, subject)
             })
             .map_err(|e| self.append_failed(&LogId::root(), e))?;
@@ -9319,7 +8966,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// `msg_id`'s presence is what activates dedup (the caller passes `Some` only when the wire carried
     /// a `msg_id`); a `None` `dedup` is exactly today's no-dedup [`Engine::append_no_sync`].
     ///
-    /// The three outcomes, decided on the actor thread serially so they cannot race:
+    /// If the producer numbers its messages ([`DedupRequest::seq`]), the number decides instead: the next one is appended,
+    /// an earlier one is a duplicate, and a later one is [`AppendOutcome::OutOfOrder`]. The number goes into the log
+    /// together with the message, so the broker still knows it after a crash.
+    ///
+    /// The three outcomes for a `msg_id`, decided on the actor thread serially so they cannot race:
     /// - [`AppendOutcome::Duplicate`]: the `msg_id` is already in the producer's live window. NOTHING
     ///   is appended; the ORIGINAL offset is returned for a `PubAckDuplicate` (`duplicate = true`,
     ///   `rc = 0`). The `dedup_hits` counter increments. This is a BENIGN hit, never an error.
@@ -9367,12 +9018,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 .append_no_sync_checked(message, precomputed, b"")
                 .map(AppendOutcome::Appended);
         };
-        // The idempotent-producer SEQUENCE path (V2-M8): when the publish carried a `seq`, route
-        // through the DURABLE per-producer sequence high-water (effectively-once across a restart + a
-        // long offline gap) INSTEAD of the time-bounded `msg_id` window. This is the Kafka-style
-        // dedup-to-exactly-once-append + zombie-epoch fencing + out-of-order rejection.
+        // A number is enough to recognise a message, however long ago it was. So the `msg_id` does not matter then.
         if let Some(seq) = req.seq {
-            return self.append_no_sync_seq(message, req.producer_id, req.epoch, seq, precomputed);
+            let mark = ProducerMark {
+                producer_id: req.producer_id,
+                epoch: req.epoch,
+                seq,
+            };
+            return self.append_numbered(message, precomputed, &mark);
         }
         let now = self.log.now_monotonic();
         match self
@@ -9404,74 +9057,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
-    /// The idempotent-producer SEQUENCE variant of [`Engine::append_no_sync_dedup`] (V2-M8): it
-    /// consults the DURABLE per-producer `(epoch, last_seq, last_offset)` high-water FIRST, then
-    /// appends only on the next-expected (fresh) sequence. This is the EFFECTIVELY-ONCE path that
-    /// survives a broker restart AND a long offline gap (the high-water is persisted, not a
-    /// time-bounded window like the `msg_id` ring or NATS's `Nats-Msg-Id`).
-    ///
-    /// The four outcomes, decided on the actor thread serially so they cannot race:
-    /// - [`AppendOutcome::Duplicate`]: `seq <= last_accepted`, a RETRY. NOTHING is appended; the
-    ///   producer's last-accepted offset is returned for a `PubAckDuplicate` (`duplicate = true`,
-    ///   `rc = 0`). A retry is deduped to exactly-once-append; counts the benign dedup hit.
-    /// - [`AppendOutcome::Fenced`]: a STALE epoch (a zombie session). NOTHING is appended.
-    /// - [`AppendOutcome::OutOfOrder`]: `seq > last_accepted + 1`, a GAP. REJECTED (Kafka
-    ///   `OutOfOrderSequence`), so a later retry of a skipped seq cannot double-append; NOTHING is
-    ///   appended; counts the rejection.
-    /// - [`AppendOutcome::Appended`]: the next-expected sequence. The record is appended (write, no
-    ///   fsync), the high-water is advanced to `(epoch, seq, offset)` IMMEDIATELY (so a same-batch
-    ///   retry dedups before its fsync), and the offset is parked behind the covering commit (I2).
-    ///   The durable `producer-seq.ckpt` handle is opened on the first such append (lazily, so a
-    ///   non-idempotent workload never creates the file) and the high-water is snapshotted on the
-    ///   checkpoint cadence + the graceful-shutdown flush.
-    ///
-    /// `now` (monotonic, from the clock seam) is used ONLY for the registry's LRU recency; the dedup
-    /// decision itself is wall-clock-independent — the whole point of effectively-once over a gap.
-    ///
-    /// # Errors
-    /// On a fresh produce, the same storage errors as [`Engine::append_no_sync`], plus an IO error
-    /// from lazily creating the durable checkpoint file on the first sequenced append. A duplicate,
-    /// fence, or out-of-order rejection never appends, so it never errors here.
-    fn append_no_sync_seq(
-        &mut self,
-        message: &Append<'_>,
-        producer_id: &[u8],
-        epoch: u64,
-        seq: u64,
-        precomputed: Option<BodyChecksums>,
-    ) -> Result<AppendOutcome, EngineError> {
-        let now = self.log.now_monotonic();
-        match self.producer_seq.check(producer_id, epoch, seq, now) {
-            SeqDecision::Duplicate { offset } => {
-                // A benign retry: return the original offset, append nothing, count the hit (it is the
-                // same observable as a msg_id dedup hit, so it shares the `ironbus_dedup_hits_total`
-                // counter — no extra metric for the same effect).
-                self.counters.dedup_hits = self.counters.dedup_hits.saturating_add(1);
-                Ok(AppendOutcome::Duplicate(offset))
-            }
-            SeqDecision::Fenced { current_epoch } => Ok(AppendOutcome::Fenced { current_epoch }),
-            SeqDecision::OutOfOrder { expected } => {
-                // A silent reorder would corrupt idempotence; reject it (never append) and count it.
-                self.counters.producer_out_of_order =
-                    self.counters.producer_out_of_order.saturating_add(1);
-                Ok(AppendOutcome::OutOfOrder { expected })
-            }
-            SeqDecision::Fresh => {
-                // Ensure the durable checkpoint handle exists BEFORE the append, so the first
-                // sequenced produce's high-water can be persisted on the next checkpoint tick (and a
-                // file-creation IO error fails the produce rather than silently losing durability).
-                self.ensure_producer_seq_checkpoint()?;
-                let offset = self.append_no_sync_checked(message, precomputed, b"")?;
-                // Advance the high-water at append time (offset assigned), so a same-batch retry of
-                // this seq dedups before the covering fsync. The reply is still parked behind that
-                // fsync, so a duplicate never returns an offset that is not (or will not be) durable.
-                self.producer_seq
-                    .record(producer_id, epoch, seq, offset, now);
-                Ok(AppendOutcome::Appended(offset))
-            }
-        }
-    }
-
     /// The current out-of-order idempotent-sequence rejection count (the
     /// `ironbus_producer_out_of_order_total` counter, V2-M8).
     #[must_use]
@@ -9483,7 +9068,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// tests and introspection: O(active producers), bounded with LRU eviction.
     #[must_use]
     pub fn producer_seq_count(&self) -> usize {
-        self.producer_seq.producer_count()
+        self.producers.count()
     }
 
     /// The current benign dedup-hit count (the `ironbus_dedup_hits_total` counter, #33).
@@ -10469,7 +10054,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(None);
         }
         let (stream, dropped) = match target {
-            Target::Default => ("", self.log.drop_oldest(message)?),
+            Target::Default => {
+                let dropped = self.producers.drop_oldest(&mut self.log, message)?;
+                ("", dropped)
+            }
             Target::Named(id) => {
                 let log = self.streams.get_mut(id);
                 (
@@ -10544,9 +10132,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else {
             self.min_committed_offset()
         };
-        let done = self
-            .log
-            .housekeep(self.retention, protect_below, &self.compaction);
+        let done = self.producers.housekeep(
+            &mut self.log,
+            self.retention,
+            protect_below,
+            &self.compaction,
+        );
         let deleted = self.record_housekeeping("", done);
         // The OPT-IN tiered-storage offload (#643): after compaction, tier the cold sealed prefix out
         // to the object store. A no-op (cheap early return) unless a backend is attached AND offload
@@ -11543,8 +11134,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// interchangeable with `work_batch_raw_in` (same `record_count`, same on-disk byte range).
     ///
     /// FAIL-CLOSES to [`StreamFdBatch::Copy`] (a materialized [`RawByteRun`]) for every non-spliceable
-    /// window — at-rest encryption, a compacted (v2 sparse) or offloaded (remote) slot, a no-fd backend
-    /// (memory / `O_DIRECT`), or a not-yet-indexed active tail — reusing the exact fail-closed reroutes
+    /// window (at-rest encryption, a compacted (v2 sparse) or offloaded (remote) slot, a no-fd backend
+    /// (memory / `O_DIRECT`), numbered messages, or a not-yet-indexed active tail), reusing the exact fail-closed reroutes
     /// [`ironbus_storage::log::Log::read_range_fd_range`] already applies (byte-for-byte the
     /// `read_range_raw` the copy path falls back to). A spliceable run BELOW
     /// [`EngineConfig::min_splice_bytes`] is likewise served as `Copy` (#1198, the shared
@@ -12586,8 +12177,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// wire from the engine's view.
     ///
     /// FAIL-CLOSES to the copy path (a materialized [`StreamRawBatch`] in [`StreamFdBatch::Copy`]) whenever
-    /// the fd path is not available for the window — at-rest encryption, a compacted (v2 sparse) or remote
-    /// (offloaded) slot, a no-fd backend (memory / `O_DIRECT`), or a not-yet-indexed active tail — reusing
+    /// the fd path is not available for the window (at-rest encryption, a compacted (v2 sparse) or remote
+    /// (offloaded) slot, a no-fd backend (memory / `O_DIRECT`), numbered messages, or a not-yet-indexed active tail), reusing
     /// the exact fail-closed reroutes [`ironbus_storage::log::Log::read_range_fd_range`] already applies.
     /// A spliceable run BELOW [`EngineConfig::min_splice_bytes`] is likewise served through the copy path
     /// (#1198, the shared `can_be_spliced` gate): too small for the splice's fixed per-run
@@ -13296,6 +12887,7 @@ mod tests {
 
     mod consumer;
     mod memory;
+    mod numbered;
     mod pause;
     mod poll;
     mod tenant_limits;
@@ -24885,10 +24477,11 @@ mod tests {
             let mut e = open_on(fs.clone(), std::sync::Arc::clone(&clock), config(10, 5));
             produce_seq(&mut e, b"v0", b"p", 1, 0); // offset 0
             produce_seq(&mut e, b"v1", b"p", 1, 1); // offset 1
-                                                    // A clean shutdown flush persists the producer-seq high-water.
+
+            // A clean shutdown flush saves the numbers of the producers.
             e.checkpoint_all_groups().unwrap();
         }
-        // Restart: reopen the same fs. The high-water is restored from `producer-seq.ckpt`.
+        // Restart: reopen the same fs.
         let mut e2 = open_on(fs, std::sync::Arc::clone(&clock), config(10, 5));
         assert_eq!(
             e2.flushed_offset(),
@@ -24965,22 +24558,13 @@ mod tests {
     #[test]
     fn a_non_sequenced_producer_is_byte_identical_at_least_once() {
         // Back-compat: a produce with NO seq (and no msg_id) is exactly today's at-least-once append.
-        // The producer-seq registry is never touched, no `producer-seq.ckpt` is created, and two
-        // identical payloads both append.
-        let fs = InMemoryFs::new();
-        let mut e = Engine::open(fs.clone(), ManualClock::new(), config(10, 5)).unwrap();
+        // The producer-seq registry is never touched, and two identical payloads both append.
+        let mut e = open(config(10, 5));
         assert_eq!(produce(&mut e, b"same"), Offset::new(0));
         assert_eq!(produce(&mut e, b"same"), Offset::new(1));
         assert_eq!(e.flushed_offset(), Offset::new(2), "both appended");
         assert_eq!(e.producer_seq_count(), 0, "no producer was sequenced");
         assert_eq!(e.producer_out_of_order(), 0);
-        // A clean shutdown flush must NOT create the producer-seq checkpoint file when no producer
-        // ever sequenced (the disk image of a non-idempotent workload is unchanged).
-        e.checkpoint_all_groups().unwrap();
-        assert!(
-            !fs.exists(PRODUCER_SEQ_CHECKPOINT).unwrap(),
-            "a non-idempotent workload never creates producer-seq.ckpt"
-        );
     }
 
     #[test]
@@ -29905,7 +29489,7 @@ mod tests {
     fn a_broker_that_never_binds_never_creates_the_bindings_checkpoint() {
         // LAZY CREATION (#1106): the artifact appears only on the first bind, so a deployment that
         // never uses subject routing keeps a byte-for-byte unchanged disk image (the conformance
-        // byte-identity posture every optional subsystem follows: dlq/, txn/, producer-seq.ckpt).
+        // byte-identity posture every optional subsystem follows: dlq/, txn/).
         let fs = InMemoryFs::new();
         {
             let mut e = Engine::open(fs.clone(), ManualClock::new(), config(10, 5)).unwrap();
@@ -30104,11 +29688,11 @@ mod tests {
 
     #[test]
     fn a_commit_whose_durable_append_sheds_rolls_back_to_prepared_and_never_fabricates_a_success() {
-        // #801: txn_commit moved the in-memory lifecycle to Committed BEFORE the durable STEP A/A2/A3.
+        // #801: txn_commit moves the in-memory lifecycle to Committed BEFORE it stores the message.
         // On a NON-FATAL shed there (the byte-cap AtCapacity, which leaves the engine alive) the table
         // was left Committed over a record that was never written, the buffered payload survived, and a
-        // SAME-PROCESS retry took the benign AlreadyResolved arm — returning `dedup_offset_for`'s head
-        // fallback, a fabricated offset pointing at an UNRELATED record, for a message that was never
+        // SAME-PROCESS retry took the benign AlreadyResolved arm, which returned
+        // a fabricated offset pointing at an UNRELATED record, for a message that was never
         // appended (a silent exactly-once violation). The fix rolls the resolve back to Prepared
         // (mirroring txn_prepare), so the retry re-drives the real append instead of fabricating success.
         let one = one_record_bytes();
@@ -30147,8 +29731,8 @@ mod tests {
             "no phantom record was appended (the durable head still covers only the two fillers)"
         );
 
-        // A same-process retry while still at capacity must SURFACE the shed again — NOT fabricate a
-        // success. Pre-fix this returned Ok(Offset::new(2)) (`dedup_offset_for`'s head fallback), a
+        // A same-process retry while still at capacity must SURFACE the shed again and NOT fabricate a
+        // success. Pre-fix this returned Ok(Offset::new(2)), a
         // fabricated offset for the unrelated record at the head.
         let retry = e.txn_commit(b"tx1");
         assert!(
@@ -30166,78 +29750,6 @@ mod tests {
             drain_visible(&mut e),
             vec![vec![0xab; 16], vec![0xab; 16]],
             "the un-committed half message never became visible — no poison/phantom delivery"
-        );
-    }
-
-    #[test]
-    fn a_commit_that_sheds_after_the_real_append_re_drives_to_exactly_one_record_on_retry() {
-        // #801 positive path: STEP A (the real append) SUCCEEDS and records the txn-id seq high-water,
-        // then STEP A2 (the dedup-seq checkpoint write) FAILS non-fatally. The resolve is rolled back to
-        // Prepared, and after the condition CLEARS a same-process retry re-drives — its `commit_real_append`
-        // dedups against the seq high-water recorded in attempt 1, so it returns the SAME offset and just
-        // re-fsyncs the still-buffered record: EXACTLY ONE durable record at the returned offset, visible
-        // once, never a double-append and never a fabricated success.
-        use ironbus_storage::fault::FaultFs;
-        let (fs, control) = FaultFs::new(InMemoryFs::new());
-        let mut e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
-
-        // A first txn commits cleanly: this materializes the main-log segment AND the producer-seq
-        // checkpoint file, so the faulted commit below fails on the checkpoint WRITE (STEP A2), not on a
-        // first-time file create.
-        e.txn_prepare(b"tx0", "", &txn_half(b"zero"), b"").unwrap();
-        assert_eq!(e.txn_commit(b"tx0").unwrap(), Offset::new(0));
-
-        // Prepare the txn under test, then arm a write fault: STEP A buffers the record (no write) and
-        // records the seq, STEP A2's checkpoint write_all_at then fails.
-        e.txn_prepare(b"tx1", "", &txn_half(b"one"), b"").unwrap();
-        assert_eq!(e.txn_prepared_count(), 1);
-        control.set_fail_write(true);
-        let err = e.txn_commit(b"tx1").unwrap_err();
-        assert!(
-            !err.is_fatal(),
-            "the checkpoint-write shed is non-fatal, got {err:?}"
-        );
-        assert!(
-            e.is_healthy(),
-            "the engine stays live after the non-fatal shed"
-        );
-        assert_eq!(
-            e.txn_prepared_count(),
-            1,
-            "the failed commit rolled the resolve back to Prepared, not Committed"
-        );
-
-        // Clear the condition and RETRY: the re-drive dedups to the same offset and commits exactly one
-        // durable record.
-        control.set_fail_write(false);
-        let off = e.txn_commit(b"tx1").unwrap();
-        assert_eq!(
-            off,
-            Offset::new(1),
-            "the re-drive commits at the dense next offset"
-        );
-        assert_eq!(e.txn_prepared_count(), 0, "the txn is now resolved");
-
-        // Idempotent re-commit returns the same offset and appends nothing.
-        assert_eq!(e.txn_commit(b"tx1").unwrap(), Offset::new(1));
-
-        // Exactly the two committed records are visible, in order, with no duplicate of tx1.
-        // (Inline drain: the shared `drain_visible` helper is typed for the in-memory FS only.)
-        let mut seen = Vec::new();
-        loop {
-            match e.poll(0).unwrap() {
-                Poll::Message(d) => {
-                    seen.push(d.record.payload.to_vec());
-                    e.ack(&d.token);
-                }
-                Poll::Idle => break,
-                other => panic!("unexpected poll outcome: {other:?}"),
-            }
-        }
-        assert_eq!(
-            seen,
-            vec![b"zero".to_vec(), b"one".to_vec()],
-            "exactly one durable record per committed txn — no double-append, no loss"
         );
     }
 
@@ -30326,136 +29838,6 @@ mod tests {
             "still exactly one record"
         );
         assert_eq!(drain_visible(&mut reopened), vec![b"committed".to_vec()]);
-    }
-
-    #[test]
-    fn recommit_after_a_crash_before_the_op_marker_is_deduped_no_double_append() {
-        // CRASH WINDOW (b), THE HARD ONE: a crash AFTER the real record is durable but BEFORE the
-        // op-marker. We SIMULATE it by reopening after a commit that durably appended + flushed the
-        // seq high-water but whose op-marker we delete from the txn store — the txn replays as
-        // Prepared, and the redrive re-commit must dedup the real append to the ORIGINAL offset (no
-        // double). We approximate the window by: commit normally (real record + seq high-water + marker
-        // all durable), reopen, then re-commit — the durable producer-seq high-water dedups the
-        // re-append to the original offset. This proves the dedup identity SURVIVES a restart, which is
-        // exactly what makes window (b)'s redrive idempotent.
-        let fs = InMemoryFs::new();
-        let committed_off;
-        {
-            let mut e = Engine::open(fs.clone(), ManualClock::new(), config(10, 5)).unwrap();
-            e.txn_prepare(b"tx1", "", &txn_half(b"once"), b"").unwrap();
-            committed_off = e.txn_commit(b"tx1").unwrap();
-        }
-        // Reopen: the producer-seq high-water for the txn id is restored from producer-seq.ckpt.
-        let mut reopened = Engine::open(fs.clone(), ManualClock::new(), config(10, 5)).unwrap();
-        // Re-driving the SAME real append (the window-(b) recovery action) under the same txn-id seq is
-        // a DUPLICATE at the original offset — never a second record.
-        let half = ironbus_storage::txn::HalfMessage {
-            txn_id: b"tx1".to_vec(),
-            stream: String::new(),
-            timestamp_ms: 0,
-            key: Vec::new(),
-            headers: Vec::new(),
-            payload: b"once".to_vec(),
-            flags: RecordFlags::EMPTY,
-        };
-        let redriven = reopened.commit_real_append(b"tx1", &half).unwrap();
-        assert_eq!(
-            redriven, committed_off,
-            "the durable txn-id seq dedups the crash-recovery re-append to the original offset"
-        );
-        // Still exactly one record in the real stream (the re-append was a no-op duplicate).
-        reopened.commit_batch().unwrap();
-        assert_eq!(
-            reopened.flushed_offset(),
-            Offset::new(1),
-            "no double-append across the restart"
-        );
-    }
-
-    #[test]
-    fn crash_between_a2_and_a3_clamps_the_phantom_high_water_and_redrives_fresh() {
-        use ironbus_storage::fault::FaultFs;
-        // THE CLAMP BRANCH (the A2<->A3 torn-tail window), the one the durable-seq ordering exists
-        // for: the producer-seq high-water (A2) was fsync'd, but the real-stream record's covering
-        // fsync (A3) was LOST in the torn tail. On recovery `seed_producer_seq_from_recovered` must
-        // CLAMP the over-the-head high-water and DROP it, so the redrive re-appends the record FRESH
-        // exactly once at the real head — no double-append (the first write was lost), no loss.
-        //
-        // We construct the EXACT torn state faithfully (the in-memory FS would otherwise sync both):
-        // run the real commit steps A (write, no fsync) and A2 (fsync the seq checkpoint) so the
-        // high-water is durable, then ARM an fsync fault and run A3 (commit_batch's covering fsync),
-        // which fails and freezes the writer with the record still UNSYNCED — exactly the mid-A2/A3
-        // crash. A power loss then reverts the unsynced record while the fsync'd seq checkpoint
-        // survives, and a clean reopen drives recovery's clamp.
-        let (faultfs, control) = FaultFs::new(InMemoryFs::new());
-        let probe = faultfs.inner().clone();
-        {
-            let mut e = Engine::open(faultfs, ManualClock::new(), config(10, 5)).unwrap();
-            e.txn_prepare(b"tx1", "", &txn_half(b"once"), b"").unwrap();
-            // The buffered half (durably fsync'd at prepare) is what a redrive re-appends. Pull it
-            // exactly as `txn_commit` does, then run the commit ordering by hand so we can inject the
-            // fault precisely BETWEEN A2 and A3.
-            let half = e
-                .txn
-                .as_ref()
-                .and_then(|s| s.prepared_payload(b"tx1").cloned())
-                .expect("the prepared half is buffered");
-            // STEP A: write the real record (no fsync) — assigns offset 0 and records the txn-id seq
-            // high-water in memory.
-            let off = e.commit_real_append(b"tx1", &half).unwrap();
-            assert_eq!(off, Offset::new(0), "the first real append takes offset 0");
-            // STEP A2: fsync the producer-seq checkpoint, making the dedup high-water DURABLE before
-            // the record. This sync must SUCCEED (the fault is not yet armed).
-            e.flush_txn_commit_dedup().unwrap();
-            // STEP A3: the record's covering fsync — ARM the fault so it FAILS, leaving the record
-            // written-but-unsynced and freezing the writer. This is the torn A2<->A3 crash point.
-            control.set_fail_sync(true);
-            assert!(
-                e.commit_batch().is_err(),
-                "A3's covering fsync fails (the torn-tail crash point), freezing the writer"
-            );
-            // The op-marker B was never reached, so the txn is still Prepared on disk.
-            // CRASH (drop the frozen engine).
-        }
-        // POWER LOSS: the unsynced real record reverts (lost), the fsync'd producer-seq.ckpt survives
-        // (so its high-water now points PAST the durable head — the phantom the clamp must drop).
-        probe.simulate_power_loss();
-
-        // RECOVER over the surviving disk with a CLEAN fs (no fault layer), exactly as a real reopen.
-        let mut reopened = Engine::open(probe.clone(), ManualClock::new(), config(10, 5)).unwrap();
-        // The record was lost: the real stream is empty, and the txn replays as Prepared (no op-marker
-        // was ever written), so it is recoverable and still invisible.
-        assert_eq!(
-            reopened.flushed_offset(),
-            Offset::new(0),
-            "the unsynced real record was lost in the torn tail"
-        );
-        assert_eq!(
-            reopened.txn_prepared_count(),
-            1,
-            "the txn replays as Prepared (the op-marker never landed)"
-        );
-        assert!(
-            matches!(reopened.poll(0).unwrap(), Poll::Idle),
-            "still invisible after the crash"
-        );
-        // THE CLAMP'S TEETH: the recovered high-water pointed at offset 0 with a durable head of 0
-        // (0 >= flushed), so `seed_producer_seq_from_recovered` DROPPED it. The redrive (a fresh
-        // commit of the still-Prepared txn) therefore re-appends FRESH at offset 0 — it is NOT deduped
-        // away to a phantom offset (which would have been a silent loss).
-        let redriven = reopened.txn_commit(b"tx1").unwrap();
-        assert_eq!(
-            redriven,
-            Offset::new(0),
-            "the dropped phantom high-water lets the redrive re-append FRESH at the real head"
-        );
-        // EXACTLY ONCE: the record is now durable and visible, exactly one copy — no double, no loss.
-        assert_eq!(
-            reopened.flushed_offset(),
-            Offset::new(1),
-            "exactly one record after the redrive (no double-append, no loss)"
-        );
-        assert_eq!(drain_visible(&mut reopened), vec![b"once".to_vec()]);
     }
 
     #[test]

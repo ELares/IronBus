@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests for what streaming consumers get if there are compressed or damaged messages (#541, #1066).
 
-use super::consumer::{auth, engine_with_stream, new_session, publish_to, unreadable_payload};
+use super::consumer::{
+    auth, engine_with_stream, new_session, publish_to, unreadable_payload, NUMBERED,
+};
 use super::*;
 use ironbus_core::compress::{compress_payload, CompressConfig};
 use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
+use ironbus_core::producer_mark::ProducerMark;
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::Log;
@@ -12,8 +15,9 @@ use ironbus_storage::naming::{segment_file_name, stream_subdir_name};
 use ironbus_storage::read_plane::RawSealedRead;
 
 /// The kinds of streams that can be streamed.
-const KINDS: [&str; 4] = [
+const KINDS: [&str; 5] = [
     "default",
+    NUMBERED,
     "named",
     "default of a tenant",
     "named of a tenant",
@@ -119,7 +123,7 @@ impl Broker {
             "default of a tenant" => "acme",
             _ => "acme/orders",
         };
-        let dir = if self.kind == "default" {
+        let dir = if ["default", NUMBERED].contains(&self.kind) {
             self.disk.clone()
         } else {
             let streams = self.disk.subdir("streams").unwrap();
@@ -350,7 +354,8 @@ fn a_consumer_gets_the_same_messages_with_a_byte_limit() {
 fn an_answer_is_as_long_as_its_byte_limit_allows() {
     let record = RECORD_HEADER_LEN + RECORD_TRAILER_LEN + 6 + plain(0).len();
     let record = record as u64;
-    for kind in KINDS {
+    // A number would take more bytes in the log.
+    for kind in KINDS.into_iter().filter(|kind| *kind != NUMBERED) {
         for takes_batches in [false, true] {
             // There are two messages in a segment, or seven, or all of them.
             for max_segment_bytes in [160, 450, 1 << 20] {
@@ -629,8 +634,26 @@ fn follower(max_segment_bytes: u64) -> Follower {
         ..LogConfig::default()
     };
     let mut copy = Log::open(InMemoryFs::new(), ManualClock::new(), config).unwrap();
-    for (flags, payload) in messages().iter().chain(&messages()[..1]) {
-        copy.append(&append(*flags, payload)).unwrap();
+    let messages = messages();
+    for (number, (flags, payload)) in messages.iter().chain(&messages[..1]).enumerate() {
+        let message = append(*flags, payload);
+        if number % 2 == 0 {
+            copy.append(&message).unwrap();
+            continue;
+        }
+        // The leader has stored it with a number. The copy has the same bytes.
+        let checksums = BodyChecksums::compute(message.key, message.headers, message.payload);
+        let mark = ProducerMark {
+            producer_id: PRODUCER,
+            epoch: 0,
+            seq: number as u64,
+        };
+        let numbered = Append {
+            flags: message.flags.with(RecordFlags::HAS_PRODUCER),
+            headers: &mark.behind(message.headers, checksums),
+            ..message
+        };
+        copy.append(&numbered).unwrap();
     }
     copy.sync().unwrap();
     Follower {

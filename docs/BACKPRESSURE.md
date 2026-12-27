@@ -669,8 +669,8 @@ extra block, unlike the dedup bit). It is forward- and backward-compatible:
   WITHOUT acking, and otherwise appends it durably but sends NO `PubAck`.
 - Like the dedup bit (bit 7), the fire-and-forget bit is **wire-only**: the broker masks
   it out (`PUB_WIRE_ONLY_FLAGS`) before the `flags` byte becomes a stored `RecordFlags`,
-  so it never pollutes the stored record state and never collides with a future
-  record-flag bit (both sit well above `RecordFlags::KNOWN`, `0b111`).
+  so it never pollutes the stored record state (where bit 6 means something else,
+  `RecordFlags::HAS_PRODUCER`).
 
 The bit is pinned in the proto round-trip tests (`a_fire_and_forget_pub_sets_the_wire_bit_and_round_trips`,
 `fire_and_forget_and_dedup_compose_in_the_one_flags_byte`), exactly like the dedup bit.

@@ -826,10 +826,13 @@ const REQUEST_REPLY_POLL_INTERVAL: Duration = Duration::from_millis(2);
 /// duplicate (#33). For a plain produce that sends no `msg_id`, `duplicate` is always `false`; for
 /// an opt-in dedup produce, `duplicate` is `true` when the `msg_id` was already seen within the
 /// producer's dedup window, in which case `offset` is the original offset and the broker appended
-/// no second copy. A dedup hit is a BENIGN success (`rc = 0`), never an error.
+/// no second copy. For a message with a number (`seq`), `duplicate` is `true` when the broker has it
+/// already, and `offset` is that of the producer's last message.
+/// A dedup hit is a BENIGN success (`rc = 0`), never an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProduceAck {
-    /// The assigned offset for a fresh produce, or the ORIGINAL offset for a dedup hit.
+    /// The assigned offset for a fresh produce, or the ORIGINAL offset for a dedup hit (see above for a
+    /// message with a number).
     pub offset: u64,
     /// Whether the broker deduplicated this publish (returned the original offset without appending
     /// a second copy). `true` only on a dedup hit; `false` for a fresh produce.
@@ -2099,6 +2102,11 @@ impl Client {
     /// within the window, the broker replies with a `PubAckDuplicate` carrying the original offset and
     /// this returns `duplicate = true` (a BENIGN success, never an error). When `message.dedup` is
     /// `None`, this behaves exactly like [`Client::produce`] (`duplicate` is always `false`).
+    ///
+    /// With a number (`seq`), the broker recognises a message that it has got before also after a restart
+    /// and after a crash, however long ago that was. The offset in the answer is then that of the last
+    /// message of this producer. A number after a gap is refused, and the text of the error says which one
+    /// is next.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, an over-large field, or a server error.

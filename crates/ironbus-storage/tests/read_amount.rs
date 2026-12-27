@@ -390,20 +390,11 @@ fn a_detached_message_has_buffers_of_its_own() {
     for read in log.read_range(Offset::ZERO, 10, None).unwrap() {
         let detached = read.clone().detached();
         assert_eq!(detached, read);
-        let [parts, own] = [read, detached].map(|message| {
-            [
-                message.key,
-                message.headers,
-                message.payload,
-                message.subject,
-                message.stream_tag,
-            ]
-        });
+        let [parts, own] = [read, detached]
+            .map(|message| [message.key, message.headers, message.payload, message.name]);
         let is_copied = |number: usize| parts[number].as_ptr() != own[number].as_ptr();
-        let there: Vec<_> = (0..5).filter(|&number| !parts[number].is_empty()).collect();
-        // It has either a subject or a stream tag.
-        assert_eq!(there.len(), 4);
-        assert!(there.into_iter().all(is_copied));
+        assert!(parts.iter().all(|part| !part.is_empty()));
+        assert!((0..parts.len()).all(is_copied));
     }
 }
 

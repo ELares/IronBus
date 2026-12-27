@@ -21,6 +21,7 @@ use ironbus_core::format::{
     RECORD_TRAILER_LEN, RECORD_XXH3_LEN, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN,
     XXH3_PAYLOAD_THRESHOLD,
 };
+use ironbus_core::producer_mark;
 use ironbus_core::segment::{CompactionMeta, SegmentError, SegmentFooter, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use std::cell::Cell;
@@ -608,22 +609,21 @@ pub struct OwnedRecord {
     pub headers: Bytes,
     /// The record payload. A refcounted slice of the shared read buffer.
     pub payload: Bytes,
-    /// The stored SUBJECT this record was published on (#594), or EMPTY when the record carries no
-    /// subject (a plain `Pub`/`PubTo`). A refcounted slice of the shared read buffer, populated by
-    /// the materializing read path via [`ironbus_core::codec::decode_with_names`]. The
-    /// subject-filtered consumer tests each record's subject against the group's pattern; a record
-    /// with no stored subject is treated as non-matching (never swallowed by a `>` catch-all).
-    pub subject: Bytes,
-    /// The stored STREAM TAG this record was framed with in a SHARED WAL (#597, the #1123
-    /// `encoded_len` follow-up), or EMPTY for every per-stream-log record (the default mode never
-    /// writes a tag). The demux read ([`crate::shared_wal::SharedWal`]) CLEARS the `HAS_STREAM_TAG`
-    /// flag bit on the materialized record: the tag is storage-internal demux state, never a
-    /// consumer-visible field, and a downstream re-encode (the per-stream DLQ sink's forensic copy)
-    /// must not claim a tag field it does not carry. With the tag, [`OwnedRecord::encoded_len`] can
-    /// account the tag field's STORED bytes exactly on the byte-capped read paths, and whoever reads the
-    /// shared log as a whole knows which stream a record belongs to. A refcounted slice of the shared
-    /// read buffer.
-    pub stream_tag: Bytes,
+    /// The SUBJECT that this record was published on (#594), or in a SHARED WAL (#597) the name of its
+    /// STREAM, or EMPTY if it has neither. It never has both. A refcounted slice of the shared read
+    /// buffer, populated by the materializing read path via [`ironbus_core::codec::decode_with_names`].
+    /// Whoever wants the subject asks [`OwnedRecord::subject`].
+    ///
+    /// The demux read ([`crate::shared_wal::SharedWal`]) CLEARS the `HAS_STREAM_TAG` flag bit on the
+    /// materialized record: the tag is storage-internal demux state, never a consumer-visible field, and
+    /// a downstream re-encode (the per-stream DLQ sink's forensic copy) must not claim a tag field it does
+    /// not carry. The name stays, so [`OwnedRecord::encoded_len`] can account the tag field's STORED bytes
+    /// exactly on the byte-capped read paths (#1123).
+    pub name: Bytes,
+    /// Who has published this record, and as which of its messages: the mark of a numbered message
+    /// ([`ironbus_core::producer_mark`]), or EMPTY. In the segment it lies behind the headers, but it is no part of the
+    /// message. So `headers` does not have it, and `flags` does not mention it.
+    pub producer: Bytes,
 }
 
 /// A CONTIGUOUS run of stored record frames returned WITHOUT materializing per-record
@@ -678,6 +678,21 @@ pub struct RawByteRun {
 }
 
 impl RawByteRun {
+    /// Appends the records to `out` as clients get them. In a segment, numbered messages have a mark behind their headers
+    /// ([`ironbus_core::producer_mark`]), and these come without it.
+    pub fn append_without_producers(&self, out: &mut Vec<u8>) {
+        if !self.flags.contains(RecordFlags::HAS_PRODUCER) {
+            out.extend_from_slice(&self.bytes);
+            return;
+        }
+        out.reserve(self.bytes.len());
+        let mut rest = &self.bytes[..];
+        // This goes up to the end, because a run has only whole records.
+        while let Ok(len) = codec::append_without_producer(rest, out) {
+            rest = &rest[len..];
+        }
+    }
+
     /// A run without records.
     #[must_use]
     pub fn empty(at: Offset) -> RawByteRun {
@@ -882,27 +897,55 @@ impl OwnedRecord {
     /// record built from it (its bytes are freed when the last slice drops). The view's slices were
     /// produced by `codec::decode`, which validates the whole frame's header and body CRC first, so a
     /// slice is only ever taken over an already-validated frame — never a window into a torn frame.
-    fn from_view(
+    pub(crate) fn from_view(
         offset: Offset,
         buf: &Bytes,
         v: &RecordView<'_>,
         subject: &[u8],
         stream_tag: &[u8],
     ) -> OwnedRecord {
+        let (flags, headers, producer) = producer_mark::split(v.flags, v.headers);
+        let name = if subject.is_empty() {
+            stream_tag
+        } else {
+            subject
+        };
         OwnedRecord {
             offset,
             seq: v.seq,
             timestamp_ms: v.timestamp_ms,
-            flags: v.flags,
+            flags,
             key: buf.slice_ref(v.key),
-            headers: buf.slice_ref(v.headers),
+            headers: buf.slice_ref(headers),
             payload: buf.slice_ref(v.payload),
-            // The subject (#594) and the stream tag (#597) are slices of the SAME shared read buffer the
-            // view borrows (they were decoded by `decode_with_names` from `buf`), so this is one more
+            // The subject (#594) or the stream tag (#597) is a slice of the SAME shared read buffer the
+            // view borrows (it was decoded by `decode_with_names` from `buf`), so this is one more
             // refcount bump, no copy. Empty for a record without them.
-            subject: buf.slice_ref(subject),
-            stream_tag: buf.slice_ref(stream_tag),
+            name: buf.slice_ref(name),
+            producer: buf.slice_ref(producer),
         }
+    }
+
+    /// Materializes a record of an encrypted segment. `body` is what was encrypted: key, headers and payload in one piece.
+    /// From here on the record is plaintext, so its flags don't mention the encryption any more.
+    #[cfg(feature = "encryption")]
+    fn from_decrypted(
+        offset: Offset,
+        view: &codec::EncryptedRecordView<'_>,
+        body: Vec<u8>,
+    ) -> OwnedRecord {
+        let body = Bytes::from(body);
+        let (key, rest) = body.split_at(view.key_len as usize);
+        let (headers, payload) = rest.split_at(view.hdr_len as usize);
+        let view = RecordView {
+            seq: view.seq,
+            timestamp_ms: view.timestamp_ms,
+            flags: view.flags.without(RecordFlags::ENCRYPTED),
+            key,
+            headers,
+            payload,
+        };
+        OwnedRecord::from_view(offset, &body, &view, &[], &[])
     }
 
     /// The same record with buffers of its own. One that comes from a log keeps everything in memory that was read together
@@ -914,28 +957,46 @@ impl OwnedRecord {
             key: own(&self.key),
             headers: own(&self.headers),
             payload: own(&self.payload),
-            subject: own(&self.subject),
-            stream_tag: own(&self.stream_tag),
+            name: own(&self.name),
+            producer: own(&self.producer),
             ..self
         }
     }
 
+    /// The subject that this record was published on (#594), or EMPTY if it has none (a plain `Pub`/`PubTo`). The
+    /// subject-filtered consumer tests it against the group's pattern. A record without a subject is
+    /// treated as non-matching (never swallowed by a `>` catch-all).
+    #[must_use]
+    pub fn subject(&self) -> &[u8] {
+        if self.flags.contains(RecordFlags::HAS_SUBJECT) {
+            &self.name
+        } else {
+            &[]
+        }
+    }
+
     /// The total ENCODED on-disk frame length of this record in bytes: the fixed header, the stored
-    /// body (key + headers + payload), the optional xxh3-64 field (present iff the stored body is at
+    /// body (key + headers + payload, with the mark of a numbered message behind the headers), the
+    /// optional xxh3-64 field (present iff the stored body is at
     /// or above [`XXH3_PAYLOAD_THRESHOLD`]), and the fixed trailer. This is the SAME formula
     /// `codec::encode` lays down, so it is the authoritative per-record frame size the `max_bytes`
     /// budget of [`crate::log::Log::read_range`] (#538) accounts against — kept as one derivation so
     /// the budget can never drift from the bytes actually written.
     #[must_use]
     pub fn encoded_len(&self) -> usize {
-        let body_len = self.key.len() + self.headers.len() + self.payload.len();
-        // A record has a subject (#594) or a stream tag (#597), never both.
-        let name = if self.subject.is_empty() {
-            &self.stream_tag
-        } else {
-            &self.subject
-        };
-        frame_len(body_len, name)
+        self.len_with(self.producer.len())
+    }
+
+    /// The same without the mark of a numbered message. This is how many bytes the record has for a client
+    /// ([`RawByteRun::append_without_producers`]).
+    #[must_use]
+    pub fn encoded_len_without_producer(&self) -> usize {
+        self.len_with(0)
+    }
+
+    fn len_with(&self, producer_len: usize) -> usize {
+        let body_len = self.key.len() + self.headers.len() + producer_len + self.payload.len();
+        frame_len(body_len, &self.name)
     }
 }
 
@@ -2384,24 +2445,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                     ));
                 }
             };
-            // Split the recovered plaintext into key/headers/payload by the header's plaintext lengths.
-            let key_len = view.key_len as usize;
-            let hdr_len = view.hdr_len as usize;
-            let plain = Bytes::from(plaintext);
             let offset = Offset::new(base_offset + u64::from(ordinal));
-            out.push(OwnedRecord {
-                offset,
-                seq: view.seq,
-                timestamp_ms: view.timestamp_ms,
-                // Expose the DECRYPTED record as a normal plaintext record downstream (the ENCRYPTED
-                // bit is a storage-internal, on-disk concern, cleared on the materialized record).
-                flags: RecordFlags::from_bits(view.flags.bits() & !RecordFlags::ENCRYPTED.bits()),
-                key: plain.slice(0..key_len),
-                headers: plain.slice(key_len..key_len + hdr_len),
-                payload: plain.slice(key_len + hdr_len..),
-                subject: Bytes::new(),
-                stream_tag: Bytes::new(),
-            });
+            out.push(OwnedRecord::from_decrypted(offset, &view, plaintext));
             pos += consumed;
             ordinal = ordinal.checked_add(1).ok_or(StorageError::SegmentFull)?;
         }
@@ -2984,23 +3029,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                 view.tag,
             )
             .map_err(StorageError::Decrypt)?;
-        let key_len = view.key_len as usize;
-        let hdr_len = view.hdr_len as usize;
-        let plain = Bytes::from(plaintext);
-        let rec = OwnedRecord {
-            offset,
-            seq: view.seq,
-            timestamp_ms: view.timestamp_ms,
-            // The ENCRYPTED bit is a storage-internal on-disk concern; the materialized record is
-            // plaintext, so clear it (mirrors `scan_decrypted`).
-            flags: RecordFlags::from_bits(view.flags.bits() & !RecordFlags::ENCRYPTED.bits()),
-            key: plain.slice(0..key_len),
-            headers: plain.slice(key_len..key_len + hdr_len),
-            payload: plain.slice(key_len + hdr_len..),
-            subject: Bytes::new(),
-            stream_tag: Bytes::new(),
-        };
-        Ok(Some((rec, consumed)))
+        let record = OwnedRecord::from_decrypted(offset, &view, plaintext);
+        Ok(Some((record, consumed)))
     }
 
     /// Reads a CONTIGUOUS run of up to `max` DENSE (v1) frames starting at the file byte position
@@ -3076,7 +3106,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
     /// borrowed splice fd as a [`RawFdRun`], for the Linux `sendfile(2)` zero-copy path (#1034 / #658).
     ///
     /// Returns `Ok(None)` when this backend has no spliceable descriptor (memory / ephemeral /
-    /// `O_DIRECT`): the caller then takes the copy path via [`SegmentReader::raw_byte_range`]. Otherwise
+    /// `O_DIRECT`), or when there is a numbered message in the window, because clients do not get its
+    /// mark: the caller then takes the copy path via [`SegmentReader::raw_byte_range`]. Otherwise
     /// the returned range `[file_offset, file_offset + len)` is byte-for-byte the [`RawByteRun::bytes`]
     /// `raw_byte_range` would return for the same arguments (the differential test pins this), with the
     /// same `first_offset` / `record_count` / `next_offset`. `start_byte` MUST be a real frame boundary;
@@ -3137,7 +3168,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         max_bytes: Option<usize>,
     ) -> Result<Option<(RawFdRun<'_>, Vec<usize>, Bytes)>, StorageError> {
         // Only a backend with a spliceable descriptor can serve the zero-copy path; otherwise the
-        // caller copies. Take the fd first so `None` short-circuits before any IO.
+        // caller copies. Take the fd first so that this `None` short-circuits before any IO.
         let Some(fd) = self.file.splice_fd() else {
             return Ok(None);
         };
@@ -3160,6 +3191,10 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let window = self.read_into_fresh(region_len, start_byte)?;
         let mut plan = Vec::new();
         let found = walk_frame_run(&window, max, max_bytes, |len| plan.push(len));
+        // Clients do not get the marks of numbered messages, and only a copy can come without them.
+        if found.flags.contains(RecordFlags::HAS_PRODUCER) {
+            return Ok(None);
+        }
         run.len = found.bytes;
         run.record_count = found.count as u64;
         run.next_offset = Offset::new(start_offset.get().saturating_add(run.record_count));

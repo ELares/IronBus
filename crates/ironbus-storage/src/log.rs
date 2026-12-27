@@ -4959,7 +4959,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// ([`Log::read_range_raw`] / [`Log::read_range`]): the same fail-closed reroutes `read_range_raw`
     /// uses — at-rest encryption, a compacted (v2 sparse) or offloaded (remote) slot, a not-yet-indexed
     /// active tail — PLUS the no-splice-fd backends (an `O_DIRECT` segment), all of which take the copy
-    /// path for free. `(None, None)` means nothing remains to serve. `tail_from` matches
+    /// path for free. So do numbered messages ([`RawByteRun::append_without_producers`]), but only after this read.
+    /// `(None, None)` means nothing remains to serve. `tail_from` matches
     /// `read_range_raw`'s exactly, so a caller can chain the two paths interchangeably.
     ///
     /// # Errors
@@ -5011,7 +5012,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             let raw_max_bytes = if seek.gap == 0 { max_bytes } else { None };
             // The anchor run over this single segment: ONE bulk window read + an in-memory walk that also
             // records the admitted frames' LENGTH PLAN (#1198). `None` = no splice fd for this segment
-            // (an `O_DIRECT` sealed segment): the caller serves the whole window through the copy path.
+            // (an `O_DIRECT` sealed segment), or a numbered message: the caller serves the whole window
+            // through the copy path.
             let first = Offset::new(seek.from.0);
             let Some((anchor, plan, window)) = reader.raw_fd_range_with_plan(
                 seek.from.1,
@@ -7224,6 +7226,40 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     pub(crate) fn segment_start(&self, offset: Offset) -> Offset {
         let slot = &self.segments[self.segment_index_for(offset.get())];
         Offset::new(slot.covered_base_offset())
+    }
+
+    /// Where the active segment begins, or where the next one will if there is none now.
+    pub(crate) fn active_start(&self) -> Offset {
+        let active = self.segments.last().filter(|_| self.active.is_some());
+        active.map_or(self.next_offset, |slot| {
+            Offset::new(slot.covered_base_offset())
+        })
+    }
+
+    /// Where the log would begin without its oldest segment.
+    pub(crate) fn second_start(&self) -> Offset {
+        let second = self.segments.get(1);
+        second.map_or(self.next_offset, |slot| {
+            Offset::new(slot.covered_base_offset())
+        })
+    }
+
+    /// Whether all messages from `offset` on are still there: none of them was deleted, and no compaction has left one out.
+    pub(crate) fn is_whole_from(&self, offset: Offset) -> bool {
+        let is_compacted = |slot: &SegmentSlot| {
+            let cover = slot.compacted_covered;
+            cover.is_some_and(|cover| cover.covered_end_offset > offset.get())
+        };
+        self.earliest_offset() <= offset && !self.segments.iter().any(is_compacted)
+    }
+
+    /// How many bytes of records there are in the finished segments that go beyond `offset`.
+    pub(crate) fn finished_bytes_beyond(&self, offset: Offset) -> u64 {
+        let finished = self.segments.windows(2).rev();
+        finished
+            .take_while(|pair| pair[1].covered_base_offset() > offset.get())
+            .map(|pair| pair[0].record_bytes)
+            .sum()
     }
 
     // ---- The off-actor lock-free READ plane publish hooks (#539) ----

@@ -68,7 +68,7 @@ across the fsync, which froze every connection on a stalled disk; that is remove
 
 ## File classes and their lifecycle
 
-There are four kinds of on-disk file in a data directory. Recovery discovers segments
+These are the kinds of on-disk file in a data directory. Recovery discovers segments
 by listing the directory and parsing names; there is no manifest (`naming.rs`: "the
 directory of self-describing files is the authority, no manifest required").
 
@@ -213,9 +213,29 @@ directory of self-describing files is the authority, no manifest required").
   the open closed (`StorageError::ColdManifestCorrupt`); a torn slot regresses to the prior
   durable manifest.
 
-There is no other on-disk state. In particular there is no index sidecar, no time
-index, and no `current` pointer file; the only manifest is the opt-in tiered-storage
-`cold-manifest.ckpt` above (section 7), and it is absent from any log that never offloads.
+### 8. The saved producers (`producers-0.ckpt`, `producers-1.ckpt`, #638, opt-in)
+
+- Present ONLY if a producer has numbered its messages, or if a transaction was committed to
+  the default stream. They are next to the segments of the default stream.
+- Purpose: they have the last number of each producer, so that the broker recognises a message
+  that is sent again. They only shorten the start: each numbered message has its number with it
+  in the log, so what is newer than the last save is read from there, also after a crash.
+- Format: see [CONTRACTS.md](CONTRACTS.md) ("Saved producers"). It is NOT the two-slot file of
+  the cursors: a save has no fixed length, so there are two files that take turns.
+- Written: with the first numbered message, when the broker stops, when the finished segments
+  behind the last save have at least four times its size, and before a segment is deleted that
+  the last save does not cover. If that is not possible, the segment is deleted all the same,
+  and the broker says so in its log.
+- Reaped: never deleted, overwritten in place. Older versions had `producer-seq.ckpt` instead,
+  which goes away with the next save.
+
+Besides these there are the delivery counts of the groups (`attempts.ckpt`,
+`attempts-<hex>.ckpt`), the subject bindings (`bindings.ckpt`), how far dead letters were put
+back (`<target>-redrive.ckpt`), and a sparse time index for each finished segment
+(`seg-<id>.tindex`), which can be built again from the segment. [CONTRACTS.md](CONTRACTS.md)
+describes them. There is no `current` pointer file; the only manifest is the opt-in
+tiered-storage `cold-manifest.ckpt` above (section 7), and it is absent from any log that
+never offloads.
 The Kafka-style per-record/per-segment INDEX manifest remains absent (see
 [below](#specified-but-not-yet-implemented)).
 

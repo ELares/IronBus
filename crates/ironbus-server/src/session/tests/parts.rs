@@ -3,7 +3,7 @@
 
 use super::consumer::{
     ack_frame, engine_with_stream, key_for, new_session, publish_as_it_is, subscribe_frame,
-    unreadable_payload, KINDS, TOKEN,
+    unreadable_payload, KINDS, NUMBERED, TOKEN,
 };
 use super::*;
 use crate::registry::tests::most_bytes;
@@ -42,8 +42,9 @@ const EVERYTHING: Request = Request::Next {
 };
 
 /// The kinds of streams that can be streamed.
-const STREAMED: [&str; 4] = [
+const STREAMED: [&str; 5] = [
     "default",
+    NUMBERED,
     "named",
     "default of a tenant",
     "named of a tenant",
@@ -175,6 +176,12 @@ fn ways() -> Vec<Setting> {
     }
     ways.retain(|way| !way.is_streaming || STREAMED.contains(&way.kind));
     ways
+}
+
+/// Those for streaming consumers of messages whose size in the log is known here. A number would add to it.
+fn streamed_ways() -> impl Iterator<Item = Setting> {
+    let ways = ways().into_iter();
+    ways.filter(|way| way.is_streaming && way.kind != NUMBERED)
 }
 
 impl Message {
@@ -344,12 +351,17 @@ impl<F: Filesystem + Clone + 'static> Rig<F> {
 
     /// Sends these requests at once, and returns what the client takes from the answers.
     fn send(&mut self, requests: &[Request]) -> Vec<Got> {
+        let answers = self.answers(requests);
+        self.take(&answers)
+    }
+
+    /// Sends these requests at once, and returns the answers.
+    fn answers(&mut self, requests: &[Request]) -> Vec<u8> {
         self.old_damage = self.fresh_damage.take().or(self.old_damage);
         let sent: Vec<_> = requests.iter().flat_map(|r| self.encode(*r)).collect();
         let passes = passes(&mut self.session, &self.e, &sent);
         self.check_lengths(&passes);
-        let answers: Vec<_> = passes.into_iter().flat_map(|pass| pass.frames).collect();
-        self.take(&answers)
+        passes.into_iter().flat_map(|pass| pass.frames).collect()
     }
 
     /// Sends a request that is answered with one frame.
@@ -464,7 +476,10 @@ fn damage(dir: &InMemoryFs, payload: &[u8]) -> bool {
 
 fn settings() -> impl Strategy<Value = Setting> {
     // Only the default stream has batches for groups, so it comes more often.
-    let for_groups = prop_oneof![Just("default"), prop::sample::select(KINDS.to_vec())];
+    let for_groups = prop_oneof![
+        prop::sample::select(vec!["default", NUMBERED]),
+        prop::sample::select(KINDS.to_vec()),
+    ];
     let for_streaming = prop::sample::select(STREAMED.to_vec());
     let kinds = prop_oneof![
         for_groups.prop_map(|kind| (kind, false)),
@@ -549,34 +564,93 @@ proptest! {
         part in 1..1_500usize,
         steps in steps(),
     ) {
-        let mut rigs = [Portions { pass, part }, IN_ONE_GO].map(|p| Rig::new(setting, p));
-        let end = [Step::Send(vec![EVERYTHING; 3])];
-        for step in steps.iter().chain(&end) {
+        let rigs = [Portions { pass, part }, IN_ONE_GO].map(|p| Rig::new(setting, p));
+        check_the_same(rigs, &steps, |in_parts, in_one_go| {
+            let [in_parts, in_one_go] = [in_parts, in_one_go].map(|(rig, answers)| rig.take(&answers));
+            prop_assert_eq!(in_parts, in_one_go);
+            Ok(())
+        })?;
+    }
+
+    /// Nobody can tell from a message whether its producer has given it a number. The answers are the same to the byte if all
+    /// messages are in one segment. Otherwise, those with numbers fill their segments earlier, so batches can end elsewhere.
+    #[test]
+    fn a_message_does_not_show_its_number(setting in settings(), mut steps in steps()) {
+        let kinds = ["default", NUMBERED];
+        // The bytes of an answer to a streaming consumer are counted as they are in the log. And what a compaction leaves
+        // depends on the segments.
+        let budget = if setting.is_streaming { 0 } else { setting.budget };
+        let is_compacted = false;
+        let setting = Setting { is_compacted, budget, ..setting };
+        let is_one_segment = setting.max_segment_bytes == 1 << 20;
+        // A damaged message in a batch is as it is on the disk.
+        let mut is_same = is_one_segment;
+        for step in &mut steps {
             match step {
-                Step::Publish(messages) => {
-                    for rig in &mut rigs {
-                        messages.iter().copied().for_each(|m| rig.publish(m));
+                Step::Publish(messages) => for message in messages {
+                    // There is a notice for each segment that has lost something.
+                    message.is_damaged &= is_one_segment;
+                    is_same &= !message.is_damaged;
+                },
+                Step::Send(requests) if setting.is_streaming => {
+                    for request in requests {
+                        if let Request::Next { max_bytes, .. } | Request::Other { max_bytes, .. } = request {
+                            *max_bytes = 0;
+                        }
                     }
                 }
-                Step::Send(requests) => {
-                    let [in_parts, in_one_go] = rigs.each_mut().map(|rig| rig.send(requests));
-                    prop_assert_eq!(in_parts, in_one_go, "{:?}", requests);
-                }
-                Step::Wait(nanos) => rigs.iter().for_each(|rig| {
-                    rig.clock.advance_monotonic_nanos(*nanos);
-                }),
-                Step::Age(ms) => rigs.iter().for_each(|rig| {
-                    let now = rig.clock.now_unix_millis();
-                    rig.clock.set_unix_millis(now + ms);
-                }),
+                _ => {}
             }
         }
-        let [in_parts, in_one_go] = rigs.map(|rig| rig.e.engine_mut().counters());
-        prop_assert_eq!(in_parts.acks, in_one_go.acks);
-        prop_assert_eq!(in_parts.dead_lettered, in_one_go.dead_lettered);
-        prop_assert_eq!(in_parts.expired, in_one_go.expired);
+        let rigs = kinds.map(|kind| Rig::new(Setting { kind, ..setting }, IN_ONE_GO));
+        check_the_same(rigs, &steps, |without, with| {
+            prop_assert!(!is_same || without.1 == with.1);
+            let [without, with] = [without, with].map(|(rig, answers)| rig.take(&answers));
+            prop_assert_eq!(without, with);
+            Ok(())
+        })?;
     }
 }
+
+/// The two rigs do the same. `check` compares their answers to the same requests.
+fn check_the_same(
+    mut rigs: [Rig<InMemoryFs>; 2],
+    steps: &[Step],
+    check: impl Fn(Answered<'_>, Answered<'_>) -> Result<(), TestCaseError>,
+) -> Result<(), TestCaseError> {
+    let end = [Step::Send(vec![EVERYTHING; 3])];
+    for step in steps.iter().chain(&end) {
+        match step {
+            Step::Publish(messages) => {
+                for rig in &mut rigs {
+                    messages.iter().copied().for_each(|m| rig.publish(m));
+                }
+            }
+            Step::Send(requests) => {
+                let [first, second] = rigs.each_mut().map(|rig| {
+                    let answers = rig.answers(requests);
+                    (rig, answers)
+                });
+                check(first, second)?;
+            }
+            Step::Wait(nanos) => rigs.iter().for_each(|rig| {
+                rig.clock.advance_monotonic_nanos(*nanos);
+            }),
+            Step::Age(ms) => rigs.iter().for_each(|rig| {
+                let now = rig.clock.now_unix_millis();
+                rig.clock.set_unix_millis(now + ms);
+            }),
+        }
+    }
+    let [first, second] = rigs.map(|rig| rig.e.engine_mut().counters());
+    prop_assert_eq!(first.acks, second.acks);
+    prop_assert_eq!(first.dead_lettered, second.dead_lettered);
+    prop_assert_eq!(first.expired, second.expired);
+    Ok(())
+}
+
+/// A rig, and its answers to some requests.
+type Answered<'a> = (&'a mut Rig<InMemoryFs>, Vec<u8>);
 
 /// The broker needs memory for a part of an answer, and not for all of it.
 #[test]
@@ -822,7 +896,7 @@ fn a_streaming_answer_takes_one_job_for_each_part() {
         (Portions::default(), 100, 1_100, 10, 1),
         (Portions::default(), 100, 0, 30, 1),
     ];
-    for way in ways().into_iter().filter(|way| way.is_streaming) {
+    for way in streamed_ways() {
         for (portions, count, max_bytes, messages, jobs) in cases {
             let mut rig = Rig::new(way, portions);
             (0..30).for_each(|_| rig.publish(SHORT));
@@ -844,7 +918,7 @@ fn a_streaming_answer_takes_one_job_for_each_part() {
 /// have fewer messages until then than the client would get.
 #[test]
 fn an_answer_ends_at_its_end_time() {
-    for way in ways().into_iter().filter(|way| way.is_streaming) {
+    for way in streamed_ways() {
         let setting = Setting {
             is_compacted: true,
             max_segment_bytes: 1_000,
@@ -947,10 +1021,7 @@ fn an_answer_keeps_to_its_limit_in_both_sizes() {
     // 61 messages are stored with this many bytes. The client gets hundreds of bytes more with the first one, and 11 bytes
     // less with each other one. So with this size, it could get 62.
     let max_bytes = stored(first) + 60 * stored(other);
-    for way in ways() {
-        if !way.is_streaming || way.reads_compressed {
-            continue;
-        }
+    for way in streamed_ways().filter(|way| !way.reads_compressed) {
         for portions in [SMALL, Portions::default()] {
             let mut rig = Rig::new(way, portions);
             rig.publish(first);

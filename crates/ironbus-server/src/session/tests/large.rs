@@ -2,18 +2,22 @@
 //! Tests for large messages and long answers. Every frame has to be small enough for the client, and no message may be left
 //! out because of that.
 
-use super::consumer::{auth, engine_with_stream, messages_and_batches, new_session, Received};
+use super::consumer::{
+    auth, engine_with_stream, has_number, messages_and_batches, new_session, publish_as_it_is,
+    Received, NUMBERED,
+};
+use super::numbered::PUBLISHES;
 use super::*;
 use ironbus_core::format::RECORD_XXH3_LEN;
 use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
 use ironbus_proto::frame::MAX_FRAME_LEN;
-use ironbus_proto::message::{
-    encode_pub_subject, encode_pub_to, PubSubjectBody, PubToBody, MAX_BATCH_LEN,
-};
+use ironbus_proto::message::MAX_BATCH_LEN;
 #[cfg(target_os = "linux")]
 use ironbus_storage::fs::StdFs;
 
 const MIB: usize = 1 << 20;
+
+const KINDS: [&str; 3] = ["default", NUMBERED, "named"];
 
 /// The most bytes that a message without key and headers can have if it has to fit into a batch.
 const LARGEST_IN_A_BATCH: usize =
@@ -58,10 +62,6 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
 
     /// Stores a message, however large it is.
     fn store(&self, payload: &[u8]) {
-        let stream = match self.kind {
-            "default" => "",
-            _ => "orders",
-        };
         let message = Append {
             timestamp_ms: 0,
             flags: RecordFlags::EMPTY,
@@ -69,8 +69,7 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
             headers: b"",
             payload,
         };
-        let mut engine = self.e.engine_mut();
-        engine.produce_in_stream(stream, &message).unwrap();
+        publish_as_it_is(&mut self.e.engine_mut(), self.kind, 0, &message);
     }
 
     fn consumer(&self, way: Way) -> Consumer<'_, F> {
@@ -89,8 +88,8 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
         }
         let group = format!("{way:?}").replace(' ', "");
         let subscribe = match self.kind {
-            "default" => frame(FrameType::Sub, group.as_bytes()),
-            _ => sub_to_frame(b"orders", group.as_bytes()),
+            "named" => sub_to_frame(b"orders", group.as_bytes()),
+            _ => frame(FrameType::Sub, group.as_bytes()),
         };
         out.clear();
         session.process(&self.e, &subscribe, &mut out).unwrap();
@@ -172,7 +171,7 @@ macro_rules! on_each_disk {
 /// There can be more to send than fits into one frame. Long messages come one by one.
 #[test]
 fn a_long_answer_is_complete() {
-    for kind in ["default", "named"] {
+    for kind in KINDS {
         on_each_disk!(check_long_answers, kind);
     }
 }
@@ -196,18 +195,23 @@ where
         let is_batched = way.takes_batches && way.is_streaming;
         let expected = if is_batched { vec![1; 18] } else { vec![] };
         assert_eq!(read.batches, expected, "{kind}, {way:?}");
-        let spliced = if is_spliced { expected.len() } else { 0 };
-        assert_eq!(read.spliced, spliced, "{kind}, {way:?}");
+        // What a message has as a mark of its producer must not be sent.
+        let can_be_spliced = |offset: &u64| kind != NUMBERED || !has_number(*offset);
+        let spliced = (0..18).filter(can_be_spliced).count();
+        let expected = if is_spliced && is_batched { spliced } else { 0 };
+        assert_eq!(read.spliced, expected, "{kind}, {way:?}");
     }
 }
 
 /// A batch is no longer than a part of an answer, so that the broker does not have to hold more than that.
 #[test]
 fn a_long_answer_has_several_batches() {
-    for kind in ["default", "named"] {
-        // A part has 1 MiB. 8 of the longer messages take exactly that in their log.
+    for kind in KINDS {
+        // A part has 1 MiB. 8 of the longer messages take exactly that in their log, or a bit more if they have numbers.
         on_each_disk!(check_batches, (kind, 80_000, [13, 13, 4]));
-        on_each_disk!(check_batches, (kind, 131_020, [8, 8, 4]));
+        if kind != NUMBERED {
+            on_each_disk!(check_batches, (kind, 131_020, [8, 8, 4]));
+        }
     }
 }
 
@@ -228,11 +232,13 @@ where
             assert!(payload == vec![number; size], "{case:?}, {way:?}, {number}");
         }
         // Only the default stream has batches for groups.
-        let is_batched = way.takes_batches && (way.is_streaming || kind == "default");
+        let is_batched = way.takes_batches && (way.is_streaming || kind != "named");
         let batches = if is_batched { &expected[..] } else { &[] };
         let batches: Vec<_> = batches.iter().map(|count| usize::from(*count)).collect();
         assert_eq!(read.batches, batches, "{case:?}, {way:?}");
-        let spliced = if is_spliced { batches.len() } else { 0 };
+        // There are numbers in each batch.
+        let can_be_spliced = is_spliced && kind != NUMBERED;
+        let spliced = if can_be_spliced { batches.len() } else { 0 };
         assert_eq!(read.spliced, spliced, "{case:?}, {way:?}");
     }
 }
@@ -240,16 +246,18 @@ where
 /// A record is larger than its message, so the largest messages do not fit into a batch.
 #[test]
 fn the_largest_message_can_be_delivered() {
-    for size in [LARGEST_IN_A_BATCH, LARGEST_IN_A_BATCH + 1, MAX_MESSAGE_LEN] {
-        on_each_disk!(check_large_message, size);
+    for kind in ["default", NUMBERED] {
+        for size in [LARGEST_IN_A_BATCH, LARGEST_IN_A_BATCH + 1, MAX_MESSAGE_LEN] {
+            on_each_disk!(check_large_message, (kind, size));
+        }
     }
 }
 
-fn check_large_message<F>(size: usize, fs: F, is_spliced: bool)
+fn check_large_message<F>((kind, size): (&'static str, usize), fs: F, is_spliced: bool)
 where
     F: Filesystem + Clone + 'static,
 {
-    let broker = Broker::new("default", fs);
+    let broker = Broker::new(kind, fs);
     broker.store(&vec![1; size]);
     broker.store(&[2]);
     for way in WAYS {
@@ -262,12 +270,15 @@ where
         let is_large_one_batched = is_batched && size == LARGEST_IN_A_BATCH;
         let expected = vec![1; usize::from(is_batched) + usize::from(is_large_one_batched)];
         assert_eq!(read.batches, expected, "{way:?}, {size}");
-        let spliced = if is_spliced { expected.len() } else { 0 };
-        assert_eq!(read.spliced, spliced, "{way:?}, {size}");
+        // Only the large message has a number.
+        let is_copied = is_large_one_batched && kind == NUMBERED;
+        let can_be_spliced = expected.len() - usize::from(is_copied);
+        let spliced = if is_spliced { can_be_spliced } else { 0 };
+        assert_eq!(read.spliced, spliced, "{kind}, {way:?}, {size}");
         // The largest message fills its frame, and so does the largest one in a batch.
         let fills_a_frame = read.largest_frame == MAX_FRAME_LEN as usize;
         let expected = is_large_one_batched || size == MAX_MESSAGE_LEN;
-        assert_eq!(fills_a_frame, expected, "{way:?}, {size}");
+        assert_eq!(fills_a_frame, expected, "{kind}, {way:?}, {size}");
     }
 }
 
@@ -298,38 +309,10 @@ where
     }
 }
 
-/// Turns a message into the body of the request that publishes it.
-type Encode = fn(&[u8], &mut Vec<u8>);
-
 /// A message that could not be delivered is refused, in whichever way it is published.
 #[test]
 fn a_message_that_is_too_large_is_refused() {
-    let requests: [(FrameType, Encode); 4] = [
-        (FrameType::Pub, |pub_body, out| {
-            out.extend_from_slice(pub_body);
-        }),
-        (FrameType::PubTo, |pub_body, out| {
-            let request = PubToBody {
-                stream_id: b"orders",
-                priority: 0,
-                pub_body,
-            };
-            encode_pub_to(&request, out).unwrap();
-        }),
-        (FrameType::PubSubject, |pub_body, out| {
-            let subject = b"a.b";
-            encode_pub_subject(&PubSubjectBody { subject, pub_body }, out).unwrap();
-        }),
-        (FrameType::TxnPrepare, |pub_body, out| {
-            let request = TxnPrepareBody {
-                txn_id: b"t",
-                stream_id: b"orders",
-                pub_body,
-            };
-            encode_txn_prepare(&request, out).unwrap();
-        }),
-    ];
-    for (verb, encode) in requests {
+    for (verb, encode) in PUBLISHES {
         let kind = if verb == FrameType::Pub {
             "default"
         } else {

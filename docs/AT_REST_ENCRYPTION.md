@@ -145,8 +145,8 @@ exist):
   sealed segments keep the key-id they were written under.
 - Per-record or per-tenant keys. v1 is one active write key per broker, plus any
   number of read-only prior keys for rotation.
-- Encrypting the consumer-cursor checkpoints, the counters checkpoint, the
-  quarantine store, or the segment header and footer themselves. v1 encrypts
+- Encrypting the consumer-cursor checkpoints, the counters checkpoint, the saved
+  producers, the quarantine store, or the segment header and footer themselves. v1 encrypts
   record payload bodies only; the framing and recovery metadata stay in the clear
   so recovery can run without the key (see "What is and is not encrypted").
 - Key escrow, a network key server, or a hardware-token PIN flow. Key material is
@@ -164,10 +164,11 @@ retention, and offset lookups work without the key:
 
 | On-disk bytes | Encrypted in v1? | Why |
 |---|---|---|
-| Record body (`key` + `headers` + `payload`) | **Yes** | the confidential message content; this is the asset T1 protects |
+| Record body (`key` + `headers` + `payload`) | **Yes** | the confidential message content; this is the asset T1 protects. The mark of a numbered message (#638) lies behind the headers, so the id and the number of the producer are encrypted here |
 | Record header (magic, version, flags, lengths, sequence, `header_crc`) | No | recovery must read the length and sequence to walk the log without the key |
 | Record trailer (`body_crc`, `total_len`) and the optional xxh3-64 | No | the checksums gate resync and bound-loss recovery without the key (see "Checksums over ciphertext") |
 | Segment header and footer | No | they carry the AEAD suite, key-id, and segment id the reader needs to even attempt a decrypt |
+| Saved producers (`producers-0.ckpt`, `producers-1.ckpt`) | No (v1) | deferred, like the cursors: the ids of the producers that number their messages, their epochs and their last numbers are readable there |
 | Cursor / counters checkpoints, DLQ metadata, quarantine blobs | No (v1) | deferred; the DLQ preserves the original record verbatim, so a DLQ'd ciphertext body stays ciphertext, but the DLQ metadata is plaintext |
 
 If the header of an encrypted segment is damaged, the broker cannot restore it, as it

@@ -56,10 +56,10 @@ Duplicate counts are `duplicates appended / retries sent`. **0 = effectively-onc
 
 | # | Scenario | IronBus (measured) | NATS 2.14.3 (measured) |
 | --- | --- | --- | --- |
-| 1 | Retry after a broker **restart** (window still open) | **Sequence path: 0/10 duplicates.** The graceful-shutdown flush persisted the `(producer_id, epoch, last_seq, last_offset)` high-water to `producer-seq.ckpt`; every cross-restart retry answered `duplicate = true` (10 counted `ironbus_dedup_hits_total`), nothing appended, and the log carries each record exactly once. `msg_id` window path: **1/1 duplicated** — the window is in-memory and does not survive a restart (measured, recorded honestly; see the notes). | **0/10 duplicates** — measured on both a clean (SIGTERM) restart and a `kill -9` restart. On 2.14.3 the file store **rebuilds the duplicate-tracking state from the stored message headers** still inside the window, so a restart alone does NOT lapse it. Recorded as measured, against the folklore. |
+| 1 | Retry after a broker **restart** (window still open) | **Sequence path: 0/10 duplicates.** Every retry after the restart answered `duplicate = true` (10 counted `ironbus_dedup_hits_total`), nothing was appended, and the log carries each record exactly once. `msg_id` window path: **1/1 duplicated**: the window is in-memory and does not survive a restart (measured, recorded honestly; see the notes). | **0/10 duplicates**, measured on both a clean (SIGTERM) restart and a `kill -9` restart. On 2.14.3 the file store **rebuilds the duplicate-tracking state from the stored message headers** still inside the window, so a restart alone does NOT lapse it. Recorded as measured, against the folklore. |
 | 2 | Retry after a **producer-offline gap** longer than the window (no restart) | **Sequence path: 0/5 duplicates** — the high-water is sequence state, not wall-clock, so the gap is irrelevant by construction. `msg_id` window path: **1/1 duplicated** after the gap, and the lapse is **operator-visible** (`ironbus_dedup_out_of_window_total` fired), never silent. | **10/10 duplicated** — every retry past the `duplicate_window` was accepted as an ordinary new message (stream count 10 -> 20). The window is the whole defense: once wall-clock passes it, the same `Nats-Msg-Id` reads fresh. |
-| 3 | **Combined**: restart PLUS a gap past the window | **Sequence path: 0/5 duplicates** across a `kill -9` (no shutdown flush) plus the gap: the ack-driven checkpoint tick had already persisted the high-water, and it is time-independent. `msg_id` window path: **1/1 duplicated** (state gone and time lapsed). | **10/10 duplicated** (stream count 10 -> 20) — the rebuilt-on-restart tracking state only covers messages still inside the window, so the gap lapses it exactly as with no restart. |
-| 4 | The **honest bound** of the IronBus sequence path: `kill -9` before ANY durability point | **3/3 duplicated** — an unclean kill before any ack-driven checkpoint tick, graceful shutdown, or txn-commit flush loses the un-persisted high-water, and the retries re-append (the documented at-least-once degrade). The bound is **checkpoint lag**, never wall-clock. | — (no durable dedup path to bound; the window scenarios above are the whole contract) |
+| 3 | **Combined**: restart PLUS a gap past the window | **Sequence path: 0/5 duplicates** across a `kill -9` (no shutdown flush) plus the gap: each message has its number with it in the log, and no clock is involved. `msg_id` window path: **1/1 duplicated** (state gone and time lapsed). | **10/10 duplicated** (stream count 10 -> 20): the rebuilt-on-restart tracking state only covers messages still inside the window, so the gap lapses it exactly as with no restart. |
+| 4 | `kill -9` while the producer is publishing, so nothing that the broker has saved about it is up to date | **Sequence path: 0/22 duplicates** in four runs, and no message is lost or refused. The broker has saved an older number of the producer, or none at all; the producer repeats its last message, or goes on with the next one. | **0/10 duplicates** while the window is open (the `kill -9` leg of scenario 1). |
 
 ## The dedup contracts, as measured
 
@@ -77,18 +77,20 @@ Duplicate counts are `duplicates appended / retries sent`. **0 = effectively-onc
   stated here rather than hidden). A lapse is counted (`ironbus_dedup_out_of_window_total`),
   never silent. This is the content-keyed convenience path, not the survival contract.
 - **IronBus idempotent-producer sequence (V2-M8, #638/#639):** the survival contract. The
-  broker keeps one `(epoch, last_seq, last_offset)` high-water per `producer_id` — O(1) per
-  producer, not O(messages) — persisted to `producer-seq.ckpt` (dual-slot, CRC-protected) on
-  the ack-driven cursor-checkpoint cadence, the graceful-shutdown flush, and inline at txn
-  commit. A retry (`seq <= last_seq`) is deduplicated to exactly-once-append **across
-  restarts and arbitrarily long gaps** — the bound is sequence state, never wall-clock. Its
-  real limits, measured or stated: (a) an unclean kill loses high-waters newer than the last
-  durability point (scenario 4: at-least-once for exactly those retries, never a wrong
-  offset); (b) the registry tracks at most 4096 producers (attacker-chosen ids are
-  LRU-evicted; an evicted producer degrades to at-least-once); (c) a retry of an *older* seq
-  is answered with the *high-water* offset, honoring "already durable, do not re-append"
-  rather than per-seq offset recall; (d) a sequence *gap* (`seq > last + 1`) is rejected
-  (`OutOfOrder`, the Kafka semantics), never silently accepted.
+  broker keeps one `(epoch, last_seq, last_offset)` per `producer_id`, so what it keeps depends
+  on the number of producers, not of messages. Each numbered message has its producer and its
+  number with it in the log, so either both are on the disk or neither is. From time to time the
+  broker also saves the last numbers of all producers (`producers-0.ckpt`, `producers-1.ckpt`),
+  which only shortens the next start. A retry (`seq <= last_seq`) is deduplicated to
+  exactly-once-append **across restarts, crashes and arbitrarily long gaps**: the bound is
+  sequence state, never wall-clock. Its real limits: (a) it is for the default stream so far, and
+  the other streams ignore the dedup block; (b) the registry tracks at most 4096 producers
+  (attacker-chosen ids are LRU-evicted; an evicted producer degrades to at-least-once); (c) a
+  retry of an *older* seq is answered with the offset of the *last* message of the producer,
+  honoring "already durable, do not re-append" rather than per-seq offset recall; (d) a sequence
+  *gap* (`seq > last + 1`) is rejected (`OutOfOrder`, the Kafka semantics), never silently
+  accepted; (e) under a relaxed durability level a power loss can take away confirmed messages,
+  and then the broker expects their numbers again.
 
 ## Honest notes
 
@@ -103,11 +105,11 @@ Duplicate counts are `duplicates appended / retries sent`. **0 = effectively-onc
   duplicated where NATS's file-store window held). The doc says so because the measurement
   did. A producer that needs survival uses the sequence path; the window path is for
   content-keyed dedup inside a session.
-- **Scenario 4 is a deliberate leg, not a failure:** it measures the sequence path's real
-  durability bound (checkpoint lag under an unclean kill with zero durability points) so this
-  page states the actual contract instead of claiming infinity. In a running pipeline the
-  high-water persists on every ack-driven checkpoint tick (`--checkpoint-interval 1` in the
-  harness), on every graceful shutdown, and inline at txn commit.
+- **Scenario 4 used to be the bound of the sequence path.** Until December 2026 the numbers were
+  not in the log, only in a file of their own that was written now and then. After a `kill -9`
+  this scenario had 3/3 duplicates if that file was not there yet, as this page said. It did not
+  say what happened with an older one: the broker refused every further message of the producer
+  as out of order, until this one took a new epoch.
 - **The shortened windows are methodology, not a thumb on the scale:** both sides' gap legs
   shorten their window (5 s NATS, 3 s IronBus) and wait past it; the 2-minute defaults lapse
   identically, only slower. The IronBus sequence path's 0-duplicate results are

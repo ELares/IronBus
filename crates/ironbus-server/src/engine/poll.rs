@@ -306,7 +306,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
 /// Whether the message was published with a subject that `pattern` matches (#594). Without a subject it is never wanted, not
 /// even with the pattern `>`.
 fn is_wanted(pattern: &SubjectPattern<'_>, record: &OwnedRecord) -> bool {
-    core::str::from_utf8(&record.subject)
+    core::str::from_utf8(record.subject())
         .ok()
         .and_then(|subject| Subject::parse_literal(subject).ok())
         .is_some_and(|subject| pattern.matches(&subject))

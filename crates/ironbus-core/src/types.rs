@@ -146,6 +146,10 @@ impl RecordFlags {
     /// ([`crate::codec::DecodeError::Encrypted`]) so ciphertext is never mis-read as plaintext; the
     /// encrypted read path uses [`crate::codec::decode_encrypted`] and then AEAD-decrypts.
     pub const ENCRYPTED: RecordFlags = RecordFlags(0b0010_0000);
+    /// A mark behind the headers says who has published the message, and as which of its messages
+    /// ([`crate::producer_mark`]). It is a part of the headers for the record, so the layout is the same as without it.
+    /// This flag is only for the log: no client ever sees it, and the broker ignores this bit when a client sends it.
+    pub const HAS_PRODUCER: RecordFlags = RecordFlags(0b0100_0000);
 
     /// An empty flag set.
     pub const EMPTY: RecordFlags = RecordFlags(0);
@@ -158,7 +162,8 @@ impl RecordFlags {
             | Self::HAS_XXH3.0
             | Self::HAS_SUBJECT.0
             | Self::HAS_STREAM_TAG.0
-            | Self::ENCRYPTED.0,
+            | Self::ENCRYPTED.0
+            | Self::HAS_PRODUCER.0,
     );
 
     /// Builds a flag set from its raw byte.
@@ -183,6 +188,12 @@ impl RecordFlags {
     #[must_use]
     pub const fn with(self, other: RecordFlags) -> RecordFlags {
         RecordFlags(self.0 | other.0)
+    }
+
+    /// Returns a new flag set without the bits in `other`.
+    #[must_use]
+    pub const fn without(self, other: RecordFlags) -> RecordFlags {
+        RecordFlags(self.0 & !other.0)
     }
 
     /// Returns the subset of bits that this version does not recognize.
@@ -233,14 +244,23 @@ mod tests {
     }
 
     #[test]
+    fn flags_can_be_taken_out() {
+        let both = RecordFlags::COMPRESSED.with(RecordFlags::HAS_KEY);
+        assert_eq!(both.without(RecordFlags::HAS_KEY), RecordFlags::COMPRESSED);
+        assert_eq!(both.without(RecordFlags::HAS_XXH3), both);
+        assert_eq!(both.without(RecordFlags::KNOWN), RecordFlags::EMPTY);
+    }
+
+    #[test]
     fn flags_unknown_bits_detected_and_preserved() {
-        // KNOWN now includes the ENCRYPTED bit (bit 5, #780) alongside the prior five.
-        assert_eq!(RecordFlags::KNOWN.bits(), 0b11_1111);
-        // The xxh3, subject, stream-tag, and encrypted presence bits are recognized flags.
+        // KNOWN now includes the HAS_PRODUCER bit (bit 6) alongside the prior six.
+        assert_eq!(RecordFlags::KNOWN.bits(), 0b111_1111);
+        // The xxh3, subject, stream-tag, encrypted, and producer presence bits are recognized flags.
         assert!(RecordFlags::KNOWN.contains(RecordFlags::HAS_XXH3));
         assert!(RecordFlags::KNOWN.contains(RecordFlags::HAS_SUBJECT));
         assert!(RecordFlags::KNOWN.contains(RecordFlags::HAS_STREAM_TAG));
         assert!(RecordFlags::KNOWN.contains(RecordFlags::ENCRYPTED));
+        assert!(RecordFlags::KNOWN.contains(RecordFlags::HAS_PRODUCER));
         assert_eq!(RecordFlags::HAS_XXH3.unknown_bits(), RecordFlags::EMPTY);
         assert_eq!(RecordFlags::HAS_SUBJECT.unknown_bits(), RecordFlags::EMPTY);
         assert_eq!(
@@ -252,6 +272,7 @@ mod tests {
         // bit 5, distinct from both.
         assert_eq!(RecordFlags::HAS_STREAM_TAG.bits(), 0b0001_0000);
         assert_eq!(RecordFlags::ENCRYPTED.bits(), 0b0010_0000);
+        assert_eq!(RecordFlags::HAS_PRODUCER.bits(), 0b0100_0000);
         // A known-only set has no unknown bits.
         assert_eq!(RecordFlags::KNOWN.unknown_bits(), RecordFlags::EMPTY);
         // An unknown high bit is both preserved and reported (bit 7 is still unallocated).

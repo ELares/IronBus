@@ -325,9 +325,10 @@ MONOTONIC clock (not the wall clock), so an NTP step can never mis-expire the
 window: `DedupRegistry` in `crates/ironbus-core/src/dedup.rs` (pure, IO-free, the
 caller supplies monotonic `now`), wired on the produce path via
 `Engine::append_no_sync_dedup` in `crates/ironbus-server/src/engine.rs`. The
-optional PERSISTENT `producer_id` high-water that survives a restart is the one
-residual (see pending); the in-memory window is session-scoped and lost on
-restart by default.
+in-memory window is session-scoped and lost on restart. A producer that numbers its
+messages (#638) is recognised after a restart and after a crash, too: its number is in
+the log with each message (`crates/ironbus-core/src/producer_mark.rs`), so a start finds
+the last one there (`Producers` in `crates/ironbus-storage/src/producers.rs`).
 
 ### I8: single writer
 
@@ -467,15 +468,12 @@ Listed so a contributor does not mistake a spec for a guarantee.
   explicitly-labeled, off-by-default exception to I2; I2 above is conditioned on
   `durability_level=sync`. Tracking: durability #6, #341, #379. No longer pending.
 
-- **Persistent producer-id high-water (part of I6, #33).** The opt-in per-producer
-  dedup window IS implemented (`ironbus_core::dedup::DedupRegistry`, wired on the
-  produce path, keyed by `msg_id`, dual count + time bound on the monotonic clock,
-  epoch fencing, the `PubAckDuplicate` tag-20 dedup-hit response, and the
-  `ironbus_dedup_hits_total` / `ironbus_dedup_out_of_window_total` counters). It is
-  SESSION-scoped: the in-memory window is lost on broker restart by default. The one
-  residual is the OPTIONAL durable `producer_id` + epoch high-water in the WAL that
-  would let dedup survive a restart; the in-memory window and its epoch fencing are
-  shipped, the WAL persistence is the deferred follow-up. Tracking: queue semantics #3.
+- **Persistent producer-id high-water (part of I6, #33): IMPLEMENTED for the default
+  stream.** The opt-in per-producer dedup window (`ironbus_core::dedup::DedupRegistry`,
+  keyed by `msg_id`) stays SESSION-scoped: it is lost on broker restart. But a producer
+  can number its messages instead (#638), and each number is in the log with its message,
+  so that dedup survives a restart and a crash. Pending: the same on named, partitioned
+  and priority streams, which ignore the whole dedup block today.
 
 - **The full invariant-checker harness and corpus wiring.** The pure checkers
   exist (`invariants.rs`), but the harness that runs I1 to I8 against the corpus

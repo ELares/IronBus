@@ -40,6 +40,8 @@ type Message struct {
 // Dedup is the opt-in effectively-once produce metadata (#33): the broker
 // deduplicates on MsgID within the producer's window; Epoch fences a zombie
 // session; Seq (optional) is the Kafka-style idempotent-producer sequence.
+// With Seq, MsgID does not matter: the broker recognises a message by its
+// number, also after a restart or a crash.
 type Dedup struct {
 	ProducerID []byte
 	Epoch      uint64
@@ -49,7 +51,8 @@ type Dedup struct {
 
 // ProduceAck is a produce acknowledgement: the assigned durable offset, and
 // whether it was a benign dedup hit (the broker appended no second copy and
-// returned the ORIGINAL offset).
+// returned the ORIGINAL offset, or with Seq that of the producer's last
+// message).
 type ProduceAck struct {
 	Offset    uint64
 	Duplicate bool

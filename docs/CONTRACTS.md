@@ -65,8 +65,9 @@ Source: `types.rs`. Unknown bits are preserved on read so a future writer can ad
 | `0b0000_1000` | `HAS_SUBJECT` | the record carries a stored subject field (#594); DERIVED from a non-empty subject, never taken from the caller. See [Optional subject field](#optional-subject-field-on-disk-conditional) |
 | `0b0001_0000` | `HAS_STREAM_TAG` | the record carries a stored stream-tag field (#597, the shared-WAL demux key); DERIVED from a non-empty tag, never taken from the caller. MUTUALLY EXCLUSIVE with `HAS_SUBJECT` (both use the fixed post-header slot). See [Optional stream-tag field](#optional-stream-tag-field-on-disk-conditional) |
 | `0b0010_0000` | `ENCRYPTED` | the record body is AEAD-encrypted at rest (#780): the on-disk body is the ciphertext (same length as the plaintext body) followed by the 16-byte AEAD tag, `key_len`/`hdr_len`/`payload_len` describe the PLAINTEXT lengths, and the CRC32C (and xxh3) cover the ciphertext + tag. Every record in an encrypted segment carries it (the segment header carries the matching `SEGMENT_FLAG_ENCRYPTED` + `aead_suite` + `key_id`). Carries NO subject/stream-tag slot. The plaintext `decode` REFUSES it (`DecodeError::Encrypted`); the read path uses `decode_encrypted` then AEAD-decrypts |
+| `0b0100_0000` | `HAS_PRODUCER` | the producer has numbered this message (#638): behind the client's headers there is a mark that says who has published it, and as which of its messages. `hdr_len` counts both. Only the broker sets this bit. See [Producer mark](#producer-mark-on-disk-behind-the-headers-conditional) |
 
-`KNOWN` is `0b0011_1111`. `decode` rejects a frame whose `HAS_KEY` disagrees with
+`KNOWN` is `0b0111_1111`. `decode` rejects a frame whose `HAS_KEY` disagrees with
 `key_len != 0`, whose `HAS_XXH3` disagrees with `body_len >= XXH3_PAYLOAD_THRESHOLD`, whose
 `HAS_SUBJECT` is set with a zero-length subject, whose `HAS_STREAM_TAG` is set with a zero-length
 tag, or which sets BOTH `HAS_SUBJECT` and `HAS_STREAM_TAG` (they share the post-header slot), as
@@ -152,6 +153,40 @@ CRC32C/xxh3 machinery is unchanged (`key ++ headers ++ payload`), so a corrupted
 distinct `BadStreamTagCrc` fail-closed reject, never a silent cross-stream mis-delivery. A record
 without the bit has no field and is byte-for-byte the pre-tag layout, so `FORMAT_VERSION` stays `1`
 and a default per-stream-log deployment (which never sets the bit) is unchanged.
+
+### Producer mark (on-disk, behind the headers, conditional)
+
+Source: `crates/ironbus-core/src/producer_mark.rs`. A producer can number its messages (#638, see
+[PubBody](#pubbody-wire-body-of-pub)), so that the broker recognises one that is sent again. A numbered
+message takes its number along into the log: a `HAS_PRODUCER` record has a mark at the end of its headers
+region. So the message and its number are on the disk together or not at all, and a start finds the number
+there, also after a crash. The mark is read from its end:
+
+| bytes | field | type | notes |
+|-------|-------|------|-------|
+| any number | `producer_id` | bytes | the id that the producer has chosen |
+| 8 | `xxh3` | u64 | the xxh3-64 of the message, only if `kind` is 2 |
+| 4 | `body_crc` | u32 | the CRC32C of the message |
+| 8 | `epoch` | u64 | the epoch of the producer |
+| 8 | `seq` | u64 | the number of the message |
+| 4 | `producer_id_len` | u32 | length of `producer_id` |
+| 1 | `kind` | u8 | 2 if the message has 64 KiB or more, otherwise 1 |
+
+"The message" is its key, headers and payload as they are stored, but without the mark. So these are the checksums
+that the record would have without it, and the broker can hand on such a record without computing them again.
+
+For the record, the mark is a part of the headers: `hdr_len`, the checksums and at-rest encryption cover both
+together. So `FORMAT_VERSION` stays 1, and a record without the bit is byte-for-byte what it was before. No consumer
+ever sees a mark, and a dead letter has none: the broker takes it off, and hands on the headers as the producer has
+sent them. An older version of the broker does not know the bit. It reads such a log without an error, but takes the
+mark for headers of the client, so consumers get 25 bytes and the id more at the end of these (33 with `kind` 2).
+
+A compacted segment has no marks. The last message of a producer can be among those that compaction has dropped, and
+then the marks of the others would say an older number. The broker saves the numbers before it compacts.
+
+The message of a transaction (#640) has a mark, too, if it is for the default stream. Its producer is the
+transaction (a zero byte, `ironbus-txn:`, and the id of the transaction), its epoch is the offset of the prepared
+message in `txn/`, and its number is 0. So a commit that was interrupted does not store the message twice.
 
 ### RecordTrailer (on-disk, 8 bytes)
 
@@ -472,6 +507,38 @@ before #358 simply has no attempts file, which decodes as "no carried counts" (e
 message resumes at attempt 1, the historical behavior); a torn snapshot degrades the same way
 and never blocks open.
 
+### Saved producers (`producers-0.ckpt` and `producers-1.ckpt`, #638)
+
+Source: `crates/ironbus-storage/src/producers.rs` and `crates/ironbus-core/src/producer_state.rs`. The last
+number of each producer is in the log, on its last message
+([Producer mark](#producer-mark-on-disk-behind-the-headers-conditional)). But a log can be long, and retention deletes
+its oldest messages. So the broker also saves these numbers: with the first numbered message, when it stops, when the
+finished segments behind the last save have at least four times its size, and before messages are deleted that the
+last save does not cover. A start takes the last save, and then the numbers of the messages from `covered` on. If
+nobody numbers messages, there are no such files.
+
+This is NOT the two-slot checkpoint above, because a save can be longer than a slot. Save number `n` goes into the
+file `producers-<n % 2>.ckpt`, so that an interrupted one leaves the save before it alone. The first one goes into both.
+
+| field        | type  | width   | notes |
+|--------------|-------|---------|-------|
+| `number`     | u64   | 8       | which save it is, beginning with 1; the higher one of the two files counts |
+| `length`     | u32   | 4       | length of everything between this field and `crc` |
+| `version`    | u8    | 1       | 2 |
+| `covered`    | u64   | 8       | the save has the numbers of all messages before this offset |
+| `count`      | u32   | 4       | number of producers that follow |
+| `producers[]`|       | 29 + id each | `id_len: u32`, the id, `epoch: u64`, `has_last: u8` (0 or 1), and the `seq: u64` and `offset: u64` of its last message, or zeros. The producer that has been silent for the longest time comes first |
+| `crc`        | u32   | 4       | CRC32C over every preceding byte |
+
+A file can have more bytes behind these, from an earlier and longer save. If only one file is damaged, that was a
+crash, and the other one counts. There are two cases in which no save counts: both files are damaged (or a later
+version of the broker has written them), or the log does not have all messages from `covered` on any more, because an
+older version has deleted or compacted some. Then the broker only takes the numbers of the messages in the newest
+segment that has any, and says so in its log. From a producer that it does not know, it takes any number.
+
+Older versions had `producer-seq.ckpt` instead (snapshot version 1, in a two-slot checkpoint), and did not mark the
+messages. What this file says is taken over, and it is removed with the next save.
+
 ### Binding-table snapshot (the checkpoint payload, #1106)
 
 Source: `crates/ironbus-server/src/engine.rs` (`BindingTable::snapshot_payload` /
@@ -691,7 +758,7 @@ test in `frame.rs`. They start at 1 and are contiguous.
 | 17  | `DeadLetter`| server to client | `DeadLetterBody` (9 bytes, below) |
 | 18  | `Truncated` | server to client | `TruncatedBody` (16 bytes, below) |
 | 19  | `CumulativeAck` | client to server | `CumulativeAckBody` (below): the exclusive `up_to` offset then the group name |
-| 20  | `PubAckDuplicate` | server to client | the ORIGINAL durable `offset` as an 8-byte LE u64 (a benign dedup hit, #33): same body shape as `PubAck`, `duplicate = true` by the frame type alone, `rc = 0` |
+| 20  | `PubAckDuplicate` | server to client | the durable `offset` of the message that is there already, as an 8-byte LE u64 (a benign dedup hit, #33), or that of the producer's last message if it numbers them (#638): same body shape as `PubAck`, `duplicate = true` by the frame type alone, `rc = 0` |
 | 21  | `GapMarker` | server to client | `GapMarkerBody` (25 bytes, below): a permanently-absent offset span `[from, to)` + `bytes_skipped` + reason (#346). The consumer-visible, per-consumer OPT-IN twin of `Truncated` (tag 18); sent only to a consumer that advertised the capability, in place of `Truncated`, so an old consumer never receives it |
 
 Tags **22 through 49** were appended after the v1 core set above, under the same append-only
@@ -744,8 +811,7 @@ can never silently contradict `frame.rs` again.)
 The dedup-hit response (#33) deliberately uses the NEW append-only tag 20 rather than mutating the
 frozen `PubAck` (tag 14) body: a fresh produce answers `PubAck` (tag 14) and a dedup hit answers
 `PubAckDuplicate` (tag 20), both carrying the 8-byte offset. The frozen `PubAck` body is therefore
-untouched, and an old client that never sends a `msg_id` (see the opt-in dedup block below) never
-receives tag 20.
+untouched, and an old client that never sends the opt-in dedup block (below) never receives tag 20.
 
 The backpressure controls (#68, #69, implemented in #336) add NO new wire tag: a CoDel / retry
 load-shed rejects a NEW produce with the existing `Err` (tag 12) frame carrying a distinct,
@@ -828,7 +894,7 @@ Source: `message.rs`. Variable parts use explicit u16 length prefixes.
 
 | field         | type   | width | notes |
 |---------------|--------|-------|-------|
-| `flags`       | u8     | 1     | producer record flags (the server derives storage flags like `HAS_KEY`); bit 7 (`PUB_FLAG_HAS_DEDUP`, `0b1000_0000`) is a WIRE-only signal that the opt-in dedup block follows, and bit 6 (`PUB_FLAG_FIRE_AND_FORGET`, `0b0100_0000`) is a WIRE-only QoS-0 marker (#11); BOTH bits (`PUB_WIRE_ONLY_FLAGS`) are masked OFF before the byte becomes a stored record flag |
+| `flags`       | u8     | 1     | producer record flags (the server derives storage flags like `HAS_KEY`); bit 7 (`PUB_FLAG_HAS_DEDUP`, `0b1000_0000`) is a WIRE-only signal that the opt-in dedup block follows, bit 6 (`PUB_FLAG_FIRE_AND_FORGET`, `0b0100_0000`) is a WIRE-only QoS-0 marker (#11), bit 5 (`PUB_FLAG_HAS_SEQ`, `0b0010_0000`) is a WIRE-only signal that the dedup block ends with a number, and bits 3 and 4 (`PUB_FLAG_ACK_LEVEL_MASK`) are the ack level; ALL of these bits (`PUB_WIRE_ONLY_FLAGS`) are masked OFF before the byte becomes a stored record flag |
 | `timestamp_ms`| u64    | 8     | producer time, milliseconds |
 | `key_len`     | u16    | 2     | length of the key |
 | `key`         | bytes  | `key_len` | routing/ordering key (empty if none) |
@@ -839,6 +905,7 @@ Source: `message.rs`. Variable parts use explicit u16 length prefixes.
 | `epoch`       | u64    | 8     | ONLY if bit 7 set: the producer's monotonic epoch (the fencing token) |
 | `mid_len`     | u16    | 2     | ONLY if bit 7 set: length of the dedup `msg_id` |
 | `msg_id`      | bytes  | `mid_len` | ONLY if bit 7 set: the idempotency key the broker deduplicates on (NEVER the body) |
+| `seq`         | u64    | 8     | ONLY if bits 7 and 5 are set: the number of the message, for its producer and epoch |
 | `payload`     | bytes  | rest  | the remainder of the body is the payload |
 
 The OPT-IN dedup block (`producer_id`, `epoch`, `msg_id`) is the effectively-once mechanism (#33):
@@ -848,7 +915,28 @@ never the body. A `msg_id` already seen within the producer's bounded window (th
 bound, default ~100k ids OR ~2 min on the monotonic clock) is a benign dedup hit: the broker answers
 `PubAckDuplicate` (tag 20) with the ORIGINAL offset and appends no second copy. A produce whose
 `epoch` is below the broker's known high-water for `producer_id` is FENCED (answered an `Err`), so a
-zombie session reusing an old `producer_id` cannot replay stale ids.
+zombie session reusing an old `producer_id` cannot replay stale ids. This window is only in memory.
+
+A producer can number its messages instead (`seq`, #638). Then `msg_id` does not count, and `producer_id` must not
+be empty. The broker stores the message with the next number, and answers `PubAck`. A message with an earlier number
+is a repetition: the broker stores nothing, and answers `PubAckDuplicate` with the offset of the LAST message of this
+producer. Any other number is after a gap: it is refused with `ERR_OUT_OF_ORDER_SEQUENCE`, whose text says which one
+is next. The first message of a producer, and of a higher `epoch`, can have any number.
+
+- The broker finds the numbers again after a restart and after a crash, because each message has its own with it in
+  the log ([Producer mark](#producer-mark-on-disk-behind-the-headers-conditional)). A producer that has got no answer
+  sends the same messages with the same numbers again, in the same order, and then each of them is in the log once.
+- It knows at most 4,096 producers. If there are more, it forgets the one that has been silent for the longest time,
+  and takes any number from it.
+- If the log has lost the last messages of a producer (after a power loss with a relaxed durability level, or if they
+  were damaged and given up), the broker expects their numbers again. A producer that does not have these messages
+  any more goes on with a higher epoch.
+- Nobody is told if a numbered fire-and-forget message is dropped, and then all later ones are after a gap. So do not
+  combine the two.
+- So far this is for the default stream. The other streams ignore the whole block, `msg_id` included. This is also
+  true for the default stream of a tenant.
+- A `producer_id` that begins with a zero byte and `ironbus-` is refused. Only the broker itself uses such ids, for
+  example for transactions.
 
 The OPT-IN fire-and-forget marker (bit 6, `PUB_FLAG_FIRE_AND_FORGET`) is the QoS-0 fast path (#11,
 #402): a producer sets it and does NOT wait for a `PubAck`. The broker may DROP the produce under its
@@ -1514,7 +1602,7 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | code                              | observable outcome | source |
 |-----------------------------------|--------------------|--------|
 | `OK`                              | a verb succeeded (ack committed, cumulative ack advanced or a no-op, fresh produce appended) | generic success |
-| `DUPLICATE`                       | a benign dedup hit: the `msg_id` was in the window, so the ORIGINAL offset is returned with no second append (`duplicate = true`, `rc = 0`, never an error) | `AppendOutcome::Duplicate` |
+| `DUPLICATE`                       | a benign dedup hit: the `msg_id` was in the window, so the ORIGINAL offset is returned with no second append, or a numbered message is there already, and the offset of the producer's last one is returned (`duplicate = true`, `rc = 0`, never an error) | `AppendOutcome::Duplicate` |
 | `OFFSET_TRIMMED`                  | a read fell below the trim/retention horizon; the cursor reset up to `earliest_retained` and the skip is surfaced ONCE (as the wire `Truncated` frame, or, for a gap-marker consumer, the richer `GapMarker` frame with explicit `[from, to)` + reason, #346) | `Poll::Truncated` |
 | `OFFSET_COMPACTED`                | a read crossed an INTERIOR key-compaction hole; the cursor advanced past the `[from, to)` run and the skip is surfaced ONCE as a `GapMarker(reason = COMPACTED)` to a gap-marker consumer (a non-capable consumer advances silently). NOT a loss: the latest-value-per-key view is intact, the cursor still reaches head, no `LossReport` (#337, #411) | `Poll::Compacted` |
 | `OFFSET_DAMAGED`                  | the next messages are damaged on the broker's disk; the cursor advanced past them and the skip is surfaced ONCE (as a `GapMarker(reason = DAMAGED)`, or as a `Truncated` frame to a consumer without gap-marker support). A loss (#1074) | `Poll::Damaged` |
@@ -1536,7 +1624,7 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_NO_STREAM_FOR_SUBJECT`       | a publish has a subject that no stream is bound to; nothing was stored | `EngineError::NoStreamForSubject` |
 | `ERR_AMBIGUOUS_SUBJECT`           | a publish has a subject that several streams are bound to; nothing was stored | `EngineError::AmbiguousSubject` |
 | `ERR_PRODUCER_FENCED`             | a produce presented a STALE producer epoch (a zombie session) | `AppendOutcome::Fenced` |
-| `ERR_OUT_OF_ORDER_SEQUENCE`       | a numbered produce skipped a number; nothing was stored | `AppendOutcome::OutOfOrder` |
+| `ERR_OUT_OF_ORDER_SEQUENCE`       | a numbered produce skipped a number; nothing was stored, and the text says which number is next | `AppendOutcome::OutOfOrder` |
 | `ERR_AT_CAPACITY`                 | a produce was shed at the durable-log byte cap (drop-new), or the disk is full | at-capacity `EngineError::Storage` |
 | `ERR_NOT_ENOUGH_ISR`              | a clustered `C2-fsync` produce that too few replicas confirmed within ten seconds, or that came while too many others waited for that. Retryable, but the message stays in the leader's log and may still be delivered, so a retry can duplicate it unless it carries a `msg_id` or a sequence | the cluster's ack gate (`release_front` and `AckDisposition::Rejected`) |
 | `ERR_GENERATION_EXHAUSTED`        | the lease generation space is exhausted (unreachable in practice) | `EngineError::GenerationExhausted` |

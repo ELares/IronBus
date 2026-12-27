@@ -336,15 +336,12 @@ ironbus bench --count 100000 --mode subscribe --consume-tier streaming
 
 ### Idempotent producer (effectively-once)
 
-PID + epoch + sequence dedup (`Fresh` / `Duplicate` / `Fenced` / `OutOfOrder`) that survives a broker restart and an arbitrarily long offline gap. Off by default; opt-in per producer.
-
-```sh
-ironbus serve --data-dir /var/lib/ironbus --dedup-window-ms 120000 --dedup-max-ids 100000
-```
+PID + epoch + sequence dedup (`Fresh` / `Duplicate` / `Fenced` / `OutOfOrder`) that survives a broker restart, a crash (`kill -9`, a power loss) and an arbitrarily long offline gap. Off by default; opt-in per producer, on the default stream so far.
 
 ```rust
-// Rust: produce_dedup returns the typed ack (Fresh / Duplicate / Fenced / OutOfOrder).
-let ack = client.produce_dedup(&message)?;
+// Rust: every message has the next number, and a repeated one is not stored again (ack.duplicate).
+let dedup = PubDedup { producer_id: b"billing-1", epoch: 1, msg_id: b"", seq: Some(42) };
+let ack = client.produce_dedup(&PubBody { dedup: Some(dedup), ..message })?;
 ```
 
 ### Transactional half-messages
@@ -758,7 +755,7 @@ A fresh-eyes second pass over every issue resolved over one hundred design quest
 | Checksum | CRC32C (Castagnoli) on every record, using the hardware instruction with a software fallback. Payloads over 64 KiB carry a second independent xxh3-64 checksum. CRC32C gates resync. |
 | Message and segment sizes | A message has at most 16,842,722 bytes of key, headers and payload together (a little more than 16 MiB). This is fixed. 64 MiB segments (8 MiB on the edge profile). A message never spans two segments. |
 | Backpressure | Credit-based pull (auto-tuning window, default ceiling 2048 messages / 8 MiB in-flight per connection). Durable topics spill to disk then shed (drop_new past the spill cap, always reported); telemetry topics drop_oldest. `block` is opt-in only, never a default. CoDel sojourn control plus a hard depth backstop. |
-| Dedup | Off by default. Opt-in per-producer window (100,000 ids or 2 minutes). An optional stable producer-id and epoch persists the high-watermark so dedup survives a restart and an arbitrarily long offline gap. |
+| Dedup | Off by default. Opt-in per-producer window (100,000 ids or 2 minutes), in memory. A producer that numbers its messages, with a stable producer-id and epoch, is recognised after a restart, a crash and an arbitrarily long offline gap, too. |
 | Bounded loss report | After any skip, report (records_lost, bytes_lost, segments_affected) plus the offset range and a reason enum, via a log line, a recovery report file, and a Prometheus counter. Loss is capped at 64 MiB per event and at 1 percent of durable bytes per recovery, or 64 MiB if that is more; a log that exceeds either is not opened. |
 | Runtime | tokio (multi-threaded), with the durability commit on a dedicated thread. io_uring is a deferred, feature-flagged, Linux 5.10 and newer optimization, never the foundation, to protect the Cross Platform tenet. |
 | Targets | First-class: aarch64, x86_64, armv7 musl static binaries, kernel floor Linux 4.19. Best-effort, CI-built: macOS. Windows is a non-goal for v1. |

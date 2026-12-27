@@ -123,8 +123,9 @@ fn push_var(out: &mut Vec<u8>, field: &[u8]) -> Result<(), BodyError> {
 /// body's `flags` byte, NOT a stored record flag: the server masks it OUT before the byte
 /// becomes [`ironbus_core::types::RecordFlags`], so it never pollutes the stored record flags
 /// and never collides with a future record-flag bit. It sits at bit 7 (`0b1000_0000`), well
-/// above `RecordFlags::KNOWN` (`0b111`). A dedup-disabled produce OMITS the block and leaves
-/// this bit clear, so the body is byte-for-byte the historical layout (additive, opt-in).
+/// above the flags that a producer can set for the record (bits 0 to 2). A dedup-disabled produce
+/// OMITS the block and leaves this bit clear, so the body is byte-for-byte the historical layout
+/// (additive, opt-in).
 pub const PUB_FLAG_HAS_DEDUP: u8 = 0b1000_0000;
 
 /// The PUB-body WIRE flag bit that marks a publish as FIRE-AND-FORGET (QoS-0, #11, #402): the
@@ -134,10 +135,11 @@ pub const PUB_FLAG_HAS_DEDUP: u8 = 0b1000_0000;
 /// and forgot). Like [`PUB_FLAG_HAS_DEDUP`] this is a WIRE-ONLY flag on the PUB body's `flags` byte,
 /// NOT a stored record flag: the server masks it OUT before the byte becomes
 /// [`ironbus_core::types::RecordFlags`], so it never pollutes the stored record flags. It sits at
-/// bit 6 (`0b0100_0000`), well above `RecordFlags::KNOWN` (`0b111`) and distinct from the dedup bit
-/// (bit 7). The default (at-least-once) produce leaves this bit clear, so the body is byte-for-byte
-/// the historical layout and an old client always gets the unchanged `PubAck` path (additive,
-/// opt-in). Adds NO new frame tag (the `FrameType` vocabulary is unchanged); only this additive flag.
+/// bit 6 (`0b0100_0000`), above the flags that a producer can set for the record (bits 0 to 2), and
+/// is distinct from the dedup bit (bit 7). The default (at-least-once) produce leaves this bit
+/// clear, so the body is byte-for-byte the historical layout and an old client always gets the
+/// unchanged `PubAck` path (additive, opt-in). Adds NO new frame tag (the `FrameType` vocabulary is
+/// unchanged); only this additive flag.
 pub const PUB_FLAG_FIRE_AND_FORGET: u8 = 0b0100_0000;
 
 /// The PUB-body WIRE flag bit that signals an OPT-IN idempotent-producer SEQUENCE rides the dedup
@@ -158,9 +160,9 @@ pub const PUB_FLAG_FIRE_AND_FORGET: u8 = 0b0100_0000;
 pub const PUB_FLAG_HAS_SEQ: u8 = 0b0010_0000;
 
 /// The 2-bit WIRE-ONLY PUB-body field that carries the per-publish produce ACK LEVEL (#494, part of
-/// the Cassandra-consistency-style ack spectrum #499). It occupies the two currently-FREE PUB flag
-/// bits 3 and 4 (`0b0001_1000`), which sit between the stored record flags (`RecordFlags::KNOWN` =
-/// bits 0..=2) and the existing wire-only bits (fire-and-forget bit 6, dedup bit 7), so it collides
+/// the Cassandra-consistency-style ack spectrum #499). It occupies the PUB flag
+/// bits 3 and 4 (`0b0001_1000`), which sit between the flags that a producer can set for the record
+/// (bits 0 to 2) and the other wire-only bits (fire-and-forget bit 6, dedup bit 7), so it collides
 /// with neither. The encoded values are:
 ///
 /// - `0` = Level 1 (server ack, today's `PubAck` behavior). A `flags` byte with NEITHER the
@@ -188,10 +190,10 @@ pub const PUB_FLAG_ACK_LEVEL_SHIFT: u8 = 3;
 
 /// The MASK of WIRE-ONLY PUB-body flag bits that the server MUST clear before the `flags` byte
 /// becomes a stored [`ironbus_core::types::RecordFlags`] (#33, #11, #494): the dedup-block bit, the
-/// fire-and-forget bit, and the 2-bit ack-level field. NONE is record state, so none may pollute the
-/// stored flags or collide with a future record-flag bit. All sit well above `RecordFlags::KNOWN`
-/// (`0b111`), so masking them off leaves the stored record byte-for-byte what a pre-feature publish
-/// produced (the conformance byte-identity gate is unaffected).
+/// fire-and-forget bit, the sequence bit, and the 2-bit ack-level field. NONE is record state, so none
+/// may pollute the stored flags. In the log, bits 3 to 6 mean something else, which only the broker can
+/// say of a record (`RecordFlags::{HAS_SUBJECT, HAS_STREAM_TAG, ENCRYPTED, HAS_PRODUCER}`). So masking
+/// also keeps a producer from claiming it. A producer can set bits 0 to 2.
 pub const PUB_WIRE_ONLY_FLAGS: u8 =
     PUB_FLAG_HAS_DEDUP | PUB_FLAG_FIRE_AND_FORGET | PUB_FLAG_ACK_LEVEL_MASK | PUB_FLAG_HAS_SEQ;
 
@@ -324,9 +326,9 @@ pub struct PubDedup<'a> {
     /// sequence the broker deduplicates a RETRIED publish on to exactly-once-append, surviving a
     /// restart + a long offline gap. `Some` iff the wire [`PUB_FLAG_HAS_SEQ`] bit was set (it rides
     /// inside this dedup block, after the `msg_id`); `None` for the existing `msg_id`-window dedup,
-    /// which is then byte-for-byte unchanged. A `seq <= last-accepted` is a duplicate (return the
-    /// original offset), `seq == last + 1` is fresh, a gap is rejected (out-of-order), and the
-    /// producer's `epoch` fences a zombie session.
+    /// which is then byte-for-byte unchanged. A `seq <= last-accepted` is a duplicate (the answer has the
+    /// offset of the last-accepted one), `seq == last + 1` is fresh, a gap is rejected (out-of-order), and
+    /// the producer's `epoch` fences a zombie session.
     pub seq: Option<u64>,
 }
 
@@ -756,6 +758,17 @@ fn write_deliver_batch_header(header: &DeliverBatchHeader, out: &mut Vec<u8>) {
     out.extend_from_slice(&header.record_count.to_le_bytes());
 }
 
+/// The length that a `DeliverBatch` frame begins with, if its records have `records_len` bytes: that of the type byte, the
+/// header and the records. As in [`encode_frame`](crate::frame::encode_frame), it is computed in u64, so a huge batch on a
+/// 64-bit host cannot overflow before the cap check.
+fn deliver_batch_frame_len(records_len: usize) -> Result<u32, crate::frame::FrameError> {
+    let len = 1 + DELIVER_BATCH_HEADER_LEN as u64 + records_len as u64;
+    match u32::try_from(len) {
+        Ok(fits) if fits <= crate::frame::MAX_FRAME_LEN => Ok(fits),
+        _ => Err(crate::frame::FrameError::FrameTooLarge { len }),
+    }
+}
+
 /// Encodes a `DeliverBatch` frame body onto the end of `out` (#541): the header version byte, the v1
 /// field-block length, the v1 block, then the contiguous on-disk record-frame bytes VERBATIM. `record_bytes`
 /// is the concatenation of `header.record_count` complete on-disk frames (e.g. an `ironbus-storage`
@@ -784,17 +797,7 @@ pub fn encode_deliver_batch_frame(
     record_bytes: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), crate::frame::FrameError> {
-    // The frame length is the type byte + the body (the fixed header + the record bytes), computed in u64
-    // so a huge batch on a 64-bit host cannot overflow before the cap check — exactly as `encode_frame`.
-    let body_len = DELIVER_BATCH_HEADER_LEN as u64 + record_bytes.len() as u64;
-    let frame_len = 1u64 + body_len;
-    if frame_len > u64::from(crate::frame::MAX_FRAME_LEN) {
-        return Err(crate::frame::FrameError::FrameTooLarge { len: frame_len });
-    }
-    // `frame_len <= MAX_FRAME_LEN` (a u32), so this conversion always succeeds.
-    let Ok(frame_len) = u32::try_from(frame_len) else {
-        return Err(crate::frame::FrameError::FrameTooLarge { len: frame_len });
-    };
+    let frame_len = deliver_batch_frame_len(record_bytes.len())?;
     // One reservation up front so the writes below never reallocate mid-frame.
     out.reserve(4 + 1 + DELIVER_BATCH_HEADER_LEN + record_bytes.len());
     out.extend_from_slice(&frame_len.to_le_bytes());
@@ -803,6 +806,33 @@ pub fn encode_deliver_batch_frame(
     // The batch payload is copied EXACTLY ONCE here (the eliminated frame-body Vec held the second copy).
     out.extend_from_slice(record_bytes);
     Ok(())
+}
+
+/// The same for records that are not there in one piece: `write` appends them to the frame. Returns how many bytes they
+/// have.
+///
+/// # Errors
+/// As [`encode_deliver_batch_frame`], but only after `write` has done its work. Then `out` is again as it was before.
+pub fn encode_deliver_batch_frame_with(
+    header: &DeliverBatchHeader,
+    write: impl FnOnce(&mut Vec<u8>),
+    out: &mut Vec<u8>,
+) -> Result<usize, crate::frame::FrameError> {
+    let began = out.len();
+    encode_deliver_batch_frame(header, &[], out)?;
+    let records_at = out.len();
+    write(out);
+    let records_len = out.len().saturating_sub(records_at);
+    match deliver_batch_frame_len(records_len) {
+        Ok(frame_len) => {
+            out[began..began + 4].copy_from_slice(&frame_len.to_le_bytes());
+            Ok(records_len)
+        }
+        Err(error) => {
+            out.truncate(began);
+            Err(error)
+        }
+    }
 }
 
 /// Encodes ONLY the `[len:u32][type][header]` PREFIX of a `DeliverBatch` frame onto `out` (#658, the
@@ -824,17 +854,10 @@ pub fn encode_deliver_batch_frame_header(
     body_len: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), crate::frame::FrameError> {
-    // Identical length arithmetic to `encode_deliver_batch_frame`, only sourcing the body length from
-    // `body_len` (the spliced range) rather than a materialized `record_bytes` slice, so the framed
-    // length — and thus every wire byte of the prefix — matches the copy path exactly.
-    let frame_body_len = DELIVER_BATCH_HEADER_LEN as u64 + body_len as u64;
-    let frame_len = 1u64 + frame_body_len;
-    if frame_len > u64::from(crate::frame::MAX_FRAME_LEN) {
-        return Err(crate::frame::FrameError::FrameTooLarge { len: frame_len });
-    }
-    let Ok(frame_len) = u32::try_from(frame_len) else {
-        return Err(crate::frame::FrameError::FrameTooLarge { len: frame_len });
-    };
+    // The length is that of `encode_deliver_batch_frame`, only from `body_len` (the spliced range) rather
+    // than from a materialized `record_bytes` slice. So every wire byte of the prefix matches the copy
+    // path exactly.
+    let frame_len = deliver_batch_frame_len(body_len)?;
     out.reserve(4 + 1 + DELIVER_BATCH_HEADER_LEN);
     out.extend_from_slice(&frame_len.to_le_bytes());
     out.push(crate::frame::FrameType::DeliverBatch.as_u8());
@@ -4598,8 +4621,16 @@ mod tests {
         let refused = encode_deliver_batch_frame(&header, &bytes, &mut out);
         assert!(matches!(refused, Err(FrameError::FrameTooLarge { .. })));
         assert_eq!(out, [9], "nothing is written");
+        let refused = encode_deliver_batch_frame_with(&header, |out| out.extend(&bytes), &mut out);
+        assert!(matches!(refused, Err(FrameError::FrameTooLarge { .. })));
+        assert_eq!(out, [9], "nothing is left");
         encode_deliver_batch_frame(&header, &bytes[1..], &mut out).unwrap();
         assert!(is_full(&out));
+        let mut same = vec![9];
+        let write = |out: &mut Vec<u8>| out.extend(&bytes[1..]);
+        let len = encode_deliver_batch_frame_with(&header, write, &mut same).unwrap();
+        assert_eq!(len, MAX_BATCH_LEN);
+        assert!(same == out, "the same frame");
     }
 
     #[test]
@@ -5588,7 +5619,7 @@ mod tests {
         assert_eq!(PUB_FLAG_ACK_LEVEL_MASK & PUB_FLAG_HAS_SEQ, 0);
         assert_eq!(PUB_FLAG_HAS_SEQ & PUB_FLAG_FIRE_AND_FORGET, 0);
         assert_eq!(PUB_FLAG_HAS_SEQ & PUB_FLAG_HAS_DEDUP, 0);
-        // No overlap with the stored record flags (the low 3 bits, RecordFlags::KNOWN = 0b111).
+        // No overlap with the flags that a producer can set for the record (the low 3 bits).
         assert_eq!(PUB_FLAG_ACK_LEVEL_MASK & 0b0000_0111, 0);
         assert_eq!(PUB_FLAG_HAS_SEQ & 0b0000_0111, 0);
         // And the full wire-only mask is exactly the union of the four.
