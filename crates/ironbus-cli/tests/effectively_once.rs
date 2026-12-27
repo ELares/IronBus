@@ -773,16 +773,58 @@ fn max_deliver_dead_letters_after_a_kill_minus_nine_mid_retry_never_redelivers_f
     );
 }
 
-/// The broker rolls a transaction back if nobody ends it, also if no producer is there any more.
+/// What the broker has stored for transactions does not stay on the disk for good.
+#[test]
+fn transactions_that_have_ended_take_little_space() {
+    let scratch = Scratch::new("cleaning");
+    let data = scratch.join("data");
+    let (_broker, wire, health) = start_broker(data.to_str().unwrap(), &[]);
+    let mut client = connect(&wire);
+    let payload = vec![b'x'; 1 << 20];
+    let message = PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload: &payload,
+    };
+    let is_open = TxnId::random();
+    client
+        .prepare_with_id(&is_open, "orders", &message)
+        .expect("prepare");
+    for _ in 0..12 {
+        let id = TxnId::random();
+        client
+            .prepare_with_id(&id, "orders", &message)
+            .expect("prepare");
+        client.rollback(&id).expect("rollback");
+    }
+    let size = || -> u64 {
+        let files = std::fs::read_dir(data.join("txn")).unwrap();
+        files
+            .map(|file| file.unwrap())
+            .filter(|file| file.file_name().to_str().unwrap().starts_with("seg-"))
+            // The broker can delete one at the same time.
+            .map(|file| file.metadata().map_or(0, |metadata| metadata.len()))
+            .sum()
+    };
+    let start = Instant::now();
+    while size() > 8 << 20 {
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", size());
+        // The broker does a part of the work after each request.
+        http_get(&health, "/metrics");
+    }
+    client.commit(&is_open).expect("commit");
+}
+
+/// The broker rolls a transaction back if nobody ends it, also if no producer is there any more. The part of the broker that
+/// does this depends on the durability level.
 #[test]
 fn an_abandoned_transaction_ends_after_its_time() {
-    let scratch = Scratch::new("abandoned");
-    let data = scratch.join("data");
     let time = Duration::from_millis(1_500);
     let millis = time.as_millis().to_string();
-    let (_broker, wire, health) =
-        start_broker(data.to_str().unwrap(), &["--txn-timeout-ms", &millis]);
-    let id = TxnId::random();
     let message = PubBody {
         flags: 0,
         timestamp_ms: 0,
@@ -792,28 +834,29 @@ fn an_abandoned_transaction_ends_after_its_time() {
         fire_and_forget: false,
         payload: b"abandoned",
     };
-    let start = Instant::now();
-    let prepared = connect(&wire).prepare_with_id(&id, "orders", &message);
-    prepared.expect("prepare");
-    for is_over in [false, true] {
-        let (open, over) = (u8::from(!is_over), u8::from(is_over));
+    for level in ["sync", "interval"] {
+        let scratch = Scratch::new("abandoned");
+        let data = scratch.join("data");
+        let flags = ["--txn-timeout-ms", &millis, "--durability-level", level];
+        let (_broker, wire, health) = start_broker(data.to_str().unwrap(), &flags);
+        let id = TxnId::random();
+        let start = Instant::now();
+        let prepared = connect(&wire).prepare_with_id(&id, "orders", &message);
+        prepared.expect("prepare");
+        let metrics = http_get(&health, "/metrics");
+        // On a slow computer, the time can be over by now.
+        assert!(metrics.contains("\nironbus_transactions_open 1\n") || start.elapsed() > time);
         let expected = [
-            format!("\nironbus_transactions_open {open}\n"),
-            format!("\nironbus_transactions_timed_out_total {over}\n"),
+            "\nironbus_transactions_open 0\n",
+            "\nironbus_transactions_timed_out_total 1\n",
         ];
-        while !expected
-            .iter()
-            .all(|line| http_get(&health, "/metrics").contains(line))
-        {
-            // It can already be over when the metrics are read for the first time.
-            if !is_over && start.elapsed() > time {
-                break;
-            }
-            assert!(start.elapsed() < Duration::from_secs(60), "{expected:?}");
+        let is_over = |metrics: &str| expected.iter().all(|line| metrics.contains(line));
+        while !is_over(&http_get(&health, "/metrics")) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{level}");
             std::thread::sleep(Duration::from_millis(50));
         }
+        assert!(start.elapsed() >= time, "{level}");
+        let refused = connect(&wire).commit(&id).unwrap_err().to_string();
+        assert!(refused.contains("rolled back"), "{level}: {refused}");
     }
-    assert!(start.elapsed() >= time);
-    let refused = connect(&wire).commit(&id).unwrap_err().to_string();
-    assert!(refused.contains("rolled back"), "{refused}");
 }

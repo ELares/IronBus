@@ -514,8 +514,10 @@ matter who has created or published it, and also after a restart.
   together before one of them has so much. The largest one makes room then.
 - So that some messages can be deleted while others are still needed, no segment of such a
   tenant gets larger than a quarter of `max_storage_bytes`, or 4 KiB if that is more.
-- Dead letters and the messages of transactions count, too, but only those since the last start
-  of the broker. Nothing deletes them.
+- The message of an open transaction counts as if it were in its stream already. So there is
+  always room for it when the transaction is committed, and a rollback gives the room back.
+- Dead letters count, too, but only those since the last start of the broker. Nothing deletes
+  them.
 - A stream that is closed because of `--max-open-streams` keeps its messages until somebody
   uses it again.
 - With `--storage-mode shared-wal`, the messages of all tenants are in the same files. They are

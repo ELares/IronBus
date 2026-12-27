@@ -18,7 +18,7 @@ use crate::tenant::{TenantId, MAX_TENANT_ID_LEN};
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::BodyChecksums;
 use ironbus_core::dedup::{DedupConfig, DedupDecision, MAX_PRODUCER_ID_LEN};
-use ironbus_core::producer_mark::ProducerMark;
+use ironbus_core::producer_mark::{ProducerMark, MAX_LEN_WITHOUT_ID};
 use ironbus_core::producer_seq::{SeqConfig, SeqDecision};
 use ironbus_core::producer_table::limit_producers;
 use ironbus_core::types::{Offset, RecordFlags};
@@ -57,6 +57,16 @@ pub(crate) fn producer_of_importer(tenant: &TenantId, producer_id: &[u8]) -> Vec
 /// The producer that stores the message of a transaction.
 pub(super) fn producer_of_txn(txn_id: &[u8]) -> Vec<u8> {
     [TXN_PREFIX, txn_id].concat()
+}
+
+/// Whether a message with this producer is that of a transaction which is committed now.
+pub(super) fn is_of_txn(producer_id: &[u8]) -> bool {
+    producer_id.starts_with(TXN_PREFIX)
+}
+
+/// How long the mark is that says in the headers of a message which transaction it is from, at most.
+pub(super) fn max_txn_mark_len(txn_id: &[u8]) -> usize {
+    TXN_PREFIX.len() + txn_id.len() + MAX_LEN_WITHOUT_ID
 }
 
 /// Whether only the broker itself uses such an id. Clients must not: the commit of a transaction would take their message for

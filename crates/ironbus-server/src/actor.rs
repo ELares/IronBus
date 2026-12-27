@@ -2693,7 +2693,7 @@ where
         // fix). It runs once per drained batch (amortized with the fsync), never per message. It also
         // reconciles any fast-rejects performed off the actor into the engine's shed counters (#476).
         refresh_cap_gate(cap_gate, &mut engine);
-        engine.end_overdue_transactions();
+        engine.look_after_transactions();
         // The admission queue drained to empty: tell CoDel so the controlled-delay window closes and
         // a bursty-but-healthy queue never lingers in the dropping state (#68). A no-op when CoDel is
         // disabled (the default), so the steady-state loop is unchanged for a broker that has not
@@ -2871,7 +2871,7 @@ where
         carryover = pipeline.finish_pass(&mut engine, rx);
         pipeline.reconcile_writer_freeze(&mut engine, None);
         refresh_cap_gate(cap_gate, &mut engine);
-        engine.end_overdue_transactions();
+        engine.look_after_transactions();
         engine.codel_queue_empty();
         // The same #862 publish → idle RELEASE-store pairing as the legacy loop (do not reorder);
         // wedge visibility while idle-with-flight comes from the sync-inflight stamp (INV-8), not

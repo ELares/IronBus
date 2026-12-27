@@ -461,6 +461,33 @@ fn a_producer_that_tries_again_has_more_time() {
     }
 }
 
+/// What nobody needs any more of the transactions is deleted. If that fails, the broker counts it, and tries it again later.
+#[test]
+fn the_log_of_the_transactions_does_not_grow_for_good() {
+    let (mut e, control, clock) = open_faulty(config(10, 5));
+    let size = |e: &TestEngine<_>| e.txn.as_ref().unwrap().log().durable_record_bytes();
+    let large = vec![b'x'; 1 << 20];
+    e.look_after_transactions();
+    prepare(&mut e, b"open", "", 1).unwrap();
+    for id in 0..5_u8 {
+        e.txn_prepare(&[id], "", &append_at(&large), GROUP).unwrap();
+        e.txn_rollback(&[id]).unwrap();
+        e.look_after_transactions();
+    }
+    assert!(size(&e) > 5 << 20);
+    control.fail_remove_on(1);
+    for _ in 0..5 {
+        e.look_after_transactions();
+        assert!(size(&e) > 5 << 20);
+    }
+    assert_eq!(e.housekeeping_failures().transactions, 1);
+    clock.advance_monotonic_nanos(HOUSEKEEPING_PAUSE_NANOS);
+    e.look_after_transactions();
+    assert!(size(&e) < 1_000);
+    assert_eq!(e.housekeeping_failures().transactions, 1);
+    assert_eq!(e.txn_commit(b"open").unwrap(), Offset::ZERO);
+}
+
 #[test]
 fn transactions_can_stay_open_for_good() {
     let mut e = start(&Fs::new(), &config(10, 5));

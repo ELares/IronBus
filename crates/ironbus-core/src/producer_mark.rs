@@ -39,7 +39,7 @@ const TWO_CHECKSUMS: u8 = 2;
 const XXH3_LEN: usize = 8;
 
 /// How long the longer kind of mark is without the id.
-const FIXED_LEN: usize = XXH3_LEN + 4 + 8 + 8 + 4 + 1;
+pub const MAX_LEN_WITHOUT_ID: usize = XXH3_LEN + 4 + 8 + 8 + 4 + 1;
 
 /// Who has published a message, and as which of its messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +61,7 @@ impl<'a> ProducerMark<'a> {
             Some(_) => (TWO_CHECKSUMS, 0),
         };
         let id_len = u32::try_from(self.producer_id.len()).unwrap_or(u32::MAX);
-        let mut fixed = [kind; FIXED_LEN];
+        let mut fixed = [kind; MAX_LEN_WITHOUT_ID];
         fixed[..8].copy_from_slice(&checksums.xxh3.unwrap_or(0).to_le_bytes());
         fixed[8..12].copy_from_slice(&checksums.body_crc.to_le_bytes());
         fixed[12..20].copy_from_slice(&self.epoch.to_le_bytes());
