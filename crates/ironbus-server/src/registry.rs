@@ -1570,6 +1570,7 @@ pub(crate) mod tests {
         static COUNTING_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static ALLOC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static KEPT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static MOST_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// Records one allocation against THIS thread's counter, but only while this thread is armed.
@@ -1590,7 +1591,13 @@ pub(crate) mod tests {
     /// Records that `new` bytes take the place of `old` ones, but only while this thread is armed.
     fn note_bytes(old: usize, new: usize) {
         if is_armed() {
-            let _ = KEPT_BYTES.try_with(|c| c.set(c.get().wrapping_sub(old).wrapping_add(new)));
+            let _ = KEPT_BYTES.try_with(|c| {
+                c.set(c.get().wrapping_sub(old).wrapping_add(new));
+                // It is less than zero if older memory was freed.
+                if isize::try_from(c.get()).is_ok() {
+                    let _ = MOST_BYTES.try_with(|most| most.set(most.get().max(c.get())));
+                }
+            });
         }
     }
 
@@ -1640,6 +1647,13 @@ pub(crate) mod tests {
         let result = make();
         COUNTING_ARMED.with(|c| c.set(false));
         (result, KEPT_BYTES.with(std::cell::Cell::get))
+    }
+
+    /// The most bytes that `run` has allocated and not freed at any moment.
+    pub(crate) fn most_bytes(run: impl FnOnce()) -> usize {
+        MOST_BYTES.with(|c| c.set(0));
+        bytes_kept(run);
+        MOST_BYTES.with(std::cell::Cell::get)
     }
 
     #[test]

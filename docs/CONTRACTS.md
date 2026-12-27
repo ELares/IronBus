@@ -660,9 +660,10 @@ This limits what can be sent (`message.rs`):
   frame, but not into a `Deliver` frame, with an `Err`. An older version may have stored one. It is
   not delivered: a consumer group does not get it, and a streaming consumer that asks for messages
   from there on gets an `Err` that names it.
-- A `DeliverBatch` has at most `MAX_BATCH_LEN` = 16,842,728 bytes of records. If there is more to
-  send, a consumer group gets it in frames after the batch, and a streaming consumer with its next
-  fetch.
+- A `DeliverBatch` has at most `MAX_BATCH_LEN` = 16,842,728 bytes of records. The broker sends long
+  answers in parts, so that it does not need memory for a whole answer. So its batches have at most
+  1 MiB, unless there is only one message in them. An answer can have any number of batches, and
+  single messages before and after each of them. It ends with a `FlowEnd` or an `Err`.
 
 ### FrameType tags (frozen wire bytes)
 

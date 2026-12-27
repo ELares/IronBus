@@ -46,13 +46,6 @@ struct Broker<F: Filesystem> {
     e: DirectEngine<F, ManualClock>,
 }
 
-/// An answer as the client gets it.
-struct Answer {
-    frames: Vec<u8>,
-    /// So many batches came straight from the disk. That is only possible on Linux.
-    spliced: usize,
-}
-
 impl<F: Filesystem + Clone + 'static> Broker<F> {
     fn new(kind: &'static str, fs: F) -> Self {
         let mut config = test_config();
@@ -144,7 +137,7 @@ impl<F: Filesystem + Clone + 'static> Consumer<'_, F> {
     }
 
     /// Asks for a hundred messages. A streaming consumer gets those from this offset on.
-    fn ask(&mut self, start: u64) -> Answer {
+    fn ask(&mut self, start: u64) -> Pass {
         if self.way.is_streaming {
             self.send(&stream_fetch_frame(start, 100, 0))
         } else {
@@ -152,22 +145,15 @@ impl<F: Filesystem + Clone + 'static> Consumer<'_, F> {
         }
     }
 
-    fn send(&mut self, request: &[u8]) -> Answer {
-        let mut out = Vec::new();
-        self.session.process(self.e, request, &mut out).unwrap();
-        #[cfg(target_os = "linux")]
-        {
-            let splices = self.session.take_splices();
-            Answer {
-                frames: sendfile_zerocopy::reconstruct_wire(&out, &splices),
-                spliced: splices.len(),
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        Answer {
-            frames: out,
-            spliced: 0,
-        }
+    /// The answer can take several passes. This puts them together.
+    fn send(&mut self, request: &[u8]) -> Pass {
+        let passes = passes(&mut self.session, self.e, request).into_iter();
+        let add = |mut all: Pass, next: Pass| {
+            all.frames.extend(next.frames);
+            all.spliced += next.spliced;
+            all
+        };
+        passes.reduce(add).unwrap()
     }
 }
 
@@ -183,8 +169,7 @@ macro_rules! on_each_disk {
     };
 }
 
-/// There can be more to send than fits into one batch. The answer to a streaming consumer ends with a full batch, and a
-/// consumer of a group gets the rest right after it.
+/// There can be more to send than fits into one frame. Long messages come one by one.
 #[test]
 fn a_long_answer_is_complete() {
     for kind in ["default", "named"] {
@@ -207,15 +192,48 @@ where
             assert_eq!(offset, u64::from(number), "{kind}, {way:?}");
             assert!(payload == vec![number; MIB], "{kind}, {way:?}, {number}");
         }
-        // Only the default stream has batches for groups.
-        let expected: &[usize] = match (way.takes_batches, way.is_streaming) {
-            (true, true) => &[16, 2],
-            (true, false) if kind == "default" => &[16],
-            _ => &[],
-        };
+        // A consumer of a group gets no batch with only one message.
+        let is_batched = way.takes_batches && way.is_streaming;
+        let expected = if is_batched { vec![1; 18] } else { vec![] };
         assert_eq!(read.batches, expected, "{kind}, {way:?}");
         let spliced = if is_spliced { expected.len() } else { 0 };
         assert_eq!(read.spliced, spliced, "{kind}, {way:?}");
+    }
+}
+
+/// A batch is no longer than a part of an answer, so that the broker does not have to hold more than that.
+#[test]
+fn a_long_answer_has_several_batches() {
+    for kind in ["default", "named"] {
+        // A part has 1 MiB. 8 of the longer messages take exactly that in their log.
+        on_each_disk!(check_batches, (kind, 80_000, [13, 13, 4]));
+        on_each_disk!(check_batches, (kind, 131_020, [8, 8, 4]));
+    }
+}
+
+fn check_batches<F>(case: (&'static str, usize, [u8; 3]), fs: F, is_spliced: bool)
+where
+    F: Filesystem + Clone + 'static,
+{
+    let (kind, size, expected) = case;
+    let broker = Broker::new(kind, fs);
+    let count = expected.iter().sum();
+    for number in 0..count {
+        broker.store(&vec![number; size]);
+    }
+    for way in WAYS {
+        let read = broker.consumer(way).read(usize::from(count));
+        for (number, (offset, _, payload)) in (0..count).zip(read.messages) {
+            assert_eq!(offset, u64::from(number), "{case:?}, {way:?}");
+            assert!(payload == vec![number; size], "{case:?}, {way:?}, {number}");
+        }
+        // Only the default stream has batches for groups.
+        let is_batched = way.takes_batches && (way.is_streaming || kind == "default");
+        let batches = if is_batched { &expected[..] } else { &[] };
+        let batches: Vec<_> = batches.iter().map(|count| usize::from(*count)).collect();
+        assert_eq!(read.batches, batches, "{case:?}, {way:?}");
+        let spliced = if is_spliced { batches.len() } else { 0 };
+        assert_eq!(read.spliced, spliced, "{case:?}, {way:?}");
     }
 }
 
@@ -239,18 +257,16 @@ where
         let messages = read.messages.iter();
         let sizes: Vec<_> = messages.map(|message| message.2.len()).collect();
         assert_eq!(sizes, [size, 1], "{way:?}");
-        let is_batched = way.takes_batches && size == LARGEST_IN_A_BATCH;
-        // A streaming consumer gets the small message with its next request, and as a batch.
-        let mut expected = vec![1; usize::from(is_batched)];
-        if way.takes_batches && way.is_streaming {
-            expected.push(1);
-        }
+        // A consumer of a group gets no batch with only one message.
+        let is_batched = way.takes_batches && way.is_streaming;
+        let is_large_one_batched = is_batched && size == LARGEST_IN_A_BATCH;
+        let expected = vec![1; usize::from(is_batched) + usize::from(is_large_one_batched)];
         assert_eq!(read.batches, expected, "{way:?}, {size}");
         let spliced = if is_spliced { expected.len() } else { 0 };
         assert_eq!(read.spliced, spliced, "{way:?}, {size}");
         // The largest message fills its frame, and so does the largest one in a batch.
         let fills_a_frame = read.largest_frame == MAX_FRAME_LEN as usize;
-        let expected = is_batched || size == MAX_MESSAGE_LEN;
+        let expected = is_large_one_batched || size == MAX_MESSAGE_LEN;
         assert_eq!(fills_a_frame, expected, "{way:?}, {size}");
     }
 }

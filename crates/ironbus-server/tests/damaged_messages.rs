@@ -15,6 +15,7 @@ use ironbus_core::segment::SegmentHeader;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_server::engine::{
     AckResult, DamageGap, DiskFullPolicy, DurabilityLevel, Engine, EngineConfig, EngineError, Poll,
+    Window,
 };
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fault::FaultFs;
@@ -718,7 +719,7 @@ fn use_stream(engine: &mut Engine<InMemoryFs, ManualClock>) -> Vec<(&str, Option
         (
             "read",
             engine
-                .stream_fetch_in_stream(STREAM, GROUP, member, window, 1, None)
+                .stream_fetch_in_stream(STREAM, GROUP, member, Window::new(window, 1, None))
                 .err(),
         ),
         (
@@ -1107,8 +1108,9 @@ fn messages_that_compaction_removed_do_not_count_as_damaged() {
         let stream = if named { STREAM } else { "" };
         let fetch = |broker: &mut Broker<InMemoryFs>, start| {
             let (engine, member) = (&mut broker.engine, MemberId::new(9));
+            let window = Window::new(Offset::new(start), 1_000, None);
             engine
-                .stream_fetch_in_stream(stream, "reader", member, Offset::new(start), 1_000, None)
+                .stream_fetch_in_stream(stream, "reader", member, window)
                 .unwrap()
         };
         let compacted = || {
@@ -1264,18 +1266,19 @@ fn fetch(
     max_records: usize,
     max_bytes: Option<usize>,
 ) -> (Option<DamageGap>, usize, u64) {
-    let (member, from) = (MemberId::new(1), Offset::new(start));
+    let member = MemberId::new(1);
+    let window = Window::new(Offset::new(start), max_records, max_bytes);
     let mut messages = Vec::new();
     let (gap, tail, mut next) = match how {
         Fetch::Records => {
             let batch = engine
-                .stream_fetch_in_stream(stream, GROUP, member, from, max_records, max_bytes)
+                .stream_fetch_in_stream(stream, GROUP, member, window)
                 .unwrap();
             (batch.gap, batch.records, batch.next_offset.get())
         }
         Fetch::Raw => {
             let mut batch = engine
-                .stream_fetch_raw_in_stream(stream, GROUP, member, from, max_records, max_bytes)
+                .stream_fetch_raw_in_stream(stream, GROUP, member, window)
                 .unwrap();
             let mut next = batch.next_offset.get();
             let mut offset = batch.raw.first_offset.get();

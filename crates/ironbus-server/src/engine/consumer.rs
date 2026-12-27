@@ -93,6 +93,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         holds_up_others.then(|| Duration::from_nanos(self.lease_config.visibility_nanos))
     }
 
+    /// Until when an answer can go on that has its first messages now, on the clock of [`Engine::now_monotonic`].
+    ///
+    /// The consumer cannot confirm anything before it has the whole answer, which can take long on a slow connection. After
+    /// that, it needs time to work on the messages. So this is half of the time that it has for one.
+    #[must_use]
+    pub fn end_of_answer(&self) -> u64 {
+        let half = self.lease_config.visibility_nanos / 2;
+        self.log.now_monotonic().saturating_add(half)
+    }
+
     /// Gets the next message for the consumer `member` of `group`, or what it has to know instead.
     ///
     /// # Errors

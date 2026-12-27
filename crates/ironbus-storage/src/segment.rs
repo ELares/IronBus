@@ -905,6 +905,21 @@ impl OwnedRecord {
         }
     }
 
+    /// The same record with buffers of its own. One that comes from a log keeps everything in memory that was read together
+    /// with it. For a short message, that can be 8 KiB more.
+    #[must_use]
+    pub fn detached(self) -> OwnedRecord {
+        let own = |part: &Bytes| Bytes::copy_from_slice(part);
+        OwnedRecord {
+            key: own(&self.key),
+            headers: own(&self.headers),
+            payload: own(&self.payload),
+            subject: own(&self.subject),
+            stream_tag: own(&self.stream_tag),
+            ..self
+        }
+    }
+
     /// The total ENCODED on-disk frame length of this record in bytes: the fixed header, the stored
     /// body (key + headers + payload), the optional xxh3-64 field (present iff the stored body is at
     /// or above [`XXH3_PAYLOAD_THRESHOLD`]), and the fixed trailer. This is the SAME formula
@@ -1136,6 +1151,18 @@ pub(crate) fn window_end(
         behind(start).max(if is_too_long { before } else { most })
     });
     by_number.min(by_size)
+}
+
+/// How many bytes the record at `offset` has, if the anchors tell that: it has one of its own, and the next one is so far away
+/// that only one record fits in between. `end` is where the last record ends that a read may see.
+pub(crate) fn len_between(anchors: &[Position], offset: u64, end: u64) -> Option<u64> {
+    let at = anchors.binary_search_by_key(&offset, |anchor| anchor.0);
+    let (_, start) = *anchors.get(at.ok()?)?;
+    let next = anchors
+        .get(at.ok()? + 1)
+        .map_or(end, |anchor| anchor.1.min(end));
+    let len = next.saturating_sub(start);
+    (len >= 2 * SEGMENT_INDEX_STRIDE_BYTES).then_some(len)
 }
 
 /// Frames one PLAINTEXT record into `pending`, dispatching on the optional subject (#594) / stream-tag

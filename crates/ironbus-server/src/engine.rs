@@ -675,6 +675,7 @@ pub struct EngineConfig {
     /// The default is [`DEFAULT_MIN_SPLICE_BYTES`] (64 KiB — see its doc for the measured #1191
     /// basis); the `--no-zero-copy-sendfile` kill-switch remains the operator OFF-switch that forces
     /// the copy path regardless of run size.
+    /// A long answer is sent in parts of at most 1 MiB, so above that, only single long messages are spliced.
     pub min_splice_bytes: u64,
     /// How named streams are STORED — the storage-mode selector (#597, M2-I13). The SAFE default is
     /// [`StorageMode::PerStreamLogs`] (today's per-stream [`ironbus_storage::streamset::StreamSet`]
@@ -1399,15 +1400,8 @@ pub struct StreamBatch {
     /// reconnecting consumer that has not committed simply re-passes its last committed offset, not
     /// this value, and the uncommitted span redelivers.
     pub next_offset: Offset,
-}
-
-impl StreamBatch {
-    fn empty(at: Offset) -> StreamBatch {
-        StreamBatch {
-            next_offset: at,
-            ..StreamBatch::default()
-        }
-    }
+    /// What the consumer can still get with the same answer. `None` if the answer is complete.
+    pub rest: Option<Window>,
 }
 
 /// A Tier-S STREAMING fetch result served as RAW on-disk frame bytes (#541, M1-I5): the zero-copy twin
@@ -1437,20 +1431,8 @@ pub struct StreamRawBatch {
     pub next_offset: Offset,
     /// Damaged messages at `start_offset`, which nobody will ever receive. The records follow them.
     pub gap: Option<DamageGap>,
-}
-
-impl StreamRawBatch {
-    fn empty(at: Offset) -> StreamRawBatch {
-        StreamRawBatch {
-            raw: RawByteRun::empty(at),
-            next_offset: at,
-            ..StreamRawBatch::default()
-        }
-    }
-
-    fn records(&self) -> u64 {
-        self.raw.record_count.saturating_add(self.tail.len() as u64)
-    }
+    /// What the consumer can still get with the same answer. `None` if the answer is complete.
+    pub rest: Option<Window>,
 }
 
 /// A live, spliceable file descriptor source for the Linux `sendfile(2)` zero-copy Tier-S consume path
@@ -1521,6 +1503,8 @@ pub enum StreamFdBatch {
         next_offset: Offset,
         /// Damaged messages in front of the run, which nobody will ever receive.
         gap: Option<DamageGap>,
+        /// What the consumer can still get with the same answer. `None` if the answer is complete.
+        rest: Option<Window>,
     },
     /// The copy path: the zero-copy path was unavailable for this window; serve this materialized batch
     /// exactly as [`Engine::stream_fetch_raw_in_stream`] does (byte-identical wire).
@@ -2561,6 +2545,7 @@ pub const DEFAULT_CONSUMER_CREDIT_BYTES: u64 = 8 * 1024 * 1024;
 /// default keeps them on the (now fixed) splice path — the post-fix VM re-measure is the acceptance
 /// gate that validates exactly that routing. `0` splices every non-empty run (the pre-#1198
 /// behavior); the `--no-zero-copy-sendfile` kill-switch still forces the copy path everywhere.
+/// Since then, a long answer is sent in parts of at most 1 MiB, and so are those runs.
 pub const DEFAULT_MIN_SPLICE_BYTES: u64 = 64 * 1024;
 
 /// The default pipelined-sync-tier dirty-byte admission bound (#1040): the most UNSYNCED record
@@ -3388,40 +3373,229 @@ fn read_one(
     }
 }
 
-/// The messages a streaming fetch asks for.
-#[derive(Clone, Copy)]
-struct Window {
-    start: Offset,
+/// The messages that a streaming consumer gets with an answer, or still gets after the first parts of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub(crate) start: Offset,
+    /// At most this many messages and notices. Clients count both, and take no more than they asked for.
     max_records: usize,
+    /// At most this many bytes, as the messages are stored. The first message of an answer can have any size.
     max_bytes: Option<usize>,
+    /// At most this many bytes with one read. A message that has more comes alone.
+    pub(crate) part_bytes: usize,
+    /// Whether the answer has messages already. Then it only goes on with messages that can be read and that fit. Whatever
+    /// else comes next is for the next answer.
+    pub(crate) is_rest: bool,
 }
 
 impl Window {
-    /// The byte limit for the part of the answer that goes out as one batch. That must also fit into a frame.
-    fn max_batch_bytes(self) -> usize {
-        self.max_bytes.unwrap_or(usize::MAX).min(MAX_BATCH_LEN)
+    /// The messages from `start` on.
+    #[must_use]
+    pub fn new(start: Offset, max_records: usize, max_bytes: Option<usize>) -> Window {
+        Window {
+            start,
+            max_records,
+            max_bytes,
+            part_bytes: usize::MAX,
+            is_rest: false,
+        }
+    }
+
+    /// The same messages, in parts of at most this many bytes.
+    #[must_use]
+    pub fn in_parts_of(self, part_bytes: usize) -> Window {
+        Window { part_bytes, ..self }
+    }
+
+    /// The limits for the next read. It can return a longer message, if that is the first one.
+    pub(crate) fn limits(&self) -> (usize, usize) {
+        let max_bytes = self.max_bytes.unwrap_or(usize::MAX);
+        (self.max_records, max_bytes.min(self.part_bytes))
+    }
+
+    /// Whether so many bytes are not too many. Only the first message of an answer can have any size.
+    pub(crate) fn has_room_for(&self, bytes: usize) -> bool {
+        !self.is_rest || self.max_bytes.map_or(true, |max| bytes <= max)
+    }
+
+    /// What is left of it after `size`, if the next message has the offset `next`.
+    pub(crate) fn without(&self, size: Size, next: Offset) -> Window {
+        Window {
+            start: next,
+            max_records: self
+                .max_records
+                .saturating_sub(size.messages + size.notices),
+            max_bytes: self.max_bytes.map(|max| max.saturating_sub(size.bytes)),
+            is_rest: true,
+            ..*self
+        }
+    }
+
+    /// The same after everything that one read has returned, if there is room for more.
+    pub(crate) fn after(&self, size: Size, next: Offset) -> Option<Window> {
+        let rest = self.without(size, next);
+        let is_full = rest.max_records == 0 || rest.max_bytes == Some(0);
+        (size.messages > 0 && !is_full).then_some(rest)
+    }
+
+    /// Whether all of it fits into one part.
+    fn is_one_part(&self) -> bool {
+        self.max_bytes.is_some_and(|max| max <= self.part_bytes)
     }
 }
 
-/// Reads a window with `read`. Damaged messages at its start are stepped over and returned with the batch
-/// behind them, or with `empty` if there is none. Damage further on ends the batch, so the next fetch starts
-/// with it.
-fn read_past_damage<T>(
+/// How much of a window is used.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Size {
+    pub(crate) messages: usize,
+    pub(crate) notices: usize,
+    /// So many bytes the messages have together, as they are stored.
+    pub(crate) bytes: usize,
+}
+
+impl Size {
+    /// The size of a raw run.
+    pub(crate) fn of_run(run: &RawByteRun) -> Size {
+        Size {
+            messages: usize::try_from(run.record_count).unwrap_or(usize::MAX),
+            notices: 0,
+            bytes: run.bytes.len(),
+        }
+    }
+}
+
+/// What one read returns for a streaming consumer, in one of the forms that it can have.
+trait Batch: Sized {
+    fn empty(at: Offset) -> Self;
+    fn size(&self) -> Size;
+    fn next_offset(&self) -> Offset;
+    fn set(&mut self, gap: Option<DamageGap>, rest: Option<Window>);
+}
+
+impl Batch for StreamBatch {
+    fn empty(at: Offset) -> StreamBatch {
+        StreamBatch {
+            next_offset: at,
+            ..StreamBatch::default()
+        }
+    }
+
+    fn size(&self) -> Size {
+        size_of_records(&self.records)
+    }
+
+    fn next_offset(&self) -> Offset {
+        self.next_offset
+    }
+
+    fn set(&mut self, gap: Option<DamageGap>, rest: Option<Window>) {
+        (self.gap, self.rest) = (gap, rest);
+    }
+}
+
+impl Batch for StreamRawBatch {
+    fn empty(at: Offset) -> StreamRawBatch {
+        StreamRawBatch {
+            raw: RawByteRun::empty(at),
+            next_offset: at,
+            ..StreamRawBatch::default()
+        }
+    }
+
+    fn size(&self) -> Size {
+        size_of_run(self.raw.record_count, self.raw.bytes.len(), &self.tail)
+    }
+
+    fn next_offset(&self) -> Offset {
+        self.next_offset
+    }
+
+    fn set(&mut self, gap: Option<DamageGap>, rest: Option<Window>) {
+        (self.gap, self.rest) = (gap, rest);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Batch for StreamFdBatch {
+    fn empty(at: Offset) -> StreamFdBatch {
+        StreamFdBatch::Copy(StreamRawBatch::empty(at))
+    }
+
+    fn size(&self) -> Size {
+        match self {
+            StreamFdBatch::Fd {
+                record_count,
+                len,
+                tail,
+                ..
+            } => size_of_run(*record_count, *len, tail),
+            StreamFdBatch::Copy(batch) => batch.size(),
+        }
+    }
+
+    fn next_offset(&self) -> Offset {
+        match self {
+            StreamFdBatch::Fd { next_offset, .. } => *next_offset,
+            StreamFdBatch::Copy(batch) => batch.next_offset,
+        }
+    }
+
+    fn set(&mut self, new_gap: Option<DamageGap>, new_rest: Option<Window>) {
+        match self {
+            StreamFdBatch::Fd { gap, rest, .. } => (*gap, *rest) = (new_gap, new_rest),
+            StreamFdBatch::Copy(batch) => batch.set(new_gap, new_rest),
+        }
+    }
+}
+
+fn size_of_records(records: &[OwnedRecord]) -> Size {
+    Size {
+        messages: records.len(),
+        notices: 0,
+        bytes: records.iter().map(OwnedRecord::encoded_len).sum(),
+    }
+}
+
+/// The size of a raw run with the messages that follow it.
+fn size_of_run(messages: u64, bytes: usize, tail: &[OwnedRecord]) -> Size {
+    let tail = size_of_records(tail);
+    let messages = usize::try_from(messages).unwrap_or(usize::MAX);
+    Size {
+        messages: messages.saturating_add(tail.messages),
+        bytes: bytes.saturating_add(tail.bytes),
+        ..tail
+    }
+}
+
+/// Reads the next part of a window with `read`. Damaged messages at the start of an answer are stepped over and returned
+/// with the messages behind them. Damage further on is an error like any other. It ends the answer, so the next fetch
+/// starts with it.
+fn read_part<F: Filesystem, C: Clock, B: Batch>(
+    log: &Log<F, C>,
     window: Window,
-    read: impl Fn(Window) -> Result<T, StorageError>,
-    empty: impl Fn(Offset) -> T,
-) -> Result<(Option<DamagedRange>, T), StorageError> {
-    match read(window) {
+    read: impl Fn(&Log<F, C>, Window) -> Result<B, StorageError>,
+) -> Result<(Option<DamagedRange>, B), StorageError> {
+    if window.is_rest {
+        let nothing = B::empty(window.start);
+        // A long message is not read for nothing.
+        let left = window.max_bytes.unwrap_or(usize::MAX);
+        if log.is_longer_than(window.start, left) {
+            return Ok((None, nothing));
+        }
+        let batch = read(log, window)?;
+        let fits = window.has_room_for(batch.size().bytes);
+        return Ok((None, if fits { batch } else { nothing }));
+    }
+    match read(log, window) {
         Ok(batch) => Ok((None, batch)),
         Err(StorageError::Damaged(range)) => {
-            let rest = Window {
+            let behind = Window {
                 start: Offset::new(range.to),
-                // Clients count the notice like a message, and take no more than they asked for.
                 max_records: window.max_records.saturating_sub(1),
                 ..window
             };
             // If the messages behind cannot be read either, the next fetch will find out why.
-            let batch = read(rest).unwrap_or_else(|_| empty(rest.start));
+            let batch = read(log, behind).unwrap_or_else(|_| B::empty(behind.start));
             Ok((Some(range), batch))
         }
         Err(e) => Err(e),
@@ -3439,11 +3613,12 @@ fn read_batch<F: Filesystem, C: Clock>(
     log: &Log<F, C>,
     window: Window,
 ) -> Result<StreamBatch, StorageError> {
-    let records = log.read_range(window.start, window.max_records, window.max_bytes)?;
+    let (max_records, max_bytes) = window.limits();
+    let records = log.read_range(window.start, max_records, Some(max_bytes))?;
     Ok(StreamBatch {
-        gap: None,
         next_offset: end_of(&records, window.start),
         records,
+        ..StreamBatch::default()
     })
 }
 
@@ -3451,14 +3626,16 @@ fn read_raw_batch<F: Filesystem, C: Clock>(
     log: &Log<F, C>,
     window: Window,
 ) -> Result<StreamRawBatch, StorageError> {
-    let max_bytes = Some(window.max_batch_bytes());
-    let (raw, rest) = log.read_range_raw(window.start, window.max_records, max_bytes)?;
+    let (max_records, max_bytes) = window.limits();
+    // The run goes out as one batch, so it also has to fit into a frame.
+    let max_bytes = Some(max_bytes.min(MAX_BATCH_LEN));
+    let (raw, rest) = log.read_range_raw(window.start, max_records, max_bytes)?;
     let tail = read_tail(log, window, (raw.record_count, raw.bytes.len()), rest)?;
     Ok(StreamRawBatch {
-        gap: None,
         next_offset: end_of(&tail, raw.next_offset),
         raw,
         tail,
+        ..StreamRawBatch::default()
     })
 }
 
@@ -3471,14 +3648,16 @@ fn read_fd_batch<F: Filesystem, C: Clock>(
 where
     F::File: 'static,
 {
-    let max_bytes = Some(window.max_batch_bytes());
-    let (run, rest) = log.read_range_fd_range(window.start, window.max_records, max_bytes)?;
+    let (max_records, max_bytes) = window.limits();
+    let max_bytes = Some(max_bytes.min(MAX_BATCH_LEN));
+    let (run, rest) = log.read_range_fd_range(window.start, max_records, max_bytes)?;
     let Some(run) = run.filter(|run| can_be_spliced(run.len(), min_splice_bytes)) else {
         return read_raw_batch(log, window).map(StreamFdBatch::Copy);
     };
     let tail = read_tail(log, window, (run.record_count(), run.len()), rest)?;
     Ok(StreamFdBatch::Fd {
         gap: None,
+        rest: None,
         file_offset: run.file_offset(),
         len: run.len(),
         first_offset: run.first_offset(),
@@ -3489,26 +3668,30 @@ where
     })
 }
 
-/// Reads what is left of a window after its raw run, from `rest` on. `served` is how many records and bytes the run has.
+/// Reads what is left of a part after its raw run, from `rest` on. `served` is how many records and bytes the run has.
 fn read_tail<F: Filesystem, C: Clock>(
     log: &Log<F, C>,
     window: Window,
     served: (u64, usize),
     rest: Option<Offset>,
 ) -> Result<Vec<OwnedRecord>, StorageError> {
+    let (max_records, max_bytes) = window.limits();
     let (records, bytes) = served;
     let served = usize::try_from(records).unwrap_or(usize::MAX);
-    let left = window.max_bytes.map(|max| max.saturating_sub(bytes));
-    let is_full = served >= window.max_records || (served > 0 && left == Some(0));
+    let left = max_bytes.saturating_sub(bytes);
+    let is_full = served >= max_records || (served > 0 && left == 0);
     let Some(rest) = rest.filter(|_| !is_full) else {
         return Ok(Vec::new());
     };
-    let tail = match log.read_range(rest, window.max_records - served, left) {
+    // A read returns at least one record, even if it is larger than the limit. But here the part has some already.
+    if served > 0 && log.is_longer_than(rest, left) {
+        return Ok(Vec::new());
+    }
+    let tail = match log.read_range(rest, max_records - served, Some(left)) {
         Err(StorageError::Damaged(_)) if served > 0 => return Ok(Vec::new()),
         read => read?,
     };
-    // A read returns at least one record, even if it is larger than the limit. But here the window has some already.
-    let is_too_large = |record: &OwnedRecord| left.is_some_and(|left| record.encoded_len() > left);
+    let is_too_large = |record: &OwnedRecord| record.encoded_len() > left;
     if served > 0 && tail.first().is_some_and(is_too_large) {
         return Ok(Vec::new());
     }
@@ -11293,10 +11476,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// generation the calling session was granted when it staged the record at `first + i`, and the
     /// offset is resealed ONLY while its current lease generation is still exactly that value (see
     /// [`LeaseTable::reseal_from_to`]). If a COMPETING consumer reclaimed the offset between staging
-    /// and this flush (drawing a strictly-greater generation — reachable only under a pathological
-    /// near-zero visibility window), the reseal SKIPS it: the competitor's fence survives, its ack
-    /// still lands, and the staging session's stale shared-generation ack is the one fenced — the
-    /// correct at-least-once outcome instead of a clobbered fence and a spurious extra redelivery.
+    /// and this flush (drawing a strictly-greater generation, which takes a near-zero visibility window
+    /// or a client that is very slow with the parts of its answer that came before), the reseal SKIPS it:
+    /// the competitor's fence survives, its ack still lands, and the staging session's stale
+    /// shared-generation ack is the one fenced. That is the correct at-least-once outcome instead of a
+    /// clobbered fence and a spurious extra redelivery.
     ///
     /// SOUND because fencing is per-offset: see [`LeaseTable::reseal_from_to`]. `next_generation`
     /// already sits above the resealed value, so a later redelivery of any offset in the run fences the
@@ -11409,6 +11593,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                     tail: Vec::new(),
                     next_offset,
                     gap: None,
+                    rest: None,
                 });
             }
         }
@@ -12136,20 +12321,33 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         log.map(Some).ok_or_else(unknown)
     }
 
-    /// Accounts for a streaming fetch that returns `records` messages and stepped over the `damaged` ones.
-    fn end_stream_fetch(
+    /// Reads the next part of an answer to a streaming consumer with `read`, and accounts for it.
+    fn fetch_part<B: Batch>(
         &mut self,
         stream: &str,
         group: &str,
         window: Window,
-        damaged: Option<DamagedRange>,
-        records: u64,
-    ) -> Option<DamageGap> {
-        self.counters.delivered = self.counters.delivered.saturating_add(records);
-        let range = damaged?;
-        // What lies between the start of the window and the damage was removed by compaction.
-        let from = Offset::new(window.start.get().max(range.from));
-        Some(self.damage_gap(stream, group, from, Offset::new(range.to), &range))
+        read: impl Fn(&Log<F, C>, Window) -> Result<B, StorageError>,
+    ) -> Result<B, EngineError> {
+        let Some(log) = self.begin_stream_fetch(stream, group)? else {
+            return Ok(B::empty(window.start));
+        };
+        let (damaged, mut batch) = read_part(log, window, read)?;
+        let end = log.flushed_offset();
+        let mut size = batch.size();
+        let messages = u64::try_from(size.messages).unwrap_or(u64::MAX);
+        self.counters.delivered = self.counters.delivered.saturating_add(messages);
+        let gap = damaged.map(|range| {
+            // What lies between the start of the window and the damage was removed by compaction.
+            let from = Offset::new(window.start.get().max(range.from));
+            self.damage_gap(stream, group, from, Offset::new(range.to), &range)
+        });
+        size.notices = usize::from(gap.is_some());
+        let rest = window.after(size, batch.next_offset());
+        // A read returns everything that fits into a part.
+        let rest = rest.filter(|rest| rest.start < end && !window.is_one_part());
+        batch.set(gap, rest);
+        Ok(batch)
     }
 
     /// Serves a Tier-S STREAMING fetch (#544, M1-I7): a CONTIGUOUS batch of records starting at the
@@ -12189,7 +12387,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         max_records: usize,
         max_bytes: Option<usize>,
     ) -> Result<StreamBatch, EngineError> {
-        self.stream_fetch_in_stream("", group, member, start_offset, max_records, max_bytes)
+        let window = Window::new(start_offset, max_records, max_bytes);
+        self.stream_fetch_in_stream("", group, member, window)
     }
 
     /// Serves a Tier-S streaming fetch in the default work-group (#544): delegates to
@@ -12208,9 +12407,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// The NAMED-stream twin of [`Engine::stream_fetch_in`] (#681 follow-up, Tier-S for named streams):
-    /// serves a CONTIGUOUS batch of records from the named `stream`'s OWN log starting at the
-    /// consumer-managed `start_offset`, bounded by `max_records` / `max_bytes` and that stream's flushed
-    /// frontier — with NO lease grant, NO generation fence, and NO per-record cursor write, exactly the
+    /// serves a CONTIGUOUS batch of records from the named `stream`'s OWN log: the first part of `window`, as
+    /// far as that stream is flushed. [`StreamBatch::rest`] is what the consumer can get after it with the same
+    /// answer. There is NO lease grant, NO generation fence, and NO per-record cursor write, exactly the
     /// lease-free contract the default stream's `stream_fetch_in` provides. It REUSES the SAME shared read
     /// primitive ([`Log::read_range`]) on the per-stream log, so a named streaming fetch and a default one
     /// differ only in WHICH log they read; the bookkeeping is byte-for-byte identical. `group` must be a
@@ -12234,23 +12433,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         stream: &str,
         group: &str,
         _member: MemberId,
-        start_offset: Offset,
-        max_records: usize,
-        max_bytes: Option<usize>,
+        window: Window,
     ) -> Result<StreamBatch, EngineError> {
-        let window = Window {
-            start: start_offset,
-            max_records,
-            max_bytes,
-        };
-        let Some(log) = self.begin_stream_fetch(stream, group)? else {
-            return Ok(StreamBatch::empty(start_offset));
-        };
-        let (damaged, mut batch) =
-            read_past_damage(window, |w| read_batch(log, w), StreamBatch::empty)?;
-        let records = batch.records.len() as u64;
-        batch.gap = self.end_stream_fetch(stream, group, window, damaged, records);
-        Ok(batch)
+        self.fetch_part(stream, group, window, read_batch)
     }
 
     /// Resolves the SEEK-BY-TIME bounds of a Tier-S streaming fetch in the DEFAULT work-group to log
@@ -12351,7 +12536,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         max_records: usize,
         max_bytes: Option<usize>,
     ) -> Result<StreamRawBatch, EngineError> {
-        self.stream_fetch_raw_in_stream("", group, member, start_offset, max_records, max_bytes)
+        let window = Window::new(start_offset, max_records, max_bytes);
+        self.stream_fetch_raw_in_stream("", group, member, window)
     }
 
     /// Serves a Tier-S streaming RAW fetch in the default work-group (#541): delegates to
@@ -12387,23 +12573,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         stream: &str,
         group: &str,
         _member: MemberId,
-        start_offset: Offset,
-        max_records: usize,
-        max_bytes: Option<usize>,
+        window: Window,
     ) -> Result<StreamRawBatch, EngineError> {
-        let window = Window {
-            start: start_offset,
-            max_records,
-            max_bytes,
-        };
-        let Some(log) = self.begin_stream_fetch(stream, group)? else {
-            return Ok(StreamRawBatch::empty(start_offset));
-        };
-        let (damaged, mut batch) =
-            read_past_damage(window, |w| read_raw_batch(log, w), StreamRawBatch::empty)?;
-        let records = batch.records();
-        batch.gap = self.end_stream_fetch(stream, group, window, damaged, records);
-        Ok(batch)
+        self.fetch_part(stream, group, window, read_raw_batch)
     }
 
     /// The Linux `sendfile(2)` zero-copy sibling of [`Engine::stream_fetch_raw_in`] (#1034 / #658):
@@ -12439,7 +12611,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     where
         <F as Filesystem>::File: 'static,
     {
-        self.stream_fetch_fd_in_stream("", group, member, start_offset, max_records, max_bytes)
+        let window = Window::new(start_offset, max_records, max_bytes);
+        self.stream_fetch_fd_in_stream("", group, member, window)
     }
 
     /// The NAMED-stream twin of [`Engine::stream_fetch_fd_in`] (#1034 / #658): the `sendfile(2)` zero-copy
@@ -12459,36 +12632,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         stream: &str,
         group: &str,
         _member: MemberId,
-        start_offset: Offset,
-        max_records: usize,
-        max_bytes: Option<usize>,
+        window: Window,
     ) -> Result<StreamFdBatch, EngineError>
     where
         <F as Filesystem>::File: 'static,
     {
-        let window = Window {
-            start: start_offset,
-            max_records,
-            max_bytes,
-        };
-        let empty = |at| StreamFdBatch::Copy(StreamRawBatch::empty(at));
         let min_splice_bytes = self.min_splice_bytes;
-        let Some(log) = self.begin_stream_fetch(stream, group)? else {
-            return Ok(empty(start_offset));
-        };
-        let read = |w| read_fd_batch(log, w, min_splice_bytes);
-        let (damaged, mut batch) = read_past_damage(window, read, empty)?;
-        let (records, gap) = match &mut batch {
-            StreamFdBatch::Fd {
-                record_count,
-                tail,
-                gap,
-                ..
-            } => (record_count.saturating_add(tail.len() as u64), gap),
-            StreamFdBatch::Copy(batch) => (batch.records(), &mut batch.gap),
-        };
-        *gap = self.end_stream_fetch(stream, group, window, damaged, records);
-        Ok(batch)
+        let read = |log: &_, window| read_fd_batch(log, window, min_splice_bytes);
+        self.fetch_part(stream, group, window, read)
     }
 
     /// Commits a Tier-S STREAMING group's cursor up to the EXCLUSIVE offset `up_to` (#544, M1-I7): the
@@ -13161,19 +13312,16 @@ mod tests {
             end_byte: 128,
             reason: ironbus_storage::loss::ReasonCode::CorruptRecordBody,
         };
-        let window = Window {
-            start: Offset::new(4),
-            max_records: 10,
-            max_bytes: None,
-        };
-        let read = |asked: Window| {
+        let window = Window::new(Offset::new(4), 10, None);
+        let read = |_: &_, asked: Window| {
             if asked.start == window.start {
                 return Err(StorageError::Damaged(damaged));
             }
             assert_eq!(asked.start, Offset::new(6));
             Err(StorageError::Io(std::io::Error::other("injected")))
         };
-        let (found, batch) = read_past_damage(window, read, StreamBatch::empty).unwrap();
+        let e = open(config(1, 5));
+        let (found, batch): (_, StreamBatch) = read_part(&e.log, window, read).unwrap();
         assert_eq!(found, Some(damaged));
         assert!(batch.records.is_empty());
         // The next fetch starts behind the damage and returns the error.
@@ -13339,15 +13487,16 @@ mod tests {
         produce(&mut e, b"default-only");
 
         // Before the group is marked streaming, a streaming fetch is rejected wrong-mode.
+        let window = Window::new(Offset::ZERO, 100, None);
         assert!(matches!(
-            e.stream_fetch_in_stream("orders", "g", MemberId::default(), Offset::ZERO, 100, None),
+            e.stream_fetch_in_stream("orders", "g", MemberId::default(), window),
             Err(EngineError::CumulativeAckOnWorkGroup)
         ));
         e.set_streaming_in_stream("orders", "g", true).unwrap();
         assert!(e.is_streaming_in_stream("orders", "g"));
 
         let batch = e
-            .stream_fetch_in_stream("orders", "g", MemberId::default(), Offset::ZERO, 100, None)
+            .stream_fetch_in_stream("orders", "g", MemberId::default(), window)
             .unwrap();
         assert_eq!(
             batch
@@ -13367,13 +13516,13 @@ mod tests {
         assert_eq!(e.committed_offset_in_stream("orders", "g").get(), 0);
         // An unknown stream is a typed reject, never a silent empty read.
         assert!(matches!(
-            e.stream_fetch_in_stream("missing", "g", MemberId::default(), Offset::ZERO, 100, None),
+            e.stream_fetch_in_stream("missing", "g", MemberId::default(), window),
             Err(EngineError::UnknownStream { .. })
         ));
         // The DEFAULT stream ("") routes to `stream_fetch_in` byte-for-byte.
         e.set_streaming_in("dg", true).unwrap();
         let def = e
-            .stream_fetch_in_stream("", "dg", MemberId::default(), Offset::ZERO, 100, None)
+            .stream_fetch_in_stream("", "dg", MemberId::default(), window)
             .unwrap();
         assert_eq!(
             def.records.len(),
@@ -13391,25 +13540,12 @@ mod tests {
             produce_named(&mut e, "orders", &[i]);
         }
         e.set_streaming_in_stream("orders", "g", true).unwrap();
+        let window = Window::new(Offset::new(2), 100, None);
         let per = e
-            .stream_fetch_in_stream(
-                "orders",
-                "g",
-                MemberId::default(),
-                Offset::new(2),
-                100,
-                None,
-            )
+            .stream_fetch_in_stream("orders", "g", MemberId::default(), window)
             .unwrap();
         let raw = e
-            .stream_fetch_raw_in_stream(
-                "orders",
-                "g",
-                MemberId::default(),
-                Offset::new(2),
-                100,
-                None,
-            )
+            .stream_fetch_raw_in_stream("orders", "g", MemberId::default(), window)
             .unwrap();
         let raw_total = raw.raw.record_count + raw.tail.len() as u64;
         assert_eq!(
@@ -27896,8 +28032,8 @@ mod tests {
             e.set_streaming_in_stream("a", "g", true).unwrap();
         });
         for _ in 0..2 {
-            let start = Offset::ZERO;
-            let batch = e.stream_fetch_in_stream("a", "g", members[0], start, 10, None);
+            let window = Window::new(Offset::ZERO, 10, None);
+            let batch = e.stream_fetch_in_stream("a", "g", members[0], window);
             assert_eq!(batch.unwrap().records.len(), 2);
             close_a(&mut e);
         }

@@ -8,6 +8,7 @@ use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
+use ironbus_storage::limited::LimitedFs;
 use ironbus_storage::log::{Append, Log, LogConfig};
 use ironbus_storage::segment::{OwnedRecord, StorageError};
 use ironbus_storage::shared_wal::SharedWal;
@@ -321,6 +322,91 @@ fn no_long_message_is_read_for_nothing() {
     }
 }
 
+/// The log can tell that a message is long without a look at it. It is certain about that from 8 KiB on.
+#[test]
+fn the_log_knows_which_messages_are_long() {
+    for seed in 0..10 {
+        let rng = &mut SplitMix64::new(seed);
+        let mut lengths = [(); 3].map(|()| random_lengths(rng, 60));
+        // The last message of a segment can be a long one, too.
+        lengths
+            .iter_mut()
+            .step_by(2)
+            .for_each(|segment| segment.push(9_000));
+        let mut rig = Rig::new(InMemoryFs::new(), &lengths);
+        for is_restarted in [false, true] {
+            if is_restarted {
+                rig = rig.restarted();
+            }
+            for range in rig.segments.clone() {
+                rig.read(Way::Records, range.start, 1, None);
+            }
+            let before = rig.disk.read_bytes();
+            for (number, &size) in rig.sizes.iter().enumerate() {
+                for len in [0, 4_096, 8_191, 8_192, size - 1, size, usize::MAX] {
+                    let is_longer = rig.log.is_longer_than(Offset::new(number as u64), len);
+                    let is_known = size >= 2 * STRIDE;
+                    let case = format!("{seed}, {is_restarted}, {number}: {size}, {len}");
+                    assert_eq!(is_longer, is_known && size > len, "{case}");
+                }
+            }
+            let end = rig.sizes.len() as u64;
+            for number in [end, end + 1, u64::MAX] {
+                assert!(!rig.log.is_longer_than(Offset::new(number), 0));
+            }
+            assert_eq!(rig.disk.read_bytes(), before);
+        }
+        // It says nothing about a message that is not there yet.
+        let new = Offset::new(rig.sizes.len() as u64);
+        rig.log.append(&message(&vec![1; 20_000])).unwrap();
+        assert!(!rig.log.is_longer_than(new, 0), "{seed}");
+        rig.log.sync().unwrap();
+        rig.log.read_from(new, 1).unwrap();
+        assert!(rig.log.is_longer_than(new, 20_000), "{seed}");
+    }
+}
+
+#[test]
+fn a_new_log_on_a_full_disk_knows_no_message() {
+    let (log, _) = open(LimitedFs::new(InMemoryFs::new(), 0).0);
+    assert_eq!(log.segment_count(), 0);
+    for offset in [0, 1, u64::MAX] {
+        assert!(!log.is_longer_than(Offset::new(offset), 0));
+    }
+}
+
+/// A message keeps in memory what was read together with it, unless it is detached from that.
+#[test]
+fn a_detached_message_has_buffers_of_its_own() {
+    let (mut log, _) = open(InMemoryFs::new());
+    let message = Append {
+        key: b"key",
+        headers: b"headers",
+        ..message(b"payload")
+    };
+    log.append_with_subject(&message, b"orders.eu").unwrap();
+    log.append_with_stream_tag(&message, b"orders").unwrap();
+    log.sync().unwrap();
+    for read in log.read_range(Offset::ZERO, 10, None).unwrap() {
+        let detached = read.clone().detached();
+        assert_eq!(detached, read);
+        let [parts, own] = [read, detached].map(|message| {
+            [
+                message.key,
+                message.headers,
+                message.payload,
+                message.subject,
+                message.stream_tag,
+            ]
+        });
+        let is_copied = |number: usize| parts[number].as_ptr() != own[number].as_ptr();
+        let there: Vec<_> = (0..5).filter(|&number| !parts[number].is_empty()).collect();
+        // It has either a subject or a stream tag.
+        assert_eq!(there.len(), 4);
+        assert!(there.into_iter().all(is_copied));
+    }
+}
+
 /// Once a damaged message is known, a read ends before it and takes nothing of it from the disk. The index still knows where
 /// the other long messages start.
 #[test]
@@ -339,6 +425,10 @@ fn a_damaged_message_is_not_read_again() {
     file.write_all_at(&[0], at as u64).unwrap();
     let read = rig.log.read_range(Offset::new(damaged as u64), 1, None);
     assert!(matches!(read, Err(StorageError::Damaged(_))), "{read:?}");
+    for (number, &size) in rig.sizes.iter().enumerate() {
+        let is_long = rig.log.is_longer_than(Offset::new(number as u64), 10_000);
+        assert_eq!(is_long, number != damaged && size > 10_000, "{number}");
+    }
     for start in (0..lengths.len()).filter(|start| *start != damaged) {
         let end = if start < damaged {
             damaged
@@ -386,6 +476,11 @@ fn a_read_of_a_compacted_segment_takes_nothing_else() {
     assert!(outcome.compacted_segment_id.is_some());
     let all = log.read_range(Offset::ZERO, 1_000, None).unwrap();
     assert!(all.len() > 20 && all.len() < 100, "{}", all.len());
+    for message in &all {
+        let size = message.encoded_len();
+        let is_longer = [size - 1, size].map(|len| log.is_longer_than(message.offset, len));
+        assert_eq!(is_longer, [true, false], "{:?}", message.offset);
+    }
     for (first, message) in all.iter().enumerate() {
         let mut limits = vec![None, Some(0), Some(200), Some(5_000), Some(50_000)];
         // As much as a few messages take, and one byte less.

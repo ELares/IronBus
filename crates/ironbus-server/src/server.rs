@@ -1038,7 +1038,8 @@ where
                     if progress.committed_progress {
                         save_group_of(session, engine, true);
                     }
-                    // Otherwise, the answers were long, and there can be more requests in the buffer.
+                    // Otherwise, the answers were long. The last one can go on, and there can be more requests in the
+                    // buffer.
                     if needed > 0 {
                         break;
                     }
@@ -2554,8 +2555,8 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         drop(recover_engine(engine, actor));
     }
 
-    /// A client can send many requests at once. The answers are too long to be sent together, but it gets all of them, without
-    /// having to send anything else.
+    /// A client can send many requests at once, or one for many messages. The answers are too long to be sent together, but it
+    /// gets all of them, without having to send anything else.
     #[test]
     fn many_long_answers_arrive() {
         let (engine, actor) = spawn_inmem();
@@ -2573,18 +2574,25 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
             }
         });
         stored.unwrap();
-        let (mut client, server) = serve_silent(&engine, Session::new(), &connect_frame(), true);
-        let requests = frame(FrameType::Flow, &1u32.to_le_bytes()).repeat(10);
-        client.stream.write_all(&requests).unwrap();
-        for number in 0..10 {
-            let (ty, body) = client.answer();
-            assert_eq!(ty, FrameType::Deliver);
-            assert!(decode_deliver(&body).unwrap().payload == payload(number));
-            assert_eq!(client.answer().0, FrameType::FlowEnd);
+        for (group, messages) in [(b"a", 1), (b"b", 10)] {
+            let (mut client, server) =
+                serve_silent(&engine, Session::new(), &connect_frame(), true);
+            assert_eq!(client.ask(FrameType::Sub, group).0, FrameType::Ok);
+            let request = frame(FrameType::Flow, &u32::from(messages).to_le_bytes());
+            let requests = request.repeat(usize::from(10 / messages));
+            client.stream.write_all(&requests).unwrap();
+            for number in 0..10 {
+                let (ty, body) = client.answer();
+                assert_eq!(ty, FrameType::Deliver);
+                assert!(decode_deliver(&body).unwrap().payload == payload(number));
+                if (number + 1) % messages == 0 {
+                    assert_eq!(client.answer().0, FrameType::FlowEnd);
+                }
+            }
+            client.can_be_silent();
+            drop(client);
+            server.join().unwrap().unwrap();
         }
-        client.can_be_silent();
-        drop(client);
-        server.join().unwrap().unwrap();
         drop(recover_engine(engine, actor));
     }
 

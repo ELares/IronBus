@@ -45,7 +45,7 @@ impl Consumer {
     }
 }
 
-/// With the profile `throughput`, a consumer can get more in one answer than fits into a frame.
+/// With the profile `throughput`, a consumer gets more in one answer than fits into a frame.
 #[test]
 fn a_long_answer_arrives() {
     let data = tempfile::tempdir().unwrap();
@@ -59,13 +59,7 @@ fn a_long_answer_arrives() {
         producer.produce(&message(payload)).unwrap();
     }
     for is_streaming in [false, true] {
-        let mut consumer = Consumer::new(&broker, is_streaming);
-        let mut got = consumer.fetch(0);
-        if is_streaming {
-            // Its answer ends with a full frame, and the rest comes with the next one.
-            assert_eq!(got.len(), 58);
-            got.extend(consumer.fetch(58));
-        }
+        let got = Consumer::new(&broker, is_streaming).fetch(0);
         assert_eq!(got.len(), payloads.len(), "streaming: {is_streaming}");
         assert!(got == payloads, "streaming: {is_streaming}");
     }
