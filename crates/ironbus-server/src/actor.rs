@@ -185,6 +185,16 @@ fn l0_buf_return(pool: &L0BufPool, mut buf: Vec<OwnedAppend>) {
         .push(buf);
 }
 
+/// Drops everything in a pool, but only after its lock is free again, because the actor needs it, too.
+fn drop_spares<T>(pool: &Mutex<Vec<T>>) {
+    let spares = std::mem::take(
+        &mut *pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    drop(spares);
+}
+
 /// A produce request's payload, OWNED so it can cross the channel to the actor (the wire [`Append`]
 /// borrows the connection's input buffer, which the actor cannot hold). The actor borrows it back as
 /// an [`Append`] to append it. Fields mirror [`Append`], plus the opt-in dedup identity (#33).
@@ -1101,6 +1111,13 @@ impl<F: Filesystem + 'static, C: Clock + 'static> EngineHandle<F, C> {
     /// aliasing.
     pub fn take_l0_buf(&self) -> Vec<OwnedAppend> {
         l0_buf_take(&self.l0_buf_pool)
+    }
+
+    /// Drops the reply channels and the Level-0 buffers that this connection has kept for its next publishes. It keeps as
+    /// many of them as were ever in use at the same time.
+    pub(crate) fn drop_spares(&self) {
+        drop_spares(&self.reply_pool);
+        drop_spares(&self.l0_buf_pool);
     }
 
     /// Runs `job` on the owned engine and AWAITS its result. Used for every engine operation that is
@@ -5618,6 +5635,34 @@ mod tests {
             16,
             "all 16 recycled-channel produces are durable and contiguous"
         );
+        let _ = recover(handle, actor);
+    }
+
+    /// Afterwards, the next publishes find empty pools, as the first ones did.
+    #[test]
+    fn a_connection_can_drop_what_it_keeps_for_its_publishes() {
+        let (handle, actor, _control) = rig();
+        let spares = || {
+            let channels = handle.reply_pool.lock().unwrap().len();
+            (channels, handle.l0_buf_pool.lock().unwrap().len())
+        };
+        for _ in 0..2 {
+            assert_eq!(spares(), (0, 0));
+            let publish = |_| handle.produce_submit(append(b"x")).unwrap();
+            let submissions: Vec<_> = (0..3).map(publish).collect();
+            for submission in submissions {
+                let outcome = submission.wait().unwrap();
+                assert!(matches!(outcome, ProduceOutcome::Appended(_)));
+            }
+            for _ in 0..2 {
+                handle.produce_no_reply_batch(vec![append(b"x")]).unwrap();
+            }
+            // The actor has returned the buffers when it gets here.
+            handle.with(|_| ()).unwrap();
+            assert_eq!(spares(), (3, 2));
+            handle.drop_spares();
+        }
+        assert_eq!(spares(), (0, 0));
         let _ = recover(handle, actor);
     }
 

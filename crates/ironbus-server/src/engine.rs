@@ -13145,6 +13145,7 @@ mod tests {
     use ironbus_storage::limited::{Disk, LimitedFs};
 
     mod consumer;
+    mod memory;
     mod pause;
     mod poll;
     mod tenant_limits;

@@ -826,7 +826,8 @@ where
     // The read/dispatch loop, run to completion so the cleanup below ALWAYS executes on exit:
     // whether the client closed cleanly, a read/write timed out, or a malformed frame ended the
     // session, this connection must leave any key_shared group it joined (#64) and flush its cursor.
-    let outcome = connection_loop(&mut wire, engine, &mut session, limits, is_watched);
+    let buffers = &mut Buffers::default();
+    let outcome = connection_loop(&mut wire, engine, &mut session, limits, is_watched, buffers);
     // Leave any key_shared group (#64) so this member's keys re-route to their new owners (its
     // in-flight records drain or expire, the drain-or-expire guard), then flush its work-group's
     // committed cursor so a clean reconnect resumes past acked messages. Both go through the actor
@@ -931,12 +932,12 @@ fn connection_loop<F, C>(
     session: &mut Session,
     limits: &Limits,
     is_watched: bool,
+    buffers: &mut Buffers,
 ) -> std::io::Result<()>
 where
     F: Filesystem + Clone + 'static,
     C: Clock + Clone + 'static,
 {
-    let mut inbuf: Vec<u8> = Vec::new();
     // The read chunk sizes one pass's worth of new frames (#450, #454): a `process` pass sees at most
     // one chunk of new frames. The old 4 KiB stack chunk capped a 512-produce window at ~13 records per
     // group commit on 256 B payloads (hive measured), paying ~40 fsyncs per window. 64 KiB lets a pass
@@ -951,17 +952,18 @@ where
     // byte; a larger value is the trailing partial frame's `needed` hint, so a near-cap frame
     // trickled byte-by-byte is decoded once it is whole, not once per byte (#176).
     let mut needed: usize = 0;
-    // The response buffer, hoisted above the loop and reused across passes like `inbuf`/`chunk`
-    // (#826 did the same for the deliver scratch). `Session::process` is APPEND-ONLY (it never
-    // clears `out`), and every pass fully drains `out` via `write_all` before the next `clear()`,
-    // so reuse is sound: no stale bytes ever survive into a later response. This drops one
-    // alloc/free per response-producing pass and keeps a deliver-heavy consume pass's multi-frame
-    // buffer warm instead of re-growing it from zero every poll. `Vec::new()` stays lazy, so an
-    // idle/ping-only connection whose passes leave `out` empty never allocates.
-    let mut out: Vec<u8> = Vec::new();
     // Since when nothing has come, if that is for longer than one read.
     let mut waiting_since = None;
+    // When the connection has given back the memory that it did not need then.
+    let mut trimmed = Instant::now();
     loop {
+        let now = Instant::now();
+        if now.duration_since(trimmed) >= limits.timeout {
+            trimmed = now;
+            buffers.trim();
+            session.trim(engine);
+        }
+        let Buffers { inbuf, out } = &mut *buffers;
         // Read NON-BLOCKING exactly while the session has an un-acked pipelined window to overlap or
         // drain (#1045); read BLOCKING (with the slowloris timeout) when the window is empty, so an
         // idle connection sleeps on the socket. Confine the non-blocking flag to the READ syscall only
@@ -973,7 +975,7 @@ where
         if want_nonblocking {
             stream.set_nonblocking(true)?;
         }
-        let silent_since = waiting_since.take().unwrap_or_else(Instant::now);
+        let silent_since = waiting_since.take().unwrap_or(now);
         let read_result = stream.read(&mut chunk[..]);
         if want_nonblocking {
             stream.set_nonblocking(false)?;
@@ -986,14 +988,14 @@ where
                 // `handle_connection` runs its cleanup on this clean-EOF path.
                 if session.has_parked() {
                     out.clear();
-                    let _ = session.flush_all_parked_blocking(engine, &mut out);
+                    let _ = session.flush_all_parked_blocking(engine, out);
                     // Route the EOF drain through `write_response` so the invariant "a `DeliverBatch`
                     // header queued in `out` ALWAYS gets its spliced body" (#1034) holds STRUCTURALLY on
                     // EVERY write path, not just the two `process`-pass sites above. This drain only ever
                     // emits produce-ack frames (never a batch), so `take_splices` is empty here and this
                     // is byte-for-byte today's `write_all(&out)`; routing keeps it correct-by-construction
                     // if a future refactor ever enqueues a splice directive on the parked/EOF path.
-                    let _ = write_response(stream, &out, session);
+                    let _ = write_response(stream, out, session);
                 }
                 return Ok(());
             }
@@ -1005,13 +1007,13 @@ where
                 }
                 loop {
                     out.clear();
-                    let Ok(progress) = session.process(engine, &inbuf, &mut out) else {
+                    let Ok(progress) = session.process(engine, inbuf, out) else {
                         // A malformed frame, a fatal engine error, or a gone actor: flush any queued response
                         // (which, on the closing path, already carries the block-drained window) and close (a
                         // length-prefixed stream cannot resync). Route through `write_response` so a
                         // `DeliverBatch` whose header was queued before the error still gets its spliced body
                         // (#1034) rather than shipping a torn frame on the way out.
-                        let _ = write_response(stream, &out, session);
+                        let _ = write_response(stream, out, session);
                         return Ok(());
                     };
                     inbuf.drain(..progress.consumed);
@@ -1028,7 +1030,7 @@ where
                         // Write the response, splicing any zero-copy `DeliverBatch` bodies (#1034) in order
                         // between the buffered frames; with no directives this is exactly today's
                         // `write_all(&out)`.
-                        write_response(stream, &out, session)?;
+                        write_response(stream, out, session)?;
                     }
                     // ONLY when this pass actually advanced a committed cursor (an ack/flow/unsub): a ping- or
                     // connect-only pass skips it entirely, so it never sends a command to the actor and therefore
@@ -1058,12 +1060,12 @@ where
                 // emits produce-ack frames, so `take_splices` is empty and the wire bytes are identical to
                 // `write_all(&out)` today, but a queued `DeliverBatch` header could never silently ship
                 // without its spliced body on this path either.
-                if session.drain_one_parked_blocking(engine, &mut out).is_err() {
-                    let _ = write_response(stream, &out, session);
+                if session.drain_one_parked_blocking(engine, out).is_err() {
+                    let _ = write_response(stream, out, session);
                     return Ok(());
                 }
                 if !out.is_empty() {
-                    write_response(stream, &out, session)?;
+                    write_response(stream, out, session)?;
                 }
             }
             // A signal for the process can interrupt any of its threads.
@@ -1081,6 +1083,26 @@ where
                 waiting_since = Some(silent_since);
             }
         }
+    }
+}
+
+/// What a connection keeps memory for, instead of asking for new memory with each request.
+///
+/// After a long message, that is a lot, and its client can stay for days. So every [`Limits::timeout`], the connection gives
+/// back what it does not need at that moment. It hardly costs anything to ask for it again as rarely as that.
+#[derive(Default)]
+struct Buffers {
+    /// What has come and is not processed yet: less than one request, and what the last read has brought.
+    inbuf: Vec<u8>,
+    /// The answers of one pass. They are written before the next one.
+    out: Vec<u8>,
+}
+
+impl Buffers {
+    /// Only between two passes, when the answers are written.
+    fn trim(&mut self) {
+        self.inbuf.shrink_to_fit();
+        self.out = Vec::new();
     }
 }
 
@@ -2365,24 +2387,29 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         }
 
         /// It publishes a message and gets it. Returns the confirmation of this message, which is not sent yet.
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-        fn take_message(&mut self) -> Vec<u8> {
+        fn take_message(&mut self, payload: &[u8], fire_and_forget: bool) -> Vec<u8> {
             let message = PubBody {
                 flags: 0,
                 timestamp_ms: 0,
                 key: b"",
                 headers: b"",
                 dedup: None,
-                fire_and_forget: false,
-                payload: b"x",
+                fire_and_forget,
+                payload,
             };
             let mut body = Vec::new();
             encode_pub(&message, &mut body).unwrap();
-            assert_eq!(self.ask(FrameType::Pub, &body).0, FrameType::PubAck);
+            self.stream
+                .write_all(&frame(FrameType::Pub, &body))
+                .unwrap();
+            if !fire_and_forget {
+                assert_eq!(self.answer().0, FrameType::PubAck);
+            }
             let (ty, body) = self.ask(FrameType::Flow, &1u32.to_le_bytes());
             let types = (ty, self.answer().0);
             assert_eq!(types, (FrameType::Deliver, FrameType::FlowEnd));
             let message = decode_deliver(&body).unwrap();
+            assert!(message.payload == payload, "another message");
             let ack = AckBody {
                 op: AckOp::Ack,
                 offset: message.offset,
@@ -2417,7 +2444,15 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         let engine = engine.clone();
         let server = std::thread::spawn(move || {
             let (mut wire, limits) = (Wire::Plain(stream), Limits::new(1));
-            connection_loop(&mut wire, &engine, &mut session, &limits, is_watched)
+            let buffers = &mut Buffers::default();
+            connection_loop(
+                &mut wire,
+                &engine,
+                &mut session,
+                &limits,
+                is_watched,
+                buffers,
+            )
         });
         if !login.is_empty() {
             assert_eq!(client.answer().0, FrameType::Info);
@@ -2550,6 +2585,82 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         client.can_be_silent();
         drop(client);
         server.join().unwrap().unwrap();
+        drop(recover_engine(engine, actor));
+    }
+
+    /// A long message takes memory, and its client can stay for days. The connection gives this memory back while the client is
+    /// silent, and also if it goes on with other requests. The same goes for what it keeps for publishes without an answer.
+    #[test]
+    fn a_connection_does_not_keep_the_memory_of_long_messages() {
+        let (engine, actor) = spawn_inmem();
+        // Whether the connection has little memory at its end, if the client does this after both kinds of messages.
+        let is_trimmed_after = |timeout, read_timeout, what: &dyn Fn(&mut Client)| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = Client::new(listener.local_addr().unwrap(), &connect_frame());
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(read_timeout)).unwrap();
+            let (mut wire, mut session) = (Wire::Plain(stream), Session::new());
+            let mut buffers = Buffers::default();
+            let limits = Limits {
+                timeout,
+                ..Limits::new(1)
+            };
+            std::thread::scope(|scope| {
+                let buffers = &mut buffers;
+                let serve =
+                    || connection_loop(&mut wire, &engine, &mut session, &limits, true, buffers);
+                let server = scope.spawn(serve);
+                assert_eq!(client.answer().0, FrameType::Info);
+                client.take_message(&[7; 10_000], false);
+                client.take_message(b"x", true);
+                what(&mut client);
+                drop(client);
+                server.join().unwrap().unwrap();
+            });
+            let has_no_spares = engine.take_l0_buf().capacity() == 0;
+            has_no_spares && buffers.inbuf.capacity() + buffers.out.capacity() < 1_000
+        };
+
+        // If the broker is slow, it needs longer to notice the silence.
+        let is_enough = |ticks: &u32| {
+            let silence = *ticks * TICK;
+            is_trimmed_after(TICK, TICK, &|_| std::thread::sleep(silence))
+        };
+        assert!([10, 100, 1_000].iter().any(is_enough));
+
+        // The broker would wait for a minute here, so the client is never silent.
+        let minute = Duration::from_secs(60);
+        let goes_on = |client: &mut Client| {
+            let start = Instant::now();
+            let mut is_over = false;
+            while !is_over {
+                is_over = start.elapsed() > TICK;
+                assert_eq!(client.ask(FrameType::Ping, b"").0, FrameType::Pong);
+            }
+        };
+        assert!(is_trimmed_after(TICK, minute, &goes_on));
+        // Until then, the memory is there for the next requests.
+        assert!(!is_trimmed_after(minute, minute, &goes_on));
+        // And also after it, until the next time.
+        let is_kept = |ticks: &u32| {
+            let timeout = *ticks * TICK;
+            let sends_another = |client: &mut Client| {
+                std::thread::sleep(timeout);
+                assert_eq!(client.ask(FrameType::Ping, b"").0, FrameType::Pong);
+                client.take_message(&[7; 10_000], false);
+            };
+            !is_trimmed_after(timeout, minute, &sends_another)
+        };
+        assert!([10, 100, 1_000].iter().any(is_kept));
+        // What has come of a request stays, also if the connection gives memory back at every opportunity.
+        let sends_parts = |client: &mut Client| {
+            let ping = frame(FrameType::Ping, b"");
+            for part in [&[&ping[..], &ping[..2]].concat(), &ping[2..]] {
+                client.stream.write_all(part).unwrap();
+                assert_eq!(client.answer().0, FrameType::Pong);
+            }
+        };
+        assert!(is_trimmed_after(Duration::ZERO, minute, &sends_parts));
         drop(recover_engine(engine, actor));
     }
 
@@ -2694,7 +2805,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         let (engine, actor) = spawn_inmem();
         let served = Served::new(&engine, 2);
         let (mut first, mut second) = (served.log_in(), served.log_in());
-        let confirmation = first.take_message();
+        let confirmation = first.take_message(b"x", false);
         for (client, expected) in [(&mut second, 0), (&mut first, 1)] {
             let (ty, status) = client.ask(FrameType::Ack, &confirmation);
             assert_eq!((ty, status), (FrameType::AckStatus, vec![expected]));
@@ -2739,7 +2850,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         let served = Served::new(&engine, 2);
 
         let mut working = served.log_in();
-        let confirmation = working.take_message();
+        let confirmation = working.take_message(b"x", false);
         let mut idle = served.log_in();
         idle.can_be_silent();
         working.can_be_silent();
