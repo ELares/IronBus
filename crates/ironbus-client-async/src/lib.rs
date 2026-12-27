@@ -533,8 +533,6 @@ pub struct AsyncClient {
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (echoed in
     /// `Info`), or `None`.
     negotiated_default_tier: Option<ConsumeTier>,
-    /// A per-connection monotonic counter used to mint a UNIQUE [`TxnId`] for each [`AsyncClient::prepare`].
-    next_txn_seq: u64,
 }
 
 impl AsyncClient {
@@ -599,7 +597,6 @@ impl AsyncClient {
             streams_enabled: false,
             ephemeral_groups_enabled: false,
             negotiated_default_tier: None,
-            next_txn_seq: 0,
         };
         // The handshake: send a versioned Connect body carrying any requested credit and the
         // capability bits, then read the Info advertisement and adopt the negotiated state. Byte-for-byte
@@ -1783,7 +1780,7 @@ impl AsyncClient {
     }
 
     /// PREPAREs a transactional half-message on `stream` (a NAMED stream id; empty selects the default),
-    /// returning a connection-minted [`TxnId`] for a later [`AsyncClient::commit`] /
+    /// returning a [`TxnId::random`] id for a later [`AsyncClient::commit`] /
     /// [`AsyncClient::rollback`]. The async port of [`ironbus_client::Client::prepare`].
     ///
     /// # Errors
@@ -1794,7 +1791,7 @@ impl AsyncClient {
         stream: &str,
         message: &PubBody<'_>,
     ) -> Result<TxnId, ClientError> {
-        let txn = self.mint_txn_id();
+        let txn = TxnId::random();
         self.prepare_with_id(&txn, stream, message).await?;
         Ok(txn)
     }
@@ -1886,19 +1883,6 @@ impl AsyncClient {
             client: self,
             wire: Vec::with_capacity(FAF_FLUSH_BYTES),
         }
-    }
-
-    /// Mints a UNIQUE transaction id for this connection: the local socket address (a per-connection
-    /// seed) plus a monotonic per-connection counter. Bounded well under the 256-byte wire cap. A
-    /// verbatim port of the sync client's `mint_txn_id`.
-    fn mint_txn_id(&mut self) -> TxnId {
-        let seq = self.next_txn_seq;
-        self.next_txn_seq = self.next_txn_seq.wrapping_add(1);
-        let seed = self
-            .stream
-            .local_addr()
-            .map_or_else(|_| "txn".to_string(), |a| a.to_string());
-        TxnId::new(format!("{seed}#{seq}").into_bytes())
     }
 
     /// Claims the connection for one request. Every request does this before its first byte is sent, and

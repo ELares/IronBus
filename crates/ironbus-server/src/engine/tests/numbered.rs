@@ -355,6 +355,44 @@ fn a_dead_letter_shows_no_number() {
     assert_eq!(letters[0], letters[1]);
 }
 
+/// With encryption at rest, the number is encrypted together with the headers. The broker finds it after a crash all the
+/// same, and consumers do not get it.
+#[cfg(feature = "encryption")]
+#[test]
+fn a_number_is_encrypted_with_its_message() {
+    use ironbus_storage::crypto::{AeadKey, AeadSuite, KeyRing, SegmentCrypto};
+
+    let disk = Fs::new();
+    let start = || {
+        let key = || AeadKey::from_bytes([3; 32]);
+        let crypto = SegmentCrypto::new(AeadSuite::ChaCha20Poly1305, 7, key());
+        let mut ring = KeyRing::new();
+        ring.insert(7, key());
+        let (crypto, ring) = (Some(Arc::new(crypto)), Some(Arc::new(ring)));
+        let clock = Arc::new(ManualClock::new());
+        Engine::open_encrypted(disk.clone(), clock, config(10, 5), crypto, ring).unwrap()
+    };
+    let sent = Append {
+        headers: b"hd",
+        ..append_at(b"payload")
+    };
+    for is_repeated in [false, true] {
+        let mut e = start();
+        let outcome = append(&mut e, b"billing", 0, &sent);
+        let is_known =
+            matches!(outcome, AppendOutcome::Duplicate(offset) if offset == Offset::ZERO);
+        assert_eq!(is_known, is_repeated, "{outcome:?}");
+        e.commit_batch().unwrap();
+    }
+    let segment = disk.open(&segment_file_name(0)).unwrap().snapshot();
+    assert!(!segment.windows(7).any(|bytes| bytes == b"billing"));
+
+    let mut e = start();
+    assert_eq!(stored(&e), [b"payload"]);
+    let record = message(e.poll_now_in("w").unwrap()).record;
+    assert_eq!(record.headers, &b"hd"[..]);
+}
+
 /// Without a number there is nothing to remember, and so no file for it.
 #[test]
 fn only_numbered_messages_make_files() {

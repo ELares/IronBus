@@ -1633,7 +1633,7 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_STORAGE`                     | a residual storage error (neither the byte-cap shed nor a full disk) | `EngineError::Storage` |
 | `ERR_DELAY_TOO_LONG`              | a publish carried a `DLY1` delayed-delivery request over the broker's `max_delay_ms` (#555): rejected fail-closed, nothing appended, never silently clamped | `EngineError::DelayTooLong` |
 | `ERR_INVALID_DELAY_HEADER`        | a publish carried a raw broker-only `DUE1` due-instant block in its wire headers (#555 injection hardening): only the broker mints `DUE1`; send a `DLY1` relative request | `EngineError::DueTimeInjected` |
-| `ERR_TXN`                         | a transaction cannot be prepared, committed or rolled back: its id is unknown, too long or used already, it ended the other way, or too many are open | `EngineError::Txn` |
+| `ERR_TXN`                         | a transaction cannot be prepared, committed or rolled back: its id is unknown, too long, used already or in use for another message, it ended the other way, or too many are open | `EngineError::Txn` |
 | `ERR_TXN_CHECK_UNAUTHORIZED`      | the answer to a check of a transaction came from a connection that does not listen for its group | `EngineError::TxnCheckUnauthorized` |
 | `ERR_TENANT_MAX_CONNECTIONS`      | the tenant of the user has as many connections as it may have (#765); the broker closes this one | the login of the session |
 | `ERR_TENANT_MAX_STREAMS`          | a request needs a new stream, but the tenant has as many as it may have (#765). At the login this is the default stream of the tenant, and the broker closes the connection | `EngineError::TooManyTenantStreams` |

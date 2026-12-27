@@ -104,6 +104,17 @@ pub struct HalfMessage {
 }
 
 impl HalfMessage {
+    /// Whether this is `message` for `stream`. The time does not count: a producer that prepares a message again can have
+    /// made it anew.
+    #[must_use]
+    pub fn is_same(&self, stream: &str, message: &Append<'_>) -> bool {
+        self.stream == stream
+            && self.flags == message.flags
+            && self.key == message.key
+            && self.headers == message.headers
+            && self.payload == message.payload
+    }
+
     /// The RESIDENT heap bytes this buffered half message costs (#958), via [`prepared_resident_bytes`]
     /// over its producer-controlled parts. The per-prepare charge the byte budget meters.
     #[must_use]

@@ -98,7 +98,9 @@ pub mod tls;
 #[cfg(feature = "tls")]
 pub use tls::{TlsClientConfig, TlsClientError};
 
+use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
+use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -754,40 +756,18 @@ pub struct RequestMessage {
     pub correlation_id: CorrelationId,
 }
 
-/// Mints a fresh 16-byte correlation id for a request (#764). Not cryptographic: a `SplitMix64`
-/// stream seeded from the wall clock plus a process-global monotonic counter, which is ample to make
-/// a collision across concurrent in-flight requests (each draws two 64-bit words) negligible without
-/// pulling a `rand`/`getrandom` dependency into the client. The counter guarantees two ids minted in
-/// the same clock tick still differ.
-fn fresh_correlation_id() -> CorrelationId {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    // Fold the 128-bit nanos into the low 64 bits by masking (never a truncating cast); the high bits
-    // of a wall-clock nanos value carry no entropy the counter/finalizer does not already spread.
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u64, |d| {
-            u64::try_from(d.as_nanos() & u128::from(u64::MAX)).unwrap_or(0)
-        });
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    // Two independent SplitMix64 draws from distinct seeds fill the 16 bytes.
-    let hi = splitmix64(nanos ^ n.rotate_left(32));
-    let lo = splitmix64(nanos.rotate_left(17).wrapping_add(0x9E37_79B9_7F4A_7C15) ^ n);
-    let mut id = [0u8; 16];
-    id[..8].copy_from_slice(&hi.to_le_bytes());
-    id[8..].copy_from_slice(&lo.to_le_bytes());
+/// 128 random bits, for an id that no other client comes up with. The standard library gets the keys of its hashers from
+/// the operating system, so this takes no crate for random numbers. The process and the time make a difference if a
+/// process is copied (`fork`), because these keys are copied, too.
+fn random_id() -> [u8; 16] {
+    let half = || {
+        let seed = (std::process::id(), std::time::SystemTime::now());
+        RandomState::new().hash_one(seed).to_le_bytes()
+    };
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&half());
+    id[8..].copy_from_slice(&half());
     id
-}
-
-/// The `SplitMix64` finalizer/step (public-domain, by Sebastiano Vigna): a fast, well-distributed
-/// scramble of a 64-bit state used only to spread the correlation-id seed bits (never for security).
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = x;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 /// Milliseconds since the Unix epoch, for the producer timestamp on a request/reply publish.
@@ -1350,8 +1330,8 @@ pub struct StreamSummary {
 
 /// A transaction id minted by [`Client::prepare`] (or supplied via [`Client::prepare_with_id`]) for
 /// the transactional half-message 2PC (#640, V2-M8). It names the prepared half message for a later
-/// [`Client::commit`] / [`Client::rollback`]. It is an opaque byte string (a UUID, a snowflake, or the
-/// client's `addr+counter` default); the producer keeps it across its local transaction.
+/// [`Client::commit`] / [`Client::rollback`]. It is an opaque byte string (a UUID, a snowflake, or a
+/// [`TxnId::random`] one, which is the default); the producer keeps it across its local transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TxnId(Vec<u8>);
 
@@ -1361,6 +1341,15 @@ impl TxnId {
     #[must_use]
     pub fn new(id: impl Into<Vec<u8>>) -> TxnId {
         TxnId(id.into())
+    }
+
+    /// An id that no other client comes up with: 128 random bits, as 32 hexadecimal digits. [`Client::prepare`] takes one
+    /// of these. A producer that has to end its transactions after a crash can make the id itself, write it down, and then
+    /// call [`Client::prepare_with_id`].
+    #[must_use]
+    pub fn random() -> TxnId {
+        let id = u128::from_le_bytes(random_id());
+        TxnId::new(format!("{id:032x}"))
     }
 
     /// The transaction id bytes.
@@ -1606,11 +1595,6 @@ impl Wire {
         self.tcp().shutdown(how)
     }
 
-    /// The local socket address (a stable per-connection seed for transaction ids).
-    fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
-        self.tcp().local_addr()
-    }
-
     /// Read back the `TCP_NODELAY` state of the underlying socket (used by a test).
     #[cfg(test)]
     fn nodelay(&self) -> io::Result<bool> {
@@ -1737,11 +1721,6 @@ pub struct Client {
     /// echoed in `Info`, or `None` if the server did not echo one (an old server, or it defaulted to
     /// Tier-W). A subscription that does not pick its own tier consumes at this default server-side.
     negotiated_default_tier: Option<ConsumeTier>,
-    /// A per-connection monotonic counter used to mint a UNIQUE [`TxnId`] for each [`Client::prepare`]
-    /// (#640, V2-M8). Combined with the connection's local socket address (a per-connection seed) it
-    /// yields a transaction id unique across this producer's transactions; the producer may also supply
-    /// its own id via [`Client::prepare_with_id`]. Starts at 0; bumped per `prepare`.
-    next_txn_seq: u64,
     /// Whether this connection has already (idempotently) bound the reserved reply-inbox pattern
     /// [`ironbus_core::request_reply::INBOX_PATTERN`] to [`ironbus_core::request_reply::INBOX_STREAM`]
     /// for request/reply (#764). The first [`Client::request`] / [`Client::request_many`] binds it and
@@ -1798,7 +1777,6 @@ impl Client {
             streams_enabled: false,
             ephemeral_groups_enabled: false,
             negotiated_default_tier: None,
-            next_txn_seq: 0,
             inbox_bound: false,
         };
         // The #292 handshake: send a versioned Connect body carrying any requested credit (an
@@ -3584,28 +3562,29 @@ impl Client {
     /// PREPAREs a transactional half message (#640): durably buffers `message` for a freshly-minted
     /// [`TxnId`] targeting `stream` (empty = the default stream), INVISIBLE to consumers, and returns
     /// the id. The producer then runs its local transaction and calls [`Client::commit`] (the half
-    /// message becomes visible) or [`Client::rollback`] (it is discarded). The id is unique to this
-    /// connection (its local address + a per-connection counter); to supply your OWN id (a UUID, a
-    /// snowflake) use [`Client::prepare_with_id`].
+    /// message becomes visible) or [`Client::rollback`] (it is discarded). The id is a
+    /// [`TxnId::random`] one; to supply your OWN id (a UUID, a snowflake) use
+    /// [`Client::prepare_with_id`].
     ///
     /// # Errors
     /// Returns [`ClientError::Server`] if the server rejects the prepare (too many prepared, a spent
     /// id), [`ClientError::Body`] on an over-large field, or a frame/connection error.
     pub fn prepare(&mut self, stream: &str, message: &PubBody<'_>) -> Result<TxnId, ClientError> {
-        let txn = self.mint_txn_id();
+        let txn = TxnId::random();
         self.prepare_with_id(&txn, stream, message)?;
         Ok(txn)
     }
 
     /// Like [`Client::prepare`] but with a producer-SUPPLIED `txn` id (a UUID, a snowflake, a content
     /// hash) instead of a minted one — the idempotency anchor for a producer that derives its
-    /// transaction id from its own local transaction. Re-preparing a still-prepared id is a benign
-    /// no-op server-side; preparing a resolved (spent) id is refused.
+    /// transaction id from its own local transaction. Re-preparing a still-prepared id with the same
+    /// message is a benign no-op server-side; with another message it is refused. Preparing a resolved
+    /// (spent) id is refused, too.
     ///
     /// # Errors
-    /// Returns [`ClientError::Server`] if the server rejects the prepare (a spent id, too many
-    /// prepared, an over-long id), [`ClientError::Body`] on an over-large field, or a frame/connection
-    /// error.
+    /// Returns [`ClientError::Server`] if the server rejects the prepare (a spent id, one that is in use
+    /// for another message, too many prepared, an over-long id), [`ClientError::Body`] on an over-large
+    /// field, or a frame/connection error.
     pub fn prepare_with_id(
         &mut self,
         txn: &TxnId,
@@ -3681,30 +3660,6 @@ impl Client {
         self.call_ok(FrameType::TxnRollback, &body)?;
         self.notices.forget_txn(txn.as_bytes());
         Ok(())
-    }
-
-    /// Mints a UNIQUE transaction id for this connection (#640): the local socket address (a
-    /// per-connection seed) plus a monotonic per-connection counter, so two `prepare`s on this
-    /// connection — and on different connections (distinct local addresses) — never collide. Bounded
-    /// well under the 256-byte wire cap.
-    ///
-    /// COLLISION SCOPE: the `<local_addr>#<seq>` id is unique only WITHIN a connection's lifetime. An
-    /// EPHEMERAL local port REUSED by a later connection (after this one closes) whose per-connection
-    /// counter has reset to 0 can re-mint an id a still-prepared txn already holds. Because the id is
-    /// the broker's idempotency key, this surfaces as a broker ERROR (a spent / still-prepared id is
-    /// refused) — NEVER a silent merge of two distinct half messages. For transactions that must
-    /// survive a reconnect (or that derive their identity from a local transaction), supply a stable
-    /// caller-chosen id via [`Client::prepare_with_id`] (a UUID, a snowflake, a content hash) instead
-    /// of an auto-minted one — that is the durable choice.
-    fn mint_txn_id(&mut self) -> TxnId {
-        let seq = self.next_txn_seq;
-        self.next_txn_seq = self.next_txn_seq.wrapping_add(1);
-        // The local address is a stable per-connection seed; pair it with the monotonic counter.
-        let seed = self
-            .stream
-            .local_addr()
-            .map_or_else(|_| "txn".to_string(), |a| a.to_string());
-        TxnId(format!("{seed}#{seq}").into_bytes())
     }
 
     /// Registers this connection as the transaction-state LISTENER for the stable `group` (#640
@@ -4229,7 +4184,7 @@ impl Client {
         }
         self.ensure_inbox_bound()?;
 
-        let corr = fresh_correlation_id();
+        let corr: CorrelationId = random_id();
         let inbox = request_reply::inbox_subject(&corr);
         // A UNIQUE ephemeral group per request over the shared inbox log, so concurrent requesters
         // never share a cursor or steal each other's replies. Ephemeral = no durable checkpoint, reaped
@@ -10388,6 +10343,23 @@ toYtkjmdU2eQ2pK/3gM=
         handle.join().unwrap();
     }
 
+    /// The broker takes two prepares with the same id for one transaction. Ids used to be the address of the connection and
+    /// a number that began anew with each connection, so they came up again with the address.
+    #[test]
+    fn random_ids_differ() {
+        let make = || (0..1000).map(|_| TxnId::random()).collect::<Vec<_>>();
+        let others = std::thread::spawn(make);
+        let mut ids = make();
+        ids.extend(others.join().unwrap());
+        let is_hex = |id: &TxnId| id.0.len() == 32 && id.0.iter().all(u8::is_ascii_hexdigit);
+        assert!(ids.iter().all(is_hex));
+        // Each half on its own is different, too.
+        for half in [0..16, 16..32] {
+            let halves = ids.iter().map(|id| &id.0[half.clone()]);
+            assert_eq!(halves.collect::<std::collections::HashSet<_>>().len(), 2000);
+        }
+    }
+
     #[test]
     fn txn_rollback_never_delivers_against_a_real_server() {
         let (addr, shutdown, handle) = start_server();
@@ -10417,8 +10389,12 @@ toYtkjmdU2eQ2pK/3gM=
         let mut producer = Client::connect(addr).unwrap();
         let txn = TxnId::new(b"my-own-uuid-1234".to_vec());
         producer.prepare_with_id(&txn, "", &txn_pub(b"v")).unwrap();
-        // Re-preparing the same id is a benign no-op server-side.
+        // Re-preparing the same id is a benign no-op server-side, but only with the same message.
         producer.prepare_with_id(&txn, "", &txn_pub(b"v")).unwrap();
+        let other = producer.prepare_with_id(&txn, "", &txn_pub(b"w"));
+        assert!(
+            matches!(other, Err(ClientError::Server(error)) if error.code() == Some(ServerErrorCode::Txn))
+        );
         let offset = producer.commit(&txn).unwrap();
         assert_eq!(offset, 0);
         let mut consumer = Client::connect(addr).unwrap();
