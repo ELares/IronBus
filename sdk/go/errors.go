@@ -30,6 +30,7 @@ const (
 	ErrCodeInvalidGroupName        = "ERR_INVALID_GROUP_NAME"
 	ErrCodeInvalidStreamName       = "ERR_INVALID_STREAM_NAME"
 	ErrCodeUnknownStream           = "ERR_UNKNOWN_STREAM"
+	ErrCodeUnsupportedSubscription = "ERR_UNSUPPORTED_SUBSCRIPTION"
 	ErrCodeMirrorReadOnly          = "ERR_MIRROR_READ_ONLY"
 	ErrCodeInvalidSubject          = "ERR_INVALID_SUBJECT"
 	ErrCodeBindRejected            = "ERR_BIND_REJECTED"

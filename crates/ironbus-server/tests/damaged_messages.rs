@@ -15,7 +15,7 @@ use ironbus_core::segment::SegmentHeader;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_server::engine::{
     AckResult, DamageGap, DiskFullPolicy, DurabilityLevel, Engine, EngineConfig, EngineError, Poll,
-    Window,
+    Subscription, Window,
 };
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fault::FaultFs;
@@ -234,13 +234,17 @@ impl<F: Filesystem + Clone> Broker<F> {
         match route {
             Route::Default => {}
             Route::DefaultByKey => {
-                engine.set_key_ordering_in(GROUP, by_key).unwrap();
+                engine
+                    .set_key_ordering_in_stream("", GROUP, by_key)
+                    .unwrap();
                 for member in members {
-                    engine.join_member_in(GROUP, member);
+                    engine.join_member_in_stream("", GROUP, member);
                 }
             }
             Route::DefaultFiltered => {
-                engine.set_subject_filter_in(GROUP, Some("keep.*")).unwrap();
+                engine
+                    .set_subject_filter_in_stream("", GROUP, Some("keep.*"))
+                    .unwrap();
             }
             Route::Named | Route::Shared => {
                 engine.declare_stream(STREAM)?;
@@ -678,6 +682,10 @@ fn use_stream(engine: &mut Engine<InMemoryFs, ManualClock>) -> Vec<(&str, Option
     let message = message(1, b"key", b"payload");
     let member = MemberId::new(1);
     let window = Offset::new(1);
+    let for_a_while = Subscription {
+        is_ephemeral: true,
+        ..Subscription::to(STREAM, GROUP)
+    };
     vec![
         ("declare", engine.declare_stream(STREAM).err()),
         (
@@ -754,9 +762,7 @@ fn use_stream(engine: &mut Engine<InMemoryFs, ManualClock>) -> Vec<(&str, Option
         ),
         (
             "subscribe for a while",
-            engine
-                .subscribe_ephemeral_in_stream(STREAM, GROUP, member)
-                .err(),
+            engine.subscribe(&for_a_while, member).err(),
         ),
     ]
 }

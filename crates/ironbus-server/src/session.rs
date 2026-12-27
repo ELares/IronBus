@@ -24,8 +24,8 @@ use crate::cluster::dataplane::FollowerReadOutcome;
 use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
     is_reserved_producer, producer_of_importer, AppendOutcome, DamageGap, Destination, Engine,
-    EngineError, GroupRef, Poll, Settled, Size, StreamBatch, StreamPart, StreamRawBatch, Waiter,
-    Window,
+    EngineError, GroupRef, Poll, Settled, Size, StreamBatch, StreamPart, StreamRawBatch,
+    Subscription, Waiter, Window,
 };
 // The Linux `sendfile(2)` zero-copy Tier-S types (#1034 / #658). Gated on `target_os = "linux"` — the
 // only target the splice path compiles on; every other target takes the userspace copy path and never
@@ -42,7 +42,7 @@ use ironbus_core::compress::{
 };
 use ironbus_core::confirm::{ConfirmStatus, ReadyConfirm};
 use ironbus_core::dedup::{MAX_MSG_ID_LEN, MAX_PRODUCER_ID_LEN};
-use ironbus_core::keyshared::{KeyOrdering, MemberId};
+use ironbus_core::keyshared::MemberId;
 use ironbus_core::lease::LeaseToken;
 use ironbus_core::producer_mark;
 use ironbus_core::resolve_cache::ResolveCache;
@@ -569,7 +569,7 @@ fn messages_in(run: &RawByteRun) -> impl Iterator<Item = (DeliverBody<'_>, usize
 /// `str`, so the engine's `BTreeMap<String, _>` lookup still receives a plain `&str`. The manual
 /// `Default` (an empty name selects the default group) keeps the broker's 1.78 MSRV, since
 /// `Arc<str>: Default` only exists from Rust 1.80.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct GroupName(Arc<str>);
 
 impl Default for GroupName {
@@ -677,17 +677,9 @@ pub struct Session {
     /// The engine notes for each message which connection has got it. Only this one can settle the message (#175), and
     /// it takes one of its places (#65). In a `key_shared` group, the id also decides which keys go to it (#64).
     member_id: ConnectionId,
-    /// Whether this connection is currently JOINED as a member of its subscribed `key_shared`
-    /// group (#64), so leave-on-switch / leave-on-disconnect is exact: it only leaves a group it
-    /// actually joined, and only joins once per subscription. `false` for a plain competing group.
-    joined_key_shared: bool,
-    /// Whether this connection is currently REGISTERED as an active subscriber of `subscription`
-    /// (#288), so the broadcast group-of-one cap is exact and a deregister only ever targets a
-    /// group this connection actually registered with. Set when a SUB to a NAMED group succeeds
-    /// (the engine accepted the subscriber), cleared on UNSUB / subscription switch / disconnect.
-    /// The default group (`""`) is never registered (its consumers do not SUB), so this stays
-    /// `false` for an unsubscribed connection.
-    registered_subscription: bool,
+    /// Whether this connection has subscribed to the group that it reads ([`Engine::subscribe`]). Before that, it reads its
+    /// default group, and the engine does not know it.
+    is_subscribed: bool,
     /// Whether this consumer negotiated the consumer-visible `GapMarker` frame (#346): set at
     /// `Connect` time when the client advertised [`ironbus_proto::message::CONNECT_FLAG_WANTS_GAP_MARKER`].
     /// When `true`, a skipped span is surfaced as a `GapMarker` (tag 21, the richer `[from, to)` +
@@ -772,21 +764,9 @@ pub struct Session {
     /// the engine job by value across the actor channel is a refcount bump, not an allocation, exactly like
     /// `subscription`.
     stream: GroupName,
-    /// The PARTITION this connection's consume path is addressed to (#693, M2-I11b), or `None` to
-    /// consume the bound stream as a whole (the ONLY behavior for a single-partition or default stream,
-    /// byte-for-byte the pre-#693 path). A `SubTo` carrying an additive partition selector sets this to
-    /// `Some(i)` (validated: the stream must be partitioned and `i < P`); a plain `Sub`/`Unsub`/subject
-    /// subscribe, or a whole-stream `SubTo`, resets it to `None`. When `Some`, this connection reads partition
-    /// `i`'s OWN sub-log on its OWN durable per-partition cursor (see [`Session::stream_part`]).
-    partition: Option<u32>,
-    /// Whether this connection is subscribed to a PRIORITY-LANE stream (#553, M4-I3): set by a
-    /// whole-stream `SubTo` onto a priority stream, cleared by any other (re)bind alongside `partition`.
-    /// When `true`, the broker drains the highest non-empty lane first, and the composite delivery offset that
-    /// the consumer echoes decodes to the lane. A priority stream is consumed as a WHOLE (the broker picks
-    /// the lane), so this is mutually exclusive with a bound `partition` — a lane-addressed subscribe on
-    /// a priority stream is rejected by `handle_sub_to`. `false` for every non-priority subscription
-    /// (byte-for-byte the pre-#553 paths).
-    priority_bound: bool,
+    /// What this connection reads of its stream: one of its partitions (#693), all of its priority levels (#553), or
+    /// everything, if the stream has neither.
+    part: StreamPart,
     /// Whether this connection has EVER published a Level-2 (server+client-ack) produce (#497): set
     /// when an L2 publish is registered for confirmation, and NEVER cleared. It is the gate that keeps
     /// the per-pass `ProduceConfirm` drain off the actor for a connection that never opted into Level 2
@@ -1075,6 +1055,14 @@ impl Session {
         }
     }
 
+    /// The group that a client means by `group` on its default stream.
+    fn own_group(&self, group: &str) -> String {
+        match group {
+            "" => self.default_group(),
+            group => group.to_string(),
+        }
+    }
+
     /// The group that a client means by `group` on the stream that this connection reads. In a stream of another tenant
     /// it is scoped, so that it is not a group of that tenant. An empty name stands for the [`Session::default_group`].
     fn group_here(&self, group: &str) -> String {
@@ -1092,10 +1080,7 @@ impl Session {
     fn bind_default_stream(&mut self) {
         self.stream = GroupName::from(self.default_stream().as_str());
         self.subscription = GroupName::from(self.default_group().as_str());
-        // #693: whole-stream consume.
-        self.partition = None;
-        // #553: the default stream is never priority-mode.
-        self.priority_bound = false;
+        self.part = StreamPart::Whole;
         self.ephemeral_subscription = false;
     }
 
@@ -1727,7 +1712,7 @@ impl Session {
             }
             Some(FrameType::Sub) => {
                 self.require_scope(crate::auth::Scope::Subscribe, "Sub", out)?;
-                self.handle_sub(engine, body, false, out).map(|()| false)
+                self.handle_sub(engine, body, out).map(|()| false)
             }
             // The stream-addressed verbs (#588, M2-I10): each is GATED on the negotiated
             // `streams_enabled` capability (a client that did not advertise `understands_streams` gets
@@ -1995,8 +1980,7 @@ impl Session {
         // After a `Connect`, a connection is on its default stream, which for a tenant is the tenant's own one. A
         // repeated `Connect` leaves what it was subscribed to, except for a durable subscription of that stream.
         if self.ephemeral_subscription || *self.stream != *self.default_stream() {
-            self.leave_current_key_shared(engine)?;
-            self.leave_current_subscription(engine)?;
+            self.leave_group(engine)?;
             self.bind_default_stream();
         }
         // Establish the connection's TENANT (#765): enforce the per-tenant CONNECTION ceiling
@@ -2582,11 +2566,7 @@ impl Session {
 
     /// What this connection reads of its stream.
     pub(crate) fn stream_part(&self) -> StreamPart {
-        match self.partition {
-            Some(partition) => StreamPart::Partition(partition),
-            None if self.priority_bound => StreamPart::Levels,
-            None => StreamPart::Whole,
-        }
+        self.part
     }
 
     /// Handles a BROADCAST cumulative ack (the tag-19 `CumulativeAck` frame, #288): commits the
@@ -2614,7 +2594,7 @@ impl Session {
         }
         // #553: the offsets that a PRIORITY-bound consumer gets have the lane of the message in them, so one
         // of them says nothing about the messages in the other lanes. Such a consumer acks per message.
-        if self.priority_bound {
+        if self.part == StreamPart::Levels {
             reply_err(
                 out,
                 "cumulative-ack is not supported on a priority-stream consumer (ack per message)",
@@ -2816,7 +2796,7 @@ impl Session {
             return Ok(Silence::NotLoggedIn);
         }
         let member = self.member_id.0;
-        let is_subscribed = self.joined_key_shared || self.registered_subscription;
+        let is_subscribed = self.is_subscribed;
         let why = self.with_group(engine, move |e, group| {
             let patience = e.patience_with(group).filter(|_| is_subscribed);
             if patience.is_some_and(|patience| silence >= patience) {
@@ -2837,10 +2817,7 @@ impl Session {
     /// so those drains are byte-for-byte unchanged. `key_shared` and plain competing ROOT consumers DO
     /// batch (a `key_shared` consumer's non-contiguous runs simply flush as length-1 per-record frames).
     fn tierw_batchable(&self) -> bool {
-        self.deliver_batch_enabled
-            && self.stream.is_empty()
-            && self.partition.is_none()
-            && !self.priority_bound
+        self.deliver_batch_enabled && self.stream.is_empty() && self.part == StreamPart::Whole
     }
 
     /// How long the payload of this message is for this client. The broker decompresses a compressed one for a client that
@@ -4103,101 +4080,111 @@ impl Session {
         Ok(())
     }
 
-    /// Subscribes a MULTI-TENANT connection to one of its tenant-scoped streams (#765): the tenant's
-    /// default stream (from a plain `Sub`, ensured to exist at `Connect`) or `<tenant>/<name>`. This
-    /// mirrors the durable / ephemeral NAMED-stream subscribe path of [`Session::handle_sub_to`] — the
-    /// `(stream, group)`-keyed cursor and per-stream group state are what provide the isolation, so a
-    /// group name is bound verbatim (it is already isolated by the scoped stream). No existence probe
-    /// is needed: a not-yet-produced tenant stream simply yields nothing until produced, so a
-    /// first-`Sub`-then-`Pub` order works. Reached ONLY on a multi-tenant connection, so the
-    /// single-tenant root-log path is byte-for-byte unchanged.
-    fn subscribe_tenant_stream<
-        F: Filesystem + Clone + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
+    /// Subscribes this connection to `to`, and answers the client. From then on, it reads that, and has left the group that
+    /// it was in. If the engine refuses this, everything stays as it was.
+    ///
+    /// What the connection holds of its old group goes to others there when its time for it is over.
+    fn subscribe_to<F, C, E>(
         &mut self,
         engine: &E,
-        stream: &str,
-        group: &str,
-        ephemeral: bool,
+        to: &Subscription<'_>,
         out: &mut Vec<u8>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<(), SessionError>
+    where
+        F: Filesystem + 'static,
+        C: Clock + Clone + 'static,
+        E: EngineAccess<F, C>,
+    {
+        let (stream, group) = (GroupName::from(to.stream), GroupName::from(to.group));
+        let (partition, is_ephemeral) = (to.partition, to.is_ephemeral);
+        let filter = to.filter.map(str::to_string);
         let member = self.member_id.0;
-        // Register the NEW ephemeral subscription FIRST (register-before-deregister), or gate a
-        // durable subscribe against a live-ephemeral conflict — exactly like `handle_sub_to`.
-        if ephemeral {
-            let (s, g) = (stream.to_string(), group.to_string());
-            // #811 C2: register the ephemeral subscription on the target stream's OWN shard.
-            let shard = crate::actor::shard_of(stream, engine.shard_count());
-            match engine.with_on_shard(shard, move |e| {
-                e.subscribe_ephemeral_in_stream(&s, &g, member)
-            })? {
-                Ok(()) => {}
-                Err(e) => {
-                    reply_err_coded(out, e.code().as_str(), &e.to_string());
-                    return Ok(());
-                }
-            }
-        } else {
-            let (s, g) = (stream.to_string(), group.to_string());
-            // #811 C2: probe the ephemeral conflict on the target stream's OWN shard.
-            let shard = crate::actor::shard_of(stream, engine.shard_count());
-            if engine.with_on_shard(shard, move |e| e.is_ephemeral_in_stream(&s, &g))? {
-                reply_err_coded(
-                    out,
-                    crate::codes::ErrorCode::ERR_EPHEMERAL_GROUP_CONFLICT.as_str(),
-                    "work-group is live as ephemeral: a durable subscribe cannot bind it",
-                );
+        // This is what the client has asked for when it connected (#543).
+        let is_streaming = self.default_tier == ConsumeTier::Streaming;
+        // The job goes to the actor, so it needs its own copies of the names. They are cheap.
+        let (its_stream, its_group) = (stream.clone(), group.clone());
+        // #811 C2: the groups of a stream are on its shard.
+        let shard = crate::actor::shard_of(&stream, engine.shard_count());
+        let subscribed = engine.with_on_shard(shard, move |e| {
+            let to = Subscription {
+                stream: &its_stream,
+                partition,
+                group: &its_group,
+                is_ephemeral,
+                is_streaming,
+                filter: filter.as_deref(),
+            };
+            e.subscribe(&to, member)
+        })?;
+        let part = match subscribed {
+            Ok(part) => part,
+            Err(e) => {
+                reply_err_coded(out, e.code().as_str(), &e.to_string());
                 return Ok(());
             }
+        };
+        if self.stream != stream || self.subscription != group {
+            self.leave_group(engine)?;
         }
-        let same_binding = *self.stream == *stream && *self.subscription == *group;
-        self.leave_current_key_shared(engine)?;
-        if !same_binding {
-            self.leave_current_subscription(engine)?;
-        }
-        self.stream = GroupName::from(stream);
-        self.subscription = GroupName::from(group);
-        self.partition = None;
-        let stream_p = stream.to_string();
-        // #811 C2: the priority-mode flag is per-stream metadata OWNED by `shard_of(stream)`, so read it
-        // on that stream's shard — parity with the key_shared + streaming sets routed just below.
-        // Byte-for-byte `with` at K = 1 (`shard_of` → 0).
-        let shard = crate::actor::shard_of(stream, engine.shard_count());
-        self.priority_bound =
-            engine.with_on_shard(shard, move |e| e.is_priority_stream(&stream_p))?;
-        self.registered_subscription = ephemeral;
-        self.ephemeral_subscription = ephemeral;
-        let stream_name = self.stream.clone();
-        let sub = self.subscription.clone();
-        // #811 C2: enable key_shared + join membership on the stream's OWN per-stream work-group shard.
-        let shard = crate::actor::shard_of(&stream_name, engine.shard_count());
-        let joined = engine.with_on_shard(shard, move |e| {
-            if e.is_configured_key_shared(&sub)
-                && e.set_key_ordering_in_stream(&stream_name, &sub, KeyOrdering::KeyShared)
-                    .is_ok()
-            {
-                e.join_member_in_stream(&stream_name, &sub, member);
-                true
-            } else {
-                false
-            }
-        })?;
-        self.joined_key_shared = joined;
-        if self.default_tier == ConsumeTier::Streaming {
-            let stream_name = self.stream.clone();
-            let sub = self.subscription.clone();
-            // #811 C2: mark THIS stream's group streaming on the stream's OWN shard.
-            let shard = crate::actor::shard_of(&stream_name, engine.shard_count());
-            engine.with_on_shard(shard, move |e| {
-                let _ = e.set_streaming_in_stream(&stream_name, &sub, true);
-            })?;
-        }
+        self.stream = stream;
+        self.subscription = group;
+        self.part = part;
+        self.is_subscribed = true;
+        self.ephemeral_subscription = is_ephemeral;
         reply(out, FrameType::Ok, &[]);
         Ok(())
     }
 
+    /// Leaves the group that this connection has subscribed to, if there is one. This must also happen when the connection
+    /// ends. Otherwise, the messages with its keys would wait for it for good, nobody else could join its broadcast group,
+    /// and an ephemeral group would never end.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::ActorGone`] if the actor exited before that.
+    pub fn leave_group<F, C, E>(&mut self, engine: &E) -> Result<(), SessionError>
+    where
+        F: Filesystem + 'static,
+        C: Clock + Clone + 'static,
+        E: EngineAccess<F, C>,
+    {
+        if std::mem::take(&mut self.is_subscribed) {
+            let member = self.member_id.0;
+            self.with_group(engine, move |e, group| {
+                e.unsubscribe(group.stream, group.name, member);
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Whether a client can ask for a group with this name, and for an ephemeral one if it wants that (#771). If not, it
+    /// gets the reason.
+    fn can_ask_for_group(&self, group: &[u8], is_ephemeral: bool, out: &mut Vec<u8>) -> bool {
+        // #1170 (ITEM 4): this is asked before the name is scoped. With a `/`, it could be that of a group of another
+        // tenant.
+        if reject_delimited_group_name(group, out) {
+            return false;
+        }
+        if is_ephemeral && !self.ephemeral_enabled {
+            // An old client must never get such a group without knowing it.
+            reply_err(
+                out,
+                "ephemeral groups not negotiated (set wants_ephemeral_groups)",
+            );
+            return false;
+        }
+        if is_ephemeral && group.is_empty() {
+            // It is always there.
+            reply_err_coded(
+                out,
+                crate::codes::ErrorCode::ERR_INVALID_GROUP_NAME.as_str(),
+                "the default/empty group cannot be ephemeral (name a group)",
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Subscribes to the default stream of this connection. That is the root log, or for a tenant its own one (#765).
     fn handle_sub<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
@@ -4206,7 +4193,6 @@ impl Session {
         &mut self,
         engine: &E,
         body: &[u8],
-        ephemeral: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
         if !self.connected {
@@ -4217,158 +4203,11 @@ impl Session {
             reply_err(out, "subscription name must be valid UTF-8");
             return Ok(());
         };
-        // #1170 (ITEM 4): a client group name may not carry the `/` group-namespace delimiter, so it
-        // can never collide with a server-scoped group key (see `reject_delimited_group_name`).
-        if reject_delimited_group_name(group.as_bytes(), out) {
+        if !self.can_ask_for_group(group.as_bytes(), false, out) {
             return Ok(());
         }
-        // An EPHEMERAL subscribe (#771, routed here by a default-stream `SubTo` carrying the flag;
-        // a plain `Sub` body cannot carry it) is gated on the negotiated capability, exactly like
-        // the #594 filter gate: a connection that did not advertise it is fail-closed rejected, so
-        // a subscription is never silently made ephemeral.
-        if ephemeral && !self.ephemeral_enabled {
-            reply_err(
-                out,
-                "ephemeral groups not negotiated (set wants_ephemeral_groups)",
-            );
-            return Ok(());
-        }
-        // The default/empty group can never be ephemeral (#771): it is the wire's implicit unnamed
-        // group, structurally always present, with no subscribe-scoped lifecycle to reap on.
-        if ephemeral && group.is_empty() {
-            reply_err_coded(
-                out,
-                crate::codes::ErrorCode::ERR_INVALID_GROUP_NAME.as_str(),
-                "the default/empty group cannot be ephemeral (name a group)",
-            );
-            return Ok(());
-        }
-        // #765: a MULTI-TENANT connection's plain `Sub` (the default stream) is served against the
-        // tenant's OWN default stream (`<tenant>`, ensured to exist at Connect), NOT the shared root
-        // log — so two tenants' default-stream consumers are fully isolated. The named-stream consume
-        // machinery (its `(stream, group)`-keyed cursor + group state) does the isolation. A
-        // SINGLE-TENANT connection (`tenant` is `None`) falls through to the byte-for-byte historical
-        // root-log path below unchanged.
-        if self.tenant.is_some() {
-            let stream = self.default_stream();
-            let group = if group.is_empty() {
-                self.default_group()
-            } else {
-                group.to_string()
-            };
-            return self.subscribe_tenant_stream(engine, &stream, &group, ephemeral, out);
-        }
-        // Register as an active subscriber of the NEW group FIRST (#288), so the BROADCAST
-        // group-of-one cap is enforced BEFORE any of this connection's state is torn down. A
-        // broadcast group already holding a different subscriber rejects here with
-        // `BroadcastGroupBusy`; the SUB is refused and this connection keeps its CURRENT
-        // subscription intact (it was never left), so a rejected second consumer cannot strand the
-        // connection. The default group (`""`) and any plain competing / key_shared group accept
-        // any number of subscribers, so this only ever rejects a second SUB to a broadcast group.
-        // Registering before deregistering the old group is safe because the engine keys the
-        // subscriber set per group and per member: a same-group re-SUB is idempotent, and a switch
-        // briefly holds both registrations before the old one is dropped below.
-        let new_group = group.to_string();
-        let member = self.member_id.0;
-        if !new_group.is_empty() {
-            let sub = new_group.clone();
-            // An ephemeral subscribe registers through its own eager-create verb (#771): the group
-            // is created NOW, marked ephemeral, under the name/cap/conflict checks — unlike a
-            // durable SUB, which defers creation to the first FLOW — so no poll-side touch can
-            // ever create the name as a durable group first.
-            match engine.with(move |e| {
-                if ephemeral {
-                    e.subscribe_ephemeral_in(&sub, member)
-                } else {
-                    e.subscribe_in(&sub, member)
-                }
-            })? {
-                Ok(()) => {}
-                // The broadcast group-of-one cap rejected a second subscriber: surface the typed
-                // reason and leave this connection on its existing subscription (it was never left).
-                // `subscribe_in` only ever returns this rejection (name/cap are still validated on
-                // the first FLOW, as before), so SUB stays infallible for the name/cap checks.
-                Err(e) => {
-                    reply_err_coded(out, e.code().as_str(), &e.to_string());
-                    return Ok(());
-                }
-            }
-        }
-        // The new group is accepted. Deregister the OLD subscription (if it was a different named
-        // group) and leave its key_shared membership before switching, so its keys re-route and its
-        // broadcast slot frees. Done AFTER the new registration succeeds so a rejected SUB never
-        // tears down a working subscription.
-        let old_group = self.subscription.clone();
-        let old_stream = self.stream.clone();
-        self.leave_current_key_shared(engine)?;
-        // Deregister the OLD subscription, ROUTED to its own stream (#771): an ephemeral
-        // named-stream subscription registers engine-side membership, so leaving it must reach
-        // that stream's group (and reap it if this was the last member). The comparison includes
-        // the stream: a same-name subscription on a DIFFERENT stream is a different group. The
-        // default-stream durable path is byte-for-byte the historical `unsubscribe_in`.
-        if self.registered_subscription && (!old_stream.is_empty() || *old_group != *new_group) {
-            // #811 C2: deregister the old subscription on ITS stream's shard (default → shard 0).
-            let shard = crate::actor::shard_of(&old_stream, engine.shard_count());
-            engine.with_on_shard(shard, move |e| {
-                if old_stream.is_empty() {
-                    e.unsubscribe_in(&old_group, member);
-                } else {
-                    e.unsubscribe_in_stream(&old_stream, &old_group, member);
-                }
-            })?;
-        }
-        // Switching subscriptions abandons this connection's in-flight leases in the
-        // previous group (they redeliver there after the visibility timeout), so the new
-        // subscription starts with no outstanding leases. The name's shape and the group
-        // cap are validated by the engine on the first FLOW (#240), surfaced as an Err.
-        self.bind_default_stream();
-        self.subscription = GroupName::from(group);
-        self.registered_subscription = !new_group.is_empty();
-        // Record whether THIS registration is ephemeral (#771), for the repeated-Connect dereg.
-        self.ephemeral_subscription = ephemeral && !new_group.is_empty();
-        // If the new group is configured key_shared (#64), put it into that mode and join as a
-        // member so this connection's keys route to it. A failure to enable the mode (an invalid
-        // name or the group cap) is surfaced on the first FLOW as today, so SUB stays infallible
-        // here: only join when the mode is actually active. The whole "is it key_shared, if so
-        // enable + join" decision is one actor job, so SUB stays a single round-trip; it returns
-        // whether this connection joined so the session can record it for leave-on-switch.
-        let sub = self.subscription.clone();
-        let joined = engine.with(move |e| {
-            if e.is_configured_key_shared(&sub)
-                && e.set_key_ordering_in(&sub, KeyOrdering::KeyShared).is_ok()
-            {
-                e.join_member_in(&sub, member);
-                true
-            } else {
-                false
-            }
-        })?;
-        self.joined_key_shared = joined;
-        // Apply the connection's negotiated DEFAULT consume tier (#543, V2-M1) to the newly-subscribed
-        // group, so a subscription that does not explicitly pick a tier consumes at the connection
-        // default. This is ADDITIVE — it marks the group streaming ONLY when the connection default is
-        // Tier-S, and NEVER clears the flag — so:
-        //   - a connection with a Tier-W default (the back-compat case, an old client, or no negotiation)
-        //     leaves the group's tier untouched, so it stays Tier-W exactly as before;
-        //   - an EXPLICIT per-subscription Tier-S selection (#544 `set_streaming_in`) is never undone by a
-        //     Tier-W-default connection, so the explicit selection always OVERRIDES the default;
-        //   - a Tier-S default marks the group streaming, which an explicit selection (made out of band
-        //     via #544) may already have done — the mark is idempotent.
-        // The default tier is already gated by the streaming capability bit at Connect (a Tier-S default
-        // is forced to Tier-W when the client did not advertise the capability), so a pre-streaming
-        // client never reaches this branch and its groups stay Tier-W.
-        if self.default_tier == ConsumeTier::Streaming {
-            let sub = self.subscription.clone();
-            // A failure here is surfaced exactly like the key_shared mode enable above: it is best-effort
-            // at SUB time (the streaming fetch path re-checks the mode and rejects a non-streaming group),
-            // so SUB stays infallible for the tier selection and a transient engine error does not strand
-            // the subscription.
-            engine.with(move |e| {
-                let _ = e.set_streaming_in(&sub, true);
-            })?;
-        }
-        reply(out, FrameType::Ok, &[]);
-        Ok(())
+        let (stream, group) = (self.default_stream(), self.own_group(group));
+        self.subscribe_to(engine, &Subscription::to(&stream, &group), out)
     }
 
     /// Handles a `StreamDeclare` (#588, M2-I10): CREATE-OR-ENSURE a named stream by id, then reply a
@@ -4933,19 +4772,8 @@ impl Session {
         }
     }
 
-    /// Handles a `SubTo` (#588, M2-I10): subscribe to a NAMED stream's per-stream work-group. Binds
-    /// BOTH `self.stream` (the named stream) and `self.subscription` (the work-group within it), so
-    /// this connection's subsequent `Flow`/`Ack` route to that stream's OWN competing work-group via
-    /// the engine's id-routed `poll_in_stream` / `ack_in_stream` (#676/#679 — the same group name in
-    /// two streams is two unrelated cursors). The named stream must already EXIST (a `StreamDeclare` or
-    /// a prior `PubTo` declared it); an unknown stream is an `Err`. An EMPTY stream id targets the
-    /// default stream and is equivalent to a plain `Sub`. GATED on the negotiated streams capability;
-    /// fail-closed on a malformed body. Never panics.
-    // One cohesive rebind sequence (gates -> conflict checks -> register-new -> leave-old ->
-    // rebind -> mode re-application), where the ORDER between steps is the safety contract
-    // (register-before-deregister, leave-before-reassign); splitting it would scatter that order
-    // across helpers.
-    #[allow(clippy::too_many_lines)]
+    /// Handles a `SubTo` (#588): subscribes to a group of a stream that the client names, or to a partition of one (#693).
+    /// Without a name, that is its default stream. The stream must exist.
     fn handle_sub_to<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
@@ -4971,274 +4799,37 @@ impl Session {
             reply_err(out, "malformed sub-to body");
             return Ok(());
         };
-        // An EMPTY stream id is a default-stream subscribe: route through the EXISTING `handle_sub` so
-        // a `SubTo("", group)` is byte-for-byte a plain `Sub` (it also clears any prior named binding).
-        // A `Sub` body IS the raw group-name bytes (see `decode_sub`), so the decoded group slice is
-        // exactly the `Sub` body `handle_sub` expects. The ephemeral flag rides through (#771): a
-        // DEFAULT-stream ephemeral subscribe is exactly `SubTo("", group)` with the flag (the plain
-        // `Sub` body cannot carry it), and `handle_sub` applies the same capability gate.
-        if decoded.stream_id.is_empty() {
-            return self.handle_sub(engine, decoded.group, decoded.ephemeral, out);
-        }
-        // The EPHEMERAL capability gate (#771), before anything binds: fail-closed for a connection
-        // that did not advertise it, mirroring the #594 filter gate.
-        if decoded.ephemeral && !self.ephemeral_enabled {
-            reply_err(
-                out,
-                "ephemeral groups not negotiated (set wants_ephemeral_groups)",
-            );
-            return Ok(());
-        }
         let Ok(stream) = core::str::from_utf8(decoded.stream_id) else {
             reply_err(out, "stream id must be valid UTF-8");
             return Ok(());
         };
-        let Ok(group_name) = core::str::from_utf8(decoded.group) else {
+        let Ok(group) = core::str::from_utf8(decoded.group) else {
             reply_err(out, "group name must be valid UTF-8");
             return Ok(());
         };
-        // #1170 (ITEM 4): reject a `/` in the RAW client group name BEFORE it is scoped, so it can
-        // never collide with a server-scoped group key on the resolved stream.
-        if reject_delimited_group_name(group_name.as_bytes(), out) {
+        if !self.can_ask_for_group(group.as_bytes(), decoded.ephemeral, out) {
             return Ok(());
         }
-        // #765/#1163: resolve the stream name through the cross-tenant import/export layer (SUBSCRIBE
-        // direction). Common case (no import alias): SERVER-APPLY the caller's own tenant prefix so a
-        // SubTo can never bind another tenant's stream (an unknown-to-the-tenant name is the standard
-        // "does not exist" reject) and the group is isolated by the scoped stream. A CROSS-tenant hit
-        // (a matching export granted the read) binds the EXPORTER's stream — and here the group is
-        // scoped under the IMPORTER, so the importer's cursor on the shared stream is keyed by
-        // `(<exporter>/stream, <importer>/group)` and can never collide with or advance the exporter's
-        // own consumer-group cursors. No matching export → a typed `ERR_IMPORT_NOT_GRANTED` reject.
-        let (scoped_stream, scoped_group) =
+        // #765/#1163: a tenant can only name its own streams and those that another tenant shares with it. In one of those,
+        // the group gets the name of the tenant that reads, so it is not a group of the other one.
+        let (stream, group) = if stream.is_empty() {
+            (self.default_stream(), self.own_group(group))
+        } else {
             match self.resolve_stream_for(stream, crate::tenant::Access::Subscribe) {
                 Resolved::Denied => {
                     reply_import_not_granted(out);
                     return Ok(());
                 }
-                Resolved::Cross { name, .. } => (name, self.scope_group_under_self(group_name)),
-                Resolved::Local(name) => (name, group_name.to_string()),
-            };
-        let stream = scoped_stream.as_str();
-        let group = scoped_group.as_str();
-        // The named stream must already exist: a SubTo binds a consume cursor, and consuming an
-        // unknown (never-declared) stream is a typed rejection, never a silent empty subscription.
-        let stream_owned = stream.to_string();
-        // #811 C2: existence keys on the named stream (its own log/subtree), so probe it on
-        // `shard_of(stream)`. Byte-for-byte `with` at K = 1 (`shard_of` → 0).
-        let shard = crate::actor::shard_of(&stream_owned, engine.shard_count());
-        let exists = engine.with_on_shard(shard, move |e| {
-            let available = e.check_available(&stream_owned);
-            available.map(|()| e.stream_exists(&stream_owned))
-        })?;
-        match exists {
-            Ok(true) => {}
-            Ok(false) => {
-                reply_err(
-                    out,
-                    &format!("stream {stream:?} does not exist (declare or publish to it first)"),
-                );
-                return Ok(());
+                Resolved::Cross { name, .. } => (name, self.scope_group_under_self(group)),
+                Resolved::Local(name) => (name, group.to_string()),
             }
-            Err(e) => {
-                reply_err_coded(out, e.code().as_str(), &e.to_string());
-                return Ok(());
-            }
-        }
-        // #693: an additive partition selector addresses ONE partition of a PARTITIONED stream. Validate
-        // it (the stream must be partitioned AND the partition in range) and bind the connection's
-        // consume/ack to that partition — a plain competing subscribe on the partition's OWN sub-log +
-        // its OWN durable per-partition cursor. A selector on a non-partitioned stream, or an
-        // out-of-range partition, is a typed reject (never a silent whole-stream subscribe). Per-partition
-        // key_shared / Tier-S are deferred, so this is the plain competing bind; a whole-stream `SubTo`
-        // (`partition = None`) falls through to the historical named-stream path below unchanged.
-        if let Some(partition) = decoded.partition {
-            // Ephemeral + partition-addressed is a typed reject this slice (#771): the partition
-            // consumer state has its own checkpoint topology (#693) and no membership tracking, so
-            // supporting it is a follow-up, never a silent durable downgrade.
-            if decoded.ephemeral {
-                reply_err(
-                    out,
-                    "ephemeral groups are not supported on a partition-addressed subscribe",
-                );
-                return Ok(());
-            }
-            // A PRIORITY-lane stream (#553) is consumed as a WHOLE — the broker drains the highest
-            // non-empty lane — so a LANE-addressed subscribe on it is a typed reject (you do not address
-            // a priority lane; subscribe to the stream and the broker picks). Checked alongside the range
-            // check in one engine query.
-            let stream_q = stream.to_string();
-            // #811 C2: partition count + priority-mode are per-stream metadata OWNED by
-            // `shard_of(stream)`, so read them on that stream's shard. Byte-for-byte `with` at K = 1
-            // (`shard_of` → 0).
-            let shard = crate::actor::shard_of(stream, engine.shard_count());
-            let (in_range, is_priority) = engine.with_on_shard(shard, move |e| {
-                (
-                    e.partition_count_of(&stream_q)
-                        .is_some_and(|pc| partition < pc.get()),
-                    e.is_priority_stream(&stream_q),
-                )
-            })?;
-            if is_priority {
-                reply_err(
-                    out,
-                    &format!(
-                        "stream {stream:?} is a priority stream (subscribe to it as a whole; the broker \
-                         drains the highest-priority lane first — a lane is not addressable)"
-                    ),
-                );
-                return Ok(());
-            }
-            if !in_range {
-                reply_err(
-                    out,
-                    &format!("partition {partition} is not addressable on stream {stream:?}"),
-                );
-                return Ok(());
-            }
-            // Abandon any prior key_shared membership + registration + leases, exactly as the
-            // whole-stream rebind below, then bind the partition. The registration leave is
-            // stream-aware (#771): switching away from an EPHEMERAL subscription deregisters its
-            // engine-side membership (reaping the group if this was the last member) instead of
-            // orphaning it until disconnect.
-            self.leave_current_key_shared(engine)?;
-            self.leave_current_subscription(engine)?;
-            self.stream = GroupName::from(stream);
-            self.subscription = GroupName::from(group);
-            self.partition = Some(partition);
-            // A lane-addressed subscribe is never priority-mode (rejected above): clear the flag in case
-            // this rebinds away from a prior priority subscription.
-            self.priority_bound = false;
-            self.registered_subscription = false;
-            self.ephemeral_subscription = false;
-            self.joined_key_shared = false;
-            reply(out, FrameType::Ok, &[]);
-            return Ok(());
-        }
-        // The durability-mode conflict gate (#771), fail-closed BOTH ways before anything rebinds:
-        // an EPHEMERAL SubTo registers through the engine's eager-create verb (which itself rejects
-        // a durable-state conflict), and a DURABLE SubTo onto a group that is live as ephemeral is
-        // rejected here — a durable consumer must never silently drain a group whose checkpoint
-        // writers are suppressed and which reaps out from under it.
-        let member = self.member_id.0;
-        let same_binding = *self.stream == *stream && *self.subscription == *group;
-        if decoded.ephemeral {
-            // Register the NEW ephemeral subscription FIRST (mirroring `handle_sub`'s register-
-            // before-deregister discipline), so a rejected subscribe leaves the connection's
-            // current subscription fully intact.
-            let stream_q = stream.to_string();
-            let group_q = group.to_string();
-            // #811 C2: register the ephemeral named subscription on the target stream's OWN shard.
-            let shard = crate::actor::shard_of(stream, engine.shard_count());
-            match engine.with_on_shard(shard, move |e| {
-                e.subscribe_ephemeral_in_stream(&stream_q, &group_q, member)
-            })? {
-                Ok(()) => {}
-                Err(e) => {
-                    reply_err_coded(out, e.code().as_str(), &e.to_string());
-                    return Ok(());
-                }
-            }
-        } else {
-            let stream_q = stream.to_string();
-            let group_q = group.to_string();
-            // #811 C2: probe the ephemeral conflict on the target stream's OWN shard.
-            let shard = crate::actor::shard_of(stream, engine.shard_count());
-            if engine.with_on_shard(shard, move |e| {
-                e.is_ephemeral_in_stream(&stream_q, &group_q)
-            })? {
-                reply_err_coded(
-                    out,
-                    crate::codes::ErrorCode::ERR_EPHEMERAL_GROUP_CONFLICT.as_str(),
-                    &format!(
-                        "work-group {group:?} on stream {stream:?} is live as ephemeral: a                          durable subscribe cannot bind it"
-                    ),
-                );
-                return Ok(());
-            }
-        }
-        // Leave any prior key_shared membership (of the OLD stream+group) BEFORE rebinding, so its keys
-        // re-route to the remaining members (#64 follow-up). This reads `self.stream`/`self.subscription`,
-        // so it must run before they are reassigned below; a no-op for a connection that had not joined.
-        self.leave_current_key_shared(engine)?;
-        // Deregister the OLD subscription, stream-aware (#771), BEFORE the binding is reassigned —
-        // UNLESS this SubTo re-binds the very same (stream, group): the registration is idempotent
-        // membership, and a same-binding leave would remove the member just re-registered above
-        // (reaping a re-subscribed ephemeral group out from under it). Switching away from an
-        // ephemeral subscription deregisters its engine-side membership (reaping the group if this
-        // was the last member); the durable named path had no registration to leave (#676), so it
-        // is byte-for-byte unchanged.
-        if !same_binding {
-            self.leave_current_subscription(engine)?;
-        }
-        // Switching to a named stream abandons this connection's default-stream leases (they redeliver
-        // there after the visibility timeout); the named subscription starts clean. A DURABLE
-        // per-stream work-group is created lazily on the first named poll under the per-stream group
-        // cap (#676); an EPHEMERAL one was just eagerly created above (#771).
-        self.stream = GroupName::from(stream);
-        self.subscription = GroupName::from(group);
-        // A whole-stream SubTo consumes the stream as a whole (#693): clear any prior partition binding.
-        self.partition = None;
-        // #553: a whole-stream SubTo onto a PRIORITY stream binds the priority consume path (the Flow
-        // poll + Ack route through `poll_priority` / `ack_priority`, draining the highest-priority lane
-        // first). A non-priority whole-stream subscribe clears it (byte-for-byte the pre-#553 path). One
-        // engine query; a false for every non-priority stream.
-        let stream_p = stream.to_string();
-        // #811 C2: the priority-mode flag is per-stream metadata OWNED by `shard_of(stream)`, so read it
-        // on that stream's shard — parity with the key_shared + streaming sets routed just below.
-        // Byte-for-byte `with` at K = 1 (`shard_of` → 0).
-        let shard = crate::actor::shard_of(stream, engine.shard_count());
-        self.priority_bound =
-            engine.with_on_shard(shard, move |e| e.is_priority_stream(&stream_p))?;
-        // A DURABLE named-stream consume does not register in the default-stream broadcast subscriber
-        // set (#676); an EPHEMERAL one registers per-stream membership (#771) that the leave path
-        // routes by `self.stream`.
-        self.registered_subscription = decoded.ephemeral;
-        self.ephemeral_subscription = decoded.ephemeral;
-        // If the named group is configured key_shared (#64 follow-up), put THIS stream's group into that
-        // mode and join as a member so this connection's keys route to it — the named twin of the default
-        // stream's SUB path. The same server-side `is_configured_key_shared(group)` set governs it (a
-        // group name configured key_shared is key_shared wherever it is used), but the router + membership
-        // live on the per-stream work-group, so two streams sharing a group name route over independent
-        // member sets. A failure to enable the mode leaves the group plain competing (surfaced on the
-        // first FLOW as today), so SubTo stays infallible here: only join when the mode is actually active.
-        let stream_name = self.stream.clone();
-        let sub = self.subscription.clone();
-        let member = self.member_id.0;
-        // #811 C2: enable key_shared + join membership on THIS stream's OWN per-stream work-group shard.
-        let shard = crate::actor::shard_of(&stream_name, engine.shard_count());
-        let joined = engine.with_on_shard(shard, move |e| {
-            if e.is_configured_key_shared(&sub)
-                && e.set_key_ordering_in_stream(&stream_name, &sub, KeyOrdering::KeyShared)
-                    .is_ok()
-            {
-                e.join_member_in_stream(&stream_name, &sub, member);
-                true
-            } else {
-                false
-            }
-        })?;
-        self.joined_key_shared = joined;
-        // Apply the connection's negotiated DEFAULT consume tier (#543 / #681 follow-up) to the newly-
-        // subscribed NAMED group, the twin of the default stream's `handle_sub` marking: mark THIS stream's
-        // group streaming ONLY when the connection default is Tier-S, and NEVER clear it, so a `SubTo` that
-        // does not explicitly pick a tier consumes at the connection's Tier-S default on its OWN per-stream
-        // cursor (keyed by (stream, group)). Best-effort at SubTo time (the streaming fetch re-checks the
-        // mode and rejects a non-streaming group), so `SubTo` stays infallible for the tier selection and a
-        // transient engine error does not strand the subscription. The default tier is already gated by the
-        // streaming capability bit at Connect (a Tier-S default is forced to Tier-W when the client did not
-        // advertise the capability), so a pre-streaming client never reaches this branch.
-        if self.default_tier == ConsumeTier::Streaming {
-            let stream_name = self.stream.clone();
-            let sub = self.subscription.clone();
-            // #811 C2: mark THIS stream's group streaming on the stream's OWN shard.
-            let shard = crate::actor::shard_of(&stream_name, engine.shard_count());
-            engine.with_on_shard(shard, move |e| {
-                let _ = e.set_streaming_in_stream(&stream_name, &sub, true);
-            })?;
-        }
-        reply(out, FrameType::Ok, &[]);
-        Ok(())
+        };
+        let to = Subscription {
+            partition: decoded.partition,
+            is_ephemeral: decoded.ephemeral,
+            ..Subscription::to(&stream, &group)
+        };
+        self.subscribe_to(engine, &to, out)
     }
 
     /// Handles a `BindSubject` (#585, M2-I9): BIND a subject PATTERN to a stream. Routes to the engine's
@@ -5473,7 +5064,6 @@ impl Session {
     /// work-group (single-home). A wildcard subject that single-home-resolves (covers exactly one bound
     /// stream) is accepted; a wildcard covering MANY bound streams is `AmbiguousSubject` here (the
     /// multi-stream wildcard fan-out subscribe is the flagged later issue, not this PR).
-    #[allow(clippy::too_many_lines)] // two filter-mode arms + the #765 tenant subject scoping
     fn handle_sub_subject<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
@@ -5507,9 +5097,7 @@ impl Session {
             reply_err(out, "group name must be valid UTF-8");
             return Ok(());
         };
-        // #1170 (ITEM 4): reject a `/` in the RAW client group name BEFORE it is scoped (own OR
-        // cross-tenant), so it can never collide with a server-scoped group key.
-        if reject_delimited_group_name(group.as_bytes(), out) {
+        if !self.can_ask_for_group(group.as_bytes(), false, out) {
             return Ok(());
         }
         // PER-SUBJECT FILTERED consume (#594, filter_mode == 1): fail-closed on the capability, bind the
@@ -5531,21 +5119,12 @@ impl Session {
                 reply_err(out, &format!("invalid subject pattern: {e}"));
                 return Ok(());
             }
-            // Resolve the covering NAMED stream from the pattern's bindings and bind the filter on THAT
-            // stream's group (#594-B); a filter not owned by exactly one named stream resolves to the
-            // DEFAULT stream (`""`), keeping the #594-A default-stream path BYTE-FOR-BYTE. The filter is
-            // a per-GROUP property (D3: shared by every consumer in the group, so the durable cursor
-            // stays coherent). Resolve + bind run in ONE actor job.
-            // #765/#1163: resolve the filter PATTERN through the cross-tenant import/export layer
-            // (SUBSCRIBE direction). Own case: `<tenant>.<pattern>`, covering ONLY this tenant's
-            // subjects, falling back to the tenant's OWN default stream — NEVER the shared root ("").
-            // CROSS case (a matching subscribe-granting export): the pattern is EXPORTER-scoped
-            // (`<exporter>.<pattern>`), the fallback stream is the EXPORTER's default stream, and the
-            // group is scoped under the IMPORTER — so the importer reads the exporter's covering stream
-            // through an isolated cursor `(<exporter> stream, <importer>/group)` and can never advance
-            // the exporter's own group cursors. A requested pattern that widens past the grant (or with
-            // no export) → a typed `ERR_IMPORT_NOT_GRANTED` reject.
-            let (pattern_owned, owner, group_owned) =
+            // The stream is the only one that has all subjects of the pattern. If there is none, it is the default stream. A
+            // later binding can change that, but not for a consumer that has subscribed before.
+            //
+            // #765/#1163: a tenant only gets its own subjects and those that another tenant shares with it. For those, it is
+            // about the streams of that tenant, and the group gets the name of the tenant that reads.
+            let (pattern, owner, group) =
                 match self.resolve_subject_for(subject, crate::tenant::Access::Subscribe) {
                     Resolved::Denied => {
                         reply_import_not_granted(out);
@@ -5560,50 +5139,16 @@ impl Session {
                 Some(tenant) => tenant.scope_stream(""),
                 None => String::new(),
             };
-            let group_bind = group_owned.clone();
-            // #811 C2: this filter-bind resolves its covering stream IN-JOB (see the ROUTE-EXEMPT note
-            // below), so it stays on `with` — atomic resolve+set on shard 0, byte-for-byte at K=1.
-            let (resolved_stream, set) = engine.with(move |e| {
-                let stream = e
-                    .covering_named_stream_for_filter(&pattern_owned, owner.as_ref())
-                    .map_or(default_stream, |id| id.name().to_string());
-                // ROUTE-EXEMPT(#811): `set_subject_filter_in_stream` DOES write per-stream state (it
-                // mints/updates the resolved stream's OWN per-shard work-group + filter), so on the face
-                // of it this is a routable per-stream verb. The blocker is the SHARD KEY, not the write:
-                // the target `stream` is resolved HERE, IN-JOB, from the binding ENTRIES
-                // (`covering_named_stream_for_filter` reduces `bindings.entries` by pattern-subset — a
-                // GLOBAL registry, NOT the wait-free subject snapshot the C3 publish path reads), so the
-                // caller cannot pick `shard_of(stream)` BEFORE dispatch. The only correct K > 1 route is a
-                // TWO-PHASE resolve-on-shard-0 → set-on-`shard_of(resolved)`, which needs the binding
-                // registry shared off-actor (owner-gated, C6) AND breaks the current ATOMIC resolve+set
-                // (a TOCTOU window opens between the two dispatches) — i.e. it is NOT byte-for-byte at
-                // K = 1. So the resolve+set stays ONE job on shard 0 (byte-for-byte at K = 1). This is an
-                // explicit, reviewed exemption from the route-completeness lint — never a missed site.
-                let set =
-                    e.set_subject_filter_in_stream(&stream, &group_bind, Some(&pattern_owned));
-                (stream, set)
+            let its_pattern = pattern.clone();
+            let stream = engine.with(move |e| {
+                let stream = e.covering_named_stream_for_filter(&its_pattern, owner.as_ref());
+                stream.map_or(default_stream, |id| id.name().to_string())
             })?;
-            if let Err(e) = set {
-                reply_err_coded(out, e.code().as_str(), &e.to_string());
-                return Ok(());
-            }
-            // Deregister the OLD subscription, stream-aware (#771), BEFORE rebinding: switching
-            // away from an EPHEMERAL subscription must release its engine-side membership (and
-            // reap the group if this was the last member) rather than orphan it until disconnect.
-            self.leave_current_subscription(engine)?;
-            // Bind this connection's consume path to the resolved stream (`""` = default) + the group
-            // (scoped under the importer on the cross-tenant path).
-            self.stream = GroupName::from(resolved_stream.as_str());
-            self.subscription = GroupName::from(group_owned.as_str());
-            // A subject subscribe binds the stream as a whole (#693): clear any partition binding.
-            self.partition = None;
-            // #553: a subject subscribe is never priority-mode (priority streams have no subjects).
-            self.priority_bound = false;
-            self.registered_subscription = false;
-            self.ephemeral_subscription = false;
-            self.joined_key_shared = false;
-            reply(out, FrameType::Ok, &[]);
-            return Ok(());
+            let to = Subscription {
+                filter: Some(&pattern),
+                ..Subscription::to(&stream, &group)
+            };
+            return self.subscribe_to(engine, &to, out);
         }
         // A filter_mode byte the server does not understand (a future mode) on an old server is
         // fail-closed rejected rather than silently treated as single-home, so a client can never
@@ -5612,19 +5157,13 @@ impl Session {
             reply_err(out, "unsupported sub-subject filter_mode");
             return Ok(());
         }
-        // Resolve the subject to its single bound stream INSIDE the actor (through this connection's
-        // cache, moved in and back out). A wildcard subject is parsed as a literal here only for the
-        // single-home walk — `Subject::parse_literal` rejects a wildcard, so a wildcard subject that the
-        // client sends is resolved through the engine's pattern-aware path below instead. To keep the
-        // bind simple and single-home, resolve via `resolve_subject` (literal) and fall back to a typed
-        // reject for a non-literal/unbound/ambiguous subject.
         // #765/#1163: resolve the (single-home LITERAL) subject through the cross-tenant import/export
         // layer (SUBSCRIBE direction). Own case: `<tenant>.<subject>`, reading only this tenant's
         // bindings. CROSS case (a matching subscribe-granting export covers this concrete subject): the
         // subject is EXPORTER-scoped so the single-home resolve binds the EXPORTER's covering stream,
         // with the group scoped under the IMPORTER for cursor isolation. An unbound-within-tenant
         // subject is the standard NoStreamForSubject reject; an alias with no export → typed reject.
-        let (subject_owned, owner, group_owned, is_import) =
+        let (subject, owner, group, is_import) =
             match self.resolve_subject_for(subject, crate::tenant::Access::Subscribe) {
                 Resolved::Denied => {
                     reply_import_not_granted(out);
@@ -5643,7 +5182,7 @@ impl Session {
         let resolved = {
             let snapshot = engine.binding_snapshot();
             let cache = &mut self.subject_cache;
-            resolve_subject_cached(&snapshot, cache, &subject_owned, owner.as_ref())
+            resolve_subject_cached(&snapshot, cache, &subject, owner.as_ref())
         };
         let stream = match resolved {
             Ok(id) => id,
@@ -5652,34 +5191,12 @@ impl Session {
                 return Ok(());
             }
         };
-        if is_import {
+        let to = Subscription {
             // The other tenant shares the messages with this subject, not the stream that they are in.
-            let shard = crate::actor::shard_of(stream.name(), engine.shard_count());
-            let (id, group) = (stream.clone(), group_owned.clone());
-            let set = engine.with_on_shard(shard, move |e| {
-                e.set_subject_filter_in_stream(id.name(), &group, Some(&subject_owned))
-            })?;
-            if let Err(e) = set {
-                reply_err_coded(out, e.code().as_str(), &e.to_string());
-                return Ok(());
-            }
-        }
-        // Deregister the OLD subscription, stream-aware (#771), BEFORE rebinding — see the
-        // filtered arm above; an ephemeral subscription left behind must reap, not linger.
-        self.leave_current_subscription(engine)?;
-        // Bind this connection's consume path to the resolved stream + the requested work-group, exactly
-        // as a `SubTo` binds an explicit stream id (the resolved stream is already declared by its bind).
-        self.stream = GroupName::from(stream.name());
-        self.subscription = GroupName::from(group_owned.as_str());
-        // A subject subscribe binds the stream as a whole (#693): clear any partition binding.
-        self.partition = None;
-        // #553: a subject subscribe is never priority-mode (priority streams have no subjects).
-        self.priority_bound = false;
-        self.registered_subscription = false;
-        self.ephemeral_subscription = false;
-        self.joined_key_shared = false;
-        reply(out, FrameType::Ok, &[]);
-        Ok(())
+            filter: is_import.then_some(subject.as_str()),
+            ..Subscription::to(stream.name(), &group)
+        };
+        self.subscribe_to(engine, &to, out)
     }
 
     fn handle_unsub<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
@@ -5691,12 +5208,7 @@ impl Session {
             reply_err(out, "not connected");
             return Ok(());
         }
-        // Leave the key_shared group (if any) so its keys re-route, then revert to the default
-        // group and drop any outstanding named-group leases (they redeliver after the timeout).
-        self.leave_current_key_shared(engine)?;
-        // Deregister this connection as an active subscriber (#288), freeing the group's broadcast
-        // slot for a later subscriber. A no-op for an unregistered (default-group) connection.
-        self.leave_current_subscription(engine)?;
+        self.leave_group(engine)?;
         // The named group this connection is leaving. Captured BEFORE clearing the subscription so
         // the explicit-Unsub eviction (#277) can target it: if it is now fully caught up with no
         // in-flight leases, it is immediately reclaimable rather than waiting out the idle window.
@@ -5713,82 +5225,6 @@ impl Session {
             })?;
         }
         reply(out, FrameType::Ok, &[]);
-        Ok(())
-    }
-
-    /// Leaves the currently-subscribed `key_shared` group's live-member set (#64), if this
-    /// connection had joined one. Idempotent and a no-op for a plain competing subscription, so it
-    /// is safe to call on every subscription switch, UNSUB, and connection close. The engine keeps
-    /// the departed member's in-flight records leased until they drain or expire (the drain-or-expire
-    /// guard), so its keys do not jump to a new owner mid-record.
-    ///
-    /// # Errors
-    /// Returns [`SessionError::ActorGone`] if the actor exited before the leave could run. A no-op
-    /// (no round-trip) when this connection had not joined a `key_shared` group.
-    pub fn leave_current_key_shared<
-        F: Filesystem + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
-        &mut self,
-        engine: &E,
-    ) -> Result<(), SessionError> {
-        if self.joined_key_shared {
-            let group = self.subscription.clone();
-            let stream = self.stream.clone();
-            let member = self.member_id.0;
-            // #811 C2: leave the key_shared membership on the bound stream's shard (default → shard 0).
-            let shard = crate::actor::shard_of(&stream, engine.shard_count());
-            engine.with_on_shard(shard, move |e| {
-                // The membership is per-(stream, group) (#64 follow-up): a named-stream subscription
-                // leaves THIS stream's router, the default stream (`""`) the default-group router.
-                if stream.is_empty() {
-                    e.leave_member_in(&group, member);
-                } else {
-                    e.leave_member_in_stream(&stream, &group, member);
-                }
-            })?;
-            self.joined_key_shared = false;
-        }
-        Ok(())
-    }
-
-    /// Deregisters this connection as an active subscriber of its current group (#288), if it had
-    /// registered one. Idempotent and a no-op for an unregistered (default-group) connection, so it
-    /// is safe to call on every subscription switch, UNSUB, and connection close. Freeing the slot
-    /// lets a later consumer take over a broadcast group whose previous lone subscriber has left.
-    ///
-    /// # Errors
-    /// Returns [`SessionError::ActorGone`] if the actor exited before the deregister could run. A
-    /// no-op (no round-trip) when this connection had not registered a subscription.
-    pub fn leave_current_subscription<
-        F: Filesystem + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
-        &mut self,
-        engine: &E,
-    ) -> Result<(), SessionError> {
-        if self.registered_subscription {
-            let group = self.subscription.clone();
-            let stream = self.stream.clone();
-            let member = self.member_id.0;
-            // #811 C2: deregister the subscription on the bound stream's shard (default → shard 0).
-            let shard = crate::actor::shard_of(&stream, engine.shard_count());
-            engine.with_on_shard(shard, move |e| {
-                // Routed per-stream (#771), like `leave_current_key_shared`: an EPHEMERAL
-                // named-stream subscription registered membership on THAT stream's group (and the
-                // leave is what triggers its reap when this member was the last). Only ephemeral
-                // subscriptions register on a named stream today, so the default-stream arm is
-                // byte-for-byte the historical behavior.
-                if stream.is_empty() {
-                    e.unsubscribe_in(&group, member);
-                } else {
-                    e.unsubscribe_in_stream(&stream, &group, member);
-                }
-            })?;
-            self.registered_subscription = false;
-        }
         Ok(())
     }
 }
@@ -6011,7 +5447,7 @@ fn reply_err_coded(out: &mut Vec<u8>, code_token: &str, message: &str) {
 /// e.g. an exporter naming a group `<importer>/orders` that shares the cursor an importer's
 /// `<importer>/orders` guest group keys to. That is un-forgeable BY an importer and only
 /// self-inflicted, but it is a cheap footgun to forbid; forbidding it ALSO keeps the retention-floor
-/// guest classification ([`crate::engine::Engine`]'s `min_committed_offset_named`, ITEM 1) precise,
+/// guest classification ([`crate::engine::Engine`]'s `first_needed`, ITEM 1) precise,
 /// since a same-tenant own group is then guaranteed to carry NO `/` and can never be mistaken for a
 /// foreign importer's `<importer>/…` cursor. Applied to the RAW client bytes at the wire ingress,
 /// BEFORE any server scoping, so a legitimately server-scoped group (which does contain `/`) is never
@@ -6833,6 +6269,7 @@ pub(crate) mod tests {
     use crate::engine::{DiskFullPolicy, Engine, EngineConfig, Poll};
     use ironbus_core::clock::ManualClock;
     use ironbus_core::delivery::DeliveryConfig;
+    use ironbus_core::keyshared::KeyOrdering;
     use ironbus_core::lease::{Held, LeaseConfig};
     use ironbus_core::types::RecordFlags;
     use ironbus_proto::message::{
@@ -6846,6 +6283,7 @@ pub(crate) mod tests {
 
     mod consumer;
     mod large;
+    mod members;
     mod numbered;
     mod parts;
     mod passes;
@@ -6870,9 +6308,7 @@ pub(crate) mod tests {
     /// defense-in-depth even though today they read only GLOBAL aggregates) — cuts each file's `mod tests`
     /// out (so this very verb list and the fixtures' direct `&mut Engine` calls are not scanned), then for
     /// every enumerated verb call locates its ENCLOSING dispatch opener (the NEAREST preceding `.with(` vs
-    /// `.with_on_shard(`). A verb under a plain `.with(` FAILS, UNLESS that closure carries an explicit
-    /// `ROUTE-EXEMPT(#811)` marker (the single filtered-subscribe site whose target stream is resolved
-    /// IN-JOB from the GLOBAL binding registry — see its documented rationale in `handle_sub_subject`).
+    /// `.with_on_shard(`). A verb under a plain `.with(` FAILS.
     ///
     /// `PER_STREAM_VERBS` is the EXHAUSTIVE per-named-stream surface (every `engine.rs` method that
     /// resolves `StreamId::named(stream)` and touches THAT stream's own log / durable cursors / work-group
@@ -6883,8 +6319,7 @@ pub(crate) mod tests {
     /// GLOBAL subject-binding registry (`bind_subject`, read off-actor via `binding_snapshot`), the GLOBAL
     /// txn 2PC coordinator (`txn_prepare`/`txn_commit`/`txn_rollback`, keyed by `txn_id` — the stream is
     /// only the eventual-produce destination metadata), and the broker-global mirror config
-    /// (`is_mirror_read_only`) / key-shared config (`is_configured_key_shared`). Those are owner-gated
-    /// C5/C6 subsystems, out of scope for this inert-at-K=1 phase.
+    /// (`is_mirror_read_only`). Those are owner-gated C5/C6 subsystems, out of scope for this inert-at-K=1 phase.
     #[test]
     fn every_named_stream_verb_routes_through_with_on_shard() {
         const PER_STREAM_VERBS: &[&str] = &[
@@ -6931,9 +6366,10 @@ pub(crate) mod tests {
             "stream_resolve_time_in_stream",
             "stream_commit_in_stream",
             // Per-stream subscription + membership.
-            "subscribe_ephemeral_in_stream",
+            "subscribe",
+            "unsubscribe",
             "is_ephemeral_in_stream",
-            "unsubscribe_in_stream",
+            "subscriber_count_in_stream",
             "join_member_in_stream",
             "leave_member_in_stream",
             "pause_group_in_stream",
@@ -6989,16 +6425,11 @@ pub(crate) mod tests {
                         _ => true,
                     };
                     if enclosed_by_plain_with {
-                        // Honor the explicit exemption: the closure body (opener → verb) carries a
-                        // `ROUTE-EXEMPT(#811)` marker whose rationale lives at the call site.
-                        let body = plain.map_or("", |p| &prod[p..idx]);
-                        if !body.contains("ROUTE-EXEMPT") {
-                            let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
-                            violations.push(format!(
-                                "`{verb}` at {fname}:{line} is dispatched through plain `with` — it must \
-                                 go through `with_on_shard(shard_of(stream), …)`"
-                            ));
-                        }
+                        let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                        violations.push(format!(
+                            "`{verb}` at {fname}:{line} is dispatched through plain `with`, it must go \
+                             through `with_on_shard(shard_of(stream), …)`"
+                        ));
                     }
                 }
             }
@@ -8563,7 +7994,11 @@ pub(crate) mod tests {
             vec![b"a".to_vec()],
             "A leases offset 0"
         );
-        assert_eq!(e.with(|eng| eng.subscriber_count_in("g")).unwrap(), 1);
+        assert_eq!(
+            e.with(|eng| eng.subscriber_count_in_stream("", "g"))
+                .unwrap(),
+            1
+        );
         // Consumer B (member 2) subscribes to the SAME broadcast group: the SUB is REJECTED (the
         // exploit's step 3), so B never gets to lease offset 1.
         let mut b = Session::with_member_id(MemberId::new(2));
@@ -8585,7 +8020,11 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&msg)
         );
         // Still exactly one subscriber; B never registered.
-        assert_eq!(e.with(|eng| eng.subscriber_count_in("g")).unwrap(), 1);
+        assert_eq!(
+            e.with(|eng| eng.subscriber_count_in_stream("", "g"))
+                .unwrap(),
+            1
+        );
         // The lone consumer A drains the rest in order: no offset is skipped.
         let mut out = Vec::new();
         a.process(&e, &frame(FrameType::Flow, &5u32.to_le_bytes()), &mut out)
@@ -8617,18 +8056,19 @@ pub(crate) mod tests {
         // Consumer A (member 1) subscribes: accepted, it is the lone subscriber.
         let mut a = connect_and_sub(&e, MemberId::new(1), b"g");
         assert_eq!(
-            e.with(|eng| eng.subscriber_count_in("g")).unwrap(),
+            e.with(|eng| eng.subscriber_count_in_stream("", "g"))
+                .unwrap(),
             1,
             "A holds the group-of-one slot"
         );
         // A's connection DROPS. The server runs this exact cleanup pair on every connection exit
         // (see `handle_connection`), so calling it here replays an abrupt disconnect, not a graceful
         // UNSUB. Both are best-effort and idempotent.
-        a.leave_current_key_shared(&e).unwrap();
-        a.leave_current_subscription(&e).unwrap();
+        a.leave_group(&e).unwrap();
         drop(a);
         assert_eq!(
-            e.with(|eng| eng.subscriber_count_in("g")).unwrap(),
+            e.with(|eng| eng.subscriber_count_in_stream("", "g"))
+                .unwrap(),
             0,
             "the disconnect freed the slot"
         );
@@ -8648,7 +8088,8 @@ pub(crate) mod tests {
             "B's SUB to the freed broadcast group succeeds"
         );
         assert_eq!(
-            e.with(|eng| eng.subscriber_count_in("g")).unwrap(),
+            e.with(|eng| eng.subscriber_count_in_stream("", "g"))
+                .unwrap(),
             1,
             "B now holds the group-of-one slot"
         );
@@ -8869,7 +8310,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(one_response(&out).0, FrameType::Ok);
         assert!(
-            e.engine_mut().is_streaming_in("orders"),
+            e.engine_mut().is_streaming_in_stream("", "orders"),
             "the unmarked subscription consumes at the connection's Tier-S default"
         );
     }
@@ -8882,9 +8323,9 @@ pub(crate) mod tests {
         // the explicit choice wins. Symmetrically, a Tier-S default does not require the explicit call.
         let e = DirectEngine::new(engine());
         // The explicit per-subscription Tier-S selection lands FIRST (as #544 exposes it on the engine).
-        e.with(|eng| eng.set_streaming_in("orders", true).unwrap())
+        e.with(|eng| eng.set_streaming_in_stream("", "orders", true).unwrap())
             .unwrap();
-        assert!(e.engine_mut().is_streaming_in("orders"));
+        assert!(e.engine_mut().is_streaming_in_stream("", "orders"));
 
         // A streaming-capable client with a Tier-W (default) connection default subscribes to it.
         let mut s = Session::new();
@@ -8906,7 +8347,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(one_response(&out).0, FrameType::Ok);
         assert!(
-            e.engine_mut().is_streaming_in("orders"),
+            e.engine_mut().is_streaming_in_stream("", "orders"),
             "the explicit per-subscription Tier-S selection is NOT cleared by a Tier-W-default SUB: \
              the explicit tier overrides the connection default"
         );
@@ -8947,7 +8388,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(one_response(&out).0, FrameType::Ok);
         assert!(
-            !e.engine_mut().is_streaming_in("orders"),
+            !e.engine_mut().is_streaming_in_stream("", "orders"),
             "a pre-streaming client's subscription stays Tier-W despite the Tier-S default"
         );
 
@@ -8961,7 +8402,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(one_response(&out2).0, FrameType::Ok);
         assert!(
-            !e.engine_mut().is_streaming_in("legacy"),
+            !e.engine_mut().is_streaming_in_stream("", "legacy"),
             "an old client's subscription is Tier-W, byte-for-byte today's behavior"
         );
     }
@@ -9056,7 +8497,7 @@ pub(crate) mod tests {
     fn batch_session(e: &DirectEngine<InMemoryFs, ManualClock>, group: &[u8]) -> Session {
         e.with({
             let g = String::from_utf8(group.to_vec()).unwrap();
-            move |eng| eng.set_streaming_in(&g, true).unwrap()
+            move |eng| eng.set_streaming_in_stream("", &g, true).unwrap()
         })
         .unwrap();
         let mut s = Session::new();
@@ -9351,7 +8792,9 @@ pub(crate) mod tests {
             produce_named_kh(&e, "orders", b"", b"", &i.to_le_bytes());
         }
         // Default-stream streaming consumer.
-        e.engine_mut().set_streaming_in("gd", true).unwrap();
+        e.engine_mut()
+            .set_streaming_in_stream("", "gd", true)
+            .unwrap();
         let mut def_s = Session::new();
         let mut def_out = Vec::new();
         def_s
@@ -9626,7 +9069,7 @@ pub(crate) mod tests {
         let mut batch_s = batch_session(&e, b"s");
         let mut plain_s = {
             // A batch-INCAPABLE (streaming-only) consumer: it gets per-record Deliver frames.
-            e.with(|eng| eng.set_streaming_in("s", true).unwrap())
+            e.with(|eng| eng.set_streaming_in_stream("", "s", true).unwrap())
                 .unwrap();
             let mut s = Session::new();
             let mut out = Vec::new();
@@ -9862,7 +9305,7 @@ pub(crate) mod tests {
         );
         let mut batch_s = batch_session(&e, b"s");
         let mut plain_s = {
-            e.with(|eng| eng.set_streaming_in("s", true).unwrap())
+            e.with(|eng| eng.set_streaming_in_stream("", "s", true).unwrap())
                 .unwrap();
             let mut s = Session::new();
             let mut out = Vec::new();
@@ -10015,7 +9458,7 @@ pub(crate) mod tests {
         ) -> Session {
             e.with({
                 let g = String::from_utf8(group.to_vec()).unwrap();
-                move |eng| eng.set_streaming_in(&g, true).unwrap()
+                move |eng| eng.set_streaming_in_stream("", &g, true).unwrap()
             })
             .unwrap();
             let mut s = Session::new().with_splice_enabled(splice);
@@ -10303,7 +9746,7 @@ pub(crate) mod tests {
             for i in 0..16u8 {
                 produce_kh(&e, &[i], &[i, 1], &[i; 6]);
             }
-            e.with(|eng| eng.set_streaming_in("s", true).unwrap())
+            e.with(|eng| eng.set_streaming_in_stream("", "s", true).unwrap())
                 .unwrap();
             let mut s = Session::new().with_splice_enabled(true);
             let mut scratch = Vec::new();
@@ -10702,7 +10145,7 @@ pub(crate) mod tests {
             for i in 0..16u8 {
                 produce_disk(&e, &[i], &[i, 1], &[i; 6]);
             }
-            e.with(|eng| eng.set_streaming_in("s", true).unwrap())
+            e.with(|eng| eng.set_streaming_in_stream("", "s", true).unwrap())
                 .unwrap();
             // Threshold 0 (`disk_engine`): the first sealed run splices; capture its byte length.
             let len = e
@@ -10793,7 +10236,7 @@ pub(crate) mod tests {
             produce_kh(&e, b"", b"", &[i]);
         }
         // A streaming-but-NOT-batch consumer.
-        e.with(|eng| eng.set_streaming_in("s", true).unwrap())
+        e.with(|eng| eng.set_streaming_in_stream("", "s", true).unwrap())
             .unwrap();
         let mut s = Session::new();
         let mut out = Vec::new();
@@ -10880,7 +10323,7 @@ pub(crate) mod tests {
         let mut s2 = connect_and_sub(&e, m2, b"shared");
         // The SUB put the group into key_shared mode and joined both members.
         assert_eq!(
-            e.engine_mut().key_ordering_in("shared"),
+            e.engine_mut().key_ordering_in_stream("", "shared"),
             KeyOrdering::KeyShared
         );
         // Find a key owned by m1.
@@ -10888,7 +10331,8 @@ pub(crate) mod tests {
             .map(|n| format!("k{n}").into_bytes())
             .find(|k| {
                 matches!(
-                    e.engine_mut().route_decision_in(
+                    e.engine_mut().route_decision_in_stream(
+                        "",
                         "shared",
                         m1,
                         k,
@@ -11085,7 +10529,7 @@ pub(crate) mod tests {
         produce_keyed(&e, b"some-key", b"b");
         let mut s = connect_and_sub(&e, MemberId::new(1), b"plain");
         assert_eq!(
-            e.engine_mut().key_ordering_in("plain"),
+            e.engine_mut().key_ordering_in_stream("", "plain"),
             KeyOrdering::None,
             "an unconfigured group is not key_shared"
         );
@@ -11108,15 +10552,17 @@ pub(crate) mod tests {
             .set_configured_key_shared_groups(["shared".to_string()]);
         let m = MemberId::new(5);
         let mut s = connect_and_sub(&e, m, b"shared");
+        // Without another consumer, there would be no such group afterwards.
+        connect_and_sub(&e, MemberId::new(6), b"shared");
         assert!(
-            !e.engine_mut().join_member_in("shared", m),
+            !e.engine_mut().join_member_in_stream("", "shared", m),
             "the member is already joined via SUB"
         );
         let mut out = Vec::new();
         s.process(&e, &frame(FrameType::Unsub, b""), &mut out)
             .unwrap();
         assert!(
-            e.engine_mut().join_member_in("shared", m),
+            e.engine_mut().join_member_in_stream("", "shared", m),
             "after UNSUB the member is no longer in the set (re-join changes it)"
         );
     }
@@ -14636,16 +14082,9 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         s.process(&e, &frame(FrameType::Sub, b"orders"), &mut out)
             .unwrap();
-        assert!(
-            !e.engine_mut().has_group("orders"),
-            "SUB alone does not create the group; the first FLOW does"
-        );
+        assert!(e.engine_mut().has_group("orders"), "SUB creates the group");
         let batch = fetch(&mut s, &e, 10);
         assert_eq!(batch.len(), 2, "both messages delivered to the named group");
-        assert!(
-            e.engine_mut().has_group("orders"),
-            "the FLOW created the named group"
-        );
         for (offset, generation) in &batch {
             ack_reply(&mut s, &e, AckOp::Ack, *offset, *generation);
         }
@@ -17216,7 +16655,7 @@ pub(crate) mod tests {
         );
         out.clear();
         assert_eq!(
-            e.engine_mut().subject_filter_in("w"),
+            e.engine_mut().subject_filter_in_stream("", "w"),
             Some("msg.orders.*"),
             "the pattern became the group filter"
         );
@@ -17290,7 +16729,7 @@ pub(crate) mod tests {
         );
         assert!(String::from_utf8_lossy(&body).contains("not negotiated"));
         assert_eq!(
-            e.engine_mut().subject_filter_in("w"),
+            e.engine_mut().subject_filter_in_stream("", "w"),
             None,
             "no filter was bound on the rejected subscribe"
         );
@@ -17449,7 +16888,7 @@ pub(crate) mod tests {
             "the pattern became the NAMED stream group's filter"
         );
         assert_eq!(
-            e.engine_mut().subject_filter_in("w"),
+            e.engine_mut().subject_filter_in_stream("", "w"),
             None,
             "the DEFAULT stream group was NOT bound a filter (the divert went to the named stream)"
         );
@@ -18736,8 +18175,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(delivered_tokens(&out).len(), 1);
         // The exact cleanup pair `handle_connection` runs on EVERY exit path.
-        s.leave_current_key_shared(&e).unwrap();
-        s.leave_current_subscription(&e).unwrap();
+        s.leave_group(&e).unwrap();
         assert!(
             !e.engine_mut().is_ephemeral_in_stream("orders", "g"),
             "the disconnect cleanup reaped the group, leases and all"
@@ -18764,8 +18202,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(one_response(&out).0, FrameType::Ok);
-        assert!(e.engine_mut().is_ephemeral_in("g"));
-        assert_eq!(e.engine_mut().subscriber_count_in("g"), 1);
+        assert!(e.engine_mut().is_ephemeral_in_stream("", "g"));
+        assert_eq!(e.engine_mut().subscriber_count_in_stream("", "g"), 1);
         // Drain + ack on the default stream.
         out.clear();
         s.process(&e, &frame(FrameType::Flow, &5u32.to_le_bytes()), &mut out)
@@ -18774,8 +18212,8 @@ pub(crate) mod tests {
         out.clear();
         s.process(&e, &frame(FrameType::Unsub, b""), &mut out)
             .unwrap();
-        assert!(!e.engine_mut().is_ephemeral_in("g"), "reaped");
-        assert_eq!(e.engine_mut().subscriber_count_in("g"), 0);
+        assert!(!e.engine_mut().is_ephemeral_in_stream("", "g"), "reaped");
+        assert_eq!(e.engine_mut().subscriber_count_in_stream("", "g"), 0);
     }
 
     #[test]
@@ -20249,7 +19687,7 @@ pub(crate) mod tests {
         let mut s1 = tierw_batch_session(&e, m1, b"shared");
         let mut s2 = tierw_batch_session(&e, m2, b"shared");
         assert_eq!(
-            e.engine_mut().key_ordering_in("shared"),
+            e.engine_mut().key_ordering_in_stream("", "shared"),
             KeyOrdering::KeyShared
         );
         let key = (0..2000u32)
@@ -20257,7 +19695,7 @@ pub(crate) mod tests {
             .find(|k| {
                 matches!(
                     e.engine_mut()
-                        .route_decision_in("shared", m1, k, Offset::ZERO),
+                        .route_decision_in_stream("", "shared", m1, k, Offset::ZERO),
                     Some(ironbus_core::keyshared::RouteDecision::Deliver)
                 )
             })

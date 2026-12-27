@@ -131,6 +131,10 @@ impl ErrorCode {
     /// [`EngineError::UnknownStream`].
     pub const ERR_UNKNOWN_STREAM: ErrorCode = ErrorCode("ERR_UNKNOWN_STREAM");
 
+    /// A consumer cannot subscribe to this stream like that, because the stream has partitions or priority levels, or has
+    /// none. Maps [`EngineError::UnsupportedSubscription`].
+    pub const ERR_UNSUPPORTED_SUBSCRIPTION: ErrorCode = ErrorCode("ERR_UNSUPPORTED_SUBSCRIPTION");
+
     /// A client PRODUCE targeted a READ-ONLY cross-cluster MIRROR stream (#623): a mirror's only writer
     /// is the geo mirror-apply path, so a client produce is rejected. Maps
     /// [`EngineError::MirrorReadOnly`].
@@ -268,6 +272,7 @@ impl ErrorCode {
             }
             EngineError::MirrorReadOnly { .. } => Self::ERR_MIRROR_READ_ONLY,
             EngineError::UnknownStream { .. } => Self::ERR_UNKNOWN_STREAM,
+            EngineError::UnsupportedSubscription { .. } => Self::ERR_UNSUPPORTED_SUBSCRIPTION,
             EngineError::InvalidSubject(_) => Self::ERR_INVALID_SUBJECT,
             EngineError::BindRejected(_) => Self::ERR_BIND_REJECTED,
             EngineError::BindingTableFull { .. } => Self::ERR_BINDING_TABLE_FULL,
@@ -493,6 +498,13 @@ mod tests {
                     name: "ghost".to_string(),
                 },
                 ErrorCode::ERR_UNKNOWN_STREAM,
+            ),
+            (
+                EngineError::UnsupportedSubscription {
+                    stream: "orders".to_string(),
+                    reason: "it has no partitions",
+                },
+                ErrorCode::ERR_UNSUPPORTED_SUBSCRIPTION,
             ),
             (
                 EngineError::MirrorReadOnly {

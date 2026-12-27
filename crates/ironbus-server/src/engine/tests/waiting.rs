@@ -648,10 +648,10 @@ fn a_forgotten_group_wakes_up_its_consumers() {
         let mut rig = Rig::open(kind, Fs::new(), config(10, 5));
         let (name, stream) = (rig.kind.name, rig.kind.stream);
         rig.e
-            .subscribe_ephemeral_in_stream(stream, GROUP, CONSUMER)
+            .subscribe(&ephemeral(stream, GROUP), CONSUMER)
             .unwrap();
         let waiter = rig.wait(CONSUMER);
-        rig.e.unsubscribe_in_stream(stream, GROUP, CONSUMER);
+        rig.e.unsubscribe(stream, GROUP, CONSUMER);
         assert!(waiter.is_woken(), "{name}");
         assert!(rig.e.waiting.is_empty(), "{name}");
     }

@@ -1153,8 +1153,8 @@ re-arms the deadline without restarting the stop-the-clock accounting. A paused 
 idle-evicted (#277) mid-pause; once the window elapses the ordinary idle policy applies again.
 In a stream with partitions or priority levels, the group is paused in all of them. If that is
 not possible, because one of them has too many groups, it is paused in none.
-A pause does not count as reading: where a group has not asked for messages yet, retention does not
-keep any for it.
+A pause does not count as reading: where a group has no consumers and has never asked for messages,
+retention does not keep any for it.
 Replies: a body-less `Ok`, or a typed `Err` — `ERR_INVALID_GROUP_NAME` for the default/empty or
 a malformed group, `ERR_UNKNOWN_STREAM` for a never-declared stream, `ERR_TOO_MANY_GROUPS` at
 the group cap (the verb CREATES an absent group, so a pause may precede the group's first
@@ -1166,8 +1166,8 @@ it).
 ### Ephemeral consumer groups (#771, V2-M1)
 
 Source: `message.rs` (`SUBTO_FLAG_EPHEMERAL`, `CONNECT_FLAG2_WANTS_EPHEMERAL_GROUPS`,
-`INFO_FLAG2_EPHEMERAL_GROUPS`), `engine.rs` (`subscribe_ephemeral_in*`, the checkpoint-writer
-gates, the reap). NO new frame tag and NO on-disk format change: the mode rides EXISTING bodies
+`INFO_FLAG2_EPHEMERAL_GROUPS`), `engine/members.rs` (who joins and leaves), `engine.rs` (the
+checkpoint-writer gates, the reap). NO new frame tag and NO on-disk format change: the mode rides EXISTING bodies
 as additive, capability-gated fields.
 
 An EPHEMERAL consumer group is a work-group that leaves NO durable artifacts and is REAPED in
@@ -1187,8 +1187,8 @@ counterpart for a throwaway/monitoring reader that should never pin broker state
   (`INFO_FLAG2_EPHEMERAL_GROUPS` — the historical `Info` flags byte is full), which a client MUST
   require before sending the flag: an OLD server tolerates the appended byte and would otherwise
   silently bind a DURABLE group. The default/empty group is refused
-  (`ERR_INVALID_GROUP_NAME`); a partition-addressed ephemeral subscribe is a typed reject this
-  slice.
+  (`ERR_INVALID_GROUP_NAME`), and so is an ephemeral group of a stream with partitions or priority
+  levels (`ERR_UNSUPPORTED_SUBSCRIPTION`).
 - **No durable artifacts.** Every checkpoint writer is suppressed for the group — the cursor
   (`cursor-<hex>.ckpt`) and attempt-count (`attempts-<hex>.ckpt`) files are never written on ANY
   cadence: the interval gate, the #547 redelivery-driven attempts trigger, the clean-disconnect
@@ -1229,7 +1229,7 @@ counterpart for a throwaway/monitoring reader that should never pin broker state
   `ERR_EPHEMERAL_GROUP_CONFLICT`.
 - **Storage modes.** Named + default streams, in per-stream-log AND shared-WAL (#597) modes (the
   writer gates and the reap resolve the same mode-aware filesystem the checkpoint writers use).
-  Partitioned consume is the one typed-reject carve-out this slice.
+  Streams with partitions or priority levels cannot have ephemeral groups.
 
 ---
 
@@ -1631,6 +1631,7 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_TOO_MANY_STREAMS`            | a request needs a new stream, but the broker has as many as it may have (`max_streams`), or a new stream has more partitions than there is room for. Each partition or priority level counts as one | `EngineError::TooManyStreams` and `EngineError::TooManyPartitions` |
 | `ERR_INVALID_STREAM_NAME`         | a stream name was empty, too long, or non-graphic ASCII, or the stream exists with another number of partitions or priority levels | `EngineError::InvalidStreamName` and `EngineError::StreamExists` |
 | `ERR_UNKNOWN_STREAM`              | a consumer named a stream that does not exist | `EngineError::UnknownStream` |
+| `ERR_UNSUPPORTED_SUBSCRIPTION`    | a consumer cannot subscribe to this stream like that: it named no partition of a stream that has some, one that does not exist, or one of a stream without partitions, or it wanted an ephemeral group or a filter where there are partitions or priority levels | `EngineError::UnsupportedSubscription` |
 | `ERR_MIRROR_READ_ONLY`            | a produce to the mirror of another cluster's stream, which only takes messages from there | `EngineError::MirrorReadOnly` |
 | `ERR_INVALID_SUBJECT`             | a subject or a pattern breaks the grammar | `EngineError::InvalidSubject` |
 | `ERR_BIND_REJECTED`               | with this pattern, looking up a subject could take too long (the fork bound, #568); the bindings stay as they are | `EngineError::BindRejected` |

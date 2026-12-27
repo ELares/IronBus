@@ -7156,14 +7156,13 @@ toYtkjmdU2eQ2pK/3gM=
     }
 
     #[test]
-    fn fetching_an_invalid_group_surfaces_a_server_error() {
+    fn a_group_with_a_bad_name_is_refused() {
         let (addr, shutdown, handle) = start_server();
         let mut c = Client::connect(addr).unwrap();
-        // The name is valid UTF-8, so SUB is accepted; the engine rejects its shape on the
-        // first fetch (a space is not a graphic-ASCII group name), surfaced as a server error.
-        c.subscribe("has space").unwrap();
-        let err = c.fetch(10).unwrap_err();
-        assert!(matches!(err, ClientError::Server(_)), "got {err:?}");
+        let Err(ClientError::Server(refused)) = c.subscribe("has space") else {
+            panic!("a group name cannot have a space");
+        };
+        assert_eq!(refused.code(), Some(ServerErrorCode::InvalidGroupName));
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
     }

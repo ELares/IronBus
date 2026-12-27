@@ -143,8 +143,9 @@ A segment is reclaimed oldest first, and only once every TOUCHED consumer group
 has committed past it, so the slowest consumer's records are never reaped. A group is
 touched once it has ever seen any consumer interaction (a poll, ack, nack, term, or
 progress; for a named broadcast group, a cumulative ack) or has a durable
-cursor or attempts checkpoint from an earlier run. Pausing a group does not touch it, and
-neither does a plain subscription: a consumer has to ask for messages first.
+cursor or attempts checkpoint from an earlier run. Pausing a group does not touch it.
+A group that has consumers counts, too, also before one of them asks for messages. If they
+all leave before that, the group does not count any more.
 The structural default group (the unnamed wire group) of a deployment that only consumes
 through NAMED groups stays untouched, so it does not hold every retention bound at
 offset 0 forever (#424). The moment anything consumes through the default group it gets
@@ -431,9 +432,8 @@ ironbus sub --addr 127.0.0.1:7777 --group workers --max 10 --ack
 Each group has its own committed cursor and its own in-flight lease set over the shared
 log, and every group advances independently: a broadcast group (used by one consumer)
 sees every message, while a competing group (shared by several members) hands each
-message to exactly one member. Group names are 1 to 128 graphic-ASCII bytes; the broker
-enforces the shape and a per-broker group cap on the first fetch and surfaces a bad name
-as an error.
+message to exactly one member. Group names are 1 to 128 graphic-ASCII bytes. The broker
+refuses a subscription with another name, or if the stream already has `--max-groups` groups.
 
 Per-group cursors are durable: each named group checkpoints to its own
 `cursor-<hex(name)>.ckpt` file under `--data-dir` (the default group keeps `cursor.ckpt`),
