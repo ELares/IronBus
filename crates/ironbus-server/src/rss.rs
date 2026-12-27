@@ -363,7 +363,7 @@ pub struct RamFootprintConfig {
 ///   charges the cap exactly as it charges the dedup cap. At the shipped default (`65_536 * ~16 MiB` ≈
 ///   1 TiB) this refuses any small ceiling, so an edge profile MUST lower `--max-prepared` (the
 ///   `edge-tiny` preset does, to a handful of slots, since each slot is a full maximal frame). The
-///   engine HONORS the lowered cap (`Engine::set_txn_max_prepared` retunes the txn table), so the
+///   engine HONORS the lowered cap (`Engine::set_txn_config` retunes the txn table), so the
 ///   charge is a true bound, not a paper one. With the OPTIONAL exact byte budget set
 ///   (`--max-prepared-bytes`, #958) the engine's per-prepare byte accounting instead holds the resident
 ///   sum under that budget, so term 7 charges `max_prepared_bytes` directly — the firm byte bound, the
@@ -468,9 +468,9 @@ pub fn worst_case_buffer_bytes(config: &RamFootprintConfig) -> u64 {
     // 2PC store buffers up to `max_prepared` full half-message records in RAM, keyed by the wire-supplied
     // `txn_id`, so the worst case is every slot holding a maximal record. Bounded only by the configured
     // cap (not the connection count), so the guard charges the cap — the txn sibling of term 6. The
-    // engine honors the lowered cap via `Engine::set_txn_max_prepared`, so this is a real bound.
+    // engine honors the lowered cap via `Engine::set_txn_config`, so this is a real bound.
     // Saturating, so an absurd cap refuses rather than wraps. `.max(1)` mirrors the engine's floor
-    // (`Engine::set_txn_max_prepared` clamps to >= 1), so a configured `0` still charges the one slot
+    // (`TxnTable::set_config` clamps to >= 1), so a configured `0` still charges the one slot
     // the engine will actually admit — matching the `max_prepared` doc.
     // With the exact byte budget SET (#958), the engine's per-prepare accounting holds the resident sum
     // under `max_prepared_bytes`, so that is the FIRM byte bound and term 7 charges it directly — the

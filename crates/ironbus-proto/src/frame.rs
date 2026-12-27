@@ -458,45 +458,23 @@ pub enum FrameType {
     /// unchanged. Body: a [`crate::message::TxnResolveBody`] (the same shape as `TxnCommit`: a
     /// `txn_id` u16-length name in a version/length-framed block).
     TxnRollback,
-    /// Broker → producer TRANSACTIONAL BACK-CHECK (#640 part 2, V2-M8, wire tag 47). The broker pushes
-    /// this UNSOLICITED to a producer whose half message has been `Prepared` (durably buffered,
-    /// invisible) for longer than the back-check timeout WITHOUT a `TxnCommit`/`TxnRollback` — the
-    /// producer is presumed to have CRASHED between prepare and resolve. It asks "what is the state of
-    /// transaction `txn_id`?"; the producer's registered transaction-state listener answers with a
-    /// [`FrameType::TxnCheckResult`] (`Commit`/`Rollback`/`Unknown`). This is the server→producer
-    /// async-PUSH mechanism modeled on the Level-2 [`FrameType::ProduceConfirm`] (tag 22): the broker
-    /// only writes a producer's socket from that producer's own pass, so the producer's listener loop
-    /// drives passes (interleaving `Ping`s, exactly like `produce_confirmed`) and drains this frame. It
-    /// is a NEW append-only tag a non-back-checking client never sees; tags 1-46 are byte-for-byte
-    /// unchanged. Body: a [`crate::message::TxnResolveBody`] (the same shape as `TxnCommit`: a `txn_id`
-    /// u16-length name in a version/length-framed block).
+    /// Broker to producer (#640, tag 47): what became of this transaction? It is open for a while now, so maybe the producer
+    /// that has prepared it is gone. The broker asks the producers of its group ([`FrameType::TxnListen`]). A producer
+    /// can get this after every answer to a request, so one that waits for questions has to send a
+    /// [`FrameType::Ping`] from time to time. It answers with a [`FrameType::TxnCheckResult`]. Body: a
+    /// [`crate::message::TxnResolveBody`].
     TxnCheck,
-    /// Producer → broker TRANSACTIONAL BACK-CHECK RESULT (#640 part 2, V2-M8, wire tag 48). The
-    /// producer's transaction-state listener answers a [`FrameType::TxnCheck`]: it reports the
-    /// transaction's resolution (`Commit`/`Rollback`/`Unknown`). A `Commit` drives the broker through
-    /// the SAME idempotent [`FrameType::TxnCommit`] path (the half message becomes visible exactly
-    /// once); a `Rollback` through the SAME `TxnRollback` path (discarded, never delivered); an
-    /// `Unknown` means "I cannot decide yet" — the back-check schedules a later retry, and after a
-    /// bounded number of attempts the broker applies the SAFE TERMINAL default (Rollback/discard, never
-    /// delivering a message whose outcome is unknowable). IDEMPOTENT/SAFE: a result that arrives after
-    /// the txn already resolved (e.g. the producer answered `Commit` after the terminal Rollback fired,
-    /// or a duplicate result) is refused/no-op by the part-1 `AlreadyResolved` rule — never a flip,
-    /// never a double-resolve. A NEW append-only tag a non-back-checking client never sends; tags 1-47
-    /// are byte-for-byte unchanged. Body: a [`crate::message::TxnCheckResultBody`] (`body_version: u8`,
-    /// `field_len: u16` over `txn_id` u16-length name then a `decision: u8`).
+    /// Producer to broker (#640, tag 48): the answer to a [`FrameType::TxnCheck`]. `Commit` and `Rollback` do the same as
+    /// [`FrameType::TxnCommit`] and [`FrameType::TxnRollback`]. With `Unknown`, nothing happens, and the broker asks again
+    /// later. It only accepts the answer of a producer that belongs to the group of the transaction. The answer is a
+    /// [`FrameType::Ok`], or a [`FrameType::Err`] if the transaction has ended the other way. Body: a
+    /// [`crate::message::TxnCheckResultBody`].
     TxnCheckResult,
-    /// Producer → broker TRANSACTION-LISTENER REGISTRATION (#640 part 2, V2-M8, wire tag 49). A
-    /// producer that runs transactions registers (or re-registers, after a reconnect) the STABLE
-    /// listener GROUP its transaction-state listener answers for, so the broker can ROUTE a
-    /// [`FrameType::TxnCheck`] for an in-doubt half message to whatever connection currently holds that
-    /// group's listener — even a DIFFERENT connection than the one that prepared the half message (the
-    /// crash-and-reconnect case). The group is a producer-chosen stable byte string (e.g. its durable
-    /// producer id); the half message records its owning group at prepare time, and this frame binds the
-    /// group to THIS connection (superseding any prior binding, so a reconnect re-points the route). The
-    /// SUCCESS reply is a body-less [`FrameType::Ok`]; a malformed/over-long group is an
-    /// [`FrameType::Err`]. A NEW append-only tag a non-transactional client never sends; tags 1-48 are
-    /// byte-for-byte unchanged. Body: a [`crate::message::TxnListenBody`] (`body_version: u8`,
-    /// `field_len: u16` over a `group` u16-length name).
+    /// Producer to broker (#640, tag 49): this connection belongs to a group of producers from now on. The transactions that
+    /// it prepares belong to the group as well, and the broker asks this connection about all transactions of the group
+    /// ([`FrameType::TxnCheck`]), also about those that others have prepared. The producer chooses the name of the group, and
+    /// uses the same one again after a crash. The answer is a [`FrameType::Ok`], or a [`FrameType::Err`] if the name is
+    /// empty or not allowed. Body: a [`crate::message::TxnListenBody`].
     TxnListen,
     /// **Interim HMAC peer authentication (#1067).** An HMAC-authenticated raft peer frame: the
     /// shared-secret integrity + origin-auth envelope around a [`FrameType::Raft`] (27) body. Wire body:

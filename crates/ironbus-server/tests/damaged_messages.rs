@@ -661,7 +661,7 @@ fn a_damaged_dead_letter_or_transaction_costs_nothing_but_itself() {
             match Engine::open(disk.clone(), ManualClock::new(), config.clone()) {
                 Ok(engine) => {
                     assert!(starts, "{log}");
-                    let left = engine.dlq_records() + engine.txn_prepared_count() as u64;
+                    let left = engine.dlq_records() + engine.open_transactions() as u64;
                     assert_eq!(left, 20 - damaged.len() as u64, "{log}");
                 }
                 Err(EngineError::Storage(StorageError::Damaged(_))) => assert!(!starts, "{log}"),

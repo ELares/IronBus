@@ -346,7 +346,7 @@ let ack = client.produce_dedup(&PubBody { dedup: Some(dedup), ..message })?;
 
 ### Transactional half-messages
 
-RocketMQ-style two-phase produce: prepare a half message (invisible to consumers), run your local transaction, then commit or roll back — with a crash-safe broker back-check (`TxnCheck`) so a producer that dies mid-transaction never wedges the log. Client-driven via the Rust API (`prepare` / `commit` / `rollback` / `transact`, plus `register_transaction_listener` for the back-check).
+Produce in two steps, as with RocketMQ: prepare a message that no consumer gets, run your local transaction, then commit or roll back. If a producer crashes in between, the broker asks the producers of its group what became of the transaction (`TxnCheck`). If nobody ends it within 15 minutes (`--txn-timeout-ms`), the broker rolls it back. The Rust API has `prepare` / `commit` / `rollback` / `transact`, plus `register_transaction_listener` and `run_transaction_listener` for the questions.
 
 ```rust
 let txn = client.prepare("events", &message)?;

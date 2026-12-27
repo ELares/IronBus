@@ -490,6 +490,9 @@ const DEFAULT_DEDUP_MAX_PRODUCERS: usize = ironbus_core::dedup::DEFAULT_MAX_PROD
 /// boot guard charges; `edge-tiny` lowers it (each slot is a maximal frame). Floored to 1 by the engine.
 const DEFAULT_MAX_PREPARED: usize = ironbus_core::txn::DEFAULT_MAX_PREPARED;
 
+/// How long a transaction can be open before the broker rolls it back (#640).
+const DEFAULT_TXN_TIMEOUT_MS: u64 = ironbus_core::txn::DEFAULT_TXN_TIMEOUT_MS;
+
 /// The disk-full overflow policy parsed from `serve --disk-full-policy` (#82). A platform-neutral,
 /// `Copy` mirror of the engine's policy enum, so it lives in the (non-Unix-gated) `ServeConfig` and
 /// is validated on every platform; the Unix on-disk path maps it to the engine's `DiskFullPolicy`.
@@ -1036,7 +1039,8 @@ USAGE:
                   [--disk-full-policy <drop-new|drop-oldest>]
                   [--storage-mode <per-stream|shared-wal>] [--append-shards <auto|N>]
                   [--key-shared-group <name>]... [--broadcast-group <name>]...
-                  [--visibility-timeout-ms <n>] [--health-addr <host:port>] [--enable-admin]
+                  [--visibility-timeout-ms <n>] [--txn-timeout-ms <ms>]
+                  [--health-addr <host:port>] [--enable-admin]
                   [--log-level <off|error|warn|info|debug|trace>] [--damaged-segments <refuse|accept>]
     ironbus dev   [--seed <n>] [--addr <host:port>] [--health-addr <host:port>]
                   (one-command local quickstart: spins up the broker on an ephemeral temp dir with
@@ -2610,6 +2614,8 @@ struct ServeFlags {
     /// refuses any prepare that would push the resident sum past it, so the refuse-to-boot guard's
     /// term-7 charge is the exact byte budget rather than the worst-case `max_prepared * maximal frame`.
     max_prepared_bytes: Option<u64>,
+    /// How long a transaction can be open before the broker rolls it back (#640). 0 means for good.
+    txn_timeout_ms: Option<u64>,
     /// The durability LEVEL (#341, #379) selected by `--durability-level` / `IRONBUS_DURABILITY_LEVEL`.
     /// `None` resolves to the default `sync` (ack-implies-durable, I2, zero acked loss). An unknown
     /// name is a usage error.
@@ -2984,6 +2990,9 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             }
             "--max-prepared-bytes" => {
                 f.max_prepared_bytes = Some(take_number("--max-prepared-bytes", args, &mut i)?);
+            }
+            "--txn-timeout-ms" => {
+                f.txn_timeout_ms = Some(take_number("--txn-timeout-ms", args, &mut i)?);
             }
             "--disk-full-policy" => {
                 f.disk_full_policy = Some(take_value("--disk-full-policy", args, &mut i)?);
@@ -3853,6 +3862,12 @@ fn parse_serve_flags_with_env_and_reader(
                 f.max_prepared_bytes,
                 env,
                 preset.max_prepared_bytes,
+            )?,
+            txn_timeout_ms: resolve_number(
+                "--txn-timeout-ms",
+                f.txn_timeout_ms,
+                env,
+                DEFAULT_TXN_TIMEOUT_MS,
             )?,
             // The durability level and its interval triggers (#341, #379). The level is resolved
             // above (flag > env > default `sync`); the interval triggers take their defaults when not
@@ -5563,7 +5578,7 @@ fn validate_ram_ceiling(config: &ServeConfig) -> Result<(), CliError> {
         // config whose prepared cap cannot stay under the ceiling is refused (the shipped 65_536 default
         // is ~1 TiB of maximal half-message frames; the edge-tiny preset lowers it). `txn_id` is
         // wire-supplied, so the count is bounded only by this cap, not the connection count. The engine
-        // honors it via `Engine::set_txn_max_prepared`, so the charge is a true bound.
+        // honors it (`Engine::set_txn_config`), so the charge is a true bound.
         max_prepared: u64::try_from(config.max_prepared).unwrap_or(u64::MAX),
         // Term 7's OPTIONAL exact byte budget (#958): `0` = OFF (term 7 charges the worst-case count
         // above); when set the engine's per-prepare byte accounting holds the resident sum under it, so
@@ -5806,7 +5821,7 @@ struct ServeConfig {
     /// txn 2PC store buffers (durable + resident) before a further `TxnPrepare` is refused. The `txn_id`
     /// is wire-supplied and attacker-chosen, so this bounds the resident prepared-payload RAM the
     /// refuse-to-boot guard charges (term 7) — the txn sibling of `dedup_max_producers`. Threaded into
-    /// the engine via `Engine::set_txn_max_prepared`. Default `65_536` (`DEFAULT_MAX_PREPARED`); `edge-tiny`
+    /// the engine via `Engine::set_txn_config`. Default `65_536` (`DEFAULT_MAX_PREPARED`); `edge-tiny`
     /// LOWERS it (each slot is a maximal frame) so the guard fits its 64 MiB ceiling; floored to 1 by the
     /// engine.
     max_prepared: usize,
@@ -5815,8 +5830,10 @@ struct ServeConfig {
     /// accounting refuses any prepare that would push the resident sum past it, so the refuse-to-boot
     /// guard's term-7 charge is the exact byte budget rather than the worst-case `max_prepared * maximal
     /// frame` — the txn sibling of `consumer_credit_bytes`. Threaded into the engine via
-    /// `Engine::set_txn_max_prepared_bytes` (as `None` when `0`). Default `0` (OFF) on every preset.
+    /// `Engine::set_txn_config`. Default `0` (OFF) on every preset.
     max_prepared_bytes: u64,
+    /// How long a transaction can be open before the broker rolls it back (#640). 0 means for good.
+    txn_timeout_ms: u64,
     /// The DURABILITY LEVEL (#341, #379): how an ack relates to the covering `fdatasync`. Default
     /// [`DurabilityLevelArg::Sync`] (ack only after the covering fdatasync, I2, ZERO acked loss on a
     /// power cut), so a zero-config broker is power-loss safe. The relaxed levels weaken I2 by a
@@ -6088,6 +6105,7 @@ impl ServeConfig {
             max_prepared: DEFAULT_MAX_PREPARED,
             // #958: no exact byte budget by default (OFF), so only the count cap binds.
             max_prepared_bytes: 0,
+            txn_timeout_ms: DEFAULT_TXN_TIMEOUT_MS,
             // The bench broker runs the default durable level (#341): ack-implies-durable, the same
             // power-loss-safe guarantee the shipped `serve` default carries.
             durability_level: DurabilityLevelArg::Sync,
@@ -7106,7 +7124,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
          max_retained_bytes={} max_age_ms={} max_messages={} health_liveness_window_ms={} \
          actor_watchdog_bound_ms={} \
          enable_admin={} ram_ceiling_bytes={} dedup_max_ids={} dedup_max_producers={} \
-         max_prepared={} max_prepared_bytes={} \
+         max_prepared={} max_prepared_bytes={} txn_timeout_ms={} \
          durability_level={durability_level} \
          power_loss_safe={power_loss_safe} compression={compression} io_mode={io_mode} \
          flush_interval_ms={} \
@@ -7141,6 +7159,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
         config.dedup_max_producers,
         config.max_prepared,
         config.max_prepared_bytes,
+        config.txn_timeout_ms,
         config.flush_interval_ms,
         config.flush_max_bytes,
         config.async_loss_ack,
@@ -10617,19 +10636,12 @@ fn open_engine_with<F: Filesystem + Clone>(
         let advice = damage_advice(&e, config.damaged_segments);
         CliError::Internal(format!("opening broker {context}: {e}{advice}"))
     })?;
-    // Bound the concurrently-PREPARED transactional half messages (#909): the refuse-to-boot RAM guard
-    // charges `max_prepared * a maximal frame` (term 7), so the engine MUST honor the configured cap
-    // (else the guard's proof is a lie). Applied here at boot (server-side, not on the wire), exactly
-    // like the compaction / key-shared config below; a broker whose txn store is created lazily on the
-    // first `TxnPrepare` picks up the remembered value. `edge-tiny` lowers it so its ceiling fits.
-    engine.set_txn_max_prepared(config.max_prepared);
-    // Wire the OPTIONAL exact byte budget (#958): `0` means OFF (only the count cap above binds), so
-    // pass `None`; a non-zero budget arms the engine's per-prepare byte accounting, making the guard's
-    // term-7 charge the exact byte ceiling. Server-side only, like the count cap above.
-    engine.set_txn_max_prepared_bytes(if config.max_prepared_bytes == 0 {
-        None
-    } else {
-        Some(config.max_prepared_bytes)
+    // The estimate for `--ram-ceiling-bytes` counts on these limits (#909, #958).
+    engine.set_txn_config(ironbus_core::txn::TxnConfig {
+        max_prepared: config.max_prepared,
+        max_prepared_bytes: config.max_prepared_bytes,
+        timeout_ms: config.txn_timeout_ms,
+        ..ironbus_core::txn::TxnConfig::default()
     });
     // Enable OPT-IN key compaction (#337) when `--compact` was passed (OFF by default). It runs the
     // off-hot-path compactor after each produce-path reaper run; it never touches the active segment,
@@ -13686,6 +13698,7 @@ mod tests {
             // #909: the shipped default prepared cap (the guard is off unless a ceiling is set).
             max_prepared: DEFAULT_MAX_PREPARED,
             max_prepared_bytes: 0,
+            txn_timeout_ms: DEFAULT_TXN_TIMEOUT_MS,
             // The default durable level (#341): a test config that does not opt in stays power-loss
             // safe (ack-implies-durable), so an unrelated test never accidentally relaxes durability.
             durability_level: DurabilityLevelArg::Sync,
@@ -18063,6 +18076,7 @@ mod tests {
             // #909: the shipped default prepared cap (the guard is off unless a ceiling is set).
             max_prepared: DEFAULT_MAX_PREPARED,
             max_prepared_bytes: 0,
+            txn_timeout_ms: DEFAULT_TXN_TIMEOUT_MS,
             // The default durable level (#341): a test config that does not opt in stays power-loss
             // safe (ack-implies-durable), so an unrelated test never accidentally relaxes durability.
             durability_level: DurabilityLevelArg::Sync,

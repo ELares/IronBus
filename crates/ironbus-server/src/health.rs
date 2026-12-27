@@ -824,6 +824,7 @@ where
             recovery_loss_records: loss.records_lost,
             recovery_data_loss: loss.data_loss_bytes,
             unavailable_streams: g.unavailable_streams(),
+            open_transactions: g.open_transactions(),
             housekeeping_failures: g.housekeeping_failures(),
             // -1 is the unambiguous "none yet" sentinel (offsets are never negative).
             last_dead_lettered: g
@@ -1026,6 +1027,8 @@ struct MetricsSnapshot {
     recovery_data_loss: u64,
     /// How many named streams are not available.
     unavailable_streams: usize,
+    /// How many transactions are open.
+    open_transactions: usize,
     /// How often a step that follows a commit has failed.
     housekeeping_failures: HousekeepingFailures,
     /// The most recent dead-letter offset, or -1 if none (the exposition sentinel).
@@ -1223,6 +1226,7 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
         recovery_loss_records,
         recovery_data_loss,
         unavailable_streams,
+        open_transactions,
         housekeeping_failures,
         last_dead_lettered,
         dlq_records,
@@ -1255,6 +1259,10 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
     body.push_str(&recovery_loss_lines(&recovery_loss));
     body.push_str(&recovery_data_loss_lines(recovery_data_loss));
     body.push_str(&unavailable_streams_lines(unavailable_streams));
+    body.push_str(&transaction_lines(
+        open_transactions,
+        counters.transactions_timed_out,
+    ));
     body.push_str(&recovery_loss_records_lines(&recovery_loss_records));
     body.push_str(&recovery_event_lines(&counters.recovery));
     body.push_str(&checkpoint_damage_lines());
@@ -2172,6 +2180,18 @@ fn unavailable_streams_lines(unavailable: usize) -> String {
         "# HELP ironbus_streams_unavailable Named streams that are not available, for example because their files are damaged. The log says why.\n\
          # TYPE ironbus_streams_unavailable gauge\n\
          ironbus_streams_unavailable {unavailable}\n"
+    )
+}
+
+/// Renders the metrics about transactions.
+fn transaction_lines(open: usize, timed_out: u64) -> String {
+    format!(
+        "# HELP ironbus_transactions_open Transactions whose producers have neither committed them nor rolled them back.\n\
+         # TYPE ironbus_transactions_open gauge\n\
+         ironbus_transactions_open {open}\n\
+         # HELP ironbus_transactions_timed_out_total Transactions that the broker has rolled back because nobody had ended them in time.\n\
+         # TYPE ironbus_transactions_timed_out_total counter\n\
+         ironbus_transactions_timed_out_total {timed_out}\n"
     )
 }
 
@@ -5828,6 +5848,8 @@ mod tests {
         // dedup HIT shares `ironbus_dedup_hits_total` — the same observable as a msg_id dedup hit — so
         // it adds no new counter there; the durable high-water carries no new gauge.)
         "ironbus_producer_out_of_order_total",
+        // Transactions that the broker has given up (#640). Their messages are discarded.
+        "ironbus_transactions_timed_out_total",
         // The backpressure shed counters (#68, #69): each is a deliberate resilience SHED the #16
         // contract guarantees is never silent. CoDel sojourn shed and the depth/byte backstop shed
         // (#68); the fire-and-forget token-bucket shed and the egress AIMD shed (#69); and the
@@ -5978,6 +6000,7 @@ mod tests {
         ("ironbus_dedup_hits_total", "counter"),
         ("ironbus_dedup_out_of_window_total", "counter"),
         ("ironbus_producer_out_of_order_total", "counter"),
+        ("ironbus_transactions_timed_out_total", "counter"),
         // Edge write-amplification (#118): two byte counters (TYPE counter, but NOT `_total`-named,
         // matching the issue's contract, so the resilience-taxonomy `_total` filter excludes them)
         // plus the daily-write-budget shed counter (a resilience shed, so it IS `_total` and in the
@@ -6057,6 +6080,7 @@ mod tests {
         ("ironbus_recovery_loss_records", "gauge"),
         ("ironbus_recovery_data_loss_bytes", "gauge"),
         ("ironbus_streams_unavailable", "gauge"),
+        ("ironbus_transactions_open", "gauge"),
         // Recovery-EVENT counters (#575), the marquee NATS-can't corruption-recovery taxonomy. The
         // unlabeled `ironbus_torn_tail_repairs_total` is ALSO in FROZEN_RESILIENCE_COUNTERS; the two
         // LABELED `_total`s (`{outcome}` and `{artifact}`) are pinned ONLY here (their sample lines

@@ -512,7 +512,7 @@ fn messages_of_transactions_count() {
         let refused = ids.find(|&id| !is_accepted(e.txn_prepare(&[id], "s", &half, b"g")));
         let refused = refused.unwrap();
         assert!((5..20).contains(&refused), "{refused}");
-        assert_eq!(e.txn_prepared_count(), usize::from(refused));
+        assert_eq!(e.open_transactions(), usize::from(refused));
         let used = in_transactions(&e);
         assert!(used <= 20 * one, "{used}");
         assert!(
@@ -526,10 +526,10 @@ fn messages_of_transactions_count() {
         if !is_accepted(smallest) {
             assert!(!is_accepted(e.txn_commit(&[0])));
         }
-        assert_eq!(e.txn_prepared_count(), usize::from(refused));
+        assert_eq!(e.open_transactions(), usize::from(refused));
         limit(&mut e, max_bytes(100 * one));
         e.txn_commit(&[0]).unwrap();
-        assert_eq!(e.txn_prepared_count(), usize::from(refused) - 1);
+        assert_eq!(e.open_transactions(), usize::from(refused) - 1);
         // Other transactions have no limit.
         e.txn_prepare(b"other", "t", &half, b"g").unwrap();
         e.txn_prepare(b"operator", "", &half, b"g").unwrap();
@@ -544,7 +544,7 @@ fn a_transaction_needs_a_stream() {
     e.declare_stream("s").unwrap();
     let prepared = e.txn_prepare(b"a", "s/new", &half, b"g");
     assert!(matches!(prepared, Err(EngineError::TooManyTenantStreams)));
-    assert_eq!(e.txn_prepared_count(), 0);
+    assert_eq!(e.open_transactions(), 0);
     e.txn_prepare(b"b", "s", &half, b"g").unwrap();
     limit(&mut e, max_streams(2));
     e.txn_prepare(b"a", "s/new", &half, b"g").unwrap();
@@ -564,7 +564,7 @@ fn a_transaction_needs_a_stream() {
         e.txn_prepare(stream.as_bytes(), stream, &half, b"g")
             .unwrap();
     }
-    assert_eq!(e.txn_prepared_count(), 2);
+    assert_eq!(e.open_transactions(), 2);
 }
 
 /// Only what is stored counts, and not what the broker had to refuse for another reason.

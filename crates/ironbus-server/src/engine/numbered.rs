@@ -21,14 +21,13 @@ use ironbus_core::dedup::{DedupConfig, DedupDecision, MAX_PRODUCER_ID_LEN};
 use ironbus_core::producer_mark::ProducerMark;
 use ironbus_core::producer_seq::{SeqConfig, SeqDecision};
 use ironbus_core::producer_table::limit_producers;
-use ironbus_core::txn::TxnState;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::{Append, Log};
 use ironbus_storage::producers::Producers;
 use ironbus_storage::segment::StorageError;
 use ironbus_storage::streamset::StreamId;
-use ironbus_storage::txn::{HalfMessage, TxnStore};
+use ironbus_storage::txn::TxnStore;
 
 /// What the ids begin with that only the broker itself uses.
 const RESERVED_PREFIX: &[u8] = b"\x00ironbus-";
@@ -67,11 +66,9 @@ pub(crate) fn is_reserved_producer(producer_id: &[u8]) -> bool {
 }
 
 /// Whether anything can still come from this producer. A transaction stores its message only once, so nothing comes from the
-/// producer of one that is not prepared any more.
-pub(super) fn is_active(producer_id: &[u8], is_prepared: impl Fn(&[u8]) -> bool) -> bool {
-    producer_id
-        .strip_prefix(TXN_PREFIX)
-        .map_or(true, is_prepared)
+/// producer of one that has ended.
+pub(super) fn is_active(producer_id: &[u8], is_open: impl Fn(&[u8]) -> bool) -> bool {
+    producer_id.strip_prefix(TXN_PREFIX).map_or(true, is_open)
 }
 
 /// How many producers with numbers the broker remembers. If there are more, it forgets those that have been silent for the
@@ -250,14 +247,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         without_failed_sync(log).map(Some)
     }
 
-    /// Where the message of a transaction is that is still prepared, if its stream has it already. A stream without a log of
-    /// its own does not say this.
+    /// Where the message of an open transaction is, if its stream has it already. A stream without a log of its own does not say
+    /// this.
     ///
     /// # Errors
     /// If nobody can say it now, as [`Engine::recognise_in_stream`].
     pub(super) fn where_stored(&mut self, txn_id: &[u8]) -> Result<Option<Offset>, EngineError> {
         let store = self.txn.as_ref();
-        let Some(half) = store.and_then(|store| store.prepared_payload(txn_id)) else {
+        let Some(half) = store.and_then(|store| store.message(txn_id)) else {
             return Ok(None);
         };
         // The id can have been that of an older transaction, too.
@@ -272,18 +269,29 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(last.filter(|last| last.0 == epoch).map(|last| last.1))
     }
 
+    /// Forgets the number of a transaction for `stream` that has ended.
+    pub(super) fn forget_number(&mut self, txn_id: &[u8], stream: &str) {
+        let producer_id = producer_of_txn(txn_id);
+        self.recent.forget(stream, &producer_id);
+        let log = match StreamId::named(stream) {
+            Ok(id) => self.streams.get_mut(&id),
+            Err(_) => Some(&mut self.log),
+        };
+        if let Some(producers) = log.and_then(Log::producers_mut) {
+            producers.forget(&producer_id);
+        }
+    }
+
     /// Lets the log of the open named stream `id` keep track of its producers.
     ///
     /// # Errors
     /// As [`Log::track_producers`].
     pub(super) fn track_producers(&mut self, id: &StreamId) -> Result<(), EngineError> {
         let transactions = self.txn.as_ref().map(TxnStore::table);
-        let is_prepared = |txn_id: &[u8]| {
-            transactions.and_then(|table| table.state(txn_id)) == Some(TxnState::Prepared)
-        };
+        let is_open = |txn_id: &[u8]| transactions.is_some_and(|table| table.is_open(txn_id));
         if let Some(log) = self.streams.get_mut(id) {
             log.track_producers(self.producer_limits.one_stream(), |producer_id| {
-                is_active(producer_id, is_prepared)
+                is_active(producer_id, is_open)
             })?;
             let count = log.producers().map_or(0, Producers::count);
             self.add_producers(count);
@@ -326,16 +334,4 @@ pub(super) fn marked_headers(
         "these are the checksums of something else"
     );
     mark.behind(message.headers, checksums)
-}
-
-/// The message of a transaction as its producer has sent it.
-pub(super) fn as_message(half: &HalfMessage) -> Append<'_> {
-    Append {
-        timestamp_ms: half.timestamp_ms,
-        // The log sets this bit itself if there is a key.
-        flags: half.flags.without(RecordFlags::HAS_KEY),
-        key: &half.key,
-        headers: &half.headers,
-        payload: &half.payload,
-    }
 }

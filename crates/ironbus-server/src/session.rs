@@ -782,14 +782,8 @@ pub struct Session {
     /// can only be one, because a produce is registered for its confirm when it is at the front of
     /// `parked`, and only the front waits for the replicas.
     early_confirm: Option<ReadyConfirm>,
-    /// The transaction-LISTENER group this connection registered (#640 part 2, via `TxnListen`), or
-    /// `None` if it never registered one. When `Some`, the connection has opted into back-checking: it
-    /// drives the periodic back-check scan and drains any `TxnCheck`s the broker routed to it on its own
-    /// pass — exactly the `produced_l2` discipline, so a connection that never registers a listener
-    /// never touches the back-check path and is byte-for-byte unchanged (a ping-only/consumer connection
-    /// answers a `Ping` without the scan). It is ALSO the group every `TxnPrepare` on this connection
-    /// records as the half message's back-check owner, so the broker can route a `TxnCheck` to this
-    /// producer's listener even after a reconnect. `None` by default.
+    /// The group of producers that this connection belongs to since its last `TxnListen` (#640), or `None` without one. The
+    /// broker asks these producers what became of transactions that any of them has prepared.
     txn_listener_group: Option<Vec<u8>>,
     /// The per-connection, generation-guarded subject-resolve cache (#585, M2-I9): caches a literal
     /// subject's single-home resolution (the bound [`StreamId`]) so a hot publisher to the same subject
@@ -1290,16 +1284,6 @@ impl Session {
         self.produced_l2
     }
 
-    /// Whether this connection registered a transaction-state LISTENER (#640 part 2, via `TxnListen`).
-    /// The per-pass back-check scan + `TxnCheck` drain are GATED on this, so a connection that never
-    /// registers a listener never touches the back-check path (byte-for-byte unchanged). The
-    /// connection-cleanup path also consults it so only a back-checking connection routes the listener
-    /// cleanup through the actor.
-    #[must_use]
-    pub fn registered_txn_listener(&self) -> bool {
-        self.txn_listener_group.is_some()
-    }
-
     /// Processes the complete frames at the front of `input`, dispatching each to the engine (via
     /// the append actor `engine`) and appending response frames to `out`. Returns a [`Progress`]:
     /// the number of input bytes consumed, plus the `needed` hint, the minimum TOTAL input length
@@ -1501,17 +1485,10 @@ impl Session {
             };
             drain_produce_confirms(engine, member_id, withheld, &mut self.early_confirm, out);
         }
-        // Drive the back-check scan + drain any routed `TxnCheck`s for THIS producer connection (#640
-        // part 2), so a producer that registered a transaction listener (and is interleaving Pings via
-        // its `transact`/listener loop) (a) advances the periodic in-doubt-txn scan and (b) receives any
-        // `TxnCheck` the broker routed to its group on its own pass — the only place the
-        // thread-per-connection server may write this socket, exactly like the L2 confirm drain above.
-        // GATED on `registered_txn_listener`: a connection that never registered a listener never runs
-        // the scan or the drain, so a ping-only/consumer/non-transactional connection is byte-for-byte
-        // unchanged (no actor round-trip for the scan). The scan itself is a no-op when there are no
-        // in-doubt txns, so even a back-checking broker with nothing prepared pays ~nothing.
-        if self.registered_txn_listener() && !is_in_answer {
-            drive_back_check(engine, member_id, self.tenant.as_ref(), out);
+        // This is the only place where a producer hears that the broker wants to know what became of a transaction (#640). In
+        // the middle of an answer, no client expects anything else.
+        if !is_in_answer {
+            self.ask_about_transactions(engine, out);
         }
         // Persist the (possibly non-empty) pipelined window back onto the session (#1045), so produces
         // parked but not yet acked survive into the next pass. Empty after a closing exit (the block
@@ -1788,14 +1765,11 @@ impl Session {
                 self.require_scope(crate::auth::Scope::Publish, "TxnRollback", out)?;
                 self.handle_txn_rollback(engine, body, out).map(|()| false)
             }
-            // The BACK-CHECK verbs (#640 part 2): TxnListen registers this connection as the listener
-            // for a group (so the broker can route a TxnCheck to it), and TxnCheckResult answers a
-            // broker back-check (resolving an in-doubt half message through the part-1 path). Both are
-            // producer-side, so they require the `publish` scope. Neither advances a committed consumer
-            // cursor, so each returns `false`.
+            // Only producers have to do with transactions (#640). Neither of these moves the position of a consumer group.
             Some(FrameType::TxnListen) => {
                 self.require_scope(crate::auth::Scope::Publish, "TxnListen", out)?;
-                self.handle_txn_listen(engine, body, out).map(|()| false)
+                self.handle_txn_listen(body, out);
+                Ok(false)
             }
             Some(FrameType::TxnCheckResult) => {
                 self.require_scope(crate::auth::Scope::Publish, "TxnCheckResult", out)?;
@@ -4513,11 +4487,8 @@ impl Session {
         let key = Bytes::copy_from_slice(msg.key);
         let headers = Bytes::copy_from_slice(msg.headers);
         let payload = Bytes::copy_from_slice(msg.payload);
-        // The half message's back-check OWNER is this connection's registered listener group (#640
-        // part 2), so the broker can route a `TxnCheck` to this producer's listener even after a
-        // reconnect. Empty when the connection never registered a listener — such a half message is not
-        // back-check-routable, but the bounded attempt cap still rolls it back safely if it is crashed.
-        let listener_group = self.txn_listener_group.clone().unwrap_or_default();
+        // Without a group, nobody can be asked about the transaction.
+        let group = self.txn_listener_group.clone().unwrap_or_default();
         let outcome = engine.with(move |e| {
             let view = Append {
                 timestamp_ms,
@@ -4526,7 +4497,7 @@ impl Session {
                 headers: &headers,
                 payload: &payload,
             };
-            e.txn_prepare(&txn_id, &stream, &view, &listener_group)
+            e.txn_prepare(&txn_id, &stream, &view, &group)
         })?;
         match outcome {
             Ok(()) => {
@@ -4645,80 +4616,52 @@ impl Session {
         }
     }
 
-    /// Handles a `TxnListen` (#640 part 2, V2-M8): register THIS connection as the live transaction-state
-    /// listener for a stable `group`, so the broker can ROUTE a `TxnCheck` for an in-doubt half message
-    /// owned by the group to this connection — even after the original preparing connection crashed and
-    /// this NEW connection re-registered the same group (the crash-and-reconnect route). It also opts the
-    /// connection into the per-pass back-check scan + drain (so its `transact`/listener loop drives the
-    /// resolution), and binds the group every subsequent `TxnPrepare` on this connection records as the
-    /// half message's back-check owner. Replies a body-less `Ok`. Idempotent: re-registering the same (or
-    /// a new) group supersedes the binding. Routes through the single-writer engine; fail-closed at the
-    /// boundary, never panics.
-    fn handle_txn_listen<
+    /// Handles a `TxnListen` (#640): from now on, this connection belongs to a group of producers. The broker asks it about
+    /// transactions that any of them has prepared, and those that it prepares itself belong to the group as well.
+    fn handle_txn_listen(&mut self, body: &[u8], out: &mut Vec<u8>) {
+        if !self.connected {
+            return reply_err(out, "not connected");
+        }
+        let Ok(decoded) = decode_txn_listen(body) else {
+            return reply_err(out, "malformed txn-listen body");
+        };
+        if decoded.group.is_empty() {
+            return reply_err(out, "listener group must not be empty");
+        }
+        // With a slash, it could be the group of another tenant (#1170).
+        if !reject_delimited_group_name(decoded.group, out) {
+            self.txn_listener_group = Some(self.tenant_group(decoded.group));
+            reply(out, FrameType::Ok, &[]);
+        }
+    }
+
+    /// Asks this producer about transactions of its group of which the broker does not know what became of them (#640). If the
+    /// engine is gone, nothing happens.
+    fn ask_about_transactions<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
         E: EngineAccess<F, C>,
     >(
-        &mut self,
+        &self,
         engine: &E,
-        body: &[u8],
         out: &mut Vec<u8>,
-    ) -> Result<(), SessionError> {
-        if !self.connected {
-            reply_err(out, "not connected");
-            return Ok(());
-        }
-        let Ok(decoded) = decode_txn_listen(body) else {
-            reply_err(out, "malformed txn-listen body");
-            return Ok(());
+    ) {
+        let Some(group) = self.txn_listener_group.clone() else {
+            return;
         };
-        // A listener group must have a stable identity to route against; an empty group is refused (it
-        // could not distinguish two producers and would not survive as a routable owner on prepare).
-        if decoded.group.is_empty() {
-            reply_err(out, "listener group must not be empty");
-            return Ok(());
+        let questions = engine.with(move |e| e.txn_questions(&group));
+        for txn_id in questions.unwrap_or_default() {
+            // The producer only knows the id that it has sent itself.
+            let txn_id = strip_tenant_txn_id(self.tenant.as_ref(), &txn_id);
+            let mut body = Vec::new();
+            if encode_txn_resolve(&TxnResolveBody { txn_id }, &mut body).is_ok() {
+                reply(out, FrameType::TxnCheck, &body);
+            }
         }
-        // #1170 (ITEM 4): reject a `/` in the RAW client listener-group name BEFORE it is tenant-
-        // scoped, so a client can never name a listener that collides with a server-scoped group key.
-        if reject_delimited_group_name(decoded.group, out) {
-            return Ok(());
-        }
-        // #765: SERVER-APPLY the tenant prefix to the back-check listener group — the one group-only
-        // routing seam not already isolated by a paired (scoped) stream — so a `TxnCheck` for one
-        // tenant's in-doubt half message can NEVER be routed to another tenant that registered the
-        // same group name. `handle_txn_prepare` reads `self.txn_listener_group` (this scoped value),
-        // so the prepare-side owner and the register-side owner stay consistent.
-        let group = self.tenant_group(decoded.group);
-        // Bind the group to this connection in the engine's back-check router (superseding any prior
-        // binding), and remember it on the session so future prepares record it as the half message
-        // owner and the per-pass scan/drain is enabled for this connection.
-        let member_id = self.member_id.0;
-        let group_for_engine = group.clone();
-        // Per-connection cap (#876): a connection may hold only a bounded number of DISTINCT group
-        // listeners (re-registering the SAME group is always fine). Past the cap the engine refuses with
-        // a typed error rather than pinning another unbounded owned-key entry; surface it as a clean
-        // protocol Err and leave the connection's prior binding untouched.
-        if engine
-            .with(move |e| e.register_txn_listener(&group_for_engine, member_id))?
-            .is_err()
-        {
-            reply_err(out, "txn-listen group listener cap exceeded");
-            return Ok(());
-        }
-        self.txn_listener_group = Some(group);
-        reply(out, FrameType::Ok, &[]);
-        Ok(())
     }
 
-    /// Handles a `TxnCheckResult` (#640 part 2, V2-M8): the producer's listener's answer to a broker
-    /// `TxnCheck`. A `Commit` drives the SAME idempotent `TxnCommit` path (the half message becomes
-    /// visible EXACTLY ONCE), a `Rollback` the SAME `TxnRollback` path (discarded, never delivered), and
-    /// an `Unknown` is a no-op (the back-check reschedules; the bounded attempt cap eventually applies
-    /// the terminal default). Replies a body-less `Ok` on a clean resolve (or a benign duplicate /
-    /// no-op), or an `Err` for a conflicting flip (a `Commit` of an already-rolled-back txn, or
-    /// vice-versa — the part-1 `AlreadyResolved` rule). The back-check NEVER introduces a new commit
-    /// path, so part 1's exactly-once guarantee is inherited. Routes through the single-writer engine;
-    /// fail-closed at the boundary, never panics.
+    /// Handles a `TxnCheckResult` (#640): what this producer has answered to a `TxnCheck`. It gets an error if the transaction
+    /// belongs to another group, or if it cannot end like this any more.
     fn handle_txn_check_result<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
@@ -4742,18 +4685,11 @@ impl Session {
             return Ok(());
         }
         // #765: SERVER-APPLY the tenant prefix to the opaque txn id, so the global txn keyspace is
-        // partitioned per tenant — a tenant can never commit/rollback/squat another tenant's txn.
+        // partitioned per tenant, and a tenant can never end another tenant's transaction.
         let txn_id = Bytes::from(self.tenant_txn_id(decoded.txn_id));
         let decision = decoded.decision;
-        // OWNERSHIP (#640 part 2, BLOCKER 1): pass THIS connection's registered listener group so the
-        // engine can verify the answerer OWNS the txn's group before resolving an in-doubt half message.
-        // EMPTY when the connection never registered a `TxnListen` listener — which the engine treats as
-        // "does not own", so a forged `TxnCheckResult` from a non-owner is REFUSED (a typed `Err`, not a
-        // flip and not a connection close), leaving the txn Prepared so its real owner can still answer.
-        let answering_group = self.txn_listener_group.clone().unwrap_or_default();
-        let outcome =
-            engine.with(move |e| e.resolve_txn_check(&txn_id, decision, &answering_group))?;
-        match outcome {
+        let group = self.txn_listener_group.clone().unwrap_or_default();
+        match engine.with(move |e| e.txn_answer(&txn_id, decision, &group))? {
             Ok(()) => {
                 reply(out, FrameType::Ok, &[]);
                 Ok(())
@@ -4763,9 +4699,6 @@ impl Session {
                 Err(SessionError::EngineFatal(e))
             }
             Err(e) => {
-                // A conflicting flip (a Commit after the terminal default already rolled it back, or a
-                // racing producer-driven resolve) is refused by the part-1 path — surfaced as an Err, not
-                // a flip. The producer's listener treats this as "already settled", which is correct.
                 reply_err_coded(out, e.code().as_str(), &e.to_string());
                 Ok(())
             }
@@ -5600,24 +5533,9 @@ fn drain_produce_confirms<
     }
 }
 
-/// Strips the server-applied `<tenant>/` prefix off an engine-stored txn id for the OUTBOUND
-/// `TxnCheck` echo (#1170, ITEM 3 — a real multi-tenant bug, pre-existing from #1162). In
-/// multi-tenant mode a producer's client txn id `tx1` is server-scoped to `<tenant>/tx1` before it
-/// reaches the engine ([`Session::tenant_txn_id`]); the back-check scan then drains that ALREADY-
-/// scoped id and, without this strip, would echo `<tenant>/tx1` back to the producer's listener. The
-/// listener answers by ECHOING the id it received, and the inbound
-/// [`Session::handle_txn_check_result`] re-scopes it UNCONDITIONALLY — so a scoped echo became
-/// `<tenant>/<tenant>/tx1`, which matches no stored txn, never resolves, and (after the bounded
-/// attempt cap) wrongly ROLLS BACK a live multi-tenant transaction. Presenting the listener its OWN
-/// (client) id — the exact bytes it sent in `TxnPrepare` — makes the echo re-scope to the SAME
-/// `<tenant>/tx1`, so the txn resolves correctly.
-///
-/// ISOLATION is preserved because ONLY this client-facing OUTBOUND echo is de-scoped: the security-
-/// critical INBOUND scoping in `handle_txn_check_result` stays unconditional, so a forged
-/// `TxnCheckResult` from a DIFFERENT tenant is still scoped under THAT tenant (`<other>/tx1`) and can
-/// never resolve this tenant's txn — cross-tenant txns stay in their own namespace. A no-op for a
-/// single-tenant connection (`tenant` is `None`) or, defensively, for an id that does not carry the
-/// expected `<tenant>/` prefix (a can't-happen the strip leaves untouched rather than truncating).
+/// The id of a transaction as its producer knows it. The broker itself knows the transactions of a tenant with the name of the
+/// tenant in front ([`Session::tenant_txn_id`]), and puts it there again when the producer answers. Without a tenant, or if the
+/// id does not begin with its name, it stays as it is.
 fn strip_tenant_txn_id<'a>(tenant: Option<&crate::tenant::TenantId>, txn_id: &'a [u8]) -> &'a [u8] {
     let Some(t) = tenant else {
         return txn_id;
@@ -5628,64 +5546,6 @@ fn strip_tenant_txn_id<'a>(tenant: Option<&crate::tenant::TenantId>, txn_id: &'a
         &txn_id[tid.len() + 1..]
     } else {
         txn_id
-    }
-}
-
-/// Writes one `TxnCheck` frame (#640 part 2) asking the producer's listener about an in-doubt
-/// transaction. Reuses the frozen [`encode_txn_resolve`] codec (the same `txn_id`-only body shape as
-/// `TxnCommit`/`TxnRollback`), so the wire body cannot drift from the proto definition. The stored id
-/// is DE-SCOPED to the producer's own client id for a multi-tenant connection (#1170, ITEM 3) via
-/// [`strip_tenant_txn_id`], so the listener's echoed answer re-scopes to the same txn (not a double-
-/// prefixed one that never resolves).
-fn write_txn_check(tenant: Option<&crate::tenant::TenantId>, txn_id: &[u8], out: &mut Vec<u8>) {
-    let client_txn_id = strip_tenant_txn_id(tenant, txn_id);
-    let mut body = Vec::new();
-    // The encode only fails for a txn id over the u16 wire cap, which the lifecycle bounds to 256, so
-    // this is infallible in practice; on the unreachable error we simply emit no frame (the txn is
-    // re-checked on a later scan).
-    if encode_txn_resolve(
-        &TxnResolveBody {
-            txn_id: client_txn_id,
-        },
-        &mut body,
-    )
-    .is_ok()
-    {
-        reply(out, FrameType::TxnCheck, &body);
-    }
-}
-
-/// Drives the broker back-check for a producer connection that registered a transaction listener (#640
-/// part 2): runs ONE periodic scan tick (find in-doubt txns due for a back-check, push a `TxnCheck`,
-/// record the attempt durably, apply the terminal default after the bounded attempt cap), then drains
-/// every `TxnCheck` the broker routed to THIS connection onto the wire, FIFO. The scan + drain both run
-/// through the single-writer engine; a gone actor is a no-op. The scan is a no-op when there are no
-/// in-doubt txns, so a back-checking connection on an idle broker pays ~nothing. A storage error in the
-/// scan is swallowed here (the connection is mid-pass and the next scan retries); it never desyncs the
-/// wire because no partial frame is written on the scan path.
-fn drive_back_check<
-    F: Filesystem + Clone + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C>,
->(
-    engine: &E,
-    member_id: MemberId,
-    tenant: Option<&crate::tenant::TenantId>,
-    out: &mut Vec<u8>,
-) {
-    // Run one scan tick (single-writer). A gone actor or a storage error both mean "skip this pass".
-    let _ = engine.with(move |e| {
-        let _ = e.txn_back_check_tick();
-    });
-    // Drain the `TxnCheck`s routed to this connection and write them onto its own pass.
-    let Ok(checks) = engine.with(move |e| e.drain_txn_checks(member_id)) else {
-        return; // a gone actor: the connection is ending, nothing to deliver
-    };
-    // The drained ids are ALREADY tenant-scoped (`handle_txn_prepare` scoped them before the engine
-    // stored them); de-scope each to the producer's own client id for the outbound echo (#1170,
-    // ITEM 3), so the listener's answer re-scopes to the same txn rather than a double-prefixed one.
-    for check in checks {
-        write_txn_check(tenant, &check.txn_id, out);
     }
 }
 
@@ -6288,6 +6148,7 @@ pub(crate) mod tests {
     mod parts;
     mod passes;
     mod streaming;
+    mod transactions;
     mod waiting;
 
     /// #811 C2 ROUTE-COMPLETENESS LINT — the safety net for the future owner-gated K > 1 append-shard flip.
@@ -18328,163 +18189,6 @@ pub(crate) mod tests {
             one_response(&out).0,
             FrameType::Ok,
             "a delimiter-free group still binds"
-        );
-    }
-
-    // ---- #1170 (ITEM 3): the multi-tenant txn back-check double-prefix fix ----
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn multi_tenant_txn_back_check_resolves_without_double_prefix_and_stays_isolated() {
-        // #1170 (ITEM 3, a real BUG pre-existing from #1162): the back-check echo must present a
-        // MULTI-TENANT producer its OWN client txn id, not the server-scoped `<tenant>/tx1`. Before
-        // the fix, `write_txn_check` echoed the scoped id and `handle_txn_check_result` re-scoped it
-        // to `<tenant>/<tenant>/tx1`, which matched no stored txn and never resolved — so after the
-        // bounded attempt cap a live multi-tenant transaction was WRONGLY ROLLED BACK. ISOLATION is
-        // preserved: a DIFFERENT tenant's answer scopes into ITS OWN namespace and can never resolve
-        // this tenant's txn.
-        //
-        // Connects three tenant sessions (t1 producer, t1 consumer, t2 attacker).
-        fn mk(
-            e: &DirectEngine<InMemoryFs, Arc<ManualClock>>,
-            auth: &Arc<AuthConfig>,
-            member: u64,
-            token: &[u8],
-        ) -> Session {
-            let mut s =
-                Session::with_member_id_and_auth(MemberId::new(member), Arc::clone(auth), None);
-            let mut o = Vec::new();
-            s.process(e, &mt_connect(token, false), &mut o).unwrap();
-            assert!(s.authenticated, "tenant handshake succeeds");
-            s
-        }
-        let clock = Arc::new(ManualClock::new());
-        let e = DirectEngine::new(engine_with(Arc::clone(&clock), 5));
-        // Immediate back-check eligibility + a generous attempt cap so the test drives the resolve.
-        e.engine_mut()
-            .set_back_check_config(ironbus_core::txn::BackCheckConfig {
-                timeout: 0,
-                retry: 1,
-                max_attempts: 1000,
-                batch: 256,
-            });
-        let auth = mt_auth(
-            &[
-                (
-                    b"tok-t1-000000000000000000000000000",
-                    &[Scope::Publish, Scope::Subscribe],
-                    "t1",
-                ),
-                (
-                    b"tok-t2-000000000000000000000000000",
-                    &[Scope::Publish, Scope::Subscribe],
-                    "t2",
-                ),
-            ],
-            &[],
-        );
-        let mut p1 = mk(&e, &auth, 1, b"tok-t1-000000000000000000000000000"); // producer (t1)
-        let mut c1 = mk(&e, &auth, 2, b"tok-t1-000000000000000000000000000"); // consumer (t1)
-        let mut p2 = mk(&e, &auth, 3, b"tok-t2-000000000000000000000000000"); // attacker (t2)
-
-        let result_body = |txn_id: &[u8], decision: ironbus_proto::message::TxnCheckDecision| {
-            let mut b = Vec::new();
-            ironbus_proto::message::encode_txn_check_result(
-                &ironbus_proto::message::TxnCheckResultBody { txn_id, decision },
-                &mut b,
-            )
-            .unwrap();
-            b
-        };
-
-        // p1 registers a listener group, then prepares an INVISIBLE half message named "tx1".
-        let mut out = Vec::new();
-        let mut listen_body = Vec::new();
-        ironbus_proto::message::encode_txn_listen(
-            &ironbus_proto::message::TxnListenBody { group: b"svc" },
-            &mut listen_body,
-        )
-        .unwrap();
-        p1.process(&e, &frame(FrameType::TxnListen, &listen_body), &mut out)
-            .unwrap();
-        assert_eq!(one_response(&out).0, FrameType::Ok, "listener registered");
-        out.clear();
-        p1.process(&e, &txn_prepare_frame(b"tx1", b"half"), &mut out)
-            .unwrap();
-        assert_eq!(
-            one_response(&out).0,
-            FrameType::Ok,
-            "half prepared (invisible)"
-        );
-
-        // Make the half due, then drive p1's OWN pass (a Ping): the back-check scan routes a TxnCheck
-        // to its listener, drained onto this pass. The echoed id must be the producer's OWN "tx1".
-        clock.advance_monotonic_nanos(2);
-        out.clear();
-        p1.process(&e, &frame(FrameType::Ping, b""), &mut out)
-            .unwrap();
-        let check_id = decode_all(&out)
-            .into_iter()
-            .find(|(ty, _)| *ty == FrameType::TxnCheck)
-            .map(|(_, body)| decode_txn_resolve(&body).unwrap().txn_id.to_vec())
-            .expect("a TxnCheck was routed to the producer's listener");
-        assert_eq!(
-            check_id, b"tx1",
-            "the outbound TxnCheck carries the producer's OWN (unscoped) txn id — not the scoped \
-             b\"t1/tx1\" (mutation: dropping the strip makes this b\"t1/tx1\")"
-        );
-
-        // ISOLATION: attacker t2 echoes the SAME id back. Its inbound scoping sends it to t2/tx1, so
-        // it CANNOT resolve t1's t1/tx1 — the txn stays PREPARED (invisible), unaffected. (No consume
-        // is driven here: a prepared half is invisible by construction, so `txn_prepared_count == 1`
-        // is the clean isolation proof; polling now would only advance c1 past the not-yet-visible
-        // record.)
-        out.clear();
-        p2.process(
-            &e,
-            &frame(
-                FrameType::TxnCheckResult,
-                &result_body(&check_id, ironbus_proto::message::TxnCheckDecision::Commit),
-            ),
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(
-            e.engine_mut().txn_prepared_count(),
-            1,
-            "a different tenant's answer cannot resolve this tenant's txn (isolation preserved)"
-        );
-
-        // LEGIT: p1 echoes the received (unscoped) id — it re-scopes to t1/tx1, resolves, and commits.
-        out.clear();
-        p1.process(
-            &e,
-            &frame(
-                FrameType::TxnCheckResult,
-                &result_body(&check_id, ironbus_proto::message::TxnCheckDecision::Commit),
-            ),
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(
-            one_response(&out).0,
-            FrameType::Ok,
-            "the producer's own answer resolves its txn (no double-prefix)"
-        );
-        assert_eq!(
-            e.engine_mut().txn_prepared_count(),
-            0,
-            "the half committed via the back-check — NOT left in doubt to be rolled back"
-        );
-        // t1's consumer subscribes to its tenant default stream + flows: it receives the committed
-        // half (proving the txn COMMITTED, not spuriously rolled back by the double-prefix bug).
-        out.clear();
-        c1.process(&e, &frame(FrameType::Sub, b"g"), &mut out)
-            .unwrap();
-        assert_eq!(
-            delivered_payloads(&flow(&mut c1, &e, 8)),
-            vec![b"half".to_vec()],
-            "t1's committed half is delivered (the multi-tenant txn was not spuriously rolled back)"
         );
     }
 

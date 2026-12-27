@@ -3006,11 +3006,8 @@ pub fn decode_sub_to(body: &[u8]) -> Result<SubToBody<'_>, BodyError> {
 // typed `BodyError`, never a panic or over-read.
 // ===================================================================================
 
-/// The hard cap on a transaction-id byte length the proto codecs enforce at the wire boundary (#640):
-/// the engine's `ironbus_core::txn` further bounds it (the same 256), but this cap fails a
-/// hostile/oversized id closed at decode time BEFORE it crosses into the server, so a malformed-id
-/// frame is a typed [`BodyError::BadLength`] rather than a large reservation. Kept in lockstep with
-/// `ironbus_core::txn::MAX_TXN_ID_LEN` (proto is dependency-light and does not import core).
+/// How many bytes the id of a transaction can have (#640). The decoders refuse a longer one before they reserve any memory
+/// for it. Nobody else checks this.
 pub const MAX_TXN_ID_LEN: usize = 256;
 
 /// Reads a `u16`-length-prefixed transaction-id field, enforcing [`MAX_TXN_ID_LEN`] (#640). A declared
@@ -3163,9 +3160,8 @@ pub enum TxnCheckDecision {
     /// the half message (discarded, never delivered), via the SAME idempotent rollback path. Wire byte
     /// `1`.
     Rollback,
-    /// The producer CANNOT decide yet (its local transaction state is still in-doubt, e.g. its own
-    /// downstream commit has not resolved): the broker schedules a later back-check retry, and after a
-    /// bounded number of attempts applies the SAFE TERMINAL default (rollback/discard). Wire byte `2`.
+    /// The producer does not know it, or not yet. The broker asks again later, maybe another producer. If nobody ends the
+    /// transaction in time, the broker rolls it back. Wire byte `2`.
     Unknown,
 }
 
@@ -3182,7 +3178,7 @@ impl TxnCheckDecision {
 
     /// Folds a raw wire byte into a [`TxnCheckDecision`]: `0` = Commit, `1` = Rollback, and EVERYTHING
     /// else — `2` (the explicit Unknown encoding) and any reserved future value — folds to the SAFE
-    /// `Unknown` (the broker then retries and eventually applies the terminal default), so the field
+    /// `Unknown` (the broker then asks again later), so the field
     /// can grow without a wire break and an unrecognized decision never forces a commit/rollback the
     /// producer did not intend.
     #[must_use]
