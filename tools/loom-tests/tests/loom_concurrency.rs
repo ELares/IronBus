@@ -25,6 +25,9 @@
 //! weakening of an ordering in the model (or, by extension, in the real type it mirrors) makes
 //! the corresponding loom test fail, which is the teeth #122 asks for.
 //!
+//! There is one exception. The room for publishes that wait (`ironbus_server::queue_room`, MODEL 9) is a small file of its
+//! own that needs nothing but `std::sync`. So it is switched with `cfg(loom)`, and loom runs the code of the broker itself.
+//!
 //! ## Scope limits and loom caveats (acceptance criterion: record them)
 //!
 //!   - Each model caps at <= 3 threads and <= 4 shared-memory operations per thread, so the
@@ -1489,5 +1492,72 @@ fn a_consumer_pinning_a_snapshot_is_safe_across_the_streams_evict_and_reopen() {
             0,
             "stream A's snapshot was never freed while pinned (untouched by B's evict/reopen)"
         );
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// MODEL 9: the ROOM for publishes that wait for the append actor.
+//
+// This is not a replica. `ironbus_server::queue_room` takes its types from loom under `cfg(loom)`, so these tests run the
+// code of the broker itself. If a wake-up could get lost, a publisher would wait forever, and loom reports that as a deadlock.
+// ---------------------------------------------------------------------------------------------
+
+#[allow(dead_code)] // Only the broker and its own tests use the rest.
+#[path = "../../../crates/ironbus-server/src/queue_room.rs"]
+mod queue_room;
+
+use queue_room::QueueRoom;
+
+/// Three publishers take room for messages of these sizes, and give it back as the actor does. There is room for 2 bytes.
+fn publishers_share_the_room(name: &str, sizes: [u64; 3]) {
+    model_counted(name, move || {
+        let room = QueueRoom::new(2);
+        let in_use = Arc::new(AtomicU64::new(0));
+        let publish = |bytes: u64| {
+            let (room, in_use) = (Arc::clone(&room), Arc::clone(&in_use));
+            move || {
+                room.take(bytes);
+                let sum = in_use.fetch_add(bytes, Ordering::Relaxed) + bytes;
+                assert!(sum <= 2 || sum == bytes, "{sum} bytes in a room for 2");
+                in_use.fetch_sub(bytes, Ordering::Relaxed);
+                room.give_back(bytes);
+            }
+        };
+        let [first, second, third] = sizes.map(publish);
+        let others = [thread::spawn(first), thread::spawn(second)];
+        third();
+        for other in others {
+            other.join().unwrap();
+        }
+        assert_eq!(room.taken(), 0);
+        assert!(!room.is_awaited());
+    });
+}
+
+#[test]
+fn queue_room_wakes_every_publisher() {
+    publishers_share_the_room("queue_room_wakes_every_publisher", [2, 1, 2]);
+}
+
+/// A message that needs more than all of the room gets in, too, when it is the only one.
+#[test]
+fn queue_room_lets_a_long_message_in() {
+    publishers_share_the_room("queue_room_lets_a_long_message_in", [3, 1, 1]);
+}
+
+/// The actor is gone, so nobody gives anything back. Nobody waits for it either.
+#[test]
+fn queue_room_lets_everybody_go_when_it_is_closed() {
+    model_counted("queue_room_lets_everybody_go_when_it_is_closed", || {
+        let room = QueueRoom::new(2);
+        room.take(2);
+        let others = [1, 2].map(|bytes| {
+            let room = Arc::clone(&room);
+            thread::spawn(move || room.take(bytes))
+        });
+        room.close();
+        for other in others {
+            other.join().unwrap();
+        }
     });
 }

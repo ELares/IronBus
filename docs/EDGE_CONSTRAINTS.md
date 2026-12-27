@@ -172,7 +172,8 @@ ONE term not bounded by the credit knobs is the per-connection read buffer
 edge-sized records its realized residency is ~1 MiB, and its adversarial
 worst case (all 32 connections mid-assembly of a near-16-MiB frame) is the
 518 MiB figure RAM_BUDGET.md reports and is part of the auto RAM-guard
-follow-up. Every in-memory buffer in the design is bounded, and there is no
+follow-up. The publishes that wait for the thread that writes the log take at
+most 2 MiB together, a 32nd of the ceiling. Every in-memory buffer in the design is bounded, and there is no
 unbounded queue anywhere (this is #20 criterion 3, satisfied by the
 RAM_BUDGET.md accounting these knobs realize).
 

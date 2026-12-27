@@ -657,6 +657,9 @@ boot is near-zero and meaningless as a steady-state predictor. With a ceiling se
 the `ironbus_ram_headroom_bytes` gauge also reports a real `ceiling - RSS` value
 instead of the `-1` unset sentinel. See [RAM_BUDGET.md](RAM_BUDGET.md).)
 
+The ceiling also limits the publishes that wait for the thread that writes the
+log. Together, they take at most a 32nd of it, or 16 MiB if that is less.
+
 ### Coupled set 3: durability level vs the none-gate
 
 `durability.level` is coupled to an explicit loss-acknowledgement gate. The safe

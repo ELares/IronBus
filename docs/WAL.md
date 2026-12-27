@@ -363,6 +363,10 @@ consumer side has its own credit window (`max_in_flight` per group, `consumer_cr
 per connection), which bounds in-flight delivery but is not the write-path back-pressure
 this document covers.
 
+All this is about a full log. A publisher that is faster than the disk waits. Its connection
+reads nothing more from it until there is room for its message in the queue to the thread that
+writes the log ([RAM_BUDGET.md](RAM_BUDGET.md), section 2).
+
 ---
 
 ## Retention: deleting whole sealed segments
