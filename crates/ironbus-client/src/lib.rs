@@ -1372,9 +1372,9 @@ pub enum TxnDecision {
     /// The producer's local transaction ROLLED BACK (or never committed): the broker should discard the
     /// half message (never delivered).
     Rollback,
-    /// The producer CANNOT decide yet (its local state is still in-doubt): the broker reschedules a
-    /// later back-check and, after the bounded attempt cap, applies the SAFE terminal default
-    /// (rollback/discard).
+    /// The producer does not know it, or not yet. The broker asks again later, maybe another producer of the group. If nobody
+    /// ends the transaction in time (15 minutes, unless the broker is started with another `--txn-timeout-ms`), the broker
+    /// rolls it back.
     Unknown,
 }
 
@@ -3669,15 +3669,13 @@ impl Client {
         Ok(())
     }
 
-    /// Registers this connection as the transaction-state LISTENER for the stable `group` (#640
-    /// part 2, the `TxnListen` verb): the broker binds the group to this connection so a back-check
-    /// [`crate::FrameType::TxnCheck`] for an in-doubt half message this producer prepared (under this
-    /// group) is routed here — even after a CRASH and reconnect (the producer reconnects and calls this
-    /// again with the SAME group to re-point the route). After registering, the producer prepares its
-    /// transactions on this connection (their half messages record the group as owner) and drives the
-    /// back-check by calling [`Client::transact`] (or [`Client::run_transaction_listener`]) so an
-    /// inbound `TxnCheck` is answered. A stable, producer-chosen group (e.g. the producer's durable id)
-    /// is what makes the route survive a reconnect; an EMPTY group is rejected by the broker.
+    /// Says to which `group` of producers this client belongs (#640, the `TxnListen` verb). The transactions that it prepares
+    /// after that belong to the group, too. If one of them stays open, the broker asks a producer of the group what became of
+    /// it: call [`Client::run_transaction_listener`] to answer.
+    ///
+    /// The broker asks the first producer of the group that it hears from. So each of them must be able to answer for the
+    /// transactions of all, for example because they have the same database. Otherwise, give each producer a group of its own,
+    /// and use the same one again after a crash.
     ///
     /// # Errors
     /// Returns [`ClientError::Server`] if the broker rejects the registration (an empty group, or the
@@ -3693,9 +3691,9 @@ impl Client {
     /// transactions in doubt and send its `TxnCheck`s, and an answer to every one that arrives.
     ///
     /// All checks that have arrived are answered together, without waiting for the replies to earlier answers.
-    /// The broker gives up on a transaction after asking a few times, and it asks about more of them whenever
-    /// it hears from this client. Taking the checks one by one would use up the tries of those that still wait
-    /// for their turn.
+    /// The broker rolls a transaction back if nobody ends it in time, and it asks about more of them whenever it
+    /// hears from this client. Taking the checks one by one could take too long for those that still wait for
+    /// their turn.
     ///
     /// Returns `false` if a reply is still missing at `deadline`; the client is then closed, since that reply
     /// could still arrive.
@@ -3795,7 +3793,7 @@ impl Client {
     /// [`Client::register_transaction_listener`] with its stable group, then calls this to settle any
     /// in-doubt transactions. The callback should consult the producer's OWN durable local-transaction
     /// state for `txn_id` and return [`TxnDecision::Commit`] / [`TxnDecision::Rollback`], or
-    /// [`TxnDecision::Unknown`] if it cannot yet decide (the broker retries, then safely rolls back).
+    /// [`TxnDecision::Unknown`] if it cannot yet decide (the broker asks again later).
     ///
     /// # Errors
     /// A frame/connection error, or [`ClientError::Server`] if the broker refuses a `Ping` or an answer
@@ -5344,7 +5342,7 @@ mod tests {
         );
     }
 
-    use ironbus_core::clock::Clock as _; // the monotonic seam for the serve loop's #95 beacon
+    use ironbus_core::clock::{Clock, ManualClock};
     use ironbus_core::delivery::DeliveryConfig;
     use ironbus_core::lease::LeaseConfig;
     use ironbus_proto::message::{
@@ -5471,22 +5469,17 @@ mod tests {
         spawn_serving(engine)
     }
 
-    /// Like [`start_server_with`] but configures a SHORT back-check schedule (#640 part 2) so an
-    /// over-the-wire test can drive the broker back-check WITHOUT waiting out the production 30 s
-    /// timeout: a 0-nanosecond timeout (a Prepared half is immediately eligible) and a 1-attempt cap (the
-    /// terminal default fires on the first attempt), with a roomy default credit. The server runs on the
-    /// real `SystemClock`, so the schedule is driven by the producer's own listener-loop passes.
-    fn start_server_with_back_check(
-        timeout: u64,
-        max_attempts: u32,
-    ) -> (
+    /// Like [`start_server`], but time only passes for the engine when a test says so.
+    fn start_server_with_clock() -> (
         std::net::SocketAddr,
         Arc<AtomicBool>,
         std::thread::JoinHandle<()>,
+        Arc<ManualClock>,
     ) {
-        let mut engine = Engine::open(
+        let clock = Arc::new(ManualClock::new());
+        let engine = Engine::open(
             InMemoryFs::new(),
-            SystemClock::new(),
+            Arc::clone(&clock),
             EngineConfig {
                 min_splice_bytes: 0,
                 consume_longpoll_ms: 0,
@@ -5530,22 +5523,16 @@ mod tests {
                 dead_letter_exchange: None,
                 dead_letter_expired: false,
             },
-        )
-        .unwrap();
-        engine.set_back_check_config(ironbus_core::txn::BackCheckConfig {
-            timeout,
-            retry: 1, // floored to 1; with a real clock every scan pass is past the 1 ns retry
-            max_attempts,
-            batch: 256,
-        });
-        spawn_serving(engine)
+        );
+        let (addr, shutdown, handle) = spawn_serving(engine.unwrap());
+        (addr, shutdown, handle, clock)
     }
 
     /// Spawns the append actor over `engine` and the wire serve loop on a fresh ephemeral port,
     /// returning the bound address, the shutdown flag, and the serve thread handle (shared by the
     /// `start_server_*` helpers).
-    fn spawn_serving(
-        engine: Engine<InMemoryFs, SystemClock>,
+    fn spawn_serving<C: Clock + Clone + Send + 'static>(
+        engine: Engine<InMemoryFs, C>,
     ) -> (
         std::net::SocketAddr,
         Arc<AtomicBool>,
@@ -5555,6 +5542,7 @@ mod tests {
         // handle. The actor join handle is detached (these client tests drive the broker only over the
         // wire and never inspect the engine): when the server thread drops its handle on stop, the
         // actor's channel disconnects and it drains and exits on its own.
+        let clock = engine.clock_clone();
         let (handle_engine, _actor) = spawn_actor(engine, DEFAULT_CHANNEL_BOUND);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5562,9 +5550,7 @@ mod tests {
         let handle = std::thread::spawn({
             let shutdown = Arc::clone(&shutdown);
             move || {
-                // These client tests drive the broker over the wire only; the serve loop's liveness
-                // beacon (#95) is unread, so a throwaway beacon on a fresh SystemClock suffices.
-                let clock = SystemClock::new();
+                // Nobody reads the beacon.
                 let beacon =
                     ironbus_server::liveness::LivenessBeacon::new(clock.now_monotonic_nanos());
                 serve(&listener, &handle_engine, &shutdown, 16, &clock, &beacon).unwrap();
@@ -10476,97 +10462,62 @@ toYtkjmdU2eQ2pK/3gM=
         handle.join().unwrap();
     }
 
+    /// A producer can end between the two steps of a transaction. The broker asks the others of its group what became of it. If
+    /// nobody knows, it gives up in the end, whether somebody is listening or not.
     #[test]
-    fn the_headline_back_check_resolves_a_crashed_producers_half_over_the_wire() {
-        // THE HEADLINE over the REAL wire: producer A registers a listener (group "svc"), prepares a half
-        // message with a STABLE id, then DISCONNECTS before resolving (a crash). Producer B reconnects,
-        // re-registers the SAME group, and runs its transaction-state listener; the broker's back-check
-        // routes a TxnCheck to it, the listener answers Commit, and the half message is committed exactly
-        // once — a consumer then sees it. A 0-timeout back-check makes the half immediately eligible so
-        // the test does not wait out the production window.
-        let (addr, shutdown, handle) = start_server_with_back_check(0, 5);
-        let txn_id = b"order-stable-uuid".to_vec();
-        // Producer A: register the listener, prepare, then "crash" (drop the connection without
-        // resolving).
-        {
-            let mut a = Client::connect(addr).unwrap();
-            a.register_transaction_listener(b"svc").unwrap();
-            a.prepare_with_id(&TxnId::new(txn_id.clone()), "", &txn_pub(b"order-42"))
+    fn a_producer_answers_for_another_one_of_its_group() {
+        let (addr, shutdown, handle, clock) = start_server_with_clock();
+        let mut first = Client::connect(addr).unwrap();
+        first.register_transaction_listener(b"group").unwrap();
+        for id in ["commit", "cancel", "unknown"] {
+            let message = txn_pub(id.as_bytes());
+            first
+                .prepare_with_id(&TxnId::new(id), "", &message)
                 .unwrap();
-            // CRASH: drop A without commit/rollback. Its half message is now in-doubt.
         }
-        // Producer B: the SAME producer reconnecting. Re-register the SAME group, then run the listener
-        // loop, which answers the broker's back-check for the in-doubt txn with Commit.
-        let mut b = Client::connect(addr).unwrap();
-        b.register_transaction_listener(b"svc").unwrap();
-        let answered = b
-            .run_transaction_listener(
-                |id| {
-                    // The producer's durable local state says this transaction committed.
-                    if id == txn_id.as_slice() {
-                        TxnDecision::Commit
-                    } else {
-                        TxnDecision::Unknown
-                    }
-                },
-                Duration::from_secs(5),
-            )
-            .unwrap();
-        assert!(answered >= 1, "the back-check was answered at least once");
-        // The half message is now committed exactly once: a consumer sees it.
-        let mut consumer = Client::connect(addr).unwrap();
-        let mut delivered = Vec::new();
-        for _ in 0..20 {
-            let messages = consumer.fetch(10).unwrap().messages;
-            for m in messages {
-                delivered.push(m.payload.clone());
-                consumer.ack(m.offset, m.generation).unwrap();
-            }
-            if !delivered.is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(
-            delivered,
-            vec![b"order-42".to_vec()],
-            "the crashed producer's half is committed exactly once by the back-check"
-        );
-        // The listener left nothing unread: the next produce reads its own ack, after the committed half.
-        assert_eq!(b.produce(&txn_pub(b"after")).unwrap(), 1);
-        drop(b);
-        drop(consumer);
-        shutdown.store(true, Ordering::Release);
-        handle.join().unwrap();
-    }
+        drop(first);
 
-    #[test]
-    fn the_back_check_rollback_answer_never_delivers_over_the_wire() {
-        // The sibling of the headline: the reconnected listener answers Rollback -> the in-doubt half is
-        // discarded and never delivered.
-        let (addr, shutdown, handle) = start_server_with_back_check(0, 5);
-        let txn_id = b"abort-stable-uuid".to_vec();
-        {
-            let mut a = Client::connect(addr).unwrap();
-            a.register_transaction_listener(b"svc").unwrap();
-            a.prepare_with_id(&TxnId::new(txn_id.clone()), "", &txn_pub(b"secret"))
-                .unwrap();
+        let mut second = Client::connect(addr).unwrap();
+        second.register_transaction_listener(b"group").unwrap();
+        // Everything is asked once, and what nobody knows is asked again.
+        for (wait, expected) in [(30_000, 3), (15_000, 1)] {
+            clock.advance_millis(wait);
+            let mut asked = Vec::new();
+            for _ in 0..500 {
+                let answer = |id: &[u8]| {
+                    asked.push(id.to_vec());
+                    match id {
+                        b"commit" => TxnDecision::Commit,
+                        b"cancel" => TxnDecision::Rollback,
+                        _ => TxnDecision::Unknown,
+                    }
+                };
+                let time = Duration::from_millis(20);
+                second.run_transaction_listener(answer, time).unwrap();
+                if asked.len() >= expected {
+                    break;
+                }
+            }
+            assert_eq!(asked.len(), expected, "{asked:?}");
+            assert_eq!(asked[expected - 1], b"unknown");
         }
-        let mut b = Client::connect(addr).unwrap();
-        b.register_transaction_listener(b"svc").unwrap();
-        b.run_transaction_listener(|_id| TxnDecision::Rollback, Duration::from_secs(5))
-            .unwrap();
-        // The half is discarded: a consumer sees nothing even after a few fetch attempts.
-        let mut consumer = Client::connect(addr).unwrap();
-        for _ in 0..10 {
-            assert!(
-                consumer.fetch(10).unwrap().messages.is_empty(),
-                "a rolled-back half is never delivered"
-            );
-            std::thread::sleep(Duration::from_millis(5));
+        // It has read everything that the broker has sent.
+        assert_eq!(second.produce(&txn_pub(b"after")).unwrap(), 1);
+        drop(second);
+
+        clock.advance_millis(ironbus_core::txn::DEFAULT_TXN_TIMEOUT_MS);
+        let mut third = Client::connect(addr).unwrap();
+        for id in ["cancel", "unknown"] {
+            let refused = third.commit(&TxnId::new(id));
+            let Err(ClientError::Server(error)) = refused else {
+                panic!("the transaction is rolled back: {refused:?}");
+            };
+            assert_eq!(error.code(), Some(ServerErrorCode::Txn));
         }
-        drop(b);
-        drop(consumer);
+        let messages = third.fetch(10).unwrap().messages;
+        let payloads: Vec<_> = messages.iter().map(|m| &m.payload[..]).collect();
+        assert_eq!(payloads, [&b"commit"[..], b"after"]);
+        drop(third);
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
     }

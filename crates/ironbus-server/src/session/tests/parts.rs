@@ -805,17 +805,10 @@ fn a_long_answer_ends_when_the_client_wants_it_to() {
 /// A client may not expect anything else in the middle of an answer. What the broker has to tell a producer comes after it.
 #[test]
 fn nothing_else_comes_in_the_middle_of_an_answer() {
-    use ironbus_core::txn::BackCheckConfig;
     use ironbus_proto::message::{encode_txn_listen, TxnListenBody};
     // Only the default stream can tell a producer that its message is confirmed.
     for way in ways().into_iter().filter(|way| way.kind == "default") {
         let mut rig = Rig::new(way, SMALL);
-        rig.e.engine_mut().set_back_check_config(BackCheckConfig {
-            timeout: 0,
-            retry: 1,
-            max_attempts: 1000,
-            batch: 256,
-        });
         let level = AckLevel::ServerAndClientAck;
         let offset = pub_at_level(&mut rig.session, &rig.e, level, b"to be confirmed");
         assert_eq!(offset, Some(0));
@@ -833,7 +826,8 @@ fn nothing_else_comes_in_the_middle_of_an_answer() {
             let status = ack_reply(&mut other, &rig.e, AckOp::Ack, offset, generation);
             assert_eq!(status, [1], "{way:?}");
         }
-        rig.clock.advance_monotonic_nanos(2);
+        // The broker asks what became of the transaction.
+        rig.clock.advance_monotonic_nanos(30_000_000_000);
 
         let request = rig.encode(EVERYTHING);
         let answer = answers(&mut rig.session, &rig.e, &request);

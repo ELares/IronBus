@@ -47,7 +47,7 @@
 )]
 
 use ironbus_client::proto::{PubBody, PubDedup};
-use ironbus_client::{Client, ClientConfig, ProduceAck};
+use ironbus_client::{Client, ClientConfig, ProduceAck, TxnId};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -771,4 +771,49 @@ fn max_deliver_dead_letters_after_a_kill_minus_nine_mid_retry_never_redelivers_f
         dlq_lines[0].contains("source_offset=0") && dlq_lines[0].contains("attempt=6"),
         "the poison dead-lettered as attempt MaxDeliver + 1, counted across the kill -9: {out}"
     );
+}
+
+/// The broker rolls a transaction back if nobody ends it, also if no producer is there any more.
+#[test]
+fn an_abandoned_transaction_ends_after_its_time() {
+    let scratch = Scratch::new("abandoned");
+    let data = scratch.join("data");
+    let time = Duration::from_millis(1_500);
+    let millis = time.as_millis().to_string();
+    let (_broker, wire, health) =
+        start_broker(data.to_str().unwrap(), &["--txn-timeout-ms", &millis]);
+    let id = TxnId::random();
+    let message = PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload: b"abandoned",
+    };
+    let start = Instant::now();
+    let prepared = connect(&wire).prepare_with_id(&id, "orders", &message);
+    prepared.expect("prepare");
+    for is_over in [false, true] {
+        let (open, over) = (u8::from(!is_over), u8::from(is_over));
+        let expected = [
+            format!("\nironbus_transactions_open {open}\n"),
+            format!("\nironbus_transactions_timed_out_total {over}\n"),
+        ];
+        while !expected
+            .iter()
+            .all(|line| http_get(&health, "/metrics").contains(line))
+        {
+            // It can already be over when the metrics are read for the first time.
+            if !is_over && start.elapsed() > time {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{expected:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    assert!(start.elapsed() >= time);
+    let refused = connect(&wire).commit(&id).unwrap_err().to_string();
+    assert!(refused.contains("rolled back"), "{refused}");
 }

@@ -2,7 +2,7 @@
 //! Tests for messages with numbers and for the messages of transactions. None of them is stored twice.
 
 use super::*;
-use ironbus_core::txn::{BackCheckConfig, TxnConfig, TxnError, TxnOutcome};
+use ironbus_core::txn::{TxnConfig, TxnError, TxnOutcome};
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::sim::SplitMix64;
 
@@ -120,7 +120,7 @@ fn a_commit_that_a_crash_interrupts_stores_no_second_message() {
                     assert_eq!(confirmed, None, "{what}");
                 }
                 // The start has finished the commit, if there was something to finish.
-                assert_eq!(e.txn_prepared_count(), usize::from(!is_stored), "{what}");
+                assert_eq!(e.open_transactions(), usize::from(!is_stored), "{what}");
                 let offset = e.txn_commit(b"id").unwrap();
                 assert_eq!(offset.get(), expected.len() as u64 - 1, "{what}");
                 assert_eq!(stored(&e, stream), expected, "{what}");
@@ -128,7 +128,7 @@ fn a_commit_that_a_crash_interrupts_stores_no_second_message() {
 
                 disk.simulate_power_loss();
                 let mut e = start(&disk, &config);
-                assert_eq!(e.txn_prepared_count(), 0, "{what}");
+                assert_eq!(e.open_transactions(), 0, "{what}");
                 assert_eq!(e.txn_commit(b"id").unwrap(), offset, "{what}");
                 assert_eq!(stored(&e, stream), expected, "{what}");
                 confirmed.is_some()
@@ -173,7 +173,7 @@ fn the_next_commit_finishes_one_that_failed() {
             drop(e);
 
             let mut e = open();
-            assert_eq!(e.txn_prepared_count(), 0, "{what}");
+            assert_eq!(e.open_transactions(), 0, "{what}");
             assert_eq!(e.txn_commit(b"id").unwrap(), Offset::ZERO, "{what}");
             assert_eq!(count(&e), 1, "{what}");
         }
@@ -188,7 +188,7 @@ fn a_start_finishes_the_commits_that_a_crash_has_interrupted() {
     let config = config(10, 5);
     for stream in STREAMS {
         let committed = EngineError::Txn(TxnError::AlreadyResolved {
-            outcome: TxnOutcome::Committed,
+            outcome: TxnOutcome::Committed(Offset::new(1)),
         });
         let mut was_interrupted = false;
         for free in (0..2_000).step_by(20) {
@@ -212,17 +212,20 @@ fn a_start_finishes_the_commits_that_a_crash_has_interrupted() {
                 let messages = stored(&e, stream);
                 if messages.len() == 1 {
                     // The commit had not come far enough.
-                    assert_eq!(e.txn_prepared_count(), 2);
+                    assert_eq!(e.open_transactions(), 2);
                     continue;
                 }
                 was_interrupted = true;
                 assert_eq!(messages, [&b"first"[..], b"id"]);
-                assert_eq!(e.txn_prepared_count(), 1, "{stream:?}: {free}");
+                assert_eq!(e.open_transactions(), 1, "{stream:?}: {free}");
                 assert_eq!(
                     e.txn_rollback(b"id").unwrap_err().to_string(),
                     committed.to_string()
                 );
                 if free == PLENTY {
+                    // The start has written it down, next to the 3 messages and the first commit.
+                    let entries = e.txn.as_ref().unwrap().log().flushed_offset();
+                    assert_eq!(entries, Offset::new(5));
                     assert_eq!(e.txn_commit(b"id").unwrap(), Offset::new(1));
                     assert_eq!(stored(&e, stream), messages);
                 }
@@ -267,7 +270,7 @@ fn a_rollback_needs_to_know_whether_the_message_is_stored() {
             }
             let mut e = start(&disk, &config);
             assert_eq!(stored(&e, stream).len(), 1 + usize::from(is_stored));
-            assert_eq!(e.txn_prepared_count(), usize::from(!is_stored));
+            assert_eq!(e.open_transactions(), usize::from(!is_stored));
             assert_eq!(e.txn_rollback(b"id").is_ok(), !is_stored);
         }
     }
@@ -291,7 +294,7 @@ fn a_transaction_of_a_damaged_stream_stays_open() {
         let is_unavailable = |e| matches!(e, EngineError::StreamUnavailable { .. });
         assert!(e.txn_rollback(b"id").is_err_and(is_unavailable));
         assert!(e.txn_commit(b"id").is_err_and(is_unavailable));
-        assert_eq!(e.txn_prepared_count(), 1);
+        assert_eq!(e.open_transactions(), 1);
     }
 }
 
@@ -377,14 +380,10 @@ fn an_id_can_be_used_for_another_transaction() {
     for is_clean in [false, true] {
         let disk = Fs::new();
         let mut e = start(&disk, &config);
-        let clock = Arc::new(ManualClock::new());
-        let limits = TxnConfig {
-            max_resolved_tombstones: 1,
+        e.set_txn_config(TxnConfig {
+            max_results: 1,
             ..TxnConfig::default()
-        };
-        let back_check = BackCheckConfig::default();
-        let store = TxnStore::open(&disk, clock, LogConfig::default(), limits, back_check);
-        e.txn = Some(store.unwrap());
+        });
         for (id, payload) in [("id", "first"), ("other", "other")] {
             prepare(&mut e, id.as_bytes(), "", payload.as_bytes());
             e.txn_commit(id.as_bytes()).unwrap();

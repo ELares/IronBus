@@ -415,6 +415,10 @@ pub const KEY_TABLE: &[KeySpec] = &[
         key: "delivery.max_prepared_bytes",
         kind: KeyKind::Integer,
     },
+    KeySpec {
+        key: "delivery.txn_timeout_ms",
+        kind: KeyKind::Duration,
+    },
     // V2-M4 routing richness (#549/#551, wired on serve by #710): the per-stream default
     // message TTL, the dead-letter exchange target list (comma-separated subdir names), and
     // whether a TTL-expired message dead-letters to the exchange.

@@ -147,7 +147,7 @@ fn a_producer_needs_an_id_that_it_can_have() {
         };
         let count = || {
             let mut e = e.engine_mut();
-            let is_prepared = e.txn_prepared_count() as u64;
+            let is_prepared = e.open_transactions() as u64;
             is_prepared + e.stream_head("").get() + e.stream_head("orders").get()
         };
         for (identity, why) in refused {

@@ -446,8 +446,7 @@ default and a maximal ~16 MiB frame the worst case is `65_536 * 16 MiB ~= 1 TiB`
 a bounded ceiling MUST lower it. Because each slot is a whole maximal frame, even a
 handful of slots is a large fraction of a 64 MiB ceiling, so the `edge-tiny` preset
 lowers `--max-prepared` to **2** (~32 MiB). The engine HONORS the lowered cap
-(`Engine::set_txn_max_prepared` retunes the open txn table, mirroring
-`set_back_check_config`), so the charge is a true bound rather than a paper one: a
+(`Engine::set_txn_config` also changes it for the open txn table), so the charge is a true bound rather than a paper one: a
 prepare over the cap is REFUSED (`TxnError::TooManyPrepared`), never evicting a live,
 undelivered half message. An operator who needs more concurrent transactions raises
 BOTH `--max-prepared` and the ceiling (or sizes a byte-budget follow-up); the guard
@@ -604,7 +603,7 @@ term7 (the prepared transactional half messages, #909)
   txn_id is wire-supplied, so the prepared COUNT is bounded only by the cap, NOT the
   connection count; at the shipped 65_536 default this is ~1 TiB, so a bounded ceiling
   MUST lower --max-prepared (the edge-tiny preset lowers it to 2). The engine honors
-  the lowered cap (Engine::set_txn_max_prepared), so this is a real bound.
+  the lowered cap (Engine::set_txn_config), so this is a real bound.
 ```
 
 THE MEMORY-BACKEND STORE FOLD (#445, refs #443): on DISK the store is term 4 of

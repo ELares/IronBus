@@ -209,7 +209,7 @@ impl ErrorCode {
 
     /// A back-check answer (`TxnCheckResult`, #640 part 2) was REFUSED on ownership: the answering
     /// connection does not own the in-doubt txn's listener group (it registered no listener, or a
-    /// different group), so it may not resolve it. The txn is left Prepared on its back-check schedule.
+    /// different group), so it may not resolve it. The transaction stays open.
     /// Maps [`EngineError::TxnCheckUnauthorized`].
     pub const ERR_TXN_CHECK_UNAUTHORIZED: ErrorCode = ErrorCode("ERR_TXN_CHECK_UNAUTHORIZED");
 
