@@ -5729,7 +5729,8 @@ struct ServeConfig {
     /// footprint the configured caps imply (`max_connections` * the per-connection in-flight + read
     /// buffers, plus the per-group state and the fixed overhead; see
     /// `ironbus_server::rss::worst_case_buffer_bytes`) PROVABLY exceeds it, and the headroom gauge
-    /// reports a real `ceiling - RSS` value.
+    /// reports a real `ceiling - RSS` value. The publishes that wait for the append actor take at most
+    /// a 32nd of it then.
     ram_ceiling_bytes: u64,
     /// The disk-full overflow policy (#82): what happens to a message for which a stream has no room, because
     /// it is at `max_total_bytes` or the disk is full. `DropNew` (the default) refuses it, `DropOldest` deletes

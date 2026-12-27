@@ -485,21 +485,19 @@ Honest accounting of what is not defended yet. Each names its tracking issue.
   counters, until #98 lands. Prometheus `rate()` over a restart sees a counter
   reset and treats it correctly, but absolute lifetime totals are lost.
 
-### RR-23 No loom coverage
+### RR-23 Loom mostly checks replicas
 
 - **Category:** concurrency.
 - **Failure mode:** the concurrent handoffs (the append-actor command/reply
-  channels, the cursor, refcounts) are not proven under a concurrency model checker,
-  so a subtle memory-ordering or interleaving bug could hide.
-- **Status:** OPEN, tracking #122. No `loom` model exists in the tree (noted in
-  [INVARIANTS.md](INVARIANTS.md)). The honest reason: there are still no hand-rolled
-  lock-free structures. The #177 append actor (RR-19) fans connection handlers into a
-  single owner over a std `sync_channel` (a vetted bounded queue, not a custom
-  lock-free structure) with per-command reply channels, so the handoffs are still
-  ordinary std primitives loom would not exercise differently from std's own tests;
-  loom becomes load-bearing only if a hand-rolled lock-free path is ever introduced.
-- **Residual risk:** low today (coarse locking is simple to reason about), rising
-  the moment a lock-free path is introduced.
+  channels, the cursor, refcounts) are proven under a concurrency model checker only
+  as replicas, so a subtle memory-ordering or interleaving bug in the code could hide.
+- **Status:** OPEN, tracking #122. `tools/loom-tests` has the models, and the nightly
+  workflow runs them. Most handoffs use ordinary std primitives: the #177 append actor
+  (RR-19) fans connection handlers into a single owner over a std `sync_channel`, with
+  per-command reply channels. The room for publishes that wait for the actor
+  (`QueueRoom`) is a lock-free counter of our own, so loom runs that code itself.
+- **Residual risk:** low today (coarse locking is simple to reason about). A replica
+  does not notice when the code that it stands for changes.
 
 ### RR-24 Unbounded dedup producer map (distinct-`producer_id` RAM exhaustion)
 

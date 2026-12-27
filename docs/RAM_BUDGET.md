@@ -154,6 +154,14 @@ one for its answers and with what it needs for publishes. A client can stay for
 days, so every 30 seconds (`CONNECTION_TIMEOUT`) its connection gives back what
 it does not need at that moment.
 
+A publish is copied out of this buffer, and then it waits for the thread that
+writes the log. All those that wait take at most **16 MiB** together, or a 32nd
+of `ram_ceiling_bytes` if that is less (`QueueRoom` in
+`crates/ironbus-server/src/queue_room.rs`). A message that is longer than that
+has to be the only one. If there is no room, a connection waits with its copy
+and reads nothing more from its client. A publish to a named stream takes no room
+there. Its connection waits until it is stored, so there is one copy at most.
+
 The ONLY lever on this term is `max_connections`: there is no per-connection
 read-buffer cap knob. That makes `max_connections` the strongest argument for
 an auto RAM-guard, because at the default 256 the read buffers ALONE bound at
@@ -533,6 +541,10 @@ of the auto RAM-guard follow-up
 ([#20](https://github.com/ELares/IronBus/issues/20) /
 [#117](https://github.com/ELares/IronBus/issues/117)).
 
+If these frames are publishes, each connection also has a copy of its message
+until that is stored. So the worst case is twice as much, plus the 2 MiB for the
+publishes that wait.
+
 ### Worst case with the byte budget binding
 
 If every connection holds its full byte budget of un-acked messages, term 1's
@@ -641,6 +653,9 @@ term 6, #878) the budget itemizes. For the `edge-tiny` profile the worst case is
 boots; a blown-up `--max-connections` (or a `0` byte budget, or restoring the default
 dedup caps whose ~269 GiB worst case the guard charges) pushes it over and is refused.
 
+The guard does not count the publishes that wait for the thread that writes the
+log either (section 2). Together, they take a 32nd of the ceiling at most.
+
 ## What enforces this, and what does not
 
 | Mechanism | Status in code |
@@ -651,6 +666,7 @@ dedup caps whose ~269 GiB worst case the guard charges) pushes it over and is re
 | `max_groups` group cap | ENFORCED (`EngineError::TooManyGroups`, #240) |
 | `max_in_flight` per-group window | ENFORCED (`Engine::poll` window) |
 | `MAX_FRAME_LEN` frame cap | ENFORCED before allocation (frame.rs) |
+| Publishes that wait for the thread that writes the log | ENFORCED (`QueueRoom::take`), but the guard does not count them |
 | `dedup_max_producers` producer-window cap | ENFORCED (LRU eviction, `DedupRegistry::make_room_for`, #33) |
 | `MAX_PRODUCER_ID_LEN` / `MAX_MSG_ID_LEN` id caps | ENFORCED (typed wire-boundary rejection, `Session::handle_pub`, #33) |
 | RAM ceiling refuse-to-boot guard | ENFORCED when `ram_ceiling_bytes` is set (`fits_under_ram_ceiling`, CLI `validate_ram_ceiling`, #115); `ram_headroom_bytes` then reports a real value |

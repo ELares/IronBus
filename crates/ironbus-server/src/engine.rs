@@ -490,9 +490,9 @@ pub struct EngineConfig {
     /// #115): the resident-set budget an operator sizes the broker against on a constrained edge node
     /// (e.g. the 64 MiB `tiny` profile). The gauge reports `ram_ceiling_bytes - current_rss`, the
     /// headroom remaining before the kernel OOM-kills the process, so an operator can alert before
-    /// the broker is reaped. It is purely OBSERVABILITY: the engine never enforces it (the RAM bounds
-    /// that actually hold are `consumer_credit_bytes`, `max_in_flight`, `max_groups`, and the bounded
-    /// registry), this only surfaces the configured budget against the measured footprint.
+    /// the broker is reaped. The engine does not enforce it (the RAM bounds that actually hold are
+    /// `consumer_credit_bytes`, `max_in_flight`, `max_groups`, and the bounded registry). But the append
+    /// actor gives the publishes that wait for it at most a 32nd of this.
     ///
     /// `0` means UNSET (the default): with no ceiling the headroom gauge reports the unavailable
     /// sentinel (`-1`), since "headroom below the ceiling" is undefined. An operator opts in by
@@ -4556,8 +4556,7 @@ pub struct Engine<F: Filesystem, C: Clock> {
     group_idle_evict_nanos: u64,
     /// The OPT-IN RAM ceiling in bytes for the `ironbus_ram_headroom_bytes` edge gauge (#118): the
     /// resident-set budget the headroom gauge subtracts the measured RSS from. `0` means UNSET (the
-    /// gauge reports the unavailable sentinel). Pure observability; never enforced. See
-    /// [`EngineConfig::ram_ceiling_bytes`] and [`crate::rss`].
+    /// gauge reports the unavailable sentinel). See [`EngineConfig::ram_ceiling_bytes`] and [`crate::rss`].
     ram_ceiling_bytes: u64,
     last_checkpointed: u64,
     /// The default group's committed offset at its last ATTEMPT-COUNT checkpoint write (#358), so a
@@ -13044,7 +13043,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// The OPT-IN RAM ceiling in bytes for the `ironbus_ram_headroom_bytes` gauge (`0` = unset)
-    /// (#118). Pure observability; never enforced. See [`EngineConfig::ram_ceiling_bytes`].
+    /// (#118). See [`EngineConfig::ram_ceiling_bytes`].
     #[must_use]
     pub fn ram_ceiling_bytes(&self) -> u64 {
         self.ram_ceiling_bytes

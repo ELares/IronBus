@@ -368,10 +368,12 @@ code, so a subsystem author must hold them too.
   max-ack-pending bound), and per connection at most `consumer_credit` un-acked
   messages; the effective bound is the min of the two. The lease table size is
   bounded by max-in-flight; the acked-ahead set is bounded by the same window.
-  The number of live work-groups is capped by `max_groups`. The durable log can
+  The number of live work-groups is capped by `max_groups`. The publishes that
+  wait for the append actor take at most 16 MiB together. The durable log can
   be capped by `max_total_bytes` (the drop-new shed) and reclaimed by retention.
   Where: `EngineConfig`, `Engine::produce` and `append_making_room` in
-  `crates/ironbus-server/src/engine.rs`; the window of a group in
+  `crates/ironbus-server/src/engine.rs`; `QueueRoom` in
+  `crates/ironbus-server/src/queue_room.rs`; the window of a group in
   `crates/ironbus-server/src/engine/poll.rs`; the credit
   accounting via `LeaseTable::held_by` in `crates/ironbus-core/src/lease.rs`;
   the byte cap in `Log::append` / `LogConfig` in
@@ -481,9 +483,11 @@ Listed so a contributor does not mistake a spec for a guarantee.
   checker numbering with the shared I1 to I8, is not complete. Tracking:
   invariants and checkers #120, verification #21.
 
-- **Loom / concurrency model checking.** No `loom` model exists in the tree
-  today; the single-writer property (I8) is held structurally by the `Mutex`,
-  not yet proven under a concurrency model checker. Tracking: #122.
+- **Loom / concurrency model checking.** `tools/loom-tests` has models of the
+  handoffs between threads, and the nightly workflow runs them. Most of them are
+  replicas of the code. Only the room for publishes that wait (`QueueRoom`) runs
+  there as it is. The single-writer property (I8) is held structurally: one
+  thread owns the engine. Tracking: #122.
 
 - **Versioned loss-report wire schema `ironbus.loss-report.v1`.** The structured
   `LossReport` exists with `SCHEMA_VERSION = 1` and stable `ReasonCode` numeric
