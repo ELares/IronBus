@@ -18,9 +18,10 @@ use ironbus_storage::segment::OwnedRecord;
 use std::time::Duration;
 
 /// What a group reads of its stream. Each part has groups of its own, with positions and leases of their own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StreamPart {
     /// Everything. The stream has neither partitions nor priority levels.
+    #[default]
     Whole,
     /// One of its partitions.
     Partition(u32),

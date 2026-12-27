@@ -34,7 +34,7 @@ use ironbus_core::confirm::{ConfirmConfig, ConfirmRegistry, ConfirmStatus, Ready
 use ironbus_core::cursor::AckCursor;
 use ironbus_core::delivery::DeliveryConfig;
 use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
-use ironbus_core::keyshared::{KeyOrdering, KeyRouter, MemberId, RouteDecision};
+use ironbus_core::keyshared::{KeyOrdering, MemberId};
 use ironbus_core::lease::{LeaseConfig, LeaseTable, LeaseToken};
 use ironbus_core::partition::{PartitionCount, PartitionIndex};
 use ironbus_core::producer_mark::ProducerMark;
@@ -74,6 +74,7 @@ use std::sync::Arc;
 mod consumer;
 mod dead_letters;
 mod logs;
+mod members;
 mod numbered;
 mod poll;
 mod recent;
@@ -84,6 +85,7 @@ mod waiting;
 pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
 use logs::LogId;
+pub use members::Subscription;
 pub(crate) use numbered::{
     is_reserved_producer, producer_of_importer, ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN,
 };
@@ -877,6 +879,14 @@ pub enum EngineError {
         /// The group name whose requested mode conflicts with its existing state.
         group: String,
     },
+    /// A consumer cannot subscribe to the stream like this ([`Engine::subscribe`]): it has partitions or priority levels
+    /// and the consumer does not want one of the first or all of the second, or it has none and the consumer wants one.
+    UnsupportedSubscription {
+        /// The stream.
+        stream: String,
+        /// What is wrong about it.
+        reason: &'static str,
+    },
     /// A BROADCAST cumulative ack named an `up_to` offset OUTSIDE the durable, retained window
     /// (#288): either PAST the durable head (`up_to > flushed`, committing past records that do
     /// not exist yet, which a later truncation could never reconcile) or BELOW the earliest
@@ -1104,6 +1114,9 @@ impl core::fmt::Display for EngineError {
                  durable subscribe cannot bind a group that is live as ephemeral (pick another \
                  name, or drop the durable group first)"
             ),
+            EngineError::UnsupportedSubscription { stream, reason } => {
+                write!(f, "cannot subscribe to stream {stream:?} like this: {reason}")
+            }
             EngineError::BroadcastGroupNotNamed { group } => write!(
                 f,
                 "the default/empty group `{group}` cannot be a broadcast group: only a NAMED group \
@@ -1129,7 +1142,7 @@ impl core::fmt::Display for EngineError {
             ),
             EngineError::UnknownStream { name } => write!(
                 f,
-                "stream {name:?} is not open (produce to it first to declare it)"
+                "stream {name:?} does not exist (declare or publish to it first)"
             ),
             EngineError::InvalidSubject(e) => write!(f, "invalid subject: {e}"),
             EngineError::BindRejected(e) => write!(f, "bind rejected: {e}"),
@@ -2691,7 +2704,7 @@ fn validate_group_name(name: &str) -> Result<(), EngineError> {
 ///
 /// GATED, LOAD-BEARING PRECONDITION: this name test is meaningful ONLY when cross-tenant sharing is
 /// active (`Engine::cross_tenant_sharing_active`), which the sole caller
-/// ([`Engine::min_committed_offset_named`]) enforces. `/` is a fully legal, user-choosable character
+/// ([`Engine::first_needed`]) enforces. `/` is a fully legal, user-choosable character
 /// in stream AND group names on a single-tenant broker, so a bare name test with no tenancy gate
 /// would misclassify a single-tenant consumer group `b/g` on a stream `a/orders` as "foreign" and
 /// silently reap its unread records — a data-loss regression. The gate makes the test apply ONLY
@@ -3733,38 +3746,17 @@ fn can_be_spliced(len: usize, min_splice_bytes: u64) -> bool {
 /// lease generation space is per-group, so a [`LeaseToken`] is only meaningful within the
 /// group it was delivered from.
 ///
-/// A group is plain competing by default ([`KeyOrdering::None`]). Opting it
-/// into `key_shared` (#64) attaches a [`KeyRouter`] to its backlog: the same cursor and lease table still
-/// drain the log, but delivery is filtered through the router so a key routes to one live
-/// member and per-key order is preserved.
-// Each bool is a DISTINCT, independently-documented group MODE (`broadcast` #288 / `touched` #424 /
-// `streaming` #544 / `ephemeral` #771) with its own establishment path and its own consumers — a
-// modeled domain state, not packable flags a bitfield would clarify, so the clippy "more than 3
-// bools" suggestion does not apply.
+/// By default, any consumer gets any message. `engine/members.rs` has the other modes, and says who sets them.
+// Each of these modes is on or off, whatever the others are.
 #[allow(clippy::struct_excessive_bools)]
 struct WorkGroup {
-    /// The position of the group, its leases, and its `key_shared` router (#64) if it has one. With a router,
-    /// [`Engine::poll_in_member`] routes each record's key to one live member and enforces per-key serialization; without
-    /// it, any consumer gets the next message.
+    /// The position of the group, its leases, and its router if it shares keys (#64).
     backlog: Backlog,
-    /// Whether this group is a BROADCAST consumer (#288): a group-of-one that sees every record in
-    /// order, as opposed to a competing or `key_shared` work-group that several members drain out
-    /// of order. Only a broadcast group accepts a cumulative ack ([`Engine::cumulative_ack_in`]):
-    /// committing its single cursor up to an offset is well-defined and drops nothing because no
-    /// peer holds an in-flight message below it. Mutually exclusive with the router (a broadcast
-    /// group is never `key_shared`): [`Engine::set_broadcast_in`] and [`Engine::set_key_ordering_in`]
-    /// each clear the other mode. `false` (plain competing) by default, so an unconfigured group is
-    /// unaffected and the cumulative-ack guard rejects it exactly as before.
+    /// Whether this is a broadcast group (#288). It has one consumer at a time, so nobody else can work on a message that
+    /// a cumulative ack confirms ([`Engine::cumulative_ack_in`]). Such a group does not share keys.
     broadcast: bool,
-    /// The set of currently-ACTIVE subscribers (#288), one entry per live connection subscribed
-    /// to this group (keyed by the connection's stable [`MemberId`], so a re-subscribe by the same
-    /// connection is idempotent). It enforces the BROADCAST group-of-one invariant: a broadcast
-    /// group accepts AT MOST ONE subscriber, so a cumulative ack can only ever commit past the
-    /// single consumer's OWN in-flight leases, never a peer's. A plain competing or `key_shared`
-    /// group ignores the cap (any number may subscribe). The session registers on SUB
-    /// ([`Engine::subscribe_in`]) and deregisters on UNSUB / subscription switch / disconnect
-    /// ([`Engine::unsubscribe_in`]). Empty for the default group (its implicit consumers do not SUB)
-    /// and for any group no connection currently holds.
+    /// Its consumers, from [`Engine::subscribe`] to [`Engine::unsubscribe`]. Those that read the group without a name and
+    /// have not subscribed to it are not here.
     subscribers: std::collections::BTreeSet<MemberId>,
     /// The engine-clock-seam (monotonic, nanoseconds) timestamp of this group's LAST ACTIVITY
     /// (#277): updated whenever a poll, ack, nack, progress, or term touches the group. The idle
@@ -3773,57 +3765,21 @@ struct WorkGroup {
     /// purely monotonic timestamp is enough because the sweep only ever subtracts it from a later
     /// `now`, never compares it across wall-clock boundaries.
     last_activity: u64,
-    /// Whether ANY consumer interaction has EVER been observed for this group (#424): a poll,
-    /// ack, nack, term, progress, cumulative ack, or an explicit subscribe in this process, or
-    /// any durable consumer state (a cursor or attempts checkpoint) found at open. Every group
-    /// except the boot-created default group and one that a pause creates starts `true`: a NAMED
-    /// group comes to exist through a consumer op, a durable-state resume, or a serve-time
-    /// declaration (`set_broadcast_in` / `set_key_ordering_in` create their groups before any
-    /// consumer exists, and a DECLARED group deliberately keeps the conservative pre-#424 pinning
-    /// until its consumers arrive). A pause is not reading ([`Engine::pause_group_in_stream`]), so
-    /// it creates a group with `false`, and nothing about such a group is saved. The boot-created
-    /// default group (`""`) starts `false` when it carries NO durable state,
-    /// because it exists structurally (it is the wire's unnamed group) whether or not anyone
-    /// consumes through it. The retention protect floor ([`Engine::min_committed_offset`]) skips
-    /// a group that is still untouched, so a deployment that only consumes through named groups
-    /// is not pinned at offset 0 forever by the phantom default group. The flag is in-memory
-    /// only, the documented trade for adding no new durable state: a default-group consumer is
-    /// protected across a restart only once a cursor (or attempts) checkpoint actually exists on
-    /// disk. The live write is offset-gated ([`Engine::maybe_checkpoint`] writes only after
-    /// `checkpoint_interval` newly committed offsets) and the shutdown write
-    /// ([`Engine::checkpoint_cursor`], driven by the server on drain and connection close) skips
-    /// a cursor with nothing to record, so a consumer that polled but never committed resumes
-    /// untouched even after a graceful stop.
+    /// Whether somebody has read with this group since it is in memory (#424), or it was on the disk when the broker started
+    /// or its stream was opened. Retention keeps the messages that such a group has not confirmed
+    /// ([`Engine::first_needed`]), and its position gets to the disk.
+    ///
+    /// A new group has not been read, whether a subscription, a pause or a setter has created it. A broadcast group is the
+    /// exception, because the operator has declared it. The group without a name of the default stream is always there, so
+    /// it must not count before somebody uses it. That is not on the disk: a consumer that has never confirmed anything is
+    /// not protected after a restart until it reads again.
     touched: bool,
-    /// Whether this group is a TIER-S STREAMING consumer (#544, M1-I7): a consumer-managed-offset
-    /// mode where the broker serves a CONTIGUOUS batch off the durable prefix with NO lease, NO
-    /// generation fence, and NO per-record cursor write, and durability comes from a PERIODIC
-    /// cumulative [`Engine::stream_commit_in`] that advances this group's committed cursor via
-    /// `commit_up_to`. It is the streaming twin of the default TIER-W work-queue mode (`broadcast` /
-    /// `router` above): where Tier-W grants a per-record lease and writes the cursor on every ack,
-    /// Tier-S removes exactly that per-record cost, which is what makes single-consumer durable
-    /// consume lose to NATS. At-least-once holds BY CONSTRUCTION — a crash or reconnect re-reads from
-    /// the last committed offset (the consumer passes its own `start_offset` to
-    /// [`Engine::stream_fetch_in`]), so at most the uncommitted records redeliver (the Kafka /
-    /// NATS-pull contract). The streaming cursor still pins the retention floor exactly like any
-    /// other group (it is read by [`Engine::min_committed_offset`] once `touched`), so a committed
-    /// streaming consumer frees retention correctly. `false` (Tier-W work-queue) by default, so an
-    /// unconfigured group is byte-for-byte unchanged and the Tier-W lease path is untouched. A
-    /// streaming group never grants leases, so it never carries the broadcast group-of-one hazard:
-    /// it is orthogonal to `broadcast` and `router` and does NOT clear them (a future Connect-default
-    /// tier negotiation, M1-I9, may layer policy on top; this flag is the per-group selector only).
+    /// Whether this is a streaming group (#544). Its consumers can read many messages at once, without leases
+    /// ([`Engine::stream_fetch_in`]), and say themselves how far they are ([`Engine::stream_commit_in`]). After a crash,
+    /// they get again what they have not confirmed. They can also get messages one by one, like others.
     streaming: bool,
-    /// The per-GROUP subject FILTER (#594, V2-M2): the validated wildcard subject PATTERN string a
-    /// filtered `SubSubject` (`filter_mode = 1`) bound to this work-group, or `None` for an ordinary
-    /// (unfiltered) group. It is a group property so the shared cursor stays coherent (D3): every
-    /// consumer in a filtered group sees the SAME pattern and the SAME durable cursor, which advances
-    /// past skipped (non-matching) offsets. Stored as the owned pattern STRING and re-parsed to a
-    /// borrowing [`SubjectPattern`] once per poll (zero-alloc). When set, [`Engine::poll_in`] delivers
-    /// only records whose stored subject matches and coalesces each run of skipped offsets into one
-    /// `Poll::Filtered`. In-memory only (re-applied server-side on the group's first filtered
-    /// `SubSubject`, like `broadcast`/`router`/`streaming`), so it is never restored from disk here;
-    /// the durable CURSOR, however, does survive a restart, so a resumed group resumes past the
-    /// offsets it already filtered.
+    /// The filter of the group, a subject pattern (#594). It only gets the messages with a subject that this matches, and
+    /// moves past the others.
     filter: Option<String>,
     /// The message after some that the filter does not match, which was read to find out where they end. The consumer is
     /// told about those first (#594), and the next poll need not read this one again.
@@ -3857,10 +3813,9 @@ struct WorkGroup {
     /// work normally in memory, but the reap (or a crash) discards the cursor and a re-subscribe
     /// starts a FRESH group at the earliest retained offset. The #277 idle sweep never touches an
     /// ephemeral group ([`Engine::is_evictable`] refuses it): its lifecycle is membership-driven
-    /// (reaped by [`Engine::unsubscribe_in`]/[`Engine::unsubscribe_in_stream`] on last-member
+    /// (reaped by [`Engine::unsubscribe`] on last-member
     /// departure), never clock-driven. While a subscriber is CONNECTED the group pins the retention
-    /// floor exactly like any live reader (`touched` + a live cursor in
-    /// [`Engine::min_committed_offset`]); once reaped it pins NOTHING (no ghost, no checkpoint, no
+    /// floor exactly like any live reader ([`Engine::first_needed`]); once reaped it pins NOTHING (no ghost, no checkpoint, no
     /// live entry), so an ephemeral consumer can never wedge retention after it is gone. Established
     /// at subscribe time (the `SubTo` ephemeral flag), in-memory only by construction. Such a group stays
     /// in memory while its stream is closed (#565): nothing else knows that it exists.
@@ -3895,9 +3850,13 @@ enum GhostPolicy {
 }
 
 impl WorkGroup {
+    /// A new group. Nobody has read it yet.
     fn new(config: LeaseConfig, now: u64) -> WorkGroup {
         let backlog = Backlog::new(AckCursor::new(), LeaseTable::new(config));
-        WorkGroup::resume(backlog, now)
+        WorkGroup {
+            touched: false,
+            ..WorkGroup::resume(backlog, now)
+        }
     }
 
     /// Builds a work-group around an already-recovered `backlog` (the durable-resume path at open,
@@ -3909,19 +3868,8 @@ impl WorkGroup {
             broadcast: false,
             subscribers: std::collections::BTreeSet::new(),
             last_activity: now,
-            // Touched by default (#424): a named group is created by a consumer op, a durable
-            // resume, or a serve-time declaration, and every one of those keeps the conservative
-            // pinning. The single exception, the boot-created default group with no durable
-            // state, is flipped to untouched right after open inserts it.
             touched: true,
-            // Tier-W (work-queue lease mode) by default (#544): a resumed/new group is byte-for-byte
-            // the existing lease path. Tier-S streaming is opted into server-side via
-            // `set_streaming_in` after open, never restored from disk here (the mode is re-applied,
-            // exactly like `broadcast` / `router`).
             streaming: false,
-            // No subject filter by default (#594): an ordinary group delivers every record. A
-            // filtered `SubSubject` sets this server-side via `set_subject_filter_in`, re-applied
-            // after open exactly like `broadcast`/`router`/`streaming` (never restored from disk).
             filter: None,
             read_ahead: None,
             due_at: None,
@@ -4727,7 +4675,7 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// a single-tenant broker, or a multi-tenant broker with NO import/export grants — and set `true`
     /// ONCE at serve time ([`Engine::set_cross_tenant_sharing_active`]) only when a non-empty
     /// [`crate::tenant::SharingRegistry`] is wired. It GATES the cross-tenant retention-floor exclusion
-    /// in [`Engine::min_committed_offset_named`]: the `<importer>/…`-vs-`<exporter>/…` name test is only
+    /// in [`Engine::first_needed`]: the `<importer>/…`-vs-`<exporter>/…` name test is only
     /// meaningful when the server-scoping invariant actually holds (sharing implies tenancy, so a same-
     /// tenant own group and its stream share the leading `<tenant>/` token and a genuine guest is the
     /// only thing that differs). When `false`, `/` is an ordinary user-chosen character in stream and
@@ -5845,7 +5793,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Declares whether CROSS-TENANT SHARING is configured on this broker (#1170, ITEM 1). Set `true`
     /// ONCE at serve time when — and only when — a non-empty [`crate::tenant::SharingRegistry`] is wired
     /// (which implies tenancy is active and the server-scoping invariant holds). It GATES the
-    /// cross-tenant retention-floor exclusion in [`Engine::min_committed_offset_named`]. With sharing
+    /// cross-tenant retention-floor exclusion in [`Engine::first_needed`]. With sharing
     /// OFF (the default), `/` is an ordinary user character in stream/group names and NO group is ever
     /// excluded from the reap floor, so a single-tenant `b/g`-on-`a/orders` consumer keeps its full
     /// consumer-safe retention protection. Idempotent; a no-op cost on the produce path (a single bool).
@@ -6407,12 +6355,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // From the durable checkpoints if present (the evicted-then-re-created path), else fresh at offset 0
         // (a genuinely new group), exactly as `open` does it.
         let fs = self.log.filesystem();
-        let g = resume_group(fs, group, self.lease_config, now, flushed)?;
-        // Inserting the live group below also SUPERSEDES any ghost floor pin (#432): once the
-        // name is live, `min_committed_offset` reads the touched resumed cursor (exactly the
-        // ghost's value) instead of the ghost entry, so the floor follows the returning
-        // consumer's live progress immediately, no checkpoint write needed.
-        //
+        let mut g = resume_group(fs, group, self.lease_config, now, flushed)?;
+        // Whether it is new or not, nobody has read it since it is in memory. As long as that is so, retention goes by what
+        // the disk says about it, and a consumer that leaves again leaves everything as it was.
+        g.touched = false;
         // A new group gets no entry, because nothing about it is on the disk. The entry would be a ghost once the group
         // is evicted, and keep all messages for a group that has only been paused.
         let committed = g.backlog.committed().get();
@@ -7014,7 +6960,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let mut floor: Option<u64> = None;
         for id in wal.stream_ids() {
             let head = wal.stream_durable_len(&id);
-            let min_pos = self.first_needed(&id, self.named_streams.get(&id), head);
+            let min_pos = self.first_needed(&LogId::of(id.clone()), head);
             if let Some(shared) = wal.first_offset_at_or_after(&id, min_pos) {
                 floor = Some(floor.map_or(shared.get(), |f| f.min(shared.get())));
             }
@@ -7301,19 +7247,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .map_or(0, |done| self.record_housekeeping(id.name(), done))
     }
 
-    /// The min committed offset across partition `(id, idx)`'s consumer groups (#693), the retention
-    /// PROTECT floor for that partition: no group's unconsumed records are reaped. Falls back to the
-    /// partition's durable head when it has no consumer groups yet (nothing consumes it, so retention is
-    /// free to reap up to the head). The per-partition twin of [`Engine::min_committed_offset_named`].
+    /// [`Engine::first_needed`] for a partition of `id` (#693).
     fn min_committed_offset_partition(&self, id: &StreamId, idx: PartitionIndex) -> u64 {
-        let head = self
-            .partitioned
-            .get(id)
-            .and_then(|ps| ps.partition(idx))
-            .map_or(0, |log| log.flushed_offset().get());
+        let parts = self.partitioned.get(id);
+        let log = parts.and_then(|parts| parts.partition(idx));
+        let head = log.map_or(0, |log| log.flushed_offset().get());
         let (stream, part) = (id.clone(), Some(idx.get()));
-        let consumers = self.partition_consumers.get(&LogId { stream, part });
-        self.first_needed(id, consumers, head)
+        self.first_needed(&LogId { stream, part }, head)
     }
 
     /// Confirms a message that [`Engine::poll_partition`] has delivered (#693). A token that is not valid any more
@@ -10256,12 +10196,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Reclaims disk by reaping fully-consumed old sealed segments when the durable log trips any
     /// enabled retention bound (size, age, or count) (refs #13, #80). A no-op when every bound is
-    /// `0` (the default, retention off). The protect floor is the minimum committed offset across
-    /// every TOUCHED consumer group (#424): a group that has ever seen a consumer interaction or
-    /// durable consumer state. A never-touched group (the boot-created default group `""` of a
-    /// deployment that only consumes through named groups) does not pin the floor, and with no
-    /// touched group at all the floor is the durable head. A record any touched group has not
-    /// yet consumed is never reaped. The age bound reads `now` from the
+    /// `0` (the default, retention off). A record that a group still needs is never reaped
+    /// ([`Engine::first_needed`]). The age bound reads `now` from the
     /// engine clock seam (shared with the log), so the deterministic sim drives it. Counts the
     /// reaped segments (saturating), regardless of which bound triggered.
     ///
@@ -10343,100 +10279,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .map_or(0, |done| self.record_housekeeping(id.name(), done))
     }
 
-    /// The retention protect floor: the minimum committed offset across every work-group that
-    /// has ever seen a consumer interaction or durable consumer state (`touched`, #424). A
-    /// touched group sitting at offset 0 keeps the floor at 0 (reaping nothing), exactly the
-    /// safe behavior for a real, slow consumer. An UNTOUCHED group is skipped: the boot-created
-    /// default group (`""`) exists structurally whether or not anyone consumes through it, and
-    /// before #424 its virgin offset-0 cursor pinned the floor at 0 forever for a deployment
-    /// that only consumes through named groups, silently disabling every retention bound. With
-    /// no touched group at all the floor is the durable head: no consumer has ever shown intent,
-    /// so every sealed record is reapable once a retention bound trips.
-    ///
-    /// GHOST entries also pin (#432): a `group_last_checkpointed` entry whose group is NOT live
-    /// is an idle-evicted group's durable position, kept by the sweep so eviction (a memory
-    /// reclaim) never silently weakens retention protection the way absence would. A ghost is
-    /// touched by construction (it carried durable state). The ghost is superseded the moment
-    /// the group returns (the live group takes over via the touched filter: the consumer paths
-    /// resume at exactly the ghost's value, while the serve-flag declared-group paths create
-    /// fresh at offset 0, a LOWER and therefore safe pin) and is released by an explicit Unsub
-    /// ([`Engine::evict_group_if_idle`]). Note the pin binds only the consumer-safe reaper:
-    /// `reap_oldest_forced` under drop-oldest deliberately ignores the floor, ghost or live.
-    /// The ghost set is bounded by the distinct group names ever checkpointed (the same class
-    /// of bound as the on-disk checkpoint files, which open already loads unboundedly by
-    /// design); each retention pass scans it with one live-map lookup per entry.
+    /// [`Engine::first_needed`] for the default stream.
     fn min_committed_offset(&self) -> u64 {
-        let live = self
-            .groups
-            .values()
-            .filter(|g| g.touched)
-            .map(|g| g.backlog.committed().get());
-        let ghosts = self
-            .group_last_checkpointed
-            .iter()
-            .filter(|(name, _)| !self.groups.contains_key(name.as_str()))
-            .map(|(_, &committed)| committed);
-        live.chain(ghosts)
-            .min()
-            .unwrap_or_else(|| self.flushed_offset().get())
+        self.first_needed(&LogId::root(), self.flushed_offset().get())
     }
 
-    /// The per-NAMED-stream retention protect floor (#566): the minimum committed offset across every
-    /// TOUCHED work-group of stream `id`, the per-stream twin of [`Engine::min_committed_offset`]. A
-    /// live touched group sitting at offset 0 keeps the floor at 0 (reaping nothing), exactly the
-    /// consumer-safe pin the default stream applies to a real slow consumer. A group that has only
-    /// been paused so far is not touched and pins nothing. A GHOST `group_last_checkpointed`
-    /// entry whose group is NOT currently live ALSO pins (an idle-checkpointed group's durable
-    /// position), so retention never deletes data a checkpointed-but-not-live group still needs.
-    ///
-    /// With NO group at all, on a produce-only stream no consumer ever bound, the floor is that stream's
-    /// durable head, so every sealed record is reapable once a bound trips (matching the default's "no touched
-    /// group means the floor is the head"). Such a stream has an entry in `named_streams` with an empty `groups`
-    /// map, or no entry at all after a start (`recover_named_stream_groups` leaves it out). Both must floor at the
-    /// head, NOT at 0: that would silently disable retention for a producer-only stream after a restart. The head
-    /// read returns `0` only when the stream is not resident (the reaper's `get_mut` is then also `None`, so it is a
-    /// harmless guard, never the live path).
+    /// [`Engine::first_needed`] for the named stream `id`.
     fn min_committed_offset_named(&self, id: &StreamId) -> u64 {
-        let head = self
-            .streams
-            .get(id)
-            .map_or(0, |log| log.flushed_offset().get());
-        self.first_needed(id, self.named_streams.get(id), head)
-    }
-
-    /// The first position in the stream `id`, or in one of its partitions, that a group of its `consumers` has not
-    /// committed. Without any group that is `head`, the end.
-    fn first_needed(&self, id: &StreamId, consumers: Option<&NamedStream>, head: u64) -> u64 {
-        // #1170 (ITEM 1): a FOREIGN cross-tenant importer's guest cursor (`<importer>/...` on this
-        // `<exporter>/...` stream) is EXCLUDED from the exporter's reap floor at both sources below, live
-        // groups and durable ghosts, so a dead/lagging importer can never pin the exporter's retention
-        // reclamation (see `is_foreign_importer_group`).
-        //
-        // GATED on `cross_tenant_sharing_active`: the `<importer>/...`-vs-`<exporter>/...` name test is
-        // ONLY consulted when cross-tenant sharing is configured, i.e. when the server-scoping
-        // invariant actually holds and a same-tenant own group is guaranteed `/`-free. On a SINGLE-
-        // tenant broker (or a multi-tenant broker with no sharing grants) `/` is an ordinary user-
-        // chosen character in stream and group names, so the gate is OFF and NO group is ever
-        // excluded: a single-tenant consumer group named `b/g` on a stream `a/orders` keeps its full
-        // #566 consumer-safe protection (no silent reap of its unread records).
-        let sharing = self.cross_tenant_sharing_active;
-        let is_guest = |group: &str| sharing && is_foreign_importer_group(id.name(), group);
-        let Some(ns) = consumers else {
-            return head;
-        };
-        let live = ns
-            .groups
-            .iter()
-            .filter(|(name, _)| !is_guest(name.as_str()))
-            .filter(|(_, g)| g.touched)
-            .map(|(_, g)| g.backlog.committed().get());
-        let ghosts = ns
-            .group_last_checkpointed
-            .iter()
-            .filter(|(name, _)| !ns.groups.contains_key(name.as_str()))
-            .filter(|(name, _)| !is_guest(name.as_str()))
-            .map(|(_, &committed)| committed);
-        live.chain(ghosts).min().unwrap_or(head)
+        let log = self.streams.get(id);
+        let head = log.map_or(0, |log| log.flushed_offset().get());
+        self.first_needed(&LogId::of(id.clone()), head)
     }
 
     /// Evicts (reclaims the in-memory state of) every NAMED work-group that has been IDLE past the
@@ -10465,7 +10317,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// Before dropping a group from memory the sweep DURABLY CHECKPOINTS it at the head (it was
     /// caught up, so the checkpoint records the head), so BOTH an in-process re-subscribe (which
-    /// re-creates the group by resuming that checkpoint, see [`Engine::group_entry`]) AND a restart
+    /// re-creates the group by resuming that checkpoint, see [`Engine::ensure_group`]) AND a restart
     /// resume exactly where it left off. The checkpoint file is KEPT, never deleted: deleting it
     /// would reset a re-created group to offset 0 and redeliver the whole already-acked log. The
     /// in-memory `group_last_checkpointed` entry is ALSO kept as a GHOST (#432) that keeps
@@ -10553,12 +10405,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if must_save {
             self.write_counts(&log, group)?;
         }
-        self.groups.remove(group);
+        self.forget_group(&log, group);
         if ghost == GhostPolicy::Release {
             self.group_last_checkpointed.remove(group);
         }
-        self.dead_letters.forget_group(&log, group);
-        self.wake(&log, group);
         Ok(())
     }
 
@@ -10600,9 +10450,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let flushed = self.log.flushed_offset().get();
         let now = self.log.now_monotonic();
         let Some(g) = self.groups.get_mut(group) else {
-            // The group is not live: it may have been sweep-evicted earlier while this connection
-            // stayed subscribed, leaving a GHOST floor entry (#432). The explicit Unsub is the
-            // consumer renouncing the position, so release the ghost here. Safe to remove
+            // The group is not live: it may have been sweep-evicted earlier, leaving a GHOST floor
+            // entry (#432), and this connection has not read anything ([`Engine::unsubscribe`]). The
+            // explicit Unsub is the consumer renouncing the position, so release the ghost here. Safe to remove
             // unconditionally in this arm: a `group_last_checkpointed` key absent from
             // `self.groups` is by definition a ghost (a live group's entry is the checkpoint
             // interval gate and is only touched while the group is live), and the default group
@@ -10661,470 +10511,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.poll_in(group, now)
     }
 
-    /// Declares the set of group names that use `key_shared` ordering (#64), server-side. A
-    /// session puts a configured group into `key_shared` mode (and joins it as a member) the first
-    /// time a consumer subscribes; an unconfigured group stays plain competing. Replacing the set
-    /// only affects groups configured AFTER the call (already-`key_shared` groups keep their live
-    /// router); this is the startup-config seam, so the server sets it once when it opens.
-    pub fn set_configured_key_shared_groups<I>(&mut self, groups: I)
-    where
-        I: IntoIterator<Item = String>,
-    {
-        self.key_shared_groups = groups.into_iter().collect();
-    }
-
-    /// Whether `group` is CONFIGURED (server-side) to use `key_shared` ordering (#64). Distinct
-    /// from [`Engine::key_ordering_in`], which reports whether the group's LIVE state currently has
-    /// a router attached: a session reads this on SUB to decide whether to enable the mode.
-    #[must_use]
-    pub fn is_configured_key_shared(&self, group: &str) -> bool {
-        self.key_shared_groups.contains(group)
-    }
-
-    /// Sets a work-group's ordering mode (#64): [`KeyOrdering::None`] (the default, plain
-    /// competing distribution) or [`KeyOrdering::KeyShared`] (per-key routing). Switching to
-    /// `key_shared` attaches a fresh [`KeyRouter`] (no members yet); switching back to `None`
-    /// drops it, reverting to plain competing distribution. The group is created if absent
-    /// (subject to the same name and cap checks as [`Engine::poll_in`]), so the server can put a
-    /// group into `key_shared` mode before any consumer polls it.
-    ///
-    /// This is the v1 mode-wiring seam: the mode is server-side per-group configuration, NOT a
-    /// wire-negotiated field, so the frozen `Sub` frame (whose body is exactly the group name) is
-    /// unchanged. A wire-negotiated `key_ordering` on `Sub`/`Connect` is a tracked follow-up.
-    ///
-    /// # Errors
-    /// Returns [`EngineError::InvalidGroupName`] or [`EngineError::TooManyGroups`] if a new group
-    /// would have to be created and fails the name or cap check.
-    pub fn set_key_ordering_in(
-        &mut self,
-        group: &str,
-        ordering: KeyOrdering,
-    ) -> Result<(), EngineError> {
-        let now = self.log.now_monotonic();
-        let g = self.default_stream_group(group, now)?;
-        match ordering {
-            // Attach a router only if the group is not already key_shared, so re-applying the mode
-            // never wipes the live-member set or the in-flight key map.
-            KeyOrdering::KeyShared => {
-                g.backlog.share_keys();
-                // key_shared and broadcast are mutually exclusive (#288): a key_shared group is a
-                // competing group that drains out of order across members, so it can never accept a
-                // cumulative ack. Clear the broadcast flag if it was set.
-                g.broadcast = false;
-            }
-            KeyOrdering::None => g.backlog.stop_sharing_keys(),
-        }
-        Ok(())
-    }
-
-    /// Marks a work-group as a BROADCAST consumer, or clears it back to plain competing (#288). A
-    /// broadcast group is a GROUP-OF-ONE that sees every record in order, the only group shape for
-    /// which a cumulative ack ([`Engine::cumulative_ack_in`]) is safe: committing its single cursor
-    /// up to an offset drops nothing because no peer holds an in-flight message below it. Marking a
-    /// group broadcast clears any `key_shared` router (the two modes are mutually exclusive); a
-    /// broadcast group then drains by the unchanged plain-competing claim path (a lone consumer
-    /// claims every record in order), and its only added power is the cumulative-ack verb. Clearing
-    /// it back to `false` reverts to plain competing distribution. The group is created if absent
-    /// (subject to the same name and cap checks as [`Engine::poll_in`]).
-    ///
-    /// Like [`Engine::set_key_ordering_in`], this is the v1 mode-wiring seam: the broadcast mode is
-    /// server-side per-group configuration, set before a consumer polls, NOT a wire-negotiated
-    /// field on the frozen `Sub` frame. The cumulative-ack VERB itself is on the wire (the tag-19
-    /// `CumulativeAck` frame, #288); negotiating broadcast on `Sub`/`Connect` is the #11 follow-up.
-    ///
-    /// # Errors
-    /// - [`EngineError::BroadcastGroupNotNamed`] when marking the DEFAULT/empty group (`""`)
-    ///   broadcast (`broadcast == true`). The default group's consumers never SUB a non-empty name,
-    ///   so the active-subscriber cap that makes a broadcast group a true group-of-one can never bind
-    ///   it; two connections could both poll the default subscription and a cumulative ack would
-    ///   commit past a peer's in-flight offset. A broadcast group must be a NAMED group whose
-    ///   subscribers are capped, so the flip is refused and the default group keeps its plain
-    ///   competing mode.
-    /// - [`EngineError::InvalidGroupName`] or [`EngineError::TooManyGroups`] if a new group would
-    ///   have to be created and fails the name or cap check.
-    /// - [`EngineError::BroadcastGroupBusy`] when flipping an EXISTING group to broadcast
-    ///   (`broadcast == true`) that already carries COMPETING state a cumulative ack could then
-    ///   commit past: live in-flight leases, an out-of-order acked-ahead set, or more than one
-    ///   active subscriber. Clearing the router alone would NOT make such a group a true
-    ///   group-of-one (the populated lease table and the multi-member subscriber set would remain,
-    ///   reopening the silent-drop trap #63 guards), so the flip is refused and the group keeps its
-    ///   prior mode. Marking a FRESH or already-quiescent group broadcast (the configure-time
-    ///   `--broadcast-group` path, before any consumer leases anything) is always allowed.
-    pub fn set_broadcast_in(&mut self, group: &str, broadcast: bool) -> Result<(), EngineError> {
-        // Close the default-group bypass (#288): the DEFAULT/empty group (`""`) is pre-created at
-        // open, so `validate_group_name` (which the contains-key branch below would run) never runs
-        // for it, AND its consumers reach it on the implicit default subscription rather than a SUB,
-        // so the active-subscriber cap never registers (and never caps) them. A broadcast flip of the
-        // default group would therefore pass the flip guard while empty yet leave two competing
-        // pollers free to accrue in-flight leases that a later cumulative ack commits past: the same
-        // silent drop, uncapped. A group whose subscribers cannot be capped must never be broadcast,
-        // so the default/empty group is refused outright; `--broadcast-group` marks a NAMED group
-        // only. A flip to NON-broadcast (clearing the flag) is always safe, so it is not gated here.
-        if broadcast && group == DEFAULT_GROUP {
-            return Err(EngineError::BroadcastGroupNotNamed {
-                group: group.to_string(),
-            });
-        }
-        let now = self.log.now_monotonic();
-        let g = self.default_stream_group(group, now)?;
-        // Guard the flip to broadcast (#288): a group-of-one is only safe if the group is not
-        // already carrying competing multi-member in-flight state. An existing group with live
-        // in-flight leases, an out-of-order acked-ahead set, or more than one active subscriber
-        // could have those leases held by DIFFERENT consumers, so a later cumulative ack would
-        // commit (and silently drop) a peer's still-in-flight message. Refuse the flip and leave
-        // the group's mode untouched; the operator must drain the group (or mark it broadcast
-        // before any consumer competes on it) first. A flip to NON-broadcast is always safe, and a
-        // group being newly created here is empty, so the configure-time path is unaffected.
-        if broadcast
-            && (g.backlog.leases().in_flight() != 0
-                || !g.backlog.cursor().ahead_ranges().is_empty()
-                || g.subscribers.len() > 1)
-        {
-            return Err(EngineError::BroadcastGroupBusy {
-                group: group.to_string(),
-            });
-        }
-        g.broadcast = broadcast;
-        // A broadcast group is never key_shared: drop any router so the cumulative-ack guard sees a
-        // genuine group-of-one, not a competing cursor wearing the broadcast flag.
-        if broadcast {
-            g.backlog.stop_sharing_keys();
-        }
-        Ok(())
-    }
-
-    /// Registers `member` as an ACTIVE subscriber of `group` (#288), enforcing the BROADCAST
-    /// group-of-one invariant: a broadcast group accepts AT MOST ONE subscriber, so a cumulative
-    /// ack can only ever commit past that single consumer's OWN in-flight leases, never a peer's.
-    /// A plain competing or `key_shared` group accepts any number of subscribers (the cap binds
-    /// only when the group is broadcast). Idempotent per connection: a re-SUB by the SAME `member`
-    /// to a broadcast group it already holds is accepted (it is still the lone subscriber).
-    ///
-    /// This NEVER creates the group: like SUB itself (the engine creates a named group on the first
-    /// FLOW, not on SUB), an unknown group is a no-op success here. That is safe for the cap because
-    /// a broadcast group ALWAYS exists already (it was created by [`Engine::set_broadcast_in`] at
-    /// configure time, before any consumer subscribes), so the second-subscriber reject still fires
-    /// on every broadcast group. A name that the engine will later reject is surfaced on the first
-    /// FLOW exactly as before, so SUB stays infallible for the name/cap checks.
-    ///
-    /// # Errors
-    /// [`EngineError::BroadcastGroupBusy`] if `group` already exists, is broadcast, and a DIFFERENT
-    /// member is already its active subscriber. The subscriber set is left unchanged on rejection.
-    pub fn subscribe_in(&mut self, group: &str, member: MemberId) -> Result<(), EngineError> {
-        // A DURABLE subscribe can never bind a group that is live as EPHEMERAL (#771): the durable
-        // consumer would believe its committed position outlives its connection while the group's
-        // checkpoint writers are suppressed and the whole group reaps under it. Fail closed with
-        // the typed conflict; the consumer picks another name (or the ephemeral holder unsubscribes
-        // first, which reaps the name for reuse).
-        if self.groups.get(group).is_some_and(|g| g.ephemeral) {
-            return Err(EngineError::EphemeralGroupConflict {
-                group: group.to_string(),
-            });
-        }
-        let Some(g) = self.groups.get_mut(group) else {
-            // An unknown group cannot be broadcast (broadcast requires an existing group), so there
-            // is nothing to cap yet. Do not create it: the first FLOW creates it, preserving the
-            // "SUB alone does not create the group" invariant. The session re-registers via the
-            // FLOW path is not needed because the cap only ever binds a broadcast group.
-            return Ok(());
-        };
-        // A broadcast group is a group-of-one: reject a SECOND, DIFFERENT subscriber. A re-SUB by
-        // the member that already holds the group is fine (the set membership is idempotent), so
-        // `contains` short-circuits the "already mine" case before the cap check.
-        if g.broadcast && !g.subscribers.contains(&member) && !g.subscribers.is_empty() {
-            return Err(EngineError::BroadcastGroupBusy {
-                group: group.to_string(),
-            });
-        }
-        // An explicit subscribe is a consumer interaction (#424): the group (the default group
-        // included) now pins the retention floor like any other live consumer.
-        g.touched = true;
-        g.subscribers.insert(member);
-        Ok(())
-    }
-
-    /// Removes `member` from `group`'s active-subscriber set (#288): the connection unsubscribed,
-    /// switched groups, or disconnected, so its broadcast slot frees for a later subscriber.
-    /// Idempotent and a no-op for an unknown group or a member that was never registered, so it is
-    /// safe to call on every subscription switch, UNSUB, and connection close.
-    pub fn unsubscribe_in(&mut self, group: &str, member: MemberId) {
-        let Some(g) = self.groups.get_mut(group) else {
-            return;
-        };
-        g.subscribers.remove(&member);
-        // #771: if this was an EPHEMERAL subscription and `member` was its last holder, reap the group in full.
-        if g.ephemeral && g.subscribers.is_empty() {
-            self.drop_ephemeral_group(&LogId::root(), group);
-        }
-    }
-
-    /// Removes `member` from a NAMED stream's work-group subscriber set (#771), the per-stream twin
-    /// of [`Engine::unsubscribe_in`]: the connection unsubscribed, switched subscriptions, or
-    /// disconnected. Today only EPHEMERAL named-stream subscriptions register members (a durable
-    /// named consume deliberately does not, #676), so for a durable group this is a no-op — but the
-    /// removal is written generically so a future registered durable named subscribe composes. An
-    /// empty `stream` routes to the default stream's [`Engine::unsubscribe_in`]. Idempotent and a
-    /// no-op for an unknown stream/group/member. If `member` was the LAST holder of an ephemeral
-    /// subscription, the group is REAPED in full ([`Engine::drop_ephemeral_group`]), also if the stream is
-    /// closed at the moment (#565).
-    pub fn unsubscribe_in_stream(&mut self, stream: &str, group: &str, member: MemberId) {
-        if stream.is_empty() {
-            return self.unsubscribe_in(group, member);
-        }
-        let Ok(id) = StreamId::named(stream) else {
-            return;
-        };
-        let log = LogId::of(id);
-        let Some(g) = self.group_at_mut(&log, group) else {
-            return;
-        };
-        g.subscribers.remove(&member);
-        if g.ephemeral && g.subscribers.is_empty() {
-            self.drop_ephemeral_group(&log, group);
-        }
-    }
-
-    /// Whether the DEFAULT stream's work-group `group` is currently live as EPHEMERAL (#771).
-    /// `false` for an unknown group. For tests and the session's durable-subscribe conflict gate.
-    #[must_use]
-    pub fn is_ephemeral_in(&self, group: &str) -> bool {
-        self.groups.get(group).is_some_and(|g| g.ephemeral)
-    }
-
-    /// Whether NAMED stream `stream`'s work-group `group` is currently live as EPHEMERAL (#771), the per-stream twin
-    /// of [`Engine::is_ephemeral_in`], also while the stream is closed (#565). `false` for an unknown or malformed
-    /// stream, or a group with no live ephemeral subscription. The session's durable `SubTo` path calls this to
-    /// FAIL-CLOSED reject a durable subscribe onto an ephemeral group.
-    #[must_use]
-    pub fn is_ephemeral_in_stream(&self, stream: &str, group: &str) -> bool {
-        if stream.is_empty() {
-            return self.is_ephemeral_in(group);
-        }
-        let Ok(id) = StreamId::named(stream) else {
-            return false;
-        };
-        self.named_streams
-            .get(&id)
-            .and_then(|s| s.groups.get(group))
-            .is_some_and(|g| g.ephemeral)
-    }
-
-    /// Binds `member` to the DEFAULT stream's work-group `group` as an EPHEMERAL subscription
-    /// (#771, V2-M1): creates the group EAGERLY (unlike a durable SUB, which defers creation to the
-    /// first FLOW) marked ephemeral, so every later poll-side touch already sees the mode and no
-    /// checkpoint writer ever fires for it. The ephemeral contract this establishes:
-    ///
-    /// - NO durable artifacts, ever: every cursor/attempts checkpoint writer is suppressed for the
-    ///   group ([`Engine::write_position`] and company), so the data directory's file set
-    ///   is untouched by the group's whole lifecycle.
-    /// - REAPED on last departure: when the last subscribed member unsubscribes, switches away, or
-    ///   disconnects, [`Engine::unsubscribe_in`] removes the in-memory state, releases the
-    ///   retention-floor entry, and (belt-and-suspenders) deletes any stray durable files.
-    /// - NEVER resurrected: a restart recovers groups from their durable checkpoints; an ephemeral
-    ///   group has none, so it simply does not exist after a restart.
-    /// - At-least-once WITHIN the subscription's lifetime only: leases/redelivery/`MaxDeliver`/DLQ
-    ///   behave normally while subscribed; a reconnect after the reap starts a FRESH group at the
-    ///   earliest retained offset (there is no other start-position policy today — a new group's
-    ///   cursor begins at offset 0, clamped up to the earliest retained record).
-    ///
-    /// FAIL-CLOSED conflicts (never silently repurpose durable state): the name must not be live as
-    /// a DURABLE group, must not carry a ghost retention-floor entry (#432, an idle-evicted durable
-    /// group), and must not have a `cursor-<hex>.ckpt`/`attempts-<hex>.ckpt` on disk (which also
-    /// covers a crash of an older, flag-ignorant server that persisted state under the name — the
-    /// crash-before-flag-was-honored edge). A repeat subscribe by the same or another member of the
-    /// live ephemeral group is idempotent membership. Counts toward `max_groups` like any group
-    /// (bounded memory); the sweep runs first so an idle durable slot can free for it, exactly as
-    /// the poll-side creation gate does.
-    ///
-    /// # Errors
-    /// [`EngineError::InvalidGroupName`] for the default/empty or a malformed name,
-    /// [`EngineError::EphemeralGroupConflict`] for a durable-state conflict,
-    /// [`EngineError::TooManyGroups`] at the cap, or a storage error from the durable-state probe
-    /// or the eviction sweep.
-    pub fn subscribe_ephemeral_in(
-        &mut self,
-        group: &str,
-        member: MemberId,
-    ) -> Result<(), EngineError> {
-        validate_group_name(group)?;
-        let now = self.log.now_monotonic();
-        if let Some(g) = self.groups.get_mut(group) {
-            if !g.ephemeral {
-                return Err(EngineError::EphemeralGroupConflict {
-                    group: group.to_string(),
-                });
-            }
-            // Joining a live ephemeral group: idempotent membership, and activity by definition.
-            g.touched = true;
-            g.last_activity = now;
-            g.subscribers.insert(member);
-            return Ok(());
-        }
-        // A ghost floor entry is durable state by proxy (#432): the name belongs to an idle-evicted
-        // DURABLE group whose position still pins retention. Refuse rather than shadow it.
-        if self.group_last_checkpointed.contains_key(group) {
-            return Err(EngineError::EphemeralGroupConflict {
-                group: group.to_string(),
-            });
-        }
-        // Fail-closed durable-state probe: any on-disk checkpoint under the name is a conflict.
-        if self.is_saved(&LogId::root(), group)? {
-            return Err(EngineError::EphemeralGroupConflict {
-                group: group.to_string(),
-            });
-        }
-        // Sweep idle groups first so a reclaimable durable slot frees for this subscribe, exactly
-        // as the poll-side creation gate does (#277), then enforce the cap (#240): an ephemeral
-        // group COUNTS against `max_groups` — it is bounded memory like any other group.
-        self.sweep_idle_groups(now);
-        if self.max_groups != 0 && self.groups.len() >= self.max_groups {
-            return Err(EngineError::TooManyGroups {
-                max: self.max_groups,
-            });
-        }
-        let mut g = WorkGroup::new(self.lease_config, now);
-        g.ephemeral = true;
-        g.subscribers.insert(member);
-        self.groups.insert(group.to_string(), g);
-        // Deliberately NO `group_last_checkpointed` seed: an ephemeral group never participates in
-        // the checkpoint-interval bookkeeping and never leaves a ghost.
-        Ok(())
-    }
-
-    /// Binds `member` to NAMED stream `stream`'s work-group `group` as an EPHEMERAL subscription
-    /// (#771), the per-stream twin of [`Engine::subscribe_ephemeral_in`] (see there for the full
-    /// contract). The stream must already exist (a consume never creates a stream); it is made
-    /// resident first, so its durable groups are loaded and the conflict check sees them. Works in
-    /// BOTH storage modes: per-stream logs and the shared WAL (#597). An empty `stream` routes to the
-    /// default stream. The cap is the PER-STREAM `max_groups` budget, matching the poll-side creation
-    /// gate (#676).
-    ///
-    /// # Errors
-    /// As [`Engine::subscribe_ephemeral_in`], plus [`EngineError::UnknownStream`] /
-    /// [`EngineError::InvalidStreamName`] for a missing or malformed stream.
-    pub fn subscribe_ephemeral_in_stream(
-        &mut self,
-        stream: &str,
-        group: &str,
-        member: MemberId,
-    ) -> Result<(), EngineError> {
-        if stream.is_empty() {
-            return self.subscribe_ephemeral_in(group, member);
-        }
-        let id = StreamId::named(stream)?;
-        if !self.ensure_named_stream_resident(&id)? {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        }
-        validate_group_name(group)?;
-        let now = self.log.now_monotonic();
-        if let Some(g) = self
-            .named_streams
-            .get_mut(&id)
-            .and_then(|s| s.groups.get_mut(group))
-        {
-            if !g.ephemeral {
-                return Err(EngineError::EphemeralGroupConflict {
-                    group: group.to_string(),
-                });
-            }
-            g.touched = true;
-            g.last_activity = now;
-            g.subscribers.insert(member);
-            return Ok(());
-        }
-        // The stream is open, so every group that is on the disk is in memory, and has been found above.
-        let g = self.named_group(&id, group, now)?;
-        g.ephemeral = true;
-        g.subscribers.insert(member);
-        Ok(())
-    }
-
-    /// The number of ACTIVE subscribers currently registered on `group` (#288), or `0` for an
-    /// unknown group. A broadcast group is capped at one by [`Engine::subscribe_in`]; this exposes
-    /// the count for tests and operability.
-    #[must_use]
-    pub fn subscriber_count_in(&self, group: &str) -> usize {
-        self.groups.get(group).map_or(0, |g| g.subscribers.len())
-    }
-
     /// The number of in-flight (delivered-but-not-yet-acked) leases for `group`, or 0 if the group
-    /// is unknown. Mirrors [`Engine::subscriber_count_in`] for tests and operability.
+    /// is unknown. For tests and operability.
     #[must_use]
     pub fn in_flight_in(&self, group: &str) -> usize {
         self.groups
             .get(group)
             .map_or(0, |g| g.backlog.leases().in_flight())
-    }
-
-    /// Whether `group` is a BROADCAST consumer (#288): a group-of-one that sees every record in
-    /// order and therefore accepts a cumulative ack. `false` for an unknown group or a plain
-    /// competing / `key_shared` work-group.
-    #[must_use]
-    pub fn is_broadcast_in(&self, group: &str) -> bool {
-        self.groups.get(group).is_some_and(|g| g.broadcast)
-    }
-
-    /// A work-group's current ordering mode (#64). A group that has never been configured (or one
-    /// reverted to plain competing) reports [`KeyOrdering::None`].
-    #[must_use]
-    pub fn key_ordering_in(&self, group: &str) -> KeyOrdering {
-        match self.groups.get(group) {
-            Some(g) if g.backlog.router().is_some() => KeyOrdering::KeyShared,
-            _ => KeyOrdering::None,
-        }
-    }
-
-    /// Registers `member` as a live member of a `key_shared` group (#64): the consumer joined, so
-    /// its keys may now route to it. A no-op for a group that is not `key_shared` (plain competing
-    /// distribution has no member set). Returns `true` if the live-member set changed.
-    pub fn join_member_in(&mut self, group: &str, member: MemberId) -> bool {
-        self.groups
-            .get_mut(group)
-            .is_some_and(|g| g.backlog.join(member))
-    }
-
-    /// Removes `member` from a `key_shared` group's live-member set (#64): the consumer left or
-    /// disconnected, so its keys re-route to their new owners. Any record still in flight to the
-    /// departed member stays leased and drains or expires through the lease layer before its key
-    /// frees, which is the drain-or-expire guard. A no-op for a non-`key_shared` group. Returns
-    /// `true` if the live-member set changed.
-    pub fn leave_member_in(&mut self, group: &str, member: MemberId) -> bool {
-        let g = self.groups.get_mut(group);
-        let has_left = g.is_some_and(|g| g.backlog.leave(member));
-        if has_left {
-            self.wake(&LogId::root(), group);
-        }
-        has_left
-    }
-
-    /// The number of busy keys (delivered-but-unacked, one per key) in a `key_shared` group (#64),
-    /// or `0` for a plain competing group. A cheap per-group hot-spot signal #16 can surface.
-    #[must_use]
-    pub fn busy_keys_in(&self, group: &str) -> usize {
-        self.groups
-            .get(group)
-            .and_then(|g| g.backlog.router())
-            .map_or(0, KeyRouter::busy_keys)
-    }
-
-    /// The current `key_shared` routing decision for delivering `offset` (carrying `key`) to
-    /// `member` in `group` (#64), or `None` for a group that is not `key_shared`. A read-only probe
-    /// of the live router: an operator (or a test) can ask whether a key currently routes to a
-    /// member without polling. Reflects the CURRENT live-member set and in-flight key map.
-    #[must_use]
-    pub fn route_decision_in(
-        &self,
-        group: &str,
-        member: MemberId,
-        key: &[u8],
-        offset: Offset,
-    ) -> Option<RouteDecision> {
-        self.groups
-            .get(group)
-            .and_then(|g| g.backlog.router())
-            .map(|r| r.decide(member, key, offset))
     }
 
     /// Like [`Engine::poll_in_member`] but reads the engine's own monotonic clock (#64).
@@ -11489,38 +10882,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.cumulative_ack_in(DEFAULT_GROUP, up_to)
     }
 
-    /// Marks `group` a TIER-S STREAMING consumer (#544, M1-I7), or clears the mode. A streaming group
-    /// is consumer-managed-offset: [`Engine::stream_fetch_in`] serves a contiguous batch off the
-    /// durable prefix with NO lease and NO per-record cursor write, and durability comes from a
-    /// periodic cumulative [`Engine::stream_commit_in`]. This is the serve-time declaration that opts a
-    /// named group into the streaming tier, mirroring [`Engine::set_broadcast_in`] /
-    /// [`Engine::set_key_ordering_in`] (the existing per-group mode setters). The Connect-level tier
-    /// DEFAULT negotiation is a SEPARATE issue (M1-I9); this is the explicit per-group selector only,
-    /// and it does NOT change any default — an unconfigured group stays Tier-W.
-    ///
-    /// Creates the group if absent (validating the name and the group cap, exactly like
-    /// `set_broadcast_in`). Unlike `set_broadcast_in` there is no group-of-one cap to guard: a
-    /// streaming group grants no leases, so there is no in-flight state a later commit could silently
-    /// drop. The flip is therefore always safe and does not clear `broadcast` / `router` (a streaming
-    /// consumer simply reads contiguously; the lease-mode flags are inert on the streaming path).
-    ///
-    /// # Errors
-    /// [`EngineError::InvalidGroupName`] for a malformed name, or [`EngineError::TooManyGroups`] if a
-    /// new group would exceed the per-engine cap.
-    pub fn set_streaming_in(&mut self, group: &str, streaming: bool) -> Result<(), EngineError> {
-        let now = self.log.now_monotonic();
-        self.default_stream_group(group, now)?.streaming = streaming;
-        Ok(())
-    }
-
-    /// Whether `group` is a TIER-S STREAMING consumer (#544): a consumer-managed-offset group served
-    /// by [`Engine::stream_fetch_in`] / [`Engine::stream_commit_in`]. `false` for an unknown group or a
-    /// default Tier-W work-queue group.
-    #[must_use]
-    pub fn is_streaming_in(&self, group: &str) -> bool {
-        self.groups.get(group).is_some_and(|g| g.streaming)
-    }
-
     /// Pauses the group `group` of the default stream. See [`Engine::pause_group_in_stream`].
     ///
     /// # Errors
@@ -11557,9 +10918,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let logs = self.logs_in(&LogId::whole(stream)?.stream);
         // Only a new group can fail. So first all of them are created, and then they are paused.
         for log in &logs {
-            let is_known = self.group_at(log, group).is_some() || self.is_saved(log, group)?;
-            let g = self.group_in(log, group, now)?;
-            g.touched &= is_known;
+            self.group_in(log, group, now)?;
         }
         let mut goes_on = now;
         for log in &logs {
@@ -11570,323 +10929,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
         }
         Ok(goes_on)
-    }
-
-    /// The NAMED-stream twin of [`Engine::set_streaming_in`] (#681 follow-up, Tier-S for named streams):
-    /// marks `group` OF the named `stream` a TIER-S STREAMING consumer (or clears it). A streaming named
-    /// group is served by [`Engine::stream_fetch_in_stream`] / [`Engine::stream_commit_in_stream`] off
-    /// that stream's OWN log with NO lease and NO per-record cursor write, durability coming from the
-    /// periodic named [`Engine::stream_commit_in_stream`] — the SAME lease-free contract the default
-    /// stream's streaming tier uses, keyed by `(stream, group)`. It lives on that stream's own
-    /// [`WorkGroup`] (the same per-group property as the default stream), so the same group name in two
-    /// streams carries two INDEPENDENT streaming cursors. Mirrors [`Engine::set_subject_filter_in_stream`]
-    /// / [`Engine::set_key_ordering_in_stream`]: it re-applies the mode server-side after open (never
-    /// restored from disk; the per-stream CURSOR, however, is durable, #681), creates the stream's group
-    /// if absent (validating the name and the PER-STREAM group cap), and requires the named `stream` to
-    /// already be resident (declared via produce/bind). The default stream (`""`) routes to
-    /// [`Engine::set_streaming_in`] BYTE-FOR-BYTE.
-    ///
-    /// # Errors
-    /// [`EngineError::InvalidStreamName`] for a malformed named name, [`EngineError::UnknownStream`] for
-    /// a never-declared stream, [`EngineError::InvalidGroupName`] for a malformed group name, or
-    /// [`EngineError::TooManyGroups`] if a new group would exceed the per-stream cap.
-    pub fn set_streaming_in_stream(
-        &mut self,
-        stream: &str,
-        group: &str,
-        streaming: bool,
-    ) -> Result<(), EngineError> {
-        if stream.is_empty() {
-            return self.set_streaming_in(group, streaming);
-        }
-        let id = StreamId::named(stream)?;
-        // SHARED-WAL mode (#597): the Tier-S streaming tier is fail-closed rejected for a NAMED
-        // stream — its raw/contiguous fetch serves on-disk frame runs verbatim, and a shared log's
-        // frames are INTERLEAVED across streams (and tagged), so a contiguous per-stream run does
-        // not exist to serve. The per-record Tier-W poll path (leases + durable cursor) is the
-        // shared-mode consume contract. A typed reject, never a wedged streaming group.
-        if self.shared_wal.is_some() {
-            return Err(shared_mode_unsupported(
-                "the Tier-S streaming consume mode on a named stream (#544)",
-            ));
-        }
-        let now = self.log.now_monotonic();
-        self.named_group(&id, group, now)?.streaming = streaming;
-        Ok(())
-    }
-
-    /// Whether `group` OF the named `stream` is a TIER-S STREAMING consumer (#681 follow-up), the twin of
-    /// [`Engine::is_streaming_in`]: `true` when that stream's group is marked streaming, `false` for an
-    /// unknown stream/group or a plain competing named group. The default stream (`""`) reads the
-    /// default-group mode.
-    #[must_use]
-    pub fn is_streaming_in_stream(&self, stream: &str, group: &str) -> bool {
-        if stream.is_empty() {
-            return self.is_streaming_in(group);
-        }
-        let Ok(id) = StreamId::named(stream) else {
-            return false;
-        };
-        self.named_streams
-            .get(&id)
-            .and_then(|s| s.groups.get(group))
-            .is_some_and(|g| g.streaming)
-    }
-
-    /// Binds a per-subject FILTER `pattern` to `group` (#594, V2-M2), or clears it (`None`). A filtered
-    /// group delivers ONLY records whose stored subject matches `pattern`, emitting a
-    /// `GapMarker`(`reason = FILTERED`) across each coalesced run of skipped offsets. The filter is a
-    /// per-GROUP property (D3), so every consumer in the group shares the SAME pattern and the SAME
-    /// durable cursor — the cursor advances past skipped offsets, staying coherent across competing
-    /// consumers. This mirrors [`Engine::set_streaming_in`] / [`Engine::set_broadcast_in`]: it creates
-    /// the group if absent (validating the name and the group cap) and re-applies the mode server-side
-    /// after open (the mode is not restored from disk; the CURSOR, however, is durable). The `pattern`
-    /// must be a valid #567 subject pattern (wildcards allowed); it is validated here before it is
-    /// stored, so [`Engine::poll_in`]'s per-record re-parse is infallible.
-    ///
-    /// # Errors
-    /// [`EngineError::InvalidGroupName`] for a malformed name, [`EngineError::TooManyGroups`] if a new
-    /// group would exceed the per-engine cap, [`EngineError::InvalidSubject`] for a malformed
-    /// pattern, or [`EngineError::EncryptedSubjectFilterUnsupported`].
-    pub fn set_subject_filter_in(
-        &mut self,
-        group: &str,
-        pattern: Option<&str>,
-    ) -> Result<(), EngineError> {
-        self.check_subject_filter(pattern)?;
-        let now = self.log.now_monotonic();
-        self.default_stream_group(group, now)?.set_filter(pattern);
-        self.wake(&LogId::root(), group);
-        Ok(())
-    }
-
-    /// Whether a group can have the filter `pattern`. This is asked first, so that a refusal never creates a group.
-    fn check_subject_filter(&self, pattern: Option<&str>) -> Result<(), EngineError> {
-        let Some(pattern) = pattern else {
-            return Ok(());
-        };
-        SubjectPattern::parse(pattern).map_err(EngineError::InvalidSubject)?;
-        if self.log.is_at_rest_encrypted() {
-            return Err(EngineError::EncryptedSubjectFilterUnsupported);
-        }
-        Ok(())
-    }
-
-    /// The bound per-subject filter pattern for `group` (#594), or `None` for an unfiltered or unknown
-    /// group. Used by tests and observability to confirm a filtered subscription took effect.
-    #[must_use]
-    pub fn subject_filter_in(&self, group: &str) -> Option<&str> {
-        self.groups.get(group).and_then(|g| g.filter.as_deref())
-    }
-
-    /// The NAMED-stream twin of [`Engine::set_subject_filter_in`] (#594-B): binds a per-subject FILTER
-    /// `pattern` to `group` OF the named `stream` (or clears it, `None`). The filter lives on that
-    /// stream's OWN [`WorkGroup`] (the same per-group property as the default stream, D3), so
-    /// [`Engine::poll_in_stream`] delivers only the stream's records whose stored subject
-    /// matches and coalesces each run of skipped offsets into one `Poll::Filtered`. Like the default
-    /// setter it re-applies the mode server-side after open (never restored from disk); the per-stream
-    /// CURSOR, however, is durable (#681), so a resumed filtered group resumes past the offsets it
-    /// already filtered. It creates the stream's group if absent (validating the name and the PER-STREAM
-    /// group cap) and mirrors the named stream's consumer state; the named `stream` must already be a
-    /// resident stream (declared via produce/bind), else this is an [`EngineError::UnknownStream`].
-    ///
-    /// # Errors
-    /// [`EngineError::InvalidStreamName`] for a malformed named name, [`EngineError::UnknownStream`] for
-    /// a never-declared stream, [`EngineError::InvalidGroupName`] for a malformed group name,
-    /// [`EngineError::TooManyGroups`] if a new group would exceed the per-stream cap,
-    /// [`EngineError::InvalidSubject`] for a malformed pattern, or
-    /// [`EngineError::EncryptedSubjectFilterUnsupported`].
-    pub fn set_subject_filter_in_stream(
-        &mut self,
-        stream: &str,
-        group: &str,
-        pattern: Option<&str>,
-    ) -> Result<(), EngineError> {
-        // The default stream routes to the default-group setter BYTE-FOR-BYTE (#594-A), so a caller that
-        // resolves the covering stream to `""` gets exactly the historical default-stream filter bind.
-        if stream.is_empty() {
-            return self.set_subject_filter_in(group, pattern);
-        }
-        self.check_subject_filter(pattern)?;
-        let id = StreamId::named(stream)?;
-        // SHARED-WAL mode (#597): a per-subject FILTER on a named stream is fail-closed rejected —
-        // a shared-mode record physically CANNOT carry a stored subject (the subject and the stream
-        // tag are mutually exclusive fields in the fixed post-header frame slot, #1122), so every
-        // record would be non-matching and a filtered group would silently consume nothing while
-        // committing past everything. A typed reject keeps the #594 contract honest. (Clearing a
-        // filter — `None` — is equally rejected: no filter can exist to clear.)
-        if self.shared_wal.is_some() {
-            return Err(shared_mode_unsupported(
-                "a per-subject filtered subscription on a named stream (#594)",
-            ));
-        }
-        let now = self.log.now_monotonic();
-        self.named_group(&id, group, now)?.set_filter(pattern);
-        self.wake(&LogId::of(id), group);
-        Ok(())
-    }
-
-    /// The bound per-subject filter pattern for `group` of the named `stream` (#594-B), or `None` for an
-    /// unfiltered/unknown group or stream. The named twin of [`Engine::subject_filter_in`], for tests
-    /// and observability. The default stream (`""`) reads the default-group filter.
-    #[must_use]
-    pub fn subject_filter_in_stream(&self, stream: &str, group: &str) -> Option<&str> {
-        if stream.is_empty() {
-            return self.subject_filter_in(group);
-        }
-        let id = StreamId::named(stream).ok()?;
-        self.named_streams
-            .get(&id)
-            .and_then(|s| s.groups.get(group))
-            .and_then(|g| g.filter.as_deref())
-    }
-
-    /// The NAMED-stream twin of [`Engine::set_key_ordering_in`] (#64 follow-up): sets `group` OF the
-    /// named `stream` to [`KeyOrdering::KeyShared`] (attaching a fresh [`KeyRouter`] to that stream's
-    /// OWN [`WorkGroup`], no members yet) or back to [`KeyOrdering::None`] (dropping it, reverting to
-    /// plain competing). The router lives on the per-stream group keyed by `(stream, group)`, so the
-    /// same group name in two streams routes over two INDEPENDENT member sets. Re-applying `KeyShared`
-    /// never wipes the live-member set or in-flight key map. Like the default setter it re-applies the
-    /// mode server-side after open (never restored from disk); the per-stream CURSOR, however, is
-    /// durable (#681), so a resumed `key_shared` group resumes past its committed offsets. Creates the
-    /// stream's group if absent (validating the name + the PER-STREAM group cap); the named `stream`
-    /// must already be resident (declared via produce/bind). The default stream (`""`) routes to
-    /// [`Engine::set_key_ordering_in`] BYTE-FOR-BYTE.
-    ///
-    /// # Errors
-    /// [`EngineError::InvalidStreamName`] for a malformed named name, [`EngineError::UnknownStream`] for
-    /// a never-declared stream, [`EngineError::InvalidGroupName`] for a malformed group name, or
-    /// [`EngineError::TooManyGroups`] if a new group would exceed the per-stream cap.
-    pub fn set_key_ordering_in_stream(
-        &mut self,
-        stream: &str,
-        group: &str,
-        ordering: KeyOrdering,
-    ) -> Result<(), EngineError> {
-        if stream.is_empty() {
-            return self.set_key_ordering_in(group, ordering);
-        }
-        let id = StreamId::named(stream)?;
-        // `key_shared` also works with the shared WAL (#597): routing needs only the record's key, which the
-        // demux read carries.
-        let now = self.log.now_monotonic();
-        let g = self.named_group(&id, group, now)?;
-        match ordering {
-            KeyOrdering::KeyShared => {
-                // If the group is already key_shared, it keeps its live members and its busy keys.
-                g.backlog.share_keys();
-                // key_shared and broadcast are mutually exclusive (#288): clear the broadcast flag.
-                g.broadcast = false;
-            }
-            KeyOrdering::None => g.backlog.stop_sharing_keys(),
-        }
-        Ok(())
-    }
-
-    /// The current ordering mode of `group` OF the named `stream` (#64 follow-up), the twin of
-    /// [`Engine::key_ordering_in`]: [`KeyOrdering::KeyShared`] when that stream's group carries a live
-    /// router, else [`KeyOrdering::None`] (an unknown stream/group, or a plain competing group). The
-    /// default stream (`""`) reads the default-group mode.
-    #[must_use]
-    pub fn key_ordering_in_stream(&self, stream: &str, group: &str) -> KeyOrdering {
-        if stream.is_empty() {
-            return self.key_ordering_in(group);
-        }
-        let Ok(id) = StreamId::named(stream) else {
-            return KeyOrdering::None;
-        };
-        match self
-            .named_streams
-            .get(&id)
-            .and_then(|s| s.groups.get(group))
-        {
-            Some(g) if g.backlog.router().is_some() => KeyOrdering::KeyShared,
-            _ => KeyOrdering::None,
-        }
-    }
-
-    /// Registers `member` as a live member of `group` OF the named `stream` (#64 follow-up), the twin
-    /// of [`Engine::join_member_in`]: the consumer joined, so its keys may now route to it under THIS
-    /// stream's own router. A no-op for a non-`key_shared` group (no member set) or an unknown
-    /// stream/group. Returns `true` if the live-member set changed. The default stream (`""`) joins the
-    /// default-group router.
-    pub fn join_member_in_stream(&mut self, stream: &str, group: &str, member: MemberId) -> bool {
-        if stream.is_empty() {
-            return self.join_member_in(group, member);
-        }
-        let Ok(id) = StreamId::named(stream) else {
-            return false;
-        };
-        self.named_streams
-            .get_mut(&id)
-            .and_then(|s| s.groups.get_mut(group))
-            .is_some_and(|g| g.backlog.join(member))
-    }
-
-    /// Removes `member` from `group` OF the named `stream`'s live-member set (#64 follow-up), the twin
-    /// of [`Engine::leave_member_in`]: the consumer left or disconnected, so its keys re-route to their
-    /// new owners under THIS stream's router. Any record still in flight to the departed member stays
-    /// leased and drains or expires before its key frees (the drain-or-expire guard). A no-op for a
-    /// non-`key_shared` group or an unknown stream/group. Returns `true` if the set changed. The default
-    /// stream (`""`) leaves the default-group router.
-    pub fn leave_member_in_stream(&mut self, stream: &str, group: &str, member: MemberId) -> bool {
-        if stream.is_empty() {
-            return self.leave_member_in(group, member);
-        }
-        let Ok(id) = StreamId::named(stream) else {
-            return false;
-        };
-        let has_left = self
-            .named_streams
-            .get_mut(&id)
-            .and_then(|s| s.groups.get_mut(group))
-            .is_some_and(|g| g.backlog.leave(member));
-        if has_left {
-            self.wake(&LogId::of(id), group);
-        }
-        has_left
-    }
-
-    /// The number of busy keys (delivered-but-unacked, one per key) in `group` OF the named `stream`
-    /// (#64 follow-up), the twin of [`Engine::busy_keys_in`]; `0` for a plain competing group or an
-    /// unknown stream/group. The default stream (`""`) reads the default-group router.
-    #[must_use]
-    pub fn busy_keys_in_stream(&self, stream: &str, group: &str) -> usize {
-        if stream.is_empty() {
-            return self.busy_keys_in(group);
-        }
-        let Ok(id) = StreamId::named(stream) else {
-            return 0;
-        };
-        self.named_streams
-            .get(&id)
-            .and_then(|s| s.groups.get(group))
-            .and_then(|g| g.backlog.router())
-            .map_or(0, KeyRouter::busy_keys)
-    }
-
-    /// The current `key_shared` routing decision for delivering `offset` (carrying `key`) to `member` in
-    /// `group` OF the named `stream` (#64 follow-up), the twin of [`Engine::route_decision_in`], or
-    /// `None` for a non-`key_shared` group or an unknown stream/group. A read-only probe of THIS stream's
-    /// live router. The default stream (`""`) reads the default-group router.
-    #[must_use]
-    pub fn route_decision_in_stream(
-        &self,
-        stream: &str,
-        group: &str,
-        member: MemberId,
-        key: &[u8],
-        offset: Offset,
-    ) -> Option<RouteDecision> {
-        if stream.is_empty() {
-            return self.route_decision_in(group, member, key, offset);
-        }
-        let id = StreamId::named(stream).ok()?;
-        self.named_streams
-            .get(&id)
-            .and_then(|s| s.groups.get(group))
-            .and_then(|g| g.backlog.router())
-            .map(|r| r.decide(member, key, offset))
     }
 
     /// Resolves a filtered subscribe's covering NAMED stream from its subject `pattern` (#594-B): the
@@ -12016,7 +11058,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// [`OwnedRecord`]s the Tier-W path delivers (via the shared `Log::read_range`); only the
     /// bookkeeping differs.
     ///
-    /// The group must be in streaming mode (declared via [`Engine::set_streaming_in`]); a fetch on a
+    /// The group must be in streaming mode ([`Subscription::is_streaming`]); a fetch on a
     /// non-streaming group is rejected so a client cannot bypass the Tier-W lease path by accident.
     /// `member` is accepted for symmetry with the Tier-W member-aware poll and future per-member
     /// streaming policy, but a streaming fetch is not member-routed (the consumer manages its own
@@ -12065,7 +11107,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// lease-free contract the default stream's `stream_fetch_in` provides. It REUSES the SAME shared read
     /// primitive ([`Log::read_range`]) on the per-stream log, so a named streaming fetch and a default one
     /// differ only in WHICH log they read; the bookkeeping is byte-for-byte identical. `group` must be a
-    /// STREAMING group of `stream` (declared via [`Engine::set_streaming_in_stream`]); a fetch on a
+    /// STREAMING group of `stream` ([`Subscription::is_streaming`]); a fetch on a
     /// non-streaming named group is rejected with the same wrong-mode error `stream_fetch_in` uses, so a
     /// client cannot bypass the named Tier-W lease path by accident.
     ///
@@ -12109,7 +11151,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         start_time_ms: Option<u64>,
         end_time_ms: Option<u64>,
     ) -> Result<(Option<Offset>, Option<Offset>), EngineError> {
-        if !self.is_streaming_in(group) {
+        if !self.is_streaming_in_stream("", group) {
             return Err(EngineError::CumulativeAckOnWorkGroup);
         }
         let start = start_time_ms
@@ -12319,7 +11361,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Streaming groups only: the verb belongs to a consumer-managed-offset group. A Tier-W or
         // broadcast group is rejected (a broadcast group uses `cumulative_ack_in` instead), so the two
         // commit verbs never cross modes.
-        if !self.is_streaming_in(group) {
+        if !self.is_streaming_in_stream("", group) {
             return Err(EngineError::CumulativeAckOnWorkGroup);
         }
         // Validate `up_to` against the durable, retained window BEFORE touching the cursor — identical
@@ -12941,6 +11983,7 @@ mod tests {
     use crate::obs::tests::logged;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::delivery::DeliveryConfig;
+    use ironbus_core::keyshared::{KeyRouter, RouteDecision};
     use ironbus_core::types::RecordFlags;
     use ironbus_storage::fault::{FaultControl, FaultFs};
     use ironbus_storage::fs::InMemoryFs;
@@ -13011,6 +12054,14 @@ mod tests {
             src.downcast_ref::<SublistError>().is_some(),
             "source() of BindRejected must downcast to SublistError"
         );
+    }
+
+    /// A consumer of an ephemeral group.
+    fn ephemeral<'a>(stream: &'a str, group: &'a str) -> Subscription<'a> {
+        Subscription {
+            is_ephemeral: true,
+            ..Subscription::to(stream, group)
+        }
     }
 
     fn config(max_in_flight: u32, max_deliver: u32) -> EngineConfig {
@@ -13174,7 +12225,7 @@ mod tests {
             Err(EngineError::UnknownStream { .. })
         ));
         // The DEFAULT stream ("") routes to `stream_fetch_in` byte-for-byte.
-        e.set_streaming_in("dg", true).unwrap();
+        e.set_streaming_in_stream("", "dg", true).unwrap();
         let def = e
             .stream_fetch_in_stream("", "dg", MemberId::default(), window)
             .unwrap();
@@ -13259,7 +12310,7 @@ mod tests {
         let mut e = open(config(100, 5));
         e.set_streaming_in_stream("", "g", true).unwrap();
         assert!(
-            e.is_streaming_in("g"),
+            e.is_streaming_in_stream("", "g"),
             "the default route marks the default group"
         );
         assert!(e.is_streaming_in_stream("", "g"));
@@ -14962,7 +14013,8 @@ mod tests {
             Err(EngineError::CumulativeAckOnWorkGroup)
         ));
         // A key_shared group is still a work-group: rejected.
-        e.set_key_ordering_in("k", KeyOrdering::KeyShared).unwrap();
+        e.set_key_ordering_in_stream("", "k", KeyOrdering::KeyShared)
+            .unwrap();
         assert!(matches!(
             e.cumulative_ack_in("k", Offset::new(1)),
             Err(EngineError::CumulativeAckOnWorkGroup)
@@ -15138,12 +14190,13 @@ mod tests {
         let mut e = open(config(10, 5));
         produce(&mut e, b"a");
         // key_shared first, then broadcast: the router is dropped and the cumulative ack is accepted.
-        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
-        assert_eq!(e.key_ordering_in("g"), KeyOrdering::KeyShared);
+        e.set_key_ordering_in_stream("", "g", KeyOrdering::KeyShared)
+            .unwrap();
+        assert_eq!(e.key_ordering_in_stream("", "g"), KeyOrdering::KeyShared);
         e.set_broadcast_in("g", true).unwrap();
         assert!(e.is_broadcast_in("g"));
         assert_eq!(
-            e.key_ordering_in("g"),
+            e.key_ordering_in_stream("", "g"),
             KeyOrdering::None,
             "broadcast cleared the router"
         );
@@ -15151,7 +14204,8 @@ mod tests {
         assert_eq!(e.committed_offset_in("g"), Offset::new(1));
         // Now flip back to key_shared: the broadcast flag is cleared, so the cumulative ack is
         // rejected again (the work-group guard is restored).
-        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
+        e.set_key_ordering_in_stream("", "g", KeyOrdering::KeyShared)
+            .unwrap();
         assert!(!e.is_broadcast_in("g"), "key_shared cleared broadcast");
         assert!(matches!(
             e.cumulative_ack_in("g", Offset::new(1)),
@@ -15188,26 +14242,29 @@ mod tests {
         }
         e.set_broadcast_in("g", true).unwrap();
         // Consumer A subscribes: accepted, it is the lone subscriber.
-        e.subscribe_in("g", MemberId::new(1)).unwrap();
-        assert_eq!(e.subscriber_count_in("g"), 1);
+        e.subscribe(&Subscription::to("", "g"), MemberId::new(1))
+            .unwrap();
+        assert_eq!(e.subscriber_count_in_stream("", "g"), 1);
         // Consumer B subscribes to the SAME broadcast group: REJECTED (the second subscriber).
         assert!(
             matches!(
-                e.subscribe_in("g", MemberId::new(2)),
+                e.subscribe(&Subscription::to("", "g"), MemberId::new(2)),
                 Err(EngineError::BroadcastGroupBusy { ref group }) if group == "g"
             ),
             "a second subscriber to a broadcast group must be rejected"
         );
         // The reject changed nothing: A is still the lone subscriber.
-        assert_eq!(e.subscriber_count_in("g"), 1);
+        assert_eq!(e.subscriber_count_in_stream("", "g"), 1);
         // A re-SUB by the SAME member is idempotent, NOT a second subscriber.
-        e.subscribe_in("g", MemberId::new(1)).unwrap();
-        assert_eq!(e.subscriber_count_in("g"), 1);
+        e.subscribe(&Subscription::to("", "g"), MemberId::new(1))
+            .unwrap();
+        assert_eq!(e.subscriber_count_in_stream("", "g"), 1);
         // Once A leaves, B may take over the slot.
-        e.unsubscribe_in("g", MemberId::new(1));
-        assert_eq!(e.subscriber_count_in("g"), 0);
-        e.subscribe_in("g", MemberId::new(2)).unwrap();
-        assert_eq!(e.subscriber_count_in("g"), 1);
+        e.unsubscribe("", "g", MemberId::new(1));
+        assert_eq!(e.subscriber_count_in_stream("", "g"), 0);
+        e.subscribe(&Subscription::to("", "g"), MemberId::new(2))
+            .unwrap();
+        assert_eq!(e.subscriber_count_in_stream("", "g"), 1);
     }
 
     #[test]
@@ -15224,12 +14281,13 @@ mod tests {
         }
         e.set_broadcast_in("g", true).unwrap();
         // A subscribes and leases offset 0 (in-flight, unacked).
-        e.subscribe_in("g", MemberId::new(1)).unwrap();
+        e.subscribe(&Subscription::to("", "g"), MemberId::new(1))
+            .unwrap();
         let d0 = message(e.poll_in("g", 0).unwrap());
         assert_eq!(d0.offset, Offset::new(0));
         // B's SUB (the exploit's step 3) is REJECTED before it can lease offset 1.
         assert!(matches!(
-            e.subscribe_in("g", MemberId::new(2)),
+            e.subscribe(&Subscription::to("", "g"), MemberId::new(2)),
             Err(EngineError::BroadcastGroupBusy { .. })
         ));
         // Drive the lone consumer to completion: offset 0 (A's lease, now acked) then 1, 2. Because
@@ -15325,7 +14383,8 @@ mod tests {
         e.set_broadcast_in("g", true).unwrap();
         // The lone consumer subscribes and leases offsets 0,1,2 in order (its own in-flight leases),
         // none acked per-message.
-        e.subscribe_in("g", MemberId::new(1)).unwrap();
+        e.subscribe(&Subscription::to("", "g"), MemberId::new(1))
+            .unwrap();
         let d0 = message(e.poll_in("g", 0).unwrap());
         let d1 = message(e.poll_in("g", 0).unwrap());
         let d2 = message(e.poll_in("g", 0).unwrap());
@@ -15554,8 +14613,9 @@ mod tests {
         ps(&mut e, b"msg.audit.y", b"Y"); // 4 non-match
         ps(&mut e, b"msg.orders.c", b"C"); // 5 MATCH
 
-        e.set_subject_filter_in("w", Some("msg.orders.*")).unwrap();
-        assert_eq!(e.subject_filter_in("w"), Some("msg.orders.*"));
+        e.set_subject_filter_in_stream("", "w", Some("msg.orders.*"))
+            .unwrap();
+        assert_eq!(e.subject_filter_in_stream("", "w"), Some("msg.orders.*"));
 
         // Drain the filtered group, acking matches and collecting the coalesced skip spans.
         let mut delivered: Vec<Vec<u8>> = Vec::new();
@@ -15600,7 +14660,8 @@ mod tests {
         // The filter is in-memory (re-applied server-side after open, like broadcast/streaming), so a
         // real reconnect re-sends it; re-set it and confirm the group is caught up (no re-delivery, no
         // re-skip of the already-consumed prefix).
-        e.set_subject_filter_in("w", Some("msg.orders.*")).unwrap();
+        e.set_subject_filter_in_stream("", "w", Some("msg.orders.*"))
+            .unwrap();
         assert!(
             matches!(e.poll_in("w", 0).unwrap(), Poll::Idle),
             "nothing is re-delivered or re-filtered after the restart"
@@ -15655,7 +14716,8 @@ mod tests {
 
         // FILTERED: a `orders.*` group scans the SAME stream once, delivering matches and skipping
         // (coalesced) non-matches. It reads every record exactly once, like the unfiltered drain.
-        e.set_subject_filter_in("f", Some("orders.*")).unwrap();
+        e.set_subject_filter_in_stream("", "f", Some("orders.*"))
+            .unwrap();
         let t1 = Instant::now();
         let mut f_delivered = 0u64;
         let mut f_skipped = 0u64;
@@ -17892,7 +16954,8 @@ mod tests {
         let one = e.durable_record_bytes();
 
         let mut e = open(config_with_retention(2 * one));
-        e.subscribe_in(DEFAULT_GROUP, MemberId::new(1)).unwrap();
+        e.subscribe(&Subscription::to("", DEFAULT_GROUP), MemberId::new(1))
+            .unwrap();
         let mut now = 0u64;
         produce_and_consume_all_in_worker(&mut e, 30, &mut now);
         assert_eq!(
@@ -20583,8 +19646,9 @@ mod tests {
         // EVERY member (the peek-first path holds without claiming), then routes normally at due.
         let clock = std::sync::Arc::new(ManualClock::at_unix_millis(0));
         let mut e = open_with_clock(config_with_max_delay(0), std::sync::Arc::clone(&clock));
-        e.set_key_ordering_in("ks", KeyOrdering::KeyShared).unwrap();
-        assert!(e.join_member_in("ks", MemberId::new(1)));
+        e.set_key_ordering_in_stream("", "ks", KeyOrdering::KeyShared)
+            .unwrap();
+        assert!(e.join_member_in_stream("", "ks", MemberId::new(1)));
         let headers = encode_delay_headers(Delay::from_millis(250), b"");
         e.produce(&Append {
             timestamp_ms: 0,
@@ -20646,7 +19710,8 @@ mod tests {
         // smuggle out an un-due record).
         let clock = std::sync::Arc::new(ManualClock::at_unix_millis(0));
         let mut e = open_with_clock(config_with_max_delay(0), std::sync::Arc::clone(&clock));
-        e.set_subject_filter_in("f", Some("wanted")).unwrap();
+        e.set_subject_filter_in_stream("", "f", Some("wanted"))
+            .unwrap();
         // An un-due record on a NON-matching subject, then a due record on the matching one.
         let headers = encode_delay_headers(Delay::from_millis(10_000), b"");
         e.produce_with_subject(
@@ -22718,11 +21783,11 @@ mod tests {
             let key = format!("k{n}").into_bytes();
             // Probe via decide: a free key returns Deliver only for its owner.
             let owns_a = matches!(
-                e.route_decision_in(group, a, &key, Offset::ZERO),
+                e.route_decision_in_stream("", group, a, &key, Offset::ZERO),
                 Some(RouteDecision::Deliver)
             );
             let owns_b = matches!(
-                e.route_decision_in(group, b, &key, Offset::ZERO),
+                e.route_decision_in_stream("", group, b, &key, Offset::ZERO),
                 Some(RouteDecision::Deliver)
             );
             if owns_a && for_a.is_none() {
@@ -22745,7 +21810,7 @@ mod tests {
         // The default mode is None: no router, plain competing distribution, and a plain poll is
         // byte-for-byte the existing behavior. poll_in_member on a None group equals poll_in.
         let mut e = open(config(10, 5));
-        assert_eq!(e.key_ordering_in("g"), KeyOrdering::None);
+        assert_eq!(e.key_ordering_in_stream("", "g"), KeyOrdering::None);
         for p in [&b"a"[..], b"b", b"c"] {
             produce(&mut e, p);
         }
@@ -22754,8 +21819,8 @@ mod tests {
         assert_eq!(d.offset, Offset::new(0));
         assert_eq!(e.ack_in("g", &d.token), AckResult::Acked);
         // Still None; member id is irrelevant.
-        assert_eq!(e.key_ordering_in("g"), KeyOrdering::None);
-        assert_eq!(e.busy_keys_in("g"), 0);
+        assert_eq!(e.key_ordering_in_stream("", "g"), KeyOrdering::None);
+        assert_eq!(e.busy_keys_in_stream("", "g"), 0);
     }
 
     #[test]
@@ -22783,9 +21848,10 @@ mod tests {
         // Acceptance: same-key records always route to the same live member.
         let (a, b) = (MemberId::new(10), MemberId::new(20));
         let mut e = open(config(20, 5));
-        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
-        e.join_member_in("g", a);
-        e.join_member_in("g", b);
+        e.set_key_ordering_in_stream("", "g", KeyOrdering::KeyShared)
+            .unwrap();
+        e.join_member_in_stream("", "g", a);
+        e.join_member_in_stream("", "g", b);
         let (key_a, _key_b) = two_keys_to_two_members(&e, "g", a, b);
         // Produce three records all with key_a, interleaved with other keys.
         let o0 = produce_keyed(&mut e, &key_a, b"a0");
@@ -22794,7 +21860,7 @@ mod tests {
         let o2 = produce_keyed(&mut e, &key_a, b"a2");
         // The owner of key_a takes o0; the other member never gets a key_a record.
         let owner = if matches!(
-            e.route_decision_in("g", a, &key_a, Offset::ZERO),
+            e.route_decision_in_stream("", "g", a, &key_a, Offset::ZERO),
             Some(RouteDecision::Deliver)
         ) {
             a
@@ -22807,7 +21873,7 @@ mod tests {
         for (expected_off, _payload) in [(o0, &b"a0"[..]), (o1, b"a1"), (o2, b"a2")] {
             // The other member must NOT be able to take this key_a offset.
             assert_eq!(
-                e.route_decision_in("g", other, &key_a, expected_off),
+                e.route_decision_in_stream("", "g", other, &key_a, expected_off),
                 Some(RouteDecision::NotOwner),
                 "key_a never routes to the non-owner"
             );
@@ -22835,20 +21901,21 @@ mod tests {
         // Acceptance: a key with an in-flight record is not delivered to a NEW owner until the
         // prior record drains or its lease expires (the drain-or-expire guard across a rebalance).
         let mut e = open(config(20, 5));
-        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
+        e.set_key_ordering_in_stream("", "g", KeyOrdering::KeyShared)
+            .unwrap();
         let m1 = MemberId::new(1);
         let m2 = MemberId::new(2);
         let m3 = MemberId::new(3);
         let m4 = MemberId::new(4);
         for m in [m1, m2, m3, m4] {
-            e.join_member_in("g", m);
+            e.join_member_in_stream("", "g", m);
         }
         // Find a key owned by m2 whose owner CHANGES when m2 leaves.
         let key = (0..2000u32)
             .map(|n| format!("k{n}").into_bytes())
             .find(|k| {
                 matches!(
-                    e.route_decision_in("g", m2, k, Offset::ZERO),
+                    e.route_decision_in_stream("", "g", m2, k, Offset::ZERO),
                     Some(RouteDecision::Deliver)
                 )
             })
@@ -22859,19 +21926,19 @@ mod tests {
         // m2 takes the first record; the key is now busy at o0.
         let d0 = message(e.poll_in_member("g", m2, 0).unwrap());
         assert_eq!(d0.offset, o0);
-        assert_eq!(e.busy_keys_in("g"), 1);
+        assert_eq!(e.busy_keys_in_stream("", "g"), 1);
         // m2 leaves: the key's owner changes.
-        assert!(e.leave_member_in("g", m2));
+        assert!(e.leave_member_in_stream("", "g", m2));
         let new_owner = [m1, m3, m4]
             .into_iter()
             .find(|&m| {
                 // It would get the first record again.
-                e.route_decision_in("g", m, &key, o0) == Some(RouteDecision::Deliver)
+                e.route_decision_in_stream("", "g", m, &key, o0) == Some(RouteDecision::Deliver)
             })
             .expect("a new owner among the survivors");
         // The NEW owner cannot take o1 while o0 is in flight: the key is busy.
         assert_eq!(
-            e.route_decision_in("g", new_owner, &key, o1),
+            e.route_decision_in_stream("", "g", new_owner, &key, o1),
             Some(RouteDecision::KeyBusy),
             "the next record waits for the in-flight one to drain"
         );
@@ -22907,19 +21974,20 @@ mod tests {
         // join actually MOVES the key's owner. The in-flight record must drain before the NEW owner
         // gets the next one, so an old in-flight record and a newly routed one never interleave.
         let mut e = open(config(20, 5));
-        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
+        e.set_key_ordering_in_stream("", "g", KeyOrdering::KeyShared)
+            .unwrap();
         let m1 = MemberId::new(1);
         let m2 = MemberId::new(2);
         // Find a key that, in the {m1, m2} member set, is owned by m2, so the join below provably
         // moves it from m1 (sole owner when alone) to m2. MemberId is stable across leave/rejoin,
         // so the rendezvous owner is the same m2 after it rejoins.
-        e.join_member_in("g", m1);
-        e.join_member_in("g", m2);
+        e.join_member_in_stream("", "g", m1);
+        e.join_member_in_stream("", "g", m2);
         let (_for_m1, key) = two_keys_to_two_members(&e, "g", m1, m2);
-        e.leave_member_in("g", m2);
+        e.leave_member_in_stream("", "g", m2);
         assert!(
             matches!(
-                e.route_decision_in("g", m1, &key, Offset::ZERO),
+                e.route_decision_in_stream("", "g", m1, &key, Offset::ZERO),
                 Some(RouteDecision::Deliver)
             ),
             "with m1 alone it owns every key, including this one"
@@ -22930,7 +21998,7 @@ mod tests {
         let d0 = message(e.poll_in_member("g", m1, 0).unwrap());
         assert_eq!(d0.offset, o0);
         // m2 joins mid-stream: the key's owner MOVES to m2.
-        e.join_member_in("g", m2);
+        e.join_member_in_stream("", "g", m2);
         // o1 is not deliverable to ANYONE while o0 is in flight (the drain guard across the remap).
         for m in [m1, m2] {
             match e.poll_in_member("g", m, 0).unwrap() {
@@ -22942,12 +22010,12 @@ mod tests {
         // Ack o0: the key frees and o1 delivers to the NEW owner m2 (not the old owner m1), in order.
         assert_eq!(e.ack_in("g", &d0.token), AckResult::Acked);
         assert_eq!(
-            e.route_decision_in("g", m2, &key, o1),
+            e.route_decision_in_stream("", "g", m2, &key, o1),
             Some(RouteDecision::Deliver),
             "the key moved to m2, so m2 is now its owner"
         );
         assert_eq!(
-            e.route_decision_in("g", m1, &key, o1),
+            e.route_decision_in_stream("", "g", m1, &key, o1),
             Some(RouteDecision::NotOwner),
             "m1 no longer owns the moved key"
         );
@@ -22967,11 +22035,12 @@ mod tests {
         // be Idle. Then the whole batch drains exactly once across the members (the competing
         // property, no double delivery).
         let mut e = open(config(20, 5));
-        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
+        e.set_key_ordering_in_stream("", "g", KeyOrdering::KeyShared)
+            .unwrap();
         let m1 = MemberId::new(1);
         let m2 = MemberId::new(2);
-        e.join_member_in("g", m1);
-        e.join_member_in("g", m2);
+        e.join_member_in_stream("", "g", m1);
+        e.join_member_in_stream("", "g", m2);
         for p in [&b"a"[..], b"b", b"c", b"d"] {
             produce_keyed(&mut e, b"", p);
         }
@@ -23008,9 +22077,10 @@ mod tests {
         // key's record, so the affinity holds at the poll level, not just the decide level.
         let (a, b) = (MemberId::new(7), MemberId::new(8));
         let mut e = open(config(20, 5));
-        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
-        e.join_member_in("g", a);
-        e.join_member_in("g", b);
+        e.set_key_ordering_in_stream("", "g", KeyOrdering::KeyShared)
+            .unwrap();
+        e.join_member_in_stream("", "g", a);
+        e.join_member_in_stream("", "g", b);
         let (key_a, _key_b) = two_keys_to_two_members(&e, "g", a, b);
         let oa = produce_keyed(&mut e, &key_a, b"only-a");
         // b polls: it must NOT receive key_a's record (only Idle, since that is the only record).
@@ -23026,19 +22096,28 @@ mod tests {
     #[test]
     fn busy_keys_tracks_in_flight_and_clears_on_ack() {
         let mut e = open(config(20, 5));
-        e.set_key_ordering_in("g", KeyOrdering::KeyShared).unwrap();
+        e.set_key_ordering_in_stream("", "g", KeyOrdering::KeyShared)
+            .unwrap();
         let m = MemberId::new(1);
-        e.join_member_in("g", m);
+        e.join_member_in_stream("", "g", m);
         produce_keyed(&mut e, b"k1", b"a");
         produce_keyed(&mut e, b"k2", b"b");
-        assert_eq!(e.busy_keys_in("g"), 0);
+        assert_eq!(e.busy_keys_in_stream("", "g"), 0);
         let d0 = message(e.poll_in_member("g", m, 0).unwrap());
         let d1 = message(e.poll_in_member("g", m, 0).unwrap());
-        assert_eq!(e.busy_keys_in("g"), 2, "two distinct keys in flight");
+        assert_eq!(
+            e.busy_keys_in_stream("", "g"),
+            2,
+            "two distinct keys in flight"
+        );
         e.ack_in("g", &d0.token);
-        assert_eq!(e.busy_keys_in("g"), 1, "acking one frees its key");
+        assert_eq!(
+            e.busy_keys_in_stream("", "g"),
+            1,
+            "acking one frees its key"
+        );
         e.ack_in("g", &d1.token);
-        assert_eq!(e.busy_keys_in("g"), 0);
+        assert_eq!(e.busy_keys_in_stream("", "g"), 0);
     }
 
     // ---- key_shared routing on NAMED streams (#64 follow-up) ----
@@ -24035,7 +23114,7 @@ mod tests {
             })
             .unwrap();
         }
-        e.set_streaming_in("s", true).unwrap();
+        e.set_streaming_in_stream("", "s", true).unwrap();
         let m = MemberId::new(1);
         let full = e.stream_fetch_in("s", m, Offset::new(0), 16, None).unwrap();
         assert_eq!(full.records.len(), 2, "the unpaused fetch serves the run");
@@ -26194,7 +25273,7 @@ mod tests {
         for i in 0..6u8 {
             produce(&mut e, &[i]);
         }
-        e.set_streaming_in("s", true).unwrap();
+        e.set_streaming_in_stream("", "s", true).unwrap();
 
         let batch = e
             .stream_fetch_in("s", member(1), Offset::ZERO, 4, None)
@@ -26248,7 +25327,7 @@ mod tests {
             })
             .unwrap();
         }
-        e.set_streaming_in("s", true).unwrap();
+        e.set_streaming_in_stream("", "s", true).unwrap();
 
         // Start seek to time 25: the FIRST offset with ts >= 25 is offset 1 (ts=30), even though a
         // LATER offset (5, ts=5) has a smaller timestamp — the resolution is offset-authoritative.
@@ -26285,7 +25364,7 @@ mod tests {
         assert_eq!(old, Some(Offset::ZERO));
 
         // Wrong-mode guard: a non-streaming group is rejected exactly as a plain streaming fetch is.
-        e.set_streaming_in("s", false).unwrap();
+        e.set_streaming_in_stream("", "s", false).unwrap();
         assert!(matches!(
             e.stream_resolve_time_in("s", Some(1), None),
             Err(EngineError::CumulativeAckOnWorkGroup)
@@ -26317,7 +25396,7 @@ mod tests {
         }
         let kept = e.log.read_range(Offset::ZERO, 100, None).unwrap().len();
         assert_eq!(kept < 40, is_compacted, "{kept}");
-        e.set_streaming_in("s", true).unwrap();
+        e.set_streaming_in_stream("", "s", true).unwrap();
         for start in (0..40u64).map(Offset::new) {
             for (max, max_bytes) in [1usize, 3, 8, 64].into_iter().flat_map(|max| {
                 let limits = [None, Some(1), Some(100), Some(250), Some(251), Some(700)];
@@ -26398,7 +25477,7 @@ mod tests {
         for _ in 0..10 {
             produce(&mut e, b"x");
         }
-        e.set_streaming_in("s", true).unwrap();
+        e.set_streaming_in_stream("", "s", true).unwrap();
         e.stream_fetch_in("s", member(1), Offset::ZERO, 10, None)
             .unwrap();
         assert_eq!(e.committed_offset_in("s"), Offset::ZERO);
@@ -26428,7 +25507,7 @@ mod tests {
             e.stream_commit_in("w", Offset::new(2)),
             Err(EngineError::CumulativeAckOnWorkGroup)
         ));
-        e.set_streaming_in("s", true).unwrap();
+        e.set_streaming_in_stream("", "s", true).unwrap();
         // Past the durable head: rejected, watermark unchanged.
         assert!(matches!(
             e.stream_commit_in("s", Offset::new(99)),
@@ -26448,7 +25527,7 @@ mod tests {
         for i in 0..n {
             produce(&mut e, &[i]);
         }
-        e.set_streaming_in("s", true).unwrap();
+        e.set_streaming_in_stream("", "s", true).unwrap();
 
         // Fetch all 8, then durably commit only up to 5 (the consumer processed [0,5) and crashed
         // before committing 5,6,7).
@@ -26498,7 +25577,11 @@ mod tests {
         let one = e.durable_record_bytes();
         let mut e = open(config_with_retention(2 * one));
 
-        e.set_streaming_in("s", true).unwrap();
+        let consumer = Subscription {
+            is_streaming: true,
+            ..Subscription::to("", "s")
+        };
+        e.subscribe(&consumer, member(1)).unwrap();
         // Produce well past the bound; the streaming consumer FETCHES everything but does NOT commit, so
         // its cursor stays at 0 and pins the floor: nothing below 0 may be reaped.
         for _ in 0..30 {
@@ -26568,7 +25651,7 @@ mod tests {
         for _ in 0..10 {
             produce(&mut e, &[0xcd; 32]);
         }
-        e.set_streaming_in("s", true).unwrap();
+        e.set_streaming_in_stream("", "s", true).unwrap();
         // max_records bounds the batch.
         let b = e
             .stream_fetch_in("s", member(1), Offset::ZERO, 3, None)
@@ -28298,12 +27381,12 @@ mod tests {
         publish_to(&mut e, "a", b"");
         let members = [1, 2].map(MemberId::new);
         for member in members {
-            e.subscribe_ephemeral_in_stream("a", "g", member).unwrap();
+            e.subscribe(&ephemeral("a", "g"), member).unwrap();
         }
         close_a(&mut e);
-        e.unsubscribe_in_stream("a", "g", members[0]);
+        e.unsubscribe("a", "g", members[0]);
         assert!(e.is_ephemeral_in_stream("a", "g"));
-        e.unsubscribe_in_stream("a", "g", members[1]);
+        e.unsubscribe("a", "g", members[1]);
         assert!(!e.is_ephemeral_in_stream("a", "g"));
         assert!(!e.is_named_stream_resident("a"));
         // Now it can be a group that stays.
@@ -31165,8 +30248,8 @@ mod tests {
             produce(&mut e, p);
         }
         let m = MemberId::new(7);
-        e.subscribe_ephemeral_in("eph", m).unwrap();
-        assert!(e.is_ephemeral_in("eph"));
+        e.subscribe(&ephemeral("", "eph"), m).unwrap();
+        assert!(e.is_ephemeral_in_stream("", "eph"));
         let before = root_files(&e);
         // Ordinary at-least-once consume: the poll/ack path is byte-for-byte the durable one.
         for expect in 0..3u64 {
@@ -31188,8 +30271,8 @@ mod tests {
             "no cadence leaves a durable artifact for an ephemeral group"
         );
         // The last member leaves: memory, floor entries, and membership all reap at once.
-        e.unsubscribe_in("eph", m);
-        assert!(!e.is_ephemeral_in("eph"));
+        e.unsubscribe("", "eph", m);
+        assert!(!e.is_ephemeral_in_stream("", "eph"));
         assert!(!e.groups.contains_key("eph"), "in-memory state reaped");
         assert!(
             !e.group_last_checkpointed.contains_key("eph"),
@@ -31205,7 +30288,7 @@ mod tests {
             produce(&mut e, p);
         }
         let m = MemberId::new(7);
-        e.subscribe_ephemeral_in("eph", m).unwrap();
+        e.subscribe(&ephemeral("", "eph"), m).unwrap();
         // Drain BOTH groups fully: the ephemeral one and a durable sibling.
         for _ in 0..3 {
             let d = message(e.poll_in("eph", 0).unwrap());
@@ -31232,7 +30315,7 @@ mod tests {
         assert!(matches!(e.poll_in("work", 0).unwrap(), Poll::Idle));
         // ...while the ephemeral group never resurrects: the name starts over as a FRESH group
         // (durable now — the intent died with the process) at the earliest retained offset.
-        assert!(!e.is_ephemeral_in("eph"));
+        assert!(!e.is_ephemeral_in_stream("", "eph"));
         let d = message(e.poll_in("eph", 0).unwrap());
         assert_eq!(d.offset.get(), 0, "a fresh group redelivers from the start");
     }
@@ -31244,7 +30327,7 @@ mod tests {
             produce(&mut e, p);
         }
         let m = MemberId::new(1);
-        e.subscribe_ephemeral_in("eph", m).unwrap();
+        e.subscribe(&ephemeral("", "eph"), m).unwrap();
         // CONNECTED pins (the documented choice): a live ephemeral reader at offset 0 holds the
         // floor at 0, exactly like any live durable reader — retention must not reap records the
         // connected consumer has not yet seen.
@@ -31252,7 +30335,7 @@ mod tests {
         // REAPED releases: with the last member gone there is no live entry, no ghost, and no
         // checkpoint, so the floor returns to the durable head and a disconnected-forever
         // ephemeral consumer can never wedge retention.
-        e.unsubscribe_in("eph", m);
+        e.unsubscribe("", "eph", m);
         assert_eq!(e.min_committed_offset(), e.flushed_offset().get());
     }
 
@@ -31263,15 +30346,15 @@ mod tests {
         let mut e = open(cfg);
         produce(&mut e, b"a");
         let m = MemberId::new(1);
-        e.subscribe_ephemeral_in("e1", m).unwrap();
+        e.subscribe(&ephemeral("", "e1"), m).unwrap();
         assert!(matches!(
-            e.subscribe_ephemeral_in("e2", m),
+            e.subscribe(&ephemeral("", "e2"), m),
             Err(EngineError::TooManyGroups { max: 2 })
         ));
         // The reap frees the slot immediately.
-        e.unsubscribe_in("e1", m);
-        e.subscribe_ephemeral_in("e2", m).unwrap();
-        assert!(e.is_ephemeral_in("e2"));
+        e.unsubscribe("", "e1", m);
+        e.subscribe(&ephemeral("", "e2"), m).unwrap();
+        assert!(e.is_ephemeral_in_stream("", "e2"));
     }
 
     #[test]
@@ -31284,7 +30367,7 @@ mod tests {
         let d = message(e.poll_in("work", 0).unwrap());
         assert_eq!(e.ack_in("work", &d.token), AckResult::Acked);
         assert!(matches!(
-            e.subscribe_ephemeral_in("work", m1),
+            e.subscribe(&ephemeral("", "work"), m1),
             Err(EngineError::EphemeralGroupConflict { .. })
         ));
         // (2) A GHOST floor entry (the group's memory dropped, its durable position still pinning,
@@ -31292,28 +30375,34 @@ mod tests {
         e.save_group(&GroupRef::of_stream("", "work")).unwrap();
         e.groups.remove("work");
         assert!(matches!(
-            e.subscribe_ephemeral_in("work", m1),
+            e.subscribe(&ephemeral("", "work"), m1),
             Err(EngineError::EphemeralGroupConflict { .. })
         ));
         // (3) An ON-DISK checkpoint alone (no live group, no ghost — the crashed-older-server
         // shape) refuses: durable state is never silently shadowed or deleted by a subscribe.
         e.group_last_checkpointed.remove("work");
         assert!(matches!(
-            e.subscribe_ephemeral_in("work", m1),
+            e.subscribe(&ephemeral("", "work"), m1),
             Err(EngineError::EphemeralGroupConflict { .. })
         ));
         // (4) The REVERSE direction: a durable subscribe refuses a live ephemeral group.
-        e.subscribe_ephemeral_in("eph", m1).unwrap();
+        e.subscribe(&ephemeral("", "eph"), m1).unwrap();
         assert!(matches!(
-            e.subscribe_in("eph", m2),
+            e.subscribe(&Subscription::to("", "eph"), m2),
             Err(EngineError::EphemeralGroupConflict { .. })
         ));
         // A SECOND ephemeral member is idempotent membership, and the reap waits for the LAST one.
-        e.subscribe_ephemeral_in("eph", m2).unwrap();
-        e.unsubscribe_in("eph", m1);
-        assert!(e.is_ephemeral_in("eph"), "one member still holds the group");
-        e.unsubscribe_in("eph", m2);
-        assert!(!e.is_ephemeral_in("eph"), "the last departure reaps");
+        e.subscribe(&ephemeral("", "eph"), m2).unwrap();
+        e.unsubscribe("", "eph", m1);
+        assert!(
+            e.is_ephemeral_in_stream("", "eph"),
+            "one member still holds the group"
+        );
+        e.unsubscribe("", "eph", m2);
+        assert!(
+            !e.is_ephemeral_in_stream("", "eph"),
+            "the last departure reaps"
+        );
     }
 
     /// A group that is saved stays what it is, also if its stream was closed and it was only on the disk.
@@ -31332,11 +30421,10 @@ mod tests {
         let mut e = Engine::open(fs, Arc::new(ManualClock::new()), config).unwrap();
         assert!(!e.is_named_stream_resident("a"));
         let member = MemberId::new(1);
-        let refused = e.subscribe_ephemeral_in_stream("a", "g", member);
+        let refused = e.subscribe(&ephemeral("a", "g"), member);
         let is_refused = matches!(refused, Err(EngineError::EphemeralGroupConflict { .. }));
         assert!(is_refused, "{refused:?}");
-        e.subscribe_ephemeral_in_stream("a", "other", member)
-            .unwrap();
+        e.subscribe(&ephemeral("a", "other"), member).unwrap();
     }
 
     #[test]
@@ -31346,7 +30434,7 @@ mod tests {
         let mut e = open(cfg);
         produce(&mut e, b"a");
         let m = MemberId::new(1);
-        e.subscribe_ephemeral_in("eph", m).unwrap();
+        e.subscribe(&ephemeral("", "eph"), m).unwrap();
         let d = message(e.poll_in("eph", 0).unwrap());
         assert_eq!(e.ack_in("eph", &d.token), AckResult::Acked);
         // Fully caught up, lease-free, idle FAR past the window: a durable group would be evicted
@@ -31354,7 +30442,7 @@ mod tests {
         // would leave the next poll to re-create the name as a durable group.
         e.sweep_idle_groups(10_000_000_000);
         assert!(e.groups.contains_key("eph"), "the sweep never touches it");
-        assert!(e.is_ephemeral_in("eph"));
+        assert!(e.is_ephemeral_in_stream("", "eph"));
         // The explicit-Unsub durable reclaim (#277) also refuses it (its lifecycle is the reap).
         assert!(!e.evict_group_if_idle("eph"));
         assert!(e.groups.contains_key("eph"));
@@ -31366,7 +30454,7 @@ mod tests {
         produce_named_on(&mut e, "orders", b"o1");
         produce_named_on(&mut e, "orders", b"o2");
         let m = MemberId::new(3);
-        e.subscribe_ephemeral_in_stream("orders", "eph", m).unwrap();
+        e.subscribe(&ephemeral("orders", "eph"), m).unwrap();
         assert!(e.is_ephemeral_in_stream("orders", "eph"));
         let before = stream_files(&e, "orders");
         // Consume + ack both records on the named path, then fire every named cadence.
@@ -31393,7 +30481,7 @@ mod tests {
             .iter()
             .any(|f| *f == group_checkpoint_name("dur")));
         // Last member leaves: the named group reaps in full.
-        e.unsubscribe_in_stream("orders", "eph", m);
+        e.unsubscribe("orders", "eph", m);
         assert!(!e.is_ephemeral_in_stream("orders", "eph"));
         let id = StreamId::named("orders").unwrap();
         assert!(!e.named_streams.get(&id).unwrap().groups.contains_key("eph"));
@@ -31421,7 +30509,7 @@ mod tests {
         let mut e = open(cfg);
         produce_named_on(&mut e, "alpha", b"a1");
         let m = MemberId::new(9);
-        e.subscribe_ephemeral_in_stream("alpha", "eph", m).unwrap();
+        e.subscribe(&ephemeral("alpha", "eph"), m).unwrap();
         // Opening a SECOND stream evicts "alpha" from the open set (cap 1). The checkpoint writers are gated,
         // so the eviction flush writes nothing for the group.
         produce_named_on(&mut e, "beta", b"b1");
@@ -31446,7 +30534,7 @@ mod tests {
             "still zero durable artifacts after the reopen"
         );
         // And the reap still fires on the last departure.
-        e.unsubscribe_in_stream("alpha", "eph", m);
+        e.unsubscribe("alpha", "eph", m);
         assert!(!e.is_ephemeral_in_stream("alpha", "eph"));
     }
 
@@ -31458,12 +30546,12 @@ mod tests {
         let mut e = open(config(10, 5));
         produce(&mut e, b"a");
         let m = MemberId::new(4);
-        e.subscribe_ephemeral_in("eph", m).unwrap();
+        e.subscribe(&ephemeral("", "eph"), m).unwrap();
         let planted = group_checkpoint_name("eph");
         e.log.filesystem().create_new(&planted).unwrap();
         e.log.filesystem().sync_dir().unwrap();
         assert!(e.log.filesystem().exists(&planted).unwrap());
-        e.unsubscribe_in("eph", m);
+        e.unsubscribe("", "eph", m);
         // It does not come back after a power loss either.
         e.log.filesystem().simulate_power_loss();
         assert!(
@@ -31492,7 +30580,7 @@ mod tests {
         // creates a stream, so the declare must precede it), THEN grow the log far past the
         // bound: the live ephemeral cursor is what holds every unconsumed record.
         produce_named(&mut e, "A", &[0xab; 16]);
-        e.subscribe_ephemeral_in_stream("A", "eph", m).unwrap();
+        e.subscribe(&ephemeral("A", "eph"), m).unwrap();
         for _ in 0..23 {
             produce_named(&mut e, "A", &[0xab; 16]);
         }
@@ -31547,7 +30635,7 @@ mod tests {
         assert_eq!(e.ack_in_stream("A", "eph", &d.token), AckResult::Acked);
         // The last member departs: the group is reaped, the floor frees, and the next retention
         // pass reclaims the backlog.
-        e.unsubscribe_in_stream("A", "eph", m);
+        e.unsubscribe("A", "eph", m);
         assert!(!e.is_ephemeral_in_stream("A", "eph"), "the group is gone");
         for _ in 0..2 {
             produce_named(&mut e, "A", &[0xab; 16]);

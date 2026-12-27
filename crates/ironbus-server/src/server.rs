@@ -828,23 +828,9 @@ where
     // session, this connection must leave any key_shared group it joined (#64) and flush its cursor.
     let buffers = &mut Buffers::default();
     let outcome = connection_loop(&mut wire, engine, &mut session, limits, is_watched, buffers);
-    // Leave any key_shared group (#64) so this member's keys re-route to their new owners (its
-    // in-flight records drain or expire, the drain-or-expire guard), then flush its work-group's
-    // committed cursor so a clean reconnect resumes past acked messages. Both go through the actor
-    // (the single writer). Best-effort: the checkpoint is a lagging optimization, and if the actor
-    // is already gone (a shutdown drain races a disconnect) these are no-ops, never a hang. Routed
-    // to the session's group (#60), default-group if unsubscribed.
-    let _ = session.leave_current_key_shared(engine);
-    // Deregister this connection's active subscription (#288) so a broadcast group's group-of-one
-    // slot frees for the next subscriber on disconnect, not just on an explicit UNSUB. Best-effort,
-    // like the key_shared leave: a no-op for an unsubscribed connection or a gone actor.
-    //
-    // This is a best-effort PLAIN call (not run from a Drop guard): a panic unwinding out of
-    // `connection_loop` would skip it and leak the registration, leaving the broadcast slot stuck
-    // `BroadcastGroupBusy`. That is the same panic-unwind exposure as the `leave_current_key_shared`
-    // cleanup directly above; there is no panic source in those lib paths today, so it is not a
-    // live bug, but a future panic-prone refactor of the loop must keep this on every exit path.
-    let _ = session.leave_current_subscription(engine);
+    // Others in its group can go on then. This is no work for a `Drop`, because it goes through the actor. If the actor is
+    // gone, there is nobody left to tell.
+    let _ = session.leave_group(engine);
     // Drop this connection's Level-2 produce-confirm entries (#497): a producer that opened L2
     // produces then disconnected has nobody awaiting its `ProduceConfirm`s, so the engine's bounded
     // registry drops every pending AND ready entry for this member rather than letting them sit until
@@ -2519,7 +2505,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         let (mut client, server) = serve_silent(&engine, session, &connect_frame(), true);
         assert_eq!(client.ask(FrameType::Sub, b"shared").0, FrameType::Ok);
         client.can_be_silent();
-        let joined = engine.with(|e| e.join_member_in("shared", MemberId::new(1)));
+        let joined = engine.with(|e| e.join_member_in_stream("", "shared", MemberId::new(1)));
         assert!(joined.unwrap());
         client.expect_end();
         assert!(server.join().unwrap().is_err());
@@ -2542,7 +2528,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         let session = Session::with_member_id(MemberId::new(0)).with_consume_longpoll_ms(2_000);
         let (mut client, server) = serve_silent(&engine, session, &connect_frame(), true);
         assert_eq!(client.ask(FrameType::Sub, b"shared").0, FrameType::Ok);
-        let joined = engine.with(|e| e.join_member_in("shared", MemberId::new(1)));
+        let joined = engine.with(|e| e.join_member_in_stream("", "shared", MemberId::new(1)));
         assert!(joined.unwrap());
 
         let asked = Instant::now();

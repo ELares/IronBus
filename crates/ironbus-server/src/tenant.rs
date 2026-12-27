@@ -319,7 +319,7 @@ impl Drop for ConnGuard {
 // cross-subscribe keeps a cursor on the EXPORTER's stream, keyed `(<exporter>/stream,
 // <importer>/group)` (the importer's group is scoped under ITSELF, never the exporter). That guest
 // cursor is DELIBERATELY EXCLUDED from the exporter's consumer-safe retention reap floor
-// (`Engine::min_committed_offset_named` via `Engine::is_foreign_importer_group`): a dead or lagging
+// (`Engine::first_needed` via `is_foreign_importer_group`): a dead or lagging
 // importer must NOT be able to pin the exporter's log from reaping (a cross-tenant availability/DoS
 // vector). The exporter therefore reclaims disk strictly on ITS OWN retention policy regardless of a
 // foreign guest's position. A LIVE, keeping-up importer is unaffected (its cursor sits near the head,

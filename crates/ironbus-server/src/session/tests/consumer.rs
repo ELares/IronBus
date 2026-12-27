@@ -432,22 +432,30 @@ fn a_silent_consumer_has_to_make_room_for_others() {
                 let expected = [false, keys_are_shared];
                 assert_eq!(is_in_the_way(consumer), expected, "{stream}, {group}");
             }
-            second.leave_current_key_shared(&e).unwrap();
+            second.leave_group(&e).unwrap();
             assert_eq!(is_in_the_way(&mut first), [false, false], "{group}");
         }
     }
     let mut single = connect_and_sub(&e, MemberId::new(3), b"single");
     assert_eq!(is_in_the_way(&mut single), [false, true]);
 
-    // A subscription to a subject makes nobody a member of the group.
+    // A subscription by subject is like any other.
     let mut guest = connect_streams_and_sub_to(&e, MemberId::new(4), b"orders", b"workers");
     guest.subject_filter_enabled = true;
     let mut answer = Vec::new();
     let subscribe = subsub_frame(b"a.*", b"single", 1);
     guest.process(&e, &subscribe, &mut answer).unwrap();
+    assert_eq!(err_code(&answer), Some(ServerErrorCode::BroadcastGroupBusy));
+    assert_eq!(
+        (guest.stream(), guest.subscription()),
+        ("orders", "workers")
+    );
+    single.leave_group(&e).unwrap();
+    answer.clear();
+    guest.process(&e, &subscribe, &mut answer).unwrap();
     assert_eq!(one_response(&answer).0, FrameType::Ok);
     assert_eq!((guest.stream(), guest.subscription()), ("", "single"));
-    assert_eq!(is_in_the_way(&mut guest), [false, false]);
+    assert_eq!(is_in_the_way(&mut guest), [false, true]);
 }
 
 /// Both ways to ask for messages give the same ones, from whatever the consumer reads.
@@ -688,7 +696,7 @@ fn an_answer_that_took_too_long_has_what_was_found() {
                     assert_eq!(e.nack(token, 0).unwrap(), NackResult::Requeued);
                 }
             }
-            e.set_subject_filter_in("", Some("new")).unwrap();
+            e.set_subject_filter_in_stream("", "", Some("new")).unwrap();
 
             let e = DirectEngine::new(e);
             let mut session = Session::new();
@@ -966,8 +974,7 @@ impl EngineAccess<InMemoryFs, ManualClock> for LateMessage {
         J: FnOnce(&mut Engine<InMemoryFs, ManualClock>) -> R + Send + 'static,
     {
         let result = self.broker.with(job)?;
-        // The first search creates the group.
-        if !self.is_there.get() && self.broker.with(|e| e.has_group("w"))? {
+        if !self.is_there.get() && self.broker.with(|e| e.has_been_read("w"))? {
             self.is_there.set(true);
             self.produce(longpoll_append(b"late"))?;
         }

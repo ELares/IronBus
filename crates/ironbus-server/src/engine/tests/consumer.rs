@@ -857,7 +857,7 @@ fn an_ephemeral_group_is_forgotten() {
         let mut rig = Rig::new(kind, Fs::new(), config(10, 1));
         let (name, stream, log) = (rig.kind.name, rig.kind.stream, rig.kind.log_id());
         let member = MemberId::new(1);
-        let subscribed = rig.e.subscribe_ephemeral_in_stream(stream, GROUP, member);
+        let subscribed = rig.e.subscribe(&ephemeral(stream, GROUP), member);
         subscribed.unwrap();
         let first = rig.take(0, 1);
         rig.take(1, 1);
@@ -868,7 +868,7 @@ fn an_ephemeral_group_is_forgotten() {
         let parked = rig.poll();
         assert!(matches!(parked, Poll::Parked { .. }), "{name}: {parked:?}");
         assert_eq!(rig.remembered(["dlq"]), [Some(1)], "{name}");
-        rig.e.unsubscribe_in_stream(stream, GROUP, member);
+        rig.e.unsubscribe(stream, GROUP, member);
         assert_eq!(rig.remembered(["dlq"]), [None], "{name}");
         assert!(rig.e.group_at(&log, GROUP).is_none(), "{name}");
         let (_, saved) = rig.e.groups_of(&log).unwrap();

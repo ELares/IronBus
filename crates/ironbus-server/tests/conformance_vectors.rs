@@ -39,7 +39,7 @@ use ironbus_core::lease::{LeaseConfig, LeaseToken};
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_server::codes::ErrorCode;
 use ironbus_server::engine::{
-    AppendOutcome, DedupRequest, DiskFullPolicy, Engine, EngineConfig, Poll,
+    AppendOutcome, DedupRequest, DiskFullPolicy, Engine, EngineConfig, Poll, Subscription,
 };
 use ironbus_storage::fs::InMemoryFs;
 use ironbus_storage::log::{Append, LogConfig};
@@ -280,7 +280,7 @@ fn run_step(
                 other => return Err(format!("unknown ordering `{other}`")),
             };
             engine
-                .set_key_ordering_in(group, ord)
+                .set_key_ordering_in_stream("", group, ord)
                 .map_err(|e| format!("set_key_ordering rejected: {}", e.code()))?;
             Ok(())
         }
@@ -297,15 +297,16 @@ fn run_step(
             member,
             expect_code,
         } => {
-            let result = engine.subscribe_in(group, MemberId::new(*member));
+            let to = Subscription::to("", group);
+            let result = engine.subscribe(&to, MemberId::new(*member)).map(|_| ());
             check_unit_result("subscribe", &result, expect_code.as_deref())
         }
         Step::JoinMember { group, member } => {
-            engine.join_member_in(group, MemberId::new(*member));
+            engine.join_member_in_stream("", group, MemberId::new(*member));
             Ok(())
         }
         Step::LeaveMember { group, member } => {
-            engine.leave_member_in(group, MemberId::new(*member));
+            engine.leave_member_in_stream("", group, MemberId::new(*member));
             Ok(())
         }
         Step::Produce {

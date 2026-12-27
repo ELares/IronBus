@@ -968,7 +968,7 @@ fn the_lag_follows_each_bulk_commit() {
             e.register_l2_confirm(offset, producer);
         }
         if is_streaming {
-            e.set_streaming_in(GROUP, true).unwrap();
+            e.set_streaming_in_stream("", GROUP, true).unwrap();
         } else {
             e.set_broadcast_in(GROUP, true).unwrap();
         }
