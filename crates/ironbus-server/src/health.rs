@@ -1378,7 +1378,7 @@ fn backpressure_metric_lines(bp: &BackpressureSnapshot) -> String {
          # HELP ironbus_retry_shed_total Retries throttled broker-side by the per-client retry budget (the anti-amplification re-check).\n\
          # TYPE ironbus_retry_shed_total counter\n\
          ironbus_retry_shed_total{{side=\"broker\"}} {retry_shed}\n\
-         # HELP ironbus_fire_and_forget_shed_total Fire-and-forget (un-credited) messages shed by the per-connection token bucket.\n\
+         # HELP ironbus_fire_and_forget_shed_total Fire-and-forget (un-credited) messages shed by their token bucket.\n\
          # TYPE ironbus_fire_and_forget_shed_total counter\n\
          ironbus_fire_and_forget_shed_total {fire_and_forget_shed}\n\
          # HELP ironbus_egress_shed_total Downstream egress requests shed at the AIMD concurrency limit.\n\

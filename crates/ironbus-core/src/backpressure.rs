@@ -545,23 +545,23 @@ pub struct TokenBucket {
     /// dimension.
     byte_rate_per_sec: u64,
     /// The burst ceiling on message tokens (the most that can accumulate), derived from the rate and
-    /// the refill granularity.
-    msg_burst: u64,
+    /// the refill granularity. This and the next three are scaled by [`Self::SCALE`].
+    msg_burst: u128,
     /// The burst ceiling on byte tokens.
-    byte_burst: u64,
-    /// Available message tokens, scaled by [`Self::SCALE`] for sub-token refill precision.
-    msg_tokens: u64,
-    /// Available byte tokens, scaled by [`Self::SCALE`].
-    byte_tokens: u64,
+    byte_burst: u128,
+    /// Available message tokens.
+    msg_tokens: u128,
+    /// Available byte tokens.
+    byte_tokens: u128,
     /// The monotonic instant (nanos) tokens were last refilled, or `None` until the first admission
     /// anchors the clock.
     last_refill: Option<u64>,
 }
 
 impl TokenBucket {
-    /// Fixed-point scale for the token counts, so a fractional refill (fewer than one token per
-    /// nanosecond) accumulates precisely without floating point.
-    const SCALE: u64 = 1_000_000;
+    /// The counts are in billionths of a token. What a rate per second adds in a time in nanoseconds is the product of the two
+    /// then, so nothing is lost by rounding, however short or long the time is. In 64 bits, it would not fit.
+    const SCALE: u128 = 1_000_000_000;
 
     /// Builds a fire-and-forget token bucket with a message rate (msg/s) and a byte rate (bytes/s),
     /// refilling on `refill_ms` granularity (which sizes the burst ceiling: `rate * refill_ms /
@@ -573,18 +573,24 @@ impl TokenBucket {
         let refill_ms = if refill_ms == 0 { 100 } else { refill_ms };
         // The burst ceiling is one refill window's worth of tokens (at least one), so a steady
         // producer at the rate never blocks but a burst is capped to ~one window.
-        let msg_burst = (msg_rate_per_sec.saturating_mul(refill_ms) / 1000).max(1);
-        let byte_burst = (byte_rate_per_sec.saturating_mul(refill_ms) / 1000).max(1);
+        let window_nanos = refill_ms.saturating_mul(NANOS_PER_MS);
+        let msg_burst = Self::refilled(msg_rate_per_sec, window_nanos).max(Self::SCALE);
+        let byte_burst = Self::refilled(byte_rate_per_sec, window_nanos).max(Self::SCALE);
         TokenBucket {
             msg_rate_per_sec,
             byte_rate_per_sec,
             msg_burst,
             byte_burst,
             // Start full so a quiet broker's first burst is admitted up to the ceiling.
-            msg_tokens: msg_burst.saturating_mul(Self::SCALE),
-            byte_tokens: byte_burst.saturating_mul(Self::SCALE),
+            msg_tokens: msg_burst,
+            byte_tokens: byte_burst,
             last_refill: None,
         }
+    }
+
+    /// The tokens for this time, scaled by [`Self::SCALE`].
+    fn refilled(rate_per_sec: u64, nanos: u64) -> u128 {
+        u128::from(rate_per_sec) * u128::from(nanos)
     }
 
     /// Whether the bucket is enabled (at least one rate is non-zero). A disabled bucket always
@@ -608,24 +614,14 @@ impl TokenBucket {
             return;
         }
         self.last_refill = Some(now_nanos);
-        // tokens added = rate_per_sec * elapsed_nanos / 1e9, in SCALE units:
-        //   added_scaled = rate * elapsed * SCALE / 1e9
-        // Compute as (rate * SCALE / 1e9) is lossy, so scale elapsed first; saturate on overflow.
-        let add_scaled = |rate: u64| -> u64 {
-            let num = rate.saturating_mul(elapsed);
-            // num * SCALE / 1e9, reassociated to keep precision and avoid overflow on realistic rates.
-            num.saturating_mul(Self::SCALE) / 1_000_000_000
-        };
-        let msg_cap = self.msg_burst.saturating_mul(Self::SCALE);
-        let byte_cap = self.byte_burst.saturating_mul(Self::SCALE);
         self.msg_tokens = self
             .msg_tokens
-            .saturating_add(add_scaled(self.msg_rate_per_sec))
-            .min(msg_cap);
+            .saturating_add(Self::refilled(self.msg_rate_per_sec, elapsed))
+            .min(self.msg_burst);
         self.byte_tokens = self
             .byte_tokens
-            .saturating_add(add_scaled(self.byte_rate_per_sec))
-            .min(byte_cap);
+            .saturating_add(Self::refilled(self.byte_rate_per_sec, elapsed))
+            .min(self.byte_burst);
     }
 
     /// Tries to admit one fire-and-forget message of `payload_bytes` at monotonic time `now_nanos`.
@@ -639,7 +635,7 @@ impl TokenBucket {
         }
         self.refill(now_nanos);
         let need_msg = Self::SCALE; // one message token, scaled.
-        let need_bytes = payload_bytes.saturating_mul(Self::SCALE);
+        let need_bytes = u128::from(payload_bytes) * Self::SCALE;
         let msg_ok = self.msg_rate_per_sec == 0 || self.msg_tokens >= need_msg;
         let byte_ok = self.byte_rate_per_sec == 0 || self.byte_tokens >= need_bytes;
         if msg_ok && byte_ok {
@@ -1276,6 +1272,88 @@ mod tests {
         );
         // A small payload is admitted.
         assert!(b.try_admit(1024, 0), "a small payload fits the byte burst");
+    }
+
+    /// Whoever sends exactly as much as the rate allows gets everything through, and of twice as much, half of it. That is so for
+    /// each rate, and however often a message comes.
+    #[test]
+    fn a_token_bucket_lets_through_what_the_rate_allows() {
+        const SECOND: u64 = 1_000_000_000;
+        const COUNT: u64 = 10_000;
+        // Each rate in tokens per second, with some times between two messages in nanoseconds. Each makes whole tokens.
+        let cases: [(u64, &[u64]); 7] = [
+            (1, &[SECOND]),
+            (10, &[SECOND / 10, SECOND]),
+            (5_000, &[SECOND / 5_000, SECOND / 100]),
+            (
+                5_000_000,
+                &[SECOND / 1_000_000, SECOND / 1_000, SECOND / 20],
+            ),
+            (1_000_000_000, &[1, 1_000, SECOND / 1_000, SECOND / 20]),
+            (1_000_000_000_000, &[1, SECOND / 1_000, SECOND / 20]),
+            (u64::MAX, &[1, 1_000]),
+        ];
+        for (rate, pauses) in cases {
+            for &pause in pauses {
+                let context = format!("{rate} per second, every {pause} ns");
+                let tokens = u128::from(rate) * u128::from(pause) / u128::from(SECOND);
+                let tokens = u64::try_from(tokens).unwrap();
+                let admitted = |bucket: &mut TokenBucket, bytes, pause: u64| {
+                    let mut times = (0..COUNT).map(|n| n * pause);
+                    let first = bucket.byte_burst / TokenBucket::SCALE;
+                    // The bucket is full at the start. This message leaves nothing in it.
+                    assert!(bucket.try_admit(u64::try_from(first).unwrap(), 0));
+                    assert_eq!(times.next(), Some(0));
+                    times.filter(|now| bucket.try_admit(bytes, *now)).count() as u64
+                };
+                let start = || TokenBucket::new(0, rate, 1_000);
+                assert_eq!(
+                    admitted(&mut start(), tokens, pause),
+                    COUNT - 1,
+                    "{context}"
+                );
+                // Only a message that fits into the bucket can get through.
+                if u128::from(tokens) * 2 * TokenBucket::SCALE <= start().byte_burst {
+                    let half = admitted(&mut start(), tokens * 2, pause);
+                    assert_eq!(half, (COUNT - 1) / 2, "{context}");
+                }
+            }
+        }
+    }
+
+    /// A slow refill is not lost if messages come so often that there is much less than a token for each.
+    #[test]
+    fn a_token_bucket_fills_up_during_a_flood() {
+        const PAUSE: u64 = 700;
+        for rate in [1, 7, 900] {
+            let mut bucket = TokenBucket::new(rate, 0, 1_000);
+            for _ in 0..rate {
+                assert!(bucket.try_admit(0, 0));
+            }
+            // The flood begins shortly before there is a new token.
+            let mut next = 0;
+            for _ in 0..3 {
+                next += 1_000_000_000 / rate;
+                let times = (0..=1_001).map(|n| next - 1_000 * PAUSE + n * PAUSE);
+                let admitted = times.filter(|now| bucket.try_admit(0, *now)).count();
+                assert_eq!(admitted, 1, "{rate} per second");
+            }
+        }
+    }
+
+    /// However long nothing came, no more can come at once than what fits into the bucket.
+    #[test]
+    fn a_token_bucket_has_a_limit() {
+        const SECOND: u64 = 1_000_000_000;
+        for pause in [SECOND, 3_600 * SECOND, u64::MAX] {
+            let messages = TokenBucket::new(5_000, 0, 100);
+            let bytes = TokenBucket::new(0, 5_000_000, 100);
+            for (mut bucket, payload) in [(messages, 0), (bytes, 1_000)] {
+                assert!(bucket.try_admit(payload, 0));
+                let at_once = (0..1_000).filter(|_| bucket.try_admit(payload, pause));
+                assert_eq!(at_once.count(), 500);
+            }
+        }
     }
 
     // ---- retry budget ----

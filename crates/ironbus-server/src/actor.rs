@@ -3623,7 +3623,7 @@ fn process_produce<F, C>(
             .unwrap_or(u64::MAX);
     batch.throttle_admit(engine, throttle_record_bytes);
     // FIRE-AND-FORGET (QoS-0, #11, #402) admission, decided FIRST and only for a produce the client
-    // marked fire-and-forget (every Level-0 produce, #495). The per-connection token bucket (#336)
+    // marked fire-and-forget (every Level-0 produce, #495). The token bucket (#336)
     // caps this un-credited tier: an exhausted bucket DROPS the produce (without acking and without
     // appending), because the QoS-0 producer accepts loss by contract. The bucket governs ONLY this
     // tier, so it NEVER touches the at-least-once path; a non-fire-and-forget produce skips this

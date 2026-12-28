@@ -8654,8 +8654,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// The fire-and-forget (un-credited) admission decision (#69): tries to admit one fire-and-forget
-    /// message of `payload_bytes` at the current monotonic instant through the per-connection token
-    /// bucket. `true` admits; `false` SHEDS the message (the bucket is empty), incrementing
+    /// message of `payload_bytes` at the current monotonic instant through the token bucket for the
+    /// messages of all connections. `true` admits; `false` SHEDS the message (the bucket is empty), incrementing
     /// `ironbus_fire_and_forget_shed_total`. The bucket governs ONLY this path, so a depleted bucket
     /// sheds fire-and-forget messages and NOTHING ELSE (the credited path is untouched). When the
     /// bucket is disabled (the default), always admits. See [`ironbus_core::backpressure::TokenBucket`].

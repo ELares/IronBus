@@ -371,14 +371,17 @@ path. Left ungoverned, a fire-and-forget flood can evict or starve credited,
 acked traffic, which is the opposite of the priority order a durable broker owes its
 clients.
 
-The fire-and-forget tier is therefore governed by a **separate per-connection token
-bucket**, distinct from the durable-path credit:
+The fire-and-forget tier can therefore be governed by a **token bucket of its own**,
+distinct from the durable-path credit. There is one for all connections together, so
+nobody gets more by opening several. It is off by default (both rates are `0`):
 
-| parameter | default | meaning |
+| parameter | recommended | meaning |
 |-----------|---------|---------|
 | message rate | 5000 msg/s | tokens refilled at this message rate |
 | byte rate | 5 MiB/s | tokens refilled at this byte rate |
-| refill granularity | 100 ms | the bucket refills every 100 ms (so the burst ceiling is ~500 messages / ~512 KiB) |
+| refill granularity | 100 ms (the default) | how much can come at once: what the rates allow in this time (here 500 messages / 512 KiB) |
+
+A message whose payload is longer than the bytes that can come at once is always dropped.
 
 This tier is now WIRED LIVE (#11, #402): a producer marks a publish fire-and-forget
 with the additive `PUB_FLAG_FIRE_AND_FORGET` PUB flag (bit 6) and does NOT wait for a
