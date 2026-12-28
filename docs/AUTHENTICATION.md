@@ -12,12 +12,13 @@ constant-time compare) and username/password (Argon2id) verify on audited
 pure-Rust RustCrypto primitives. The credential rides an additive, backward-
 compatible section of the `Connect` body, so a no-auth (loopback-dev) broker is
 byte-for-byte unchanged. The mTLS mechanism's SAN-to-identity mapping is
-implemented and enforced; it becomes reachable once the TLS layer (the FLAGGED
-follow-up, [TRANSPORT.md](TRANSPORT.md) section 1) supplies a verified peer
-certificate — until then an mTLS-mechanism connect fails closed (no verified
-cert), never a default-scope grant. The fail-closed bind invariant (a non-loopback
-bind requires both TLS material and an auth identity, validated pre-listen) ships
-with this. The honest posture is recorded in
+implemented and enforced. It needs a build with the `tls` feature and
+`--tls-client-ca` ([TRANSPORT.md](TRANSPORT.md) section 1); without a verified
+certificate, an mTLS-mechanism connect fails closed, never a default-scope grant.
+With `--tls-client-ca` but no `--auth-config`, there are no identities, and every
+client with a certificate of that CA may do everything. The fail-closed bind
+invariant (a non-loopback bind requires an auth identity, and TLS or
+`--insecure-plaintext-wire`, validated pre-listen) ships with this. The honest posture is recorded in
 [THREAT_MODEL.md](THREAT_MODEL.md). This spec is tracked by #106/#631 and is the
 core auth contract every verb is gated by; it is the child of the security epic
 #18 and the sibling of the TLS spec (#107), the at-rest encryption spec (#108),
@@ -82,8 +83,8 @@ offsets.
 The handshake sequence this spec requires:
 
 1. The transport is established. On a non-loopback bind that means TLS 1.3 is
-   already negotiated (#107); the auth credential is never sent over a plaintext
-   non-loopback transport. The mTLS mechanism is part of that TLS handshake (see
+   already negotiated (#107), unless the operator has said with
+   `--insecure-plaintext-wire` that something else encrypts the connection. The mTLS mechanism is part of that TLS handshake (see
    [mTLS](#mtls-san-based-identity)); the other two mechanisms present their
    credential in the `Connect` body inside the established TLS session.
 2. The client sends `Connect` carrying its mechanism selector and credential
@@ -365,8 +366,7 @@ and the leaked credential is rejected the instant the second deploy lands.
 The credential and scope configuration is owned by the configuration system; this
 spec states the keys it must provide and their semantics. These are **implemented**
 (#631; minted and managed via the `ironbus passwd` tool and the `--auth-config`
-identity table), except the mTLS trust anchor, which is configurable but inert until
-the TLS transport (#766) lands.
+identity table). The mTLS trust anchor needs a build with the `tls` feature (#766).
 
 - An **identity table**: a set of named identities, each with an explicit scope set
   drawn from `{publish, subscribe, admin}` and a credential binding for one of the

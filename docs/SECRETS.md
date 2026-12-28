@@ -1,15 +1,11 @@
 # IronBus secret handling, redaction, security audit events, and crypto SBOM posture
 
-**Status: specified, not yet implemented; tracked by #109.** This document is the
-normative design for how IronBus sources its secrets, protects them in memory and
-on disk, keeps them out of every log and diagnostic, the structured security audit
-events that make an attack on an unattended box visible, and the crypto dependency
-posture that keeps the single binary auditable. None of it is wired into the binary
-today: there is no auth and no TLS in the broker yet (the honest current posture is
-in [THREAT_MODEL.md](THREAT_MODEL.md)), so there is no secret to source, redact, or
-audit in the running code. The three load-bearing mechanisms this spec defines, the
-**redacting newtype**, the **fail-closed secret-file permission check** at boot, and
-the **security audit-event emitter**, are specified here, not yet in the binary.
+**Status: built (#109, #635), except that a secret cannot come from an environment
+variable.** This document is the normative design for how IronBus sources its secrets,
+protects them in memory and on disk, keeps them out of every log and diagnostic, the
+structured security audit events that make an attack on an unattended box visible, and the
+crypto dependency posture that keeps the single binary auditable. The table
+["Implementation status"](#implementation-status-honest) has the details.
 
 This spec is the child of the security epic #18 and the sibling of the auth spec
 (#106, [AUTHENTICATION.md](AUTHENTICATION.md)), the TLS spec (#107,
@@ -27,8 +23,7 @@ crypto surface must fit, see [RELEASING.md](../RELEASING.md)).
 
 This document is the authority for the secret-handling contract. The README "Secure
 by default" bullet ("IronBus refuses to start if a secret-bearing file is group or
-world readable") and the THREAT_MODEL "specified controls not yet implemented" row
-for #109 are summaries that point here; where they differ, this document is canonical.
+world readable") and the row for #109 in THREAT_MODEL.md are summaries that point here; where they differ, this document is canonical.
 
 ---
 
@@ -114,10 +109,9 @@ In practice `serve` is Unix-only in v1 (see [CLI.md](CLI.md)), so the POSIX path
 the only one that runs the broker; the Windows skip-with-notice keeps the contract
 total across platforms.
 
-This boot check is **specified, not yet in the binary.** The closest shipped behavior
-is the `serve` data-dir lifecycle, which creates the data dir with mode `0o700` and
-probe-writes it (see CLI.md, "data_dir lifecycle"); the StrictModes check over secret
-files is the new, unimplemented part.
+The check is `strict_mode_check_secret_file` in `crates/ironbus-cli/src/main.rs`. It covers the TLS
+key, the file with the identities, password and token files, and the cluster secret. The key for
+encryption at rest is checked by the function that reads it, for its mode only.
 
 ---
 
@@ -360,9 +354,9 @@ and the SBOM/deny gating), not the version numbers, which the lockfile owns.
 ## Implementation status (honest)
 
 The auth identity table (#106/#631), the redacting newtype, the fail-closed `StrictModes`
-secret-file check, and the structured security audit-event stream (#635/V2-M7) are now
-**in the binary**; TLS transport (#107), at-rest encryption (#108), and ENV-reference secret
-sourcing remain specified-only. Do not assume the latter.
+secret-file check, and the structured security audit-event stream (#635/V2-M7) are
+**in the binary**. TLS (#766) and at-rest encryption (#780) need a build with the feature `tls` or
+`encryption`. ENV-reference secret sourcing is specified only.
 
 | Item | Status | Owner |
 | --- | --- | --- |
@@ -382,8 +376,7 @@ sourcing remain specified-only. Do not assume the latter.
 
 ## Cross-references
 
-- [THREAT_MODEL.md](THREAT_MODEL.md): the current no-auth / no-TLS / no-at-rest posture
-  and the "specified controls not yet implemented" row for #109 that points here; the
+- [THREAT_MODEL.md](THREAT_MODEL.md): the current security posture; the
   T9 supply-chain residual risk this spec's crypto-SBOM posture narrows.
 - [AUTHENTICATION.md](AUTHENTICATION.md): the #106 identity table whose token and
   password hashes this spec wraps and sources, and the "subject to the #109 fail-closed

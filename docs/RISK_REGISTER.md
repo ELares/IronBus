@@ -19,8 +19,7 @@ open section is deliberately blunt about what is not there yet.
 Cross-references (this document does not duplicate them):
 
 - [THREAT_MODEL.md](THREAT_MODEL.md): the enumerated edge threat model, the DoS
-  and resource-exhaustion mitigations, and the honest no-auth / no-TLS /
-  no-at-rest-encryption posture (#105).
+  and resource-exhaustion mitigations, and the security posture (#105).
 - [INVARIANTS.md](INVARIANTS.md): the shared invariants I1 to I8, the resilience
   invariant checkers, and the glossary (#131).
 - [WAL.md](WAL.md): the active-segment-is-the-WAL model under load, the file
@@ -73,10 +72,7 @@ the defending mechanism and a test cited to the source.
   drift. Tested at every layer (engine passthrough, session credit-cap /
   restore-on-ack/nack/term / isolation / redelivery accounting, end-to-end over a
   real server, CLI flag validation).
-- **Residual risk:** the credit is server-side only; the wire-advertised /
-  negotiated credit in the Connect/Info handshake is not built (see RR-21, #292),
-  so a client cannot learn the broker's ceiling and must discover it by being
-  capped. Per-member in-flight depth is not yet on `/metrics`.
+- **Residual risk:** per-member in-flight depth is not yet on `/metrics`.
 
 ### RR-02 Unbounded named-group memory
 
@@ -96,10 +92,8 @@ the defending mechanism and a test cited to the source.
   dropping it so re-subscribe resumes and redelivers nothing acked (#277).
   `serve --group-expiry-ms` (`0` = off) removes every group that nobody has used for so
   long, also from the disk.
-- **Residual risk:** #240 itself is still OPEN as a META task (the cap shipped;
-  the broader lifecycle bookkeeping it tracks is iterative). Eviction is off by
-  default (`0`), so the steady-state defense against group accumulation is the cap,
-  not the reaper, unless an operator opts in.
+- **Residual risk:** eviction and expiry are off by default (`0`), so the steady-state
+  defense against group accumulation is the cap, unless an operator opts in.
 
 ### RR-03 Disk exhaustion
 
@@ -154,8 +148,7 @@ the defending mechanism and a test cited to the source.
 - **Residual risk:** the DLQ sink never reaps, so a high poison rate grows it
   unboundedly (feeds RR-03). The DLQ idempotency check in the engine keys on
   `(group, source_offset)` rather than the full `(group, offset, attempt)` tuple
-  (noted in INVARIANTS.md). The broadcast-consumer cumulative-ack path is deferred
-  (#288).
+  (noted in INVARIANTS.md).
 
 ### RR-05 Silent corruption loss
 
@@ -180,8 +173,7 @@ the defending mechanism and a test cited to the source.
   is logged, counted in `ironbus_damage_skips_total`, and announced to every
   consumer that is moved past it (#1074).
 - **Residual risk:** the bounded-loss cap is "1% of durable bytes per recovery"
-  (R6 in the design hunt): on a large log that 1% is large, and a corrupt segment
-  *header* can cost a whole segment as one event. The heavier block-layer fault
+  (R6 in the design hunt): on a large log that 1% is large. The heavier block-layer fault
   injection (dm-flakey / dm-dust) and the ALICE crash-prefix conformance run are
   hardware-dependent and deferred (#123 follow-up). The offline reader
   (`OfflineReader`) deliberately does NOT fail closed (it is a read-only inspector,
@@ -220,7 +212,8 @@ the defending mechanism and a test cited to the source.
   production checkpoint interval, sends SIGTERM, asserts exit 0, restarts, and
   asserts no redelivery.
 - **Residual risk:** un-acked in-flight messages still redeliver after a graceful
-  stop (correct at-least-once); the optional in-flight drain is not implemented.
+  stop (correct at-least-once). A stop that takes longer than `--drain-timeout-ms` (30
+  seconds by default) is cut off.
 
 ### RR-08 Connection floods, slowloris, and oversized frames
 
@@ -236,9 +229,9 @@ the defending mechanism and a test cited to the source.
   KiB) caps the declared frame length so an oversized declaration is the typed
   `FrameTooLarge`, never an allocation (`frame.rs`). These are the implemented DoS
   controls catalogued in [THREAT_MODEL.md](THREAT_MODEL.md) (#105).
-- **Residual risk:** these are reachability defenses, not authentication: any peer
-  that can reach the port has full produce/consume access (see RR-19). The
-  connection cap is global, not per-source, so one source can exhaust the budget.
+- **Residual risk:** these are reachability defenses, not authentication (see RR-16).
+  The limits for each source (#633) only count on an address that other hosts can
+  reach, so a program on the host can take all connections.
 
 ### RR-09 Silent resilience events
 
@@ -254,10 +247,8 @@ the defending mechanism and a test cited to the source.
   per-counter catalog (including the deliberately-uncounted dispositions and their
   rationale). The recovery loss report is a versioned, externally-frozen schema
   (`ironbus.loss-report.v1`, golden-tested) (#120).
-- **Residual risk:** the counters are in-memory and reset to zero on restart (they
-  are not durable; see RR-22, #98), so a crash erases the running tallies; only the
-  durable evidence (the DLQ, the truncated-bytes accessor, the on-disk log) is
-  authoritative across a restart.
+- **Residual risk:** after a crash, the counters can lack what happened since they were
+  last saved (RR-22).
 
 ---
 
@@ -353,7 +344,7 @@ CHANGELOG, the issue, or the merged PR (none invented).
   test. The audit found every OTHER resilience event was already counted; this was
   the one gap. Fixed in #96. Verified against the CHANGELOG #96 entry and the
   source.
-- **Residual risk:** the counters are in-memory and reset on restart (RR-22).
+- **Residual risk:** after a crash, the counters can lack the last events (RR-22).
 
 ### RR-15 Windows dead-code build break from a unix-only serve field
 
@@ -378,34 +369,33 @@ Honest accounting of what is not defended yet. Each names its tracking issue.
 ### RR-16 No authentication
 
 - **Category:** security.
-- **Failure mode:** the `Connect` / `Info` handshake carries no credential, so any
-  peer that can reach the port has full produce and consume access. Reachability is
-  authorization.
-- **Status:** OPEN, tracking #106. The connection-scoped authentication and
-  three-scope authorization model is specified but not built. See
-  [THREAT_MODEL.md](THREAT_MODEL.md) (no-auth posture) and CONTRACTS.md (the
-  handshake fields are specified-but-absent).
-- **Residual risk:** IronBus must be deployed only on a trusted network /
-  localhost; the connection cap and slowloris timeout (RR-08) bound DoS but not
-  access.
+- **Failure mode:** any peer that can reach the port has full produce and consume access.
+  Reachability is authorization.
+- **Status:** FIXED (#631, #629). Clients log in with a token, a password or a certificate, and
+  each request is checked against three scopes ([AUTHENTICATION.md](AUTHENTICATION.md)). An
+  address that other hosts can reach is refused without a login.
+- **Residual risk:** by default there is no login on a loopback address, so every program on the
+  host has full access.
 
 ### RR-17 No TLS
 
 - **Category:** security.
-- **Failure mode:** the wire is plaintext (no TLS crate in any `Cargo.toml`), so a
-  network observer reads and can tamper with every record in flight.
-- **Status:** OPEN, tracking #107. TLS 1.3 transport, the localhost-default bind
-  invariant, and the pre-auth DoS defenses are specified but not built.
-- **Residual risk:** confidentiality and integrity in transit depend entirely on
-  the network being trusted.
+- **Failure mode:** the wire is plaintext, so a network observer reads and can tamper with every
+  record in flight, and reads the credentials of clients.
+- **Status:** OPEN for the released binaries and between brokers (#766). A build with the
+  `tls` feature has TLS 1.3 and client certificates ([TRANSPORT.md](TRANSPORT.md)). Without it,
+  an address that other hosts can reach takes the explicit `--insecure-plaintext-wire`.
+- **Residual risk:** confidentiality and integrity in transit depend entirely on the network
+  being trusted, or on a proxy or a VPN.
 
 ### RR-18 No at-rest encryption
 
 - **Category:** security.
 - **Failure mode:** the log and the DLQ are plaintext on disk, so device theft or
   filesystem access exposes every stored record.
-- **Status:** OPEN, tracking #108. Optional at-rest AEAD encryption and its
-  interaction with the checksums and recovery is specified but not built.
+- **Status:** OPEN for the released binaries, and for a part of the data (#1173). A build with the `encryption` feature
+  encrypts the messages of the default stream and of named ones, and refuses what it cannot
+  encrypt yet ([AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md)).
 - **Residual risk:** at-rest confidentiality depends on device-level controls
   (disk encryption, physical security).
 
@@ -459,33 +449,24 @@ Honest accounting of what is not defended yet. Each names its tracking issue.
 ### RR-21 No wire-advertised credit or version / capability negotiation
 
 - **Category:** operational, performance.
-- **Failure mode:** the per-consumer credit and byte budget are server-side only
-  and are not carried in the (empty) Connect/Info handshake, so a client cannot
-  learn the broker's ceiling and discovers it only by being capped. There is also
-  no `wire_protocol_version` and no capability negotiation: the handshake is empty.
-- **Status:** OPEN, tracking #292 (wire-advertised / negotiated per-consumer
-  credit) and #132 (the on-disk and wire compatibility / versioning policy, the
-  META; the version registry and negotiation are specified-but-absent). See
-  [COMPATIBILITY.md](COMPATIBILITY.md).
-- **Residual risk:** clients and brokers cannot negotiate; a future wire change
-  has no handshake to negotiate over, so compatibility rests on the frozen-tag
-  append-only discipline (which IS enforced) rather than negotiation.
+- **Failure mode:** a client cannot learn the broker's limits, and discovers them only by being
+  capped. A client and a broker of different versions cannot find out what the other one knows.
+- **Status:** MOSTLY FIXED (#292). `Connect` and `Info` carry the credit, the byte budget, and flags
+  for abilities such as streams, streaming and batches. OPEN, tracking #762: there is no
+  `wire_protocol_version`. See [COMPATIBILITY.md](COMPATIBILITY.md).
+- **Residual risk:** a change of the wire that no flag covers has to rest on the frozen-tag
+  append-only discipline (which IS enforced) rather than on negotiation.
 
 ### RR-22 Resilience counters are not durable
 
 - **Category:** observability.
-- **Failure mode:** the `ironbus_*_total` resilience counters are in-memory and
-  reset to zero on every restart, so a crash erases the running tallies of sheds,
-  drops, skips, dead-letters, truncations, force-reaps, and recovery loss. An
-  operator scraping `/metrics` sees post-restart counts, not lifetime totals; the
-  monotonicity a counter implies is broken across a restart.
-- **Status:** OPEN, tracking #98 (resilience-counter durability: checkpoint plus
-  replay reconciliation with a monotonicity contract). Verified OPEN at the time of
-  writing; not yet merged.
-- **Residual risk:** lifetime resilience accounting must come from the durable
-  evidence (the DLQ depth, `recovered_truncated_bytes`, the on-disk log), not the
-  counters, until #98 lands. Prometheus `rate()` over a restart sees a counter
-  reset and treats it correctly, but absolute lifetime totals are lost.
+- **Failure mode:** the `ironbus_*_total` resilience counters reset to zero on every restart, so a
+  crash erases the running tallies of sheds, drops, skips, dead-letters, truncations, force-reaps,
+  and recovery loss.
+- **Status:** FIXED (#98, #307). The counters are saved in `counters.ckpt` with the positions of the
+  groups and at a stop, and a start goes on from there. Losses that a start finds are saved at once.
+- **Residual risk:** after a crash, a counter can lack what happened since it was last saved, so
+  it is a lower bound.
 
 ### RR-23 Loom mostly checks replicas
 
@@ -541,7 +522,7 @@ Honest accounting of what is not defended yet. Each names its tracking issue.
 
 Mitigated (Section 1): 9 risks. Fixed defects (Section 2): 7 real merged fixes
 (RR-24 the latest, the dedup producer-map bound found in adversarial review).
-Open / unmitigated (Section 3): 8 risks.
+Section 3 had 8 open risks. RR-16, RR-19, RR-20 and RR-22 are fixed by now.
 
 By category (mitigated vs open, defects counted under their category):
 
@@ -551,8 +532,8 @@ By category (mitigated vs open, defects counted under their category):
 | concurrency | | RR-11, RR-19 | RR-23 |
 | resource-exhaustion/DoS | RR-01, RR-02, RR-03, RR-08 | RR-24 | |
 | recovery | RR-05, RR-06 | RR-10 | |
-| observability | RR-09 | RR-12, RR-14 | RR-20, RR-22 |
-| security | RR-08 | | RR-16, RR-17, RR-18 |
+| observability | RR-09 | RR-12, RR-14, RR-20, RR-22 | |
+| security | RR-08 | RR-16 | RR-17, RR-18 |
 | operational | RR-04, RR-07 | RR-13, RR-15 | RR-21 |
 | performance | | RR-11, RR-19 | RR-21 |
 
@@ -565,9 +546,8 @@ Every "mitigated" cites a mechanism and a test verified against the source at th
 time of writing. Every "fixed defect" was checked against the CHANGELOG, the
 closed issue, or the merged PR (RR-10 #240 / CHANGELOG; RR-11 PR #283 review
 thread; RR-12 PR #279 commits; RR-13 PR #289 body; RR-14 #96 / CHANGELOG; RR-15
-PR #301 / CHANGELOG; RR-19 #177 / CHANGELOG). Every "open" names a tracking issue
-confirmed open against the issue tracker (#106, #107, #108, #98, #122, #132, #284,
-#292). The design-time hunt that preceded coding is the META issue #138; of the
-open architectural items it raised, the single-writer head-of-line block is now
-fixed (RR-19, #177), and the joint disk budget and the bounded-loss cap on a large
-log remain open (RR-03 and RR-05).
+PR #301 / CHANGELOG; RR-19 #177 / CHANGELOG). Every "open" names the issue about it;
+#122 and #766 are closed, because most of them is done. The design-time hunt that
+preceded coding is the META issue #138; of the open architectural items it raised, the
+single-writer head-of-line block is now fixed (RR-19, #177), and the joint disk budget
+and the bounded-loss cap on a large log remain open (RR-03 and RR-05).

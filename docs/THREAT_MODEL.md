@@ -6,23 +6,21 @@ actual source (`crates/ironbus-server`, `crates/ironbus-proto`,
 `crates/ironbus-storage`) and the README. Both the code and the README are
 canonical; where they disagree, this document follows the code and says so.
 
-The single most important fact comes first, so no reader takes a false sense of
-security away from the rest of the document:
+The most important facts come first:
 
-> **IronBus today has no authentication, no TLS, and no at-rest encryption
-> wired into the binary.** Any client that can open a TCP connection to the
-> broker port can produce, consume, and acknowledge messages, and all wire
-> traffic is plaintext. IronBus is a trusted-network / localhost broker today.
-> Do not expose it to a hostile network until connection-scoped auth (#106) and
-> TLS (#107) land.
+> **By default, a broker has no login and no encryption, and only listens on `127.0.0.1`.** Every
+> program on the host that can open a TCP connection to the broker port can publish, read and confirm
+> messages.
+>
+> **A broker that other hosts can reach always needs a login**, and it needs either TLS or the flag
+> `--insecure-plaintext-wire`. It refuses to start without them.
+>
+> **The released binaries have neither TLS nor encryption at rest.** Both need a build with the
+> feature of that name (`tls`, `encryption`). Without TLS, everybody on the way can read and change all
+> messages, and can read the passwords and tokens that clients send.
 
-The controls the README describes under "Secure by default" (TLS 1.3 mandatory
-on a non-loopback bind, three authorization scopes, bearer-token / password /
-mTLS auth, optional AEAD at-rest encryption, fail-closed secret-file
-permissions) are the **specified** design of the security epic (#18). They are
-not yet implemented. This document separates what is implemented and verified in
-the code from what is specified-but-unimplemented, and never claims a control
-exists if it does not.
+The controls come from the security epic (#18). This document separates those that are built, which it
+checks against the code, from those that are not, and never claims a control exists if it does not.
 
 For the vulnerability-disclosure process, see [SECURITY.md](../SECURITY.md);
 this document does not duplicate it.
@@ -57,8 +55,13 @@ more-trusted domain and must be validated.
 
 - **The TCP wire (`--addr`, default `127.0.0.1:7777`).** Where a client's bytes
   enter the broker. The accept loop, the frame decoder, and the per-connection
-  `Session` all sit on this boundary. There is no cryptographic boundary here
-  today: the bytes are plaintext and the sender is unauthenticated.
+  `Session` all sit on this boundary. Whether clients have to log in, and whether the
+  connection is encrypted, depends on the settings (see "The bind address" below).
+- **The ports between brokers.** The members of a cluster talk to each other on the
+  addresses of `--cluster-peer`, and links between clusters (`--federate`,
+  `--leaf-hub-serve`) come in on a port of their own. A cluster's ports are only
+  authenticated with a shared secret (`--cluster-secret-file`), those for links not at
+  all, and neither is encrypted.
 - **The data directory on disk.** Where recovery reads bytes the broker itself
   may not have written in this run (a prior process, a power cut that left a torn
   tail, or an attacker with filesystem access). Recovery treats these bytes as
@@ -67,17 +70,23 @@ more-trusted domain and must be validated.
   listener exposing `GET /healthz`, `GET /readyz`, and `GET /metrics`. The
   metrics surface broker gauges (offsets, lag, in-flight, fsync latency,
   recovery loss). It carries no message payloads, but it is an
-  information-disclosure and DoS surface like any unauthenticated endpoint.
+  information-disclosure and DoS surface like any unauthenticated endpoint. There is
+  none unless this flag is given.
 
-A note on the loopback assumption: the broker default address is
-`127.0.0.1:7777` and the health module is documented as a "loopback HTTP port".
-**The bind address is not constrained to loopback in code.** Both
-`cmd_serve` and the health listener call `TcpListener::bind(addr)` directly on
-whatever host:port the operator passes
-(`crates/ironbus-cli/src/main.rs`, `cmd_serve`), so an operator can bind
-`0.0.0.0` today and there is no TLS-or-auth gate that refuses it. The "localhost
-default bind invariant" that the README implies is the *default*, not an
-enforced invariant; enforcing it is specified in #107.
+**The bind address.** Before `serve` opens a port, it looks at the resolved address
+(`wire_bind_decision`, `crates/ironbus-cli/src/main.rs`; [TRANSPORT.md](TRANSPORT.md),
+section 2). On a loopback address, whoever is on the host is trusted. An address that
+other hosts can reach, `0.0.0.0` for example, is refused unless
+
+- clients need a login: `--auth-config`, or a certificate with `--tls-client-ca`. There is
+  no way around that.
+- the connection is encrypted (`--tls-cert` and `--tls-key`), or the operator has said with
+  `--insecure-plaintext-wire` that it is not, for example because a proxy or a VPN does it.
+  Then every start warns about it.
+
+The other ports have a flag each for an address that other hosts can reach:
+`--health-allow-public` for `--health-addr`, and `--insecure-plaintext-peers` for those
+between brokers.
 
 ---
 
@@ -89,15 +98,15 @@ the tracking issue and is honest that the control is specified but absent.
 
 | # | Threat | Current detection / mitigation (cited) | Residual risk today |
 | --- | --- | --- | --- |
-| T1 | **Physical device theft** (disk read offline) | At-rest AEAD encryption phase 1 (#780) ships behind the opt-in `encryption` feature (AES-256-GCM / ChaCha20-Poly1305), OFF by default; a default deployment's log and DLQ are still plaintext on disk. | With a key configured, record bodies are ciphertext on disk; the live-broker read-path wiring is follow-on. A key co-located with the stolen disk defeats it (accepted residual risk, see below). |
-| T2 | **Untrusted-LAN passive eavesdrop** | None. The wire is plaintext; there is no TLS in the binary (no TLS crate in any `Cargo.toml`). | Full payload and metadata disclosure to anyone on-path. Not mitigated today; tracked in #107. |
-| T3 | **Untrusted-LAN active MITM** (forge / tamper / replay) | None. No transport integrity, no peer authentication. Any in-path party can inject or rewrite frames. | Full message forgery and tampering. Not mitigated today; tracked in #107 (TLS 1.3) and #106 (auth). |
-| T4 | **Unauthenticated client produces / consumes / forges** | **Mitigated when auth is configured (#631); opt-in.** On an auth-required broker the `Connect` handshake carries the credential (`parse_connect_auth`), the identity is verified and its scope set pinned to the connection, and every later verb is authorized against that pinned set (a mismatch returns the uniform `AuthError::Violation`, no oracle). On a broker with NO configured auth table (the dev default), `Connect` is unauthenticated and any client that reaches the port has full access. Connection-scoped lease ownership (#175) additionally fences cross-connection acks. | Residual risk: deploying WITHOUT configuring auth, or before TLS (#766) encrypts the credential on a non-loopback bind. Configure an auth table and keep the broker on loopback / a trusted tunnel until TLS lands. |
-| T5 | **Stolen bearer token** | **Partially mitigated (#631).** Bearer tokens exist and are scoped, so a leaked token grants only its configured scopes; rotation is additive (add-then-remove, no clock), so a compromised credential is revoked by removing it from the identity's set. | Until TLS (#766) encrypts the wire, a token on a non-loopback plaintext bind can be sniffed in transit; keep the wire on loopback / a trusted tunnel. Time-bounded / auto-expiring credentials remain out of v1 scope. |
+| T1 | **Physical device theft** (disk read offline) | A build with the `encryption` feature encrypts the contents of messages in the default stream and in named ones (`--encryption-key-file`, AES-256-GCM or ChaCha20-Poly1305, #780). What it cannot encrypt yet, for example partitions and dead letters, is not available with a key. Off by default, and not in the released binaries. | Without a key, everything on the disk is plaintext. With one, sizes, times and the names of streams and groups can still be read, and a key on the stolen disk defeats it (accepted residual risk, see below). |
+| T2 | **Untrusted-LAN passive eavesdrop** | TLS 1.3 in a build with the `tls` feature (`--tls-cert`, `--tls-key`; `crates/ironbus-server/src/tls.rs`). The released binaries have none: on an address that other hosts can reach, they need the flag `--insecure-plaintext-wire`, and warn about it at every start. | Without TLS, everybody on the way can read all messages, and the passwords and tokens of clients. The ports between brokers have no encryption in any build (#766). |
+| T3 | **Untrusted-LAN active MITM** (forge / tamper / replay) | TLS 1.3, as for T2. The client libraries always check the broker's certificate, and with `--tls-client-ca` the broker checks theirs. The members of a cluster can sign what they send each other (`--cluster-secret-file`). | Without TLS, everybody on the way can change messages, and send some of their own over a connection that is logged in. Links between clusters are not authenticated at all. |
+| T4 | **Unauthenticated client produces / consumes / forges** | **Mitigated for other hosts.** An address that they can reach needs a login (`wire_bind_decision`). With `--auth-config`, `Connect` carries the credential (`parse_connect_auth`), the scopes of the identity are pinned to the connection, and every later request is checked against them; a refusal does not say why (`AuthError::Violation`, #631). With `--tls-client-ca` alone, every certificate of that CA allows everything. A consumer can only confirm messages that its own connection holds (#175). | Without a login, which only loopback addresses allow, every program on the host has full access. |
+| T5 | **Stolen bearer token** | **Partially mitigated (#631).** A token only allows what its scopes say. Identities can have several tokens, so a new one can be added before the old one is removed. The broker reads the file when it starts. | Without TLS, a token can be read on its way. Credentials that expire by themselves are out of v1 scope. |
 | T6 | **Credential brute force by reconnect** | **Mitigated (#633).** A reconnect-and-retry guessing loop is bounded by the per-source failed-auth lockout: after `--auth-failure-lockout` failures from an IP within a window, that IP's new connections are refused for a cooldown (`crates/ironbus-server/src/preauth.rs`, recorded as `ironbus_connections_rejected_total{reason="locked_out"}`). The per-IP connect rate limit further caps how fast one source can even attempt. Both are clock-injected (monotonic, NTP-step-immune) and active on a non-loopback bind. | The lockout is per-source-IP, so a wide spoofed-source flood can still churn the bounded per-IP table; the global half-open cap bounds total concurrent unauthenticated work regardless. Time-bounded / auto-expiring credentials remain out of v1 scope. |
-| T7 | **Pre-authentication handshake / connection flood (DoS)** | **Mitigated.** A hard connection cap bounds concurrent connections: the accept loop refuses a new connection once there are `max_connections` by dropping the stream, and the slot is released even on a panic unwind via a drop guard (`crates/ironbus-server/src/server.rs`, `serve` / `ConnectionSlot`); default 256 (`DEFAULT_MAX_CONNECTIONS`). A slowloris client is bounded by a 30-second read/write timeout (`CONNECTION_TIMEOUT`): it closes a connection that makes no progress before the login, in the middle of a request, or while an answer is written. A client that is connected can be silent for longer, but one that does nothing makes room once another connection was refused. The frame decoder validates the length prefix against `MAX_FRAME_LEN` (16 MiB + 64 KiB) *before any allocation*, so a hostile length cannot force a large reservation (`decode_frame_with_cap` in `crates/ironbus-proto/src/frame.rs`). The health endpoint bounds its request line at 8 KiB and its per-connection time at a 5-second timeout (`crates/ironbus-server/src/health.rs`). **PER-SOURCE limits now exist too (#633):** a per-IP connect rate limit (token bucket, bounded map with least-recently-seen eviction so limiter memory is O(cap)), a global half-open (accepted-not-yet-authed) cap, and the failed-auth lockout. All of them are O(1)-bounded and checked at accept BEFORE a handler spawns or a handshake byte is read, surfaced on `ironbus_connections_rejected_total{reason}` (`crates/ironbus-server/src/preauth.rs`). | The per-IP limiter table is bounded, so a sufficiently wide spoofed-source-IP flood can churn it (an evicted attacker's bucket resets); the global half-open cap still bounds total concurrent unauthenticated work. Native TLS 1.3 on the wire (#107) is still not wired, so a non-loopback bind is the explicit plaintext opt-in (TLS terminated upstream). With auth configured, a flood of *authenticated* valid produces is governed by the backpressure / token-bucket sheds, not this layer. |
-| T8 | **Malicious admin-scope misuse** | **Mitigated when auth is configured (#631).** The three independent scopes (publish / subscribe / admin, no implication) are implemented and pinned at `Connect`; an `admin` verb requires the `admin` scope and is never granted by `publish` / `subscribe`. On a no-auth broker every reachable client has full access (see T4). | With auth configured, the blast radius is bounded to the granted scopes; mutating admin verbs are still being built (#299). |
-| T9 | **Supply-chain crate compromise** | Release binaries carry a keyless Sigstore build-provenance attestation and a SHA256 checksum (see SECURITY.md); CI pins every GitHub Actions `uses:` to a full commit SHA; `cargo-deny` (`deny.toml`) gates licenses and advisories. The server crate has no third-party runtime dependencies beyond the workspace crates. | A compromised upstream crate or a malicious transitive dependency. Mitigated by a minimal dependency surface, license/advisory gating, and verifiable provenance, but not eliminated. Accepted residual risk. |
+| T7 | **Pre-authentication handshake / connection flood (DoS)** | **Mitigated.** A hard connection cap bounds concurrent connections: the accept loop refuses a new connection once there are `max_connections` by dropping the stream, and the slot is released even on a panic unwind via a drop guard (`crates/ironbus-server/src/server.rs`, `serve` / `ConnectionSlot`); default 256 (`DEFAULT_MAX_CONNECTIONS`). A slowloris client is bounded by a 30-second read/write timeout (`CONNECTION_TIMEOUT`): it closes a connection that makes no progress before the login, in the middle of a request, or while an answer is written. A client that is connected can be silent for longer, but one that does nothing makes room once another connection was refused. The frame decoder validates the length prefix against `MAX_FRAME_LEN` (16 MiB + 64 KiB) *before any allocation*, so a hostile length cannot force a large reservation (`decode_frame_with_cap` in `crates/ironbus-proto/src/frame.rs`). The health endpoint bounds its request line at 8 KiB and its per-connection time at a 5-second timeout (`crates/ironbus-server/src/health.rs`). **PER-SOURCE limits now exist too (#633):** a per-IP connect rate limit (token bucket, bounded map with least-recently-seen eviction so limiter memory is O(cap)), a global half-open (accepted-not-yet-authed) cap, and the failed-auth lockout. All of them are O(1)-bounded and checked at accept BEFORE a handler spawns or a handshake byte is read, surfaced on `ironbus_connections_rejected_total{reason}` (`crates/ironbus-server/src/preauth.rs`). | The per-IP limiter table is bounded, so a sufficiently wide spoofed-source-IP flood can churn it (an evicted attacker's bucket resets); the global half-open cap still bounds total concurrent unauthenticated work. With auth configured, a flood of *authenticated* valid produces is governed by the backpressure / token-bucket sheds, not this layer. |
+| T8 | **Malicious admin-scope misuse** | **Mitigated when auth is configured (#631).** The three independent scopes (publish / subscribe / admin, no implication) are implemented and pinned at `Connect`; an `admin` verb requires the `admin` scope and is never granted by `publish` / `subscribe`. On a no-auth broker every reachable client has full access (see T4). | Whoever has the scope `admin` can declare streams, bind subjects and pause groups of their tenant. Messages, streams and groups can only be deleted in the data directory, while the broker is stopped. |
+| T9 | **Supply-chain crate compromise** | Release binaries carry a keyless Sigstore build-provenance attestation and a SHA256 checksum (see SECURITY.md); CI pins every GitHub Actions `uses:` to a full commit SHA; `cargo-deny` (`deny.toml`) gates licenses and advisories. The default build is pure Rust (`scripts/ci/cffi-ban.sh`). | A compromised upstream crate or a malicious transitive dependency. Mitigated by a minimal dependency surface, license/advisory gating, and verifiable provenance, but not eliminated. Accepted residual risk. |
 
 ### Wire-level threats, enumerated per the task
 
@@ -106,14 +115,14 @@ mitigation (or its honest absence), since these are the ones a reader most needs
 when deciding where to deploy the broker.
 
 - **An unauthenticated client on the network (produce / consume / forge).**
-  *Not mitigated today.* See T4. The handshake authenticates nothing; reachability
-  is access. Tracked in #106.
+  *Mitigated.* A broker that other hosts can reach needs a login, or it does not start.
+  See T4.
 - **Resource exhaustion via unbounded group names.**
   *Mitigated.* A new named work-group is created only if its name validates and the
   per-engine group cap allows it: `validate_group_name` requires 1 to 120
-  graphic-ASCII bytes (no spaces, control bytes, or non-ASCII), and `poll_in`
-  rejects a new group past `max_groups` (default 1024, `0` = unlimited) with the
-  typed `EngineError::TooManyGroups` *before allocating anything*
+  graphic-ASCII bytes (no spaces, control bytes, or non-ASCII), and a new group past
+  `max_groups` (default 1024, `0` = unlimited) is refused with the typed
+  `EngineError::TooManyGroups` *before allocating anything*
   (`crates/ironbus-server/src/engine.rs`). This bounds the per-name and total
   consumer-state memory an attacker can force by naming arbitrary groups over the
   wire (#240).
@@ -147,8 +156,8 @@ when deciding where to deploy the broker.
   with the non-fatal `StorageError::AtCapacity` (drop-new), surfaced to the
   producer as a stable `at capacity` reply, the connection staying open
   (`handle_pub` in `session.rs`, #10). The consumer-safe retention reaper deletes
-  whole old fully-consumed sealed segments under size / age / count bounds, never
-  below the slowest consumer's committed offset and never the active segment
+  whole old segments under size / age / count bounds, never one with messages that a
+  consumer group has not confirmed yet
   (`crates/ironbus-server/src/engine.rs`, `Log::reap`, #13 / #80). The opt-in
   drop-oldest policy force-reaps the oldest segments, at the byte cap or on a full disk, to
   bound disk under sustained overload (#82). These bound disk growth; they do not authenticate the producer
@@ -178,26 +187,23 @@ when deciding where to deploy the broker.
   health endpoint uses a 5-second timeout
   and an 8 KiB request-line bound (`health.rs`).
 - **Eavesdropping / tampering on the wire.**
-  *Not mitigated today.* Plaintext, no transport integrity. See T2 and T3.
-  Tracked in #107.
+  *Mitigated only with TLS*, which the released binaries do not have. See T2 and T3.
 
 ---
 
 ## Secure-defaults catalog
 
 Each default below is something IronBus does today, mapped to the threat row it
-addresses. Defaults that the README lists but the code does not yet enforce are
-shown in the *specified* table further down, not here, so this catalog only
-contains controls that actually run.
+addresses. This catalog only contains controls that actually run.
 
 | Default (implemented) | Where | Mitigates |
 | --- | --- | --- |
-| Bind defaults to `127.0.0.1:7777` (loopback) | `DEFAULT_ADDR`, `crates/ironbus-cli/src/main.rs` | T2, T3, T4 (default keeps the broker off the LAN; not enforced, see note) |
+| The port is on `127.0.0.1:7777` by default. An address that other hosts can reach needs a login, and TLS or `--insecure-plaintext-wire` | `DEFAULT_ADDR` / `wire_bind_decision`, `crates/ironbus-cli/src/main.rs` | T2, T3, T4 |
 | Connection cap (default 256), slot released on panic | `serve` / `ConnectionSlot`, `server.rs` | T7 (connection flood) |
 | Per-source-IP connect rate limit (token bucket, bounded map + LRU eviction), global half-open cap, failed-auth lockout — all O(1)-bounded, clock-injected, pre-handler; `rejected_total{reason}` | `PreAuthGuard`, `preauth.rs`; `serve_inner`, `server.rs` (#633) | T6 (credential brute force), T7 (per-source flood) |
 | 30 s without progress end a connection before the login, in the middle of a request, or while an answer is written; connected clients that do nothing make room once a connection was refused | `CONNECTION_TIMEOUT` / `can_stay`, `server.rs` | T7 (slowloris) |
 | Frame length validated before allocation, hard 16 MiB + 64 KiB cap | `decode_frame_with_cap`, `frame.rs` | T7 (oversized-frame DoS) |
-| Named-group cap (default 1024) + name validation (1 to 120 graphic-ASCII) | `validate_group_name` / `poll_in`, `engine.rs` | T7 (group-name memory exhaustion, #240) |
+| Named-group cap (default 1024) + name validation (1 to 120 graphic-ASCII) | `validate_group_name`, `engine.rs`; `GroupLimit`, `engine/tenant_limits.rs` | T7 (group-name memory exhaustion, #240) |
 | Named-stream cap (default 1024), in which each partition counts, and at most 4096 partitions per stream | `check_stream_cap` / `check_partition_cap`, `engine.rs` | T7 (memory, file-handle and disk exhaustion, #863) |
 | Dedup producer-window cap (default 4096) with LRU eviction + 256-byte `producer_id`/`msg_id` caps | `DedupRegistry::make_room_for`, `dedup.rs`; `Session::handle_pub`, `session.rs` | T7 (distinct-`producer_id` dedup memory exhaustion, #33) |
 | Per-consumer credit (message count auto-tunes 64 floor -> 2048 ceiling, RAM-bounded by the firm 8 MiB byte budget) bounds one connection's in-flight set | `Session::grant`, `session.rs` | T7 (one consumer starving peers, #65, #552) |
@@ -211,11 +217,10 @@ contains controls that actually run.
 
 ## Accepted residual risks (recorded explicitly, not buried)
 
-- **At-rest encryption does not defend a co-located key (T1).** Even once at-rest
-  AEAD lands (#108), if the encryption key is stored on or alongside the same disk
-  that is physically stolen, the encryption is defeated. This is an accepted
-  residual risk of any device-resident key, recorded here so #108 must address key
-  custody explicitly (a co-located key is not a mitigation for device theft).
+- **At-rest encryption does not defend a co-located key (T1).** If the encryption key
+  is stored on or alongside the same disk that is physically stolen, the encryption is
+  defeated. This is an accepted residual risk of any device-resident key: a co-located
+  key is not a mitigation for device theft.
 - **A CRC is not a cryptographic integrity check (T-file).** It detects accidental
   corruption and torn writes, not a malicious file author with write access to the
   data directory. Filesystem access to the data directory is, today, full access
@@ -225,8 +230,7 @@ contains controls that actually run.
   (#633) and are O(1)-bounded with least-recently-seen eviction; an attacker who
   rotates across more than `MAX_TRACKED_IPS` source IPs can evict and reset another
   source's bucket/lockout, but the GLOBAL connection cap and half-open cap still
-  bound total concurrent unauthenticated work regardless. Native wire TLS (#107)
-  remains the open transport-encryption gap.
+  bound total concurrent unauthenticated work regardless.
 - **Supply-chain compromise is reduced, not eliminated (T9).** Provenance and a
   minimal dependency surface lower the probability and aid detection; they do not
   make a malicious upstream crate impossible.
@@ -235,43 +239,42 @@ contains controls that actually run.
 
 ## Current security posture
 
-**IronBus is a trusted-network / localhost broker today.** It is safe to run
-where every party that can reach the broker port is already trusted: a single
-host (loopback), or a private, trusted network segment with no hostile clients.
+**A released binary belongs on a host or in a network that you trust.** For other hosts it
+always asks for a login, but it encrypts nothing, neither on the wire nor on the disk.
 
-It must **not** be exposed to a hostile or shared network. There is no
-authentication, so reachability is full access (produce, consume, ack); there is
-no TLS, so all traffic is plaintext and tamperable; and there is no at-rest
-encryption, so the data directory is readable by anyone with filesystem access.
+In a network that you do not trust:
 
-The DoS and resource-exhaustion bounds that *are* implemented (connection cap,
-slowloris timeout, frame cap, group cap, per-consumer credit, disk cap and
-retention, bounded-loss recovery) make the broker robust against accidental and
-some adversarial overload, but they do not substitute for authentication or
-transport security. Do not treat them as a reason to expose the port.
+- Encrypt the connections: with a proxy or a VPN in front of the broker, or with a build that
+  has the `tls` feature.
+- Send what brokers tell each other through a VPN, too. Those ports are never encrypted, and
+  whoever reaches the one for links can read or write messages.
+- Do not open `--health-addr` to it. That port has no login.
 
-Operationally, until #106 and #107 land:
+Everywhere:
 
-- Keep the broker on loopback (`127.0.0.1`, the default) or a trusted segment.
-- Do not pass a non-loopback `--addr` or `--health-addr` on an untrusted network
-  (nothing in the code stops you; the responsibility is the operator's).
-- Treat the data directory as plaintext: protect it with filesystem permissions
-  and disk-level encryption supplied by the host.
+- Treat the data directory as plaintext. Protect it with filesystem permissions and disk-level
+  encryption supplied by the host, or use a build with the `encryption` feature and keep the key
+  on another device.
+- Without a login, every program on the host can use the broker, also on a loopback address.
+
+The DoS and resource-exhaustion bounds (connection cap, slowloris timeout, frame cap, group cap,
+per-consumer credit, disk cap and retention, bounded-loss recovery) make the broker robust against
+accidental and some adversarial overload, but they do not substitute for a login or for
+encryption.
 
 ---
 
 ## Security controls: implemented vs still-specified
 
-Each control below maps to its tracking issue. Most have since shipped; the remaining unimplemented
-controls are the **TLS transport** and **at-rest encryption**.
+Each control below maps to its tracking issue.
 
 | Control | Status | Tracking issue |
 | --- | --- | --- |
 | Connection-scoped authentication; three authorization scopes (publish / subscribe / admin), specified in [AUTHENTICATION.md](AUTHENTICATION.md) | **IMPLEMENTED** (opt-in; pinned at the `Connect` handshake) | #631 |
 | Pre-auth DoS defenses (per-source rate limits, half-open caps, failed-auth backoff / lockout) | **IMPLEMENTED** | #633 |
 | Secret handling and redaction, the structured security audit-event stream, fail-closed on unsafe secret-file permissions. Specified in [SECRETS.md](SECRETS.md). | **IMPLEMENTED** | #109, #635 |
-| TLS 1.3 transport that carries the credential on a non-loopback bind. Specified in [TRANSPORT.md](TRANSPORT.md). | **NOT implemented** — the wire is plaintext today | #766 |
-| Optional at-rest AEAD encryption (AES-256-GCM / ChaCha20-Poly1305) and its interaction with checksums and recovery, specified in [AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md) | **Phase 1 implemented** (opt-in `encryption` feature): pure-Rust AEAD core, on-disk format, segment encrypt/decrypt, reason codes, raw-key-file source — OFF/byte-identical by default. Follow-on: live-broker read-path wiring, Argon2id/TEE key sources | #780 |
+| TLS 1.3 for the connections of clients, and client certificates. Specified in [TRANSPORT.md](TRANSPORT.md). | **IMPLEMENTED in builds with the `tls` feature**, which the released binaries are not. Not implemented for the ports between brokers | #766 |
+| Optional at-rest AEAD encryption, specified in [AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md) | **IMPLEMENTED in builds with the `encryption` feature**, which the released binaries are not, for the default stream and named ones of a single broker, with a key from a file. Missing: everything else that the broker stores, changing the key, and keys from a passphrase or a secure element | #780, #1173 |
 | Security epic that ties the above together and the edge threat model this document realizes | Design parent | #18 |
 
 The mapping is intentionally bidirectional: every "not mitigated today" row in
