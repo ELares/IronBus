@@ -1308,12 +1308,15 @@ mod tests {
 
         // Not more than there is, also on a disk where this would only be noticed later.
         space.set_free(0);
-        for reservation in [Reservation::Kept, Reservation::Nothing] {
-            space.set_reservation(reservation);
-            let refused = store.log.append_urgent(&message(&vec![b'x'; 200_000]));
-            assert!(matches!(refused, Err(StorageError::DiskFull(_))));
+        for reservation in [Reservation::Kept, Reservation::Unsure, Reservation::Nothing] {
+            for is_found_by_sync in [false, true] {
+                space.set_reservation(reservation);
+                space.set_found_by_sync(is_found_by_sync);
+                let refused = store.log.append_urgent(&message(&vec![b'x'; 200_000]));
+                assert!(matches!(refused, Err(StorageError::DiskFull(_))));
+                store.log.sync().unwrap();
+            }
         }
-        store.log.sync().unwrap();
     }
 
     /// The messages have to be stored again before the old ones can be deleted. If there is no space for them, the broker

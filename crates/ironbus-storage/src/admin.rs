@@ -30,7 +30,6 @@
 //! scheme.
 
 use crate::checkpoint::{Checkpoint, RecoveredCheckpoint};
-use crate::compaction::directory_has_compacted_segment;
 use crate::dlq::read_dlq_entries;
 use crate::fs::Filesystem;
 use crate::io::{last_nonzero_end, RandomAccessFile};
@@ -542,7 +541,7 @@ pub fn purge_log<F: Filesystem + Clone, C: Clock>(
     let dir = || log.dir(fs)?.ok_or_else(|| no_such_stream(log.stream()));
     let range = LogRange::read(dir()?);
     let mut log = Log::open_to_purge(dir()?, clock)?;
-    // The log also counts damaged records, but it can read a compacted log.
+    // The log also counts damaged records, but it can be opened if its only segment is blank.
     let records = range.map_or_else(|_| log.durable_record_count(), |range| range.records);
     // If the broker has crashed, the last numbers of the producers are only in the messages.
     let all = SeqConfig {
@@ -848,9 +847,7 @@ fn capture_consistency_fields<F: Filesystem + Clone>(
     // Nobody has accepted new damage yet, so the backup must not take the place of an intact one.
     reader.refuse_new_damage()?;
     for (path, fs) in find_logs(fs.clone())? {
-        // The offline reader cannot read compacted segments yet. If a header cannot be read, it says more about
-        // that, and it knows whether that matters.
-        if path.is_empty() || directory_has_compacted_segment(&fs).unwrap_or(false) {
+        if path.is_empty() {
             continue;
         }
         let checked = OfflineReader::open(fs).and_then(|reader| reader.refuse_new_damage());

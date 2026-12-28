@@ -593,9 +593,7 @@ torn-tail, or checksum issue it finds (the plan), marking, never hiding, what re
 quarantine, and NEVER writes. `--data-dir` is REQUIRED. Takes no positional arguments.
 
 It reads every log in the data directory: that of the default stream and, in the
-subdirectories, those of named streams, dead letters, transactions, replicas and so on. A log
-in a subdirectory that has compacted segments (`serve --compact`) cannot be read yet, and the
-report says so.
+subdirectories, those of named streams, dead letters, transactions, replicas and so on.
 
 | Flag | Value type | Default | Unit | Meaning |
 |------|-----------|---------|------|---------|

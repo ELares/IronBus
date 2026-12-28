@@ -11165,6 +11165,7 @@ mod tests {
             to: 6,
             start_byte: 64,
             end_byte: 128,
+            records: 2,
             reason: ironbus_storage::loss::ReasonCode::CorruptRecordBody,
         };
         let window = Window::new(Offset::new(4), 10, None);

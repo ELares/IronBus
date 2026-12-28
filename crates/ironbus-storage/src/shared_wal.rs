@@ -540,11 +540,15 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         let mut record = self
             .read_one_demuxed(id, offset)
             .map_err(|error| match error {
-                StorageError::Damaged(range) => StorageError::Damaged(DamagedRange {
-                    from: pos,
-                    to: slot.base + slot.surviving_below(range.to) as u64,
-                    ..range
-                }),
+                StorageError::Damaged(range) => {
+                    let to = slot.base + slot.surviving_below(range.to) as u64;
+                    StorageError::Damaged(DamagedRange {
+                        from: pos,
+                        to,
+                        records: to - pos,
+                        ..range
+                    })
+                }
                 error => error,
             })?;
         // The consumer-visible offset space is the STREAM-RELATIVE position: dense per stream, the

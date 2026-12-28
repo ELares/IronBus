@@ -11378,7 +11378,7 @@ impl Missing {
 
     /// How many records are damaged, except for those in a corrupt tail, whose number nobody knows.
     fn damaged_records(&self) -> u64 {
-        self.damaged.iter().map(DamagedRange::records).sum()
+        self.damaged.iter().map(|range| range.records).sum()
     }
 
     /// Exit 3 if records are missing because they are damaged (#136). A torn tail is what a crash leaves
@@ -12191,9 +12191,6 @@ fn cmd_repair(
     let mut plan = ScrubPlan::default();
     let logs = find_logs(StdFs::new(data_dir.to_path_buf()));
     for (log, fs) in logs.map_err(|e| map_offline_err(data_dir, &e))? {
-        if plan.skips(data_dir, &log, &fs) {
-            continue;
-        }
         let cut_at_damage = is_cut_at_damage(&log);
         let (mut headers, mut footers) = (0, 0);
         let mut refused = Vec::new();
@@ -12298,8 +12295,6 @@ struct UnreadableLog {
     log: String,
     /// Why it could not be read.
     message: String,
-    /// Whether it is the log's fault.
-    is_corrupt: bool,
     /// Whether that is because its files are damaged. A newer version can also have written them.
     is_damaged: bool,
 }
@@ -12331,9 +12326,6 @@ impl ScrubPlan {
         let mut plan = ScrubPlan::default();
         let logs = find_logs(StdFs::new(data_dir.to_path_buf()));
         for (log, fs) in logs.map_err(|e| map_offline_err(data_dir, &e))? {
-            if plan.skips(data_dir, &log, &fs) {
-                continue;
-            }
             let read = OfflineReader::open_as(fs, is_cut_at_damage(&log)).and_then(|reader| {
                 each(&log, &reader)?;
                 plan.add_reader(&log, &reader);
@@ -12392,28 +12384,8 @@ impl ScrubPlan {
             .total_bytes_skipped()
             .saturating_sub(report.data_loss_bytes());
         // The report only has the ones that nobody has given up yet.
-        let given_up = damaged.values().map(|(range, _)| range.records());
+        let given_up = damaged.values().map(|(range, _)| range.records);
         self.given_up += given_up.sum::<u64>();
-    }
-
-    /// Whether to leave out a log below the data directory because it has compacted segments, which
-    /// [`OfflineReader`] cannot read yet.
-    fn skips(&mut self, data_dir: &Path, log: &str, fs: &StdFs) -> bool {
-        let compacted = ironbus_storage::compaction::directory_has_compacted_segment(fs);
-        // If a header cannot be read, reading the log says more about it.
-        let skip = !log.is_empty() && compacted.unwrap_or(false);
-        if skip {
-            self.unreadable.push(UnreadableLog {
-                log: log.to_string(),
-                message: format!(
-                    "{} has compacted segments, which cannot be checked yet",
-                    data_dir.join(log).display(),
-                ),
-                is_corrupt: false,
-                is_damaged: false,
-            });
-        }
-        skip
     }
 
     /// Notes down a log that cannot be read because it is damaged. Any other error ends the command.
@@ -12434,7 +12406,6 @@ impl ScrubPlan {
                 self.unreadable.push(UnreadableLog {
                     log: log.to_string(),
                     message,
-                    is_corrupt: true,
                     is_damaged: error.is_damage(),
                 });
             }
@@ -12454,20 +12425,15 @@ impl ScrubPlan {
         self.is_unreadable(log) || self.events.iter().any(|e| e.is_refused && e.log == log)
     }
 
-    /// The first log that is too damaged to be read.
-    fn corrupt_log(&self) -> Option<&UnreadableLog> {
-        self.unreadable.iter().find(|log| log.is_corrupt)
-    }
-
     /// `true` if the scan found nothing to report (a clean directory).
     fn is_clean(&self) -> bool {
-        self.events.is_empty() && self.corrupt_log().is_none()
+        self.events.is_empty() && self.unreadable.is_empty()
     }
 
     /// 4 if a log could not be read. Else 3 ONLY for real data loss; a torn-tail-only result stays 0 (the
     /// loss-report data-loss boundary, the same one recovery and the quarantine store use).
     fn exit_code(&self) -> u8 {
-        if self.corrupt_log().is_some() {
+        if !self.unreadable.is_empty() {
             EXIT_CORRUPT
         } else if self.data_loss_spans > 0 {
             EXIT_HANDLED_CORRUPTION
@@ -12477,7 +12443,7 @@ impl ScrubPlan {
     }
 
     fn check_unreadable(&self) -> Result<(), CliError> {
-        match self.corrupt_log() {
+        match self.unreadable.first() {
             Some(log) => Err(CliError::Corrupt(log.message.clone())),
             None => Ok(()),
         }
@@ -12534,7 +12500,7 @@ impl ScrubPlan {
             }
             writeln!(out)?;
         }
-        for log in self.unreadable.iter().filter(|log| log.is_corrupt) {
+        for log in &self.unreadable {
             writeln!(out, "  cannot be read: {}", log.message)?;
         }
         Ok(())
@@ -12564,9 +12530,6 @@ impl ScrubPlan {
                     "  note: {count} segment {what}(s) are damaged, which costs no record; {what_next}"
                 )?;
             }
-        }
-        for log in self.unreadable.iter().filter(|log| !log.is_corrupt) {
-            writeln!(out, "  note: {}", log.message)?;
         }
         Ok(())
     }

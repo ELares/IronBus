@@ -150,15 +150,15 @@ compaction-metadata block that a compacted segment writes immediately AFTER the 
 | `[8, 16)`  | `covered_end_offset`  | u64 | one past the highest covered SOURCE offset |
 | `[16, 24)` | `covered_base_seq`    | u64 | the source set's TRUE starting sequence (parallel to `covered_base_offset`) |
 | `[24, 32)` | `covered_end_seq`     | u64 | one past the highest covered SOURCE sequence |
-| `[32, 40)` | `highest_covered_source_id` | u64 | the highest segment id this clean supersedes (the recovery tie-break) |
+| `[32, 40)` | `highest_covered_source_id` | u64 | the highest segment id this clean supersedes |
 | `[40, 44)` | `block_crc` | u32 | CRC32C over `[0, 40)` of this block |
 
 The block is 44 bytes, written and fsynced as part of the same seal that writes the footer, so
 it is durable at the same instant the footer is (the footer and this block are one contiguous
 trailing write). It is self-validating exactly like the footer: a reader of a `version` = 2
 segment reads the trailing block, checks `block_crc`, and rejects a torn or mismatched block
-the same way a torn footer is rejected, so a half-written compacted segment never parses as a
-valid compacted segment (it falls into the crash-before-commit case below). The standard
+the same way a torn footer is rejected, so a half-written compacted segment never counts as a
+finished one. The standard
 32-byte footer is UNCHANGED in layout (segment id, last seq, record count, its own
 `footer_crc` over `[0, 28)`); v2 only appends the 44-byte block after it. Nothing in the
 header reserved region `[44, 60)` is touched, so a compacted-AND-encrypted segment has room
@@ -203,8 +203,8 @@ its own field in the compaction-metadata block, carried explicitly, never derive
 `base_offset`. `covered_end_offset` is symmetric: one past the highest covered SOURCE offset
 (which, because the last source record is always a survivor of its own key unless tombstoned,
 typically coincides with the last survivor's offset + 1, but is recorded as the source span,
-not inferred). `highest_covered_source_id` is the highest segment id in the source set, used
-only as the deterministic tie-break in recovery rule 3 below.
+not inferred). `highest_covered_source_id` is the highest segment id in the source set. It is
+only there for whoever looks at the file.
 
 ### Why the covered range, not a manifest, is enough
 
@@ -251,8 +251,8 @@ deliberately broken), which the recovery resolution below accounts for explicitl
    it, the new segment may not survive a power loss and the originals are authoritative; after
    it, the compacted segment is durably present and authoritative for its covered range. The
    footer and the trailing block are one contiguous final write, so they become durable
-   together; a crash that leaves a torn block (failing `block_crc`) is indistinguishable from a
-   crash before the commit, and recovery treats it as such.
+   together. A block that cannot be read can mean that a crash came before that, or that the
+   segment was damaged later. Recovery tells the two apart by the originals, see below.
 4. **Retire the originals.** The log first switches to the compacted segment in memory, so that
    no new read goes to an original. Then it `unlink`s the covered source segments and `fsync`s the
    parent directory. A reader still holding an open handle to an original drains its bytes and never
@@ -268,89 +268,44 @@ A produce can interleave at every step: the cleaner yields to the append actor (
 because the cleaner only ever touches SEALED segments and writes a NEW file, an append to the
 ACTIVE segment never races a clean for the same bytes.
 
-### Crash recovery: longest-valid-prefix, no compaction-specific repair
+### Recovery: which files count
 
-The acceptance criterion is that a crash before OR after the swap recovers via the existing
-longest-valid-prefix recovery with NO compaction-specific repair step. It does, because the
-two crash windows each leave the directory in a state ordinary recovery already resolves, plus
-two small, generic resolution rules:
+A crash can leave the new segment, some or all of the originals, or both behind:
 
-- **Crash BEFORE the commit point (step 3 not durably complete).** The new compacted segment
-  is either absent or a torn/partial file. The originals are all still present and still
-  authoritative. Recovery: the originals form the normal contiguous chain and recover exactly
-  as today. The orphan new segment is DISCARDED: it is a COMPACTED segment whose covered range
-  is ALREADY fully present as original segments, so it is redundant; recovery unlinks it (the
-  generic "an authoritative-elsewhere compacted segment is dropped" rule). If it was torn
-  (header not even fully written), it never parsed as a segment at all. Either way: no special
-  repair, the originals win.
-- **Crash AFTER the commit point but during retire (step 4 partway).** The compacted segment
-  is durably present; SOME originals are gone, some remain. Recovery: the compacted segment is
-  authoritative for its covered range. Any original still present whose offset range is FULLY
-  covered by a durable compacted segment is UNREFERENCED and recovery unlinks it (the generic "an
-  original superseded by a durable compacted segment is removed" rule). The compacted segment
-  plus any not-yet-covered originals form the chain.
+- **Before the commit point**, the new segment is absent, unfinished, or finished without
+  anybody knowing it. The originals are all there.
+- **After it**, the new segment is there and complete. Some originals may be gone.
+
+Recovery decides by what is in the files, and needs no journal or manifest:
+
+1. **An intact compacted segment is authoritative over every older segment whose offsets are all
+   in its range** `[covered_base_offset, covered_end_offset)`. Those are deleted. Their surviving
+   records are in the compacted segment, so this is not a loss.
+2. **One that is not intact is dropped if the older segments still have its whole range.** Then
+   the crash came before the commit point, or it does not matter that it did not.
+3. **Otherwise it is damaged, and the only copy.** It is never deleted. Damage in it is handled
+   like in any finished segment ([RECOVERY.md section 6](RECOVERY.md)).
+4. **Of several compacted segments, the one with the highest id is looked at first**, because a
+   later clean has the higher id (ADR 0002). It can replace others.
+5. **What is left must stitch into one chain without gaps.** The chain is contiguous at SEGMENT
+   boundaries, even though offsets WITHIN a compacted segment are sparse: where a compacted segment
+   starts and ends is what its block says, `[covered_base_offset, covered_end_offset)` and
+   `[covered_base_seq, covered_end_seq)`, not what its survivors say. For an ordinary segment it is
+   `base_offset` and `base_offset + record_count`.
 
 A broker that was killed may have written the compacted segment completely without having made it
 durable, so recovery does that before it unlinks an original. If a file cannot be unlinked, the
 start goes on without it, and it is deleted later like the ones above.
 
-Both rules are generic file-set reconciliations driven entirely by the segment's
-self-describing metadata (the COMPACTED flag in the header and the covered range in the v2
-footer block), not a replay of a compaction journal. There is no
-manifest to be torn, so there is no torn-manifest recovery case. The recovery loss caps (I3,
-bounded reported loss) are unaffected: a discarded orphan compacted segment is not a loss (its
-data is fully present in the originals), and an unlinked superseded original is not a loss (its
-surviving records are present in the compacted segment); neither path emits a `LossReport`
-event, because no durable record was actually lost.
-
-### Determining overlap deterministically without a manifest
-
-When two files cover the same offset (a compacted segment and an as-yet-unretired original),
-recovery must pick ONE deterministically. The rule, in order:
-
-1. **Group the discovered segments into ordinary and compacted** (by the COMPACTED flag).
-2. **A compacted segment is authoritative over every original whose offset range it fully
-   covers.** Concretely: an ordinary segment whose `[base_offset, base_offset + record_count)`
-   is fully inside some compacted segment's `[covered_base_offset, covered_end_offset)` is
-   superseded; recovery drops it.
-3. **Two compacted segments never partially overlap.** A clean always covers a contiguous run
-   of WHOLE source segments, and the next clean's source set starts at the previous clean's
-   covered end (or a later offset), so covered ranges are disjoint and abut. If a future crash
-   somehow leaves two compacted segments with overlapping covered ranges, the one with the
-   HIGHER segment id (the later clean, by ADR 0002 monotonicity) wins and the lower is dropped
-   as superseded. This is the single tie-break, and it is total because ids are monotonic and
-   never reused.
-4. **After dropping superseded originals, the surviving set (compacted segments plus
-   uncompacted originals) must stitch into one offset-contiguous-at-the-segment-boundary
-   chain.** Note the chain is contiguous at SEGMENT boundaries (each segment's covered or
-   actual range abuts the next), even though offsets WITHIN a compacted segment are sparse.
-   This is the one place the recovery chain check must change: today
-   `scan_recover_chain` requires BOTH `base_offset == next_base_offset` AND
-   `base_seq == next_base_seq` exactly (it advances `next_base_seq = base_seq + record_count`
-   in lockstep with the offset half) and every non-final segment sealed; with compaction the
-   predecessor's offset "end" is its `covered_end_offset` (for a compacted segment) or
-   `base_offset + record_count` (for an ordinary one), and a compacted segment's record
-   offsets are not dense. The offset continuity check becomes "the next segment's
-   covered/actual base equals the previous segment's covered/actual end," which reduces to the
-   current check for an all-ordinary log.
-   - **The `base_seq` half must change in parallel.** Survivors keep their ORIGINAL, now-sparse
-     sequences, exactly as they keep their original offsets, so a compacted segment's record
-     count is smaller than its covered sequence span and `next_base_seq = base_seq +
-     record_count` no longer lands on the next segment's `base_seq`. The compaction-metadata
-     block therefore also pins the covered SEQUENCE span so recovery can advance the sequence
-     expectation by the covered span (not the survivor count) across a compacted segment, the
-     same way it advances the offset expectation by `covered_end_offset`. Concretely the v2
-     block carries `covered_base_seq` and `covered_end_seq` (the source set's true starting and
-     one-past-ending sequence) alongside the offset span, and the chain-continuity check
-     compares the next segment's covered/actual base sequence to the previous segment's
-     covered/actual end sequence. For an all-ordinary log both halves reduce to today's exact
-     `base_offset`/`base_seq` checks.
+None of these deletions is reported as a loss, because each record that should be there is in
+another file. The header of the new segment is made durable before anything else in it, so that a
+power loss cannot leave a file with records of which nobody knows what it is.
 
 Because each step is a pure function of the self-describing headers in the directory, recovery
 is still deterministic and still a pure function of the durable bytes (I4). The id is no
 longer a proxy for offset order (a compacted segment has a high id but a low covered range), so
-recovery sorts the resolution by COVERED/ACTUAL OFFSET RANGE, not by id, and uses the id only
-for the monotonic tie-break in rule 3.
+recovery sorts the segments by COVERED/ACTUAL OFFSET RANGE, not by id, and uses the id only
+to tell which compaction was the last one (rule 4).
 
 ---
 
@@ -509,8 +464,10 @@ key-mapping and flash-bound rewriting). The cleaner is therefore:
   offset rewrite): `crates/ironbus-storage/src/compaction.rs` unit tests
   (`compaction_keeps_latest_per_key_at_original_offsets_drops_superseded`,
   `a_tombstone_within_ttl_is_kept_then_dropped_when_aged_out`).
-- Crash-before / crash-after the commit point recovering via longest-valid-prefix with no
-  special repair: `crates/ironbus-storage/tests/compaction_crash.rs`, injecting a `sync_dir`
+- Damage in a compacted segment: `crates/ironbus-storage/tests/damaged_compacted.rs`, with a flipped
+  bit in every byte, every length to which the file can be cut, and random combinations of both.
+- Crash-before / crash-after the commit point:
+  `crates/ironbus-storage/tests/compaction_crash.rs`, injecting a `sync_dir`
   failure at the directory fsync (the commit point) and mid-retire via the fault fs, asserting
   the originals win before (`crash_before_the_commit_point_keeps_the_originals`) and the
   compacted segment wins after (`crash_after_the_commit_during_retire_keeps_the_compacted_set`),

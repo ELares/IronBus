@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Fuzz the v2 COMPACTED recovery parser (#847): `scan_compacted`, `compacted_byte_positions`,
-//! and `scan_compacted_range` decode the trailing footer + 44-byte compaction-metadata block and
-//! walk the sparse survivor region of a compacted segment on EVERY startup over untrusted on-disk
-//! bytes a brownout or attacker may have corrupted. The dense `segment_scan` fuzzer cannot reach
-//! them: random bytes never satisfy the header magic + CRC, and even then `is_compacted()` needs
-//! the version and the COMPACTED flag to agree, so the v2 parsers are effectively unreachable
-//! there. This structure-aware target PREPENDS a valid v2 compacted header (correct magic/CRC,
-//! COMPACTED flag) so every input lands squarely in the v2 length/slice arithmetic the issue flags
-//! (`footer_start = block_start - footer_len`, `body_len = footer_start.saturating_sub(header_end)`,
-//! the frame walk, the `cursor == footer_start - header_end` tail check). It must NEVER panic, only
-//! return `Ok(None)`, a typed `Err`, or a bounded valid prefix.
+//! Fuzz what reads a COMPACTED segment (#847): `scan_compacted`, which every startup runs over each of
+//! them, and `scan_compacted_range`. The bytes come from the disk, where they can have been damaged. The
+//! dense `segment_scan` fuzzer cannot reach them: random bytes never satisfy the header magic + CRC, and
+//! even then `is_compacted()` needs the version and the COMPACTED flag to agree. This target PREPENDS a
+//! valid v2 header, so that every input is taken for the records, the footer and the 44-byte block of such
+//! a segment. It must NEVER panic, only return a typed `Err` or what can still be read.
 #![no_main]
 
 use ironbus_core::format::{SEGMENT_FLAG_COMPACTED, SEGMENT_HEADER_LEN};
@@ -31,12 +26,10 @@ fuzz_target!(|data: &[u8]| {
     // A fixed, CRC-valid v2 compacted header with an identity offset-minus-seq delta (base_offset
     // == base_seq). Fixing the header spends all fuzzer entropy on the trailing region — the
     // OOB/panic surface the issue targets — instead of on re-deriving a valid header each run.
-    let base_seq = 1u64;
-    let base_off = 1u64;
     let header = SegmentHeader {
         segment_id: 1,
-        base_seq: Seq::new(base_seq),
-        base_offset: Offset::new(base_off),
+        base_seq: Seq::new(1),
+        base_offset: Offset::new(1),
         created_unix_ms: 0,
         flags: SEGMENT_FLAG_COMPACTED,
     };
@@ -54,10 +47,9 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    // The two whole-segment v2 parsers: each must return a typed result, never panic, on ANY
-    // trailing region (torn footer/meta, garbage frames, an inconsistent record count or length).
+    // It must return a typed result, never panic, on ANY trailing region (torn footer/meta, garbage
+    // frames, an inconsistent record count or length).
     let _ = reader.scan_compacted();
-    let _ = reader.compacted_byte_positions();
 
     // The seek-forward range read over ARBITRARY start_byte / read_end / max / max_bytes. Clamp the
     // two byte cursors to the file length so the single-shot buffer allocation stays bounded by the
@@ -75,5 +67,5 @@ fuzz_target!(|data: &[u8]| {
     } else {
         Some(usize::from(mb_raw) % (body.len() + 1))
     };
-    let _ = reader.scan_compacted_range(start_byte, base_off, base_seq, read_end, max, max_bytes);
+    let _ = reader.scan_compacted_range(start_byte, read_end, max, max_bytes);
 });

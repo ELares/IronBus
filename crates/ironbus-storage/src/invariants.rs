@@ -340,6 +340,7 @@ mod tests {
             to,
             start_byte: 0,
             end_byte: 0,
+            records: to - from,
             reason: ReasonCode::CorruptRecordBody,
         }
     }

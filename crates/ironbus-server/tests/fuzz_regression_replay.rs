@@ -90,24 +90,23 @@ fn drive_target(target: &str, file: &Path, data: &[u8]) {
             if let Ok(reader) = SegmentReader::open(f) {
                 let _ = reader.scan();
                 let _ = reader.scan_recovery();
+                let _ = reader.scan_compacted();
             }
         }),
         "segment_scan_compacted" => replay(file, || {
             // Mirror fuzz/fuzz_targets/segment_scan_compacted.rs byte-for-byte: prepend a valid v2
             // COMPACTED header, then treat the input as `[ 12-byte control ][ trailing region ]`,
-            // and drive the three v2 compacted parsers over it. Each must return a typed result,
-            // never panic, on any trailing region.
+            // and drive the two functions that read a compacted segment over it. Each must return a
+            // typed result, never panic, on any trailing region.
             let mut ctrl = [0u8; 12];
             let split = data.len().min(12);
             ctrl[..split].copy_from_slice(&data[..split]);
             let body = &data[split..];
 
-            let base_seq = 1u64;
-            let base_off = 1u64;
             let header = SegmentHeader {
                 segment_id: 1,
-                base_seq: Seq::new(base_seq),
-                base_offset: Offset::new(base_off),
+                base_seq: Seq::new(1),
+                base_offset: Offset::new(1),
                 created_unix_ms: 0,
                 flags: SEGMENT_FLAG_COMPACTED,
             };
@@ -124,7 +123,6 @@ fn drive_target(target: &str, file: &Path, data: &[u8]) {
             };
 
             let _ = reader.scan_compacted();
-            let _ = reader.compacted_byte_positions();
 
             let file_len = SEGMENT_HEADER_LEN as u64 + body.len() as u64;
             let start_byte = u64::from(u32::from_le_bytes([ctrl[0], ctrl[1], ctrl[2], ctrl[3]]))
@@ -138,8 +136,7 @@ fn drive_target(target: &str, file: &Path, data: &[u8]) {
             } else {
                 Some(usize::from(mb_raw) % (body.len() + 1))
             };
-            let _ = reader
-                .scan_compacted_range(start_byte, base_off, base_seq, read_end, max, max_bytes);
+            let _ = reader.scan_compacted_range(start_byte, read_end, max, max_bytes);
         }),
         "pub_body" => replay(file, || {
             let _ = message::decode_pub(data);

@@ -316,9 +316,10 @@ fn a_failing_disk_does_not_make_a_header_irreparable() {
     }
 }
 
-/// The header of a compacted segment says more, and only the segment itself has the messages in it.
+/// A compacted segment has a higher number than the ones after it. It does not say where the one with the next number
+/// starts. If its own header is damaged, see `damaged_compacted.rs`.
 #[test]
-fn the_header_of_a_compacted_segment_is_not_restored() {
+fn a_header_next_to_a_compacted_segment_is_restored() {
     let fs = InMemoryFs::new();
     let mut log = open(&fs, DamagedSegments::Refuse).unwrap();
     let publish = |log: &mut Log<InMemoryFs, ManualClock>, numbers: std::ops::Range<u64>| {
@@ -336,35 +337,27 @@ fn the_header_of_a_compacted_segment_is_not_restored() {
     };
     publish(&mut log, 0..RECORDS);
     let outcome = log.maybe_compact(&CompactionConfig::enabled()).unwrap();
-    let id = outcome.compacted_segment_id.unwrap();
-    drop(log);
-    let intact = segment(&fs, id).snapshot();
-    wipe(&fs, id, 0);
-    let before = contents(&fs);
-    for setting in SETTINGS {
-        let error = open(&fs, setting).unwrap_err();
-        assert!(error.is_damage(), "{error}");
-    }
-    assert_eq!(contents(&fs), before);
-    segment(&fs, id).write_all_at(&intact, 0).unwrap();
-
-    // The next segment is an ordinary one again. But the compacted one does not say where it starts.
-    let mut log = open(&fs, DamagedSegments::Refuse).unwrap();
+    let compacted = outcome.compacted_segment_id.unwrap();
     publish(&mut log, RECORDS..RECORDS + PER_SEGMENT);
     drop(log);
-    assert_eq!(segment_ids(&fs).unwrap().last(), Some(&(id + 1)));
-    let intact = header(&fs, id + 1).unwrap();
-    wipe(&fs, id + 1, 0);
-    let log = open(&fs, DamagedSegments::Refuse).unwrap();
-    assert_eq!(header(&fs, id + 1).unwrap().base_offset, intact.base_offset);
-
-    // If the header of the compacted segment is damaged after the start, the reason is not lost.
-    wipe(&fs, id, 0);
-    let error = log.read_from(Offset::ZERO, usize::MAX).unwrap_err();
-    let is_header = matches!(error, StorageError::Segment(SegmentError::BadMagic));
-    assert!(is_header, "{error}");
-    drop(log);
-    assert_eq!(assert_refused(&fs, id), SegmentError::BadMagic);
+    assert_eq!(
+        segment_ids(&fs).unwrap(),
+        [NEWEST, compacted, compacted + 1]
+    );
+    for id in [NEWEST, compacted + 1] {
+        let intact = segment(&fs, id).snapshot();
+        for damaged in [&[id][..], &[id, compacted]] {
+            for &id in damaged {
+                wipe(&fs, id, 0);
+            }
+            let log = open(&fs, DamagedSegments::Refuse).unwrap();
+            assert_eq!(log.next_offset(), Offset::new(RECORDS + PER_SEGMENT));
+            let restored = header(&fs, id).unwrap();
+            let intact = SegmentHeader::decode(&intact).unwrap();
+            assert_eq!(restored.base_offset, intact.base_offset);
+            assert_eq!(restored.base_seq, intact.base_seq);
+        }
+    }
 }
 
 /// The header of an encrypted segment says which key it needs.

@@ -13,21 +13,24 @@
 //!
 //! In the newest segment, a record that cannot be read may also be one that a crash has cut off. What tells
 //! the two apart is what comes behind it, see [`SegmentReader::scan_newest`].
+//!
+//! A compacted segment does not have all of its records any more. So the walk accepts every offset in it that is higher than
+//! the one before.
 
 use bytes::Bytes;
 use ironbus_core::codec;
 use ironbus_core::format::{
-    header_offsets, RECORD_HEADER_LEN, RECORD_SUBJECT_LEN_PREFIX, RECORD_TRAILER_LEN,
-    SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN,
+    header_offsets, FORMAT_VERSION, RECORD_HEADER_LEN, RECORD_SUBJECT_LEN_PREFIX,
+    RECORD_TRAILER_LEN, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN,
 };
-use ironbus_core::segment::SegmentFooter;
+use ironbus_core::segment::{CompactionMeta, SegmentError, SegmentFooter};
 use ironbus_core::types::{Offset, Seq};
 
 use crate::io::RandomAccessFile;
 use crate::loss::{LossEvent, ReasonCode};
 use crate::segment::{
-    add_anchor, has_post_header_prefix_field, OwnedRecord, Position, RecoveryScan, SegmentReader,
-    StorageError,
+    add_anchor, has_post_header_prefix_field, Coverage, OwnedRecord, Position, RecoveryScan,
+    SegmentReader, StorageError,
 };
 
 /// A run of records that can no longer be read.
@@ -43,17 +46,13 @@ pub struct DamagedRange {
     pub start_byte: u64,
     /// The position in the segment file where the last damaged record ends.
     pub end_byte: u64,
+    /// How many records are damaged. In a compacted segment, this can be an estimate, because there is not one for each offset.
+    pub records: u64,
     /// What is wrong with the first damaged record.
     pub reason: ReasonCode,
 }
 
 impl DamagedRange {
-    /// How many records are damaged.
-    #[must_use]
-    pub fn records(&self) -> u64 {
-        self.to.saturating_sub(self.from)
-    }
-
     /// How many bytes of the segment file they take up.
     #[must_use]
     pub fn bytes(&self) -> u64 {
@@ -66,9 +65,29 @@ impl DamagedRange {
             self.segment_id,
             self.start_byte,
             self.end_byte,
-            self.records(),
+            self.records,
             self.reason,
         )
+    }
+
+    /// The last `records` ones of a compacted segment, which had offsets from `from` to `to` and are gone because the file was
+    /// cut off. `None` if there cannot be any.
+    pub(crate) fn cut_off(
+        segment_id: u64,
+        from: Position,
+        to: u64,
+        records: u64,
+    ) -> Option<DamagedRange> {
+        let range = DamagedRange {
+            segment_id,
+            from: from.0,
+            to,
+            start_byte: from.1,
+            end_byte: from.1,
+            records,
+            reason: ReasonCode::SequenceGap,
+        };
+        (records > 0 && from.0 < to).then_some(range)
     }
 
     /// Appends this range to `ranges`, or extends the last one if this continues it.
@@ -77,6 +96,7 @@ impl DamagedRange {
             Some(last) if last.to == self.from => {
                 last.to = self.to;
                 last.end_byte = self.end_byte;
+                last.records += self.records;
             }
             _ => ranges.push(self),
         }
@@ -192,7 +212,7 @@ impl Survey {
 
     /// How many records are damaged.
     fn damaged_records(&self) -> u64 {
-        self.damaged.iter().map(DamagedRange::records).sum()
+        self.damaged.iter().map(|range| range.records).sum()
     }
 }
 
@@ -236,10 +256,14 @@ fn end_range(written: u64) -> std::ops::RangeInclusive<u64> {
 /// What a walk finds where a record should start.
 enum Found {
     /// The record, intact.
-    Intact { len: u64, timestamp_ms: u64 },
+    Intact {
+        offset: u64,
+        len: u64,
+        timestamp_ms: u64,
+    },
     /// The record with an intact header but a damaged body. Its length can be wrong all the same: the length
     /// of a subject or stream tag is not covered by the header's checksum.
-    BadBody { len: u64 },
+    BadBody { offset: u64, len: u64 },
     /// No header of the expected record.
     Nothing(ReasonCode),
 }
@@ -258,35 +282,49 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         to: Position,
         mut intact: impl FnMut(Position, u64, u64),
     ) -> Result<Vec<DamagedRange>, StorageError> {
+        let is_sparse = self.header().is_compacted();
         let mut window = Window::new((from.1, to.1), false);
         let mut damaged = Vec::new();
         let mut at = from;
-        while at.0 < to.0 {
-            let (next, reason) = match self.look_at(&mut window, at, to.1)? {
-                Found::Intact { len, timestamp_ms } => {
-                    intact(at, len, timestamp_ms);
-                    at = (at.0 + 1, at.1 + len);
+        // A compacted segment can have nothing for the last offsets.
+        let is_end = |at: Position| at.1 >= to.1 && (is_sparse || at.0 >= to.0);
+        let has_more = |at: Position| if is_sparse { !is_end(at) } else { at.0 < to.0 };
+        while has_more(at) {
+            let (from, next, reason) = match self.look_at(&mut window, at, to)? {
+                Found::Intact {
+                    offset,
+                    len,
+                    timestamp_ms,
+                } => {
+                    intact((offset, at.1), len, timestamp_ms);
+                    at = (offset + 1, at.1 + len);
                     continue;
                 }
-                Found::BadBody { len } => {
-                    let next = (at.0 + 1, at.1 + len);
-                    let fits = next == to
+                Found::BadBody { offset, len } => {
+                    let next = (offset + 1, at.1 + len);
+                    let fits = is_end(next)
                         || (next.0 < to.0
-                            && !matches!(
-                                self.look_at(&mut window, next, to.1)?,
-                                Found::Nothing(_)
-                            ));
-                    let next = if fits { next } else { self.reach_back(at, to)? };
-                    (next, ReasonCode::CorruptRecordBody)
+                            && !matches!(self.look_at(&mut window, next, to)?, Found::Nothing(_)));
+                    if fits {
+                        (offset, next, ReasonCode::CorruptRecordBody)
+                    } else {
+                        let next = self.reach_back(at, to)?;
+                        (at.0, next, ReasonCode::CorruptRecordBody)
+                    }
                 }
-                Found::Nothing(reason) => (self.reach_back(at, to)?, reason),
+                Found::Nothing(reason) => (at.0, self.reach_back(at, to)?, reason),
             };
+            let mut records = next.0.saturating_sub(from);
+            if is_sparse {
+                records = records.min((next.1 - at.1) / MIN_RECORD_BYTES).max(1);
+            }
             DamagedRange {
                 segment_id: self.header().segment_id,
-                from: at.0,
+                from,
                 to: next.0,
                 start_byte: at.1,
                 end_byte: next.1,
+                records,
                 reason,
             }
             .add_to(&mut damaged);
@@ -300,8 +338,9 @@ impl<F: RandomAccessFile> SegmentReader<F> {
     fn reach_back(&self, at: Position, to: Position) -> Result<Position, StorageError> {
         let mut window = Window::new((at.1, to.1), true);
         let mut end = to;
-        while end.0 > at.0 + 1 {
-            match self.step_back(&mut window, end)? {
+        let lowest = at.0.saturating_add(1);
+        while end.0 > lowest {
+            match self.step_back(&mut window, lowest, end)? {
                 Some(previous) if previous.1 > at.1 => end = previous,
                 _ => break,
             }
@@ -309,10 +348,12 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         Ok(end)
     }
 
-    /// The position of the record that ends at `end`, if there is one whose header can be read.
+    /// The position of the record that ends at `end`, if there is one whose header can be read. In a compacted segment, its
+    /// offset can be any one from `lowest` on.
     fn step_back(
         &self,
         window: &mut Window,
+        lowest: u64,
         end: Position,
     ) -> Result<Option<Position>, StorageError> {
         let first = window.limits.0;
@@ -324,18 +365,33 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let Some(start) = end.1.checked_sub(len).filter(|&start| start >= first) else {
             return Ok(None);
         };
-        let previous = (end.0 - 1, start);
-        Ok(match self.look_at(window, previous, end.1)? {
-            Found::Intact { len: found, .. } | Found::BadBody { len: found } if found == len => {
-                Some(previous)
+        let offset = if self.header().is_compacted() {
+            lowest
+        } else {
+            end.0 - 1
+        };
+        Ok(match self.look_at(window, (offset, start), end)? {
+            Found::Intact {
+                offset, len: found, ..
+            }
+            | Found::BadBody { offset, len: found }
+                if found == len =>
+            {
+                Some((offset, start))
             }
             _ => None,
         })
     }
 
-    /// What is at the position `at`, where a record should start that ends at `end` or before.
-    fn look_at(&self, window: &mut Window, at: Position, end: u64) -> Result<Found, StorageError> {
-        let left = end.saturating_sub(at.1);
+    /// What is at the position `at`, where a record should start that ends at `to` or before. In a compacted segment, `at` has
+    /// the lowest offset that it can have.
+    fn look_at(
+        &self,
+        window: &mut Window,
+        at: Position,
+        to: Position,
+    ) -> Result<Found, StorageError> {
+        let left = to.1.saturating_sub(at.1);
         let head = window.get(self, at.1, at.1 + left.min(HEAD_BYTES))?;
         let len = match codec::decoded_len(head) {
             Ok(len) if len as u64 <= left => len as u64,
@@ -349,11 +405,14 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             u64::from_le_bytes(bytes)
         };
         let header = self.header();
-        let expected_seq = header
-            .base_seq
-            .get()
-            .wrapping_add(at.0.wrapping_sub(header.base_offset.get()));
-        if field(header_offsets::SEQ) != expected_seq {
+        let index = field(header_offsets::SEQ).wrapping_sub(header.base_seq.get());
+        let offset = header.base_offset.get().wrapping_add(index);
+        let is_expected = if header.is_compacted() {
+            (at.0..to.0).contains(&offset)
+        } else {
+            offset == at.0
+        };
+        if !is_expected {
             return Ok(Found::Nothing(ReasonCode::SequenceGap));
         }
         // An encrypted record can be checked without its key: the checksum covers the encrypted bytes.
@@ -364,11 +423,12 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         };
         Ok(if intact {
             Found::Intact {
+                offset,
                 len,
                 timestamp_ms: field(header_offsets::TIMESTAMP),
             }
         } else {
-            Found::BadBody { len }
+            Found::BadBody { offset, len }
         })
     }
 
@@ -470,7 +530,120 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             damaged: survey.damaged,
             stale_footer: stored != Some(footer),
             stale_header: false,
+            covers: None,
         }))
+    }
+
+    /// Scans a compacted segment, which has all of its records and its end from the beginning. If a crash has come in between,
+    /// the segments are still there that it was to replace.
+    ///
+    /// Its end says for which records it stands. If that is damaged, [`RecoveryScan::settle_coverage`] has to find it out.
+    ///
+    /// # Errors
+    /// Returns an IO error, [`StorageError::SegmentFull`] if there are more records than a segment can have,
+    /// [`StorageError::RecoveredSequenceMismatch`] if there are some after the last one that it stands for, or
+    /// [`StorageError::Segment`] if it is an ordinary segment.
+    pub fn scan_compacted(&self) -> Result<RecoveryScan, StorageError> {
+        let header = *self.header();
+        if !header.is_compacted() {
+            return Err(SegmentError::UnsupportedVersion(FORMAT_VERSION).into());
+        }
+        let id = header.segment_id;
+        let first = self.first_position();
+        let stored = self.stored_footer()?.filter(|f| f.segment_id == id);
+        // It has no id in it, but it must fit.
+        let meta = self
+            .stored_meta()?
+            .filter(|meta| (meta.covered_base_offset..=meta.covered_end_offset).contains(&first.0));
+        let end = if stored.is_some() || meta.is_some() {
+            self.records_end()
+        } else {
+            self.find_last_record(u64::MAX)?.unwrap_or(self.file_len())
+        };
+        let next = meta.map_or(u64::MAX, |meta| meta.covered_end_offset);
+        let (mut intact, mut last, mut max_timestamp_ms) = (0, None, 0);
+        let mut damaged = self.walk_records(first, (next, end), |at, _, timestamp_ms| {
+            intact += 1;
+            last = Some(at.0);
+            max_timestamp_ms = timestamp_ms.max(max_timestamp_ms);
+        })?;
+        let sequence = |offset: u64| {
+            let index = offset.wrapping_sub(header.base_offset.get());
+            header.base_seq.get().wrapping_add(index)
+        };
+        if let Some(range) = damaged.last().filter(|range| range.from >= range.to) {
+            // Damage cannot do that, because the checksums of the record before it are right.
+            return Err(StorageError::RecoveredSequenceMismatch {
+                index: to_usize(intact)?,
+                expected: sequence(range.to),
+                found: self.sequence_at(range.start_byte)?.unwrap_or(0),
+            });
+        }
+        let end_of_last = last.map(|offset| offset.saturating_add(1));
+        // If the last ones are damaged, it is not known how many offsets that are.
+        let end_of_damage = damaged.last().map(|range| match range.to {
+            to if to == next => range.from.saturating_add(1),
+            to => to,
+        });
+        // There was at least one record, because otherwise there would have been nothing to replace.
+        let known_end = end_of_last
+            .max(end_of_damage)
+            .unwrap_or(first.0.saturating_add(1));
+
+        if let Some(footer) = stored {
+            // It says how many are damaged. Without it, there are at most as many as have space there.
+            let mut left = u64::from(footer.record_count).saturating_sub(intact);
+            for i in 0..damaged.len() {
+                let others = (damaged.len() - 1 - i) as u64;
+                let records = left.saturating_sub(others).min(damaged[i].records);
+                damaged[i].records = records.max(1);
+                left = left.saturating_sub(damaged[i].records);
+            }
+            // If there are still some, an earlier start has found out that they had been cut off.
+            let from = end_of_last.max(damaged.last().map(|range| range.to));
+            let from = (from.unwrap_or(first.0), end);
+            let to = meta.map_or(known_end, |meta| meta.covered_end_offset);
+            let given_up = left.min(u64::from(footer.damaged_records));
+            damaged.extend(DamagedRange::cut_off(id, from, to, given_up));
+        }
+        let missing = damaged.iter().map(|range| range.records).sum::<u64>();
+        let count = |n: u64| u32::try_from(n).map_err(|_| StorageError::SegmentFull);
+        let footer = SegmentFooter {
+            segment_id: id,
+            last_seq: stored.map_or(Seq::new(sequence(last.unwrap_or(first.0))), |f| f.last_seq),
+            record_count: count(intact + missing)?,
+            damaged_records: count(missing)?.max(stored.map_or(0, |f| f.damaged_records)),
+        };
+        let coverage = match meta {
+            Some(meta) => Coverage::Known(meta),
+            None => Coverage::AtLeast {
+                meta: CompactionMeta {
+                    covered_base_offset: first.0,
+                    covered_end_offset: known_end,
+                    covered_base_seq: sequence(first.0),
+                    covered_end_seq: sequence(known_end),
+                    highest_covered_source_id: id.saturating_sub(1),
+                },
+                may_be_cut: stored.is_none(),
+            },
+        };
+        Ok(RecoveryScan {
+            header,
+            footer: Some(footer),
+            record_count: u64::from(footer.record_count),
+            max_timestamp_ms,
+            last_seq: footer.last_seq,
+            clean: damaged.is_empty(),
+            tail_reason: None,
+            valid_end: end,
+            written_end: end,
+            records_behind: 0,
+            anchors: Vec::new(),
+            damaged,
+            stale_footer: stored != Some(footer) || meta.is_none(),
+            stale_header: false,
+            covers: Some(coverage),
+        })
     }
 
     /// Scans the newest segment of a log, the one that was written to last. `prefix` is what
@@ -505,8 +678,10 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let ends = self.possible_ends(written)?;
         let mut window = Window::new((at.1, self.file_len()), false);
         let tail_reason = loop {
-            let reason = match self.look_at(&mut window, at, self.file_len())? {
-                Found::Intact { len, timestamp_ms } => {
+            let reason = match self.look_at(&mut window, at, (u64::MAX, self.file_len()))? {
+                Found::Intact {
+                    len, timestamp_ms, ..
+                } => {
                     survey.add_intact(at, len, timestamp_ms);
                     at = (at.0 + 1, at.1 + len);
                     continue;
@@ -571,6 +746,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             damaged: survey.damaged,
             stale_footer: stored != Some(footer),
             stale_header: false,
+            covers: None,
         })
     }
 
@@ -678,7 +854,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let mut window = Window::new((first.1, self.file_len()), true);
         if next > first.0 {
             for end in (self.records_end()..=self.file_len()).rev() {
-                if self.step_back(&mut window, (next, end))?.is_some() {
+                let last = self.step_back(&mut window, first.0, (next, end))?;
+                if last.is_some() {
                     return Ok(Some(end));
                 }
             }
@@ -699,8 +876,11 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             .iter()
             .map(|range| (range.start_byte, (range.to, range.end_byte)));
         for (end, next) in gaps.chain([(end, from)]) {
-            let offset = Offset::new(from.0);
-            records.extend(self.scan_range(from.1, offset, end, usize::MAX, None)?);
+            records.extend(if self.header().is_compacted() {
+                self.scan_compacted_range(from.1, end, usize::MAX, None)?
+            } else {
+                self.scan_range(from.1, Offset::new(from.0), end, usize::MAX, None)?
+            });
             from = next;
         }
         Ok(records)
@@ -1296,6 +1476,7 @@ mod tests {
                 let tail = damaged.find(|range| (range.from..range.to).contains(&end));
                 let tail = tail.unwrap();
                 (tail.to, tail.end_byte) = (end, scan.valid_end);
+                tail.records = tail.to - tail.from;
                 lost.retain(|range| range.from < end);
                 cut_off += 1;
             }

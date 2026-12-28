@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests for producers that wait until a consumer of a certain group has confirmed their message (#497).
 
-use super::consumer::{Fs, Rig, CONSUMER, GROUP};
+use super::consumer::{with_targets, Fs, Rig, CONSUMER, GROUP};
 use super::poll::kinds_with_subjects;
 use super::*;
 use ironbus_core::ttl::encode_ttl_headers;
@@ -177,10 +177,16 @@ fn a_producer_hears_the_truth_about_each_message() {
         let mut random = SplitMix64::new(seed);
         let mut below = |n: u32| u32::try_from(random.next_u64() % u64::from(n)).unwrap();
         let is_bounded = below(2) == 0;
-        let (mut rig, _fs) = start(EngineConfig {
+        let config = EngineConfig {
             // The limit for the messages that are kept.
             max_messages: if is_bounded { 30 } else { 0 },
             ..config_disk_full(0, DiskFullPolicy::DropNew)
+        };
+        // With a target for them, dead letters are stored before a message counts as settled.
+        let (mut rig, _fs) = start(if seed % 2 == 0 {
+            with_targets(config)
+        } else {
+            config
         });
         if below(2) == 0 {
             rig.e.set_compaction_config(CompactionConfig::enabled());

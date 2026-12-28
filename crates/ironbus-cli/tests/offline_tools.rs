@@ -40,12 +40,17 @@ fn text(record: u64) -> String {
 
 /// Writes a log to `dir`. Its records are dead letters too, for the commands that show those.
 fn write_log(dir: &Path) {
+    write_records(dir, |_| b"key");
+}
+
+/// The same with other keys.
+fn write_records(dir: &Path, key_of: impl Fn(u64) -> &'static [u8]) {
     let mut log = open(dir);
     for record in 0..RECORDS {
         log.append(&Append {
             timestamp_ms: record,
             flags: RecordFlags::EMPTY,
-            key: b"key",
+            key: key_of(record),
             headers: &encode_dlq_headers("workers", record, 5, b"").unwrap(),
             payload: text(record).as_bytes(),
         })
@@ -858,26 +863,94 @@ fn a_new_segment_that_a_crash_has_left_empty_is_no_damage() {
     assert_eq!(readable(&data), all_but(&[]));
 }
 
-#[test]
-fn a_compacted_log_is_left_out() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    let orders = dir.join(ORDERS);
-    write_log(dir);
-    write_log(&orders);
-    let compacted = open(&orders).maybe_compact(&CompactionConfig::enabled());
-    assert!(compacted.unwrap().source_segments > 0);
-    let before = files(&orders);
+/// Writes a log to `dir` whose finished segments are compacted, and returns which records it still has.
+fn write_compacted_log(dir: &Path) -> Vec<u64> {
+    let has_key = |record: u64| record % 4 != 3;
+    write_records(dir, |record| if has_key(record) { b"key" } else { b"" });
+    let compacted = open(dir).maybe_compact(&CompactionConfig::enabled());
+    assert_eq!(compacted.unwrap().source_segments, 2);
+    // Of those with the same key, only the last one is left. The newest segment is not compacted.
+    let is_left = |record: &u64| !has_key(*record) || *record == 34 || *record >= 36;
+    (0..RECORDS).filter(is_left).collect()
+}
 
-    for command in ["verify", "scrub", "repair", "repair --apply --force"] {
-        let (code, human, _) = ironbus(command, dir);
-        assert_eq!(code, 0, "{human}");
-        assert_all_in(&human, &["compacted segments, which cannot be checked yet"]);
+/// A compacted log has gaps, and its files are not in the order of their numbers. That is no damage, and does not hide any.
+#[test]
+fn compacted_logs_are_checked_and_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, backup) = (dir.path().join("data"), dir.path().join("backup"));
+    let logs = [data.clone(), data.join(ORDERS)];
+    let left = write_compacted_log(&logs[0]);
+    assert_eq!(write_compacted_log(&logs[1]), left);
+    assert_eq!(ironbus("group reset workers --to 6", &data).0, 0);
+    let before = files(&data);
+    let make_backup = format!("backup --out {}", backup.display());
+    for (command, expected) in [
+        ("verify", "is clean"),
+        ("scrub", "is clean"),
+        ("repair", "is clean"),
+        ("repair --apply --force", "is clean"),
+        ("dump", "offset=11 ts_ms=11 "),
+        ("group ls", "workers"),
+        (
+            "stream ls",
+            &format!("stream \"orders\" records={} range=[0, 40)\n", left.len()),
+        ),
+        (&make_backup, ""),
+    ] {
+        let (code, human, error) = ironbus(command, &data);
+        assert_eq!(code, 0, "{command}: {human}{error}");
+        assert_all_in(&human, &[expected]);
+        assert!(!human.contains("note"), "{human}");
     }
-    let backup = tempfile::tempdir().unwrap();
-    let (code, _, error) = ironbus(&format!("backup --out {}", backup.path().display()), dir);
+    assert_unchanged(&data, &before);
+    let restored = dir.path().join("restored");
+    let restore = format!("restore --from {}", backup.display());
+    let (code, _, error) = ironbus(&restore, &restored);
     assert_eq!(code, 0, "{error}");
-    assert_unchanged(&orders, &before);
+    for log in ["", ORDERS] {
+        assert_eq!(readable(&restored.join(log)), left);
+    }
+
+    for log in &logs {
+        damage(log, 11);
+    }
+    let before = files(&data);
+    for command in ["verify", "scrub", "repair"] {
+        let (code, human, _) = ironbus(command, &data);
+        assert_eq!(code, 3, "{human}");
+        let what =
+            "reason=corrupt_record_body data-loss offsets 11 to 11 (in a finished segment)\n";
+        assert_eq!(human.matches(what).count(), 2, "{human}");
+        assert_all_in(
+            &human,
+            &[
+                "the broker does not start while there are damaged records",
+                "the stream \"orders\" is not available while its files are damaged",
+            ],
+        );
+    }
+    assert_eq!(ironbus(&make_backup, &data).0, 4);
+    refused(&data, &[]);
+    assert_unchanged(&data, &before);
+
+    assert_eq!(ironbus("repair --apply --force", &data).0, 3);
+    let left: Vec<_> = left.into_iter().filter(|&record| record != 11).collect();
+    for log in &logs {
+        assert_eq!(readable(log), left);
+    }
+    let (code, human, _) = ironbus("verify", &data);
+    assert_eq!(code, 0, "{human}");
+    assert_all_in(&human, &["note: 2 damaged record(s) were given up earlier"]);
+
+    let broker = Broker::start(&data, &["--compact"]);
+    let mut client = connect(&broker);
+    for stream in ["", "orders"] {
+        client.subscribe_to(stream, "others").unwrap();
+        let messages = client.fetch(100).unwrap().messages;
+        let offsets: Vec<_> = messages.iter().map(|message| message.offset).collect();
+        assert_eq!(offsets, left);
+    }
 }
 
 #[test]

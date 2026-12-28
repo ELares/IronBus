@@ -25,14 +25,17 @@
 //! and tombstone-TTL behavior with no real IO and no wall-clock read.
 
 use crate::fs::Filesystem;
-use crate::naming::{parse_segment_file_name, segment_file_name, segment_ids};
-use crate::segment::{OwnedRecord, SegmentReader, SegmentWriter, StorageError};
+use crate::naming::{parse_segment_file_name, segment_file_name};
+use crate::segment::{
+    Coverage, OwnedRecord, RecoveryScan, SegmentReader, SegmentWriter, StorageError,
+};
 use bytes::Bytes;
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::RecordView;
 use ironbus_core::segment::{CompactionMeta, SegmentFooter, SegmentHeader};
 use ironbus_core::types::{Offset, Seq};
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// The default tombstone retention: 24 hours, in milliseconds. A tombstone (an empty-payload
 /// delete for a key) is retained as a survivor until it is older than this, measured against the
@@ -296,6 +299,9 @@ where
     // create_new can never clobber an existing segment: a fresh, never-recycled id (ADR 0002).
     let file = fs.create_new(&name)?;
     let mut writer = SegmentWriter::create_compacted(file, header)?;
+    // A power loss can leave any part of what is not synced yet. Without its header, nobody could tell that the file is not
+    // finished.
+    writer.sync()?;
     let mut last_seq = Seq::new(base_seq);
     for rec in &survivors.keep {
         // This leaves out the mark of a numbered message ([`crate::producers`]). The last message of its producer can be
@@ -549,22 +555,64 @@ pub fn is_recoverable_segment_name(name: &str) -> bool {
     parse_segment_file_name(name).is_some()
 }
 
-/// Whether the data directory contains at least one COMPACTED (v2) segment (#337). Recovery uses
-/// this cheap probe to decide whether it must run the v2-aware overlapping-range reconciliation, or
-/// fall through to the unchanged v1 recovery for an all-ordinary directory. It stops at the first
-/// compacted one. If a header cannot be read, recovery finds out what that means.
+/// Separates the segments of a log, as `scans` shows them by ascending id, from what an interrupted compaction has left behind.
+/// Returns those of the log in the order of their records, and the ids of the other files.
 ///
-/// # Errors
-/// Propagates an IO error.
-pub fn directory_has_compacted_segment<F: Filesystem>(fs: &F) -> Result<bool, StorageError> {
-    for id in segment_ids(fs)? {
-        match SegmentReader::open(fs.open(&segment_file_name(id))?) {
-            Ok(reader) if reader.header().is_compacted() => return Ok(true),
-            Ok(_) | Err(StorageError::Segment(_)) => {}
-            Err(e) => return Err(e),
-        }
+/// A compaction writes a segment that takes the place of older ones, and deletes these when it is safe on the disk. So after a
+/// crash, some of the records can be there twice:
+/// - If the new segment is whole, the older ones are not needed any more.
+/// - If it is not, but they still have all of its records, the compaction was interrupted before that. The new segment can also
+///   have been finished and then damaged, but that makes no difference.
+/// - If they do not, the new segment is damaged, and nothing else has these records.
+pub(crate) fn sort_out(mut scans: Vec<RecoveryScan>) -> (Vec<RecoveryScan>, Vec<u64>) {
+    let id = |scan: &RecoveryScan| scan.header.segment_id;
+    let compacted = scans.iter().filter(|scan| scan.covers.is_some());
+    let compacted: Vec<u64> = compacted.map(id).collect();
+    let mut leftovers = Vec::new();
+    if compacted.is_empty() {
+        return (scans, leftovers);
     }
-    Ok(false)
+    // The last compaction comes first, because it can have replaced segments that were compacted before.
+    for new in compacted.into_iter().rev() {
+        let Some(scan) = scans.iter().find(|scan| id(scan) == new) else {
+            continue; // replaced
+        };
+        let range = scan.offsets();
+        let is_whole = scan.damaged.is_empty() && matches!(&scan.covers, Some(Coverage::Known(_)));
+        let older = scans.iter().filter(|scan| id(scan) < new);
+        let superfluous: Vec<u64> = if !is_whole && has_all(&range, older.clone()) {
+            vec![new]
+        } else {
+            let is_inside =
+                |older: &Range<u64>| range.start <= older.start && older.end <= range.end;
+            let inside = older.filter(|scan| is_inside(&scan.offsets()));
+            inside.map(id).collect()
+        };
+        scans.retain(|scan| !superfluous.contains(&id(scan)));
+        leftovers.extend(superfluous);
+    }
+    leftovers.sort_unstable();
+    scans.sort_by_key(|scan| scan.offsets().start);
+    for i in 0..scans.len() {
+        let before = i.checked_sub(1).map(|before| scans[before].offsets().end);
+        let after = scans.get(i + 1).map(|after| after.offsets().start);
+        scans[i].settle_coverage(before, after);
+    }
+    (scans, leftovers)
+}
+
+/// Whether there is no gap in `range` where none of these segments has records, or has had them before a compaction.
+fn has_all<'a>(range: &Range<u64>, segments: impl Iterator<Item = &'a RecoveryScan>) -> bool {
+    let mut offsets: Vec<Range<u64>> = segments.map(RecoveryScan::offsets).collect();
+    offsets.sort_unstable_by_key(|offsets| offsets.start);
+    let end = offsets.iter().fold(range.start, |end, offsets| {
+        if offsets.start <= end {
+            end.max(offsets.end)
+        } else {
+            end
+        }
+    });
+    range.end <= end
 }
 
 #[cfg(test)]
@@ -573,6 +621,7 @@ mod tests {
     use crate::fs::InMemoryFs;
     use crate::io::RandomAccessFile;
     use crate::log::{Append, DamagedSegments, Log, LogConfig};
+    use crate::naming::segment_ids;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::RecordFlags;
 
