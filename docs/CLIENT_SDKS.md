@@ -305,6 +305,9 @@ let offset = client.transact(&txn, "", &message, || {
 })?;
 ```
 
+If the broker cannot take the message, `transact` fails before it runs your closure. A delay of the
+message begins with the commit, but its TTL begins before the closure.
+
 ## Streams with partitions or priority levels
 
 A stream with **partitions** has several logs. Each message goes to one of them: those with
