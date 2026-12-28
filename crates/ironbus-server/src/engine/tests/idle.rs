@@ -276,6 +276,51 @@ fn a_compaction_goes_on_without_a_request() {
     }
 }
 
+/// If the last message of a log is a deletion, a compaction can remove it before another one comes. A consumer that has not
+/// read it yet goes on after it.
+#[test]
+fn a_deletion_at_the_end_can_go_before_it_is_read() {
+    // It has to be in the same partition as the others.
+    let two = PartitionCount::new(2).unwrap();
+    let is_there = |key: &[u8; 1]| ironbus_core::partition::partition_for_key(key, two).get() == 1;
+    let deleted = (0..=9).map(|key| [key]).find(is_there).unwrap();
+    for kind in kinds::<Fs>() {
+        let name = kind.name;
+        if name == "shared" {
+            continue; // this log is never compacted
+        }
+        let config = EngineConfig {
+            storage_mode: kind.storage_mode,
+            max_age_ms: 800_000,
+            ..config(10, 5)
+        };
+        let mut e = start(Fs::new(), &config);
+        (kind.declare)(&mut e).unwrap();
+        e.set_compaction_config(CompactionConfig {
+            tombstone_ttl_ms: 1_000,
+            ..CompactionConfig::enabled()
+        });
+        kind.publish(&mut e, 0).unwrap();
+        for payload in [&b"content"[..], b""] {
+            try_publish_to(&mut e, kind.stream, &deleted, payload).unwrap();
+        }
+        // The segment is finished after a while, although nothing is published, so that its messages can go in time.
+        wait(&mut e, 200_000);
+        assert_eq!(kind.log(&e).durable_record_count(), 1, "{name}");
+
+        assert_eq!(kind.read(&mut e, "g"), Some(0), "{name}");
+        match (kind.poll)(&mut e, "g", 0) {
+            Ok(Poll::Compacted { from, to }) => {
+                assert_eq!((from.get(), to.get()), (1, 3), "{name}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        assert_eq!(kind.read(&mut e, "g"), None, "{name}");
+        kind.publish(&mut e, 3).unwrap();
+        assert_eq!(kind.read(&mut e, "g"), Some(3), "{name}");
+    }
+}
+
 /// A stream can be closed in the middle of a compaction. The broker must not look for it for ever then.
 #[test]
 fn a_compaction_ends_with_its_stream() {

@@ -354,7 +354,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(None);
         }
         match source.read(offset) {
-            Ok(Ok(record)) => Ok(Some(record).filter(|record| record.offset == offset)),
+            Ok(Ok(record)) => Ok(record.filter(|record| record.offset == offset)),
             Ok(Err(_)) | Err(EngineError::MissingRecord { .. }) => Ok(None),
             Err(error) => Err(error),
         }

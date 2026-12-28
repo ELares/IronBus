@@ -6648,6 +6648,14 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(None)
     }
 
+    /// Whether a compaction has written the segment that has `offset`. Then there need not be a message at this offset, and if
+    /// nothing was published since, there need not be one after it either.
+    #[must_use]
+    pub fn is_compacted(&self, offset: Offset) -> bool {
+        let segment = self.segments.get(self.segment_index_for(offset.get()));
+        segment.is_some_and(|segment| segment.compacted_covered.is_some())
+    }
+
     /// The index in `segments` of the segment whose range holds `offset` (the slot with
     /// the largest `base_offset` not exceeding `offset`). Callers guarantee `offset` is
     /// at least the oldest base offset.

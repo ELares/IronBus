@@ -10,7 +10,7 @@ use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::limited::LimitedFs;
-use ironbus_storage::log::{Append, Log, LogConfig};
+use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
 use ironbus_storage::naming::{segment_file_name, segment_ids};
 use ironbus_storage::segment::{OwnedRecord, StorageError};
 use ironbus_storage::shared_wal::SharedWal;
@@ -622,6 +622,30 @@ fn damage_in_a_compacted_segment_costs_no_other_message() {
             }
             assert_eq!(log.damaged(), missing, "{seed}, {max}");
         }
+    }
+}
+
+/// A start that finds damage in a compacted segment also knows where its other messages are. So a read does not go through
+/// all that come before the one that it wants.
+#[test]
+fn a_start_makes_the_index_of_a_damaged_compacted_segment() {
+    let (log, _, left) = compacted(&[1_000; 200]);
+    let ids = segment_ids(log.filesystem()).unwrap().into_iter();
+    let files = ids.map(|id| log.filesystem().open(&segment_file_name(id)).unwrap());
+    let file = files.max_by_key(|file| file.len().unwrap()).unwrap();
+    let damaged = 5;
+    let before = left[..damaged].iter().map(OwnedRecord::encoded_len);
+    let at = SEGMENT_HEADER_LEN + before.sum::<usize>() + 500;
+    file.write_all_at(b"!", at as u64).unwrap();
+    let (fs, disk) = FaultFs::new(log.filesystem().inner().clone());
+    let accept = config().with_damaged_segments(DamagedSegments::Accept);
+    let log = Log::open(fs, ManualClock::new(), accept).unwrap();
+    for message in &left[damaged + 1..] {
+        let before = disk.read_bytes();
+        let read = log.read_from(message.offset, 1).unwrap();
+        assert_eq!(read, std::slice::from_ref(message));
+        let taken = disk.read_bytes() - before;
+        assert!(taken <= 4 * STRIDE as u64, "{:?}: {taken}", message.offset);
     }
 }
 

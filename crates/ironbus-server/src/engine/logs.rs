@@ -69,15 +69,22 @@ impl<F: Filesystem, C: Clock + Clone> Source<'_, F, C> {
         }
     }
 
-    /// The message at `offset`, or the next one if compaction has removed that one.
+    /// The message at `offset`, or the next one if compaction has removed that one. `None` if it has also removed all that came
+    /// after it.
     pub(super) fn read(
         &self,
         offset: Offset,
-    ) -> Result<Result<OwnedRecord, DamagedRange>, EngineError> {
-        match self {
-            Source::Log(log) => read_one(log.read_from(offset, 1), offset),
+    ) -> Result<Result<Option<OwnedRecord>, DamagedRange>, EngineError> {
+        let read = match self {
+            Source::Log(log) => match read_one(log.read_from(offset, 1), offset) {
+                Err(EngineError::MissingRecord { .. }) if log.is_compacted(offset) => {
+                    return Ok(Ok(None));
+                }
+                read => read,
+            },
             Source::Shared(wal, stream) => read_one(wal.read_at(stream, offset.get()), offset),
-        }
+        };
+        Ok(read?.map(Some))
     }
 }
 
