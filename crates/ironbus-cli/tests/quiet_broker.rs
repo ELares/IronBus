@@ -21,7 +21,8 @@ fn metrics(health: &str) -> String {
 }
 
 /// Messages become too old, and with the level `interval`, confirmed ones have to be synced soon. The metrics say what was true
-/// before the broker looked what is due, so the first ones after a pause show what it has done without a request.
+/// before the broker looked what is due, so the first ones after a pause show what it has done without a request. A new message
+/// also deletes old ones, so only those count that go during the pause.
 ///
 /// The part of the broker that waits for requests depends on the durability level.
 #[test]
@@ -37,6 +38,11 @@ fn a_broker_does_what_is_due_without_a_request() {
             "800",
         ];
         let (broker, health) = Broker::start_with_health(data.path(), &settings);
+        let deleted = |metrics: &str| {
+            let name = "\nironbus_segments_reaped_total ";
+            let (_, rest) = metrics.split_once(name).unwrap();
+            rest.lines().next().unwrap().parse::<u64>().unwrap()
+        };
         // A computer that is very busy gets more time.
         let is_done = [3, 9, 27].into_iter().any(|seconds| {
             let mut client = broker.connect();
@@ -44,11 +50,11 @@ fn a_broker_does_what_is_due_without_a_request() {
                 client.produce(&message(b"message")).unwrap();
             }
             drop(client);
+            let deleted_before = deleted(&metrics(&health));
             std::thread::sleep(Duration::from_secs(seconds));
             let metrics = metrics(&health);
             let is_synced = metrics.contains("\nironbus_durability_unsynced_bytes 0\n");
-            let is_deleted = !metrics.contains("\nironbus_segments_reaped_total 0\n");
-            is_synced && is_deleted
+            is_synced && deleted(&metrics) > deleted_before
         });
         assert!(is_done, "{level}");
     }

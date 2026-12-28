@@ -5294,7 +5294,7 @@ fn resolve_subject_cached(
     let subj = Subject::parse_literal(subject).map_err(EngineError::InvalidSubject)?;
     // Resolve through the cache against the shared wait-free snapshot, then reduce single-home over the
     // cached target slice WITHOUT cloning the whole Vec (only the one routed id is cloned on the happy
-    // path).
+    // path). A stream counts once, however many of its patterns match.
     let reduce = |bound: &[StreamId]| {
         let Some(tenant) = owner else {
             return single_home(bound);
@@ -16224,6 +16224,31 @@ pub(crate) mod tests {
             "the ambiguous reject names the count: {}",
             String::from_utf8_lossy(&body)
         );
+    }
+
+    /// A stream can have several patterns that match a subject. It is no less clear then where a message belongs, and a
+    /// consumer can subscribe by such a subject, too.
+    #[test]
+    fn the_patterns_of_a_stream_can_overlap() {
+        for stream in ["orders", ""] {
+            let (e, mut s, mut out) = connect_streams();
+            let mut answer = |request: &[u8]| {
+                out.clear();
+                s.process(&e, request, &mut out).unwrap();
+                one_response(&out)
+            };
+            for pattern in ["order.>", "order.us.*", "order.us.created"] {
+                let bind = bind_frame(stream.as_bytes(), pattern.as_bytes());
+                assert_eq!(answer(&bind).0, FrameType::Ok);
+            }
+            for payload in [b"0", b"1"] {
+                let publish = pubsub_frame(b"order.us.created", payload);
+                assert_eq!(answer(&publish).0, FrameType::PubAck, "{stream:?}");
+            }
+            let subscribe = subsub_frame(b"order.us.created", b"g", 0);
+            assert_eq!(answer(&subscribe).0, FrameType::Ok, "{stream:?}");
+            assert_eq!(e.engine_mut().stream_head(stream), Offset::new(2));
+        }
     }
 
     #[test]
