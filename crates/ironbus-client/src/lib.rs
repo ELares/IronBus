@@ -831,9 +831,9 @@ pub enum ConfirmOutcome {
     /// confirmation out: it will never arrive. The record stayed durable (its `PubAck` was returned),
     /// but its consumption is unconfirmed.
     TimedOut,
-    /// The record was dead-lettered (poison / force-reaped) or the broker's bounded confirm registry
-    /// dropped the pending confirmation before any consumer acked it: the consumed confirmation can
-    /// never be satisfied. The record stayed durable; only its consumed-confirmation is lost.
+    /// No consumer of the broker's designated group will ever ack the record. One has rejected it, it was delivered too often,
+    /// it is too old, the group has a filter that does not match, or it was deleted, compacted or damaged. Or too many
+    /// producers waited for a consumer, and the broker has forgotten this one.
     DeadLettered,
     /// The CLIENT-side wait elapsed before any terminal `ProduceConfirm` arrived (distinct from the
     /// BROKER-side `TimedOut`: this is the local deadline the caller passed expiring). The record is
@@ -2126,12 +2126,8 @@ impl Client {
     ///   `PubAck` after the covering group-commit fsync (I2: durable-on-return) and returns
     ///   `Ok(Some(offset))`. Wire-identical to [`Client::produce`].
     /// - [`AckLevel::ServerAndClientAck`] (Level 2): sets the ack-level field to 2 in the PUB flags and
-    ///   awaits the `PubAck`, returning `Ok(Some(offset))`. The server FALLS BACK to the Level-1
-    ///   await for THIS phase (#495): the record is accepted and acked exactly like Level 1, and the
-    ///   out-of-band consumer-ack notification (the `ProduceConfirm` frame, #497) is NOT delivered yet,
-    ///   so the returned offset reflects server-durability, not consumer-ack. When #497 lands this
-    ///   method's Level-2 path is where the producer-side confirmation wait is added; until then it is
-    ///   a Level-1-equivalent await with the Level-2 intent recorded on the wire.
+    ///   awaits the `PubAck`, returning `Ok(Some(offset))`. So the message is stored, but no consumer has to have it yet.
+    ///   [`Client::produce_confirmed`] also waits for that.
     ///
     /// This is ADDITIVE: [`Client::produce`], [`Client::produce_window`], and
     /// [`Client::produce_fire_and_forget`] are unchanged. A `flags` with no ack-level / faf bit is
@@ -2162,9 +2158,8 @@ impl Client {
                 };
                 self.produce(&leveled).map(Some)
             }
-            // Level 2: set the ack-level field to 2 on the wire and await the PubAck. The server accepts
-            // and acks it like Level 1 for THIS phase (#495); the producer-notify ProduceConfirm wait is
-            // #497. `produce` forces the faf bit clear, so the level-2 publish is at-least-once.
+            // Level 2: set the ack-level field to 2 on the wire and await the PubAck. `produce` forces the faf bit clear, so
+            // the level-2 publish is at-least-once.
             AckLevel::ServerAndClientAck => {
                 let leveled = PubBody {
                     flags: with_ack_level_bits(message.flags, AckLevel::ServerAndClientAck),

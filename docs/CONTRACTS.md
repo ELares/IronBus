@@ -773,7 +773,7 @@ numbers, planes, and purposes:
 
 | tag | FrameType | plane / direction | purpose |
 |-----|-----------|-------------------|---------|
-| 22  | `ProduceConfirm` | server to client | Level-2 consumed-confirmation for an opted-in produce: `offset` (8B LE) + one-byte status (0 consumed, 1 timed-out, 2 dead-lettered). It does not name a stream, so there are none but for the default stream of the broker: a publish with level 2 of a tenant, or to a named stream, gets `Err` (#494, #497) |
+| 22  | `ProduceConfirm` | server to client | What became of a message that was published with level 2: `offset` (8B LE) + one-byte status, see [the statuses](#produceconfirmbody-wire-body-of-produceconfirm). It does not name a stream, so there are none but for the default stream of the broker: a publish with level 2 of a tenant, or to a named stream, gets `Err` (#494, #497) |
 | 23  | `Fetch` | client to server | batched work-group pull; answered with the existing `Deliver`/advisory frames terminated by one `FlowEnd` (#464) |
 | 24  | `StreamFetch` | client to server | Tier-S window fetch: `start_offset` + caps, plus the ADDITIVE optional `start_time_ms`/`end_time_ms` seek-by-time block appended inside `field_len` only when a time bound is present, so an offset-only fetch is byte-identical (#543, #772). The reply starts with one `GapMarker` or `Truncated` if the messages at `start_offset` are damaged (#1074), and ends before damage that comes later, so the next fetch starts with it. Records that compaction removed are left out without one: the offsets jump. The reply also ends before a compressed message that the broker cannot decompress for a client without `CONNECT_FLAG2_COMPRESSED_DELIVERY`. If there is nothing before it, the reply is an `Err` that names the message (#1066) |
 | 25  | `StreamCommit` | client to server | Tier-S cumulative cursor commit for a streaming group (#550) |
@@ -891,6 +891,29 @@ it; no unbounded value is representable on the wire. The negotiated credit then 
 pull (the existing `consumer_credit` / `consumer_credit_bytes` flow control, see
 [FLOW_CONTROL.md](FLOW_CONTROL.md)). The `Connect`/`Info` FrameType tags (1, 2) are UNCHANGED: only the
 previously-empty BODY gained this additive, version-prefixed format, so the frozen tag freeze holds.
+
+### ProduceConfirmBody (wire body of `ProduceConfirm`)
+
+Source: `message.rs`. A producer that publishes with level 2 gets this after the `PubAck` with the same
+`offset`, as soon as something has become of the message. What counts is what the consumers of the
+default group do, the one without a name. Other groups do not matter.
+
+| field    | type | width | notes |
+|----------|------|-------|-------|
+| `offset` | u64  | 8     | that of the `PubAck` |
+| `status` | u8   | 1     | see below; a client must accept numbers that it does not know |
+
+| status | meaning |
+|--------|---------|
+| 0 | A consumer has confirmed the message |
+| 1 | Nothing has become of it for 5 minutes. A consumer can still get it |
+| 2 | No consumer will confirm it: one has rejected it, it was delivered too often, it is too old, the group has a filter that does not match, or it was deleted, compacted or damaged. Also if more than 65,536 messages wait for a consumer; then this goes to the producer of the oldest one |
+
+The broker only sends this while it answers the connection anyway, so a client that waits for it has
+to send something from time to time, for example a `Ping`. A repeated message (`PubAckDuplicate`) has
+none of its own, and after a restart of the broker there are none for the messages from before. A streaming
+consumer confirms everything before the offset that it commits, also messages that compaction has
+removed.
 
 ### PubBody (wire body of `Pub`)
 

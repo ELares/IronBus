@@ -690,6 +690,7 @@ mod tests {
     use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
     use crate::io::RandomAccessFile;
+    use crate::io::Reservation;
     use crate::limited::LimitedFs;
     use crate::log::{DamagedSegments, HOUSEKEEPING_PAUSE_NANOS};
     use crate::sim::SplitMix64;
@@ -1137,7 +1138,7 @@ mod tests {
         for free in (0..600).step_by(20) {
             let disk = InMemoryFs::new();
             let (fs, space) = LimitedFs::new(disk.clone(), 1 << 30);
-            space.set_reservation(crate::io::Reservation::Nothing);
+            space.set_reservation(Reservation::Nothing);
             let mut store = start(&fs).unwrap();
             let ids: Vec<Vec<u8>> = (0..5_u8).map(|id| vec![id]).collect();
             for id in &ids {
@@ -1305,9 +1306,14 @@ mod tests {
         assert!(space.free() >= KEPT_FREE - written, "{written}");
         assert!(is_refused(&mut store));
 
+        // Not more than there is, also on a disk where this would only be noticed later.
         space.set_free(0);
-        let refused = store.log.append_urgent(&message(&vec![b'x'; 200_000]));
-        assert!(matches!(refused, Err(StorageError::DiskFull(_))));
+        for reservation in [Reservation::Kept, Reservation::Nothing] {
+            space.set_reservation(reservation);
+            let refused = store.log.append_urgent(&message(&vec![b'x'; 200_000]));
+            assert!(matches!(refused, Err(StorageError::DiskFull(_))));
+        }
+        store.log.sync().unwrap();
     }
 
     /// The messages have to be stored again before the old ones can be deleted. If there is no space for them, the broker
@@ -1317,7 +1323,7 @@ mod tests {
         let disk = InMemoryFs::new();
         let config = start_with_much_to_delete(&disk, &[b'x'; 1_000]);
         let (fs, space) = LimitedFs::new(disk.clone(), 1 << 30);
-        space.set_reservation(crate::io::Reservation::Nothing);
+        space.set_reservation(Reservation::Nothing);
         let clock = Arc::new(ManualClock::new());
         let mut store =
             TxnStore::open(&fs, Arc::clone(&clock), LogConfig::default(), config).unwrap();

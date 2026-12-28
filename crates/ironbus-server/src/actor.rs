@@ -255,6 +255,8 @@ pub struct OwnedAppend {
     /// flags. Defaults to [`AckLevel::ServerAck`] (Level 1), the old-client / no-level-bit encoding,
     /// so every existing constructor and an old client are unchanged.
     pub ack_level: ironbus_proto::message::AckLevel,
+    /// The connection that waits until a consumer has confirmed the message (level 2, #497). `None` if nobody does.
+    pub confirm_to: Option<MemberId>,
 }
 
 impl OwnedAppend {
@@ -2241,6 +2243,7 @@ fn produce_once<F: Filesystem, C: Clock + Clone>(
         // the real actor's QoS-0 contract.
         Ok(AppendOutcome::Appended(offset)) => {
             engine.retry_budget_record_accept();
+            wait_for_consumer(engine, append, offset);
             match engine.commit_batch() {
                 Ok(()) if append.fire_and_forget => ProduceOutcome::FireAndForgetAppended(offset),
                 Ok(()) => ProduceOutcome::Appended(offset),
@@ -3696,6 +3699,7 @@ fn process_produce<F, C>(
             // twin of the cluster ack-level counters. Allocation-free (a fixed-index array bump under
             // the actor's single-writer lock).
             engine.record_produce_ack_level(append.ack_level);
+            wait_for_consumer(engine, append, offset);
             // A fire-and-forget (QoS-0) produce is appended durably exactly like a normal produce
             // (covering group-commit fsync) but gets NO `PubAck`, so park it as the no-ack outcome; a
             // normal produce parks as `Appended`. (A Level-0 produce carries `reply: None`, so even
@@ -3741,6 +3745,18 @@ fn process_produce<F, C>(
         Err(e) => {
             send_outcome(&reply, ProduceOutcome::Failed(e));
         }
+    }
+}
+
+/// If the producer of this message waits until a consumer has confirmed it, the engine has to know that now. After the commit,
+/// a consumer can be faster than the producer's own connection.
+fn wait_for_consumer<F: Filesystem, C: Clock + Clone>(
+    engine: &mut Engine<F, C>,
+    append: &OwnedAppend,
+    offset: Offset,
+) {
+    if let Some(member) = append.confirm_to {
+        engine.register_l2_confirm(offset, member);
     }
 }
 
@@ -4026,6 +4042,7 @@ mod tests {
             enqueue_monotonic_nanos: 0,
             fire_and_forget: false,
             ack_level: ironbus_proto::message::AckLevel::ServerAck,
+            confirm_to: None,
         }
     }
 
@@ -4060,6 +4077,7 @@ mod tests {
             enqueue_monotonic_nanos: 0,
             fire_and_forget: false,
             ack_level: ironbus_proto::message::AckLevel::ServerAck,
+            confirm_to: None,
         }
     }
 

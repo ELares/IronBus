@@ -768,7 +768,7 @@ pub struct Session {
     /// everything, if the stream has neither.
     part: StreamPart,
     /// Whether this connection has EVER published a Level-2 (server+client-ack) produce (#497): set
-    /// when an L2 publish is registered for confirmation, and NEVER cleared. It is the gate that keeps
+    /// before an L2 publish goes to the actor, and NEVER cleared. It is the gate that keeps
     /// the per-pass `ProduceConfirm` drain off the actor for a connection that never opted into Level 2
     /// — CRITICALLY a ping-only or pure-consumer connection, which must answer a `Ping` WITHOUT touching
     /// the actor so a stalled produce fsync on another connection cannot head-of-line-block it (#177,
@@ -778,10 +778,9 @@ pub struct Session {
     /// connection that did not. `false` by default, so an L0/L1-only connection is byte-for-byte
     /// unchanged.
     produced_l2: bool,
-    /// A Level-2 confirm that is ready while the cluster still WITHHOLDS the ack of its produce (#719). It
-    /// can only be one, because a produce is registered for its confirm when it is at the front of
-    /// `parked`, and only the front waits for the replicas.
-    early_confirm: Option<ReadyConfirm>,
+    /// What became of messages whose own acks are not out yet, because the cluster still WITHHOLDS them (#719). There are at
+    /// most as many as in `parked`.
+    early_confirms: Vec<ReadyConfirm>,
     /// The group of producers that this connection belongs to since its last `TxnListen` (#640), or `None` without one. The
     /// broker asks these producers what became of transactions that any of them has prepared.
     txn_listener_group: Option<Vec<u8>>,
@@ -1454,36 +1453,20 @@ impl Session {
         // actor and their acks belong on the wire before the close (the invariant), and the first error
         // still wins (a drain error after a loop error is the same fatal engine event, subsumed).
         let level0_flushed = self.flush_level0(engine);
+        // In the middle of an answer, no client expects anything else.
+        let is_in_answer = self.unfinished.is_some();
+        // The order matters, see there.
+        if !is_in_answer {
+            self.fetch_confirms(engine);
+        }
         let drained = if result.is_err() {
             drain_parked(engine, member_id, &mut parked, out)
         } else {
             release_ready_prefix(engine, member_id, &mut parked, out)
         };
-        // Drain any READY Level-2 `ProduceConfirm`s for THIS producer connection onto the wire (#497),
-        // so a producer awaiting a confirm receives it on its next pass. A confirm becomes ready when a
-        // consumer in the designated group acks the record (or it dead-letters / force-reaps / times
-        // out). The client's `produce_confirmed` drives these passes (it interleaves Pings while it
-        // waits), so a confirm is delivered without any out-of-band server push (the thread-per-
-        // connection server only writes a connection's socket from that connection's own pass). A no-op
-        // for a connection with no outstanding L2 confirms, so L0/L1 producers and consumers are
-        // byte-for-byte unchanged. Drained even on an error exit: the confirms belong on the wire before
-        // the connection closes, exactly like the parked acks above.
-        //
-        // GATED on `produced_l2`: a connection that has NEVER published a Level-2 produce never routes
-        // the drain through the actor, so a ping-only or pure-consumer connection answers a `Ping`
-        // WITHOUT touching the actor and a stalled produce fsync elsewhere cannot head-of-line-block it
-        // (#177, invariant 4). A connection that DID produce L2 opted into the protocol and its
-        // `produce_confirmed` tolerates the wait, so the head-of-line property holds for everyone else.
-        //
-        // The confirm for the one produce whose ack the cluster WITHHOLDS (#719) stays here: its producer
-        // could not place it before it has the ack. In the middle of an answer, no client expects anything else.
-        let is_in_answer = self.unfinished.is_some();
-        if self.produced_l2 && !is_in_answer {
-            let withheld = match parked.front().map(|p| &p.waits_for) {
-                Some(WaitsFor::Replicas(offset)) => Some(*offset),
-                _ => None,
-            };
-            drain_produce_confirms(engine, member_id, withheld, &mut self.early_confirm, out);
+        // Even on an error exit: the confirms belong on the wire before the connection closes, exactly like the parked acks.
+        if !is_in_answer {
+            self.write_confirms(&parked, out);
         }
         // This is the only place where a producer hears that the broker wants to know what became of a transaction (#640). In
         // the middle of an answer, no client expects anything else.
@@ -1499,6 +1482,50 @@ impl Session {
             Err(e) => Err(e),
             Ok(progress) => level0_flushed.and(drained).map(|()| progress),
         }
+    }
+
+    /// Gets from the engine what became of the messages that this producer has published with level 2 (#497).
+    ///
+    /// This has to come before the acks that are ready are written, so that no confirm can come before the ack of its message: a
+    /// consumer only gets a message after the actor has sent the outcome of the produce. So the ack of every message that is
+    /// confirmed now is out already, or is ready, unless the cluster withholds it.
+    ///
+    /// GATED on `produced_l2`: a connection that has NEVER published a Level-2 produce never routes
+    /// this through the actor, so a ping-only or pure-consumer connection answers a `Ping`
+    /// WITHOUT touching the actor and a stalled produce fsync elsewhere cannot head-of-line-block it
+    /// (#177, invariant 4). A connection that DID produce L2 opted into the protocol and its
+    /// `produce_confirmed` tolerates the wait, so the head-of-line property holds for everyone else.
+    fn fetch_confirms<F, C, E>(&mut self, engine: &E)
+    where
+        F: Filesystem + 'static,
+        C: Clock + Clone + 'static,
+        E: EngineAccess<F, C>,
+    {
+        if !self.produced_l2 {
+            return;
+        }
+        let member = self.member_id.0;
+        // If the actor is gone, the connection ends, too.
+        if let Ok(ready) = engine.with(move |e| e.drain_l2_confirms(member)) {
+            self.early_confirms.extend(ready);
+        }
+    }
+
+    /// Writes what [`Session::fetch_confirms`] has got, except for messages whose acks are still in `parked`. Their producer
+    /// could not place it yet. The server only writes to a connection while it answers a request of it, so a client that waits
+    /// for a confirm sends a `Ping` from time to time.
+    fn write_confirms(&mut self, parked: &VecDeque<ParkedPub>, out: &mut Vec<u8>) {
+        let withheld = match parked.front().map(|p| &p.waits_for) {
+            Some(WaitsFor::Replicas(offset)) => offset.get(),
+            _ => u64::MAX,
+        };
+        self.early_confirms.retain(|confirm| {
+            let is_early = confirm.offset >= withheld;
+            if !is_early {
+                write_produce_confirm(confirm, out);
+            }
+            is_early
+        });
     }
 
     /// Whether this connection has at-least-once produces PARKED in its pipelined window (#1045) whose
@@ -1519,8 +1546,8 @@ impl Session {
     /// non-blocking read WOULD BLOCK while the window is non-empty: the socket has no new bytes, so a
     /// client that pipelined W produces and is waiting on their acks is unblocked by releasing the front
     /// ack (it can then send more). This is what keeps a bounded-window producer from deadlocking under
-    /// the non-blocking pass. Preserves #719/#497: the release goes through the SAME gated write +
-    /// confirm registration as every other drain path ([`release_parked_outcome`]).
+    /// the non-blocking pass. Preserves #719: the release goes through the SAME gated write as every other
+    /// drain path ([`write_pub_reply_gated`]).
     ///
     /// # Errors
     /// [`SessionError::EngineFatal`]/[`SessionError::ActorGone`] if the front produce's outcome is fatal
@@ -2204,11 +2231,11 @@ impl Session {
         let ack_level = pub_ack_level(msg.flags);
         // Whether this publish wants a Level-2 consumer-ack confirmation in addition to its durability
         // `PubAck` (#497). Only the at-least-once L2 level does; L0 (no reply) and L1 do not.
-        let wants_confirm = matches!(ack_level, AckLevel::ServerAndClientAck);
+        let confirm_to = matches!(ack_level, AckLevel::ServerAndClientAck).then_some(member_id);
         // Mark the connection as having opted into Level 2 (#497) so its passes drain confirms. Set at
         // parse time, BEFORE the produce is even submitted: it never clears, and it is what keeps the
         // per-pass confirm drain OFF the actor for an L0/L1-only or ping-only connection (#177).
-        if wants_confirm {
+        if confirm_to.is_some() {
             // A confirmation says at which offset the message is, but not in which stream. So there are only some for the
             // default stream of the broker, and a tenant would wait for one that never comes.
             if self.tenant.is_some() {
@@ -2286,6 +2313,7 @@ impl Session {
             // connection thread (#830), so the single-writer actor stores the checksum instead of
             // computing it on its serialized path.
             body_checksums: Some(BodyChecksums::compute(msg.key, msg.headers, msg.payload)),
+            confirm_to,
             ..owned_append(&msg, None, engine.now_monotonic_nanos())
         };
         // DISTRIBUTED-TRACING PRODUCER span (#770): emitted for an ACCEPTED produce (all pre-submit
@@ -2318,7 +2346,7 @@ impl Session {
             self.level0_pending.push(append);
             return Ok(());
         }
-        // LEVEL 1 / LEVEL 2 (at-least-once; L2 falls back to L1 this phase): SUBMIT the produce to the
+        // LEVEL 1 / LEVEL 2 (at-least-once): SUBMIT the produce to the
         // actor WITHOUT awaiting (#450) and PARK the pending ack. The caller releases parked acks in
         // FIFO submission order, so the reply this produce eventually gets is byte-identical to the
         // awaited path's, only written later in the same pass. The submission still blocks on a FULL
@@ -2332,7 +2360,6 @@ impl Session {
         parked.push_back(ParkedPub {
             waits_for: WaitsFor::Outcome(submission),
             fire_and_forget,
-            wants_confirm,
             submitted: engine.has_client_ack_gate().then(Instant::now),
         });
         Ok(())
@@ -5501,38 +5528,6 @@ fn write_produce_confirm(confirm: &ReadyConfirm, out: &mut Vec<u8>) {
     reply(out, FrameType::ProduceConfirm, &body);
 }
 
-/// Drains every READY Level-2 `ProduceConfirm` for the producer connection `member_id` (#497) and
-/// writes one `ProduceConfirm` frame per terminal onto `out`, FIFO. The terminals are produced
-/// out-of-band by CONSUMER acks (and the dead-letter / force-reap / TTL-timeout failure paths) on
-/// OTHER connection threads, recorded in the engine's bounded registry keyed by this connection's
-/// `member_id`, and drained HERE on this producer's own pass — the only place the blocking
-/// thread-per-connection server may write this socket. A gone actor is a no-op. ADDITIVE: empty for
-/// any connection with no outstanding L2 confirm.
-///
-/// The confirm for the produce at `withheld` is kept in `early` until its ack is out.
-fn drain_produce_confirms<
-    F: Filesystem + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C>,
->(
-    engine: &E,
-    member_id: MemberId,
-    withheld: Option<Offset>,
-    early: &mut Option<ReadyConfirm>,
-    out: &mut Vec<u8>,
-) {
-    let Ok(ready) = engine.with(move |e| e.drain_l2_confirms(member_id)) else {
-        return; // a gone actor: the connection is ending, nothing to deliver
-    };
-    for confirm in early.take().into_iter().chain(ready) {
-        if withheld.is_some_and(|offset| offset.get() == confirm.offset) {
-            *early = Some(confirm);
-        } else {
-            write_produce_confirm(&confirm, out);
-        }
-    }
-}
-
 /// The id of a transaction as its producer knows it. The broker itself knows the transactions of a tenant with the name of the
 /// tenant in front ([`Session::tenant_txn_id`]), and puts it there again when the producer answers. Without a tenant, or if the
 /// id does not begin with its name, it stays as it is.
@@ -5583,10 +5578,6 @@ struct ParkedPub {
     /// Whether the producer marked this publish fire-and-forget (QoS-0, #11): suppresses every
     /// reply frame for this produce, exactly like the awaited path.
     fire_and_forget: bool,
-    /// Whether this publish is Level 2 (server+client ack, #497): in addition to its durability
-    /// `PubAck`, register the durable offset in the engine's bounded confirm registry so a later
-    /// consumer ack fires a `ProduceConfirm`. `false` for L0/L1, so their paths are unchanged.
-    wants_confirm: bool,
     /// When the produce was submitted, for [`QUORUM_ACK_LIMIT`]. `None` without a cluster.
     submitted: Option<Instant>,
 }
@@ -5614,50 +5605,6 @@ enum Wait {
     UpTo(Duration),
 }
 
-/// Writes ONE released produce's wire reply and, for a Level-2 publish (#497), registers its confirm —
-/// part of [`release_front`], which every drain path funnels through. `outcome` is the awaited or polled
-/// disposition; `fire_and_forget`/`wants_confirm` are the parked entry's markers. Returns the offset of the
-/// message if the cluster's gate withholds the reply (#719).
-///
-/// For a Level-2 publish, AFTER its durability `PubAck` is written (the record is durable first, I2),
-/// the durable offset is REGISTERED in the engine's bounded confirm registry against `member_id`, so a
-/// later consumer ack in the designated group fires a `ProduceConfirm` back to this producer. The
-/// registration is layered ON TOP of the unchanged Level-1 reply; L0/L1 (`wants_confirm == false`)
-/// skip it entirely.
-fn release_parked_outcome<
-    F: Filesystem + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C>,
->(
-    engine: &E,
-    member_id: MemberId,
-    outcome: ProduceOutcome,
-    fire_and_forget: bool,
-    wants_confirm: bool,
-    out: &mut Vec<u8>,
-) -> Result<Option<Offset>, SessionError> {
-    // A Level-2 publish whose record became durable registers its offset for the consumer-ack
-    // confirmation, AFTER the durability ack is written below. Only a fresh `Appended` is a new durable
-    // offset to confirm; a dedup hit (`AppendedDuplicate`) returns an ALREADY-confirmed-or-pending
-    // earlier offset, a shed/fence/fatal never became durable, and a fire-and-forget L2 is not a thing
-    // (L2 is at-least-once). So capture the offset to register only on `Appended`.
-    let confirm_offset = match &outcome {
-        ProduceOutcome::Appended(offset) if wants_confirm => Some(*offset),
-        _ => None,
-    };
-    let withheld = write_pub_reply_gated(engine, member_id, outcome, fire_and_forget, out)?;
-    if let Some(offset) = confirm_offset {
-        // Register AFTER the `PubAck` was written: the record is durable (the covering fsync ran before
-        // the actor reported `Appended`) and its durability ack is already on the wire, so the Level-2
-        // confirm wait is strictly layered on top of the Level-1 durability guarantee. A gone actor here
-        // is a no-op (the connection is ending anyway); the registry is bounded, so this can never grow
-        // without bound. With a WITHHELD ack it is registered now as well, because a consumer may be faster
-        // than the replicas; `drain_produce_confirms` then holds the confirm back until the ack is out.
-        let _ = engine.with(move |e| e.register_l2_confirm(offset, member_id));
-    }
-    Ok(withheld)
-}
-
 /// Writes the reply for the FRONT of the parked window and takes it out, waiting as `wait` allows. Returns
 /// `false` if the reply is not there yet, or if the window is empty.
 ///
@@ -5676,7 +5623,6 @@ fn release_front<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineA
     let Some(ParkedPub {
         waits_for,
         fire_and_forget,
-        wants_confirm,
         submitted,
     }) = parked.pop_front()
     else {
@@ -5685,7 +5631,6 @@ fn release_front<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineA
     let still_parked = |waits_for, submitted| ParkedPub {
         waits_for,
         fire_and_forget,
-        wants_confirm,
         submitted,
     };
     let offset = match waits_for {
@@ -5703,15 +5648,7 @@ fn release_front<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineA
             } else {
                 submission.wait()?
             };
-            let withheld = release_parked_outcome(
-                engine,
-                member_id,
-                outcome,
-                fire_and_forget,
-                wants_confirm,
-                out,
-            )?;
-            match withheld {
+            match write_pub_reply_gated(engine, member_id, outcome, fire_and_forget, out)? {
                 Some(offset) => offset,
                 None => return Ok(true),
             }
@@ -5936,6 +5873,7 @@ fn owned_append(
         enqueue_monotonic_nanos,
         fire_and_forget: matches!(ack_level, AckLevel::NoAck),
         ack_level,
+        confirm_to: None,
     }
 }
 
@@ -6141,6 +6079,7 @@ pub(crate) mod tests {
     use ironbus_storage::log::{Append, LogConfig};
     use std::sync::Arc;
 
+    mod confirmations;
     mod consumer;
     mod large;
     mod members;
@@ -14199,6 +14138,7 @@ pub(crate) mod tests {
                 enqueue_monotonic_nanos: 0,
                 fire_and_forget: false,
                 ack_level: ironbus_proto::message::AckLevel::ServerAck,
+                confirm_to: None,
             })
             .unwrap();
         control.wait_for_sync_gate_entered(1);
@@ -14303,6 +14243,7 @@ pub(crate) mod tests {
                 enqueue_monotonic_nanos: 0,
                 fire_and_forget: false,
                 ack_level: ironbus_proto::message::AckLevel::ServerAck,
+                confirm_to: None,
             })
             .unwrap();
         control.wait_for_sync_gate_entered(1);
@@ -15499,7 +15440,10 @@ pub(crate) mod tests {
                 Some(code) => format!("{code:?}"),
                 None => "error".to_string(),
             },
-            FrameType::ProduceConfirm => "confirm".to_string(),
+            FrameType::ProduceConfirm => {
+                let confirm = ironbus_proto::message::decode_produce_confirm(&body);
+                format!("confirm {}", confirm.unwrap().offset)
+            }
             other => format!("{other:?}"),
         };
         decode_all(out).into_iter().map(short).collect()
@@ -15640,7 +15584,7 @@ pub(crate) mod tests {
         engine.committed.set(1);
         assert_eq!(
             pass(&mut producer, &engine, &[pub_frame(b"d")]),
-            ["ack 0", "confirm"]
+            ["ack 0", "confirm 0"]
         );
         assert_eq!(
             (producer.parked_len(), engine.withheld_offset()),
@@ -17659,6 +17603,7 @@ pub(crate) mod tests {
             enqueue_monotonic_nanos: 0,
             fire_and_forget: false,
             ack_level: ironbus_proto::message::AckLevel::ServerAck,
+            confirm_to: None,
         }
     }
 

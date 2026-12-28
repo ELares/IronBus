@@ -130,6 +130,42 @@ fn the_level_interval_syncs_without_a_request() {
     }
 }
 
+/// How long the broker waits for a request depends on what is due next.
+#[test]
+fn the_broker_rests_until_something_is_due() {
+    let config = EngineConfig {
+        durability_level: DurabilityLevel::Interval,
+        flush_interval_ms: 700,
+        ..config(10, 5)
+    };
+    let mut e = start(Fs::new(), &config);
+    let clock = e.log.clock_clone();
+    let rest = |e: &TestEngine<Fs>| e.rest_time().as_millis();
+    e.do_what_is_due();
+    assert_eq!(rest(&e), 10_000);
+    clock.advance_millis(4_000);
+    assert_eq!(rest(&e), 6_000);
+    // Somebody has to end this one.
+    e.set_txn_config(TxnConfig {
+        timeout_ms: 2_000,
+        ..TxnConfig::default()
+    });
+    e.txn_prepare(b"id", "", &append_at(b"message"), b"")
+        .unwrap();
+    assert_eq!(rest(&e), 2_000);
+    // The first message is synced at once, because the last sync was long ago.
+    for _ in 0..2 {
+        e.produce(&append_at(b"message")).unwrap();
+    }
+    assert_eq!(rest(&e), 700);
+    clock.advance_millis(699);
+    assert_eq!(rest(&e), 1);
+    clock.advance_millis(5);
+    assert_eq!(rest(&e), 1);
+    e.do_what_is_due();
+    assert_eq!(rest(&e), 2_000 - 704);
+}
+
 /// Whatever goes wrong, the broker does not try it again and again without a pause.
 #[test]
 fn the_broker_also_rests_after_a_failure() {
