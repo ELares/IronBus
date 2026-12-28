@@ -59,7 +59,7 @@ use ironbus_storage::log::{
     track_producers, Append, AtRestCrypto, Housekeeping, HousekeepingStep, Log, LogConfig,
     ReapOutcome, RetentionBounds, SyncTicket, HOUSEKEEPING_PAUSE_NANOS,
 };
-use ironbus_storage::loss::{LossEvent, LossReport};
+use ironbus_storage::loss::LossAggregate;
 use ironbus_storage::naming::{parse_stream_subdir_name, stream_subdir_name, MAX_STREAM_NAME_LEN};
 use ironbus_storage::partitioned::{
     partition_count_in, PartitionRecovery, PartitionedStream, MAX_PARTITIONS,
@@ -79,6 +79,7 @@ mod expiry;
 mod idle;
 mod in_memory;
 mod logs;
+mod losses;
 mod members;
 mod numbered;
 mod poll;
@@ -1657,10 +1658,9 @@ pub struct Counters {
     /// "how much did consumers lose to force-reap" signal. Saturating.
     ///
     /// CONSUMER-TRUNCATION-derived (#307): this count comes from a force-reap-driven, transient,
-    /// consumer-cursor-dependent runtime event. It is NOT in the durable `LossReport` and NOT
-    /// replay-derivable from the log, so it is NOT reconciled on open: like the operational counters
+    /// consumer-cursor-dependent runtime event. Like the operational counters
     /// it keeps #306's snapshot-only MONOTONIC LOWER BOUND (a `kill -9` can lose the post-snapshot
-    /// increments). The replay-reconcilable RECOVERY-LOSS records live in `records_skipped`.
+    /// increments). The records that a log itself has lost are in `records_skipped`.
     pub truncated_records: u64,
     /// Commits via `ack` (a `term` commits through the same path and is counted here).
     pub acks: u64,
@@ -1676,46 +1676,23 @@ pub struct Counters {
     /// (consumer-safe retention): this is the data-loss-bearing reclamation an operator watches when
     /// running `DropOldest`. Zero under the default `DropNew` policy. Saturating.
     pub segments_force_reaped: u64,
-    /// RECOVERY-LOSS records the durable log implies (#307, #98): the record-count of the loss the
-    /// last recovery dropped (a torn tail or corrupt-skip span the durable `LossReport` records),
-    /// distinct from the CONSUMER-TRUNCATION `truncated_records`. RECOVERY-LOSS-derived, so it is
-    /// genuinely REPLAY-RECONSTRUCTABLE: reconciled on open to
-    /// `max(snapshot, loss_report.total_records_lost_estimate())`, giving a strict cross-restart
-    /// MONOTONIC NON-DECREASING guarantee even across a `kill -9` (the durable loss report survives,
-    /// so the post-snapshot increment is re-derived on the next open). It has NO runtime increment:
-    /// it exists only to be reconciled from the durable log. Exposed as the `ironbus_records_skipped`
-    /// gauge (NOT `_total`, so it stays out of the frozen counter set). Saturating; never lowered.
+    /// The records that were lost when logs were opened, in all logs and since the data directory was
+    /// created (#307, #98): those of an unfinished write at the end of a log, and damaged ones. This is
+    /// about the logs, `truncated_records` is about consumers. A log reports a loss only once, so the
+    /// counters are saved at once then, and a `kill -9` right after the start does not lose it. Exposed as
+    /// the `ironbus_records_skipped` gauge (NOT `_total`, so it stays out of the frozen counter set).
     pub records_skipped: u64,
-    /// RECOVERY-LOSS BYTES the durable log implies (#307, #98): the byte-span complement of
-    /// `records_skipped`, the bytes the last recovery dropped. RECOVERY-LOSS-derived, so it is
-    /// genuinely REPLAY-RECONSTRUCTABLE: reconciled on open to
-    /// `max(snapshot, loss_report.total_bytes_skipped())`, so it is "not lower than before the crash"
-    /// even across a `kill -9` (the durable loss report survives). It has NO runtime increment. It is
-    /// the durable, monotonic recovery-loss byte total, distinct from the per-recovery
-    /// `ironbus_recovery_loss_bytes` GAUGE (which reports only the LAST recovery). Exposed as the
-    /// `ironbus_bytes_skipped` gauge. Saturating; never lowered by reconciliation (always a `max`).
+    /// The bytes of `records_skipped`. The `ironbus_recovery_loss_bytes` GAUGE only has those since the last
+    /// start. Exposed as the `ironbus_bytes_skipped` gauge.
     pub bytes_skipped: u64,
     /// The HIGHEST log offset any skip/loss event reached (#307, #98): a watermark, not a sum.
     ///
-    /// It has TWO contributions with DIFFERENT durability guarantees. At runtime it is raised to
-    /// `max(self, earliest_retained)` on a below-earliest CONSUMER TRUNCATION (a transient,
-    /// non-replay-derivable event, so that contribution keeps #306's snapshot-only lower bound). On
-    /// open it is RECONCILED to `max(checkpoint, replay)` where the replay value is the RECOVERY head
-    /// the durable log recovered to when it dropped a torn tail (a recovery-loss-derived, durable,
-    /// replay-reconstructable UPPER BOUND on the highest skipped offset). The reconciliation never
-    /// lowers it (always a `max`), so the watermark is monotonic non-decreasing; the recovery-derived
-    /// contribution is genuinely restored across a `kill -9`, the consumer-truncation contribution is
-    /// only a snapshot lower bound. Exposed as `ironbus_last_skip_offset`.
+    /// A start raises it to where the log of the default stream goes on after the last loss that it has found,
+    /// and saves that at once. While the broker runs, a consumer raises it that is moved past messages that are
+    /// gone or damaged; a `kill -9` can lose that. Exposed as `ironbus_last_skip_offset`.
     pub last_skip_offset: u64,
-    /// Reconciliation/repair events on open (#307): incremented once each time [`Engine::open`]
-    /// RECONCILES the durable counters snapshot with what the durable log / loss report implies and
-    /// the replay value RAISES a RECOVERY-LOSS value (`records_skipped`, `bytes_skipped`, or the
-    /// recovery-head component of `last_skip_offset`) above the snapshot (so the snapshot alone would
-    /// have resumed too low). Zero when the snapshot already dominated the replay (the common
-    /// clean-shutdown case). It tracks ONLY the replay-reconcilable recovery-loss family, never the
-    /// snapshot-only `truncated_records`. Exposed as `ironbus_counter_checkpoint_repair_total`, the
-    /// frozen-taxonomy `_total` counter an operator watches to see the checkpoint-plus-replay lower
-    /// bound actually firing after a hard crash. Saturating.
+    /// The starts that have found a loss, and so have raised `records_skipped`, `bytes_skipped` or
+    /// `last_skip_offset` above what was saved (#307). Exposed as `ironbus_counter_checkpoint_repair_total`.
     pub counter_checkpoint_repairs: u64,
     /// BENIGN producer dedup HITS (#3, #33): a publish whose `msg_id` was already seen within the
     /// producer's dedup window, so the broker returned the ORIGINAL offset (`duplicate = true`,
@@ -1776,11 +1753,9 @@ pub struct Counters {
 }
 
 /// The recovery-event counter family (#575): the FLAGSHIP corruption-recovery metrics NATS has no
-/// analogue for. Each is raised once per [`Engine::open`] recovery run from the just-recovered durable
-/// [`LossReport`]s of EVERY recovery path that open ran (#1130: the root log, each named per-stream
-/// recovery, the shared WAL, and every partition sub-log), so they are monotonic non-decreasing and
-/// replay-reconstructable across a hard crash (the same durability the recovery-loss family already
-/// has). Rendered by `health.rs` as `ironbus_recovery_runs_total{outcome}`,
+/// analogue for. Each is raised by what a log reports when it is opened (#1130: every log of the broker,
+/// at its start, and a named stream's also when it is opened again). A start that has found something saves
+/// them at once. Rendered by `health.rs` as `ironbus_recovery_runs_total{outcome}`,
 /// `ironbus_torn_tail_repairs_total`, and `ironbus_corruption_repairs_total{artifact}` in the frozen
 /// METRICS.md taxonomy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1973,15 +1948,13 @@ const COUNTERS_SNAPSHOT_VERSION: u8 = 1;
 /// as zero) and a new snapshot still decodes on an old binary (the trailing field is ignored).
 /// The skip/loss reconciliation family (#307) appended four trailing fields (`records_skipped`,
 /// `bytes_skipped`, `last_skip_offset`, `counter_checkpoint_repairs`), so a `counters.ckpt` written
-/// before #307 still decodes (the four new fields read as zero) and reconciliation re-derives the
-/// replay-reconcilable recovery-loss values from the durable loss report on the next open.
+/// before #307 still decodes (the four new fields read as zero).
 /// The dedup family (#33) appended two more trailing fields (`dedup_hits`, `dedup_out_of_window`),
 /// so an older snapshot still decodes (they read as zero) and a newer snapshot still decodes on an
 /// old binary (the trailing fields are ignored).
 /// The recovery-event family (#575) appended eight more trailing fields (the four
 /// `runs_by_outcome` buckets, `torn_tail_repairs`, and the three `corruption_repairs_by_artifact`
-/// buckets), same forward/backward-compatible rule (a pre-#575 snapshot reads them as zero, and
-/// reconciliation on open re-derives them from the durable loss report).
+/// buckets), same forward/backward-compatible rule (a pre-#575 snapshot reads them as zero).
 /// The TTL family (#549) appended one more trailing field (`expired`), same rule: a pre-#549
 /// snapshot reads it as zero, and a newer snapshot decodes on an old binary (the trailing field is
 /// ignored).
@@ -2014,8 +1987,7 @@ impl Counters {
             self.segments_reaped,
             self.segments_force_reaped,
             // The skip/loss reconciliation family (#307) is appended LAST so an older snapshot still
-            // decodes (these read as zero) and reconciliation re-derives the recovery-loss ones from
-            // the durable loss report.
+            // decodes (these read as zero).
             self.records_skipped,
             self.bytes_skipped,
             self.last_skip_offset,
@@ -2025,8 +1997,7 @@ impl Counters {
             self.dedup_out_of_window,
             // The recovery-event family (#575), appended after dedup in a fixed order: the four
             // outcome buckets, the torn-tail repair count, then the three artifact buckets. A
-            // pre-#575 snapshot is too short to hold these (they read as zero), and reconciliation
-            // on open re-derives them from the durable loss report.
+            // pre-#575 snapshot is too short to hold these (they read as zero).
             self.recovery.runs_by_outcome[0],
             self.recovery.runs_by_outcome[1],
             self.recovery.runs_by_outcome[2],
@@ -2089,9 +2060,7 @@ impl Counters {
             segments_reaped: field(9),
             segments_force_reaped: field(10),
             // The skip/loss reconciliation family (#307), appended at the END: a pre-#307 snapshot
-            // is too short to contain these, so `field` reads them as zero (the tolerant decode),
-            // and reconciliation on open re-derives the recovery-loss ones from the durable loss
-            // report.
+            // is too short to contain these, so `field` reads them as zero (the tolerant decode).
             records_skipped: field(11),
             bytes_skipped: field(12),
             last_skip_offset: field(13),
@@ -2102,8 +2071,7 @@ impl Counters {
             dedup_hits: field(15),
             dedup_out_of_window: field(16),
             // The recovery-event family (#575), appended after dedup at fields 17..=24: a pre-#575
-            // snapshot reads them as zero, and reconciliation on open re-derives them from the
-            // durable loss report (replay-reconstructable like the recovery-loss family).
+            // snapshot reads them as zero.
             recovery: RecoveryCounters {
                 runs_by_outcome: [field(17), field(18), field(19), field(20)],
                 torn_tail_repairs: field(21),
@@ -4118,10 +4086,12 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// their own `cursor-<hex>.ckpt` files.
     group_last_checkpointed: BTreeMap<String, u64>,
     counters: Counters,
+    /// What was lost in the logs that this broker has opened (engine/losses.rs).
+    recovery_loss: LossAggregate,
     /// The count of durable SHARED-WAL records whose stored stream tag was absent or invalid at the
     /// LAST open's demux scan (#1130): deep corruption (or a foreign writer) that passed the frame
     /// CRCs, so the record is delivered to NO stream — real, quarantine-uncaptured cross-stream
-    /// loss. A per-open SNAPSHOT (like [`Engine::recovered_truncated_bytes`]), NOT a durable
+    /// loss. A per-open SNAPSHOT (like [`Engine::recovery_loss`]), NOT a durable
     /// counter: the record stays on disk, so a cumulative counter would re-count it every open.
     /// Always `0` in the default per-stream mode. Exposed as the
     /// `ironbus_shared_wal_undecodable_records` gauge.
@@ -4638,9 +4608,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .any(|state| !matches!(state, RecoveredCheckpoint::Empty));
 
         // Open and recover the durable resilience-counters checkpoint (#98), seeding the in-memory
-        // counters from the last snapshot (or all-zeros if it is missing or torn) AND reconciling the
-        // recovery-loss family with the durable log / loss report (#307). Factored out to keep `open`
-        // readable; the never-block-recovery contract and the checkpoint-plus-replay max live there.
+        // counters from the last snapshot (or all-zeros if it is missing or torn).
         let (counters_checkpoint, mut counters) = Self::open_counters_checkpoint(&log)?;
 
         // The broker start time as Unix SECONDS for `ironbus_start_time_seconds` (#97), read ONCE
@@ -4788,36 +4756,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         partition_consumers.extend(priority_consumers);
         partition_recoveries.extend(priority_recoveries);
 
-        // Recovery-EVENT counters (#575), folded in ONCE per open across EVERY recovery path
-        // (#1130): the root log, each NAMED per-stream recovery, the SHARED WAL's single recovery
-        // (shared mode), and every PARTITION sub-log recovery. One `runs_by_outcome` bump per open
-        // (classified by the WORST loss observed across all paths), plus each path's per-event
-        // torn-tail / corruption repair counts. Like the root-only accumulation this replaces, it
-        // never double-counts across restarts: each loss report reflects only THIS recovery (a
-        // repaired tail re-opens clean next time). The undecodable-tag record count is deliberately
-        // NOT added to the (durable, cross-restart) repair counters (an undecodable record stays
-        // on disk and would be re-counted every open). It classifies the run's outcome
-        // (`data_loss`: real, quarantine-uncaptured loss) and is exposed as the last-open gauge
-        // `ironbus_shared_wal_undecodable_records` instead.
-        let shared_wal_undecodable_records = shared_recovery
-            .as_ref()
-            .map_or(0, |r| r.undecodable_tag_records);
-        {
-            let mut recovery_losses: Vec<&LossReport> =
-                Vec::with_capacity(2 + stream_recoveries.len() + partition_recoveries.len());
-            recovery_losses.push(log.loss_report());
-            recovery_losses.extend(stream_recoveries.values().map(|r| &r.loss_report));
-            if let Some(recovery) = shared_recovery.as_ref() {
-                recovery_losses.push(&recovery.loss_report);
-            }
-            recovery_losses.extend(partition_recoveries.iter().map(|r| &r.loss_report));
-            Self::accumulate_recovery_events(
-                &mut counters.recovery,
-                &recovery_losses,
-                shared_wal_undecodable_records,
-            );
-        }
-
         // The TRANSACTIONAL HALF-MESSAGE store's log (V2-M8, #640) shares the main log's segment
         // sizing but is NEVER byte-capped: a prepared half message is an undelivered durable payload
         // and a resolution op-marker is the durable record of the commit/rollback, so neither may be
@@ -4848,6 +4786,31 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else {
             None
         };
+
+        // All logs are open, so this is everything that was lost (#575, #1130).
+        let shared_wal_undecodable_records = shared_recovery
+            .as_ref()
+            .map_or(0, |recovery| recovery.undecodable_tag_records);
+        let of_streams = stream_recoveries.values().map(|r| &r.loss_report);
+        let of_partitions = partition_recoveries.iter().map(|r| &r.loss_report);
+        let of_shared_log = shared_recovery.iter().map(|r| &r.loss_report);
+        let of_transactions = txn.iter().map(|txn| txn.log().loss_report());
+        let in_segments = std::iter::once(log.loss_report())
+            .chain(of_streams)
+            .chain(of_partitions)
+            .chain(of_shared_log)
+            .chain(of_transactions)
+            .map(|report| (RecoveryArtifact::Segment, report));
+        let in_dead_letters = dead_letters.loss_reports();
+        let in_dead_letters = in_dead_letters.map(|report| (RecoveryArtifact::Dlq, report));
+        let losses: Vec<losses::Loss> = in_segments.chain(in_dead_letters).collect();
+        let has_lost =
+            counters.count_start(&losses, log.loss_end(), shared_wal_undecodable_records);
+        let mut recovery_loss = LossAggregate::default();
+        for (_, report) in losses {
+            recovery_loss.add(report);
+        }
+
         // This needs the transactions, because the message of one that is not finished can be in its stream already.
         let open = txn.iter().flat_map(|store| store.table().open_ids());
         let open: HashSet<Vec<u8>> = open.map(<[u8]>::to_vec).collect();
@@ -4970,6 +4933,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             last_attempts_checkpointed: default_committed,
             // Seeded from the durable counters snapshot (#98), all-zeros if it was missing or torn.
             counters,
+            recovery_loss,
             // The shared demux scan's undecodable-tag record count (#1130), a per-open snapshot;
             // `0` in the default per-stream mode (no shared WAL) and on a clean shared open.
             shared_wal_undecodable_records,
@@ -5069,6 +5033,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         engine.seed_registry_from_recovered_state(flushed);
         engine.finish_interrupted_commits();
+        if has_lost {
+            engine.save_losses();
+        }
 
         Ok(engine)
     }
@@ -5352,13 +5319,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// only errors it can return are genuine IO failures from creating or reading the file (the same
     /// failures that would already have failed opening the log itself), not a corrupt snapshot.
     ///
-    /// After seeding, it reconciles the RECOVERY-LOSS counter family with the durable log / loss
-    /// report (#307) via [`Engine::reconcile_skip_loss_counters`], so the recovered value is "not lower
-    /// than before the crash" even across a `kill -9`. That step is a pure in-memory `max` (it never
-    /// lowers a counter and never fails recovery), so the never-block-recovery contract is preserved.
-    /// The CONSUMER-TRUNCATION `truncated_records` is not replay-derivable and keeps its snapshot-only
-    /// lower bound.
-    ///
     /// # Errors
     /// Propagates a genuine IO error from creating or opening the counters checkpoint file.
     fn open_counters_checkpoint(
@@ -5367,155 +5327,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let (counters_checkpoint, counters_state) =
             open_or_create_checkpoint(log.filesystem(), COUNTERS_CHECKPOINT)?;
         let recovered = observe_checkpoint_damage(counters_state, CheckpointArtifact::Counters);
-        let mut counters = recovered
+        let counters = recovered
             .as_deref()
             .map_or_else(Counters::default, Counters::decode_snapshot);
-        // Checkpoint-plus-replay reconciliation for the RECOVERY-LOSS family (#307): raise the
-        // snapshot's recovery-loss values (records/bytes skipped and the offset watermark) to at least
-        // what the just-recovered durable log / loss report implies, so a hard crash that lost the
-        // post-snapshot increments still resumes a value never lower than before the crash. A pure
-        // `max` over already-recovered values, so it cannot fail recovery. The consumer-truncation
-        // `truncated_records` is NOT replay-derivable and is deliberately left at its snapshot value.
-        Self::reconcile_skip_loss_counters(&mut counters, log.loss_report(), log.loss_end());
-        // The recovery-EVENT counters (#575) are NOT accumulated here: `Engine::open` folds them in
-        // ONCE after EVERY recovery path has run (root log, named per-stream recoveries, the shared
-        // WAL, partitioned sub-logs — #1130), so the one-run-per-open classification can see the
-        // whole open, not just the root log.
         Ok((counters_checkpoint, counters))
-    }
-
-    /// Records ONE recovery run in the recovery-EVENT counter family (#575), the marquee
-    /// corruption-recovery metrics NATS has no analogue for. It is called once per [`Engine::open`]
-    /// with the just-recovered durable [`LossReport`]s of EVERY recovery path that open ran
-    /// (#1130): the root log, each NAMED per-stream recovery, the SHARED WAL's single recovery
-    /// (shared mode), and every PARTITION sub-log recovery — plus the shared demux scan's
-    /// undecodable-tag record count. It:
-    ///
-    /// - bumps exactly ONE `runs_by_outcome` bucket, classified by the WORST loss observed across
-    ///   all the reports: `Clean` when every report is empty (and no undecodable-tag record was
-    ///   seen), else `TornTailTruncated` when the only loss was torn tails (no data loss), else
-    ///   `Quarantined` when a data-loss corruption span was dropped (the corruption was copied to
-    ///   the quarantine store before truncation, per the recovery contract), else `DataLoss` when
-    ///   the open observed real loss with NO quarantine capture — today the shared WAL's
-    ///   undecodable-tag records, durable records whose stream tag was absent/invalid and which are
-    ///   therefore delivered to no stream (they remain on disk; nothing is quarantined);
-    /// - adds the count of `TornTail` loss events across all reports to `torn_tail_repairs`;
-    /// - adds each data-loss (corruption) event across all reports to the matching
-    ///   `corruption_repairs_by_artifact` bucket. A corruption skip in any log (root, named stream,
-    ///   shared WAL, partition sub-log) is the `Segment` artifact; recovery does not today produce
-    ///   cursor or DLQ corruption loss events (a torn cursor reverts via its dual-slot checkpoint,
-    ///   never producing a loss event), so those buckets stay zero here, reserved for the frozen
-    ///   taxonomy and incremented by the offline `repair` path when it acts on those artifacts.
-    ///
-    /// The undecodable-tag record count deliberately does NOT add to `corruption_repairs_by_artifact`:
-    /// nothing is repaired (the record stays on disk, excluded from every stream), and — unlike a
-    /// per-recovery loss report, which empties once the damage is truncated — the demux scan would
-    /// re-count it on EVERY open, breaking the family's no-double-count discipline. It classifies the
-    /// run's outcome and rides the last-open gauge `ironbus_shared_wal_undecodable_records` instead.
-    ///
-    /// It is a pure, saturating accumulation over the in-memory reports (no IO, never fails
-    /// recovery), and adding only THIS open's events keeps the counters monotonic non-decreasing
-    /// across restarts without double-counting (each report is per-recovery; a clean re-open adds
-    /// nothing).
-    fn accumulate_recovery_events(
-        recovery: &mut RecoveryCounters,
-        losses: &[&LossReport],
-        undecodable_tag_records: u64,
-    ) {
-        let clean = losses.iter().all(|l| l.is_empty()) && undecodable_tag_records == 0;
-        let mut events = losses.iter().flat_map(|l| &l.events);
-        let quarantined = events.any(LossEvent::is_data_loss);
-        let outcome = if clean {
-            RecoveryOutcome::Clean
-        } else if undecodable_tag_records > 0 {
-            // Real loss with NO quarantine capture (the record stays on disk, delivered to no
-            // stream): the reported-but-uncaptured bucket, the worst outcome.
-            RecoveryOutcome::DataLoss
-        } else if quarantined {
-            RecoveryOutcome::Quarantined
-        } else {
-            RecoveryOutcome::TornTailTruncated
-        };
-        let bucket = &mut recovery.runs_by_outcome[outcome.index()];
-        *bucket = bucket.saturating_add(1);
-
-        for event in losses.iter().flat_map(|l| &l.events) {
-            if event.reason_code.is_data_loss() {
-                // A corruption skip in a log (root, named stream, shared WAL, or partition
-                // sub-log): the `Segment` artifact. (Recovery does not emit cursor/DLQ loss events
-                // today; those buckets are driven by the offline `repair` path, reserved here so
-                // the taxonomy is frozen up front.)
-                let idx = RecoveryArtifact::Segment.index();
-                recovery.corruption_repairs_by_artifact[idx] =
-                    recovery.corruption_repairs_by_artifact[idx].saturating_add(1);
-            } else {
-                recovery.torn_tail_repairs = recovery.torn_tail_repairs.saturating_add(1);
-            }
-        }
-    }
-
-    /// Checkpoint-plus-replay reconciliation for the RECOVERY-LOSS counter family (#307), the
-    /// explicit, unified form of the lower bound #306 left implicit. The durable counters snapshot
-    /// (#306) is a MONOTONIC LOWER BOUND: a `kill -9` between the last cadence snapshot and the crash
-    /// loses the increments in that window, so the snapshot alone can resume a counter LOWER than it
-    /// stood at crash time. This reconciliation raises each RECOVERY-LOSS value to
-    /// `max(snapshot, replay)` where the replay value is what the durable log / loss report implies,
-    /// restoring a strict cross-restart MONOTONIC NON-DECREASING property for that family.
-    ///
-    /// HONEST SCOPE (#307): only the RECOVERY-LOSS-derived counters are reconciled, because only they
-    /// are replay-reconstructable from a durable artifact (the `LossReport`). The replay sources are
-    /// the just-recovered durable artifacts (no extra IO):
-    /// - `records_skipped` is raised to at least the loss report's total estimated records lost.
-    /// - `bytes_skipped` is raised to at least the loss report's total bytes skipped (the same total
-    ///   the `ironbus_recovery_loss_bytes` gauge family is repopulated from in `health.rs`).
-    /// - `last_skip_offset` is raised to `max(checkpoint, replay)`, where the replay value is the offset
-    ///   at which the log goes on behind the last loss ([`Log::loss_end`]). With NO recovery loss the
-    ///   replay offset is `0`, so a clean log leaves the snapshot untouched. (Its runtime
-    ///   CONSUMER-TRUNCATION contribution, `max(self, earliest)`, is not replay-derivable and so keeps
-    ///   only the snapshot lower bound.)
-    ///
-    /// DELIBERATELY NOT reconciled: `truncated_records` (and `truncations`) are CONSUMER-TRUNCATION
-    /// counts, a transient force-reap-driven runtime quantity that is NOT in the durable `LossReport`
-    /// and NOT replay-derivable. Maxing it against a RECOVERY torn-tail estimate would conflate two
-    /// different quantities (and could spuriously raise a consumer-truncation count from an unrelated
-    /// recovery loss). Like the operational counters, it retains #306's snapshot-only lower bound.
-    ///
-    /// It is a pure `max` over in-memory values, so it can only RAISE a counter, never lower one
-    /// (preserving #306's lower bound), and it can NEVER fail recovery: a missing or malformed loss
-    /// report degrades to an empty report (replay all-zeros) and the snapshot value stands. When a
-    /// replay value actually raises a snapshot value, `counter_checkpoint_repairs` is incremented
-    /// once (the `ironbus_counter_checkpoint_repair_total` signal), so an operator can see the
-    /// lower-bound recovery firing after a hard crash; a snapshot that already dominates the replay
-    /// (the clean-shutdown case) increments nothing.
-    fn reconcile_skip_loss_counters(
-        counters: &mut Counters,
-        loss: &LossReport,
-        loss_end: Option<Offset>,
-    ) {
-        let replay_records = loss.total_records_lost_estimate();
-        let replay_bytes = loss.total_bytes_skipped();
-        // With no loss there is no recovery skip offset to replay, so the snapshot value stands.
-        let replay_offset = loss_end.map_or(0, Offset::get);
-
-        // Only the RECOVERY-LOSS-derived counters are reconciled. `truncated_records`
-        // (consumer-truncation) is intentionally left at its snapshot value.
-        let reconciled_records = counters.records_skipped.max(replay_records);
-        let reconciled_bytes = counters.bytes_skipped.max(replay_bytes);
-        let reconciled_offset = counters.last_skip_offset.max(replay_offset);
-
-        // A repair is any reconciled value strictly above the snapshot value: the snapshot alone
-        // would have resumed too low, so the replay raised it. Detected BEFORE the assignment.
-        let repaired = reconciled_records > counters.records_skipped
-            || reconciled_bytes > counters.bytes_skipped
-            || reconciled_offset > counters.last_skip_offset;
-
-        counters.records_skipped = reconciled_records;
-        counters.bytes_skipped = reconciled_bytes;
-        counters.last_skip_offset = reconciled_offset;
-        if repaired {
-            counters.counter_checkpoint_repairs =
-                counters.counter_checkpoint_repairs.saturating_add(1);
-        }
     }
 
     /// Durably records the current committed offset, so a later [`Engine::open`] resumes
@@ -7361,6 +7176,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // An open stream that does not know its producers would store their messages twice.
             self.streams.close(id);
             return Err(e);
+        }
+        if let Some(log) = self.streams.get(id) {
+            let report = log.loss_report().clone();
+            self.count_loss(RecoveryArtifact::Segment, &report);
         }
         self.limit_tenant_segments(id);
         if !self.known_named_streams.contains(id) {
@@ -10568,30 +10387,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.ram_ceiling_bytes
     }
 
-    /// Bytes dropped from a torn or unsynced tail at recovery (startup): the raw
-    /// recovery-loss signal an operator can surface, zero on a clean start.
-    #[must_use]
-    pub fn recovered_truncated_bytes(&self) -> u64 {
-        self.log.recovered_truncated_bytes()
-    }
-
     /// The count of durable SHARED-WAL records whose stored stream tag was absent or invalid at the
     /// LAST open's demux scan (#1130): each is delivered to NO stream (never mis-delivered), which
     /// is real, quarantine-uncaptured cross-stream loss — the open that observes one classifies as
     /// a `data_loss` recovery run. A per-open snapshot like
-    /// [`Engine::recovered_truncated_bytes`]; always `0` in the default per-stream mode. Exposed as
+    /// [`Engine::recovery_loss`]; always `0` in the default per-stream mode. Exposed as
     /// the `ironbus_shared_wal_undecodable_records` gauge.
     #[must_use]
     pub fn shared_wal_undecodable_records(&self) -> u64 {
         self.shared_wal_undecodable_records
-    }
-
-    /// The structured loss report from recovery (#120): the byte spans dropped to reach the
-    /// last intact record, with their reasons. Empty for a fresh log or a clean recovery. The
-    /// metrics endpoint reads it for the per-reason recovery-loss series.
-    #[must_use]
-    pub fn loss_report(&self) -> &LossReport {
-        self.log.loss_report()
     }
 
     /// The PERSISTED on-disk footprint of the forensic quarantine store (#134, #315): the total
@@ -10826,6 +10630,7 @@ mod tests {
     mod expiry;
     mod idle;
     mod in_memory;
+    mod losses;
     mod members;
     mod memory;
     mod numbered;
@@ -14552,278 +14357,8 @@ mod tests {
         assert_eq!(Counters::decode_snapshot(&padded), counters);
     }
 
-    // --- Checkpoint-plus-replay reconciliation for the skip/loss family (#307) ---
-
     use ironbus_storage::io::RandomAccessFile;
-    use ironbus_storage::loss::{LossEvent, ReasonCode};
     use ironbus_storage::naming::segment_file_name;
-
-    /// Tears `tear` bytes off the END of segment 0 on `fs` (an unsynced/torn tail), so a reopen
-    /// recovers a non-empty loss report whose `total_bytes_skipped` is the dropped span. Returns the
-    /// pre-tear segment length so a test can size the loss exactly. Mirrors the log-level torn-tail
-    /// recipe (the bytes dropped are the pre-recovery length minus the post-recovery length).
-    fn tear_segment_tail(fs: &InMemoryFs, tear: u64) -> u64 {
-        let file = fs.open(&segment_file_name(0)).unwrap();
-        let len = file.len().unwrap();
-        let torn_len = len.saturating_sub(tear);
-        file.set_len(torn_len).unwrap();
-        file.sync_data().unwrap();
-        len
-    }
-
-    #[test]
-    fn reconciliation_raises_skip_loss_above_the_snapshot_and_counts_a_repair() {
-        // A fresh engine has an all-zero counters snapshot (nothing was checkpointed yet). After a
-        // crash tears the durable tail, the durable LOSS REPORT implies bytes were skipped, so on
-        // reopen the reconciliation raises `bytes_skipped` and `last_skip_offset` above the (zero)
-        // snapshot and counts exactly one repair. This is the explicit, unified form of the lower
-        // bound #306 left implicit.
-        let fs = InMemoryFs::new();
-        let mut e = Engine::open(fs.clone(), ManualClock::new(), config(10, 5)).unwrap();
-        for _ in 0..4 {
-            produce(&mut e, &[0xab; 16]);
-        }
-        let flushed_before = e.flushed_offset().get();
-        // Drop the engine WITHOUT flushing the counters snapshot (a hard crash), then tear the tail.
-        drop(e);
-        tear_segment_tail(&fs, 3);
-
-        let reopened = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
-        let c = reopened.counters();
-        // The durable loss report drove the reconciliation above the zero snapshot.
-        let replay_records = reopened.loss_report().total_records_lost_estimate();
-        let replay_bytes = reopened.loss_report().total_bytes_skipped();
-        assert!(
-            replay_bytes > 0,
-            "the torn tail produced a non-empty loss report"
-        );
-        assert_eq!(
-            c.records_skipped, replay_records,
-            "records_skipped reconciled up to the durable loss report records total"
-        );
-        assert_eq!(
-            c.bytes_skipped, replay_bytes,
-            "bytes_skipped reconciled up to the durable loss report total"
-        );
-        assert!(
-            c.last_skip_offset > 0 && c.last_skip_offset <= flushed_before,
-            "last_skip_offset is the recovered head the loss reached, got {}",
-            c.last_skip_offset
-        );
-        assert_eq!(
-            c.counter_checkpoint_repairs, 1,
-            "exactly one repair: the replay raised a skip/loss value above the snapshot"
-        );
-    }
-
-    #[test]
-    fn recovery_event_counters_classify_and_count_each_outcome() {
-        // The recovery-EVENT family (#575) records one run per accumulation, in the right outcome
-        // bucket, and adds the per-event torn-tail / corruption repair counts across EVERY loss
-        // report of the open (#1130). Driven directly over the helper so each outcome is pinned
-        // deterministically.
-        let mut r = RecoveryCounters::default();
-
-        // 1) A CLEAN open (only empty reports, no undecodable-tag records): one clean run, no
-        //    repairs.
-        Engine::<InMemoryFs, ManualClock>::accumulate_recovery_events(
-            &mut r,
-            &[&LossReport::new(), &LossReport::new()],
-            0,
-        );
-        assert_eq!(r.runs_by_outcome[RecoveryOutcome::Clean.index()], 1);
-        assert_eq!(r.torn_tail_repairs, 0);
-        assert_eq!(
-            r.corruption_repairs_by_artifact[RecoveryArtifact::Segment.index()],
-            0
-        );
-
-        // 2) A TORN-TAIL-only open (the torn report riding NEXT TO a clean sibling, the named-stream
-        //    shape): one torn_tail_truncated run, one torn-tail repair, NO corruption (a torn tail
-        //    is not data loss).
-        let mut torn = LossReport::new();
-        torn.push(LossEvent::span(0, 16, 64, 1, ReasonCode::TornTail));
-        Engine::<InMemoryFs, ManualClock>::accumulate_recovery_events(
-            &mut r,
-            &[&LossReport::new(), &torn],
-            0,
-        );
-        assert_eq!(
-            r.runs_by_outcome[RecoveryOutcome::TornTailTruncated.index()],
-            1
-        );
-        assert_eq!(r.torn_tail_repairs, 1);
-        assert_eq!(
-            r.corruption_repairs_by_artifact[RecoveryArtifact::Segment.index()],
-            0,
-            "a torn tail is never counted as a corruption repair"
-        );
-
-        // 3) A CORRUPTION open (data loss): one quarantined run, one segment corruption repair.
-        //    The quarantined outcome WINS over a sibling report's torn tail (worst-of), while both
-        //    reports' per-event repairs are counted.
-        let mut corrupt = LossReport::new();
-        corrupt.push(LossEvent::span(
-            1,
-            0,
-            4096,
-            1,
-            ReasonCode::CorruptRecordBody,
-        ));
-        let mut sibling_torn = LossReport::new();
-        sibling_torn.push(LossEvent::span(2, 8, 32, 1, ReasonCode::TornTail));
-        Engine::<InMemoryFs, ManualClock>::accumulate_recovery_events(
-            &mut r,
-            &[&corrupt, &sibling_torn],
-            0,
-        );
-        assert_eq!(r.runs_by_outcome[RecoveryOutcome::Quarantined.index()], 1);
-        assert_eq!(
-            r.corruption_repairs_by_artifact[RecoveryArtifact::Segment.index()],
-            1
-        );
-        // The sibling report's torn tail was counted as a repair (cross-path accumulation, #1130)
-        // even though the run classified quarantined.
-        assert_eq!(r.torn_tail_repairs, 2);
-
-        // 4) An UNDECODABLE-TAG open (#1130, shared mode): real, quarantine-UNCAPTURED loss — the
-        //    data_loss bucket, the worst outcome, winning even over a quarantined sibling. The
-        //    undecodable count does NOT add to the durable repair counters (the record stays on
-        //    disk and would be re-counted every open); it rides the last-open gauge instead.
-        Engine::<InMemoryFs, ManualClock>::accumulate_recovery_events(&mut r, &[&corrupt], 3);
-        assert_eq!(r.runs_by_outcome[RecoveryOutcome::DataLoss.index()], 1);
-        assert_eq!(
-            r.corruption_repairs_by_artifact[RecoveryArtifact::Segment.index()],
-            2,
-            "the corrupt sibling's span still counts; the 3 undecodable records do NOT"
-        );
-        assert_eq!(r.torn_tail_repairs, 2);
-
-        // 5) A segment file that was cut off: no byte in it was skipped, but its records are lost.
-        let mut cut = LossReport::new();
-        cut.push(LossEvent::span(1, 64, 64, 3, ReasonCode::CorruptRecordBody));
-        Engine::<InMemoryFs, ManualClock>::accumulate_recovery_events(&mut r, &[&cut], 0);
-        assert_eq!(r.runs_by_outcome[RecoveryOutcome::Quarantined.index()], 2);
-
-        // The counters are monotonic across the five accumulations (one run each = five runs).
-        let total_runs: u64 = r.runs_by_outcome.iter().sum();
-        assert_eq!(total_runs, 5, "exactly one run recorded per accumulation");
-
-        // The hand-written `index()` stays in lockstep with `ALL` (the array order the renderer and
-        // the durable snapshot both depend on).
-        for (i, o) in RecoveryOutcome::ALL.iter().enumerate() {
-            assert_eq!(o.index(), i, "RecoveryOutcome::index must match ALL order");
-        }
-        for (i, a) in RecoveryArtifact::ALL.iter().enumerate() {
-            assert_eq!(a.index(), i, "RecoveryArtifact::index must match ALL order");
-        }
-    }
-
-    #[test]
-    fn recovery_event_counters_fire_on_a_real_torn_tail_reopen() {
-        // End to end: a hard crash tears the tail, and reopening the engine bumps the recovery-event
-        // counters once (one torn_tail_truncated run + one torn-tail repair), the operator-facing
-        // proof the recovery actually fired. NATS has no such metric.
-        let fs = InMemoryFs::new();
-        let mut e = Engine::open(fs.clone(), ManualClock::new(), config(10, 5)).unwrap();
-        for _ in 0..4 {
-            produce(&mut e, &[0xcd; 16]);
-        }
-        drop(e);
-        tear_segment_tail(&fs, 3);
-
-        let reopened = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
-        let r = reopened.counters().recovery;
-        assert_eq!(
-            r.runs_by_outcome[RecoveryOutcome::TornTailTruncated.index()],
-            1,
-            "the torn-tail reopen recorded exactly one torn_tail_truncated run"
-        );
-        assert!(
-            r.torn_tail_repairs >= 1,
-            "the torn tail was counted as a torn-tail repair, got {}",
-            r.torn_tail_repairs
-        );
-        assert_eq!(
-            r.corruption_repairs_by_artifact[RecoveryArtifact::Segment.index()],
-            0,
-            "a torn tail is never a corruption repair"
-        );
-    }
-
-    #[test]
-    fn recovery_event_counters_fire_on_a_named_stream_torn_tail_reopen() {
-        // #1130: a NAMED stream's torn tail must be as visible as the root log's. A hard crash
-        // tears the named stream's OWN segment (the root log stays clean), and the reopen still
-        // records one torn_tail_truncated run + at least one torn-tail repair — the per-stream
-        // recovery summaries are no longer discarded on the open path.
-        let fs = InMemoryFs::new();
-        let mut e = Engine::open(fs.clone(), ManualClock::new(), config(10, 5)).unwrap();
-        for i in 0..4u8 {
-            produce_named(&mut e, "orders", &[0xcd, i]);
-        }
-        drop(e);
-        // Tear the NAMED stream's segment tail (streams/<hex("orders")>/seg-0); the root log has no
-        // records and recovers clean.
-        let stream_fs = fs
-            .subdir(STREAMS_SUBDIR)
-            .unwrap()
-            .subdir(&stream_subdir_name("orders"))
-            .unwrap();
-        tear_segment_tail(&stream_fs, 3);
-
-        let reopened = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
-        let r = reopened.counters().recovery;
-        assert_eq!(
-            r.runs_by_outcome[RecoveryOutcome::TornTailTruncated.index()],
-            1,
-            "the named stream's torn tail classified the (single) reopen run"
-        );
-        assert!(
-            r.torn_tail_repairs >= 1,
-            "the named stream's torn tail was counted as a torn-tail repair, got {}",
-            r.torn_tail_repairs
-        );
-        assert_eq!(
-            r.corruption_repairs_by_artifact[RecoveryArtifact::Segment.index()],
-            0,
-            "a torn tail is never a corruption repair"
-        );
-    }
-
-    #[test]
-    fn recovery_event_counters_fire_on_a_shared_wal_torn_tail_reopen() {
-        // #1130: a torn SHARED-WAL tail is CROSS-STREAM loss and must reach the metrics surface.
-        // A hard crash tears the ONE shared commit log's tail (the root log stays clean), and the
-        // reopen records one torn_tail_truncated run + at least one torn-tail repair — the
-        // SharedWalRecovery is no longer discarded on the open path.
-        let fs = InMemoryFs::new();
-        let mut e = Engine::open(fs.clone(), ManualClock::new(), shared_config(10, 5)).unwrap();
-        for i in 0..4u8 {
-            produce_named(&mut e, "orders", &[0xab, i]);
-        }
-        drop(e);
-        let wal_fs = fs.subdir(SHARED_WAL_SUBDIR).unwrap();
-        tear_segment_tail(&wal_fs, 3);
-
-        let reopened = Engine::open(fs, ManualClock::new(), shared_config(10, 5)).unwrap();
-        let r = reopened.counters().recovery;
-        assert_eq!(
-            r.runs_by_outcome[RecoveryOutcome::TornTailTruncated.index()],
-            1,
-            "the shared WAL's torn tail classified the (single) reopen run"
-        );
-        assert!(
-            r.torn_tail_repairs >= 1,
-            "the shared torn tail was counted as a torn-tail repair, got {}",
-            r.torn_tail_repairs
-        );
-        assert_eq!(
-            reopened.shared_wal_undecodable_records(),
-            0,
-            "a torn tail is not an undecodable-tag record"
-        );
-    }
 
     #[test]
     fn shared_wal_undecodable_tag_records_classify_a_data_loss_run_and_ride_the_gauge() {
@@ -14872,315 +14407,6 @@ mod tests {
             "an undecodable record is not a repair; it rides the gauge, not the durable counters"
         );
         assert_eq!(r.torn_tail_repairs, 0, "no tail was torn in this recipe");
-    }
-
-    #[test]
-    fn recovery_event_counters_fire_on_a_partition_sub_log_torn_tail_reopen() {
-        // #1130: a PARTITION sub-log's torn tail must be as visible as the root log's. A hard
-        // crash tears one partition's own segment (root + sibling partitions stay clean), and the
-        // reopen records one torn_tail_truncated run + at least one torn-tail repair — the
-        // per-partition recovery summaries are no longer discarded on the open path.
-        let fs = InMemoryFs::new();
-        let mut e = Engine::open(fs.clone(), ManualClock::new(), config(64, 5)).unwrap();
-        assert!(e.declare_partitioned_stream("orders", 2).unwrap());
-        let key = b"order-42";
-        let home =
-            ironbus_core::partition::partition_for_key(key, PartitionCount::new(2).unwrap()).get();
-        for n in 0..4u8 {
-            e.produce_in_stream("orders", &part_keyed(key, &[n]))
-                .unwrap();
-        }
-        drop(e);
-        // Tear the HOME partition's sub-log tail (pstreams/<hex("orders")>/p-<08x(home)>/seg-0).
-        let pfs = fs
-            .subdir(PARTITIONED_STREAMS_SUBDIR)
-            .unwrap()
-            .subdir(&stream_subdir_name("orders"))
-            .unwrap()
-            .subdir(&ironbus_storage::naming::partition_subdir_name(home))
-            .unwrap();
-        tear_segment_tail(&pfs, 3);
-
-        let reopened = Engine::open(fs, ManualClock::new(), config(64, 5)).unwrap();
-        let r = reopened.counters().recovery;
-        assert_eq!(
-            r.runs_by_outcome[RecoveryOutcome::TornTailTruncated.index()],
-            1,
-            "the partition sub-log's torn tail classified the (single) reopen run"
-        );
-        assert!(
-            r.torn_tail_repairs >= 1,
-            "the partition's torn tail was counted as a torn-tail repair, got {}",
-            r.torn_tail_repairs
-        );
-        assert_eq!(
-            r.corruption_repairs_by_artifact[RecoveryArtifact::Segment.index()],
-            0,
-            "a torn tail is never a corruption repair"
-        );
-    }
-
-    #[test]
-    fn last_skip_offset_is_the_max_of_checkpoint_and_replay() {
-        // The reconciled `last_skip_offset` is exactly max(checkpoint snapshot, replay). The
-        // reconciliation helper is exercised directly over both orderings so the `max` is pinned in
-        // both directions, independent of how a crash happened to land.
-        let flushed = 7u64;
-        let mut report = LossReport::new();
-        // One torn-tail event: replay records = 2, replay bytes = 64 - 16 = 48. Its offset is the
-        // recovered head (`flushed`).
-        report.push(LossEvent::span(0, 16, 64, 2, ReasonCode::TornTail));
-        let loss_end = Some(Offset::new(flushed));
-        let replay_offset = flushed;
-        let replay_records = report.total_records_lost_estimate();
-        let replay_bytes = report.total_bytes_skipped();
-
-        // Checkpoint BELOW the replay on `last_skip_offset` (records/bytes already dominate, so this
-        // case isolates the OFFSET max): the replay offset wins and a repair is counted.
-        let mut low = Counters {
-            records_skipped: replay_records + 100,
-            bytes_skipped: replay_bytes + 100,
-            last_skip_offset: replay_offset - 1,
-            ..Counters::default()
-        };
-        Engine::<InMemoryFs, ManualClock>::reconcile_skip_loss_counters(
-            &mut low, &report, loss_end,
-        );
-        assert_eq!(
-            low.last_skip_offset, replay_offset,
-            "max(checkpoint, replay) picks the larger replay offset"
-        );
-        assert_eq!(
-            low.counter_checkpoint_repairs, 1,
-            "raising the offset counts one repair"
-        );
-
-        // Checkpoint ABOVE the replay on EVERY recovery-loss value: the snapshot wins everywhere,
-        // NEVER lowered, and no repair fires.
-        let mut high = Counters {
-            records_skipped: replay_records + 5,
-            bytes_skipped: replay_bytes + 5,
-            last_skip_offset: replay_offset + 5,
-            ..Counters::default()
-        };
-        Engine::<InMemoryFs, ManualClock>::reconcile_skip_loss_counters(
-            &mut high, &report, loss_end,
-        );
-        assert_eq!(
-            high.last_skip_offset,
-            replay_offset + 5,
-            "max keeps the larger snapshot (never lowered below #306's bound)"
-        );
-        assert_eq!(high.records_skipped, replay_records + 5);
-        assert_eq!(high.bytes_skipped, replay_bytes + 5);
-        assert_eq!(
-            high.counter_checkpoint_repairs, 0,
-            "no repair when the snapshot already dominates the replay"
-        );
-
-        // The CONSUMER-TRUNCATION counter `truncated_records` is DELIBERATELY not reconciled: a
-        // snapshot value below any replay survives untouched (no recovery-loss estimate may raise it).
-        let mut consumer = Counters {
-            truncated_records: 3,
-            records_skipped: replay_records + 5,
-            bytes_skipped: replay_bytes + 5,
-            last_skip_offset: replay_offset + 5,
-            ..Counters::default()
-        };
-        Engine::<InMemoryFs, ManualClock>::reconcile_skip_loss_counters(
-            &mut consumer,
-            &report,
-            loss_end,
-        );
-        assert_eq!(
-            consumer.truncated_records, 3,
-            "truncated_records is consumer-truncation-derived and is never reconciled from the loss report"
-        );
-        assert_eq!(
-            consumer.counter_checkpoint_repairs, 0,
-            "leaving truncated_records alone counts no repair"
-        );
-    }
-
-    #[test]
-    fn reconciliation_does_not_repair_when_the_snapshot_already_dominates() {
-        // A clean shutdown that flushed the counters snapshot has skip/loss values at least as high
-        // as any replay can imply (the log is intact, so the replay is empty). On reopen the
-        // reconciliation is a no-op: nothing is raised and no repair is counted.
-        let fs = InMemoryFs::new();
-        let mut e = Engine::open(fs.clone(), ManualClock::new(), config(10, 5)).unwrap();
-        for _ in 0..4 {
-            produce(&mut e, &[0xab; 16]);
-        }
-        // A graceful shutdown flush persists the (zero skip/loss) counters snapshot.
-        e.checkpoint_all_groups().unwrap();
-        drop(e);
-
-        let reopened = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
-        let c = reopened.counters();
-        assert!(
-            reopened.loss_report().is_empty(),
-            "a clean reopen has an empty loss report"
-        );
-        assert_eq!(c.bytes_skipped, 0, "no replay to raise the snapshot");
-        assert_eq!(c.last_skip_offset, 0);
-        assert_eq!(
-            c.counter_checkpoint_repairs, 0,
-            "a snapshot that dominates the replay counts no repair"
-        );
-    }
-
-    #[test]
-    fn a_missing_loss_report_degrades_to_the_snapshot_value_and_does_not_fail_recovery() {
-        // The never-block-recovery contract for the read side (#307): an ABSENT loss report (a clean
-        // log, the empty-report degenerate case) must leave the snapshot value standing and must NOT
-        // fail recovery. Driven directly so the "snapshot stands, open succeeds" path is unambiguous.
-        let snapshot = Counters {
-            truncated_records: 42,
-            records_skipped: 33,
-            bytes_skipped: 1000,
-            last_skip_offset: 5,
-            counter_checkpoint_repairs: 3,
-            ..Counters::default()
-        };
-        let mut reconciled = snapshot;
-        let empty = LossReport::new();
-        // An empty (or effectively missing) loss report: replay is all-zeros, so the snapshot stands.
-        Engine::<InMemoryFs, ManualClock>::reconcile_skip_loss_counters(
-            &mut reconciled,
-            &empty,
-            None,
-        );
-        assert_eq!(
-            reconciled, snapshot,
-            "an empty/missing loss report degrades to the snapshot, raising nothing"
-        );
-
-        // And end to end: a torn counters file (decodes to zero) plus an intact log still opens, with
-        // the skip/loss family at zero (snapshot zero, replay empty), recovery never failing.
-        let fs = InMemoryFs::new();
-        {
-            let mut e = Engine::open(fs.clone(), ManualClock::new(), config(10, 5)).unwrap();
-            produce(&mut e, &[0xab; 16]);
-            e.checkpoint_all_groups().unwrap();
-        }
-        // Corrupt the counters checkpoint payload so it decodes to all-zeros (a damaged snapshot).
-        {
-            let cf = fs.open(COUNTERS_CHECKPOINT).unwrap();
-            let mut bytes = cf.snapshot();
-            for b in bytes.iter_mut().skip(10).take(8) {
-                *b ^= 0xff;
-            }
-            cf.set_len(0).unwrap();
-            cf.write_all_at(&bytes, 0).unwrap();
-            cf.sync_data().unwrap();
-        }
-        let reopened = Engine::open(fs, ManualClock::new(), config(10, 5))
-            .expect("a corrupt counters file never fails recovery");
-        let c = reopened.counters();
-        assert_eq!(c.records_skipped, 0);
-        assert_eq!(c.bytes_skipped, 0);
-        assert_eq!(c.last_skip_offset, 0);
-        assert_eq!(c.counter_checkpoint_repairs, 0);
-    }
-
-    #[test]
-    fn reconciled_skip_loss_counters_never_resume_lower_across_an_arbitrary_crash() {
-        // The strict cross-restart MONOTONIC NON-DECREASING property for the RECOVERY-LOSS family
-        // (#307), with REAL TEETH: each iteration first establishes a NON-ZERO recovery-loss value in
-        // the durable snapshot, then loses a post-snapshot crash the way a `kill -9` would, and proves
-        // the reconciled value on reopen is still at least the pre-crash value.
-        //
-        // The recipe (over a grid of record-count x tear-size crash points, no proptest dependency):
-        //   1. Produce records, tear the durable tail, and reopen. Recovery drops the torn tail and
-        //      DURABLY truncates the segment (set_len + sync), so the loss report on THIS open is
-        //      non-empty and reconciliation raises records_skipped / bytes_skipped / last_skip_offset
-        //      above zero.
-        //   2. Checkpoint that recovered state: the durable snapshot now holds the NON-ZERO
-        //      recovery-loss values. This is `before` (the value at the moment of the next crash).
-        //   3. A `kill -9`: drop WITHOUT another flush. Because step 1 already truncated the torn tail
-        //      on disk, the log is now CLEAN, so the replay loss report on the next open is EMPTY
-        //      (replay == 0, strictly BELOW the non-zero snapshot).
-        //   4. Reopen. The reconciliation is max(snapshot, replay) = max(non-zero, 0) = non-zero, so
-        //      `after >= before`. Crucially, a `.min()` reconciliation would compute
-        //      min(non-zero, 0) == 0 < before and FAIL this test: the assertions are non-trivial.
-        let mut exercised = 0u32;
-        for records in 2u8..=8 {
-            for tear in [1u64, 2, 3, 5, 8, 13] {
-                let fs = InMemoryFs::new();
-                {
-                    let mut e =
-                        Engine::open(fs.clone(), ManualClock::new(), config(64, 5)).unwrap();
-                    for _ in 0..records {
-                        produce(&mut e, &[0xcd; 24]);
-                    }
-                    drop(e);
-                }
-                let seg_len = fs.open(&segment_file_name(0)).unwrap().len().unwrap();
-                // Only tear within the segment body (never below the header), so the log still opens.
-                if tear >= seg_len {
-                    continue;
-                }
-                tear_segment_tail(&fs, tear);
-
-                // Step 1+2: reopen recovers the torn tail (non-empty loss report), reconciliation
-                // raises the recovery-loss family above zero, and the checkpoint persists it.
-                let before = {
-                    let mut e1 =
-                        Engine::open(fs.clone(), ManualClock::new(), config(64, 5)).unwrap();
-                    let c1 = e1.counters();
-                    // The first recovery actually produced a non-zero recovery loss, so the pre-crash
-                    // values this test must preserve are genuinely > 0 (not the vacuous `>= 0`).
-                    assert!(
-                        c1.records_skipped > 0 && c1.bytes_skipped > 0 && c1.last_skip_offset > 0,
-                        "the torn tail seeded a non-zero recovery-loss snapshot \
-                         (records={records}, tear={tear}): {c1:?}"
-                    );
-                    e1.checkpoint_all_groups().unwrap();
-                    // Step 3 (the `kill -9`): drop WITHOUT another flush. The tail was already
-                    // truncated, so the reopened log is clean and the replay drops to zero.
-                    c1
-                };
-
-                // Step 4: reopen against the now-clean log. The replay loss report is empty.
-                let reopened = Engine::open(fs, ManualClock::new(), config(64, 5)).unwrap();
-                assert!(
-                    reopened.loss_report().is_empty(),
-                    "the second reopen sees a clean log: the torn tail was durably truncated \
-                     (records={records}, tear={tear})"
-                );
-                let after = reopened.counters();
-                // The replay this open offers is strictly below the snapshot, so a `.min()` would
-                // REGRESS every value to 0. The `max` keeps the snapshot: the non-trivial property.
-                assert!(
-                    after.records_skipped >= before.records_skipped && before.records_skipped > 0,
-                    "records_skipped regressed: {} < {} (records={records}, tear={tear}); \
-                     a .min() reconciliation would drop it to the empty replay",
-                    after.records_skipped,
-                    before.records_skipped
-                );
-                assert!(
-                    after.bytes_skipped >= before.bytes_skipped && before.bytes_skipped > 0,
-                    "bytes_skipped regressed: {} < {} (records={records}, tear={tear})",
-                    after.bytes_skipped,
-                    before.bytes_skipped
-                );
-                assert!(
-                    after.last_skip_offset >= before.last_skip_offset
-                        && before.last_skip_offset > 0,
-                    "last_skip_offset regressed: {} < {} (records={records}, tear={tear})",
-                    after.last_skip_offset,
-                    before.last_skip_offset
-                );
-                exercised += 1;
-            }
-        }
-        // The grid must actually exercise the non-zero recovery-loss path (guards against a future
-        // refactor making every iteration `continue` and silently re-vacuating the test).
-        assert!(
-            exercised >= 30,
-            "the crash grid exercised too few non-zero recovery-loss crash points: {exercised}"
-        );
     }
 
     #[test]
@@ -15233,8 +14459,8 @@ mod tests {
         .unwrap();
         let after = reopened.counters();
         assert!(
-            reopened.loss_report().is_empty(),
-            "a clean reopen has no recovery loss to reconcile against"
+            reopened.log.loss_report().is_empty(),
+            "a clean reopen has no recovery loss"
         );
         assert_eq!(
             after.truncated_records, truncated_before,

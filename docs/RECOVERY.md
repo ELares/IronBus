@@ -858,10 +858,9 @@ prefix is consistent), proving the repair left a log the broker accepts unchange
 ### 8.2 The metric the recovery fires
 
 When the BROKER itself recovers at startup (`Engine::open`), it counts the recovery
-as an EVENT (#575) — the flagship metric NATS has no analogue for. Each is bumped
-once per open from the durable loss reports of EVERY recovery path that open ran
-(#1130: the root log, each named per-stream recovery, the shared WAL's recovery,
-and every partition sub-log recovery) and is monotonic across a `kill -9`:
+as an EVENT (#575), the flagship metric NATS has no analogue for. These counters have
+what EVERY log has lost that the broker opens (#1130), and a start that has found
+something saves them before it takes any requests:
 
 - `ironbus_recovery_runs_total{outcome="clean|torn_tail_truncated|quarantined|data_loss"}`
   — one increment per recovery run, in the bucket of the WORST loss observed
@@ -878,8 +877,8 @@ and every partition sub-log recovery) and is monotonic across a `kill -9`:
   (and forensically preserved) at recovery" signal.
 
 These join the existing recovery-loss GAUGES (`ironbus_recovery_data_loss_bytes`,
-`ironbus_recovery_loss_bytes{reason}`, `ironbus_quarantine_bytes`) that report the
-LAST recovery's loss. See [METRICS.md](METRICS.md) for the full taxonomy; the names
+`ironbus_recovery_loss_bytes{reason}`) that report what was found since the broker was
+started, and `ironbus_quarantine_bytes`. See [METRICS.md](METRICS.md) for the full taxonomy; the names
 are pinned in the frozen-taxonomy test, so they can never silently drift.
 
 ### 8.3 Why the loss is BOUNDED (the knowable envelope)
@@ -919,8 +918,8 @@ starting (section 3.6).
 5. **`ironbus verify --data-dir <dir>`** — confirm the dir is now clean.
 6. **Restart the broker.** Its `Engine::open` recovery is a no-op on the
    already-repaired dir (an empty loss report), and `ironbus_recovery_runs_total{outcome="clean"}`
-   ticks. Watch `ironbus_corruption_repairs_total{artifact="segment"}` and
-   `ironbus_recovery_data_loss_bytes` for the historical record of what was lost.
+   ticks. What the repair has given up is in its own output (step 4) and in `quarantine/`.
+   The broker's metrics do not have it, because its start finds nothing new.
 
 The **NATS contrast**: at step 2 NATS has no `fsck` to run (the only recovery path is
 restore-from-backup); at step 4 its in-place recovery is a silent, unbounded

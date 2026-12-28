@@ -69,6 +69,16 @@ fn segments(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// What a broker says on `/metrics`.
+fn metrics(health: &str) -> String {
+    let mut connection = TcpStream::connect(health).unwrap();
+    let request = b"GET /metrics HTTP/1.1\r\n\r\n";
+    connection.write_all(request).unwrap();
+    let mut text = String::new();
+    connection.read_to_string(&mut text).unwrap();
+    text
+}
+
 /// Flips a bit in the payload of a record of the log in `dir`.
 fn damage(dir: &Path, record: u64) {
     let text = text(record);
@@ -582,11 +592,7 @@ fn the_broker_starts_without_a_damaged_stream() {
         server("ready", &health),
         (0, format!("ready: up ({what})\n"))
     );
-    let mut metrics = TcpStream::connect(&health).unwrap();
-    metrics.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
-    let mut text = String::new();
-    metrics.read_to_string(&mut text).unwrap();
-    assert_all_in(&text, &["\nironbus_streams_unavailable 1\n"]);
+    assert_all_in(&metrics(&health), &["\nironbus_streams_unavailable 1\n"]);
     drop(client);
     let log = broker.stop();
     let is_named = |line: &&String| line.contains("a stream is not available");
@@ -1081,4 +1087,46 @@ fn a_loss_that_nobody_has_accepted_is_not_passed_on() {
     let (code, human, _) = ironbus("admin dlq-redrive", &data);
     assert_eq!(code, 0, "{human}");
     assert_all_in(&human, &["re-injected 0 of 38 dead-letter record(s)"]);
+}
+
+/// What is lost in a named stream counts like what is lost in the default one, and each start adds what it finds.
+#[test]
+fn losses_of_all_streams_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let logs = [dir.to_path_buf(), dir.join(ORDERS)];
+    for log in &logs {
+        write_log(log);
+    }
+    for (record, damaged, lost) in [(7, &logs[1..], 1), (20, &logs[..], 3)] {
+        for log in damaged {
+            damage(log, record);
+        }
+        let settings = ["--damaged-segments", "accept"];
+        let (broker, health) = Broker::start_with_health(dir, &settings);
+        // Each record has 84 bytes.
+        let bytes = 84 * damaged.len();
+        assert_all_in(
+            &metrics(&health),
+            &[
+                &format!("\nironbus_recovery_data_loss_bytes {bytes}\n"),
+                &format!("\nironbus_records_skipped {lost}\n"),
+            ],
+        );
+        let report = Command::new(env!("CARGO_BIN_EXE_ironbus"))
+            .args(["report", "recovery", "--addr", &health])
+            .output()
+            .unwrap();
+        let runs = if lost == 1 { 1 } else { 2 };
+        assert_all_in(
+            &String::from_utf8(report.stdout).unwrap(),
+            &[
+                &format!("  recovery runs:         {runs}\n"),
+                &format!("  recovery truncated B:  {bytes}\n"),
+                &format!("  records skipped:       {lost}\n"),
+                &format!("    corrupt_record_body    {bytes}\n"),
+            ],
+        );
+        broker.stop();
+    }
 }

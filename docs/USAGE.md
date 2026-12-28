@@ -587,7 +587,7 @@ ironbus_flushed_offset        the durable log head
 ironbus_consumer_lag          flushed minus committed (the headline lag signal)
 ironbus_in_flight             leased but not yet acked
 ironbus_writer_healthy        1 live, 0 frozen
-ironbus_recovery_truncated_bytes  bytes dropped from a torn tail at the last recovery
+ironbus_recovery_truncated_bytes  bytes lost in all logs, as found since the start (includes unfinished writes)
 ironbus_last_dead_lettered_offset offset of the most recent dead-letter (-1 if none)
 ironbus_fsync_seconds          histogram of the produce fsync (durability barrier) latency
 ironbus_produced_total        messages appended

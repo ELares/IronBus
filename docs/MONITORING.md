@@ -88,7 +88,7 @@ Each row answers one operator question:
 | `IronbusForceReapDataLoss` | `segments_force_reaped_total` rises | drop-oldest deleted maybe-unconsumed data (a stream is at its cap, or the disk is full) |
 | `IronbusConsumerTruncation` | `truncations_total` rises | a live consumer lost a span of records |
 | `IronbusDamagedMessages` | `damage_skips_total` rises | messages are damaged on disk; a consumer was moved past them |
-| `IronbusRecoveryDataLoss` | `recovery_data_loss_bytes > 0` | the last restart lost previously-durable data |
+| `IronbusRecoveryDataLoss` | `recovery_data_loss_bytes > 0` | the broker has found, at its start or when it opened a stream again, that previously-durable data is lost |
 | `IronbusStreamsUnavailable` | `streams_unavailable > 0` | the files of a stream are damaged, not all of its partitions could be created, or a sync of its log failed; the broker runs without it |
 | `IronbusDiskFull` | `disk_full == 1` | there is no space for more messages; consumers go on |
 
