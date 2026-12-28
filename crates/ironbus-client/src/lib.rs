@@ -1689,6 +1689,8 @@ impl Write for Wire {
 #[derive(Debug)]
 pub struct Client {
     stream: Wire,
+    /// [`ClientConfig::read_timeout`].
+    read_timeout: Option<Duration>,
     buf: Vec<u8>,
     /// What the broker still owes this connection. See [`Client::begin_request`].
     owed: Owed,
@@ -1788,6 +1790,7 @@ impl Client {
         let stream = Wire::Plain(Socket::new(stream));
         let mut client = Client {
             stream,
+            read_timeout: config.read_timeout,
             buf: Vec::new(),
             owed: Owed::Nothing,
             notices: Notices::default(),
@@ -2873,10 +2876,15 @@ impl Client {
     /// - `max_bytes`: the byte budget for the batch (`0` = unbounded by bytes; the record count, credit,
     ///   and deadline still bind). The server applies the floor-of-one, so a single over-budget record is
     ///   never wedged.
-    /// - `expires`: a deadline budget; the server returns whatever it has gathered by the deadline. `0`
-    ///   means no deadline. Ignored when `no_wait` is set.
-    /// - `no_wait`: when `true`, the server returns IMMEDIATELY with whatever is ready (a single drain
-    ///   pass), never waiting out `expires` — the NATS pull-consumer `no_wait` behavior.
+    /// - `expires`: how long the broker waits for a message if there is none. As soon as there is one, the
+    ///   answer comes, and it takes no longer than this in any case. The broker waits for at most 30
+    ///   seconds, or as long as `--consume-longpoll-ms` says if that is more, and for at most three
+    ///   quarters of [`ClientConfig::read_timeout`], because this client gives up after that. Meanwhile,
+    ///   this connection can do nothing else. So a consumer that holds messages has its answer while there
+    ///   is still time to confirm them. With `Duration::ZERO`, the broker's setting
+    ///   `--consume-longpoll-ms` counts, and the default is not to wait. A broker of version 0.1.0 never
+    ///   waits longer than that setting says.
+    /// - `no_wait`: when `true`, the answer has what is ready, and the broker does not wait.
     ///
     /// The response is byte-for-byte a [`Client::fetch`] response past the request frame (a run of
     /// deliveries plus any advisories, terminated by `FlowEnd`), so the returned [`Fetch`] is shaped
@@ -2893,12 +2901,16 @@ impl Client {
         no_wait: bool,
     ) -> Result<Fetch, ClientError> {
         let max_records = self.within_credit(max_records);
-        // The deadline budget in milliseconds, saturated to u64 so an absurd Duration cannot overflow.
-        let expires_ms = u64::try_from(expires.as_millis()).unwrap_or(u64::MAX);
+        // Without an answer, this client would give up, and close the connection.
+        let longest = self
+            .read_timeout
+            .map_or(Duration::MAX, |limit| limit / 4 * 3);
+        let expires_ms = u64::try_from(expires.min(longest).as_millis()).unwrap_or(u64::MAX);
         let req = FetchBody {
             max_records,
             max_bytes,
-            expires_ms,
+            // 0 has another meaning.
+            expires_ms: expires_ms.max(u64::from(!expires.is_zero())),
             no_wait,
         };
         let mut body = Vec::new();
@@ -6193,6 +6205,39 @@ toYtkjmdU2eQ2pK/3gM=
             captured
         });
         (addr, handle)
+    }
+
+    /// The broker can take its time for the answer, but not longer than the client waits for it.
+    #[test]
+    fn a_fetch_does_not_wait_longer_than_the_client() {
+        let [second, day] = [1, 86_400].map(Duration::from_secs);
+        for (read_timeout, expires, expected) in [
+            (Some(second * 30), second * 5, 5_000),
+            (Some(second * 30), second * 30, 22_500),
+            (Some(second * 30), Duration::ZERO, 0),
+            (Some(second * 30), Duration::from_nanos(1), 1),
+            (Some(Duration::from_millis(1)), second, 1),
+            (Some(day * 9_999), day, 86_400_000),
+            (None, day, 86_400_000),
+            (None, Duration::MAX, u64::MAX),
+        ] {
+            let mut script = empty_info_frame();
+            encode_frame(FrameType::FlowEnd, &0u32.to_le_bytes(), &mut script).unwrap();
+            let (addr, handle) = capturing_server(script);
+            let config = ClientConfig {
+                read_timeout,
+                ..ClientConfig::default()
+            };
+            let mut c = Client::connect_with(addr, &config).unwrap();
+            c.fetch_batch(1, 0, expires, false).unwrap();
+            drop(c);
+            let sent = decode_all_frames(&handle.join().unwrap());
+            let request = ironbus_proto::message::decode_fetch(&sent[1].1).unwrap();
+            assert_eq!(
+                request.expires_ms, expected,
+                "{read_timeout:?}, {expires:?}"
+            );
+        }
     }
 
     /// Decodes every whole frame in `bytes` into `(type, body)` pairs (the captured-request decoder

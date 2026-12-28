@@ -1210,6 +1210,11 @@ impl AsyncClient {
     /// byte-for-byte a `fetch` response past the request frame. The async port of
     /// [`ironbus_client::Client::fetch_batch`].
     ///
+    /// If there is no message, the broker waits `expires` milliseconds for one, but at most 30 seconds, or
+    /// as long as `--consume-longpoll-ms` says if that is more. With 0, that setting counts, and the
+    /// default is not to wait. With `no_wait`, the answer has what is ready. A call that is cancelled
+    /// closes the client. So wait less than the limit that you have for the whole call.
+    ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or a server that delivers more frames
     /// than the requested record cap.

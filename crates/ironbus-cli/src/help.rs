@@ -154,8 +154,9 @@ const PAGES: &[Page] = &[
         The same for one connection, as a number of messages and of bytes. It begins with 64
         messages, and gets more as long as the consumer keeps up.
     --consume-longpoll-ms <ms>  (default: 0 = not at all)
-        How long a request for messages waits for one if there is none. Clients have time limits of
-        their own (the Rust client gives up after 30 s), so stay below them.
+        How long a request for messages waits for one if there is none, unless it says itself how
+        long it waits. Clients have time limits of their own (the Rust client gives up after 30 s),
+        so stay below them.
     --checkpoint-interval <n>  (default: 1024)
         The position of a group is saved each time that so many messages were confirmed. After a
         crash, these can come once more.
