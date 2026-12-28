@@ -3,6 +3,7 @@
 //! single message can have many MiB.
 
 use ironbus_core::clock::ManualClock;
+use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SEGMENT_HEADER_LEN};
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fault::{FaultControl, FaultFs};
@@ -10,6 +11,7 @@ use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::limited::LimitedFs;
 use ironbus_storage::log::{Append, Log, LogConfig};
+use ironbus_storage::naming::{segment_file_name, segment_ids};
 use ironbus_storage::segment::{OwnedRecord, StorageError};
 use ironbus_storage::shared_wal::SharedWal;
 use ironbus_storage::sim::SplitMix64;
@@ -443,11 +445,15 @@ fn a_damaged_message_is_not_read_again() {
     }
 }
 
-/// The index of a compacted segment has every message in it.
-#[test]
-fn a_read_of_a_compacted_segment_takes_nothing_else() {
+/// A log with a compacted segment that has messages with these lengths, among others. Returns also what is left of them.
+fn compacted(
+    lengths: &[usize],
+) -> (
+    Log<FaultFs<InMemoryFs>, ManualClock>,
+    FaultControl,
+    Vec<OwnedRecord>,
+) {
     let (mut log, disk) = open(InMemoryFs::new());
-    let lengths = random_lengths(&mut SplitMix64::new(1), 100);
     for (number, &len) in lengths.iter().enumerate() {
         // Every third message has a key of its own. Of the others, only the last ones stay.
         let is_kept = number % 3 == 0;
@@ -458,44 +464,163 @@ fn a_read_of_a_compacted_segment_takes_nothing_else() {
             ..message(&payload)
         };
         log.append(&message).unwrap();
-        if number % 20 == 19 {
+        if number % 50 == 49 {
             log.seal_active_segment().unwrap();
         }
     }
     log.sync().unwrap();
     let outcome = log.maybe_compact(&CompactionConfig::enabled()).unwrap();
-    assert!(outcome.compacted_segment_id.is_some());
-    let all = log.read_range(Offset::ZERO, 1_000, None).unwrap();
-    assert!(all.len() > 20 && all.len() < 100, "{}", all.len());
-    for message in &all {
-        let size = message.encoded_len();
-        let is_longer = [size - 1, size].map(|len| log.is_longer_than(message.offset, len));
-        assert_eq!(is_longer, [true, false], "{:?}", message.offset);
-    }
-    for (first, message) in all.iter().enumerate() {
-        let mut limits = vec![None, Some(0), Some(200), Some(5_000), Some(50_000)];
-        // As much as a few messages take, and one byte less.
-        let sizes = all[first..].iter().map(OwnedRecord::encoded_len);
-        let sums = sizes.scan(0, |sum, size| {
-            *sum += size;
-            Some(*sum)
-        });
-        limits.extend(sums.take(6).flat_map(|sum| [Some(sum), Some(sum - 1)]));
-        for max in [1, 2, 5, 1_000] {
-            for &max_bytes in &limits {
-                let before = disk.read_bytes();
-                let read = log.read_range(message.offset, max, max_bytes).unwrap();
-                let taken = disk.read_bytes() - before;
-                let size: usize = read.iter().map(OwnedRecord::encoded_len).sum();
-                let case = format!("{first}, {max}, {max_bytes:?}");
-                assert_eq!(taken, size as u64, "{case}");
-                let is_complete = read.len() == max || first + read.len() == all.len();
-                let next = all.get(first + read.len()).map(OwnedRecord::encoded_len);
-                let is_full = max_bytes
-                    .zip(next)
-                    .is_some_and(|(max, next)| size + next > max);
-                assert!(is_complete || is_full, "{case}: {} messages", read.len());
+    assert!(outcome.dropped > 0 && log.segment_count() == 2);
+    let left = log.read_range(Offset::ZERO, 1_000, None).unwrap();
+    assert_eq!(left.len() as u64, outcome.survivors);
+    (log, disk, left)
+}
+
+/// Nobody knows how many messages of a compacted segment there are in so many bytes. So a read goes on step by step.
+#[test]
+fn a_read_of_a_compacted_segment_takes_little_else() {
+    for seed in 0..5 {
+        let lengths = random_lengths(&mut SplitMix64::new(seed), 200);
+        let (log, disk, left) = compacted(&lengths);
+        let mut start = 0;
+        for (first, message) in left.iter().enumerate() {
+            let mut limits = vec![None, Some(0), Some(200), Some(5_000), Some(50_000)];
+            // As much as a few messages take, and one byte less.
+            let sizes = left[first..].iter().map(OwnedRecord::encoded_len);
+            let sums = sizes.scan(0, |sum, size| {
+                *sum += size;
+                Some(*sum)
+            });
+            limits.extend(sums.take(6).flat_map(|sum| [Some(sum), Some(sum - 1)]));
+            // There is nothing between the message before it and this one.
+            for start in [start, message.offset.get()] {
+                for max in [1, 2, 5, 1_000] {
+                    for &max_bytes in &limits {
+                        let before = disk.read_bytes();
+                        let read = log.read_range(Offset::new(start), max, max_bytes).unwrap();
+                        let taken = usize::try_from(disk.read_bytes() - before).unwrap();
+                        let case = format!("{seed}, {start}, {max}, {max_bytes:?}");
+                        assert_eq!(read, left[first..first + read.len()], "{case}");
+                        let size: usize = read.iter().map(OwnedRecord::encoded_len).sum();
+                        let is_complete = read.len() == max || first + read.len() == left.len();
+                        let next = left.get(first + read.len()).map(OwnedRecord::encoded_len);
+                        let is_full = max_bytes
+                            .zip(next)
+                            .is_some_and(|(max, next)| size + next > max);
+                        assert!(is_complete || is_full, "{case}: {} messages", read.len());
+                        let most = 2 * size + 4 * STRIDE;
+                        assert!(taken <= most, "{case}: {taken} bytes for {size}");
+                    }
+                }
             }
+            start = message.offset.get() + 1;
+        }
+    }
+}
+
+/// A consumer goes on after the last message that it has got. From there, the log can tell that the next one is long.
+#[test]
+fn the_log_knows_which_messages_of_a_compacted_segment_are_long() {
+    for seed in 0..5 {
+        let lengths = random_lengths(&mut SplitMix64::new(seed), 200);
+        let (log, disk, left) = compacted(&lengths);
+        let before = disk.read_bytes();
+        let mut start = 0;
+        for message in &left {
+            let size = message.encoded_len();
+            for len in [0, 4_096, 8_191, 8_192, size - 1, size, usize::MAX] {
+                let case = format!("{seed}, {start}: {size}, {len}");
+                let is_longer = |start| log.is_longer_than(Offset::new(start), len);
+                assert_eq!(is_longer(start), size >= 2 * STRIDE && size > len, "{case}");
+                for start in start + 1..=message.offset.get() {
+                    assert!(!is_longer(start) || size > len, "{case}");
+                }
+            }
+            start = message.offset.get() + 1;
+        }
+        assert!(!log.is_longer_than(Offset::new(start), 0));
+        assert_eq!(disk.read_bytes(), before);
+    }
+}
+
+/// A read finds all other messages and says what is missing. Only one of the damaged ones has a damaged header here: nobody
+/// could tell where the messages between two of them are.
+#[test]
+fn damage_in_a_compacted_segment_costs_no_other_message() {
+    for seed in 0..60 {
+        let rng = &mut SplitMix64::new(seed);
+        let lengths = random_lengths(rng, 200);
+        let (mut log, _, left) = compacted(&lengths);
+        if seed % 2 == 0 {
+            // Then the index is not there yet.
+            log = open(log.filesystem().inner().clone()).0;
+        }
+        let mut below = |n: usize| usize::try_from(rng.next_u64() % n as u64).unwrap();
+        let ids = segment_ids(log.filesystem()).unwrap().into_iter();
+        let files = ids.map(|id| log.filesystem().open(&segment_file_name(id)).unwrap());
+        let file = files.max_by_key(|file| file.len().unwrap()).unwrap();
+        // One or two pairs of messages next to each other, or with one in between.
+        let mut damaged = Vec::new();
+        for _ in 0..=below(2) {
+            let first = below(left.len() - 2);
+            damaged.extend([first, first + 1 + below(2)]);
+        }
+        damaged.sort_unstable();
+        damaged.dedup();
+        let with_header = damaged[below(damaged.len())];
+        for &number in &damaged {
+            let before = left[..number].iter().map(OwnedRecord::encoded_len);
+            let start = SEGMENT_HEADER_LEN + before.sum::<usize>();
+            let content = left[number].encoded_len() - RECORD_HEADER_LEN - RECORD_TRAILER_LEN;
+            let at = if number == with_header {
+                start + below(RECORD_HEADER_LEN)
+            } else {
+                start + RECORD_HEADER_LEN + below(content)
+            };
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, at as u64).unwrap();
+            file.write_all_at(&[byte[0] ^ 0x10], at as u64).unwrap();
+        }
+        let is_damaged = |number: &usize| damaged.contains(number);
+        let expected = (0..left.len()).filter(|number| !is_damaged(number));
+        let expected: Vec<_> = expected.map(|number| left[number].clone()).collect();
+        for (max, max_bytes) in [(1_000, None), (1, None), (7, Some(10_000))] {
+            let (mut found, mut missing) = (Vec::new(), Vec::new());
+            let mut next = 0;
+            while next < 200 {
+                match log.read_range(Offset::new(next), max, max_bytes) {
+                    Ok(read) => {
+                        found.extend(read);
+                        let last: &OwnedRecord = found.last().unwrap();
+                        assert!(last.offset.get() >= next, "{seed}: {next}");
+                        next = last.offset.get() + 1;
+                    }
+                    Err(StorageError::Damaged(range)) => {
+                        assert!(range.to > next, "{seed}: {next}, {range:?}");
+                        next = range.to;
+                        missing.push(range);
+                    }
+                    Err(e) => panic!("{seed}: {e}"),
+                }
+            }
+            let offsets = |messages: &[OwnedRecord]| -> Vec<u64> {
+                messages
+                    .iter()
+                    .map(|message| message.offset.get())
+                    .collect()
+            };
+            assert_eq!(
+                offsets(&found),
+                offsets(&expected),
+                "{seed}, {max}: {missing:?}"
+            );
+            assert!(found == expected, "{seed}, {max}");
+            for &number in &damaged {
+                let offset = left[number].offset.get();
+                let is_told = missing.iter().any(|r| (r.from..r.to).contains(&offset));
+                assert!(is_told, "{seed}, {max}: {offset}, {missing:?}");
+            }
+            assert_eq!(log.damaged(), missing, "{seed}, {max}");
         }
     }
 }

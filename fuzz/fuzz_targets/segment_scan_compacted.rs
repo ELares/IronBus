@@ -51,21 +51,19 @@ fuzz_target!(|data: &[u8]| {
     // frames, an inconsistent record count or length).
     let _ = reader.scan_compacted();
 
-    // The seek-forward range read over ARBITRARY start_byte / read_end / max / max_bytes. Clamp the
-    // two byte cursors to the file length so the single-shot buffer allocation stays bounded by the
-    // input size: an unbounded `read_end` would be a trivial allocation bomb, not the length/slice
-    // arithmetic bug class under test. Everything else is fed straight from the fuzzer.
+    // A read of an ARBITRARY range of the file, from any offset on, that ends after any number of
+    // records. Clamp the two places to the file length so the single-shot buffer allocation stays
+    // bounded by the input size: an unbounded `read_end` would be a trivial allocation bomb, not the
+    // length/slice arithmetic bug class under test.
     let file_len = SEGMENT_HEADER_LEN as u64 + body.len() as u64;
     let start_byte =
         u64::from(u32::from_le_bytes([ctrl[0], ctrl[1], ctrl[2], ctrl[3]])) % (file_len + 1);
     let read_end =
         u64::from(u32::from_le_bytes([ctrl[4], ctrl[5], ctrl[6], ctrl[7]])) % (file_len + 1);
-    let max = usize::from(u16::from_le_bytes([ctrl[8], ctrl[9]]) % 64);
-    let mb_raw = u16::from_le_bytes([ctrl[10], ctrl[11]]);
-    let max_bytes = if mb_raw == 0 {
-        None
-    } else {
-        Some(usize::from(mb_raw) % (body.len() + 1))
-    };
-    let _ = reader.scan_compacted_range(start_byte, read_end, max, max_bytes);
+    let mut left = u16::from_le_bytes([ctrl[8], ctrl[9]]) % 64;
+    let start = u64::from(u16::from_le_bytes([ctrl[10], ctrl[11]]));
+    let _ = reader.scan_compacted_range((start, start_byte), read_end, start, |_| {
+        left = left.saturating_sub(1);
+        left > 0
+    });
 });
