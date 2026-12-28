@@ -389,8 +389,7 @@ the SAME boundary `ReasonCode::is_data_loss` uses, so the data-loss total and th
 forensic store always agree on what "corruption" means. The capture is
 best-effort and never blocks or fails recovery, and it is capped (oldest blobs
 evicted first). See `crates/ironbus-storage/src/quarantine.rs`
-(`is_corruption_skip`, `quarantine_corrupt_span`) and the quarantine block of
-`Log::recover`.
+(`is_corruption_skip`, `quarantine_recovery_losses`) and `Log::settle_losses`.
 
 This is the merged realization of the #53 / #58 "handoff to corruption-skip /
 quarantine". The copy is for whoever wants to find out what happened. Recovery never
@@ -442,14 +441,18 @@ is the same for the active segment and a finished one, and with both settings of
 `--damaged-segments`. Records that are damaged in the same place are given up or refused as
 in any other place (sections 1.3 and 3.6).
 
+A compacted segment (section 6) has no such neighbor, because it was written later than the
+segments around it. But its end says the same as its header, so recovery takes it from there.
+
 It only does so with proof: one intact record in the segment must have the sequence that
-follows for it. Without that, or if the header may hold more than what is known, it FAILS
+follows for it, or the end of a compacted segment must be intact. Without that, or if the
+header may hold more than what is known, it FAILS
 `Log::open` CLOSED with a typed `StorageError`, whatever the setting, and changes nothing
 (rows 13 to 14):
 
 - No record in the segment can be read, or the file is shorter than a header.
-- The segment is encrypted or compacted. Only its header says with which key, or that
-  offsets are missing on purpose.
+- The segment is encrypted. Only its header says with which key.
+- The segment is compacted, and its end is damaged as well.
 - The version or the `checksum_algo` in the header is not known. A newer version may have
   written the segment. But if only that byte is damaged, the checksum of the header is right
   for the known value, and so the header can be restored.
@@ -491,8 +494,9 @@ damaged too. The seek index keeps such stretches short: it holds a known place
 every 4 KiB, if it was built before the damage happened. The damage never reaches
 beyond its segment. See `crates/ironbus-storage/src/damage.rs`.
 
-A compacted segment (section 6) is the exception. If it is read for the first
-time after it was damaged, all of it counts as damaged.
+In a compacted segment (section 6), an offset can be missing because the compaction has
+dropped it. So the range that is given for the damage reaches from the intact message before
+it to the one after it, unless the header of the damaged one is intact and tells its offset.
 
 What happens then:
 
@@ -688,42 +692,48 @@ got the same offsets again.
 
 ---
 
-## 6. Compaction: resolving an overlapping offset range (#337)
+## 6. Compacted segments (#337, #836)
 
-Optional key-based compaction (`docs/COMPACTION.md`) is the one feature that lets ONE segment
-file (a `version=2` COMPACTED segment) be authoritative for an offset RANGE that the originals
-also cover, until the originals are retired. A crash mid-swap can therefore leave the directory
-holding BOTH the compacted segment and the originals it replaced. Recovery resolves the overlap
-DETERMINISTICALLY from the files alone, with NO manifest and NO compaction-specific repair beyond
-two generic file-set reconciliations. This runs only when a compacted segment is present
-(`Log::recover_with_compaction`); an all-ordinary directory takes the unchanged v1 path
-(section 1), so a log that has never been compacted recovers exactly as before.
+Key-based compaction ([COMPACTION.md](COMPACTION.md)) writes the messages that are left of
+some finished segments to a new one, and then deletes the old ones. The new segment has the
+highest number of all at that moment, although its messages are among the oldest. Its end says
+for which offsets it stands. A crash can leave the new segment and some or all of the old ones
+behind. Which of them count follows from the files alone:
 
-The resolution, in order:
+1. **All segments are scanned**, each on its own. A compacted one is read like a finished one
+   (section 3.6), with one difference: any offset that is higher than the one before it is right.
+2. **The compacted ones are looked at, the last one first.** If one is intact, it replaces every
+   older segment whose offsets are all in its range. If it is not, but the older segments still
+   have its whole range, these stay and the new one goes: usually the crash came before it was
+   finished, and then it was not needed yet. If they do not have it all, the new segment is
+   damaged, and nothing else has its messages. It stays.
+3. **The segments that are left must follow each other** without a gap, sorted by their offsets
+   (rows 18b and 19).
+4. The files that lost are deleted, but not before everything else about the start is certain, and
+   not before the compacted segments are safe on the disk. That is no loss. If it fails, it is
+   tried again later.
 
-1. **Classify** each segment as ordinary or compacted (the COMPACTED header flag). A
-   compacted-flagged segment whose trailing footer or 44-byte covered-range block is torn or
-   CRC-mismatched did NOT reach its commit point (the directory fsync): it is a crash-before-commit
-   orphan, discarded (unlinked). A half-written compacted segment thus never parses as a valid one.
-2. **A committed compacted segment is authoritative** over every ordinary segment whose
-   `[base_offset, base_offset + record_count)` is fully inside its covered range
-   `[covered_base_offset, covered_end_offset)` (read from the v2 block): those superseded originals
-   are unlinked (the crash-after-commit-during-retire case). Their surviving records are present in
-   the compacted segment, so this is NOT a loss.
-3. **Two compacted segments never partially overlap** by construction (a clean covers a contiguous
-   run of whole source segments). If a crash somehow left two with overlapping covered ranges, the
-   HIGHER segment id (the later clean, by ADR 0002 monotonicity) wins and the lower is unlinked.
-4. **The surviving set stitches a contiguous-at-the-segment-boundary chain**, sorted by
-   COVERED/ACTUAL offset range (NOT by id, since a compacted id no longer tracks its range). The
-   continuity check advances the offset AND sequence expectation by the COVERED SPAN across a
-   compacted segment (the survivors are sparse, so the survivor count does not), which reduces to
-   the v1 exact `base_offset`/`base_seq` check for an all-ordinary log.
+So a compacted segment that cannot be read as a whole is **never deleted because of that**.
+Damage in it is damage in a finished segment (section 3.6): the start is refused, or, with
+`--damaged-segments accept`, the damaged messages are given up and all others stay. A damaged
+header or end alone costs nothing:
 
-Each step is a pure function of the self-describing durable bytes (I4), so recovery stays
-deterministic. NEITHER reconciliation emits a `LossReport` event (no durable record is actually
-lost), the I3 caps and the I1 to I4 invariants hold, and the durable head never regresses. This is
-verified in `crates/ironbus-storage/tests/compaction_crash.rs` (crash before/after the commit,
-overlap resolution, the before-vs-after identical-recovery gate, and the fail-closed v2 refusal).
+- The header is written again from what the end says.
+- The end is written again. It then stands for all offsets between the segments next to it. If
+  neither the footer nor the block behind it can be read, nothing says how many messages there
+  were. If the messages do not go up to the segment after it, the last ones may be gone, and one
+  lost message is reported for that place.
+- If both are damaged, the log is not opened, with either setting.
+
+Two limits: a compacted segment that is blank as a whole looks like a new segment that was never
+used. If the log is not complete without it, the log is not opened. If several files are damaged
+at once, so that the segments no longer follow each other, it is not opened either
+(`SegmentChainBroken`). In both cases, nothing is changed.
+
+All of this is a function of the bytes on the disk (I4), and the end of the log never moves back.
+It is tested in `crates/ironbus-storage/tests/compaction_crash.rs` and `housekeeping.rs` (crashes
+at every step) and `damaged_compacted.rs` (damage in every byte, and thousands of random
+combinations).
 
 ---
 
@@ -795,8 +805,7 @@ every byte.
   position first. One damaged slot alone is no finding, because the other one counts. With
   `--storage-mode shared-wal`, the cursors of all named streams are compared with the messages
   that each of them has in the shared log. If that log is too damaged to be read, they cannot
-  be compared. A log in a subdirectory that has compacted segments cannot be
-  read yet; the report says so. After a power loss with a relaxed durability level, a cursor
+  be compared. After a power loss with a relaxed durability level, a cursor
   can be beyond the end of its log; the next start of the broker corrects that. It **MUTATES
   NOTHING**: a torn tail or corruption is
   DETECTED and REPORTED — never truncated, never quarantined, never a cursor

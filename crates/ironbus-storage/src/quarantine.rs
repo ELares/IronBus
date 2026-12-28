@@ -331,7 +331,7 @@ impl<F: Filesystem> QuarantineStore<F> {
 /// `ironbus_quarantine_bytes` gauge reflects the PERSISTED on-disk footprint a bit-rotting node's
 /// prior recoveries left, surviving a restart (#315).
 ///
-/// This is the scan-on-open companion to [`quarantine_corrupt_span`]: a clean reopen with no new
+/// This is the scan-on-open companion to [`quarantine_recovery_losses`]: a clean reopen with no new
 /// corruption skip never calls `capture`, yet the prior blobs still occupy real disk, so the gauge
 /// is seeded from this scan rather than reading `0`.
 ///
@@ -352,28 +352,6 @@ pub fn persisted_bytes<F: Filesystem>(parent_fs: &F) -> u64 {
         return 0;
     };
     QuarantineStore::scan_bytes(&fs)
-}
-
-/// Best-effort: copies the corrupt bytes of ONE corruption-skip loss event into the quarantine
-/// store, reading them read-only from `source` (the live segment file, still holding its full
-/// pre-truncation image). Returns the bytes captured (`0` if nothing was, for any reason).
-///
-/// This is the entry point [`Log::open`](crate::log::Log::open) calls on the active-segment
-/// recovery path: it already holds the open segment handle just before truncating the corrupt
-/// tail, so the copy reads the corrupt bytes that the truncation is about to drop. Best-effort and
-/// forensic throughout: opening the store and writing the blob are swallowed on failure, so this
-/// can never fail the open. The caller must only invoke this for a corruption skip (it does not
-/// re-check `event.reason_code`); a clean torn tail should never be passed here.
-pub fn quarantine_corrupt_span<F: Filesystem, S: RandomAccessFile>(
-    parent_fs: &F,
-    source: &S,
-    event: &LossEvent,
-    cap: u64,
-) -> u64 {
-    let Some(mut store) = QuarantineStore::open(parent_fs, cap) else {
-        return 0;
-    };
-    store.capture(source, event)
 }
 
 /// Best-effort: copies the corrupt bytes of each corruption-skip loss event into the quarantine

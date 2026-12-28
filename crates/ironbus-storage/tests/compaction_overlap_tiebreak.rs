@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Recovery step-3 tie-break gate for TWO committed COMPACTED segments over an OVERLAPPING covered
-//! range (#845). This is the divergence-resolution arm of `Log::recover_with_compaction`: a crash
+//! Recovery with TWO committed COMPACTED segments over an OVERLAPPING covered
+//! range (#845). A crash
 //! that leaves two clean compacted segments spanning the same offsets must deterministically keep
 //! exactly ONE — the HIGHER segment id (ADR 0002 monotonicity: the higher id is the later clean) —
 //! and irreversibly `fs.remove` the lower. Keeping both would double an offset range (an I5
 //! violation); unlinking the higher would drop the later survivor set.
 //!
 //! The existing overlap coverage (`compaction_crash.rs::crash_after_the_commit_during_retire`)
-//! exercises an ORDINARY-vs-COMPACTED overlap (recovery step 2). NO existing test places two
-//! COMMITTED compacted segments with overlapping covered ranges on disk, so neither tie-break arm
-//! (higher-id-is-`cand` vs higher-id-is-`prev`) was exercised. These two tests build exactly that
-//! image with REAL compaction passes and assert the higher id wins in both arms.
+//! exercises an ORDINARY-vs-COMPACTED overlap. These two tests build an image with two COMMITTED
+//! compacted segments with REAL compaction passes, once with the same range and once with a
+//! part of it, and assert that the higher id wins.
 //!
 //! How the two clean compacted segments are placed on ONE disk (a pass committed a compacted segment, but
 //! neither its originals nor it were deleted before a later pass re-compacted the originals and committed a
@@ -223,21 +222,16 @@ fn assert_higher_id_wins(fs: InMemoryFs) {
     );
 }
 
-/// Arm A (`recover_with_compaction` step 3, the `cand.id > prev.id` pop-`prev` branch): two compacted
-/// segments over the SAME covered range. After the stable covered-base sort the lower id is `prev`
-/// and the higher id is `cand`, so the pop-`prev`-keep-`cand` arm fires. The higher id must win.
+/// Both have the same range.
 #[test]
-fn two_compacted_same_covered_range_keeps_the_higher_id_pop_prev_arm() {
+fn of_two_compacted_segments_with_the_same_range_the_later_one_counts() {
     let fs = two_overlapping_compacted(true);
     assert_higher_id_wins(fs);
 }
 
-/// Arm B (`recover_with_compaction` step 3, the else drop-`cand` branch): the HIGHER-id compacted
-/// segment covers the WIDER, lower-based range `[0, end)` and the LOWER-id one covers only the tail
-/// sub-range `[k, end)`. After the covered-base sort the higher id is `prev` (lower base) and the
-/// lower id is `cand`, so the else drop-`cand` arm fires. The higher id must STILL win.
+/// The segment with the HIGHER id covers `[0, end)`, and the one with the lower id only the tail `[k, end)`.
 #[test]
-fn two_compacted_overlapping_ranges_keeps_the_higher_id_drop_cand_arm() {
+fn of_two_compacted_segments_the_later_one_counts_if_it_has_more() {
     let fs = two_overlapping_compacted(false);
     assert_higher_id_wins(fs);
 }

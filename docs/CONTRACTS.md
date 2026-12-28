@@ -349,13 +349,14 @@ count.
 | `[8, 16)`  | `covered_end_offset`  | u64 | one past the highest covered SOURCE offset |
 | `[16, 24)` | `covered_base_seq`    | u64 | the source set's TRUE starting sequence |
 | `[24, 32)` | `covered_end_seq`     | u64 | one past the highest covered SOURCE sequence |
-| `[32, 40)` | `highest_covered_source_id` | u64 | the highest segment id this clean supersedes (the recovery tie-break) |
+| `[32, 40)` | `highest_covered_source_id` | u64 | the highest segment id this clean supersedes |
 | `[40, 44)` | `block_crc`           | u32 | CRC32C over `[0, 40)` of this block |
 
 The block is self-validating exactly like the footer: a reader of a `version` = 2 segment reads
 the trailing block, checks `block_crc`, and rejects a torn or mismatched block the same way a torn
-footer is rejected, so a half-written compacted segment never parses as a valid compacted segment
-(it falls into the crash-before-commit recovery case). The footer and this block are one
+footer is rejected, so a half-written compacted segment never counts as a finished one. Whether
+it is damaged or was not needed yet is told by the segments that it replaces
+([RECOVERY.md section 6](RECOVERY.md)). The footer and this block are one
 contiguous trailing write, so they become durable together. Nothing in the header reserved region
 `[44, 60)` is touched (it stays owned by at-rest encryption), so a compacted-AND-encrypted segment
 has room for both.
@@ -612,8 +613,8 @@ prior durable manifest. The file is created LAZILY on the first offload, so a br
 offloads has a byte-for-byte unchanged disk image (the default-OFF conformance guarantee). Recovery
 is MANIFEST-AWARE: it reads the manifest FIRST, PURGES any restore-on-access cache file for a REMOTE
 id (a `seg-<id>.log` a prior run re-materialized on a cold read is a process-lifetime, re-fetchable
-copy — never a chain anchor, so a partial or torn restore can never create a phantom gap or trip the
-compaction probe), then SPLICES the manifest's offloaded (oldest) prefix back into the chain so an
+copy, never a chain anchor, so a partial or torn restore can never create a phantom
+gap), then SPLICES the manifest's offloaded (oldest) prefix back into the chain so an
 offloaded segment recovers as PRESENT (never a torn `SegmentChainBroken` gap), validating that the
 offloaded set abuts the local chain exactly. A pre-#643 broker cannot open a log whose oldest
 segments are offloaded (it would trip `SegmentChainBroken` on the absent files); a #643+ broker

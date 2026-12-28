@@ -424,6 +424,7 @@ fn the_report_names_the_segment_the_records_and_the_bytes() {
         to,
         start_byte,
         end_byte,
+        records,
         reason,
     } = range;
     assert!(frame.file.contains(&segment_id.to_string()));
@@ -431,7 +432,7 @@ fn the_report_names_the_segment_the_records_and_the_bytes() {
     assert_eq!(start_byte..end_byte, frame.bytes);
     assert_eq!(reason.metric_label(), "corrupt_record_body");
     assert_eq!(
-        (range.records(), range.bytes()),
+        (records, range.bytes()),
         (1, frame.bytes.end - frame.bytes.start)
     );
     assert_eq!(
@@ -521,19 +522,9 @@ fn a_damaged_record_in_a_compacted_segment_is_reported() {
             fixture.flip(frame, byte, 2);
             for (max, max_bytes) in [(1, None), (1_000, None), (1_000, Some(150)), (3, None)] {
                 let (delivered, lost) = drain(&fixture, max, max_bytes);
-                assert!(!delivered.contains(&offset));
-                if read_before {
-                    assert_eq!(lost, [(offset, offset + 1)]);
-                    assert_eq!(delivered.len(), kept.len() - 1);
-                } else {
-                    // Without a seek index there is no telling which records a damaged compacted segment
-                    // had, so all of it counts as lost. But that is said, and the rest is still there.
-                    assert_eq!(lost.len(), 1);
-                    let rest = kept
-                        .iter()
-                        .filter(|kept| !(lost[0].0..lost[0].1).contains(kept));
-                    assert_eq!(delivered, rest.copied().collect::<Vec<_>>());
-                }
+                assert_eq!(lost, [(offset, offset + 1)]);
+                let rest = kept.iter().copied().filter(|&kept| kept != offset);
+                assert_eq!(delivered, rest.collect::<Vec<_>>());
             }
         }
     }

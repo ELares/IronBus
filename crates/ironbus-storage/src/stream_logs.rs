@@ -65,16 +65,11 @@ impl LogRange {
 
 impl<F: Filesystem> From<&OfflineReader<F>> for LogRange {
     fn from(reader: &OfflineReader<F>) -> LogRange {
-        let (earliest, head) = (
-            reader.earliest_retained().get(),
-            reader.durable_head().get(),
-        );
-        let damaged = reader.damaged_records();
         LogRange {
-            earliest_retained: earliest,
-            durable_head: head,
-            records: head.saturating_sub(earliest).saturating_sub(damaged),
-            has_loss: damaged > 0 || !reader.loss_report().is_empty(),
+            earliest_retained: reader.earliest_retained().get(),
+            durable_head: reader.durable_head().get(),
+            records: reader.intact_records(),
+            has_loss: reader.damaged_records() > 0 || !reader.loss_report().is_empty(),
         }
     }
 }

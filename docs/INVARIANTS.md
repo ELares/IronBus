@@ -259,7 +259,7 @@ range end at `u64::MAX` (`acking_the_max_offset_never_overflows_or_collapses_com
 in `crates/ironbus-core/src/cursor.rs`). For compaction: `compaction::select_survivors` keeps the
 original ids, `SegmentWriter::append_at` writes a survivor at its original offset/seq,
 `Log::next_fresh_segment_id` allocates a never-colliding id, and
-`Log::recover_with_compaction` resolves the overlap (all in `crates/ironbus-storage/src/`).
+`compaction::sort_out` resolves the overlap (all in `crates/ironbus-storage/src/`).
 
 #### I5b: checkpoint lower bound (committed cursor)
 

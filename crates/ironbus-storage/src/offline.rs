@@ -74,8 +74,10 @@ impl Clock for NoClock {
 #[derive(Debug)]
 pub struct OfflineReader<F: Filesystem> {
     fs: F,
-    /// The validated segment ids, ascending.
+    /// The ids of the segments, in the order of their records.
     segment_ids: Vec<u64>,
+    /// The segment that was written to last, which the broker goes on with.
+    newest: Option<u64>,
     /// The durable high-water mark: the offset just past the last durable record. Every record
     /// the reader yields has an offset strictly below this; no durable record exists at or
     /// above it.
@@ -85,6 +87,8 @@ pub struct OfflineReader<F: Filesystem> {
     /// empty directory (the range is empty). Reaped segments raise this above zero, so an offline
     /// consumer-reset (#299) clamps a chosen offset into the records that still exist.
     earliest_retained: Offset,
+    /// How many records the segments have, damaged ones included.
+    record_count: u64,
     /// What opening the log would drop, in the same shape recovery reports. Empty for a clean directory.
     loss_report: LossReport,
     /// The segments that have damaged records or a damaged footer.
@@ -99,8 +103,8 @@ impl<F: Filesystem> OfflineReader<F> {
     /// offline view and online recovery agree on what is a valid directory. A broken chain returns the same
     /// typed [`StorageError`]. Damaged records in a finished segment do not: recovery may refuse them, but they
     /// can be shown ([`OfflineReader::damaged`]). A last segment that a crash has left without anything in it is
-    /// left out, because recovery replaces it. The records are decoded only on demand by
-    /// [`OfflineReader::read_segment`].
+    /// left out, because recovery replaces it, and so are the files that an interrupted compaction has left behind.
+    /// The records are decoded only on demand by [`OfflineReader::read_segment`].
     ///
     /// # Errors
     /// Propagates an IO error, or a chain error ([`StorageError::SegmentIdMismatch`],
@@ -115,32 +119,35 @@ impl<F: Filesystem> OfflineReader<F> {
     /// # Errors
     /// The same as [`OfflineReader::open`].
     pub fn open_as(fs: F, cut_at_damage: bool) -> Result<OfflineReader<F>, StorageError> {
+        let mut ids = segment_ids(&fs)?;
         let mut reader = OfflineReader {
-            segment_ids: segment_ids(&fs)?,
+            segment_ids: Vec::new(),
+            newest: None,
             fs,
             durable_head: Offset::ZERO,
             earliest_retained: Offset::ZERO,
+            record_count: 0,
             loss_report: LossReport::new(),
             flawed: Vec::new(),
         };
-        let nothing_in_it =
-            Log::<F, NoClock>::bad_trailing_segment(&reader.fs, &reader.segment_ids, false)?;
+        let nothing_in_it = Log::<F, NoClock>::bad_trailing_segment(&reader.fs, &ids, false)?;
         if nothing_in_it.is_some() {
-            reader.segment_ids.pop();
+            ids.pop();
         }
-        if reader.segment_ids.is_empty() {
+        if ids.is_empty() {
             return Ok(reader);
         }
-        let chain =
-            Log::<F, NoClock>::scan_recover_chain(&reader.fs, &reader.segment_ids, cut_at_damage)?;
+        let chain = Log::<F, NoClock>::scan_recover_chain(&reader.fs, &ids, cut_at_damage)?;
+        reader.segment_ids = chain.segment_ids();
         reader.durable_head = Offset::new(chain.next_base_offset);
         reader.earliest_retained = Offset::new(chain.earliest_offset());
+        reader.record_count = chain.total_record_count;
         // Only the newest segment can end in something that is not a record.
-        let tail_loss = chain.highest.tail_loss();
+        let newest = chain.newest;
+        let tail_loss = newest.as_ref().and_then(RecoveryScan::tail_loss);
+        reader.newest = newest.as_ref().map(|scan| scan.header.segment_id);
         reader.flawed = chain.flawed;
-        reader
-            .flawed
-            .extend(Some(chain.highest).filter(RecoveryScan::is_flawed));
+        reader.flawed.extend(newest.filter(RecoveryScan::is_flawed));
         let new_damage = reader.flawed.iter().filter(|scan| scan.has_new_damage());
         let losses = new_damage.flat_map(|scan| &scan.damaged);
         for loss in losses.map(DamagedRange::loss).chain(tail_loss) {
@@ -183,7 +190,7 @@ impl<F: Filesystem> OfflineReader<F> {
     /// where opening the log always gives them up.
     pub fn damaged(&self) -> impl Iterator<Item = (&DamagedRange, bool)> {
         self.flawed.iter().flat_map(|scan| {
-            let is_newest = self.segment_ids.last() == Some(&scan.header.segment_id);
+            let is_newest = self.newest == Some(scan.header.segment_id);
             let refused = scan.has_new_damage() && !is_newest;
             scan.damaged.iter().map(move |range| (range, refused))
         })
@@ -201,10 +208,16 @@ impl<F: Filesystem> OfflineReader<F> {
         }
     }
 
+    /// How many records can be read. Those that compaction has dropped are not among them.
+    #[must_use]
+    pub fn intact_records(&self) -> u64 {
+        self.record_count.saturating_sub(self.damaged_records())
+    }
+
     /// How many records are damaged, given up or not.
     #[must_use]
     pub fn damaged_records(&self) -> u64 {
-        self.damaged().map(|(range, _)| range.records()).sum()
+        self.damaged().map(|(range, _)| range.records).sum()
     }
 
     /// The finished segments whose footer is damaged while all their records are intact. That costs nothing:
@@ -221,8 +234,8 @@ impl<F: Filesystem> OfflineReader<F> {
         headers.map(|scan| scan.header.segment_id)
     }
 
-    /// The validated segment ids, ascending. Iterate them to read the whole directory one
-    /// segment at a time via [`OfflineReader::read_segment`].
+    /// The ids of the segments, in the order of their records. Iterate them to read the whole directory one
+    /// segment at a time via [`OfflineReader::read_segment`]. A compacted segment has a higher id than the ones after it.
     #[must_use]
     pub fn segment_ids(&self) -> &[u64] {
         &self.segment_ids
@@ -241,10 +254,15 @@ impl<F: Filesystem> OfflineReader<F> {
         let file = self.fs.open(&segment_file_name(id))?;
         let mut flawed = self.flawed.iter();
         let Some(scan) = flawed.find(|scan| scan.header.segment_id == id) else {
-            return Ok(SegmentReader::open(file)?.scan()?.records);
+            let reader = SegmentReader::open(file)?;
+            return if reader.header().is_compacted() {
+                reader.intact_records(&[], reader.records_end())
+            } else {
+                Ok(reader.scan()?.records)
+            };
         };
         let reader = if scan.stale_header {
-            SegmentReader::open_without_header(file, id, scan.header.base_offset.get())?
+            SegmentReader::open_with_header(file, scan.header)?
         } else {
             SegmentReader::open(file)?
         };

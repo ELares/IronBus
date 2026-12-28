@@ -22,19 +22,19 @@ use crate::open_segments::Permit;
 use crate::producers::Producers;
 use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
-    add_anchor, len_between, window_end, write_footer, Limits, OwnedRecord, Position, RawByteRun,
-    RecoveryScan, Reserving, SegmentReader, SegmentWriter, StorageError,
+    add_anchor, len_between, window_end, write_compacted_end, write_footer, Limits, OwnedRecord,
+    Position, RawByteRun, RecoveryScan, Reserving, SegmentReader, SegmentWriter, StorageError,
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::{self, BodyChecksums, RecordView};
 use ironbus_core::format::{
-    COMPACTION_META_LEN, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SEGMENT_FLAG_ENCRYPTED,
-    SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN,
+    RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SEGMENT_FLAG_ENCRYPTED, SEGMENT_FOOTER_LEN,
+    SEGMENT_HEADER_LEN,
 };
 use ironbus_core::producer_mark::{self, ProducerMark};
 use ironbus_core::producer_seq::SeqConfig;
 use ironbus_core::producer_table::limit_producers;
-use ironbus_core::segment::SegmentHeader;
+use ironbus_core::segment::{CompactionMeta, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -568,29 +568,28 @@ struct SegmentSlot {
     record_bytes: u64,
     /// For a COMPACTED (v2) segment (#337): the covered range `[covered_base_offset,
     /// covered_end_offset)` of the ORIGINAL source set this segment supersedes (the SPARSE survivor
-    /// offsets within are a subset of `[base_offset, covered_end_offset)`). `None` for an ordinary
+    /// offsets within are a subset of it). `None` for an ordinary
     /// segment, whose actual range is the dense `[base_offset, base_offset + record_count)`. A read
     /// against a compacted slot routes through the v2 scan and skips absent offsets.
-    compacted_covered: Option<CompactedCover>,
-}
-
-/// The covered offset/sequence span a COMPACTED segment declares in its v2 metadata block (#337):
-/// the source set's true range, used by recovery to abut the chain and to identify a superseded
-/// original. A compacted segment's records are sparse WITHIN this range.
-// The `covered_` prefix mirrors the on-disk v2 block field names (CONTRACTS.md) on purpose, so the
-// struct reads 1:1 against the byte layout; the shared prefix is intentional, not noise.
-#[allow(clippy::struct_field_names)]
-#[derive(Clone, Copy, Debug)]
-struct CompactedCover {
-    covered_base_offset: u64,
-    covered_end_offset: u64,
-    covered_base_seq: u64,
-    covered_end_seq: u64,
+    compacted_covered: Option<CompactionMeta>,
 }
 
 impl SegmentSlot {
+    /// The slot of a segment that has been scanned. That of the newest one is corrected when it goes on being written or is
+    /// sealed.
+    fn of(scan: &RecoveryScan) -> SegmentSlot {
+        SegmentSlot {
+            id: scan.header.segment_id,
+            base_offset: scan.offsets().start,
+            record_count: scan.record_count,
+            max_timestamp_ms: scan.max_timestamp_ms,
+            record_bytes: scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64),
+            compacted_covered: scan.compaction_meta().copied(),
+        }
+    }
+
     /// The lowest covered offset of this segment: for a COMPACTED segment its true
-    /// `covered_base_offset` (which may be BELOW the lowest survivor's `base_offset`), for an
+    /// `covered_base_offset` (which may be BELOW the offset of its first survivor), for an
     /// ordinary segment `base_offset`. Used by the read path and the reaper so a compacted hole's
     /// offsets resolve to the segment that supersedes them.
     fn covered_base_offset(&self) -> u64 {
@@ -601,50 +600,10 @@ impl SegmentSlot {
     }
 }
 
-/// What compaction-aware recovery (#337) has made of the segment files in a directory.
-struct ReconciledSegments {
-    /// The ordinary segments that are part of the log.
-    ordinaries: Vec<OrdinaryCandidate>,
-    /// The compacted segments that are part of the log.
-    compacteds: Vec<CompactedCandidate>,
-    /// What compacted segments would have contributed that are damaged (#836).
-    corrupt_losses: Vec<LossEvent>,
-    /// All other files.
-    leftovers: Leftovers,
-}
-
-/// One ORDINARY (v1) segment discovered during compaction-aware recovery (#337), used to reconcile against
-/// the compacted segments and then build the chain.
-struct OrdinaryCandidate {
-    id: u64,
-    scan: RecoveryScan,
-}
-
-impl OrdinaryCandidate {
-    fn base_offset(&self) -> u64 {
-        self.scan.header.base_offset.get()
-    }
-
-    fn end_offset(&self) -> u64 {
-        self.base_offset().saturating_add(self.scan.record_count)
-    }
-}
-
-/// One COMPACTED (v2) segment discovered during compaction-aware recovery (#337): its survivor
-/// facts plus the covered source range from its v2 metadata block, used to supersede the originals
-/// it replaced and to abut the chain by covered range.
-struct CompactedCandidate {
-    id: u64,
-    record_count: u64,
-    max_timestamp_ms: u64,
-    cover: CompactedCover,
-    valid_end: u64,
-}
-
 /// The validated segment chain `Log::recover` rebuilds from a streaming scan of every segment:
 /// the in-memory slots (with their per-segment retention metadata), the running totals the live
 /// log tracks (durable record bytes and count), the next base offset and sequence past the prefix,
-/// and the highest segment's scan (the active segment, unless a seal-only crash rolls it forward).
+/// and the newest segment's scan (the active segment, unless a seal-only crash rolls it forward).
 pub(crate) struct RecoveredChain {
     slots: Vec<SegmentSlot>,
     pub(crate) next_base_offset: u64,
@@ -652,17 +611,25 @@ pub(crate) struct RecoveredChain {
     /// Total durable record-region bytes across the recovered prefix, for the I3 global loss cap.
     durable_bytes: u64,
     /// Total durable record COUNT across the recovered prefix: the running count-retention total.
-    total_record_count: u64,
-    /// The segments before the highest one that have damaged records or a damaged footer.
+    pub(crate) total_record_count: u64,
+    /// The finished segments that have damaged records or a damaged header or footer.
     pub(crate) flawed: Vec<RecoveryScan>,
-    /// The highest segment's recovery scan (always present: `recover` is only called non-empty).
-    pub(crate) highest: RecoveryScan,
+    /// The scan of the segment that was written to last. `None` if the log ends with a compacted one, which is always finished:
+    /// then the one after it had nothing in it ([`Log::bad_trailing_segment`]).
+    pub(crate) newest: Option<RecoveryScan>,
+    /// The files that are not part of the log ([`compaction::sort_out`]), by ascending id.
+    leftovers: Vec<u64>,
 }
 
 impl RecoveredChain {
     /// The offset at which the oldest segment starts.
     pub(crate) fn earliest_offset(&self) -> u64 {
         self.slots.first().map_or(0, |slot| slot.base_offset)
+    }
+
+    /// The segments, in the order of their records.
+    pub(crate) fn segment_ids(&self) -> Vec<u64> {
+        self.slots.iter().map(|slot| slot.id).collect()
     }
 }
 
@@ -1745,7 +1712,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             });
         // PURGE any restore-on-access CACHE file for a REMOTE id BEFORE recovery. A cache file is a
         // process-lifetime, re-fetchable copy of an offloaded segment — deleting it here means NO
-        // recovery scan (the compaction-segment probe, `bad_trailing_segment`, the chain scan)
+        // recovery scan (`bad_trailing_segment`, the chain scan)
         // can trip over a partial restore (a phantom gap) or a torn cache (a crash mid-restore, since
         // the fs seam has no atomic rename). The authoritative copy is the object store + the manifest
         // splice below; a later read re-fetches the segment cleanly. This is what makes a restart
@@ -1776,7 +1743,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // report below. Strictly the trailing id, strictly an undecodable/too-short HEADER — see
         // `bad_trailing_segment` for the cases this deliberately leaves to hard-fail.
         let recreated_bad_tail = Self::remove_bad_tail(&fs, &mut ids, &config)?;
-        let mut log = match ids.last().copied() {
+        let mut log = match ids.last() {
             None => {
                 // Even with no live segments, a prior recovery's quarantine blobs may still occupy
                 // disk (the reaper can delete every segment while the forensic copies are retained),
@@ -1847,22 +1814,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 log.start_segment(FIRST_SEGMENT_ID, Seq::new(0), Offset::ZERO)?;
                 log
             }
-            Some(last_id) => {
-                // Compaction reconciliation (#337): if ANY segment is COMPACTED (v2), recovery must
-                // resolve a possibly-overlapping offset range from the self-describing v2 metadata,
-                // because a compacted segment has a high id but covers a LOW range, and a crash may
-                // have left both it and the originals it replaced. The reconciliation runs FIRST,
-                // physically retiring superseded originals and redundant orphan compacted segments,
-                // then the surviving set is recovered as a v2-aware chain. When NO compacted segment
-                // is present (the overwhelmingly common case) the directory is all-ordinary and the
-                // existing v1 recovery runs UNCHANGED, so a non-compacted log's recovery is
-                // byte-for-byte the same code path it always was.
-                if crate::compaction::directory_has_compacted_segment(&fs)? {
-                    Self::recover_with_compaction(fs, clock, config, at_rest, &ids)?
-                } else {
-                    Self::recover(fs, clock, config, at_rest, &ids, last_id)?
-                }
-            }
+            Some(_) => Self::recover(fs, clock, config, at_rest, &ids, recreated_bad_tail)?,
         };
         // #868: record the abandoned + recreated empty trailing tail (if any) in the loss report.
         // It held nothing durable, so it is a ZERO-byte `CorruptSegmentHeader` event: visible to an
@@ -1986,7 +1938,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         }
     }
 
-    /// Removes the segment that [`Log::bad_trailing_segment`] finds, and returns its id.
+    /// Takes the segment that [`Log::bad_trailing_segment`] finds out of `ids`, and returns its id. If it is the only one, its
+    /// file is deleted. Else [`Log::recover`] deletes it, once it is certain that the log can be opened without it.
     fn remove_bad_tail(
         fs: &F,
         ids: &mut Vec<u64>,
@@ -1996,20 +1949,20 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let found = Self::bad_trailing_segment(fs, ids, is_accepted)?;
         if let Some(segment) = found {
             let log = fs.location();
-            if ids.len() > 1 {
+            ids.pop();
+            if ids.is_empty() {
+                tracing::warn!(
+                    log,
+                    "a log has nothing in it, as after a crash while it was created; it starts anew"
+                );
+                fs.remove(&segment_file_name(segment))?;
+            } else {
                 tracing::info!(
                     log,
                     segment,
                     "a segment has nothing in it, as after a crash while it was created; it is created again"
                 );
-            } else {
-                tracing::warn!(
-                    log,
-                    "a log has nothing in it, as after a crash while it was created; it starts anew"
-                );
             }
-            fs.remove(&segment_file_name(segment))?;
-            ids.pop();
         }
         Ok(found)
     }
@@ -2204,102 +2157,84 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             .collect()
     }
 
-    /// Walks every segment in ascending order from a streaming recovery scan, validating the
-    /// chain (each segment's stored id matches its file name, its base continues from its
-    /// predecessor, its records are a contiguous sequence run, and every NON-final segment is
-    /// sealed) and accumulating the in-memory slots plus the running byte and record-count totals.
+    /// Scans every segment, leaves out those that an interrupted compaction has left behind, and validates the
+    /// chain of the others (each segment's stored id matches its file name, its base continues from its
+    /// predecessor, its records are a contiguous sequence run unless it is compacted, and every NON-final segment is
+    /// sealed), accumulating the in-memory slots plus the running byte and record-count totals.
     /// A corrupt or unreadable segment fails its scan here, not silently at read time. The
     /// per-segment retention metadata (record count, max timestamp) is recomputed from the scan so
     /// the reaper behaves identically after a reopen.
     ///
     /// The per-segment scan+CRC MAP runs across a bounded worker set ([`Self::par_scan_segments`],
-    /// #817/#821), then this deterministic serial FOLD assembles the chain in id order: the
-    /// recovered result (slots, offsets, sequence run, running totals, and every error decision) is
-    /// byte-for-byte identical to a strictly serial scan, since the fold consumes the scans in the
-    /// same id order and returns the first failing id's error exactly as the serial loop did.
+    /// #817/#821), then this deterministic serial FOLD assembles the chain in the order of the offsets, so the
+    /// result does not depend on which worker was faster.
     ///
-    /// `cut_at_damage` is [`LogConfig::cut_at_damage`].
+    /// This changes nothing on the disk. `cut_at_damage` is [`LogConfig::cut_at_damage`].
     pub(crate) fn scan_recover_chain(
         fs: &F,
         ids: &[u64],
         cut_at_damage: bool,
     ) -> Result<RecoveredChain, StorageError> {
-        let mut next_base_offset = 0u64;
-        let mut next_base_seq = 0u64;
-        let mut durable_bytes = 0u64;
-        let mut total_record_count = 0u64;
-        let mut flawed = Vec::new();
-        let mut highest: Option<RecoveryScan> = None;
-        let mut slots: Vec<SegmentSlot> = Vec::with_capacity(ids.len());
-        let total = ids.len();
-        let scans = Self::par_scan_segments(fs, ids, |fs, id| match Self::open_segment(fs, id) {
+        let results = Self::par_scan_segments(fs, ids, |fs, id| match Self::open_segment(fs, id) {
+            Ok(reader) if reader.header().is_compacted() => reader.scan_compacted(),
             Ok(reader) => Self::scan_ordinary(fs, ids, id, &reader, cut_at_damage),
             Err(error) => Self::scan_without_header(fs, ids, id, cut_at_damage, error),
         });
-        for (i, (&id, scan)) in ids.iter().zip(scans).enumerate() {
+        let mut scans = Vec::with_capacity(ids.len());
+        for (&id, scan) in ids.iter().zip(results) {
             let scan = scan?;
-            let header = scan.header;
-            if header.segment_id != id {
+            if scan.header.segment_id != id {
                 return Err(StorageError::SegmentIdMismatch {
                     file_id: id,
-                    header_id: header.segment_id,
+                    header_id: scan.header.segment_id,
                 });
             }
-            let base_offset = header.base_offset.get();
-            let base_seq = header.base_seq.get();
-            // The highest (active unless rolled forward) segment's slot is corrected when it is
-            // installed as the writer or sealed; the rest are sealed predecessors.
-            let record_bytes = scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64);
-            slots.push(SegmentSlot {
-                id,
-                base_offset,
-                record_count: scan.record_count,
-                max_timestamp_ms: scan.max_timestamp_ms,
-                record_bytes,
-                // This v1 path is only reached for an all-ordinary directory (the compaction
-                // reconciliation in `open` routes a directory containing a compacted segment
-                // elsewhere), so every slot here is ordinary.
-                compacted_covered: None,
-            });
-            if i > 0 && (base_offset != next_base_offset || base_seq != next_base_seq) {
+            scans.push(scan);
+        }
+        let (scans, leftovers) = crate::compaction::sort_out(scans);
+
+        let mut chain = RecoveredChain {
+            slots: scans.iter().map(SegmentSlot::of).collect(),
+            next_base_offset: 0,
+            next_base_seq: 0,
+            durable_bytes: 0,
+            total_record_count: 0,
+            flawed: Vec::new(),
+            newest: None,
+            leftovers,
+        };
+        let last = scans.len().saturating_sub(1);
+        for (i, scan) in scans.into_iter().enumerate() {
+            let segment_id = scan.header.segment_id;
+            let (offsets, sequences) = (scan.offsets(), scan.sequences());
+            let expected = (chain.next_base_offset, chain.next_base_seq);
+            if i > 0 && (offsets.start, sequences.start) != expected {
                 return Err(StorageError::SegmentChainBroken {
-                    segment_id: id,
-                    expected_base_offset: next_base_offset,
-                    found_base_offset: base_offset,
-                    expected_base_seq: next_base_seq,
-                    found_base_seq: base_seq,
+                    segment_id,
+                    expected_base_offset: expected.0,
+                    found_base_offset: offsets.start,
+                    expected_base_seq: expected.1,
+                    found_base_seq: sequences.start,
                 });
             }
-            let is_last = i + 1 == total;
-            if !is_last && scan.footer.is_none() {
-                return Err(StorageError::UnsealedPredecessor { segment_id: id });
+            if i < last && scan.footer.is_none() {
+                return Err(StorageError::UnsealedPredecessor { segment_id });
             }
-            let count = scan.record_count;
-            next_base_offset = base_offset
-                .checked_add(count)
-                .ok_or(StorageError::SegmentFull)?;
-            next_base_seq = base_seq
-                .checked_add(count)
-                .ok_or(StorageError::SegmentFull)?;
-            durable_bytes = durable_bytes.saturating_add(record_bytes);
-            total_record_count = total_record_count.saturating_add(count);
-            if is_last {
-                highest = Some(scan);
+            if offsets.end == u64::MAX || sequences.end == u64::MAX {
+                return Err(StorageError::SegmentFull);
+            }
+            chain.next_base_offset = offsets.end;
+            chain.next_base_seq = sequences.end;
+            let slot = &chain.slots[i];
+            chain.durable_bytes = chain.durable_bytes.saturating_add(slot.record_bytes);
+            chain.total_record_count = chain.total_record_count.saturating_add(slot.record_count);
+            if i == last && scan.covers.is_none() {
+                chain.newest = Some(scan);
             } else if scan.is_flawed() {
-                flawed.push(scan);
+                chain.flawed.push(scan);
             }
         }
-        // `highest` is Some because `open` only calls `recover` (hence this) with a non-empty list.
-        let highest = highest.ok_or(StorageError::WriterFrozen)?;
-        Ok(RecoveredChain {
-            slots,
-            next_base_offset,
-            next_base_seq,
-            durable_bytes,
-            total_record_count,
-            flawed,
-            highest,
-        })
+        Ok(chain)
     }
 
     /// Opens the segment `id`. If its header cannot be read, the error says which segment it is.
@@ -2313,9 +2248,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         })
     }
 
-    /// Scans the ordinary segment `id`, one of `ids`, which could not be opened because of `error`. If its header
+    /// Scans the segment `id`, one of `ids`, which could not be opened because of `error`. If its header
     /// is damaged, that costs nothing, because all that was in it is also known from the name of the file and
-    /// from [`start_without_header`](Log::start_without_header).
+    /// from [`start_without_header`](Log::start_without_header), or from the end of a compacted segment.
     ///
     /// Fails with `error` if that is not certain. It is if a record in the segment has the sequence that it must
     /// have then. This excludes encrypted segments, which say more in their header.
@@ -2329,6 +2264,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         if !matches!(error, StorageError::SegmentHeader { .. }) || !error.is_damage() {
             return Err(error);
         }
+        let file = fs.open(&segment_file_name(id))?;
+        if let Some(reader) = SegmentReader::open_compacted_without_header(file, id)? {
+            let mut scan = reader.scan_compacted()?;
+            scan.stale_header = true;
+            return Ok(scan);
+        }
         let Some(start) = Self::start_without_header(fs, ids, id)? else {
             return Err(error);
         };
@@ -2339,8 +2280,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             Err(e @ StorageError::Io(_)) => return Err(e),
             Err(_) => return Err(error),
         };
-        let damaged = scan.damaged.iter().map(DamagedRange::records).sum::<u64>();
-        if scan.record_count <= damaged {
+        let damaged = scan.damaged.iter().map(|range| range.records);
+        if scan.record_count <= damaged.sum() {
             return Err(error);
         }
         scan.stale_header = true;
@@ -2357,7 +2298,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return Ok(Some(0));
         };
         let reader = SegmentReader::open_without_header(fs.open(&segment_file_name(id))?, id, 0)?;
-        if reader.ends_like_compacted()? {
+        if reader.stored_meta()?.is_some() {
             return Ok(None);
         }
         if let Some(footer) = reader.stored_footer()? {
@@ -2366,7 +2307,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         }
         if ids.binary_search(&previous).is_ok() {
             match SegmentReader::open(fs.open(&segment_file_name(previous))?) {
-                // A compacted segment has something else at its end.
+                // The messages of a compacted segment were somewhere else in the log.
+                Ok(before) if before.header().is_compacted() => {}
                 Ok(before) => {
                     if let Some(footer) = before.stored_footer()? {
                         let start = before.header().base_seq.get();
@@ -2377,7 +2319,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 Err(e) => return Err(e),
             }
         }
-        reader.first_sequence()
+        reader.sequence_at(SEGMENT_HEADER_LEN as u64)
     }
 
     /// Scans the ordinary segment `id`, one of `ids`. If its records cannot be read up to its footer, there are
@@ -2400,11 +2342,19 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             return scan;
         }
         for &later in &ids[ids.partition_point(|&other| other <= id)..] {
-            let next = match SegmentReader::open(fs.open(&segment_file_name(later))?) {
+            let file = fs.open(&segment_file_name(later))?;
+            let next = match SegmentReader::open(file) {
                 Ok(next) if next.header().is_compacted() => continue,
                 Ok(next) if later == id + 1 => Some(next.header().base_offset.get()),
                 Err(e @ StorageError::Io(_)) => return Err(e),
-                _ => None,
+                Err(_) => {
+                    let file = fs.open(&segment_file_name(later))?;
+                    if SegmentReader::open_compacted_without_header(file, later)?.is_some() {
+                        continue;
+                    }
+                    None
+                }
+                Ok(_) => None,
             };
             return match reader.scan_finished(next)? {
                 Some(finished) => Ok(finished),
@@ -2420,7 +2370,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         config: LogConfig,
         at_rest: AtRestCrypto,
         ids: &[u64],
-        last_id: u64,
+        bad_tail: Option<u64>,
     ) -> Result<Log<F, C>, StorageError> {
         let RecoveredChain {
             slots,
@@ -2429,15 +2379,17 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             durable_bytes,
             total_record_count,
             flawed,
-            highest: scan,
+            newest,
+            mut leftovers,
         } = Self::scan_recover_chain(&fs, ids, config.cut_at_damage)?;
+        // It has the highest id.
+        leftovers.extend(bad_tail);
         let next_offset = Offset::new(next_base_offset);
         let next_seq = Seq::new(next_base_seq);
-        // The highest segment's durable record bytes (the same term the loop added for it). It
-        // is the active segment unless we roll forward below, so the sealed total starts as the
-        // sum over every predecessor and the highest's bytes are added back if it gets sealed.
-        let highest_record_bytes = scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64);
-        let sealed_record_bytes = durable_bytes.saturating_sub(highest_record_bytes);
+        // The newest segment goes on being written, unless it has its footer already.
+        let unsealed = newest.as_ref().filter(|scan| scan.footer.is_none());
+        let unsealed_record_bytes = unsealed.map_or(0, |scan| SegmentSlot::of(scan).record_bytes);
+        let sealed_record_bytes = durable_bytes.saturating_sub(unsealed_record_bytes);
 
         // Seed the gauge from the PERSISTED on-disk footprint of prior recoveries (#315) BEFORE `fs`
         // moves into the log, so a clean reopen with no new corruption skip still surfaces the real
@@ -2450,7 +2402,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             config,
             at_rest,
             active: None,
-            active_id: last_id,
+            active_id: newest.as_ref().map_or(0, |scan| scan.header.segment_id),
             next_offset,
             next_seq,
             // Everything recovered is durable once `settle_losses` is done, so both the visible and the
@@ -2500,7 +2452,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_manifest: None,
             cold_store: None,
             cold_config: ColdStorageConfig::default(),
-            leftovers: Leftovers::from_last_run(Vec::new()),
+            leftovers: Leftovers::from_last_run(leftovers),
             is_disk_full: false,
             is_urgent: false,
             producers: None,
@@ -2508,20 +2460,37 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             fruitless_search: None,
         };
 
-        log.settle_losses(&flawed, Some(&scan), durable_bytes)?;
-        if scan.footer.is_some() {
-            // Crash after sealing the highest segment but before the next was created, or a highest
-            // segment that has just been finished because of its damaged records:
-            // roll forward and create it, continuing the offset and sequence space. The
-            // highest segment is sealed, so its record bytes join the sealed total; the new
-            // active segment is empty.
-            let next_id = last_id.checked_add(1).ok_or(StorageError::SegmentFull)?;
-            log.sealed_record_bytes = log.sealed_record_bytes.saturating_add(highest_record_bytes);
-            log.start_segment(next_id, next_seq, next_offset)?;
+        log.settle_losses(&flawed, newest.as_ref(), durable_bytes)?;
+        if let Err(e) = log.delete_leftovers() {
+            tracing::warn!(
+                log = log.fs.location(),
+                error = %e,
+                "cannot delete segments that are no longer needed; it is tried again later"
+            );
+        }
+        if let Some(scan) = newest.filter(|scan| scan.footer.is_none()) {
+            log.resume_active(scan.header.segment_id, &scan)?;
         } else {
-            log.resume_active(last_id, &scan)?;
+            // Crash after sealing the newest segment but before the next was created, or a newest
+            // segment that has just been finished because of its damaged records:
+            // roll forward and create it, continuing the offset and sequence space.
+            let next_id = log.next_fresh_segment_id()?;
+            log.start_segment(next_id, next_seq, next_offset)?;
         }
         Ok(log)
+    }
+
+    /// Deletes what an interrupted compaction has left behind.
+    fn delete_leftovers(&mut self) -> Result<(), StorageError> {
+        if self.leftovers.ids.is_empty() {
+            return Ok(());
+        }
+        // A broker that was killed may not have made durable yet what is to replace these files.
+        let compacted = |slot: &&SegmentSlot| slot.compacted_covered.is_some();
+        for slot in self.segments.iter().filter(compacted) {
+            self.fs.open(&segment_file_name(slot.id))?.sync_all()?;
+        }
+        self.finish_deletions()
     }
 
     /// Goes on writing the unsealed segment `id` where its valid records end.
@@ -2669,15 +2638,24 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 "the header of a segment was damaged and has been restored"
             );
         }
-        let lost = scan.damaged.iter().map(DamagedRange::records).sum::<u64>();
+        let lost = scan.damaged.iter().map(|range| range.records).sum::<u64>();
         if lost > 0 {
-            let mut idx = SegmentIndex::from_scan(scan);
-            idx.damaged.clone_from(&scan.damaged);
-            self.segment_indexes.get_mut().insert(id, idx);
+            if scan.covers.is_some() {
+                let mut idx = self.index_compacted(&SegmentSlot::of(scan))?;
+                idx.damaged.clone_from(&scan.damaged);
+                self.compacted_indexes.get_mut().insert(id, idx);
+            } else {
+                let mut idx = SegmentIndex::from_scan(scan);
+                idx.damaged.clone_from(&scan.damaged);
+                self.segment_indexes.get_mut().insert(id, idx);
+            }
         }
         if let Some(footer) = scan.footer.filter(|_| scan.stale_footer) {
             let file = self.fs.open(&segment_file_name(id))?;
-            write_footer(&file, &footer, scan.valid_end)?;
+            match scan.compaction_meta() {
+                Some(meta) => write_compacted_end(&file, &footer, meta, scan.valid_end)?,
+                None => write_footer(&file, &footer, scan.valid_end)?,
+            }
             if lost == 0 {
                 tracing::warn!(
                     log = self.fs.location(),
@@ -2694,481 +2672,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             );
         }
         Ok(())
-    }
-
-    /// Recovers a data directory that contains at least one COMPACTED (v2) segment (#337),
-    /// resolving a possibly-overlapping offset range deterministically from the self-describing v2
-    /// metadata, with NO compaction-specific repair beyond two generic file-set reconciliations and
-    /// NO manifest. It is reached only when [`compaction::directory_has_compacted_segment`] is true;
-    /// an all-ordinary directory takes the unchanged v1 [`Log::recover`] path.
-    ///
-    /// The reconciliation, in order:
-    /// 1. Classify each segment as ordinary or compacted. A compacted-flagged segment whose
-    ///    trailing footer/block is torn or CRC-mismatched did NOT reach its commit point: it is an
-    ///    orphan from a crash before the directory fsync, discarded (unlinked).
-    /// 2. A committed compacted segment is AUTHORITATIVE over every original whose offset range is
-    ///    fully inside its covered range (the crash-after-commit-during-retire case): those
-    ///    superseded originals are unlinked.
-    /// 3. Two compacted segments never partially overlap by construction; if a crash somehow left
-    ///    two with overlapping covered ranges, the HIGHER segment id (the later clean, by ADR 0002
-    ///    monotonicity) wins and the lower is unlinked.
-    /// 4. The surviving set (compacted segments plus uncompacted originals) is sorted by
-    ///    covered/actual offset range (NOT by id, since a compacted id no longer tracks its range)
-    ///    and must stitch into one offset-contiguous-at-the-segment-boundary chain; the sequence
-    ///    half advances by the covered SPAN across a compacted segment, not the survivor count.
-    ///
-    /// The orphan-discard and superseded-original reconciliations emit NO `LossReport` event: a
-    /// discarded orphan's data is fully present in the originals, and an unlinked superseded
-    /// original's surviving records are present in the compacted segment, so no durable record is
-    /// actually lost (the I1 to I4 invariants hold). The ONE exception (#836) is a COMMITTED
-    /// compacted segment (footer + meta CRC-valid) whose BODY is corrupt: it is the sole durable
-    /// copy of the survivors it covers, so it is NOT silently unlinked like a crash-before-commit
-    /// orphan — it is quarantined (a forensic copy) and its covered survivor loss IS accounted in
-    /// the `LossReport` (fail-closed + reported, never a silent drop).
-    ///
-    /// Long for the same reason [`Log::build_compacted_chain`] is: the classify MAP, the serial
-    /// side-effecting FOLD (orphan unlink, #836 committed-but-corrupt quarantine + loss accounting),
-    /// and the three overlap/supersede reconciliations are one cohesive procedure that does not
-    /// factor below the line limit without obscuring the ordering the on-disk image depends on.
-    #[allow(clippy::too_many_lines)]
-    fn recover_with_compaction(
-        fs: F,
-        clock: C,
-        config: LogConfig,
-        at_rest: AtRestCrypto,
-        ids: &[u64],
-    ) -> Result<Log<F, C>, StorageError> {
-        // Step 1: classify every segment. The per-segment scan+CRC MAP runs across the same bounded
-        // worker set as the v1 path (#817/#821): each id opens and CRC-walks only its own file, so
-        // the classification is independent. The deterministic serial FOLD below then performs the
-        // order-sensitive side effects (unlinking a crash-before-commit orphan) and pushes each
-        // candidate in id order, so the surviving set and the resulting on-disk image are identical
-        // to a strictly serial classification.
-        enum Classified {
-            /// An ordinary (v1) segment recovered to a chain candidate.
-            Ordinary(OrdinaryCandidate),
-            /// A committed compacted (v2) segment recovered to a chain candidate.
-            Compacted(CompactedCandidate),
-            /// A compacted-flagged segment with a torn/CRC-bad trailing footer or block: it did NOT
-            /// reach its commit point, so the serial fold unlinks it as a crash-before-commit orphan.
-            CompactedOrphan { id: u64 },
-            /// #836: a COMMITTED compacted segment (its footer AND meta block both decoded
-            /// CRC-VALID, proving it reached its commit point) whose BODY is corrupt (a survivor
-            /// frame failed its CRC, or the footer count / body length disagrees). It is the SOLE
-            /// durable copy of the survivors it covers, so it must NEVER be silently unlinked like a
-            /// crash-before-commit orphan: the serial fold QUARANTINES it (a forensic copy) and
-            /// accounts the covered survivor loss in the `LossReport`, then removes the poisoned live
-            /// copy. Carries the survivor byte region + count estimate needed to quarantine + account
-            /// the loss (the covered offset range travels on the typed error for its diagnostics).
-            CompactedCorrupt {
-                id: u64,
-                record_region_start: u64,
-                record_region_end: u64,
-                record_count_estimate: u64,
-            },
-        }
-        let classified = Self::par_scan_segments(&fs, ids, |fs, id| {
-            let reader = match Self::open_segment(fs, id) {
-                Ok(reader) => reader,
-                Err(error) => {
-                    let cut_at_damage = config.cut_at_damage;
-                    let scan = Self::scan_without_header(fs, ids, id, cut_at_damage, error)?;
-                    return Ok(Classified::Ordinary(OrdinaryCandidate { id, scan }));
-                }
-            };
-            if reader.header().is_compacted() {
-                // Three distinct outcomes (#836): a valid committed compacted segment (`Ok(Some)`),
-                // a crash-before-commit orphan with no valid trailer (`Ok(None)`, silently unlinked
-                // below because nothing was committed), and a COMMITTED-but-body-corrupt segment
-                // (`Err(CorruptCompacted)`: footer+meta CRC-valid but the body is bit-rotted / count
-                // -inconsistent). The last is the sole durable copy of acked survivors, so it must be
-                // QUARANTINED + reported, never conflated with the orphan unlink.
-                match reader.scan_compacted() {
-                    Ok(Some(scan)) => Ok(Classified::Compacted(CompactedCandidate {
-                        id,
-                        record_count: scan.records.len() as u64,
-                        max_timestamp_ms: scan.max_timestamp_ms,
-                        cover: CompactedCover {
-                            covered_base_offset: scan.meta.covered_base_offset,
-                            covered_end_offset: scan.meta.covered_end_offset,
-                            covered_base_seq: scan.meta.covered_base_seq,
-                            covered_end_seq: scan.meta.covered_end_seq,
-                        },
-                        valid_end: scan.valid_end,
-                    })),
-                    Ok(None) => Ok(Classified::CompactedOrphan { id }),
-                    Err(StorageError::CorruptCompacted {
-                        segment_id: _,
-                        covered_base_offset: _,
-                        covered_end_offset: _,
-                        record_region_start,
-                        record_region_end,
-                        record_count_estimate,
-                    }) => Ok(Classified::CompactedCorrupt {
-                        id,
-                        record_region_start,
-                        record_region_end,
-                        record_count_estimate,
-                    }),
-                    Err(e) => Err(e),
-                }
-            } else {
-                let scan = Self::scan_ordinary(fs, ids, id, &reader, config.cut_at_damage)?;
-                Ok(Classified::Ordinary(OrdinaryCandidate { id, scan }))
-            }
-        });
-        let mut ordinaries: Vec<OrdinaryCandidate> = Vec::new();
-        let mut compacteds: Vec<CompactedCandidate> = Vec::new();
-        // #836: loss events for any COMMITTED-but-body-corrupt compacted segment quarantined below,
-        // carried into `build_compacted_chain` so they land in the recovered log's `LossReport` and
-        // are subject to the I3 bounded-loss caps alongside any active-segment torn tail.
-        let mut corrupt_losses: Vec<LossEvent> = Vec::new();
-        // The segments that turn out not to be needed. They are deleted once it is certain that the log can
-        // be opened without them.
-        let mut leftovers = Vec::new();
-        for c in classified {
-            match c? {
-                Classified::Ordinary(o) => ordinaries.push(o),
-                Classified::Compacted(cc) => compacteds.push(cc),
-                // A compacted-flagged segment with a torn/CRC-bad trailing footer or block did NOT reach
-                // its commit point: discard it as a crash-before-commit orphan. Nothing was committed, so
-                // the originals remain authoritative and this is not a loss.
-                Classified::CompactedOrphan { id } => leftovers.push(id),
-                Classified::CompactedCorrupt {
-                    id,
-                    record_region_start,
-                    record_region_end,
-                    record_count_estimate,
-                } => {
-                    // #836: a COMMITTED compacted segment (footer+meta CRC-valid) whose body is
-                    // corrupt is the SOLE durable copy of the survivors it covers, so it must NEVER
-                    // be silently unlinked like a crash-before-commit orphan. Fail closed exactly as
-                    // the active-segment corruption path does: COPY the poisoned survivor region into
-                    // the forensic quarantine store, account the covered survivor loss in the
-                    // `LossReport`, THEN remove the poisoned live copy so it is neither re-triggered
-                    // every boot nor served as truth. The reason is `CorruptRecordBody` (a survivor
-                    // record can no longer be trusted): it counts as data loss and is quarantined,
-                    // the same boundary the active-segment skip uses.
-                    let event = LossEvent::span(
-                        id,
-                        record_region_start,
-                        record_region_end,
-                        record_count_estimate.max(1),
-                        ReasonCode::CorruptRecordBody,
-                    );
-                    // Forensic COPY (never a silent drop), best-effort: a quarantine IO failure never
-                    // blocks recovery, exactly like the active-segment corruption skip.
-                    if let Ok(source) = fs.open(&segment_file_name(id)) {
-                        let _ = crate::quarantine::quarantine_corrupt_span(
-                            &fs,
-                            &source,
-                            &event,
-                            config.max_quarantine_bytes,
-                        );
-                    }
-                    corrupt_losses.push(event);
-                    // The poisoned live copy goes like an orphan, but only once the loss is preserved
-                    // (quarantine) and reported (LossReport), so it is never a SILENT drop.
-                    leftovers.push(id);
-                }
-            }
-        }
-
-        // Step 3: two compacted segments with overlapping covered ranges => higher id wins.
-        compacteds.sort_by(|a, b| {
-            a.cover
-                .covered_base_offset
-                .cmp(&b.cover.covered_base_offset)
-        });
-        let mut keep_compacted: Vec<CompactedCandidate> = Vec::new();
-        for cand in compacteds {
-            if let Some(prev) = keep_compacted.last() {
-                let overlaps = cand.cover.covered_base_offset < prev.cover.covered_end_offset;
-                if overlaps {
-                    // The higher id is the later clean (ADR 0002 monotonicity): keep it, drop the
-                    // lower. Because we iterate in covered-base order, `prev` is the lower base; the
-                    // overlap tie-break is by id.
-                    if cand.id > prev.id {
-                        leftovers.extend(keep_compacted.pop().map(|dropped| dropped.id));
-                        keep_compacted.push(cand);
-                    } else {
-                        leftovers.push(cand.id);
-                    }
-                    continue;
-                }
-            }
-            keep_compacted.push(cand);
-        }
-
-        // Step 2: drop any ordinary segment fully inside some surviving compacted segment's covered
-        // range (a superseded original from a crash mid-retire). Its surviving records are present in
-        // the compacted segment, so this is not a loss.
-        let mut keep_ordinary: Vec<OrdinaryCandidate> = Vec::new();
-        for ord in ordinaries {
-            let superseded = keep_compacted.iter().any(|c| {
-                ord.base_offset() >= c.cover.covered_base_offset
-                    && ord.end_offset() <= c.cover.covered_end_offset
-            });
-            if superseded {
-                leftovers.push(ord.id);
-            } else {
-                keep_ordinary.push(ord);
-            }
-        }
-        if !leftovers.is_empty() {
-            // A broker that was killed may not have made durable yet what is to replace the others.
-            for compacted in &keep_compacted {
-                fs.open(&segment_file_name(compacted.id))?.sync_all()?;
-            }
-        }
-
-        // Step 4: build the reconciled, offset-ordered slot list and verify the chain stitches at
-        // segment boundaries. Each entry carries its covered/actual base and end so the continuity
-        // check uses the covered span across a compacted segment. Any #836 committed-but-corrupt
-        // loss events are threaded in so they land in the recovered log's `LossReport`.
-        Self::build_compacted_chain(
-            fs,
-            clock,
-            config,
-            at_rest,
-            ReconciledSegments {
-                ordinaries: keep_ordinary,
-                compacteds: keep_compacted,
-                corrupt_losses,
-                leftovers: Leftovers::from_last_run(leftovers),
-            },
-        )
-    }
-
-    /// Stitches the reconciled ordinary + compacted candidate set into the recovered [`Log`],
-    /// validating offset-and-sequence continuity at every segment boundary (the covered span across
-    /// a compacted segment, the dense span across an ordinary one), recovering the active segment's
-    /// torn tail or rolling it forward, and seeding the running totals. Split out of
-    /// [`Log::recover_with_compaction`] to keep each function focused. It mirrors the structure of
-    /// the v1 [`Log::recover`], which is itself long: the chain walk, the active-segment torn-tail or
-    /// roll-forward, and the I3 cap check are one cohesive recovery procedure that does not factor
-    /// cleanly below the line limit without obscuring it.
-    #[allow(clippy::too_many_lines)]
-    fn build_compacted_chain(
-        fs: F,
-        clock: C,
-        config: LogConfig,
-        at_rest: AtRestCrypto,
-        segments: ReconciledSegments,
-    ) -> Result<Log<F, C>, StorageError> {
-        // A reconciled chain entry, sorted by covered/actual base offset.
-        enum Entry {
-            Ordinary(OrdinaryCandidate),
-            Compacted(CompactedCandidate),
-        }
-        let ReconciledSegments {
-            ordinaries,
-            compacteds,
-            corrupt_losses,
-            leftovers,
-        } = segments;
-        let mut entries: Vec<Entry> = Vec::with_capacity(ordinaries.len() + compacteds.len());
-        entries.extend(ordinaries.into_iter().map(Entry::Ordinary));
-        entries.extend(compacteds.into_iter().map(Entry::Compacted));
-        // Sort by covered/actual base offset; the id no longer proxies offset order.
-        entries.sort_by_key(|e| match e {
-            Entry::Ordinary(o) => o.base_offset(),
-            Entry::Compacted(c) => c.cover.covered_base_offset,
-        });
-
-        let mut slots: Vec<SegmentSlot> = Vec::with_capacity(entries.len());
-        let mut next_base_offset = 0u64;
-        let mut next_base_seq = 0u64;
-        let mut durable_bytes = 0u64;
-        let mut total_record_count = 0u64;
-        // The highest-offset-range ORDINARY entry is the active segment candidate; track its index.
-        let mut active_ordinary: Option<OrdinaryCandidate> = None;
-        let mut flawed = Vec::new();
-        let total = entries.len();
-        for (i, entry) in entries.into_iter().enumerate() {
-            let is_last = i + 1 == total;
-            // The covered/actual base and end, plus the sequence span, for the continuity check.
-            let (base_offset, base_seq, end_offset, end_seq, rec_count, max_ts, valid_end, id) =
-                match &entry {
-                    Entry::Ordinary(o) => {
-                        let base_seq = o.scan.header.base_seq.get();
-                        (
-                            o.base_offset(),
-                            base_seq,
-                            o.end_offset(),
-                            base_seq.saturating_add(o.scan.record_count),
-                            o.scan.record_count,
-                            o.scan.max_timestamp_ms,
-                            o.scan.valid_end,
-                            o.id,
-                        )
-                    }
-                    Entry::Compacted(c) => (
-                        c.cover.covered_base_offset,
-                        c.cover.covered_base_seq,
-                        c.cover.covered_end_offset,
-                        c.cover.covered_end_seq,
-                        c.record_count,
-                        c.max_timestamp_ms,
-                        c.valid_end,
-                        c.id,
-                    ),
-                };
-            if i > 0 && (base_offset != next_base_offset || base_seq != next_base_seq) {
-                return Err(StorageError::SegmentChainBroken {
-                    segment_id: id,
-                    expected_base_offset: next_base_offset,
-                    found_base_offset: base_offset,
-                    expected_base_seq: next_base_seq,
-                    found_base_seq: base_seq,
-                });
-            }
-            // Every NON-final ordinary segment must be sealed (the same rule v1 recovery applies).
-            // A compacted segment is always born sealed, so it is always allowed mid-chain.
-            if let Entry::Ordinary(o) = &entry {
-                if !is_last && o.scan.footer.is_none() {
-                    return Err(StorageError::UnsealedPredecessor { segment_id: o.id });
-                }
-            }
-            // Advance the offset/seq expectation by the COVERED span (which, for an ordinary
-            // segment, reduces to the dense span). The durable-bytes and count totals charge the
-            // actual on-disk record region and survivor/record count, not the covered span.
-            next_base_offset = end_offset;
-            next_base_seq = end_seq;
-            let record_bytes = valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64);
-            durable_bytes = durable_bytes.saturating_add(record_bytes);
-            total_record_count = total_record_count.saturating_add(rec_count);
-
-            let slot = SegmentSlot {
-                id,
-                base_offset,
-                record_count: rec_count,
-                max_timestamp_ms: max_ts,
-                record_bytes,
-                compacted_covered: match &entry {
-                    Entry::Ordinary(_) => None,
-                    Entry::Compacted(c) => Some(c.cover),
-                },
-            };
-            slots.push(slot);
-
-            // The active segment is the highest-offset-range ORDINARY entry. A compacted segment is
-            // never active. We track the last ordinary entry seen; because entries are offset-sorted
-            // and the active ordinary segment has the highest range, the LAST ordinary entry is it.
-            if let Entry::Ordinary(o) = entry {
-                let finished = active_ordinary.replace(o).map(|o| o.scan);
-                flawed.extend(finished.filter(RecoveryScan::is_flawed));
-            }
-        }
-
-        let next_offset = Offset::new(next_base_offset);
-        let next_seq = Seq::new(next_base_seq);
-        let persisted_quarantine_bytes = crate::quarantine::persisted_bytes(&fs);
-        // The active segment's on-disk record bytes are subtracted back out of the sealed total only
-        // when the active segment is an unsealed ordinary one (it is the WAL, not a sealed
-        // predecessor). If the highest entry is a SEALED segment we roll forward (no active record
-        // bytes to subtract).
-        let active = active_ordinary;
-        let unsealed = active
-            .as_ref()
-            .map(|a| &a.scan)
-            .filter(|scan| scan.footer.is_none());
-        let active_record_bytes = unsealed.map_or(0, |scan| {
-            scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64)
-        });
-        let sealed_record_bytes = durable_bytes.saturating_sub(active_record_bytes);
-
-        let mut log = Log {
-            fs,
-            clock,
-            config,
-            at_rest,
-            active: None,
-            active_id: active.as_ref().map_or(0, |a| a.id),
-            next_offset,
-            next_seq,
-            flushed_offset: next_offset,
-            synced_offset: next_offset,
-            segments: slots,
-            sealed_record_bytes,
-            total_record_count,
-            recovered_truncated_bytes: 0,
-            loss_report: LossReport::new(),
-            loss_end: None,
-            freeze_reason: None,
-            quarantined_bytes: persisted_quarantine_bytes,
-            logical_bytes_written: 0,
-            physical_bytes_written: 0,
-            unsynced_record_bytes: 0,
-            physical_bytes_written_today: 0,
-            physical_write_today_day: 0,
-            daily_budget_sheds: 0,
-            // Resident seek indexes (#483) are built lazily on the read path; recovery (including
-            // the compaction-aware path) starts them empty. Compacted (v2, sparse) segments are
-            // never indexed here — they keep the v2 scan read path.
-            segment_indexes: std::cell::RefCell::new(std::collections::HashMap::new()),
-            // The compacted (sparse) seek index map (#481) starts empty and is filled lazily on the
-            // read path; the recovered chain may include compacted segments, indexed on first read.
-            compacted_indexes: std::cell::RefCell::new(std::collections::HashMap::new()),
-            time_indexes: std::cell::RefCell::new(std::collections::HashMap::new()),
-            active_time_anchors: Vec::new(),
-            active_time_anchor_base: 0,
-            active_time_anchors_complete: false,
-            sealed_readers: SealedReaderCache::new(DEFAULT_SEALED_READER_CACHE_CAP),
-            // The off-actor read plane (#539) is built lazily on the first consumer `read_plane()`.
-            read_plane: std::cell::RefCell::new(None),
-            pending_roll: None,
-            // Tiered storage (#643): the cold manifest is ATTACHED after construction by
-            // `open` (which reads `cold-manifest.ckpt` if present); the backend + policy are
-            // injected post-open. A never-offloaded log leaves all three at their off defaults.
-            cold_manifest: None,
-            cold_store: None,
-            cold_config: ColdStorageConfig::default(),
-            leftovers,
-            is_disk_full: false,
-            is_urgent: false,
-            producers: None,
-            housekeeping_resumes_at: 0,
-            fruitless_search: None,
-        };
-
-        // #836: record the covered survivor loss of any COMMITTED-but-corrupt compacted segment the
-        // reconciliation quarantined + removed above. These are real DATA-loss events (unlike the
-        // orphan/superseded unlinks, which lose nothing), so they must show up in the recovered
-        // log's `LossReport` and be subject to the I3 bounded-loss caps below, exactly like an
-        // active-segment corruption skip. The forensic bytes were already copied to `quarantine/`
-        // during the fold; `quarantined_bytes` was seeded from `persisted_bytes` above, which
-        // already reflects them.
-        if !corrupt_losses.is_empty() {
-            log.loss_end = Some(next_offset);
-        }
-        for event in corrupt_losses {
-            log.loss_report.push(event);
-        }
-
-        // The orphan and superseded segments lose nothing, because their data is present elsewhere.
-        log.settle_losses(&flawed, active.as_ref().map(|a| &a.scan), durable_bytes)?;
-        if let Err(e) = log.finish_deletions() {
-            tracing::warn!(
-                log = log.fs.location(),
-                error = %e,
-                "cannot delete segments that are no longer needed; it is tried again later"
-            );
-        }
-        match active {
-            // The highest-range entry is an UNSEALED ordinary segment: it is the active WAL. Resume appending
-            // at the valid prefix end, exactly as the v1 recovery does.
-            Some(a) if a.scan.footer.is_none() => log.resume_active(a.id, &a.scan)?,
-            // The highest-range entry is a SEALED ordinary segment (a crash after sealing but before
-            // the next was created, or one that has just been finished because of its damaged records),
-            // or there is no ordinary segment at all (every surviving segment is compacted): roll
-            // forward into a fresh active segment, continuing the offset and sequence space.
-            _ => {
-                let next_id = log.next_fresh_segment_id()?;
-                log.start_segment(next_id, next_seq, next_offset)?;
-            }
-        }
-        Ok(log)
     }
 
     /// Creates a fresh segment `id` with the given base, makes it durable (header sync
@@ -4648,8 +4151,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// up, now or earlier, and those that a read has come across since.
     #[must_use]
     pub fn damaged(&self) -> Vec<DamagedRange> {
-        let indexes = self.segment_indexes.borrow();
-        let damaged = indexes.values().flat_map(|idx| &idx.damaged);
+        let ordinary = self.segment_indexes.borrow();
+        let compacted = self.compacted_indexes.borrow();
+        let damaged = ordinary.values().flat_map(|idx| &idx.damaged);
+        let damaged = damaged.chain(compacted.values().flat_map(|idx| &idx.damaged));
         let mut damaged: Vec<_> = damaged.copied().collect();
         damaged.sort_unstable_by_key(|range| range.from);
         damaged
@@ -4837,14 +4342,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 let end = damage.map_or(idx.flushed_end, |range| range.start_byte);
                 len_between(&idx.anchors, start, end)
             }),
-            Some(cover) => self.sealed_reader_for(slot.id).and_then(|reader| {
-                self.with_compacted_index(slot.id, cover, &reader, |idx| {
-                    let at = idx.entries.partition_point(|entry| entry.0 < start);
-                    let next = idx.entries.get(at + 1);
-                    let end = next.map_or(idx.valid_end, |entry| entry.1);
-                    let entry = idx.entries.get(at)?;
-                    Some(end.saturating_sub(entry.1))
-                })
+            Some(_) => self.with_compacted_index(slot, |idx| {
+                let at = idx.entries.partition_point(|entry| entry.0 < start);
+                let entry = idx.entries.get(at)?;
+                let next = idx.entries.get(at + 1);
+                let end = next.map_or(idx.valid_end, |entry| entry.1);
+                // What is damaged after it does not belong to it.
+                let damage = idx.damaged.iter().map(|range| range.start_byte);
+                let end = damage.filter(|&at| at > entry.1).fold(end, u64::min);
+                Some(end.saturating_sub(entry.1))
             }),
         };
         matches!(known, Ok(Some(known)) if known > len as u64)
@@ -4892,13 +4398,14 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let opened = SegmentReader::open(file);
         let is_damaged = matches!(&opened, Err(StorageError::Segment(error)) if error.is_damage());
         let mut slots = self.segments.iter().filter(|_| is_damaged);
-        match slots.find(|slot| slot.id == id && slot.compacted_covered.is_none()) {
-            Some(slot) => {
-                let file = self.fs.open(&segment_file_name(id))?;
-                SegmentReader::open_without_header(file, id, slot.base_offset)
-            }
-            None => opened,
+        let Some(slot) = slots.find(|slot| slot.id == id) else {
+            return opened;
+        };
+        let file = self.fs.open(&segment_file_name(id))?;
+        if slot.compacted_covered.is_none() {
+            return SegmentReader::open_without_header(file, id, slot.base_offset);
         }
+        SegmentReader::open_compacted_without_header(file, id)?.map_or(opened, Ok)
     }
 
     /// Reads ONE segment's contribution to a [`Log::read_range`] in a single forward pass, pushing
@@ -4925,9 +4432,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let seg_start = bounds.start_v.max(slot.covered_base_offset());
         // A read that falls short of what the segment holds has met the byte cap or a damaged record. Either
         // way it ends there, and the next one goes on from there or reports the damage.
-        let (records, gap, complete) = if let Some(cover) = &slot.compacted_covered {
-            let (records, complete) =
-                self.read_compacted(slot.id, cover, seg_start, remaining, budget)?;
+        let (records, gap, complete) = if slot.compacted_covered.is_some() {
+            let (records, complete) = self.read_compacted(slot, seg_start, remaining, budget)?;
             (records, 0, complete)
         } else {
             self.read_dense(slot, seg_start, (remaining, budget), |reader, seek| {
@@ -6548,8 +6054,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             durable_bytes,
             total_record_count,
             flawed: _,
-            highest: scan,
+            newest,
+            leftovers: _,
         } = Self::scan_recover_chain(&self.fs, &surviving_ids, cut_at_damage)?;
+        // It is not a compacted one.
+        let scan = newest.ok_or(StorageError::WriterFrozen)?;
 
         let new_next_offset = Offset::new(next_base_offset);
         let highest_record_bytes = scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64);
@@ -6708,20 +6217,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// Reads the compacted segment `id` back from the disk, and returns the slot that describes it.
     fn read_compacted_slot(&self, id: u64) -> Result<SegmentSlot, StorageError> {
         let reader = SegmentReader::open(self.fs.open(&segment_file_name(id))?)?;
-        let scan = reader.scan_compacted()?.ok_or_else(|| unstable_read(id))?;
-        Ok(SegmentSlot {
-            id,
-            base_offset: scan.header.base_offset.get(),
-            record_count: scan.records.len() as u64,
-            max_timestamp_ms: scan.max_timestamp_ms,
-            record_bytes: scan.valid_end.saturating_sub(SEGMENT_HEADER_LEN as u64),
-            compacted_covered: Some(CompactedCover {
-                covered_base_offset: scan.meta.covered_base_offset,
-                covered_end_offset: scan.meta.covered_end_offset,
-                covered_base_seq: scan.meta.covered_base_seq,
-                covered_end_seq: scan.meta.covered_end_seq,
-            }),
-        })
+        let scan = reader.scan_compacted()?;
+        if scan.is_flawed() {
+            return Err(unstable_read(id));
+        }
+        Ok(SegmentSlot::of(&scan))
     }
 
     /// Replaces the in-memory slots of the segments `source_ids` with the one of the compacted segment that
@@ -6832,10 +6332,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
     /// Whether damaged records have been found in the segment `id` so far.
     fn is_segment_damaged(&self, id: u64) -> bool {
-        self.segment_indexes
-            .borrow()
-            .get(&id)
-            .is_some_and(|idx| !idx.damaged.is_empty())
+        let compacted = self.compacted_indexes.borrow();
+        let ordinary = self.segment_indexes.borrow();
+        let damaged = ordinary.get(&id).map(|idx| &idx.damaged);
+        damaged
+            .or_else(|| compacted.get(&id).map(|idx| &idx.damaged))
+            .is_some_and(|damaged| !damaged.is_empty())
     }
 
     /// Reads all records of the ordinary segment `id`, except for the damaged ones that recovery has found.
@@ -6993,81 +6495,69 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             reason = first.reason.metric_label(),
             first_offset = first.from,
             last_offset = last.to.saturating_sub(1),
-            records = damaged.iter().map(DamagedRange::records).sum::<u64>(),
+            records = damaged.iter().map(|range| range.records).sum::<u64>(),
             bytes = damaged.iter().map(DamagedRange::bytes).sum::<u64>(),
             "found damaged records"
         );
     }
 
     /// Runs `f` on the RESIDENT sparse seek index (#481) of the COMPACTED (v2) segment `slot`. It is built on
-    /// its first use, from a one-time validating walk of the survivor region
-    /// ([`SegmentReader::compacted_byte_positions`]).
-    ///
-    /// The walk applies the SAME structural validation `scan_compacted` does. Recovery did that when the log
-    /// was opened, so a segment that fails it now was damaged since, and counts as damaged as a whole.
+    /// its first use, by reading the segment once, and shows which of its records are damaged.
     fn with_compacted_index<T>(
         &self,
-        id: u64,
-        cover: &CompactedCover,
-        reader: &SegmentReader<F::File>,
+        slot: &SegmentSlot,
         f: impl FnOnce(&mut CompactedIndex) -> T,
     ) -> Result<T, StorageError> {
-        if let Some(idx) = self.compacted_indexes.borrow_mut().get_mut(&id) {
+        if let Some(idx) = self.compacted_indexes.borrow_mut().get_mut(&slot.id) {
             return Ok(f(idx));
         }
-        let mut idx = if let Some((entries, valid_end)) = reader.compacted_byte_positions()? {
-            CompactedIndex {
-                entries,
-                valid_end,
-                damaged: Vec::new(),
-            }
-        } else {
-            let start_byte = SEGMENT_HEADER_LEN as u64;
-            let valid_end = reader
-                .records_end()
-                .saturating_sub(COMPACTION_META_LEN as u64)
-                .max(start_byte);
-            let damaged = vec![DamagedRange {
-                segment_id: id,
-                from: cover.covered_base_offset,
-                to: cover.covered_end_offset,
-                start_byte,
-                end_byte: valid_end,
-                reason: ReasonCode::CorruptRecordBody,
-            }];
-            self.log_damage(&damaged);
-            CompactedIndex {
-                entries: Vec::new(),
-                valid_end,
-                damaged,
-            }
-        };
+        let mut idx = self.index_compacted(slot)?;
+        self.log_damage(&idx.damaged);
         let result = f(&mut idx);
-        self.compacted_indexes.borrow_mut().insert(id, idx);
+        self.compacted_indexes.borrow_mut().insert(slot.id, idx);
         Ok(result)
+    }
+
+    /// Reads the compacted segment `slot` to find out where its records are and which of them are damaged.
+    fn index_compacted(&self, slot: &SegmentSlot) -> Result<CompactedIndex, StorageError> {
+        let reader = self.sealed_reader_for(slot.id)?;
+        let end = SEGMENT_HEADER_LEN as u64 + slot.record_bytes;
+        let valid_end = end.min(reader.file_len());
+        let covered = slot.compacted_covered.map(|meta| meta.covered_end_offset);
+        let to = (covered.unwrap_or(slot.base_offset), valid_end);
+        let mut entries = Vec::new();
+        let damaged = reader.walk_records(reader.first_position(), to, |at, _, _| {
+            entries.push(at);
+        })?;
+        Ok(CompactedIndex {
+            entries,
+            valid_end,
+            damaged,
+        })
     }
 
     /// Reads up to `max` survivors of a COMPACTED segment from `offset` on, the first one whatever its size
     /// and the following ones as long as they fit into `max_bytes`. An `offset` in a compaction HOLE resolves
-    /// to the next present survivor, so the read advances over the gap. Returns the survivors, and whether the
-    /// segment has no more of the wanted ones.
+    /// to the next present survivor, so the read advances over the gap. Returns the survivors, and whether there
+    /// is nothing after them in the segment, damaged or not.
     ///
     /// # Errors
     /// Returns [`StorageError::Damaged`] if the first of them is damaged, or an IO error.
     fn read_compacted(
         &self,
-        id: u64,
-        cover: &CompactedCover,
+        slot: &SegmentSlot,
         offset: u64,
         max: usize,
         max_bytes: Option<usize>,
     ) -> Result<(Vec<OwnedRecord>, bool), StorageError> {
+        let id = slot.id;
         let reader = self.sealed_reader_for(id)?;
-        self.with_compacted_index(id, cover, &reader, |idx| {
+        self.with_compacted_index(slot, |idx| {
             let first = idx.entries.partition_point(|entry| entry.0 < offset);
             let survivors = &idx.entries[first..];
             let damage = idx.damaged.iter().filter(|range| range.to > offset);
-            if let Some(range) = damage.min_by_key(|range| range.from) {
+            let damage = damage.min_by_key(|range| range.from);
+            if let Some(range) = damage {
                 if survivors.first().map_or(true, |next| range.from <= next.0) {
                     return Err(StorageError::Damaged(*range));
                 }
@@ -7080,14 +6570,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             let wanted = survivors.len().min(max);
             let fits = |n: &usize| end_of(*n) <= limit;
             let count = (1..=wanted).take_while(fits).count().max(1);
-            let records = reader.scan_compacted_range(
-                start,
-                reader.header().base_offset.get(),
-                reader.header().base_seq.get(),
-                end_of(count),
-                max,
-                max_bytes,
-            )?;
+            let records = reader.scan_compacted_range(start, end_of(count), max, max_bytes)?;
             if records.is_empty() {
                 let end = (survivor + 1, end_of(1));
                 let damaged = reader.walk_records((survivor, start), end, |_, _, _| {})?;
@@ -7097,7 +6580,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     .first()
                     .map_or_else(|| unstable_read(id), |range| StorageError::Damaged(*range)));
             }
-            let complete = records.len() == wanted;
+            let complete = records.len() == survivors.len() && damage.is_none();
             Ok((records, complete))
         })?
     }
@@ -10325,7 +9808,7 @@ mod tests {
             let reader =
                 SegmentReader::open(log.fs.open(&segment_file_name(slot.id)).unwrap()).unwrap();
             let records = if slot.compacted_covered.is_some() {
-                reader.scan_compacted().unwrap().unwrap().records
+                reader.intact_records(&[], reader.records_end()).unwrap()
             } else {
                 reader.scan().unwrap().records
             };
