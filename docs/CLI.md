@@ -47,9 +47,9 @@ flag and code does.
 | `group ls` / `group info <name>` | OFFLINE read-only (reads `--data-dir`) | Unix only in v1 | List the work-groups of every stream with their committed offset, their lag, and whether the offset is in range / those of one name. No lock. (#586) |
 | `group reset <name> --to <…>` | OFFLINE MUTATING | Unix only in v1 | Move a work-group to an offset, or to the beginning or end of the stream. Under the exclusive lock. (#586) |
 | `group purge <name>` / `group rm <name>` | OFFLINE MUTATING | Unix only in v1 | DROP a work-group: its position and its delivery counts. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#586) |
-| `stream ls` / `stream info <name>` | OFFLINE read-only | Unix only in v1 | List which messages every stream has, or each of its partitions or levels / those of one stream. No lock. (#586) |
+| `stream ls` / `stream info <name>` | OFFLINE read-only | Unix only in v1 | List which messages every stream has, or each of its partitions or levels, and which subjects are bound to it / those of one stream. No lock. (#586) |
 | `stream create <name>` | OFFLINE MUTATING | Unix only in v1 | Create a stream (idempotent). Under the exclusive lock. (#586) |
-| `stream bind <subject> <stream>` | OFFLINE MUTATING (creates the stream) | Unix only in v1 | Make sure that there is the stream to which a subject is to be bound. A client binds it while the broker runs. Under the exclusive lock. (#586) |
+| `stream bind <subject> <stream>` / `stream unbind <subject> <stream>` | OFFLINE MUTATING | Unix only in v1 | Bind a subject to a stream, which is created if there is none / take that back. Under the exclusive lock. (#586) |
 | `stream purge <name>` | OFFLINE MUTATING | Unix only in v1 | DROP the messages of a stream. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#586) |
 | `stream rm <name>` | OFFLINE MUTATING | Unix only in v1 | REMOVE a stream with its messages, its dead letters, and the positions of its groups. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#586) |
 | `dlq ls` | OFFLINE read-only | Unix only in v1 | Count the dead letters of every stream, by group, and say how many were not put back yet. No lock. (#595) |
@@ -887,17 +887,18 @@ The streams in the data directory of a STOPPED broker (#586).
 
 - `stream ls` lists all streams, and `stream info <name>` shows one: the offsets of its messages, how many there
   are, and whether some were lost. A stream with partitions or priority levels has a line for each of them. The
-  default stream is `(default)`, and its name is `""`.
+  default stream is `(default)`, and its name is `""`. After that come the subjects that are bound to the streams.
 - `stream create <name>` creates a stream without partitions, so that a client can use it as soon as the broker
   runs. If there is one with that name, also with partitions or levels, nothing changes.
-- `stream bind <subject> <stream>` only makes sure that there is a stream to which the subject can be bound. A
-  client with the scope `admin` binds it while the broker runs (`BindSubject`), and the broker keeps that from
-  then on.
+- `stream bind <subject> <stream>` binds a subject, or a pattern such as `order.>`, to a stream. If there is no such
+  stream, it is created. While the broker runs, a client with the scope `admin` can do the same (`BindSubject`).
+- `stream unbind <subject> <stream>` takes that back. The stream stays, with its messages. The pattern has to be the
+  one that was bound: `order.new` is not bound if `order.>` is.
 - `stream purge <name>` deletes the messages of a stream. The next message gets the offset that it would have got
   anyway, so the positions of its groups stay right. Dead letters stay, too.
 - `stream rm <name>` removes a stream with its messages, its dead letters, and the positions of its groups. That
   also works if the stream is so damaged that the broker cannot open it. Subjects stay bound to it, so a message
-  with such a subject creates the stream again.
+  with such a subject creates the stream again, unless `stream unbind` takes it from the stream.
 
 `ls` and `info` only read, and take no lock. The others take the exclusive lock on the data directory, so a
 running broker blocks them (exit `5`).
@@ -912,8 +913,10 @@ running broker blocks them (exit `5`).
 With `serve --storage-mode shared-wal`, all named streams share one log. `ls` and `info` read all of it to find
 the messages of each stream. `purge` and `rm` are refused there (exit `1`), as they are for the default stream.
 
-Exit codes: `0` success; `1` usage, and `purge` or `rm` without `--force`; `2` no such data directory, stream or
-partition; `4` the messages of a stream are too damaged to be read (`ls` and `info` still list the others, and
+Exit codes: `0` success; `1` usage, `purge` or `rm` without `--force`, and `bind` if there are too many bindings;
+`2` no such data directory, stream or partition, or a subject that `unbind` does not find; `3` the file with the
+bindings is damaged, so they are all lost (`ls` and `info` list the messages nevertheless, and `bind` still binds the
+subject); `4` the messages of a stream are too damaged to be read (`ls` and `info` still list the others, and
 `purge` stops there, so what comes before is deleted); `5` a broker holds the lock; `70` IO fault. Damaged
 messages between others are no error: the line then ends with `LOSS`, and `scrub` tells more.
 
@@ -924,6 +927,7 @@ stream (default) records=15 range=[0, 15)
 stream "orders" records=3 range=[4, 7)
 stream "jobs" level=0 records=1 range=[0, 1)
 stream "jobs" level=1 records=7 range=[0, 7) LOSS
+subject "order.>" stream="orders"
 
 stream purge: dropped 7 record(s) from the stream "jobs", partition 1 (1 segment file(s) removed)
 
@@ -931,13 +935,15 @@ stream rm: removed the stream "jobs" with 1 record(s) (2 segment file(s) removed
 ```
 
 `--json` forms. `partition` is `null` for a stream without partitions or levels, and for `stream purge` also if
-all of them were meant. `kind` is `stream`, `partition` or `level`. The object of `stream info` has the same
+all of them were meant. `kind` is `stream`, `partition` or `level`. `bindings` is `null` if the bindings cannot be read.
+The object of `stream info` has the same
 members as that of `stream ls`, and that of `stream purge` the same as that of `stream rm`:
 
 ```json
-{"schema":"ironbus.cli.stream-ls.v2","logs":[{"stream":"<name>","partition":<p|null>,"kind":"<kind>","earliest_retained":<e>,"durable_head":<h>,"records":<n>,"has_loss":<bool>}],"ok":<bool>,"exit_code":<code>}
+{"schema":"ironbus.cli.stream-ls.v2","logs":[{"stream":"<name>","partition":<p|null>,"kind":"<kind>","earliest_retained":<e>,"durable_head":<h>,"records":<n>,"has_loss":<bool>}],"bindings":[{"subject":"<subject>","stream":"<name>"}],"ok":<bool>,"exit_code":<code>}
 {"schema":"ironbus.cli.stream-create.v1","stream":"<name>","created":<bool>,"ok":true,"exit_code":0}
-{"schema":"ironbus.cli.stream-bind.v1","subject":"<subject>","stream":"<name>","target_declared":<bool>,"route_persisted":false,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.stream-bind.v1","subject":"<subject>","stream":"<name>","target_declared":<bool>,"newly_bound":<bool>,"route_persisted":true,"ok":<bool>,"exit_code":<code>}
+{"schema":"ironbus.cli.stream-unbind.v1","subject":"<subject>","stream":"<name>","ok":true,"exit_code":0}
 {"schema":"ironbus.cli.stream-rm.v1","stream":"<name>","partition":null,"records_dropped":<n>,"segments_removed":<s>,"ok":true,"exit_code":0}
 ```
 

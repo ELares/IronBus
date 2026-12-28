@@ -11,7 +11,8 @@ use commands::{connect, fails, files, ironbus, ORDERS};
 use ironbus_core::clock::ManualClock;
 use ironbus_core::cursor::AckCursor;
 use ironbus_core::types::{Offset, RecordFlags};
-use ironbus_storage::checkpoint::Checkpoint;
+use ironbus_storage::bindings::BINDINGS_FILE;
+use ironbus_storage::checkpoint::{BindingsCheckpoint, Checkpoint};
 use ironbus_storage::fs::{Filesystem as _, StdFs};
 use ironbus_storage::log::{Append, LogConfig, RetentionBounds};
 use ironbus_storage::shared_wal::SharedWal;
@@ -214,7 +215,7 @@ fn the_logs_of_every_stream_can_be_deleted() {
     assert_eq!(ironbus(data, "stream ls"), [first, jobs].concat());
     assert_eq!(ironbus(data, "stream info jobs"), jobs);
     let level = "{\"schema\":\"ironbus.cli.stream-info.v2\",\"logs\":[{\"stream\":\"jobs\",\"partition\":1,\"kind\":\"level\",\
-        \"earliest_retained\":0,\"durable_head\":2,\"records\":2,\"has_loss\":false}],\"ok\":true,\"exit_code\":0}\n";
+        \"earliest_retained\":0,\"durable_head\":2,\"records\":2,\"has_loss\":false}],\"bindings\":[],\"ok\":true,\"exit_code\":0}\n";
     assert_eq!(
         ironbus(data, "stream info jobs --partition 1 --json"),
         level
@@ -303,6 +304,7 @@ fn a_running_broker_is_left_alone() {
         "admin consumer-reset --group workers --to 0",
         "stream create events",
         "stream bind mail.> letters",
+        "stream unbind mail.> letters",
         "stream purge orders --force",
         "stream rm orders --force",
     ] {
@@ -338,10 +340,8 @@ fn a_stream_can_be_created_next_to_a_shared_log() {
     let said = ironbus(data, "stream create events");
     assert_eq!(said, "stream create: created stream \"events\"\n");
     let said = ironbus(data, "stream bind mail.> letters --json");
-    assert!(
-        said.contains("\"target_declared\":true,\"route_persisted\":false,"),
-        "{said}"
-    );
+    let expected = "\"target_declared\":true,\"newly_bound\":true,\"route_persisted\":true,";
+    assert!(said.contains(expected), "{said}");
     let said = ironbus(data, "stream create events");
     assert_eq!(
         said,
@@ -349,8 +349,8 @@ fn a_stream_can_be_created_next_to_a_shared_log() {
     );
     // The default stream needs nothing.
     let said = ironbus(data, "stream bind fax.> ''");
-    let expected = "stream bind: target stream (default) already exists for subject \"fax.>\"\n";
-    assert!(said.starts_with(expected), "{said}");
+    let expected = "stream bind: subject \"fax.>\" bound to stream (default)\n";
+    assert_eq!(said, expected);
     // After a restore, this one has no directory, because a backup leaves out empty ones.
     std::fs::remove_dir(data.join(ORDERS)).unwrap();
     let (_, complaint) = fails(data, "group rm workers --stream orders --force", 2);
@@ -362,7 +362,8 @@ fn a_stream_can_be_created_next_to_a_shared_log() {
         "stream create: stream \"orders\" already exists (no change)\n"
     );
     let expected = "stream (default) records=1 range=[0, 1)\nstream \"events\" records=0 range=[0, 0)\n\
-                    stream \"letters\" records=0 range=[0, 0)\nstream \"orders\" records=2 range=[0, 2)\n";
+                    stream \"letters\" records=0 range=[0, 0)\nstream \"orders\" records=2 range=[0, 2)\n\
+                    subject \"mail.>\" stream=\"letters\"\nsubject \"fax.>\" stream=(default)\n";
     assert_eq!(ironbus(data, "stream ls"), expected);
 
     // Nor has the group a position yet.
@@ -382,6 +383,132 @@ fn a_stream_can_be_created_next_to_a_shared_log() {
                     stream=\"orders\" group \"workers\" committed=2 lag=0 (in-range)\n";
     assert_eq!(ironbus(data, "group ls"), expected);
     ironbus(data, "verify");
+}
+
+/// Subjects can be bound while no broker is running, and the broker finds them then, as if a client had bound them. The other
+/// way round, the commands see what the clients did.
+#[test]
+fn a_subject_can_be_bound_without_a_broker() {
+    let data = tempfile::tempdir().unwrap();
+    let data = data.path();
+    for (command, expected) in [
+        (
+            "bind fax.> ''",
+            "stream bind: subject \"fax.>\" bound to stream (default)\n",
+        ),
+        (
+            "bind mail.> letters",
+            "stream bind: created stream \"letters\"\nstream bind: subject \"mail.>\" bound to stream \"letters\"\n",
+        ),
+        (
+            "bind mail.> letters",
+            "stream bind: subject \"mail.>\" was already bound to stream \"letters\"\n",
+        ),
+        (
+            "bind sms.* letters",
+            "stream bind: subject \"sms.*\" bound to stream \"letters\"\n",
+        ),
+        (
+            "unbind mail.> letters",
+            "stream unbind: subject \"mail.>\" is no longer bound to stream \"letters\"\n",
+        ),
+    ] {
+        assert_eq!(ironbus(data, &format!("stream {command}")), expected);
+    }
+    for (command, expected) in [
+        (
+            "stream unbind mail.> letters",
+            "subject \"mail.>\" is not bound to stream \"letters\"",
+        ),
+        (
+            "stream unbind sms.* ''",
+            "subject \"sms.*\" is not bound to stream (default)",
+        ),
+    ] {
+        refuses(data, command, 2, expected);
+    }
+
+    let broker = Broker::start(data, &[]);
+    let mut client = connect(&broker);
+    for (subject, is_bound) in [("fax.a", true), ("sms.b", true), ("mail.c", false)] {
+        let published = client.publish_subject(subject, &message(subject.as_bytes()));
+        assert_eq!(published.is_ok(), is_bound, "{subject}: {published:?}");
+    }
+    client.bind_subject("orders", "order.>").unwrap();
+    assert!(client.unbind_subject("", "fax.>").unwrap());
+    assert_eq!(consume(&broker, "letters"), ["sms.b"]);
+    broker.stop();
+
+    let letters = "stream \"letters\" records=1 range=[0, 1)\n";
+    let expected = format!(
+        "stream (default) records=1 range=[0, 1)\n{letters}stream \"orders\" records=0 range=[0, 0)\n\
+         subject \"sms.*\" stream=\"letters\"\nsubject \"order.>\" stream=\"orders\"\n"
+    );
+    assert_eq!(ironbus(data, "stream ls"), expected);
+    let expected = format!("{letters}subject \"sms.*\" stream=\"letters\"\n");
+    assert_eq!(ironbus(data, "stream info letters"), expected);
+    let said = ironbus(data, "stream ls --json");
+    let expected = "\"bindings\":[{\"subject\":\"sms.*\",\"stream\":\"letters\"},\
+                    {\"subject\":\"order.>\",\"stream\":\"orders\"}],\"ok\":true,";
+    assert!(said.contains(expected), "{said}");
+    let said = ironbus(data, "stream unbind order.> orders --json");
+    let expected = "{\"schema\":\"ironbus.cli.stream-unbind.v1\",\"subject\":\"order.>\",\"stream\":\"orders\",\
+                    \"ok\":true,\"exit_code\":0}\n";
+    assert_eq!(said, expected);
+}
+
+/// If the bindings are damaged, the commands say so, and a subject can be bound again. What a newer version has written is
+/// left alone.
+#[test]
+fn bindings_that_cannot_be_read_are_reported() {
+    let data = tempfile::tempdir().unwrap();
+    let data = data.path();
+    for subject in ["mail.>", "sms.>"] {
+        ironbus(data, &format!("stream bind {subject} letters"));
+    }
+    let letters = "stream \"letters\" records=0 range=[0, 0)\n";
+    let all = format!("stream (default) records=0 range=[0, 0)\n{letters}");
+    let file = data.join(BINDINGS_FILE);
+    // Both copies in the file get a wrong byte.
+    let mut content = std::fs::read(&file).unwrap();
+    for start in [0, content.len() / 2] {
+        content[start + 12] ^= 1;
+    }
+    std::fs::write(&file, &content).unwrap();
+    let are_lost =
+        "it is lost which subjects were bound to which streams, because bindings.ckpt is damaged";
+    for (command, expected) in [("stream ls", &all[..]), ("stream info letters", letters)] {
+        let (said, complaint) = fails(data, command, 3);
+        assert_eq!(said, expected, "{command}");
+        assert!(complaint.contains(are_lost), "{command}: {complaint}");
+    }
+    let (said, _) = fails(data, "stream ls --json", 3);
+    let expected = "\"bindings\":null,\"ok\":false,\"exit_code\":3}";
+    assert!(said.contains(expected), "{said}");
+    refuses(data, "stream unbind sms.> letters", 3, are_lost);
+    let (said, complaint) = fails(data, "stream bind fax.> letters", 3);
+    let expected = "stream bind: subject \"fax.>\" bound to stream \"letters\"\n";
+    assert_eq!(said, expected);
+    assert!(complaint.contains(are_lost), "{complaint}");
+    let expected = format!("{letters}subject \"fax.>\" stream=\"letters\"\n");
+    assert_eq!(ironbus(data, "stream info letters"), expected);
+
+    let fs = StdFs::new(data.to_path_buf());
+    let (mut newer, _) = BindingsCheckpoint::open(fs.open(BINDINGS_FILE).unwrap()).unwrap();
+    newer.write(&[2, 0, 0]).unwrap();
+    let before = files(data);
+    for command in [
+        "stream bind fax.> orders",
+        "stream unbind fax.> letters",
+        "stream ls",
+    ] {
+        let (_, complaint) = fails(data, command, 4);
+        assert!(
+            complaint.contains("cannot be used"),
+            "{command}: {complaint}"
+        );
+    }
+    assert!(files(data) == before, "a refused command changed something");
 }
 
 /// The positions in the streams of a shared log are checked like all others. So is what the broker needs to know the
@@ -603,6 +730,10 @@ fn wrong_commands_are_refused() {
             "stream bind a..b orders",
             "invalid subject pattern \"a..b\"",
         ),
+        (
+            "stream unbind a..b orders",
+            "invalid subject pattern \"a..b\"",
+        ),
     ] {
         refuses(command, 1, expected);
     }
@@ -656,6 +787,7 @@ fn what_does_not_exist_is_not_found() {
         "stream info orders",
         "stream create orders",
         "stream bind x orders",
+        "stream unbind x orders",
         "stream purge orders",
         "stream rm orders --force",
     ] {

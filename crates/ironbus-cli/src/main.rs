@@ -1066,7 +1066,8 @@ USAGE:
     ironbus group (purge | rm) <name> --data-dir <dir> --force [--stream <name>] [--partition <n>] [--json]
     ironbus stream ls --data-dir <dir> [--json]
     ironbus stream info <name> --data-dir <dir> [--partition <n>] [--json]
-    ironbus stream (create <name> | bind <subject> <stream>) --data-dir <dir> [--json]
+    ironbus stream create <name> --data-dir <dir> [--json]
+    ironbus stream (bind | unbind) <subject> <stream> --data-dir <dir> [--json]
     ironbus stream purge <name> --data-dir <dir> --force [--partition <n>] [--json]
     ironbus stream rm <name> --data-dir <dir> --force [--json]
     ironbus dlq ls --data-dir <dir> [--json]
@@ -1287,11 +1288,13 @@ Notes:
     group purge/rm DROP a group's position and delivery counts (a missing group is not-found, exit 2).
     stream ls/info report the durable range, record count, and loss bit of each stream, or of each of
     its partitions or levels. If one of them cannot be read, the others are still listed (exit 4).
-    stream create creates a named stream. stream bind only makes sure that there is the stream which a
-    subject is to be bound to: a client with the admin scope binds it while the broker runs
-    (BindSubject), and the broker keeps the binding from then on. stream purge drops a named stream's
+    They also list which subjects are bound to which streams.
+    stream create creates a named stream. stream bind binds a subject to a stream, which it creates if
+    there is none, as a client with the admin scope can do while the broker runs. stream unbind takes
+    that back (exit 2 if the subject is not bound to this stream). stream purge drops a named stream's
     records, and the next one gets the offset it would have got anyway. stream rm removes
     the stream with its dead letters and the positions of its groups, even if its log cannot be read.
+    Its subjects stay bound to it.
     Neither works on the default stream, or with shared-wal storage.
     Every DESTRUCTIVE verb (group/stream purge|rm, dlq purge) REQUIRES an explicit --force (or --yes): without
     it the verb REFUSES and deletes nothing (exit 1), after printing how many records/cursors it
@@ -15819,8 +15822,9 @@ mod tests {
             dir.to_str().unwrap(),
         ]);
         assert_eq!(code, 0, "{out}");
-        assert!(out.contains("declared target stream \"events\""), "{out}");
-        assert!(out.contains("the subject is NOT bound yet"), "{out}");
+        let expected = "stream bind: created stream \"events\"\n\
+                        stream bind: subject \"order.>\" bound to stream \"events\"\n";
+        assert_eq!(out, expected);
         // The target stream now exists.
         let (_i, ic) = run_admin_verb(&[
             "stream",

@@ -80,9 +80,10 @@ fn a_removed_stream_is_gone() {
     let said = ironbus(data, "stream rm orders --force");
     assert!(said.contains("3 record(s)"), "{said}");
     assert!(!data.join(ORDERS).exists());
-    let streams = ironbus(data, "stream ls");
-    assert!(!streams.contains("orders"), "{streams}");
-    assert!(streams.contains("others"), "{streams}");
+    let expected =
+        "stream (default) records=0 range=[0, 0)\nstream \"others\" records=1 range=[0, 1)\n\
+                    subject \"order.*\" stream=\"orders\"\n";
+    assert_eq!(ironbus(data, "stream ls"), expected);
     ironbus(data, "verify");
     fails(data, "stream rm orders --force", 2);
 
