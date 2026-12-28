@@ -1141,6 +1141,9 @@ pub(crate) const SEGMENT_INDEX_STRIDE_BYTES: u64 = 4096;
 
 /// An offset and the position in the segment file where the record with that offset starts. For the offset
 /// after the last record this is where the last record ends.
+///
+/// Compacted segments do not have a record for each offset. There, the next record with this offset or a higher one starts at
+/// the position. If one record ends there and another one starts, this is the offset after the first one.
 pub(crate) type Position = (u64, u64);
 
 /// Adds the position of a record to the anchors of a seek index, unless the last anchor is less than
@@ -3304,58 +3307,41 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         self.read_into_fresh(len, file_offset)
     }
 
-    /// Reads the records of a compacted segment from the position `start_byte` on, which must be that of a record, up to
-    /// `read_end`. There are at most `max` of them, and they have at most `max_bytes` in the file, except for the first one,
-    /// which comes in any case. A damaged record ends them.
+    /// Reads a compacted segment from the position `from` to `end`, both between two records, and hands the records from the
+    /// offset `start` on to `take`, until that returns `false`. Returns how far it has got. If `take` has not ended it and it is
+    /// not at `end`, the next record is damaged.
     ///
-    /// Each has its original offset, which follows from its sequence, because the distance between the two is the same in the
-    /// whole log.
+    /// Each record has its original offset, which follows from its sequence, because the distance between the two is the same
+    /// in the whole log.
     ///
     /// # Errors
-    /// Returns an IO error from reading the region.
+    /// Returns an IO error, or [`StorageError::SegmentFull`] if that is more than fits into memory.
     pub fn scan_compacted_range(
         &self,
-        start_byte: u64,
-        read_end: u64,
-        max: usize,
-        max_bytes: Option<usize>,
-    ) -> Result<Vec<OwnedRecord>, StorageError> {
-        let base_off = self.header.base_offset.get();
-        let base_seq = self.header.base_seq.get();
-        if max == 0 || start_byte >= read_end {
-            return Ok(Vec::new());
-        }
-        let len = usize::try_from(read_end.saturating_sub(start_byte))
-            .map_err(|_| StorageError::SegmentFull)?;
-        // ONE read into a shared `Bytes` buffer; each survivor refcount-slices it (#480), the same
-        // one-alloc + refcounted-slices win as the dense `scan_from`. The buffer outlives the records.
-        // Read straight into fresh (unzeroed) capacity: the read fully overwrites it (#813 / #815).
-        let body = self.read_into_fresh(len, start_byte)?;
-        let mut records = Vec::with_capacity(max.min(64));
-        let mut cursor = 0usize;
-        let mut byte_total = 0usize;
-        while cursor < body.len() && records.len() < max {
-            // A torn or corrupt frame ends the read.
-            let Ok((view, subject, tag, consumed)) = codec::decode_with_names(&body[cursor..])
-            else {
+        from: (u64, u64),
+        end: u64,
+        start: u64,
+        mut take: impl FnMut(OwnedRecord) -> bool,
+    ) -> Result<(u64, u64), StorageError> {
+        let len = end.saturating_sub(from.1);
+        let len = usize::try_from(len).map_err(|_| StorageError::SegmentFull)?;
+        // The records share this buffer.
+        let body = self.read_into_fresh(len, from.1)?;
+        let (mut next, mut cursor, mut goes_on) = (from.0, 0, true);
+        while goes_on && cursor < body.len() {
+            let Ok((view, subject, tag, len)) = codec::decode_with_names(&body[cursor..]) else {
                 break;
             };
-            // Byte cap: stop BEFORE a survivor that would exceed `max_bytes`, but always admit the
-            // first (so one large survivor never stalls the read), mirroring the dense `scan_range`.
-            if let Some(cap) = max_bytes {
-                if !records.is_empty() && byte_total.saturating_add(consumed) > cap {
-                    break;
-                }
+            let index = view.seq.get().wrapping_sub(self.header.base_seq.get());
+            let offset = self.header.base_offset.get().wrapping_add(index);
+            if offset >= start {
+                let offset = Offset::new(offset);
+                goes_on = take(OwnedRecord::from_view(offset, &body, &view, subject, tag));
             }
-            byte_total = byte_total.saturating_add(consumed);
-            // Reconstruct the original sparse offset from the constant offset-minus-seq delta.
-            let seq = view.seq.get();
-            let offset = Offset::new(base_off.wrapping_add(seq.wrapping_sub(base_seq)));
-            // Frame CRC-validated by the decode above before the slice is taken.
-            records.push(OwnedRecord::from_view(offset, &body, &view, subject, tag));
-            cursor += consumed;
+            next = offset.saturating_add(1);
+            cursor += len;
         }
-        Ok(records)
+        Ok((next, from.1 + cursor as u64))
     }
 
     /// Like [`SegmentReader::scan`], but returns only the metadata [`Log::recover`] needs

@@ -387,7 +387,7 @@ so `Log::read_from` can SEEK to a record's frame instead of re-scanning the whol
 segment on every delivery
 ([#483](https://github.com/ELares/IronBus/issues/483),
 [#537](https://github.com/ELares/IronBus/issues/537);
-`crates/ironbus-storage/src/log.rs`, `SegmentIndex` / `CompactedIndex`). It is
+`crates/ironbus-storage/src/log.rs`, `SegmentIndex`). It is
 SPARSE, like Kafka's `.index`: it holds ONE `(offset, byte position)` anchor per
 `SEGMENT_INDEX_STRIDE_BYTES` (**4 KiB**) of frame data, NOT one per record, so its
 RAM is `O(region_bytes / stride)` **independent of the record count**:
@@ -401,6 +401,8 @@ edge-tiny (max_segment_bytes = 8 MiB):
 A record that has 4 KiB or more itself always gets an anchor, so that a read can
 end before it. In the worst case, short and long records take turns, and there are
 up to twice as many anchors: 64 KiB per resident segment for edge-tiny.
+
+This also holds for segments that a compaction has written.
 
 This matters because the index is built per OPEN segment and held while it is read,
 so a slow or replaying consumer (or a follower read) can pin SEVERAL sealed segments

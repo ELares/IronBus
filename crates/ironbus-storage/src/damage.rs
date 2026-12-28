@@ -197,16 +197,16 @@ impl Survey {
         }
     }
 
-    /// Takes in the intact record at `at`.
-    fn add_intact(&mut self, at: Position, len: u64, timestamp_ms: u64) {
+    /// Takes in the intact record between `at` and `end`.
+    fn add_intact(&mut self, at: Position, end: Position, timestamp_ms: u64) {
         if at.0 == self.next {
-            add_anchor(&mut self.anchors, at, len);
+            add_anchor(&mut self.anchors, at, end.1 - at.1);
         } else {
             self.anchors.push(at);
         }
-        self.next = at.0 + 1;
+        self.next = end.0;
         self.max_timestamp_ms = self.max_timestamp_ms.max(timestamp_ms);
-        self.end_byte = at.1 + len;
+        self.end_byte = end.1;
     }
 
     /// Takes in damaged records, which must come after all others.
@@ -292,13 +292,13 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         (self.header().base_offset.get(), SEGMENT_HEADER_LEN as u64)
     }
 
-    /// Walks the records from `from` to `to` in order. Calls `intact` with the position, the length and the
-    /// timestamp of each record that can be read, and returns the runs of records that cannot.
+    /// Walks the records from `from` to `to` in order. Calls `intact` for each record that can be read, with the
+    /// positions where it starts and ends and with its timestamp, and returns the runs of records that cannot.
     pub(crate) fn walk_records(
         &self,
         from: Position,
         to: Position,
-        mut intact: impl FnMut(Position, u64, u64),
+        mut intact: impl FnMut(Position, Position, u64),
     ) -> Result<Vec<DamagedRange>, StorageError> {
         let is_sparse = self.header().is_compacted();
         let mut window = Window::new((from.1, to.1), false);
@@ -314,8 +314,9 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                     len,
                     timestamp_ms,
                 } => {
-                    intact((offset, at.1), len, timestamp_ms);
-                    at = (offset + 1, at.1 + len);
+                    let end = (offset + 1, at.1 + len);
+                    intact(at, end, timestamp_ms);
+                    at = end;
                     continue;
                 }
                 Found::BadBody { offset, len } => {
@@ -509,8 +510,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         from: Position,
         to: Position,
     ) -> Result<(), StorageError> {
-        let damaged = self.walk_records(from, to, |at, len, timestamp_ms| {
-            survey.add_intact(at, len, timestamp_ms);
+        let damaged = self.walk_records(from, to, |at, end, timestamp_ms| {
+            survey.add_intact(at, end, timestamp_ms);
         })?;
         survey.add_damaged(damaged);
         Ok(())
@@ -624,11 +625,11 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             self.find_last_record(u64::MAX)?.unwrap_or(self.file_len())
         };
         let next = meta.map_or(u64::MAX, |meta| meta.covered_end_offset);
-        let (mut intact, mut last, mut max_timestamp_ms) = (0, None, 0);
-        let mut damaged = self.walk_records(first, (next, end), |at, _, timestamp_ms| {
+        let mut intact = 0;
+        let mut survey = Survey::up_to(first, Vec::new(), 0);
+        let mut damaged = self.walk_records(first, (next, end), |at, after, timestamp_ms| {
             intact += 1;
-            last = Some(at.0);
-            max_timestamp_ms = timestamp_ms.max(max_timestamp_ms);
+            survey.add_intact(at, after, timestamp_ms);
         })?;
         let sequence = |offset: u64| {
             let index = offset.wrapping_sub(header.base_offset.get());
@@ -642,7 +643,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                 found: self.sequence_at(range.start_byte)?.unwrap_or(0),
             });
         }
-        let end_of_last = last.map(|offset| offset.saturating_add(1));
+        let end_of_last = (intact > 0).then_some(survey.next);
         // If the last ones are damaged, it is not known how many offsets that are.
         let end_of_damage = damaged.last().map(|range| match range.to {
             to if to == next => range.from.saturating_add(1),
@@ -671,9 +672,10 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         }
         let missing = damaged.iter().map(|range| range.records).sum::<u64>();
         let count = |n: u64| u32::try_from(n).map_err(|_| StorageError::SegmentFull);
+        let last = end_of_last.map_or(first.0, |end| end - 1);
         let footer = SegmentFooter {
             segment_id: id,
-            last_seq: stored.map_or(Seq::new(sequence(last.unwrap_or(first.0))), |f| f.last_seq),
+            last_seq: stored.map_or(Seq::new(sequence(last)), |f| f.last_seq),
             record_count: count(intact + missing)?,
             damaged_records: count(missing)?.max(stored.map_or(0, |f| f.damaged_records)),
         };
@@ -694,14 +696,18 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             header,
             footer: Some(footer),
             record_count: u64::from(footer.record_count),
-            max_timestamp_ms,
+            max_timestamp_ms: survey.max_timestamp_ms,
             last_seq: footer.last_seq,
             clean: damaged.is_empty(),
             tail_reason: None,
             valid_end: end,
             written_end: end,
             records_behind: 0,
-            anchors: Vec::new(),
+            anchors: if damaged.is_empty() {
+                Vec::new()
+            } else {
+                survey.anchors
+            },
             damaged,
             stale_footer: stored != Some(footer) || meta.is_none(),
             stale_header: false,
@@ -745,8 +751,9 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                 Found::Intact {
                     len, timestamp_ms, ..
                 } => {
-                    survey.add_intact(at, len, timestamp_ms);
-                    at = (at.0 + 1, at.1 + len);
+                    let end = (at.0 + 1, at.1 + len);
+                    survey.add_intact(at, end, timestamp_ms);
+                    at = end;
                     continue;
                 }
                 Found::BadBody { .. } => ReasonCode::CorruptRecordBody,
@@ -939,11 +946,15 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             .iter()
             .map(|range| (range.start_byte, (range.to, range.end_byte)));
         for (end, next) in gaps.chain([(end, from)]) {
-            records.extend(if self.header().is_compacted() {
-                self.scan_compacted_range(from.1, end, usize::MAX, None)?
+            if self.header().is_compacted() {
+                self.scan_compacted_range(from, end, 0, |record| {
+                    records.push(record);
+                    true
+                })?;
             } else {
-                self.scan_range(from.1, Offset::new(from.0), end, usize::MAX, None)?
-            });
+                let start = Offset::new(from.0);
+                records.extend(self.scan_range(from.1, start, end, usize::MAX, None)?);
+            }
             from = next;
         }
         Ok(records)
@@ -963,8 +974,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let mut anchors = Vec::new();
         let mut next_anchor = start.0;
         let mut highest = 0;
-        self.walk_records(start, end, |(offset, _), _, timestamp_ms| {
-            while next_anchor <= offset {
+        self.walk_records(start, end, |_, (after, _), timestamp_ms| {
+            while next_anchor < after {
                 anchors.push((next_anchor, highest));
                 next_anchor += stride;
             }

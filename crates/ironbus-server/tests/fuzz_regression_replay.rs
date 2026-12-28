@@ -129,14 +129,12 @@ fn drive_target(target: &str, file: &Path, data: &[u8]) {
                 % (file_len + 1);
             let read_end = u64::from(u32::from_le_bytes([ctrl[4], ctrl[5], ctrl[6], ctrl[7]]))
                 % (file_len + 1);
-            let max = usize::from(u16::from_le_bytes([ctrl[8], ctrl[9]]) % 64);
-            let mb_raw = u16::from_le_bytes([ctrl[10], ctrl[11]]);
-            let max_bytes = if mb_raw == 0 {
-                None
-            } else {
-                Some(usize::from(mb_raw) % (body.len() + 1))
-            };
-            let _ = reader.scan_compacted_range(start_byte, read_end, max, max_bytes);
+            let mut left = u16::from_le_bytes([ctrl[8], ctrl[9]]) % 64;
+            let start = u64::from(u16::from_le_bytes([ctrl[10], ctrl[11]]));
+            let _ = reader.scan_compacted_range((start, start_byte), read_end, start, |_| {
+                left = left.saturating_sub(1);
+                left > 0
+            });
         }),
         "pub_body" => replay(file, || {
             let _ = message::decode_pub(data);
