@@ -872,6 +872,12 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     pub fn shared_log(&self) -> &Log<F, C> {
         &self.log
     }
+
+    /// The shared log, for a caller that syncs it on its own ([`Log::prepare_async_sync`]). It must not write to it, because no
+    /// stream would know of the new records.
+    pub fn log_to_sync(&mut self) -> &mut Log<F, C> {
+        &mut self.log
+    }
 }
 
 /// Maps a stored stream tag (raw bytes from a decoded frame) back to a [`StreamId`], or `None` if the

@@ -24,13 +24,77 @@
 //!   `FaultFs` sync gate / `set_fail_sync` governs the flusher's barrier exactly as it governed
 //!   the inline one — the tests' interleaving control plane needs no new seam.
 //!
+//! This thread only has the default stream's log. The actor syncs those of all other streams itself, at the end of a pass
+//! ([`sync_files`], #1193).
+//!
 //! The barrier duration is measured on the WALL clock (`std::time::Instant`), off the engine's
 //! deterministic clock seam: same precedent as the retired gather deadline — the sim drives the
 //! `Engine` directly and never runs this thread.
 
 use ironbus_storage::io::RandomAccessFile;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
+
+/// How many files are synced at the same time.
+const MOST_AT_ONCE: usize = 16;
+
+/// If a sync takes at least this long, several files are synced at the same time. For quick ones, starting the threads would
+/// take longer than the syncs.
+pub(crate) const SLOW_SYNC_NANOS: u64 = 200_000;
+
+/// Syncs `files`, and returns for each whether that worked, and how many syncs came one after the other. A disk can do several
+/// at the same time in about the time of one, so this does that if one takes long. `sync_nanos` is how long the last one took.
+pub(crate) fn sync_files<File: RandomAccessFile>(
+    files: &[Arc<File>],
+    sync_nanos: u64,
+) -> (Vec<io::Result<()>>, u64) {
+    let threads = if sync_nanos < SLOW_SYNC_NANOS {
+        1
+    } else {
+        files.len().clamp(1, MOST_AT_ONCE)
+    };
+    if threads == 1 {
+        let synced = files.iter().map(RandomAccessFile::sync_data).collect();
+        return (synced, files.len() as u64);
+    }
+    let next = AtomicUsize::new(0);
+    let sync_some = || {
+        let mut done = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = files.get(at) else {
+                return done;
+            };
+            done.push((at, file.sync_data()));
+        }
+    };
+    let done = std::thread::scope(|scope| {
+        let start = |_| {
+            let thread = std::thread::Builder::new().name("ironbus-sync".to_string());
+            // If the system does not give us a thread, the others do its part.
+            thread.spawn_scoped(scope, sync_some).ok()
+        };
+        let helpers: Vec<_> = (1..threads).map_while(start).collect();
+        let mut done = sync_some();
+        for helper in helpers {
+            done.extend(helper.join().unwrap_or_default());
+        }
+        done
+    });
+    // A file is only synced if a thread says so.
+    let nobody = || {
+        Err(io::Error::other(
+            "the thread that syncs the file has failed",
+        ))
+    };
+    let mut synced: Vec<_> = files.iter().map(|_| nobody()).collect();
+    for (at, result) in done {
+        synced[at] = result;
+    }
+    (synced, files.len().div_ceil(threads) as u64)
+}
 
 /// One staged covering barrier for the flusher to issue (#1040): the shared active-segment fd and
 /// the actor's dispatch sequence number (`done.seq` must round-trip so the actor can
@@ -99,4 +163,75 @@ where
             // the thread ends here and the actor's `join` reaps it.
         })
         .expect("spawning the fsync flusher thread")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironbus_storage::fault::{FaultControl, FaultFs};
+    use ironbus_storage::fs::{Filesystem, InMemoryFs};
+    use std::time::Duration;
+
+    const CONTENT: &[u8; 7] = b"content";
+
+    fn name(number: usize) -> String {
+        format!("{number:03}")
+    }
+
+    /// `count` files with a content that is not on the disk yet.
+    fn files(count: usize) -> (Vec<Arc<impl RandomAccessFile>>, FaultControl, InMemoryFs) {
+        let disk = InMemoryFs::new();
+        let (fs, control) = FaultFs::new(disk.clone());
+        let file = |number| {
+            let file = fs.create_new(&name(number)).unwrap();
+            file.write_all_at(CONTENT, 0).unwrap();
+            Arc::new(file)
+        };
+        let files = (0..count).map(file).collect();
+        fs.sync_dir().unwrap();
+        (files, control, disk)
+    }
+
+    #[test]
+    fn each_file_has_a_result_of_its_own() {
+        for count in [0, 1, 5, MOST_AT_ONCE, 2 * MOST_AT_ONCE + 3] {
+            for (sync_nanos, at_once) in [(0, 1), (SLOW_SYNC_NANOS, MOST_AT_ONCE)] {
+                for broken in [0, 1, count / 2, count] {
+                    let (files, control, disk) = files(count);
+                    control.fail_change_on(broken as u64);
+                    let (results, rounds) = sync_files(&files, sync_nanos);
+                    let synced: Vec<_> = results.iter().map(Result::is_ok).collect();
+                    let failures = synced.iter().filter(|synced| !**synced).count();
+                    assert_eq!(failures, usize::from((1..=count).contains(&broken)));
+                    assert_eq!(rounds, count.div_ceil(at_once) as u64);
+                    // What is there after a power loss is what was synced.
+                    disk.simulate_power_loss();
+                    let is_there = |number| {
+                        let mut content = [0; CONTENT.len()];
+                        let file = disk.open(&name(number)).unwrap();
+                        file.read_exact_at(&mut content, 0).is_ok() && content == *CONTENT
+                    };
+                    let expected: Vec<_> = (0..count).map(is_there).collect();
+                    assert_eq!(synced, expected);
+                }
+            }
+        }
+    }
+
+    /// For quick syncs, it would take longer to start the threads.
+    #[test]
+    fn only_slow_syncs_run_at_the_same_time() {
+        let slow = (SLOW_SYNC_NANOS, true, Duration::from_secs(20));
+        let quick = (SLOW_SYNC_NANOS - 1, false, Duration::from_millis(100));
+        for (sync_nanos, together, patience) in [slow, quick] {
+            let (files, control, _) = files(4);
+            control.arm_sync_rendezvous(4);
+            std::thread::scope(|scope| {
+                let syncs = scope.spawn(|| sync_files(&files, sync_nanos));
+                assert_eq!(control.wait_for_rendezvous_or_release(patience), together);
+                let (results, _) = syncs.join().unwrap();
+                assert!(results.iter().all(Result::is_ok));
+            });
+        }
+    }
 }

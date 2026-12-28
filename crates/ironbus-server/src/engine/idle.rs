@@ -168,7 +168,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// Does for one log what otherwise happens when a message is published to it. It can have been closed in the meantime.
-    fn clean_log(&mut self, log: &LogId) {
+    pub(super) fn clean_log(&mut self, log: &LogId) {
         let id = &log.stream;
         match log.part {
             Some(part) => self.reap_partition_for_retention(id, PartitionIndex::new(part)),

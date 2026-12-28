@@ -70,7 +70,7 @@ use ironbus_storage::partitioned::{
 use ironbus_storage::producers::Producers;
 use ironbus_storage::segment::{OwnedRecord, RawByteRun, StorageError};
 use ironbus_storage::shared_wal::{SharedWal, SharedWalRecovery, StorageMode};
-use ironbus_storage::streamset::{CommitOutcome, StreamError, StreamId, StreamRecovery, StreamSet};
+use ironbus_storage::streamset::{StreamError, StreamId, StreamRecovery, StreamSet};
 use ironbus_storage::txn::TxnStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -85,6 +85,7 @@ mod in_memory;
 mod logs;
 mod losses;
 mod members;
+mod named;
 mod numbered;
 mod poll;
 mod recent;
@@ -98,6 +99,7 @@ pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
 use logs::{LogId, StoredLog};
 pub use members::{Streaming, Subscription};
+pub(crate) use named::Appended;
 pub(crate) use numbered::{
     is_reserved_producer, producer_of_importer, ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN,
 };
@@ -3990,9 +3992,7 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// The DEFAULT stream `""` is served entirely by [`Engine::log`] above and is not part of this set
     /// ([`StreamSet::open_named`]). A deployment that never names a stream never materializes `streams/`.
     ///
-    /// The cross-stream group-commit [`StreamSet::commit_tick`] (#678/#564) coordinates the durability
-    /// barrier across the DIRTIED named streams: a produce pass touching K named streams commits with
-    /// ONE coordinated tick (K `fdatasync` barriers, amortized over the batch).
+    /// Messages for several of these streams are made durable together ([`Engine::commit_named`]).
     streams: StreamSet<F, C>,
     /// The SHARED-WAL storage substrate (#597, wiring phase): `Some` iff the engine was opened with
     /// [`StorageMode::SharedWal`], in which case EVERY named stream's records live interleaved and
@@ -4157,16 +4157,9 @@ pub struct Engine<F: Filesystem, C: Clock> {
     last_dead_lettered: Option<Offset>,
     /// The dead letters of all streams.
     dead_letters: DeadLetters<F, C>,
-    /// The per-PARTITIONED-stream storage (#693, V2-M2-I11b): each entry is a
-    /// [`PartitionedStream`] of `P > 1` independent, key-routed sub-logs rooted under
-    /// `pstreams/<hex(name)>/` (the `PartitionedStream` #591 primitive, threaded through the engine).
-    /// Keyed by [`StreamId`] so a partitioned stream is ISOLATED from the single-log named streams in
-    /// [`Engine::streams`] — the two are DISJOINT namespaces (a name is either a single stream or a
-    /// partitioned one, never both). A produce to one of these routes by the record's key to
-    /// `xxh3_64(key) % P` and commits with the stream's OWN [`PartitionedStream::commit_tick`]
-    /// group-commit barrier; a partition-addressed consume drains ONE partition's sub-log. EMPTY for a
-    /// deployment that never declares `P > 1`, so the default + named-stream paths are byte-for-byte
-    /// unchanged and `pstreams/` is never materialized.
+    /// The streams with partitions (#693) or priority levels (#553). Each part has a log of its own, below `pstreams/` or
+    /// `prstreams/`. A stream is either here or in [`Engine::streams`], never in both. A message goes to the partition that its
+    /// key decides, or to its level ([`Engine::append_to_named`]). A consumer reads one partition, or all levels.
     partitioned: BTreeMap<StreamId, PartitionedStream<F, C>>,
     /// The per-PARTITION consumer state (#693), keyed by the partition's [`LogId`]: each entry is a
     /// [`NamedStream`]'s work-group machinery (its competing `groups` + durable per-group cursor #681),
@@ -4264,6 +4257,11 @@ pub struct Engine<F: Filesystem, C: Clock> {
     memory_resumes_at: u64,
     /// Whether the message of a transaction is being stored in its stream.
     is_committing: bool,
+    /// The logs of named streams that have got messages since [`Engine::commit_named`] was called last. If the streams share a
+    /// log, there is an entry for each stream.
+    uncommitted: BTreeSet<LogId>,
+    /// How long the last sync of a file took there.
+    sync_nanos: u64,
     housekeeping_failures: HousekeepingFailures,
     /// When [`Engine::sweep_idle_groups`] goes on after a failure, on the monotonic clock.
     idle_sweep_resumes_at: u64,
@@ -4995,6 +4993,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             owed_space: None,
             memory_resumes_at: 0,
             is_committing: false,
+            uncommitted: BTreeSet::new(),
+            sync_nanos: 0,
             housekeeping_failures: HousekeepingFailures::default(),
             idle_sweep_resumes_at: 0,
             expiry: expiry::Expiry::default(),
@@ -5703,16 +5703,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         to: &Destination<'_>,
         message: &Append<'_>,
         dedup: Option<DedupRequest<'_>>,
-    ) -> Result<AppendOutcome, EngineError>
-    where
-        F: Clone,
-    {
+    ) -> Result<AppendOutcome, EngineError> {
         if !to.stream.is_empty() {
-            let published = self.publish_to_named(to, message, dedup.as_ref());
-            if let Err(EngineError::Storage(StorageError::WriterFrozen)) = published {
-                self.check_not_stopped(&StreamId::named(to.stream)?)?;
-            }
-            return published;
+            let appended = self.append_to_named(to, message, dedup.as_ref())?;
+            self.commit_named();
+            return self.final_outcome(&appended);
         }
         let outcome = self.append_deduplicated(message, dedup, None, to.subject)?;
         if outcome.offset().is_some() {
@@ -5722,53 +5717,22 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(outcome)
     }
 
-    // ===================================================================================
-    // ID-ROUTED produce / consume / ack (#676, V2-M2-I2b — thread the StreamSet through the
-    // Engine). These entry points carry a STREAM ID. The default stream `""` routes to today's
-    // single-log path BYTE-FOR-BYTE (it calls the EXISTING `produce` / `poll_in` / `ack_in` on
-    // `self.log` + `self.groups`, unchanged); a NAMED stream routes to its own `Log` in the
-    // `StreamSet` + its own per-stream `groups` in `self.named_streams`, re-instantiating the SAME
-    // competing work-group primitives (AckCursor / LeaseTable / 0-1-2 ack) per stream.
-    //
-    // SCOPE (#676): the stream id arrives on these INTERNAL entry points and defaults to `""` when
-    // absent, so an old client (and every existing caller) reaches the default stream unchanged.
-    // The client-facing WIRE frames that carry a stream id (StreamDeclare / PubTo / SubTo) are
-    // M2-I10 (#588) — NOT in this PR; the engine is merely READY to receive a stream id. The named
-    // stream's consume path here is the COMPETING work-group with a DURABLE per-group cursor (#681 —
-    // checkpointed to `streams/<hex(name)>/cursor-<hex(group)>.ckpt` and resumed at open); a named
-    // stream's DLQ, retry-throttle + durable ATTEMPT counts, key-shared routing, Tier-S streaming, and
-    // per-stream metric labels remain FLAGGED follow-ups (never removed from the default stream).
-    // ===================================================================================
-
-    /// Produces `message` to the stream named `stream` (#676): the default stream (the EMPTY name)
-    /// routes to today's single-log [`Engine::produce`] BYTE-FOR-BYTE, while a NAMED stream appends
-    /// to its OWN [`Log`] in the [`StreamSet`] and commits it with the cross-stream
-    /// [`StreamSet::commit_tick`] barrier (#678/#564). A named stream is `declare`d on its first
-    /// produce (materializing `streams/<hex(name)>/` and its independent log + recovery), so a
-    /// producer need not declare it separately.
+    /// Publishes a message to a stream, and makes it durable ([`Engine::publish`]). The name of the default stream is empty. A
+    /// named one is created with its first message, so nobody has to declare it.
     ///
     /// # Errors
-    /// [`EngineError::InvalidStreamName`] for a malformed NAMED name (fail-closed at the boundary,
-    /// before the filesystem); else a storage error from the named stream's append or its commit
-    /// barrier. The default stream surfaces exactly [`Engine::produce`]'s error taxonomy.
+    /// [`EngineError::InvalidStreamName`] for a name that is not allowed, [`EngineError::StreamUnavailable`] if the stream is
+    /// damaged or takes no messages any more, or the reason why the message could not be stored.
     pub fn produce_in_stream(
         &mut self,
         stream: &str,
         message: &Append<'_>,
-    ) -> Result<Offset, EngineError>
-    where
-        F: Clone,
-    {
+    ) -> Result<Offset, EngineError> {
         self.produce_in_stream_with_subject(stream, message, b"")
     }
 
-    /// The subject-storing variant of [`Engine::produce_in_stream`] (#594): persists `subject` as the
-    /// record's optional subject field so a per-subject filtered consumer can match it — on the DEFAULT
-    /// stream (#594-A) AND on a NAMED stream (#594-B). The default stream ("") routes to
-    /// [`Engine::produce_with_subject`]; a named stream appends via the subject-aware
-    /// [`StreamSet::append_to_with_subject`] so its own log carries the subject field, then commits with
-    /// the same cross-stream group-commit tick. An EMPTY `subject` is byte-for-byte the subject-less
-    /// named append (a plain `PubTo` leaves the record subject-less, treated as non-matching, D2).
+    /// The same as [`Engine::produce_in_stream`], and stores the subject with the message (#594). A consumer with a filter for
+    /// subjects does not get messages without one.
     ///
     /// # Errors
     /// Same as [`Engine::produce_in_stream`].
@@ -5777,10 +5741,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         stream: &str,
         message: &Append<'_>,
         subject: &[u8],
-    ) -> Result<Offset, EngineError>
-    where
-        F: Clone,
-    {
+    ) -> Result<Offset, EngineError> {
         self.publish_without_number(
             &Destination {
                 stream,
@@ -5791,14 +5752,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         )
     }
 
-    /// The PRIORITY-carrying named-stream produce entry (M4-I3, #553): identical to
-    /// [`Engine::produce_in_stream`], but a produce to a PRIORITY-MODE stream (declared via
-    /// [`Engine::declare_priority_stream`]) routes the record to the LANE of `priority` (higher =
-    /// delivered first; a priority above the top level saturates to the top lane) instead of the
-    /// default lowest lane. For any NON-priority stream — the default stream, a single named stream, or
-    /// a key-partitioned stream — `priority` is IGNORED and the append is byte-for-byte the historical
-    /// path, so a `priority = 0` call is exactly [`Engine::produce_in_stream`]. It stores no subject (a
-    /// priority stream does not compose with subject filters this phase, a documented follow-up).
+    /// The same as [`Engine::produce_in_stream`] for a stream with priority levels (#553,
+    /// [`Engine::declare_priority_stream`]). The consumers get the messages of the highest level first. If there is no such
+    /// level, the message goes to the highest one. Other streams ignore `priority`.
     ///
     /// # Errors
     /// Same as [`Engine::produce_in_stream`].
@@ -5807,10 +5763,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         stream: &str,
         message: &Append<'_>,
         priority: u8,
-    ) -> Result<Offset, EngineError>
-    where
-        F: Clone,
-    {
+    ) -> Result<Offset, EngineError> {
         self.publish_without_number(
             &Destination {
                 stream,
@@ -5825,100 +5778,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         &mut self,
         to: &Destination<'_>,
         message: &Append<'_>,
-    ) -> Result<Offset, EngineError>
-    where
-        F: Clone,
-    {
+    ) -> Result<Offset, EngineError> {
         let outcome = self.publish(to, message, None)?;
         // Nothing but its number is a reason to refuse a message without an error.
         outcome
             .offset()
             .ok_or(EngineError::MissingRecord { offset: 0 })
-    }
-
-    /// Publishes a message to a named stream: resolves the delayed-delivery seam once, then routes to the stream's
-    /// backing, which is a stream with priority levels (#553), one with partitions (#693), the shared WAL, or a log
-    /// of its own. A message with `dedup` is only stored if the stream does not have it yet.
-    ///
-    /// # Errors
-    /// Same as [`Engine::produce_in_stream`].
-    fn publish_to_named(
-        &mut self,
-        to: &Destination<'_>,
-        message: &Append<'_>,
-        dedup: Option<&DedupRequest<'_>>,
-    ) -> Result<AppendOutcome, EngineError>
-    where
-        F: Clone,
-    {
-        let &Destination {
-            stream,
-            subject,
-            priority,
-        } = to;
-        self.check_no_mirror(stream)?;
-        let message = &self.with_a_time(message);
-        let delayed_headers = self.with_due_time(message.headers)?;
-        let delayed = delayed_headers.as_ref().map(|headers| Append {
-            headers,
-            ..*message
-        });
-        let message = delayed.as_ref().unwrap_or(message);
-        let id = StreamId::named(stream)?;
-        self.check_available(stream)?;
-        // What the log says is known for longer than what the broker remembers. But not every log can say it.
-        let mark = dedup.and_then(DedupRequest::mark);
-        let mark = mark.filter(|_| self.has_own_log(&id));
-        let recent = dedup.filter(|_| mark.is_none());
-        let is_known = match (&mark, recent) {
-            (Some(mark), _) => self.recognise_in_stream(&id, mark)?,
-            (None, Some(message)) => self.recognise_recent(stream, message),
-            (None, None) => None,
-        };
-        // This comes before the limit of the tenant, because a repeated message takes no space.
-        if let Some(outcome) = is_known {
-            return Ok(outcome);
-        }
-        let is_first = mark.is_some() && !self.known_named_streams.contains(&id);
-        let mut stored = Vec::new();
-        let compressed = self.compressed(message, &mut stored);
-        let message = compressed.as_ref().unwrap_or(message);
-        let marked_headers;
-        let marked;
-        let message = match &mark {
-            None => message,
-            Some(mark) => {
-                marked_headers = numbered::marked_headers(mark, message, None);
-                marked = numbered::with_mark(message, &marked_headers);
-                &marked
-            }
-        };
-        // For the message of a transaction, there is room since it was prepared.
-        if !dedup.is_some_and(|message| numbered::is_of_txn(message.producer_id)) {
-            self.reserve_tenant_bytes(&id, self.stored_len(&id, message, subject))?;
-        }
-        // A priority stream is in the map of the partitioned ones, too, so it comes first (#553).
-        let (part, offset) = if self.priority_streams.contains(&id) {
-            let (level, offset) = self.produce_priority(&id, message, priority)?;
-            (Some(level.get()), offset)
-        } else if self.partitioned.contains_key(&id) {
-            // The key decides which partition gets it (#693).
-            let (partition, offset) = self.produce_partitioned(&id, message)?;
-            (Some(partition.get()), offset)
-        } else if self.shared_wal.is_some() {
-            (None, self.produce_in_shared_stream(&id, message, subject)?)
-        } else {
-            (None, self.produce_in_single_stream(&id, message, subject)?)
-        };
-        if is_first {
-            // Nobody has looked for the producer, because the stream was not there yet.
-            self.add_producers(1);
-        }
-        if let Some(message) = recent {
-            self.remember(stream, message, offset);
-        }
-        self.wake_all(&LogId { stream: id, part });
-        Ok(AppendOutcome::Appended(offset))
     }
 
     /// The message as it is stored, if the broker compresses it. `stored` is empty before, and has the payload then.
@@ -5950,141 +5815,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// those of other streams. This also counts for a stream that does not exist yet.
     fn has_own_log(&self, id: &StreamId) -> bool {
         self.shared_wal.is_none() && !self.partitioned.contains_key(id)
-    }
-
-    /// Publishes to a named stream that has a log of its own and neither partitions nor priority levels.
-    fn produce_in_single_stream(
-        &mut self,
-        id: &StreamId,
-        message: &Append<'_>,
-        subject: &[u8],
-    ) -> Result<Offset, EngineError>
-    where
-        F: Clone,
-    {
-        // #863: cap the DISTINCT-stream count before materializing a NEW stream (inode/dir bound).
-        self.check_stream_cap(id)?;
-        // Declare-on-first-produce THROUGH the hot-set LRU (#565): open (or lazily REOPEN + per-stream
-        // recover) this named stream's independent log under `streams/<hex>/`, evicting the
-        // least-recently-used open stream first if opening one more would exceed `max_open_streams`, and
-        // mark it most-recently-used. Idempotent for an already-open stream (just refreshes its recency).
-        self.ensure_named_stream_open(id)?;
-        // Append to THIS stream's log (a single-`Log` append; appending to X never touches Y, so
-        // per-record cost stays flat as streams grow), PERSISTING the subject (#594-B) so a filtered
-        // consumer on this named stream can match it, then make it durable with the cross-stream
-        // group-commit tick. The tick syncs ONLY the dirtied streams; because the engine never
-        // dirties the StreamSet's `""` slot (the default stream lives on `self.log`), the default
-        // stream's durability is entirely unaffected. An empty `subject` is byte-for-byte the
-        // historical subject-less named append.
-        let offset = self
-            .append_making_room(Target::Named(id), message, |engine| {
-                engine.streams.append_to_with_subject(id, message, subject)
-            })
-            .map_err(|e| self.append_failed(&LogId::of(id.clone()), e))?;
-        // Per-stream PRODUCE throughput (#571): one record produced to THIS named stream, keyed by its
-        // name (bounded + overflow-folded so an unbounded stream cardinality cannot OOM the node). The
-        // default stream is counted in `append_no_sync` under the empty label; a named produce never
-        // reaches `append_no_sync` (it routes through the StreamSet), so the two paths never double-count.
-        self.accepted(id.name());
-        // ONE coordinated commit tick (#678): K dirtied named streams => K fdatasync barriers,
-        // amortized over the batch; a clean stream costs nothing. The default `""` slot is never
-        // dirtied here, so this never syncs the root a second time.
-        let outcome: CommitOutcome = self.streams.commit_tick();
-        // #861: a named stream whose covering `fdatasync` FAILED this tick is now FROZEN read-only -
-        // its durable head did NOT advance and its parked acks were NOT released. `commit_tick` never
-        // returns `Err` by contract; the caller MUST inspect `froze`. Surface `WriterFrozen` instead of
-        // acking a non-durable record, exactly as the default stream's `commit_batch()?` does.
-        // `Engine::publish` makes an error about this stream of it. Acking here would violate I2 (ack-implies-durable, per stream): the producer would be
-        // told the record is durable while the disk barrier faulted, and a power cut would lose it from
-        // the torn tail. This also covers the txn-commit-to-a-named-stream path, which routes here.
-        if outcome.froze.contains(id) {
-            return Err(EngineError::Storage(StorageError::WriterFrozen));
-        }
-        // Per-stream RETENTION + COMPACTION (#566): now that this record is durable and acked, reclaim
-        // disk on THIS stream's own log by reaping fully-consumed old sealed segments past its
-        // retention bound (floored at its own min-committed offset), and compact it if that is due. Runs
-        // AFTER the durable commit, exactly as the default stream's `reap_for_retention` runs after
-        // `commit_batch`. A no-op unless retention or compaction is configured.
-        self.reap_named_for_retention(id);
-        Ok(offset)
-    }
-
-    /// The SHARED-WAL-mode named produce (#597 wiring): appends `message` for stream `id` into the
-    /// ONE shared commit log, framed with `id`'s name as its stored stream tag (the demux key), and
-    /// acks only after the covering `fdatasync` on that one log (I2 holds; the barrier covers EVERY
-    /// stream's pending appends — the density win extends to commits). The returned [`Offset`] is
-    /// the record's STREAM-RELATIVE position: dense and monotonic per stream, exactly the offset
-    /// space a per-stream log gives a producer, and the space the shared consume/ack paths and the
-    /// durable per-group cursor (#681) operate in.
-    ///
-    /// A NON-EMPTY `subject` is fail-closed rejected: the stored subject and the stream tag are
-    /// MUTUALLY EXCLUSIVE record fields (#1122's frame contract — both occupy the fixed post-header
-    /// slot), so a shared-mode record physically cannot carry a subject; accepting the publish and
-    /// silently dropping its subject would break the #594 filtered-consume contract downstream.
-    ///
-    /// After the durable commit this runs the GLOBAL retention reap (the shared-mode reduced
-    /// contract, [`Engine::shared_reap_for_retention`]) exactly where the per-stream produce runs
-    /// its per-stream reap. The size limit counts for the ONE log, too, so [`DiskFullPolicy::DropOldest`]
-    /// makes room at the expense of whichever streams have the oldest messages.
-    ///
-    /// # Errors
-    /// The unsupported-subject reject above, [`EngineError::TooManyStreams`] from the distinct-
-    /// stream cap, or a storage error from the tagged append or the covering sync (a failed barrier
-    /// freezes the shared log's writer: nothing is acked, exactly the default stream's `commit_batch`
-    /// contract).
-    fn produce_in_shared_stream(
-        &mut self,
-        id: &StreamId,
-        message: &Append<'_>,
-        subject: &[u8],
-    ) -> Result<Offset, EngineError> {
-        if !subject.is_empty() {
-            return Err(shared_mode_unsupported(
-                "a stored per-record subject (#594, publish-by-subject with subject storage)",
-            ));
-        }
-        // #863: cap the DISTINCT-stream count before materializing a NEW stream, then declare it
-        // (an index slot + its metadata dir — no fd, no per-stream log; the density point).
-        self.check_stream_cap(id)?;
-        self.ensure_named_stream_open(id)?;
-        let position = self
-            .append_making_room(Target::Shared, message, |engine| {
-                engine.append_to_shared_wal(id, message)
-            })
-            .map_err(|e| self.append_failed(&LogId::of(id.clone()), e))?;
-        // Per-stream PRODUCE throughput (#571), keyed by the stream name exactly as the per-stream
-        // mode counts it (bounded + overflow-folded).
-        self.accepted(id.name());
-        // ONE covering fdatasync on the ONE shared log, BEFORE the ack (I2, ack-implies-durable). A
-        // failed barrier freezes the shared log's writer and surfaces here — the record is NOT acked
-        // and every subsequent shared append is refused (`WriterFrozen`), the same fail-closed
-        // discipline as the default stream's `commit_batch` and the named `commit_tick` froze check.
-        {
-            let Some(wal) = self.shared_wal.as_mut() else {
-                return Err(shared_mode_unsupported(
-                    "a shared produce without a shared WAL",
-                ));
-            };
-            wal.sync().map_err(EngineError::Storage)?;
-        }
-        // The GLOBAL reap (shared-mode retention, #566's reduced contract): floored at the min
-        // committed across ALL streams' groups, run AFTER the durable commit exactly as the
-        // per-stream produce reaps after its commit tick. A no-op unless retention is configured.
-        self.shared_reap_for_retention();
-        Ok(Offset::new(position))
-    }
-
-    fn append_to_shared_wal(
-        &mut self,
-        id: &StreamId,
-        message: &Append<'_>,
-    ) -> Result<u64, StorageError> {
-        match self.shared_wal.as_mut() {
-            Some(wal) => wal.append_to(id, message),
-            None => Err(StorageError::Io(std::io::Error::other(
-                "the shared WAL is not open",
-            ))),
-        }
     }
 
     /// The GLOBAL retention reap of the shared WAL (#597 wiring, the documented REDUCED #566
@@ -6397,81 +6127,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Err(error.into())
     }
 
-    /// Produces `message` to the partitioned stream `id` (#693), ROUTING it by key to `xxh3_64(key) % P`
-    /// (a keyless record spreads round-robin, #591), appending to that ONE partition's sub-log and
-    /// committing it with the stream's OWN [`PartitionedStream::commit_tick`] group-commit barrier.
-    /// Returns the partition it landed in and the [`Offset`] within that partition.
-    ///
-    /// The durability contract is per PARTITION: the record is acked only after its partition's covering
-    /// `fdatasync`; a partition whose barrier FROZE surfaces [`StorageError::WriterFrozen`]
-    /// instead of acking a non-durable record (I2, ack-implies-durable). Per-partition retention runs
-    /// after the durable commit, exactly as the named-stream produce reaps after its commit.
-    ///
-    /// # Errors
-    /// [`EngineError::UnknownStream`] if `id` is not a partitioned stream, a storage error from the
-    /// append, or [`StorageError::WriterFrozen`] if the chosen partition's commit barrier froze.
-    fn produce_partitioned(
-        &mut self,
-        id: &StreamId,
-        message: &Append<'_>,
-    ) -> Result<(PartitionIndex, Offset), EngineError> {
-        // At-rest encryption FAIL-CLOSED defense-in-depth (#780 phase 3): the declare path already
-        // refuses a partitioned stream under encryption, so a resident `PartitionedStream` here means a
-        // subtree that predates encryption (open fails closed on that too); refuse the append regardless,
-        // so a confidential body can NEVER be written to a crypto-unaware partition sub-log in plaintext.
-        if self.log.is_at_rest_encrypted() {
-            return Err(EngineError::EncryptedPartitionedStreamUnsupported);
-        }
-        let unknown = || EngineError::UnknownStream {
-            name: id.name().to_string(),
-        };
-        let ps = self.partitioned.get_mut(id).ok_or_else(unknown)?;
-        let idx = ps.next_partition(message.key);
-        let offset = self.append_to_partition(id, idx, message)?;
-        // Per-stream PRODUCE throughput (#571), keyed by the stream name (bounded/overflow-folded).
-        self.accepted(id.name());
-        // ONE cross-partition group-commit tick (#591): K dirtied partitions => K fdatasync barriers,
-        // amortized over the batch; a clean partition costs nothing. A partition whose covering
-        // fdatasync FAILED is FROZEN (its durable head did not advance) -> surface WriterFrozen rather
-        // than ack a non-durable record (I2), exactly as the named-stream produce path does on a froze.
-        let froze = {
-            let ps = self
-                .partitioned
-                .get_mut(id)
-                .expect("partitioned stream present after append");
-            ps.commit_tick().froze.contains(&idx)
-        };
-        if froze {
-            return Err(EngineError::Storage(StorageError::WriterFrozen));
-        }
-        // Per-PARTITION retention + compaction (#566, per partition): reclaim disk on the chosen
-        // partition's own sub-log, floored at that partition's min-committed offset so a slow consumer's
-        // records are never reaped. A no-op unless retention/compaction is configured.
-        self.reap_partition_for_retention(id, idx);
-        Ok((idx, offset))
-    }
-
-    /// Appends `message` to the partition or priority lane `idx` of the stream `id`.
-    fn append_to_partition(
-        &mut self,
-        id: &StreamId,
-        idx: PartitionIndex,
-        message: &Append<'_>,
-    ) -> Result<Offset, EngineError> {
-        self.append_making_room(Target::Partition(id, idx), message, |engine| {
-            match engine.partition_log_mut(id, idx) {
-                Some(log) => log.append(message),
-                None => Err(StorageError::Io(std::io::Error::other(
-                    "the partition is not open",
-                ))),
-            }
-        })
-        .map_err(|e| {
-            let (stream, part) = (id.clone(), Some(idx.get()));
-            self.append_failed(&LogId { stream, part }, e)
-        })
-    }
-
     fn partition_log_mut(&mut self, id: &StreamId, idx: PartitionIndex) -> Option<&mut Log<F, C>> {
         self.partitioned.get_mut(id)?.partition_mut(idx)
     }
@@ -6653,65 +6308,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.create_partitions(&id, PRIORITY_STREAMS_SUBDIR, pc)?;
         self.priority_streams.insert(id);
         Ok(true)
-    }
-
-    /// Produces `message` to the priority stream `id` at `priority` (#553), routing it to the LANE of
-    /// its priority — `min(priority, P-1)`, so a priority at or above the top level saturates to the top
-    /// lane and a producer need not know `P`. Appends to that ONE lane's sub-log and commits it with the
-    /// stream's OWN [`PartitionedStream::commit_tick`] group-commit barrier. Returns the lane it landed
-    /// in and the [`Offset`] within that lane. The record's priority is FIXED here (it IS the lane), so
-    /// there is no re-prioritization; within a lane records stay strict FIFO-by-offset.
-    ///
-    /// The durability contract is per LANE, identical to [`Engine::produce_partitioned`]: the record is
-    /// acked only after its lane's covering `fdatasync`; a lane whose barrier FROZE surfaces
-    /// [`StorageError::WriterFrozen`] rather than acking a non-durable record (I2). Per-lane retention
-    /// runs after the durable commit.
-    ///
-    /// # Errors
-    /// [`EngineError::UnknownStream`] if `id` is not a priority stream, a storage error from the append,
-    /// or [`StorageError::WriterFrozen`] if the chosen lane's commit barrier froze.
-    fn produce_priority(
-        &mut self,
-        id: &StreamId,
-        message: &Append<'_>,
-        priority: u8,
-    ) -> Result<(PartitionIndex, Offset), EngineError> {
-        // At-rest encryption FAIL-CLOSED defense-in-depth (#780 phase 3): the priority twin of the guard
-        // in `produce_partitioned` — never append a confidential body to a crypto-unaware lane sub-log.
-        if self.log.is_at_rest_encrypted() {
-            return Err(EngineError::EncryptedPartitionedStreamUnsupported);
-        }
-        // The lane is `min(priority, P-1)`: priority mode requires `P >= 2`, so `P - 1 >= 1` never
-        // underflows, and a priority >= P saturates to the top (highest) lane.
-        let ps = self
-            .partitioned
-            .get(id)
-            .ok_or_else(|| EngineError::UnknownStream {
-                name: id.name().to_string(),
-            })?;
-        let top = ps.count().get() - 1;
-        let idx = PartitionIndex::new(u32::from(priority).min(top));
-        let offset = self.append_to_partition(id, idx, message)?;
-        // Per-stream PRODUCE throughput (#571), keyed by the stream name (bounded/overflow-folded).
-        self.accepted(id.name());
-        // ONE cross-lane group-commit tick (#591): a lane whose covering fdatasync FAILED is FROZEN
-        // (its durable head did not advance) -> surface WriterFrozen rather than ack a non-durable
-        // record (I2), exactly as the key-partitioned produce path does on a froze.
-        let froze = {
-            let ps = self
-                .partitioned
-                .get_mut(id)
-                .expect("priority stream present after append");
-            ps.commit_tick().froze.contains(&idx)
-        };
-        if froze {
-            return Err(EngineError::Storage(StorageError::WriterFrozen));
-        }
-        // Per-LANE retention + compaction (#566, reused per lane): reclaim disk on the chosen lane's own
-        // sub-log, floored at that lane's min-committed offset so a slow consumer's records are never
-        // reaped. A no-op unless retention/compaction is configured.
-        self.reap_partition_for_retention(id, idx);
-        Ok((idx, offset))
     }
 
     /// Confirms a message that [`Engine::poll_priority`] has delivered (#553). Its offset says which priority level it
@@ -7733,7 +7329,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// Does what [`Engine::append_no_sync_dedup_checked`] does, also for a message that was published to a subject.
-    fn append_deduplicated(
+    pub(crate) fn append_deduplicated(
         &mut self,
         message: &Append<'_>,
         dedup: Option<DedupRequest<'_>>,
@@ -10499,6 +10095,7 @@ mod tests {
     mod losses;
     mod members;
     mod memory;
+    mod named;
     mod numbered;
     mod pause;
     mod poll;
@@ -24332,17 +23929,11 @@ mod tests {
     }
 
     #[test]
-    fn commit_tick_commits_multiple_named_streams_in_one_tick() {
-        // The cross-stream #678 commit_tick path: producing to TWO named streams makes both durable
-        // (their durable heads advance), and the records are independently readable from each stream.
-        // (`produce_in_stream` drives one tick per produce; this asserts the multi-stream durability
-        // result the tick guarantees — each dirtied stream's head reaches its appended count.)
+    fn each_named_stream_has_a_log_of_its_own() {
         let mut e = open(config(10, 5));
         produce_to(&mut e, "s1", b"x");
         produce_to(&mut e, "s2", b"y");
         produce_to(&mut e, "s1", b"z");
-        // Both named streams committed independently; the default stream stayed empty (never dirtied
-        // by the named-stream commit tick).
         assert_eq!(e.stream_head("s1"), Offset::new(2));
         assert_eq!(e.stream_head("s2"), Offset::new(1));
         assert_eq!(
@@ -24352,7 +23943,7 @@ mod tests {
         );
         assert_eq!(e.named_stream_count(), 2);
 
-        // The durable records are readable per stream (proving the tick made them durable+visible).
+        // Its messages are there for consumers.
         let m1 = message(e.poll_in_stream("s1", "g", 0).unwrap());
         assert_eq!(m1.record.payload.as_ref(), b"x");
         let m2 = message(e.poll_in_stream("s2", "g", 0).unwrap());

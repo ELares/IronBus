@@ -17,15 +17,15 @@
 //! session.
 
 use crate::actor::{
-    ActorGone, EngineAccess, EngineHandle, OwnedAppend, OwnedDedup, ProduceOutcome,
-    ProduceSubmission, TryTake,
+    ActorGone, EngineAccess, EngineHandle, OwnedAppend, OwnedDedup, OwnedDestination,
+    ProduceOutcome, ProduceSubmission, TryTake,
 };
 use crate::cluster::dataplane::FollowerReadOutcome;
 use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
-    is_reserved_producer, producer_of_importer, Abilities, AppendOutcome, DamageGap, Delivery,
-    Destination, Engine, EngineError, GroupRef, Poll, Settled, Size, Step, StepEnd, StreamBatch,
-    StreamGap, StreamPart, StreamRawBatch, Streaming, Subscription, Waiter, Window, STEP_MESSAGES,
+    is_reserved_producer, producer_of_importer, Abilities, DamageGap, Delivery, Engine,
+    EngineError, GroupRef, Poll, Settled, Size, Step, StepEnd, StreamBatch, StreamGap, StreamPart,
+    StreamRawBatch, Streaming, Subscription, Waiter, Window, STEP_MESSAGES,
 };
 // The Linux `sendfile(2)` zero-copy Tier-S types (#1034 / #658). Gated on `target_os = "linux"` — the
 // only target the splice path compiles on; every other target takes the userspace copy path and never
@@ -2423,10 +2423,7 @@ impl Session {
         Ok(())
     }
 
-    /// Produces a MULTI-TENANT connection's plain `Pub` to the tenant's own default stream (#765),
-    /// synchronously via the engine's id-routed produce (the named-stream Level-1-equivalent path a
-    /// `PubTo` uses). Reached ONLY on a multi-tenant
-    /// connection, so the single-tenant pipelined root path is byte-for-byte unchanged. An at-least-once publish gets
+    /// Publishes a tenant's plain `Pub` to the default stream of this tenant (#765), like a `PubTo`. An at-least-once publish gets
     /// its `PubAck` after the sync that covers it. A fire-and-forget (Level-0) one gets no answer, and counts for the
     /// limit of such messages, but the connection waits for its sync, too (#1193). A message with a number from its
     /// producer or a `msg_id` is stored once.
@@ -4402,21 +4399,12 @@ impl Session {
         Ok(())
     }
 
-    /// Handles a `PubTo` (#588, M2-I10): publish to a NAMED stream by id. The stream-id prefix is
-    /// stripped here and the verbatim `PubBody` tail is decoded with the UNCHANGED [`decode_pub`] codec,
-    /// so the publish body is shared byte-for-byte with the default-stream `Pub`. An EMPTY stream id is
-    /// exactly a default-stream publish and is routed to the existing [`Session::handle_pub`] path
-    /// (byte-for-byte today's behavior, including the pipelined window). A NAMED stream's append is
-    /// routed through the engine's id-routed [`Engine::produce_in_stream`] (which declares-on-first-
-    /// produce and commits via the cross-stream group-commit tick), via one actor `with` job so the
-    /// covering fsync is the engine's, not a parked window. GATED on the negotiated streams capability;
-    /// fail-closed on a malformed prefix or pub body. Never panics.
+    /// Handles a `PubTo` (#588): publishes a message to a stream by name, and answers when it is durable
+    /// ([`publish_and_answer`]). After the name comes the same body as that of a `Pub`. An empty name is the default stream. Then
+    /// the message takes the same way as a `Pub`.
     ///
-    /// SCOPE (#588): this is EXPLICIT-stream-id addressing only. The Level-2 confirm registry, the
-    /// CoDel/headroom shed taxonomy, and the pipelined window are the DEFAULT stream's; a named-stream
-    /// publish here is Level-1-equivalent (a `PubAck` after the named stream's covering fsync) and rejects an
-    /// unsupported ack level. A message with a number from its producer (#638) or a `msg_id` (#33) is stored once.
-    /// Ack-levels / Tier-S are the flagged follow-ups (#681 and the #676 scope notes).
+    /// The client must have negotiated streams. A message for a named stream has to have level 1, because only the default
+    /// stream has the others. If it has a number from its producer (#638) or a `msg_id` (#33), it is stored once.
     #[allow(clippy::too_many_lines)]
     fn handle_pub_to<
         F: Filesystem + Clone + 'static,
@@ -4479,11 +4467,6 @@ impl Session {
             reply_err(out, &reason);
             return Ok(());
         }
-        // The route below declares the stream on its first message, and commits its log with the cross-stream
-        // group-commit tick, so the `PubAck` is ack-implies-durable for the named stream (I2 per stream). The default
-        // stream's batched/pipelined produce path is entirely untouched: this is a separate, additive route
-        // reached only for a non-empty stream id.
-        //
         // #765/#1163: resolve the stream name through the cross-tenant import/export layer (PUBLISH
         // direction). Own case: SERVER-APPLY the caller's tenant prefix. CROSS case (a matching export
         // granted the write): route to the EXPORTER's stream, where the message counts against the
@@ -4964,20 +4947,13 @@ impl Session {
         Ok(())
     }
 
-    /// Handles a `PubSubject` (#585, M2-I9): publish BY SUBJECT. Resolves the literal subject through
-    /// THIS connection's generation-guarded resolve cache (an O(1) hash lookup on a hot subject, a single
-    /// wait-free trie walk on a miss) under the FAIL-CLOSED single-home default — exactly ONE bound
-    /// stream routes the append there (via [`Engine::produce_in_stream`]), ZERO is a
-    /// `NoStreamForSubject` reject (the explicit beat over NATS's silent drop), two-or-more is an
-    /// `AmbiguousSubject` reject. The verbatim `PubBody` tail is decoded with the UNCHANGED
-    /// [`decode_pub`] codec, so the publish body is shared byte-for-byte with `Pub`/`PubTo`. GATED on the
-    /// negotiated streams capability; fail-closed on a malformed prefix or pub body. Never panics.
+    /// Handles a `PubSubject` (#585): publishes a message by subject, and answers when it is durable ([`publish_and_answer`]).
+    /// After the subject comes the same body as that of a `Pub`.
     ///
-    /// The resolve runs INSIDE the actor job (where the engine's wait-free routing snapshot lives): the
-    /// per-connection cache is moved into the job and back out, so the cache stays connection-local while
-    /// the resolve reads the shared, lock-free trie. The append then routes through the SAME id-routed
-    /// produce path a `PubTo` uses, so a subject-addressed publish is at-least-once Level-1-equivalent
-    /// (a `PubAck` after the resolved stream's covering fsync), exactly like `PubTo`.
+    /// The message goes to the stream that has the subject. If there is none, or if there are several, it is refused, so no
+    /// message is lost silently. The connection remembers which stream it is until the bindings change.
+    ///
+    /// The client must have negotiated streams. The message has to have level 1, as for [`Session::handle_pub_to`].
     #[allow(clippy::too_many_lines)] // one cohesive resolve+produce path + the #765 tenant scoping
     fn handle_pub_subject<
         F: Filesystem + Clone + 'static,
@@ -5939,8 +5915,9 @@ fn owned_append(
     }
 }
 
-/// Publishes a message to a named stream, or with a subject, in ONE actor job, and answers when it is durable. A producer
-/// whose number says that the message is there already gets `PubAckDuplicate`, exactly as from the default stream.
+/// Publishes a message to a named stream, or with a subject, and answers when it is durable. It shares its sync with the
+/// messages of other connections that arrive at the same time. A producer whose number says that the message is there already
+/// gets `PubAckDuplicate`, exactly as from the default stream.
 ///
 /// # Errors
 /// [`SessionError::EngineFatal`] if the log of the stream does not take messages any more: that ends the session, exactly
@@ -5957,45 +5934,26 @@ fn publish_and_answer<
     append: OwnedAppend,
     out: &mut Vec<u8>,
 ) -> Result<(), SessionError> {
-    // Every message goes to the shard of its stream (#811). With one shard, that is always 0.
-    let shard = crate::actor::shard_of(stream, engine.shard_count());
     let fire_and_forget = append.fire_and_forget;
     let span = engine
         .span_sink()
         .map(|sink| (sink, produce_span(stream, &append.headers)));
-    let (stream, subject) = (stream.to_owned(), subject.to_vec());
-    let outcome = engine.with_on_shard(shard, move |e| {
-        // The limit is one for the whole broker, so it does not matter which stream the message is for.
-        let size = u64::try_from(append.payload.len()).unwrap_or(u64::MAX);
-        if fire_and_forget && !e.fire_and_forget_admit(size) {
-            return Ok(ProduceOutcome::FireAndForgetDropped);
-        }
-        let to = Destination {
-            stream: &stream,
-            subject: &subject,
-            priority,
-        };
-        let outcome = e.publish(&to, &append.message(), append.dedup_request())?;
-        if matches!(outcome, AppendOutcome::Appended(_)) {
-            // The per-ack-level PRODUCE throughput (#571) is the count of all messages that are stored.
-            e.record_produce_ack_level(append.ack_level);
-        }
-        Ok::<_, EngineError>(outcome.into())
-    })?;
-    if let (Some((sink, span)), Ok(ProduceOutcome::Appended(_))) = (span, &outcome) {
+    let to = OwnedDestination {
+        stream: stream.to_owned(),
+        subject: subject.to_vec(),
+        priority,
+    };
+    let outcome = engine.publish_to(to, append)?.wait()?;
+    if let (Some((sink, span)), ProduceOutcome::Appended(_)) = (span, &outcome) {
         sink.emit(span);
     }
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(e) if e.is_fatal() => ProduceOutcome::Fatal(e),
-        // A non-fatal storage shed (a byte-cap drop, etc.) is a typed, connection-preserving reject, never a silent drop.
-        Err(e) => {
-            if !fire_and_forget {
-                reply_err_coded(out, e.code().as_str(), &e.to_string());
-            }
-            return Ok(());
+    if let ProduceOutcome::Failed(error) = outcome {
+        // The producer hears what is wrong, and the connection goes on.
+        if !fire_and_forget {
+            reply_err_coded(out, error.code().as_str(), &error.to_string());
         }
-    };
+        return Ok(());
+    }
     write_pub_reply(outcome, fire_and_forget, out)
 }
 
