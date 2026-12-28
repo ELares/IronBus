@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests for what a consumer gets with one trip to the engine.
 
-use super::consumer::{group_of, Fs, Rig, CONSUMER, GROUP};
+use super::consumer::{group_of, with_targets, Fs, Rig, CONSUMER, GROUP};
 use super::poll::kinds_with_subjects;
 use super::*;
 use crate::engine::steps::{Abilities, Step, StepEnd, STEP_MESSAGES, STEP_NANOS};
+use ironbus_proto::message::{AckBody, AckOp};
 
 /// For everything that there is.
 const ALL: Step = Step {
@@ -40,6 +41,15 @@ impl<F: Filesystem + Clone> Rig<F> {
     }
 }
 
+fn ack(op: AckOp, token: LeaseToken) -> AckBody {
+    AckBody {
+        op,
+        offset: token.offset.get(),
+        generation: token.generation,
+        delay_ms: 0,
+    }
+}
+
 fn numbers(range: std::ops::Range<u32>) -> Vec<Got> {
     range.map(Ok).collect()
 }
@@ -55,7 +65,7 @@ fn a_step_finds_as_many_messages_as_the_consumer_wants() {
         let name = rig.kind.name;
         let up_to = |messages| Step { messages, ..ALL };
         assert!(matches!(rig.step(up_to(3)), (got, StepEnd::Full) if got == numbers(0..3)));
-        let most = 3 + STEP_MESSAGES;
+        let most = 3 + u32::try_from(STEP_MESSAGES).unwrap();
         let (got, end) = rig.step(ALL);
         assert_eq!(got, numbers(3..most), "{name}");
         assert!(matches!(end, StepEnd::Full), "{name}: {end:?}");
@@ -157,7 +167,7 @@ fn a_step_does_not_take_long() {
     }
     let (stream, part, name) = ("", StreamPart::Whole, GROUP);
     let group = GroupRef { stream, part, name };
-    let (mut count, mut steps) = (0, 0);
+    let (mut count, mut steps, mut acks) = (0, 0, Vec::new());
     while count < 500 {
         let began = clock.0.now_monotonic_nanos();
         let found = e.poll_step(&group, CONSUMER, ALL);
@@ -165,12 +175,53 @@ fn a_step_does_not_take_long() {
         assert!(took < STEP_NANOS + 10 * look, "{took}");
         assert!(found.polls.len() > 10 || count + found.polls.len() == 500);
         for poll in found.polls {
-            assert_eq!(message(poll.unwrap()).offset.get(), count as u64);
+            let d = message(poll.unwrap());
+            assert_eq!(d.offset.get(), count as u64);
+            acks.push(ack(AckOp::Ack, d.token));
             count += 1;
         }
         steps += 1;
     }
     assert!(steps > 5, "{steps}");
+
+    let (mut rest, mut steps) = (&acks[..], 0);
+    while !rest.is_empty() {
+        let began = clock.0.now_monotonic_nanos();
+        let settled = e.settle_step(&group, CONSUMER, rest);
+        let took = clock.0.now_monotonic_nanos() - began;
+        assert!(took < STEP_NANOS + 10 * look, "{took}");
+        assert!(settled.len() > 10 || settled.len() == rest.len());
+        assert!(settled
+            .iter()
+            .all(|settled| matches!(settled, Ok(Settled::Done))));
+        rest = &rest[settled.len()..];
+        steps += 1;
+    }
+    assert_eq!(e.committed_offset_in_stream("", GROUP).get(), 500);
+    assert!(steps > 1, "{steps}");
+}
+
+/// If a consumer cannot get rid of one message, that does not concern the next ones.
+#[test]
+fn a_step_goes_on_after_a_message_that_cannot_be_settled() {
+    for kind in 0..kinds::<FaultFs<Fs>>().len() {
+        let (fs, control) = FaultFs::new(Fs::new());
+        let kind = kinds().into_iter().nth(kind).unwrap();
+        let mut rig = Rig::new(kind, fs, with_targets(config(10, 5)));
+        let tokens = [rig.take(0, 1), rig.take(1, 1)];
+        let acks = [
+            ack(AckOp::Term, tokens[0]),
+            ack(AckOp::Ack, tokens[1]),
+            ack(AckOp::Ack, tokens[1]),
+        ];
+        control.set_fail_sync(true);
+        let settled = rig.e.settle_step(&group_of(&rig.kind), CONSUMER, &acks);
+        let is_expected = matches!(
+            settled[..],
+            [Err(_), Ok(Settled::Done), Ok(Settled::NotHeld)]
+        );
+        assert!(is_expected, "{}: {settled:?}", rig.kind.name);
+    }
 }
 
 /// The consumer still gets the messages that were found before an error, and those after it with the next step.

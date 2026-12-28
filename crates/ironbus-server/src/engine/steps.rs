@@ -5,11 +5,13 @@
 //! gets as many as it can with each trip, but nobody else has to wait long for that.
 
 use super::waiting::Waiter;
-use super::{Delivery, Engine, EngineError, GroupRef, Poll};
+use super::{Delivery, Engine, EngineError, GroupRef, Poll, Settled};
 use ironbus_core::clock::Clock;
 use ironbus_core::compress::read_descriptor;
 use ironbus_core::keyshared::MemberId;
-use ironbus_core::types::RecordFlags;
+use ironbus_core::lease::LeaseToken;
+use ironbus_core::types::{Offset, RecordFlags};
+use ironbus_proto::message::AckBody;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::segment::OwnedRecord;
 
@@ -17,7 +19,7 @@ use ironbus_storage::segment::OwnedRecord;
 pub(super) const STEP_NANOS: u64 = 100_000;
 
 /// It also ends with this many messages and notices.
-pub(super) const STEP_MESSAGES: u32 = 256;
+pub(crate) const STEP_MESSAGES: usize = 256;
 
 /// A shorter message gets a buffer of its own. It comes from a read of its own, and would keep in memory what was read
 /// together with it.
@@ -120,7 +122,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         step: Step,
     ) -> Found {
         let began = self.log.now_monotonic();
-        let messages = step.messages.min(STEP_MESSAGES) as usize;
+        let messages = usize::try_from(step.messages).unwrap_or(usize::MAX);
+        let messages = messages.min(STEP_MESSAGES);
         let mut quiet_until = step.quiet_until;
         let (mut polls, mut bytes, mut to_send) = (Vec::new(), 0u64, 0usize);
         let mut now = began;
@@ -166,5 +169,31 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             end,
             quiet_until,
         }
+    }
+
+    /// Does what the consumer `member` of `group` wants with these messages that it holds, one after the other, see
+    /// [`Engine::settle`]. Returns the results for the first of them, and at least one. The others need another step, or come
+    /// after a fatal error.
+    pub(crate) fn settle_step(
+        &mut self,
+        group: &GroupRef<'_>,
+        member: MemberId,
+        acks: &[AckBody],
+    ) -> Vec<Result<Settled, EngineError>> {
+        let began = self.log.now_monotonic();
+        let mut results = Vec::with_capacity(acks.len());
+        for ack in acks {
+            let token = LeaseToken {
+                offset: Offset::new(ack.offset),
+                generation: ack.generation,
+            };
+            let result = self.settle(group, member, &token, ack.op, ack.delay_ms);
+            let is_fatal = matches!(&result, Err(error) if error.is_fatal());
+            results.push(result);
+            if is_fatal || self.log.now_monotonic().saturating_sub(began) >= STEP_NANOS {
+                break;
+            }
+        }
+        results
     }
 }
