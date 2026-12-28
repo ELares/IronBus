@@ -6,7 +6,8 @@
 
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
 use ironbus_proto::message::{
-    encode_deliver, encode_flow_end, encode_info, DeliverBody, FlowEndBody, InfoBody,
+    encode_deliver, encode_flow_end, encode_info, encode_pub_ack, DeliverBody, FlowEndBody,
+    InfoBody, PubAckBody,
 };
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -130,6 +131,7 @@ fn accept_one(
         encode_info(
             &InfoBody {
                 ephemeral_groups: true,
+                only_new: true,
                 streaming: true,
                 streams: true,
                 ..InfoBody::default()
@@ -148,6 +150,12 @@ pub fn pong() -> (FrameType, Vec<u8>) {
 
 pub fn ok() -> (FrameType, Vec<u8>) {
     (FrameType::Ok, Vec::new())
+}
+
+pub fn pub_ack(offset: u64) -> (FrameType, Vec<u8>) {
+    let mut body = Vec::new();
+    encode_pub_ack(&PubAckBody { offset }, &mut body);
+    (FrameType::PubAck, body)
 }
 
 /// The answer to a streaming fetch that wants no messages, only its start.

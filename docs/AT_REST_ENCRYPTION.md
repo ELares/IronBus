@@ -80,7 +80,7 @@ plaintext — and is a tracked follow-up. Operators must know encryption current
 | Shared-WAL storage mode | refused | `Engine::open` (`EncryptedSharedWalUnsupported`) |
 | Dead letters | none: `--max-deliver` has no effect, and a message is delivered again until a consumer confirms it. `--dead-letter-exchange` is refused at startup | `validate_serve_config` (runtime guard `EncryptedDeadLetterUnsupported` is the backstop) |
 | Transactions (half-message store) | refused | the txn-store seam (`EncryptedTxnUnsupported`) |
-| Subscriptions filtered by subject (#594) | refused, because encrypted messages are stored without their subject | the subscription (`EncryptedSubjectFilterUnsupported`) |
+| Subscriptions filtered by subject (#594) | refused with `ERR_UNSUPPORTED_SUBSCRIPTION`, because encrypted messages are stored without their subject. Request/reply works without a filter then: each requester gets all replies that come while it waits | the subscription (`EncryptedSubjectFilterUnsupported`) |
 | In-memory backend (`--storage memory`) | refused at startup | no on-disk segments to encrypt |
 | Key-compaction (`--compact`) | refused at startup | `validate_serve_config` (runtime guard `EncryptedMaintenanceUnsupported` is the backstop) |
 | Tiered cold-segment offload | refused | runtime `EncryptedMaintenanceUnsupported` (not serve-configurable) |

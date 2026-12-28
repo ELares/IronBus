@@ -57,7 +57,8 @@
 use ironbus_core::compress::{
     decompress_payload, DecompressError, NoDictionaries, DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
-use ironbus_core::request_reply::{self, CorrelationId};
+use ironbus_core::request_reply;
+use ironbus_core::subject::{Subject, SubjectError};
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameError, FrameType};
 use ironbus_proto::message::{
@@ -91,6 +92,10 @@ pub mod proto {
     pub use ironbus_proto::message::{AckLevel, ConsumeTier, PubBody, PubDedup};
 }
 
+#[doc(hidden)]
+pub mod rpc;
+pub use rpc::{Reply, RequestMessage};
+
 // Client-side TLS 1.3 (ADR-0004 / #766, client side #957) — compiled only under `--features tls`. The
 // default client links no TLS code and stays byte-for-byte plain-TCP.
 #[cfg(feature = "tls")]
@@ -98,6 +103,7 @@ pub mod tls;
 #[cfg(feature = "tls")]
 pub use tls::{TlsClientConfig, TlsClientError};
 
+use rpc::Request;
 use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
@@ -170,24 +176,16 @@ pub enum ClientError {
     /// This client is closed: the broker closed the connection before a complete response arrived, or an
     /// EARLIER request on it was interrupted (see [`Client`], "After an error"). Connect again.
     Closed,
-    /// A [`Client::request`] / [`Client::request_many`] (#764, V2-M4-I5) reached its deadline before
-    /// the first reply (or, for scatter-gather, the requested count) arrived. Carries how many
-    /// correlated replies DID arrive before the timeout — `0` for a plain `request` that got nothing,
-    /// or a partial count for `request_many`. The request itself was published durably; this reports
-    /// only that no (or too few) responders answered in time. Distinct from [`ClientError::NoResponders`]:
-    /// there the subject had ZERO registered responders and the call fast-failed instead of waiting.
-    RequestTimeout {
-        /// The number of correlated replies that arrived before the deadline (`0` for `request`).
-        received: usize,
-    },
-    /// A [`Client::request`] / [`Client::request_many`] (#764) was sent to a subject with NO
-    /// registered responder, so it fast-failed instead of hanging to the deadline. IronBus detects
-    /// this through its fail-closed single-home routing: a request subject that no responder has
-    /// registered (via [`Client::register_responder`]) is UNBOUND, so the request publish resolves to
-    /// zero streams — surfaced here rather than as the raw
-    /// [`ServerErrorCode::NoStreamForSubject`]. (Current-interest liveness — a subject that once had a
-    /// responder that has since disconnected — is a follow-up; that case times out.)
+    /// There was no reply to a [`Client::request`] in time (#764).
+    RequestTimeout,
+    /// Nobody has registered for the subject of a [`Client::request`] (#764): it belongs to no stream. If a responder was
+    /// there once and is gone, the request times out instead ([`Client::unregister_responder`]).
     NoResponders,
+    /// The client is subscribed to something, and the call needs a connection that is not, or the other way round. The text
+    /// says which.
+    WrongSubscription(&'static str),
+    /// A subject that must not have wildcards has some, or it is no subject at all.
+    InvalidSubject(SubjectError),
     /// A client-side TLS configuration or handshake failure (#957, `--features tls`): a bad trust
     /// anchor / client certificate, an invalid server name, or the broker's certificate failing
     /// verification. (A verification failure at the handshake itself surfaces as [`ClientError::Io`].)
@@ -262,17 +260,20 @@ impl core::fmt::Display for ClientError {
                 )
             }
             ClientError::Closed => {
-                write!(f, "connection closed, or an earlier request on it was interrupted")
+                write!(
+                    f,
+                    "connection closed, or an earlier request on it was interrupted"
+                )
             }
-            ClientError::RequestTimeout { received } => write!(
-                f,
-                "request/reply timed out ({received} correlated repl{} received before the deadline)",
-                if *received == 1 { "y" } else { "ies" }
-            ),
-            ClientError::NoResponders => write!(
-                f,
-                "request/reply: no responder is registered for the request subject (fast-fail)"
-            ),
+            ClientError::RequestTimeout => write!(f, "there was no reply in time"),
+            ClientError::NoResponders => {
+                write!(
+                    f,
+                    "nobody has registered to answer requests to this subject"
+                )
+            }
+            ClientError::WrongSubscription(why) => write!(f, "{why}"),
+            ClientError::InvalidSubject(e) => write!(f, "invalid subject: {e}"),
             #[cfg(feature = "tls")]
             ClientError::Tls(why) => write!(f, "client TLS error: {why}"),
             ClientError::Decompress { source, offset, .. } => {
@@ -826,32 +827,6 @@ impl Fetch {
     }
 }
 
-/// One correlated reply returned by [`Client::request`] / [`Client::request_many`] (#764, V2-M4-I5):
-/// a responder's answer whose `ib-corr-id` header matched the request's correlation id. Carries the
-/// reply payload plus its raw header blob (the `ib-corr-id` line and any responder-set headers, e.g.
-/// a `traceparent`), so a caller can inspect responder metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reply {
-    /// The reply payload the responder published.
-    pub payload: Vec<u8>,
-    /// The reply's full header blob (includes the echoed `ib-corr-id`).
-    pub headers: Vec<u8>,
-}
-
-/// One request delivered to a responder by [`Client::serve_requests`] (#764): the request payload,
-/// the ephemeral reply subject to publish the answer on, and the correlation id to echo. The
-/// [`Client::serve_requests`] runtime reads these off the request record's headers; a caller writing
-/// its own responder loop reads them with [`ironbus_core::request_reply::request_headers_from`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequestMessage {
-    /// The request payload the requester sent.
-    pub payload: Vec<u8>,
-    /// The ephemeral reply subject (`_INBOX.<id>`) to publish the reply on.
-    pub reply_to: String,
-    /// The correlation id to echo on the reply so the requester can match it.
-    pub correlation_id: CorrelationId,
-}
-
 /// 128 random bits, for an id that no other client comes up with. The standard library gets the keys of its hashers from
 /// the operating system, so this takes no crate for random numbers. The process and the time make a difference if a
 /// process is copied (`fork`), because these keys are copied, too.
@@ -865,37 +840,6 @@ fn random_id() -> [u8; 16] {
     id[8..].copy_from_slice(&half());
     id
 }
-
-/// Milliseconds since the Unix epoch, for the producer timestamp on a request/reply publish.
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// The deterministic stream name a responder binds a request `subject` to (#764). Prefixed `_rpc_`
-/// (so it can never collide with the reserved [`request_reply::INBOX_STREAM`]) and with every
-/// non-`[A-Za-z0-9_-]` byte mapped to `_`, so any literal subject yields a valid, stable stream name
-/// that all responders on that subject agree on (idempotent bind).
-fn responder_stream_name(subject: &str) -> String {
-    let mut s = String::with_capacity(subject.len() + 5);
-    s.push_str("_rpc_");
-    for c in subject.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-            s.push(c);
-        } else {
-            s.push('_');
-        }
-    }
-    s
-}
-
-/// The per-poll fetch batch size for the request/reply inbox and responder loops.
-const REQUEST_REPLY_FETCH_BATCH: u32 = 64;
-
-/// The idle back-off between empty polls while awaiting a reply / a request, so the blocking wait is
-/// not a busy loop (the deadline is still checked each iteration for prompt timeout).
-const REQUEST_REPLY_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// The outcome of a [`Client::produce`] / [`Client::produce_dedup`] call: the assigned (or, on a
 /// dedup hit, the ORIGINAL) durable offset, plus whether the broker treated this publish as a
@@ -1745,12 +1689,8 @@ pub struct Client {
     /// echoed in `Info`, or `None` if the server did not echo one (an old server, or it defaulted to
     /// Tier-W). A subscription that does not pick its own tier consumes at this default server-side.
     negotiated_default_tier: Option<ConsumeTier>,
-    /// Whether this connection has already (idempotently) bound the reserved reply-inbox pattern
-    /// [`ironbus_core::request_reply::INBOX_PATTERN`] to [`ironbus_core::request_reply::INBOX_STREAM`]
-    /// for request/reply (#764). The first [`Client::request`] / [`Client::request_many`] binds it and
-    /// sets this, so subsequent requests skip the redundant `BindSubject` round-trip. Reset to `false`
-    /// only on connect.
-    inbox_bound: bool,
+    /// Whether the client has subscribed to something. Otherwise, it reads the default stream.
+    is_subscribed: bool,
 }
 
 impl Client {
@@ -1805,7 +1745,7 @@ impl Client {
             ephemeral_groups_enabled: false,
             knows_only_new: false,
             negotiated_default_tier: None,
-            inbox_bound: false,
+            is_subscribed: false,
         };
         // The #292 handshake: send a versioned Connect body carrying any requested credit (an
         // all-absent body when the caller requested nothing, which the server reads as "use my
@@ -4216,79 +4156,43 @@ impl Client {
         self.call_ok(FrameType::SubSubject, &body)
     }
 
-    // ---- request/reply (RPC) over subjects (#764, V2-M4-I5) ----
-    //
-    // A THIN pattern composed from the primitives above — subjects (#585), competing work-groups
-    // (#588), and ephemeral consumer groups (#771/#1148) — plus the header-carried correlation id +
-    // reply-subject ([`ironbus_core::request_reply`], no new wire tag). The requester allocates an
-    // ephemeral reply INBOX (a per-request `_INBOX.<id>` subject routed by the reserved `_INBOX.>`
-    // binding onto one shared, ephemeral-consumed log), publishes the request with the reply-subject
-    // and correlation id in the headers, and awaits the first (or up to N) replies whose echoed
-    // correlation id matches. Responders register against the request subject + a queue group and
-    // publish their answer to the reply subject with the same id.
+    // ---- request/reply over subjects (#764). See the module `rpc`. ----
 
-    /// Idempotently binds the reserved reply-inbox pattern
-    /// ([`request_reply::INBOX_PATTERN`]) to [`request_reply::INBOX_STREAM`] so a reply published to a
-    /// `_INBOX.<id>` subject routes to the shared inbox log, caching the result so later requests skip
-    /// the round-trip. Declares the inbox stream on first bind (declare-on-bind). On an auth-enabled
-    /// broker this needs the `admin` scope (like any [`Client::bind_subject`]).
-    fn ensure_inbox_bound(&mut self) -> Result<(), ClientError> {
-        if self.inbox_bound {
-            return Ok(());
-        }
-        self.bind_subject(request_reply::INBOX_STREAM, request_reply::INBOX_PATTERN)?;
-        self.inbox_bound = true;
-        Ok(())
-    }
-
-    /// Sends an RPC REQUEST and returns the FIRST correlated reply (first-wins), or a typed timeout /
-    /// no-responder error (#764, V2-M4-I5). Composes the subjects + ephemeral-group primitives: this
-    /// call subscribes an ephemeral reply inbox, publishes `payload` on `subject` with a reply-subject
-    /// and a fresh correlation id stamped into the message headers, awaits the first delivered reply
-    /// whose echoed `ib-corr-id` matches (ignoring any reply for another request), then reaps the
-    /// inbox (its ephemeral group leaves NO durable artifact).
+    /// Sends `payload` as a request to `subject`, and returns the first reply. Somebody answers it who has registered for
+    /// this subject ([`Client::register_responder`]).
     ///
-    /// A request to a `subject` that NO responder has registered
-    /// ([`Client::register_responder`]) fast-fails [`ClientError::NoResponders`] (the subject is
-    /// unbound under the fail-closed routing) instead of hanging to `timeout`; a registered subject
-    /// whose responders do not answer within `timeout` returns [`ClientError::RequestTimeout`].
+    /// The broker stores requests and replies like other messages. After `timeout`, the request expires, so a responder
+    /// that is only there later does not work on it any more.
     ///
-    /// Requires the stream-addressing ([`ClientConfig::understands_streams`]) and ephemeral-groups
-    /// ([`ClientConfig::request_ephemeral_groups`]) capabilities, both confirmed by the server.
+    /// Until the reply comes, this connection is subscribed to it. So it cannot have a subscription of its own: use
+    /// another connection for that. Without one, a client can read the default stream. Then it confirms its messages first,
+    /// because it cannot do that after the request any more.
+    ///
+    /// On a broker with a login, this needs the scopes `publish` and `subscribe`.
     ///
     /// # Errors
-    /// [`ClientError::NoResponders`] (no responder registered), [`ClientError::RequestTimeout`] (no
-    /// reply in time), [`ClientError::Decompress`] (this client cannot decompress the reply),
-    /// [`ClientError::CapabilityNotNegotiated`] (a required capability was not
-    /// negotiated), [`ClientError::Server`] on a broker reject, or a frame/connection error.
+    /// - [`ClientError::NoResponders`] at once if nobody has ever registered for `subject`,
+    /// - [`ClientError::RequestTimeout`] if there is no reply in time,
+    /// - [`ClientError::Decompress`] if this client cannot decompress the reply,
+    /// - [`ClientError::WrongSubscription`] if the client is subscribed to something,
+    /// - [`ClientError::CapabilityNotNegotiated`] if the broker is too old for this,
+    /// - [`ClientError::Server`] if the broker refuses it, or another error if the connection fails.
     pub fn request(
         &mut self,
         subject: &str,
         payload: &[u8],
         timeout: Duration,
     ) -> Result<Reply, ClientError> {
-        let replies = self.request_gather(subject, payload, 1, timeout)?;
-        replies
-            .into_iter()
-            .next()
-            .ok_or(ClientError::RequestTimeout { received: 0 })
+        let mut replies = self.request_many(subject, payload, 1, timeout)?;
+        replies.pop().ok_or(ClientError::RequestTimeout)
     }
 
-    /// Sends an RPC REQUEST and gathers up to `expected` correlated replies (scatter-gather / fan-in),
-    /// returning at `timeout` with whatever arrived (#764, V2-M4-I5). Every distinct responder that
-    /// answers publishes to the same reply subject with the same correlation id; this collects up to
-    /// `min(expected, responders_that_replied)` replies, or fewer at the deadline. Unlike
-    /// [`Client::request`], a partial (even empty) result at the deadline is `Ok`, not a timeout error
-    /// — the caller decides whether a partial fan-in is sufficient. A subject with zero registered
-    /// responders still fast-fails [`ClientError::NoResponders`].
-    ///
-    /// Requires the same capabilities as [`Client::request`].
+    /// The same as [`Client::request`], but this waits for `expected` replies. Each group of responders sends one. After
+    /// `timeout`, it returns the replies that have come by then, also if there are none.
     ///
     /// # Errors
-    /// [`ClientError::NoResponders`], [`ClientError::CapabilityNotNegotiated`],
-    /// [`ClientError::Server`] on a broker reject, or a frame/connection error. Note a timeout with a
-    /// partial (or empty) fan-in is `Ok`, NOT an error. A reply that this client cannot decompress is
-    /// left out. If there is no other one, it is an error ([`ClientError::Decompress`]).
+    /// See [`Client::request`]. A timeout is no error here. A reply that this client cannot decompress is left out, unless
+    /// there is no other one.
     pub fn request_many(
         &mut self,
         subject: &str,
@@ -4296,223 +4200,204 @@ impl Client {
         expected: usize,
         timeout: Duration,
     ) -> Result<Vec<Reply>, ClientError> {
-        self.request_gather(subject, payload, expected.max(1), timeout)
+        if self.is_subscribed {
+            return Err(ClientError::WrongSubscription(
+                "a request needs a connection that is not subscribed to anything",
+            ));
+        }
+        let mut request = Request::new(expected.max(1), timeout);
+        self.subscribe_to_replies(&request)?;
+        let answer = self.send_request(subject, payload, &mut request);
+        // The group ends with this. If it fails, the client is closed, and its next call says so.
+        let _ = self.unsubscribe();
+        answer?;
+        request.end()
     }
 
-    /// The shared requester core behind [`Client::request`] (first-wins, `want = 1`) and
-    /// [`Client::request_many`] (scatter-gather, `want = expected`): subscribe an ephemeral inbox,
-    /// publish the correlated request, gather up to `want` matching replies or stop at `timeout`, reap
-    /// the inbox. Returns the gathered replies (possibly fewer than `want`, possibly empty).
-    fn request_gather(
+    fn subscribe_to_replies(&mut self, request: &Request) -> Result<(), ClientError> {
+        let (inbox, group) = (request.inbox(), request.group());
+        let mut answer = self.subscribe_subject_with(&inbox, &group, &rpc::REPLIES);
+        if rpc::is_unbound(&answer) {
+            // This is the first request ever.
+            self.bind_subject(request_reply::INBOX_STREAM, request_reply::INBOX_PATTERN)?;
+            answer = self.subscribe_subject_with(&inbox, &group, &rpc::REPLIES);
+        }
+        if rpc::has_no_filters(&answer) {
+            let options = rpc::without_filter(&rpc::REPLIES);
+            answer = self.subscribe_with(request_reply::INBOX_STREAM, &group, &options);
+        }
+        answer
+    }
+
+    fn send_request(
         &mut self,
         subject: &str,
         payload: &[u8],
-        want: usize,
-        timeout: Duration,
-    ) -> Result<Vec<Reply>, ClientError> {
-        if !self.streams_enabled {
-            return Err(ClientError::CapabilityNotNegotiated(
-                "stream addressing (request/reply, #764)",
-            ));
-        }
-        if !self.ephemeral_groups_enabled {
-            return Err(ClientError::CapabilityNotNegotiated(
-                "ephemeral reply inbox (request/reply, #764)",
-            ));
-        }
-        self.ensure_inbox_bound()?;
-
-        let corr: CorrelationId = random_id();
-        let inbox = request_reply::inbox_subject(&corr);
-        // A UNIQUE ephemeral group per request over the shared inbox log, so concurrent requesters
-        // never share a cursor or steal each other's replies. Ephemeral = no durable checkpoint, reaped
-        // on unsubscribe/disconnect (#771), so no per-request durable footprint is left behind.
-        let group = format!("_rpc.{}", request_reply::format_correlation_id(&corr));
-        self.subscribe_ephemeral(request_reply::INBOX_STREAM, &group)?;
-
-        // Publish the request with the reply-subject + correlation id in the headers (no new wire).
-        let headers = request_reply::encode_request_headers(inbox.as_bytes(), &corr, b"");
-        let req_body = PubBody {
+        request: &mut Request,
+    ) -> Result<(), ClientError> {
+        let message = PubBody {
             flags: 0,
-            timestamp_ms: now_ms(),
+            timestamp_ms: 0,
             key: b"",
-            headers: &headers,
+            headers: &request.headers(),
             dedup: None,
             fire_and_forget: false,
             payload,
         };
-        if let Err(e) = self.publish_subject(subject, &req_body) {
-            // Reap the ephemeral inbox we just bound before surfacing the error.
-            let _ = self.unsubscribe();
-            return match e {
-                // Fail-closed routing: an unregistered request subject is unbound → no responders.
-                ClientError::Server(ref se)
-                    if se.code() == Some(ServerErrorCode::NoStreamForSubject) =>
-                {
-                    Err(ClientError::NoResponders)
-                }
-                other => Err(other),
-            };
+        let sent = self.publish_subject(subject, &message).map(drop);
+        if rpc::is_unbound(&sent) {
+            return Err(ClientError::NoResponders);
         }
-
-        // Gather replies whose echoed correlation id matches, up to `want` or until the deadline.
-        let deadline = deadline_after(timeout);
-        let mut replies: Vec<Reply> = Vec::new();
-        // A reply that this client cannot decompress counts, too: nobody sends another one in its place.
-        let mut unreadable: Vec<ClientError> = Vec::new();
-        'gather: while replies.len() + unreadable.len() < want {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let batch = match self.fetch(REQUEST_REPLY_FETCH_BATCH) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = self.unsubscribe();
-                    return Err(e);
-                }
-            };
-            if batch.messages.is_empty() && batch.unreadable.is_empty() {
-                // Idle poll: brief sleep so the wait is not a busy loop, then re-check the deadline.
-                std::thread::sleep(REQUEST_REPLY_POLL_INTERVAL);
-                continue;
-            }
-            let is_reply =
-                |m: &Message| request_reply::correlation_id_from_headers(&m.headers) == Some(corr);
-            let mut failed_ack = None;
-            for u in &batch.unreadable {
-                if failed_ack.is_none() {
-                    failed_ack = self.ack_if_possible(&u.message).err();
-                }
-                if is_reply(&u.message) {
-                    unreadable.push(u.into());
-                }
-            }
-            for m in &batch.messages {
-                // Ack every delivered inbox record to advance this ephemeral group's cursor; the ack
-                // is per-group, so it never affects another requester's independent inbox group. The
-                // replies in hand count even if an ack fails, or the caller would ask again.
-                if failed_ack.is_none() {
-                    failed_ack = self.ack_if_possible(m).err();
-                }
-                if is_reply(m) {
-                    replies.push(Reply {
-                        payload: m.payload.clone(),
-                        headers: m.headers.clone(),
-                    });
-                    if replies.len() + unreadable.len() >= want {
-                        break 'gather;
-                    }
-                }
-                // A record for a DIFFERENT correlation id (another request's reply, or junk) is
-                // ignored — the correlation-id match is the demultiplexer.
-            }
-            if let Some(e) = failed_ack {
-                return Err(e);
+        sent?;
+        while let Some(patience) = request.patience() {
+            let asked = Instant::now();
+            let answer = self.fetch_batch(rpc::REPLIES_AT_ONCE, 0, patience, false)?;
+            let tokens = request.take(answer);
+            if tokens.is_empty() {
+                std::thread::sleep(rpc::pause_after(asked));
+            } else if request.patience().is_some() {
+                self.ack_many(&tokens)?;
             }
         }
-
-        // Reap the ephemeral reply inbox: unsubscribe drops the last member, so the broker removes the
-        // group in full (no cursor/attempts checkpoint, no stray files) — the inbox is gone after the
-        // request completes.
-        let _ = self.unsubscribe();
-        match unreadable.into_iter().next() {
-            Some(e) if replies.is_empty() => Err(e),
-            _ => Ok(replies),
-        }
-    }
-
-    /// Registers this connection as a RESPONDER for `subject` under the queue `group` (#764, V2-M4-I5):
-    /// binds `subject` so requests route (and so a request to an unregistered subject fast-fails
-    /// [`ClientError::NoResponders`]), then subscribes this connection's consume path to that subject's
-    /// competing work-`group`. Responders sharing a `group` LOAD-BALANCE requests (exactly one answers
-    /// each request); responders on DISTINCT groups each receive every request (the scatter-gather
-    /// fan-out). Drive delivery with [`Client::serve_requests`] (or a hand-rolled fetch/reply loop).
-    ///
-    /// The request subject must be a LITERAL (no wildcards; the single-home subscribe rejects a
-    /// wildcard). Requires the stream-addressing capability; on an auth-enabled broker the bind needs
-    /// the `admin` scope.
-    ///
-    /// # Errors
-    /// [`ClientError::CapabilityNotNegotiated`], [`ClientError::Server`] on a broker reject (e.g. a
-    /// missing `admin` scope, an ambiguous/wildcard subject), or a frame/connection error.
-    pub fn register_responder(&mut self, subject: &str, group: &str) -> Result<(), ClientError> {
-        if !self.streams_enabled {
-            return Err(ClientError::CapabilityNotNegotiated(
-                "stream addressing (request/reply responder, #764)",
-            ));
-        }
-        // Bind the literal request subject to a deterministic stream so every responder on the same
-        // subject agrees (idempotent bind) and the requester's publish resolves single-home.
-        let stream = responder_stream_name(subject);
-        self.bind_subject(&stream, subject)?;
-        self.subscribe_subject(subject, group)?;
         Ok(())
     }
 
-    /// Serves up to `max` requests as a responder, replying to each with `handler` (#764, V2-M4-I5).
-    /// Must be called after [`Client::register_responder`]. Each delivered request record: reads the
-    /// reply-subject + correlation id off its headers, runs `handler(request_payload) -> reply_payload`,
-    /// publishes the reply to the reply-subject with the SAME correlation id echoed, and acks the
-    /// request. Returns after `max` requests are served OR after `idle_budget` elapses with no request
-    /// arriving (whichever first); returns the count served. A delivered record with no request headers
-    /// (not an RPC request) is acked and skipped.
+    /// Registers this connection as a responder for `subject`: it gets the requests that are sent from now on. It takes them
+    /// with [`Client::next_request`], or answers them all with [`Client::serve_requests`].
     ///
-    /// This is a convenience runtime for a single-threaded responder / tests; a caller wanting full
-    /// control can hand-roll the same loop with [`Client::fetch`],
-    /// [`request_reply::request_headers_from`], [`Client::publish_subject`], and [`Client::ack`].
+    /// The responders with the same `group` share the requests, so one of them answers each. Every other group gets all
+    /// requests, too ([`Client::request_many`]). A responder that was away goes on with the requests that its group has
+    /// missed and that have not expired yet.
+    ///
+    /// `subject` cannot have wildcards. If it does not belong to a stream yet, it gets one of its own. On a broker with a
+    /// login, that needs the scope `admin`. Otherwise, a responder needs the scopes `subscribe` and `publish`. So an operator
+    /// can bind the subjects of all responders to a stream beforehand, for example `rpc.>`.
+    ///
+    /// This takes the place of the connection's subscription. In the broker, the group has a name that is made of `group`
+    /// and `subject`, for example `workers:rpc.echo`.
     ///
     /// # Errors
-    /// [`ClientError::Server`] on a broker reject (e.g. the reply publish), or a frame/connection
-    /// error.
+    /// - [`ClientError::InvalidSubject`],
+    /// - [`ClientError::CapabilityNotNegotiated`] if the broker is too old for this,
+    /// - [`ClientError::Server`] if the broker refuses it, or another error if the connection fails.
+    pub fn register_responder(&mut self, subject: &str, group: &str) -> Result<(), ClientError> {
+        Subject::parse_literal(subject).map_err(ClientError::InvalidSubject)?;
+        let (stream, group) = (rpc::stream_for(subject), rpc::group_for(subject, group));
+        let mut answer = self.subscribe_subject_with(subject, &group, &rpc::REQUESTS);
+        let options = rpc::without_filter(&rpc::REQUESTS);
+        if rpc::is_unbound(&answer) {
+            self.declare_stream(&stream)?;
+            // The group must be there before the first request can come.
+            self.subscribe_with(&stream, &group, &options)?;
+            answer = self.bind_subject(&stream, subject);
+        } else if rpc::has_no_filters(&answer) {
+            answer = self.subscribe_with(&stream, &group, &options);
+        }
+        answer
+    }
+
+    /// Takes back [`Client::register_responder`] when nobody answers `subject` any more. From then on, a request to it fails
+    /// at once ([`ClientError::NoResponders`]) and does not have to wait for its timeout. If other connections still answer
+    /// it, just use [`Client::unsubscribe`]: they would get no further requests.
+    ///
+    /// This is only about a stream that a responder has made for `subject`. The bindings of an operator stay. On a broker
+    /// with a login, this needs the scope `admin`.
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, or another error if the connection fails.
+    pub fn unregister_responder(&mut self, subject: &str) -> Result<(), ClientError> {
+        self.unsubscribe()?;
+        self.unbind_subject(&rpc::stream_for(subject), subject)
+            .map(drop)
+    }
+
+    /// Waits up to `wait` for a request to this responder ([`Client::register_responder`]). It answers with
+    /// [`Client::reply`]. It has as long for that as for every message (`--visibility-timeout-ms`, 30 seconds by default).
+    /// After that, another responder of its group gets the request, unless it says that it still works on it
+    /// ([`Client::progress`]).
+    ///
+    /// A message that is no request is confirmed and left out.
+    ///
+    /// # Errors
+    /// - [`ClientError::WrongSubscription`] if the client is not subscribed to anything,
+    /// - [`ClientError::Server`] if the broker refuses it, or another error if the connection fails.
+    pub fn next_request(&mut self, wait: Duration) -> Result<Option<RequestMessage>, ClientError> {
+        if !self.is_subscribed {
+            return Err(ClientError::WrongSubscription(
+                "only a responder that has registered gets requests",
+            ));
+        }
+        let deadline = deadline_after(wait);
+        loop {
+            let asked = Instant::now();
+            let left = deadline.saturating_duration_since(asked);
+            let answer = self.fetch_batch(1, 0, left, left.is_zero())?;
+            match answer.messages.into_iter().next().map(RequestMessage::read) {
+                Some(Ok(request)) => return Ok(Some(request)),
+                Some(Err(other)) => self.ack_if_possible(other.offset, other.generation)?,
+                None if left.is_zero() => return Ok(None),
+                None => std::thread::sleep(rpc::pause_after(asked)),
+            }
+        }
+    }
+
+    /// Answers `request` with `payload`, and confirms it, so that nobody else gets it.
+    ///
+    /// # Errors
+    /// - [`ClientError::Server`] if the broker refuses the reply. If the requester has named a subject to which nobody can
+    ///   send anything, the request is confirmed all the same. In all other cases, it comes again.
+    /// - Another error if the connection fails.
+    pub fn reply(&mut self, request: &RequestMessage, payload: &[u8]) -> Result<(), ClientError> {
+        let reply = PubBody {
+            flags: 0,
+            timestamp_ms: 0,
+            key: b"",
+            headers: &request_reply::encode_reply_headers(&request.correlation_id, b""),
+            dedup: None,
+            fire_and_forget: false,
+            payload,
+        };
+        let sent = self.publish_subject(&request.reply_to, &reply).map(drop);
+        if sent.is_ok() || rpc::is_undeliverable(&sent) {
+            // If the broker refuses this, somebody else has the request already.
+            self.ack_if_possible(request.offset, request.generation)?;
+        }
+        sent
+    }
+
+    /// Answers requests with what `handler` makes of their payloads, one after the other. Returns how many there were when
+    /// it has answered `max`, or when no request has come for so long as `idle`.
+    ///
+    /// The replies that a requester can never get, because it has named a wrong subject for them, do not count.
+    ///
+    /// # Errors
+    /// See [`Client::next_request`] and [`Client::reply`].
     pub fn serve_requests(
         &mut self,
         max: usize,
-        idle_budget: Duration,
+        idle: Duration,
         mut handler: impl FnMut(&[u8]) -> Vec<u8>,
     ) -> Result<usize, ClientError> {
-        let mut served = 0usize;
-        let mut idle_deadline = deadline_after(idle_budget);
+        let mut served = 0;
         while served < max {
-            let batch = self.fetch(REQUEST_REPLY_FETCH_BATCH)?;
-            if batch.messages.is_empty() {
-                if Instant::now() >= idle_deadline {
-                    break;
-                }
-                std::thread::sleep(REQUEST_REPLY_POLL_INTERVAL);
+            let Some(request) = self.next_request(idle)? else {
+                break;
+            };
+            let answer = handler(&request.payload);
+            let sent = self.reply(&request, &answer);
+            if rpc::is_undeliverable(&sent) {
                 continue;
             }
-            for m in &batch.messages {
-                if let Some(req) = request_reply::request_headers_from(&m.headers) {
-                    let reply_to = String::from_utf8_lossy(req.reply_to).into_owned();
-                    let corr = req.correlation_id;
-                    let reply_payload = handler(&m.payload);
-                    let reply_headers = request_reply::encode_reply_headers(&corr, b"");
-                    let reply_body = PubBody {
-                        flags: 0,
-                        timestamp_ms: now_ms(),
-                        key: b"",
-                        headers: &reply_headers,
-                        dedup: None,
-                        fire_and_forget: false,
-                        payload: &reply_payload,
-                    };
-                    self.publish_subject(&reply_to, &reply_body)?;
-                    served += 1;
-                }
-                self.ack_if_possible(m)?;
-                idle_deadline = deadline_after(idle_budget);
-                if served >= max {
-                    break;
-                }
-            }
+            sent?;
+            served += 1;
         }
         Ok(served)
     }
 
     /// Acks a delivery whose ack may be refused without harm (it is only redelivered), but still reports
     /// an error that closed the client.
-    fn ack_if_possible(&mut self, message: &Message) -> Result<(), ClientError> {
-        match self.ack(message.offset, message.generation) {
+    fn ack_if_possible(&mut self, offset: u64, generation: u64) -> Result<(), ClientError> {
+        match self.ack(offset, generation) {
             Err(e) if self.is_closed() => Err(e),
             _ => Ok(()),
         }
@@ -4580,7 +4465,14 @@ impl Client {
         self.call(request, body, |ty, _| match ty {
             FrameType::Ok => Ok(()),
             other => Err(ClientError::Unexpected(other)),
-        })
+        })?;
+        // If the broker refuses a subscription, the one before stays.
+        match request {
+            FrameType::Sub | FrameType::SubTo | FrameType::SubSubject => self.is_subscribed = true,
+            FrameType::Unsub => self.is_subscribed = false,
+            _ => {}
+        }
+        Ok(())
     }
 
     /// [`Client::call`] for a verb that is answered like a produce, with an offset.
@@ -11115,7 +11007,7 @@ toYtkjmdU2eQ2pK/3gM=
             .request("rpc.silent", b"x", Duration::from_millis(400))
             .unwrap_err();
         assert!(
-            matches!(err, ClientError::RequestTimeout { received: 0 }),
+            matches!(err, ClientError::RequestTimeout),
             "expected RequestTimeout, got {err:?}"
         );
 

@@ -336,6 +336,47 @@ _, _ = client.ProduceSubject(ctx, "orders.eu.created", &ironbus.Message{Payload:
 _, _ = client.UnbindSubject(ctx, "orders", "orders.*.created")
 ```
 
+## Request and reply (Rust)
+
+A client can ask others, and wait for the answer. Both sides only talk to the broker, so they do not
+have to know each other's address.
+
+```rust
+// Who answers. The responders with the same group share the requests.
+responder.register_responder("prices.get", "pricing")?;
+while let Some(request) = responder.next_request(Duration::from_secs(60))? {
+    let price = look_up(&request.payload);
+    responder.reply(&request, &price)?;
+}
+```
+
+```rust
+// Who asks.
+let reply = client.request("prices.get", b"tea", Duration::from_secs(5))?;
+```
+
+- If nobody has ever registered for the subject, `request` fails at once with `NoResponders`. If there
+  is no reply in time, it fails with `RequestTimeout`.
+- The request expires when its sender gives up. So a responder that was away does not work on requests
+  that nobody waits for any more.
+- If a responder fails, another one of its group gets the request, and also if it takes longer than
+  `--visibility-timeout-ms` (30 seconds by default) and does not call `progress`. So it can happen that
+  two of them work on the same request. The sender gets the first reply.
+- Every group gets all requests. `request_many` waits for several replies, for example one from each
+  group.
+- A connection that is subscribed to something cannot send requests, and a responder has one subject
+  for each connection.
+- Requests and replies are stored like other messages. The replies are in the stream `_INBOX`. A
+  responder makes a stream for its subject, unless the subject is bound to one already. Both only get
+  smaller if the broker deletes old messages, so set a limit such as `--max-age-ms`.
+- Each request that waits for its reply is a consumer group of `_INBOX`. So there can be as many of them
+  at a time as `--max-groups` says, which is 1,024 by default.
+- On a broker with a login, both sides need the scopes `publish` and `subscribe`. A responder that has
+  to make a stream for its subject also needs `admin`. An operator can do that beforehand while the broker
+  is stopped, for example with `ironbus stream bind "prices.>" prices --data-dir <dir>`.
+- Both sides must belong to the same tenant. With `--storage-mode shared-wal`, a broker has no subjects,
+  so this does not work there.
+
 ## Authentication
 
 An auth-enabled broker requires a credential in the handshake. Secrets are
@@ -446,6 +487,7 @@ superset; the async twin and the Go MVP are subsets with tracked follow-ups.
 | Streaming consume (Tier-S) | ✅ | ✅ | ⏳ |
 | Named streams | ✅ | ✅ | ✅ |
 | Subjects (bind/pub/sub) | ✅ | ⏳ | ✅ |
+| Request and reply | ✅ | ⏳ | ⏳ |
 | Transactions (2PC) | ✅ | prepare/commit/rollback | ⏳ |
 | Auth (bearer / password) | ✅ | ✅ | ✅ |
 | Not-leader redirect helper | ✅ | ⏳ | typed error (manual) |

@@ -82,7 +82,7 @@ Genuinely not shipped, marked as such everywhere they appear:
 | Roadmap item | Status | Note |
 | --- | --- | --- |
 | Replication of named streams and partitions | **TARGET** | A single broker has streams with partitions, and the client libraries can use them. A cluster replicates only the default stream. [V2-M2](#v2-roadmap-the-single-node-milestones), #693. |
-| Routing richness — priorities / delayed / request-reply | **TARGET** | Per-message TTL enforcement exists in the engine (operator surface open, #710) and reason-tagged dead-lettering ships; optional priorities (#553), scheduled / delayed messages (#555), and request-reply RPC (#764) are not built. [V2-M4](#v2-roadmap-the-single-node-milestones). |
+| Routing richness: priorities, delayed messages | **TARGET** | Per-message TTL enforcement exists in the engine (operator surface open, #710), reason-tagged dead-lettering ships, and so does request/reply (#764); optional priorities (#553) and scheduled / delayed messages (#555) are not built. [V2-M4](#v2-roadmap-the-single-node-milestones). |
 | TLS in the released binaries | **TARGET** | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build (#766). [V2-M7](#v2-roadmap-the-single-node-milestones). |
 | Links between clusters: mirrors, sources, leaf nodes, federation | **TARGET** | The links and their saved positions are built and tested, and messages are copied. But the copies go into logs that no stream of the broker knows of, so clients cannot read them. A leaf node does not forward what clients publish, and a federated stream is always the origin's default stream. `serve` warns about that. [V2-C7](#v2-roadmap-the-clustering-milestones), #1075. |
 | Tiered storage | **TARGET (post-1.0)** | The storage library can move finished segments to a directory or to S3 (feature `s3`), but `serve` has no setting for it. [V2-M10](#v2-roadmap-the-single-node-milestones), #643. This is about the log of a stream, and no object store (a non-goal). |
@@ -117,7 +117,7 @@ issues. This is a competitive map, not a claim that the gaps are closed.
 ### Still target (not built)
 
 - Replication of named streams and partitions → V2-M2 (#693).
-- Routing: delayed messages, request-reply → V2-M4 (#555 / #764).
+- Routing: delayed messages → V2-M4 (#555).
 - TLS in the released binaries, and between brokers → V2-M7 (#766).
 - Links between clusters that clients can use → V2-C7 (#1075).
 - Tiered storage → V2-M10 (#643).
