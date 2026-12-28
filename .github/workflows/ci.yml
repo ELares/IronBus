@@ -8,8 +8,11 @@ on:
 permissions:
   contents: read
 
+# A new commit in a pull request ends the run for the one before it. A run on main gets to its end, so that there is a
+# result now and then also while a lot is merged. But one that still waits gives way to a newer commit, because only
+# the newest one is released (rolling-release.yml).
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
