@@ -1298,6 +1298,7 @@ mod tests {
 
     /// Messages leave some of the disk free. A result also gets this space, or a full disk could stay full.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_result_can_take_the_last_space() {
         const KEPT_FREE: u64 = 1_000_000;
         let (fs, space) = LimitedFs::new(InMemoryFs::new(), 1 << 30);
@@ -1420,6 +1421,7 @@ mod tests {
 
     /// Nobody has to wait long because of a cleaning, but it must be faster than the log grows.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_cleaning_is_done_in_steps() {
         let disk = InMemoryFs::new();
         let config = start_with_much_to_delete(&disk, &vec![b'x'; 100_000]);

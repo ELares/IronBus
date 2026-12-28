@@ -434,6 +434,7 @@ mod tests {
 
     /// If there is no room for another binding, the others stay, and there is room again when one of them goes.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn the_file_can_be_full() {
         let fs = InMemoryFs::new();
         let mut bindings = open(&fs);
