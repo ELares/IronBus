@@ -316,9 +316,39 @@ fn a_deletion_at_the_end_can_go_before_it_is_read() {
             other => panic!("{name}: {other:?}"),
         }
         assert_eq!(kind.read(&mut e, "g"), None, "{name}");
+        let can_be_streamed = ["default", "named"].contains(&name);
+        if can_be_streamed {
+            assert_eq!(streamed(&mut e, kind.stream, 0), [0], "{name}");
+            assert_eq!(streamed(&mut e, kind.stream, 1), [0; 0], "{name}");
+        }
         kind.publish(&mut e, 3).unwrap();
         assert_eq!(kind.read(&mut e, "g"), Some(3), "{name}");
+        if can_be_streamed {
+            assert_eq!(streamed(&mut e, kind.stream, 1), [3], "{name}");
+        }
     }
+}
+
+/// The offsets that a streaming consumer gets from `start` on, in parts of one message.
+fn streamed(e: &mut TestEngine<Fs>, stream: &str, start: u64) -> Vec<u64> {
+    let member = MemberId::new(0);
+    let consumer = Subscription {
+        is_streaming: true,
+        ..Subscription::to(stream, "s")
+    };
+    e.subscribe(&consumer, member).unwrap();
+    let mut offsets = Vec::new();
+    let mut rest = Some(Window::new(Offset::new(start), 100, None).in_parts_of(1));
+    for _ in 0..10 {
+        let Some(window) = rest else {
+            return offsets;
+        };
+        let batch = e.stream_fetch_in_stream(stream, "s", member, window);
+        let batch = batch.unwrap();
+        offsets.extend(batch.records.iter().map(|record| record.offset.get()));
+        rest = batch.rest;
+    }
+    panic!("the answer has no end: {offsets:?}");
 }
 
 /// A stream can be closed in the middle of a compaction. The broker must not look for it for ever then.
