@@ -21,7 +21,7 @@
 use super::logs::LogId;
 use super::{
     is_foreign_importer_group, shared_mode_unsupported, validate_group_name, Engine, EngineError,
-    KeyOrdering, StreamPart, WorkGroup, DEFAULT_GROUP,
+    GroupRef, KeyOrdering, StreamPart, WorkGroup, DEFAULT_GROUP,
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::keyshared::{KeyRouter, MemberId, RouteDecision};
@@ -54,6 +54,8 @@ pub struct Subscription<'a> {
     pub group: &'a str,
     /// Whether the group is only there as long as it has consumers, and leaves nothing on the disk.
     pub is_ephemeral: bool,
+    /// Whether the group only gets the messages that are published from now on, if there is no such group yet.
+    pub only_new: bool,
     /// Whether the consumer wants to read many messages at once.
     pub streaming: Streaming,
     /// The group only gets messages with a subject that this pattern matches.
@@ -69,6 +71,7 @@ impl<'a> Subscription<'a> {
             partition: None,
             group,
             is_ephemeral: false,
+            only_new: false,
             streaming: Streaming::No,
             filter: None,
         }
@@ -107,7 +110,7 @@ impl WorkGroup {
 
 impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Makes `member` a consumer of a group. Returns what the group reads of the stream. A new group starts with the first
-    /// message that has not been deleted.
+    /// message that has not been deleted, or at the end of the stream if the consumer only wants new messages.
     ///
     /// All consumers of a group share its filter. A new one counts for all of them, and whoever says nothing about it takes
     /// over that of the others. As long as there is one, the group is not a streaming one, because a consumer that reads
@@ -116,10 +119,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// A consumer can subscribe to its group again, for example with another filter.
     ///
     /// From now on, retention keeps the messages that the group has not confirmed (#424). If the consumer leaves again
-    /// before anybody has read anything, everything is as it was before.
+    /// before anybody has read anything, everything is as it was before, unless the group has started with the new messages.
+    /// Then it stays, because only it knows which ones these are.
     ///
-    /// In a stream with partitions or priority levels, the group is only created when it is read, and the broker does not
-    /// know its consumers.
+    /// In a stream with partitions or priority levels, the group is only created when it is read, unless it only gets new
+    /// messages, and the broker does not know its consumers.
     ///
     /// # Errors
     /// The consumer has not joined the group then.
@@ -131,7 +135,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// - [`EngineError::EphemeralGroupConflict`] if the group is ephemeral and should not be, or the other way round.
     /// - [`EngineError::BroadcastGroupBusy`] if it is a broadcast group and has a consumer.
     /// - [`EngineError::InvalidSubject`] if the filter is no pattern.
-    /// - A storage error from opening the stream, or from reading what the disk says about the group.
+    /// - A storage error from opening the stream, from reading what the disk says about the group, or from saving that it
+    ///   starts at the end.
     pub fn subscribe(
         &mut self,
         to: &Subscription<'_>,
@@ -139,8 +144,24 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ) -> Result<StreamPart, EngineError> {
         let log = LogId::whole(to.stream)?;
         let part = self.part_to_read(&log.stream, to)?;
+        let now = self.log.now_monotonic();
         if part != StreamPart::Whole {
             validate_group_name(to.group)?;
+            if to.only_new {
+                let group = GroupRef {
+                    stream: to.stream,
+                    part,
+                    name: to.group,
+                };
+                let logs = self.logs_of_group(&group);
+                let mut is_unused = true;
+                for log in &logs {
+                    is_unused &= self.is_unused(log, to.group)?;
+                }
+                if is_unused {
+                    self.begin_at_end(&logs, to, now)?;
+                }
+            }
             return Ok(part);
         }
         self.check_filter(&log, to.filter)?;
@@ -154,11 +175,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 return Err(conflict());
             }
         }
-        let now = self.log.now_monotonic();
         if log.stream.is_default() && !self.groups.contains_key(to.group) {
             // This can make room for one more.
             self.sweep_idle_groups(now);
         }
+        let can_choose = to.only_new && self.is_unused(&log, to.group)?;
         let can_stream = self.has_log_of_its_own(&log.stream);
         let shares_keys = self.key_shared_groups.contains(to.group);
         let g = self.group_in(&log, to.group, now)?;
@@ -174,6 +195,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if to.streaming == Streaming::Only && has_others && g.filter.is_some() {
             return Err(unsupported(to, NO_STREAMING_WITH_A_FILTER));
         }
+        if can_choose {
+            self.begin_at_end(std::slice::from_ref(&log), to, now)?;
+        }
+        let g = self.group_in(&log, to.group, now)?;
         g.subscribers.insert(member);
         g.last_activity = now;
         g.ephemeral = to.is_ephemeral;
@@ -187,6 +212,81 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         self.wake(&log, to.group);
         Ok(part)
+    }
+
+    /// Whether nobody has ever used the group `name` of `log`, so that a consumer can choose where it starts.
+    fn is_unused(&self, log: &LogId, name: &str) -> Result<bool, EngineError> {
+        if self.group_at(log, name).is_some_and(WorkGroup::is_in_use) {
+            return Ok(false);
+        }
+        // The files of the group without a name are always there. If they said anything about it, it would be in use.
+        let has_files = log.stream.is_default() && name == DEFAULT_GROUP;
+        Ok(has_files || !self.is_saved(log, name)?)
+    }
+
+    /// Lets the group of `to`, which nobody has used in any of `logs` yet, start at their ends. If that fails for one of
+    /// them, the group is as before in all of them.
+    fn begin_at_end(
+        &mut self,
+        logs: &[LogId],
+        to: &Subscription<'_>,
+        now: u64,
+    ) -> Result<(), EngineError> {
+        for (n, log) in logs.iter().enumerate() {
+            let begun = self.move_to_end(log, to, now);
+            if begun.is_err() {
+                for log in &logs[..=n] {
+                    self.take_back(log, to.group);
+                }
+                return begun;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the group of `to` to the end of `log`, and creates it if it is not in memory.
+    ///
+    /// Its position is saved at once, unless it is ephemeral. Otherwise, nobody would know after a crash that there was such a
+    /// group. When its consumer came back, it would start at the end again, and miss what has been published in between.
+    fn move_to_end(
+        &mut self,
+        log: &LogId,
+        to: &Subscription<'_>,
+        now: u64,
+    ) -> Result<(), EngineError> {
+        self.group_in(log, to.group, now)?;
+        // The stream is open now, so it says where it ends.
+        let end = self.source_of(log).map(|source| source.end());
+        let is_saved = !to.is_ephemeral && !self.is_in_memory();
+        let Some(g) = self.group_at_mut(log, to.group) else {
+            return Ok(());
+        };
+        g.backlog.move_up_to(end.unwrap_or(Offset::ZERO));
+        // Retention keeps the later messages for it from now on, whether it has a consumer or not.
+        g.touched = !to.is_ephemeral;
+        if !is_saved {
+            return Ok(());
+        }
+        // Also if this is position 0, where a group is that nobody has heard of.
+        g.must_save = true;
+        self.save(log, to.group)
+    }
+
+    /// The group `name` of `log` was to start at the end, but its consumer could not join. So nobody has used it, and the
+    /// disk must not say something else.
+    fn take_back(&mut self, log: &LogId, name: &str) {
+        // If that fails, too, the group is there, and goes on where the files say.
+        let _ = self.remove_files_of(log, name);
+        let Some(g) = self.group_at_mut(log, name) else {
+            return;
+        };
+        g.backlog.forget_from(Offset::ZERO);
+        (g.touched, g.must_save) = (false, false);
+        let is_paused = g.paused.is_some();
+        self.forget_position(log, name);
+        if !is_paused && name != DEFAULT_GROUP {
+            self.forget_group(log, name);
+        }
     }
 
     /// Whether the messages of `stream` are next to each other on the disk, so that a consumer can read many at once. In a log

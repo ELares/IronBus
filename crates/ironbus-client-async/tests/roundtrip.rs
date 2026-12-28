@@ -8,7 +8,10 @@
 //! This proves the async client speaks the same wire as the broker, end to end.
 
 use ironbus_client_async::proto::PubBody;
-use ironbus_client_async::{AsyncClient, ClientError, ProgressOutcome, StreamConsumerConfig};
+use ironbus_client_async::{
+    AsyncClient, ClientError, Message, ProgressOutcome, StreamConsumerConfig, StreamStart,
+    SubscribeOptions,
+};
 use ironbus_core::clock::Clock;
 use ironbus_core::delivery::DeliveryConfig;
 use ironbus_core::lease::LeaseConfig;
@@ -865,6 +868,76 @@ async fn a_cancelled_produce_is_never_credited_to_the_next_message_against_a_rea
     assert_eq!(stored, b"second");
 
     drop(c);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+/// A new group can start with the new messages, also a streaming one. If it is there already, it goes on where it is.
+#[tokio::test]
+async fn a_new_group_can_start_with_the_new_messages() {
+    let (addr, shutdown, handle) = start_server();
+    let mut producer = AsyncClient::connect(addr).await.unwrap();
+    let config = StreamConsumerConfig {
+        start: StreamStart::OnlyNew,
+        ..StreamConsumerConfig::default()
+    };
+    let options = SubscribeOptions {
+        only_new: true,
+        ..SubscribeOptions::default()
+    };
+    let payloads = |messages: &[Message]| -> Vec<Vec<u8>> {
+        messages.iter().map(|m| m.payload.clone()).collect()
+    };
+    let message = |payload: &'static [u8]| PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload,
+    };
+    producer
+        .publish_to("orders", &message(b"old"))
+        .await
+        .unwrap();
+    for (after_subscribing, group_was_there) in [(&b"new"[..], false), (b"newer", true)] {
+        let mut consumer = AsyncClient::connect(addr).await.unwrap();
+        let mut streaming_client = AsyncClient::connect(addr).await.unwrap();
+        if group_was_there {
+            // Nobody has read this one yet, and it counts although it is older than the subscriptions.
+            let missed = message(b"missed");
+            producer.publish_to("orders", &missed).await.unwrap();
+        }
+        consumer
+            .subscribe_with("orders", "workers", &options)
+            .await
+            .unwrap();
+        let mut streaming = streaming_client
+            .streaming_consumer_with("orders", "replay", &config)
+            .await
+            .unwrap();
+        producer
+            .publish_to("orders", &message(after_subscribing))
+            .await
+            .unwrap();
+        let mut expected = vec![after_subscribing.to_vec()];
+        if group_was_there {
+            expected.insert(0, b"missed".to_vec());
+        }
+        let messages = consumer.fetch(10).await.unwrap().messages;
+        assert_eq!(payloads(&messages), expected);
+        for message in messages {
+            consumer
+                .ack(message.offset, message.generation)
+                .await
+                .unwrap();
+        }
+        let batch = streaming.next_batch().await.unwrap();
+        assert_eq!(payloads(&batch.messages), expected);
+        streaming.finish().await.unwrap();
+    }
+    drop(producer);
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();
 }

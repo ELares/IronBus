@@ -3,7 +3,10 @@
 
 use super::*;
 use ironbus_proto::err::ServerErrorCode;
-use ironbus_proto::message::{encode_connect, encode_sub_to, ConnectBody, SubToBody};
+use ironbus_proto::message::{
+    decode_info, decode_sub_subject, decode_sub_to, encode_connect, encode_sub_subject,
+    encode_sub_to, ConnectBody, SubSubjectBody, SubToBody,
+};
 
 type Broker = DirectEngine<InMemoryFs, ManualClock>;
 
@@ -41,11 +44,11 @@ fn ways() -> [Way; 6] {
 fn sub_to(stream: &str, group: &str, partition: Option<u32>, ephemeral: bool) -> Vec<u8> {
     let mut body = Vec::new();
     let to = SubToBody {
-        streaming: false,
         stream_id: stream.as_bytes(),
         group: group.as_bytes(),
         partition,
         ephemeral,
+        ..SubToBody::default()
     };
     encode_sub_to(&to, &mut body).unwrap();
     frame(FrameType::SubTo, &body)
@@ -312,5 +315,81 @@ fn a_streaming_client_can_subscribe_by_subject() {
         } else {
             assert_eq!(delivered_offsets(&answer).len(), 20, "{name}");
         }
+    }
+}
+
+/// The same request, but for the new messages only.
+fn only_new(request: &[u8]) -> Vec<u8> {
+    let (kind, body) = one_response(request);
+    let mut out = Vec::new();
+    match kind {
+        FrameType::SubTo => {
+            let to = decode_sub_to(&body).unwrap();
+            encode_sub_to(
+                &SubToBody {
+                    only_new: true,
+                    ..to
+                },
+                &mut out,
+            )
+        }
+        FrameType::SubSubject => {
+            let to = decode_sub_subject(&body).unwrap();
+            encode_sub_subject(
+                &SubSubjectBody {
+                    only_new: true,
+                    ..to
+                },
+                &mut out,
+            )
+        }
+        other => panic!("{other:?} cannot say that"),
+    }
+    .unwrap();
+    frame(kind, &out)
+}
+
+/// The broker tells every client that it knows this wish, because an older one ignores it.
+#[test]
+fn a_consumer_can_ask_for_the_new_messages_only() {
+    for (name, request, stream, _) in ways().into_iter().skip(1) {
+        let e = broker();
+        publish(&e, stream, 0..2);
+        let mut session = client(&e, 1);
+        assert!(is_ok(&mut session, &e, &only_new(&request)), "{name}");
+        publish(&e, stream, 2..4);
+        assert_eq!(get_all(&mut session, &e), [[2], [3]], "{name}");
+    }
+    let e = broker();
+    let answer = answers(&mut Session::new(), &e, &frame(FrameType::Connect, b""));
+    let (_, info) = one_response(&answer);
+    assert!(decode_info(&info).unwrap().only_new);
+}
+
+/// Also if its consumer subscribes by subject, a group can go with it (#771).
+#[test]
+fn a_group_by_subject_can_be_ephemeral() {
+    for filter_mode in [0, 1] {
+        let e = broker();
+        publish(&e, "orders", 0..1);
+        let mut body = Vec::new();
+        let to = SubSubjectBody {
+            subject: b"orders.new",
+            group: b"brief",
+            filter_mode,
+            ephemeral: true,
+            ..SubSubjectBody::default()
+        };
+        encode_sub_subject(&to, &mut body).unwrap();
+        let request = frame(FrameType::SubSubject, &body);
+        for _ in 0..2 {
+            let mut session = client(&e, 1);
+            assert!(is_ok(&mut session, &e, &request), "{filter_mode}");
+            assert_eq!(get_all(&mut session, &e), [[0]], "{filter_mode}");
+            session.leave_group(&e).unwrap();
+        }
+        let mut old = client(&e, 1);
+        old.ephemeral_enabled = false;
+        assert!(!is_ok(&mut old, &e, &request), "{filter_mode}");
     }
 }

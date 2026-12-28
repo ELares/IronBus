@@ -44,9 +44,14 @@ const (
 	InfoFlagStreams            = 0b1000_0000
 )
 
-// InfoFlag2EphemeralGroups is a bit of the second flags byte of an Info, which
-// is only there if it is set: the broker knows ephemeral groups.
-const InfoFlag2EphemeralGroups = 0b0000_0001
+// Bits of the second flags byte of an Info, which is only there if one of them
+// is set.
+const (
+	// InfoFlag2EphemeralGroups: the broker knows ephemeral groups.
+	InfoFlag2EphemeralGroups = 0b0000_0001
+	// InfoFlag2OnlyNew: the broker knows SubToFlagOnlyNew.
+	InfoFlag2OnlyNew = 0b0000_0010
+)
 
 // connectV1FieldLen is the Connect v1 known-field block length with NO appended
 // bytes: flags(u8) + requested_credit(u32) + requested_credit_bytes(u64).
@@ -310,6 +315,8 @@ type InfoBody struct {
 	DeliverBatch    bool
 	Streams         bool
 	EphemeralGroups bool
+	// OnlyNew: whether the broker knows SubToBody.OnlyNew.
+	OnlyNew bool
 }
 
 // AppendInfo encodes an Info body onto dst (used by the conformance re-encode
@@ -323,7 +330,14 @@ func AppendInfo(dst []byte, b *InfoBody) []byte {
 	if b.DefaultTier != nil {
 		fieldLen++
 	}
+	var flags2 byte
 	if b.EphemeralGroups {
+		flags2 |= InfoFlag2EphemeralGroups
+	}
+	if b.OnlyNew {
+		flags2 |= InfoFlag2OnlyNew
+	}
+	if flags2 != 0 {
 		fieldLen++
 	}
 	dst = binary.LittleEndian.AppendUint16(dst, fieldLen)
@@ -371,8 +385,8 @@ func AppendInfo(dst []byte, b *InfoBody) []byte {
 	if b.DefaultTier != nil {
 		dst = append(dst, *b.DefaultTier)
 	}
-	if b.EphemeralGroups {
-		dst = append(dst, InfoFlag2EphemeralGroups)
+	if flags2 != 0 {
+		dst = append(dst, flags2)
 	}
 	return dst
 }
@@ -422,6 +436,7 @@ func DecodeInfo(body []byte) (*InfoBody, error) {
 	}
 	flags2, _ := fr.u8()
 	out.EphemeralGroups = flags2&InfoFlag2EphemeralGroups != 0
+	out.OnlyNew = flags2&InfoFlag2OnlyNew != 0
 	if flags&InfoFlagHasCredit != 0 {
 		out.Credit = &CreditAdvert32{Negotiated: creditNegotiated, Cap: creditCap}
 	}

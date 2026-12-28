@@ -8,9 +8,10 @@ import (
 // ErrClosed reports an operation on a closed (or terminally broken) client.
 var ErrClosed = errors.New("ironbus: client is closed")
 
-// ErrNoEphemeralGroups reports that the broker is too old for
-// Client.SubscribeEphemeral.
-var ErrNoEphemeralGroups = errors.New("ironbus: this broker does not know ephemeral groups")
+// ErrOldBroker reports that the broker does not know something that this client
+// was asked for, for example SubscribeOptions.OnlyNew. It would ignore the wish,
+// so the client has not sent the request.
+var ErrOldBroker = errors.New("ironbus: this broker is too old")
 
 // ErrUnverified reports a Config whose TLS settings would accept any
 // certificate, and so also that of somebody between the client and the broker.

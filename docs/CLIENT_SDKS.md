@@ -187,6 +187,30 @@ client.subscribe_ephemeral("orders", "dashboard-1")?; // Rust; "" is the default
 err := client.SubscribeEphemeral(ctx, "orders", "dashboard-1") // Go
 ```
 
+#### Only the new messages
+
+A new group starts with the first message that the stream still has. If the old messages are of no
+use, a consumer can ask for the new ones only:
+
+```rust
+// Rust
+let options = SubscribeOptions { only_new: true, ..SubscribeOptions::default() };
+client.subscribe_with("orders", "alerts", &options)?;
+```
+
+```go
+// Go
+err := client.SubscribeWith(ctx, "orders", "alerts", ironbus.SubscribeOptions{OnlyNew: true})
+```
+
+This only makes a difference for a new group. One that is there goes on where it is, so a consumer
+can ask for this each time it starts, and still gets what was published while it was away. An
+ephemeral group is new each time. A streaming consumer has `StreamStart::OnlyNew` for this. A broker
+of version 0.1.0 cannot do it, and the clients return an error instead of asking it.
+
+In the synchronous Rust client, `subscribe_subject_with` takes these options for a subscription by
+subject: `SubjectOptions` with `ephemeral`, `only_new`, and `filtered`.
+
 ### Streaming (Tier-S, ordered replay — Rust)
 
 A single ordered reader that pulls the log in **windows** by offset and commits
@@ -208,9 +232,10 @@ hand is not committed yet and a crash does not skip it. If processing a batch fa
 the consumer instead of calling `finish`.
 
 A consumer goes on where its group has got to with its commits, and a new group starts with
-the first message. `StreamConsumerConfig::start` can also be an offset or a time. If the
-broker has deleted the next messages, or they are damaged, the batch says which ones and
-goes on after them (`gaps` or `truncations`). A refused commit is returned as an error once;
+the first message, or [with the new ones](#only-the-new-messages).
+`StreamConsumerConfig::start` can also be an offset or a time. If the broker has deleted the
+next messages, or they are damaged, the batch says which ones and goes on after them
+(`gaps` or `truncations`). A refused commit is returned as an error once;
 the next call goes on with the next batch. If the client cannot decompress a message,
 `next_batch` returns those in front of it, and then `ClientError::Decompress`, until
 `stream.seek(offset + 1)` goes on after it.
@@ -409,6 +434,7 @@ superset; the async twin and the Go MVP are subsets with tracked follow-ups.
 | Work-group consume (ack/nack/term) | ✅ | ✅ | ✅ |
 | Cumulative ack (broadcast) | ✅ | ✅ | ✅ |
 | Ephemeral groups | ✅ | ✅ | ✅ |
+| New groups that skip old messages | ✅ | ✅ | ✅ |
 | Batched ack (`ack_many`) | ✅ | ✅ | ⏳ |
 | Streaming consume (Tier-S) | ✅ | ✅ | ⏳ |
 | Named streams | ✅ | ✅ | ✅ |

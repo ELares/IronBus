@@ -42,7 +42,8 @@ for _, m := range res.Messages {
   `ProduceSubjectDedup` do the same for messages with a number, which the
   broker stores only once. Reading from a named stream needs a broker that is
   newer than 0.1.0, which answers a `Fetch` from the default stream.
-- Ephemeral groups (`SubscribeEphemeral`), which go with their last consumer.
+- Ephemeral groups (`SubscribeEphemeral`), which go with their last consumer,
+  and new groups that skip the old messages (`SubscribeWith` with `OnlyNew`).
 - Cluster `NotLeader` (tag 42) decoded into the typed
   `NotLeaderError{LeaderHint}`.
 

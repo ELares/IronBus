@@ -2090,6 +2090,7 @@ impl Session {
             // (#771), the flags2 twin of the streaming/streams confirmations: AND-negotiated, so
             // it is `true` only when the client advertised it (the server always supports it).
             ephemeral_groups: self.ephemeral_enabled,
+            only_new: true,
             credit: Some(CreditAdvert {
                 negotiated: negotiated_credit,
                 cap: cap_credit,
@@ -4134,7 +4135,7 @@ impl Session {
         E: EngineAccess<F, C>,
     {
         let (stream, group) = (GroupName::from(to.stream), GroupName::from(to.group));
-        let (partition, is_ephemeral) = (to.partition, to.is_ephemeral);
+        let (partition, is_ephemeral, only_new) = (to.partition, to.is_ephemeral, to.only_new);
         let filter = to.filter.map(str::to_string);
         let member = self.member_id.0;
         let streaming = match to.streaming {
@@ -4152,6 +4153,7 @@ impl Session {
                 partition,
                 group: &its_group,
                 is_ephemeral,
+                only_new,
                 streaming,
                 filter: filter.as_deref(),
             };
@@ -4814,6 +4816,7 @@ impl Session {
         let to = Subscription {
             partition: decoded.partition,
             is_ephemeral: decoded.ephemeral,
+            only_new: decoded.only_new,
             streaming,
             ..Subscription::to(&stream, &group)
         };
@@ -5090,7 +5093,7 @@ impl Session {
             reply_err(out, "group name must be valid UTF-8");
             return Ok(());
         };
-        if !self.can_ask_for_group(group.as_bytes(), false, out) {
+        if !self.can_ask_for_group(group.as_bytes(), decoded.ephemeral, out) {
             return Ok(());
         }
         // PER-SUBJECT FILTERED consume (#594, filter_mode == 1): fail-closed on the capability, bind the
@@ -5138,6 +5141,8 @@ impl Session {
             let group = self.group_on(&stream, is_import, group);
             let to = Subscription {
                 filter: Some(&pattern),
+                is_ephemeral: decoded.ephemeral,
+                only_new: decoded.only_new,
                 ..Subscription::to(&stream, &group)
             };
             return self.subscribe_to(engine, &to, out);
@@ -5184,6 +5189,8 @@ impl Session {
         let to = Subscription {
             // The other tenant shares the messages with this subject, not the stream that they are in.
             filter: is_import.then_some(subject.as_str()),
+            is_ephemeral: decoded.ephemeral,
+            only_new: decoded.only_new,
             ..Subscription::to(stream.name(), &group)
         };
         self.subscribe_to(engine, &to, out)
@@ -15926,11 +15933,10 @@ pub(crate) mod tests {
         let mut sub = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
-                streaming: false,
-                ephemeral: false,
                 stream_id: b"orders",
                 group: b"w",
                 partition: Some(1),
+                ..ironbus_proto::message::SubToBody::default()
             },
             &mut sub,
         )
@@ -16028,11 +16034,10 @@ pub(crate) mod tests {
         let mut lane_sub = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
-                streaming: false,
-                ephemeral: false,
                 stream_id: b"jobs",
                 group: b"w",
                 partition: Some(0),
+                ..ironbus_proto::message::SubToBody::default()
             },
             &mut lane_sub,
         )
@@ -16079,11 +16084,10 @@ pub(crate) mod tests {
         let mut sub = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
-                streaming: false,
-                ephemeral: false,
                 stream_id: b"jobs",
                 group: b"w",
                 partition: None,
+                ..ironbus_proto::message::SubToBody::default()
             },
             &mut sub,
         )
@@ -16193,7 +16197,7 @@ pub(crate) mod tests {
             &ironbus_proto::message::SubSubjectBody {
                 subject: b"order.us.created",
                 group: b"workers",
-                filter_mode: 0,
+                ..ironbus_proto::message::SubSubjectBody::default()
             },
             &mut subsub,
         )
@@ -16576,6 +16580,7 @@ pub(crate) mod tests {
                 subject: b"msg.orders.*",
                 group: b"w",
                 filter_mode: 1,
+                ..ironbus_proto::message::SubSubjectBody::default()
             },
             &mut subsub,
         )
@@ -16649,6 +16654,7 @@ pub(crate) mod tests {
                 subject: b"msg.orders.*",
                 group: b"w",
                 filter_mode: 1,
+                ..ironbus_proto::message::SubSubjectBody::default()
             },
             &mut subsub,
         )
@@ -16804,6 +16810,7 @@ pub(crate) mod tests {
                 subject: b"orders.*",
                 group: b"w",
                 filter_mode: 1,
+                ..ironbus_proto::message::SubSubjectBody::default()
             },
             &mut subsub,
         )
@@ -16892,6 +16899,7 @@ pub(crate) mod tests {
                 subject: b"orders.*",
                 group: b"w",
                 filter_mode: 1,
+                ..ironbus_proto::message::SubSubjectBody::default()
             },
             &mut subsub,
         )
@@ -17839,11 +17847,10 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
-                streaming: false,
-                ephemeral: false,
                 stream_id: stream,
                 group,
                 partition: None,
+                ..ironbus_proto::message::SubToBody::default()
             },
             &mut body,
         )
@@ -17881,11 +17888,11 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
-                streaming: false,
                 stream_id: stream.as_bytes(),
                 group: group.as_bytes(),
                 partition: None,
                 ephemeral: true,
+                ..ironbus_proto::message::SubToBody::default()
             },
             &mut body,
         )
@@ -18001,11 +18008,11 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
-                streaming: false,
                 stream_id: b"orders",
                 group: b"g",
                 partition: Some(0),
                 ephemeral: true,
+                ..ironbus_proto::message::SubToBody::default()
             },
             &mut body,
         )
@@ -18190,11 +18197,10 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
-                streaming: false,
                 stream_id: b"orders",
                 group: b"g",
                 partition: None,
-                ephemeral: false,
+                ..ironbus_proto::message::SubToBody::default()
             },
             &mut body,
         )
@@ -18582,6 +18588,7 @@ pub(crate) mod tests {
                     subject,
                     group,
                     filter_mode: mode,
+                    ..ironbus_proto::message::SubSubjectBody::default()
                 },
                 &mut s,
             )
@@ -19784,6 +19791,7 @@ pub(crate) mod tests {
                 subject,
                 group,
                 filter_mode: mode,
+                ..ironbus_proto::message::SubSubjectBody::default()
             },
             &mut s,
         )
@@ -20866,11 +20874,10 @@ pub(crate) mod tests {
         fn the_default_stream_needs_no_subscription() {
             let tier = wire::ConsumeTier::Work;
             let partition = wire::SubToBody {
-                streaming: false,
                 stream_id: b"parts",
                 group: b"g",
                 partition: Some(1),
-                ephemeral: false,
+                ..wire::SubToBody::default()
             };
             let partition = body(|out| wire::encode_sub_to(&partition, out).unwrap());
             for (token, prefix) in [(ACME, "acme"), (OPERATOR, "")] {

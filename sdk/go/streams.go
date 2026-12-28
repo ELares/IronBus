@@ -2,6 +2,7 @@ package ironbus
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/ELares/IronBus/sdk/go/internal/wire"
 )
@@ -139,27 +140,64 @@ func (c *Client) ProduceToDedup(ctx context.Context, stream string, m *Message, 
 // subsequent Fetch/Ack are bound to that stream (the same group name in two
 // streams is two unrelated cursors). The stream must already exist.
 func (c *Client) SubscribeTo(ctx context.Context, stream, group string) error {
-	return c.subscribeTo(ctx, &wire.SubToBody{StreamID: []byte(stream), Group: []byte(group)})
+	return c.SubscribeWith(ctx, stream, group, SubscribeOptions{})
+}
+
+// SubscribeOptions says how a consumer joins a group with SubscribeWith.
+type SubscribeOptions struct {
+	// Partition is the partition to read, in a stream that has partitions
+	// (SubscribeToPartition).
+	Partition *uint32
+	// Ephemeral asks for a group that goes with its last consumer
+	// (SubscribeEphemeral).
+	Ephemeral bool
+	// OnlyNew asks for the messages that are published from now on, if there is
+	// no such group yet. Without it, a new group starts with the first message
+	// that the stream still has.
+	//
+	// A group that is there goes on where it is, so a consumer can ask for this
+	// each time it starts: it misses nothing that comes while it is away, unless
+	// the group is ephemeral.
+	OnlyNew bool
+}
+
+// SubscribeWith reads a stream from now on as a member of group, as options say.
+// The empty stream name is the default stream. If the broker is too old for one
+// of the options, this returns ErrOldBroker.
+func (c *Client) SubscribeWith(ctx context.Context, stream, group string, options SubscribeOptions) error {
+	if options.Ephemeral && !c.info.EphemeralGroups {
+		return fmt.Errorf("%w for ephemeral groups", ErrOldBroker)
+	}
+	if options.OnlyNew && !c.info.OnlyNew {
+		return fmt.Errorf("%w for a new group that starts with the new messages", ErrOldBroker)
+	}
+	body, err := wire.AppendSubTo(nil, &wire.SubToBody{
+		StreamID:  []byte(stream),
+		Group:     []byte(group),
+		Partition: options.Partition,
+		Ephemeral: options.Ephemeral,
+		OnlyNew:   options.OnlyNew,
+	})
+	if err != nil {
+		return err
+	}
+	if err := c.send(ctx, wire.TagSubTo, body); err != nil {
+		return err
+	}
+	return c.expectTag(ctx, wire.TagOk)
 }
 
 // SubscribeEphemeral joins a group that goes with its last consumer: the broker
 // saves nothing about it, so it is right for a consumer that makes a new group
 // each time it starts. It begins with the first message that the stream still
-// has. The empty stream name is the default stream.
+// has; SubscribeWith can ask for the new ones only. The empty stream name is the
+// default stream.
 //
 // The group needs a name. Consumers that join with the same one share the
 // messages. The broker refuses the name of a group that is there to stay, with
 // ErrCodeEphemeralGroupConflict.
 func (c *Client) SubscribeEphemeral(ctx context.Context, stream, group string) error {
-	// A broker that does not know ephemeral groups would keep this one.
-	if !c.info.EphemeralGroups {
-		return ErrNoEphemeralGroups
-	}
-	return c.subscribeTo(ctx, &wire.SubToBody{
-		StreamID:  []byte(stream),
-		Group:     []byte(group),
-		Ephemeral: true,
-	})
+	return c.SubscribeWith(ctx, stream, group, SubscribeOptions{Ephemeral: true})
 }
 
 // SubscribeToPartition reads one partition of a stream from now on, as a member
@@ -171,22 +209,7 @@ func (c *Client) SubscribeEphemeral(ctx context.Context, stream, group string) e
 // does not share them out: the consumers have to agree on who reads which. If
 // two of a group read the same one, each message goes to one of the two.
 func (c *Client) SubscribeToPartition(ctx context.Context, stream string, partition uint32, group string) error {
-	return c.subscribeTo(ctx, &wire.SubToBody{
-		StreamID:  []byte(stream),
-		Group:     []byte(group),
-		Partition: &partition,
-	})
-}
-
-func (c *Client) subscribeTo(ctx context.Context, to *wire.SubToBody) error {
-	body, err := wire.AppendSubTo(nil, to)
-	if err != nil {
-		return err
-	}
-	if err := c.send(ctx, wire.TagSubTo, body); err != nil {
-		return err
-	}
-	return c.expectTag(ctx, wire.TagOk)
+	return c.SubscribeWith(ctx, stream, group, SubscribeOptions{Partition: &partition})
 }
 
 // streamPrefix encodes the version + field_len + stream-id prefix a PubTo body

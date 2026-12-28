@@ -57,6 +57,19 @@ fn only_streaming<'a>(to: &Subscription<'a>) -> Subscription<'a> {
     }
 }
 
+/// What a consumer of `group` asks for that only wants new messages.
+fn only_new<'a, F: Filesystem + Clone>(kind: &Kind<F>, group: &'a str) -> Subscription<'a> {
+    let partition = match kind.group(group).part {
+        StreamPart::Partition(partition) => Some(partition),
+        _ => None,
+    };
+    Subscription {
+        partition,
+        only_new: true,
+        ..Subscription::to(kind.stream, group)
+    }
+}
+
 /// How many consumers the group has, or `None` if there is no such group.
 fn consumers(e: &TestEngine<Fs>, to: &Subscription<'_>) -> Option<usize> {
     let log = LogId::whole(to.stream).unwrap();
@@ -530,5 +543,215 @@ fn a_consumer_that_only_wants_to_stream_does_not_join_a_group_with_a_filter() {
         assert!(e.is_streaming_in_stream(to.stream, GROUP), "{name}");
         e.subscribe(&only_streaming(&to), CONSUMER).unwrap();
         assert_eq!(consumers(&e, &to), Some(2), "{name}");
+    }
+}
+
+/// Such a group is there from then on. If the broker crashes before anybody has read anything, it still knows where the group
+/// has started.
+#[test]
+fn a_new_group_can_start_with_the_new_messages() {
+    for (kind, group) in kinds_and_groups::<Fs>() {
+        let config = EngineConfig {
+            storage_mode: kind.storage_mode,
+            ..config(10, 5)
+        };
+        let clock = Arc::new(ManualClock::new());
+        // An empty stream has no old messages, but it also has an end.
+        for end in 0..3 {
+            let fs = Fs::new();
+            let open = || Engine::open(fs.clone(), Arc::clone(&clock), config.clone()).unwrap();
+            let mut e = open();
+            (kind.declare)(&mut e).unwrap();
+            for number in 0..end {
+                kind.publish(&mut e, number).unwrap();
+            }
+            e.subscribe(&only_new(&kind, group), CONSUMER).unwrap();
+            kind.publish(&mut e, end).unwrap();
+            drop(e);
+            fs.simulate_power_loss();
+
+            let mut e = open();
+            kind.publish(&mut e, end + 1).unwrap();
+            e.subscribe(&only_new(&kind, group), CONSUMER).unwrap();
+            kind.reads(&mut e, group, end..end + 2);
+            kind.reads(&mut e, "another", 0..end + 2);
+        }
+    }
+}
+
+/// It goes on where it is, also if only the disk knows it, or if its other consumer has not read anything yet.
+#[test]
+fn a_group_that_is_there_does_not_skip_messages() {
+    for (kind, mut e) in brokers() {
+        assert_eq!(kind.read(&mut e, GROUP), Some(0), "{}", kind.name);
+        e.save_group(&kind.group(GROUP)).unwrap();
+        e.sweep_idle_groups(LATER);
+        if kind.name == "named" {
+            e.evict_named_stream(&kind.log_id().stream).unwrap();
+        }
+        let is_in_memory = e.group_at(&kind.log_id(), GROUP).is_some();
+        let stays = !matches!(kind.name, "default" | "named");
+        assert_eq!(is_in_memory, stays, "{}", kind.name);
+        kind.publish(&mut e, 1).unwrap();
+        e.subscribe(&only_new(&kind, GROUP), CONSUMER).unwrap();
+        kind.reads(&mut e, GROUP, 1..2);
+    }
+    for (name, to, mut e) in brokers_with_one_log() {
+        e.subscribe(&to, CONSUMER).unwrap();
+        let new = Subscription {
+            only_new: true,
+            ..to
+        };
+        e.subscribe(&new, OTHER).unwrap();
+        let poll = e.poll_in_stream_member(to.stream, GROUP, OTHER, 0);
+        assert_eq!(message(poll.unwrap()).offset, Offset::ZERO, "{name}");
+    }
+}
+
+/// It is one group in all priority levels. The disk only knows it in those where it has confirmed a message.
+#[test]
+fn a_group_is_there_in_all_priority_levels() {
+    let kind = kinds().into_iter().find(|kind| kind.name == "priority");
+    let (kind, fs) = (kind.unwrap(), Fs::new());
+    let start = || Engine::open(fs.clone(), Arc::new(ManualClock::new()), config(10, 5)).unwrap();
+    let mut e = start();
+    (kind.declare)(&mut e).unwrap();
+    kind.publish(&mut e, 0).unwrap();
+    let urgent = Append {
+        timestamp_ms: 0,
+        flags: RecordFlags::EMPTY,
+        key: b"key",
+        headers: b"",
+        payload: &1_u32.to_le_bytes(),
+    };
+    e.produce_in_stream_prioritized(kind.stream, &urgent, 1)
+        .unwrap();
+    assert_eq!(kind.read(&mut e, GROUP), Some(1));
+    e.save_group(&kind.group(GROUP)).unwrap();
+    drop(e);
+
+    let mut e = start();
+    e.subscribe(&only_new(&kind, GROUP), CONSUMER).unwrap();
+    kind.reads(&mut e, GROUP, 0..1);
+}
+
+/// Nothing is left of it when its consumer has gone. So the next one starts with the messages that are new then.
+#[test]
+fn an_ephemeral_group_can_start_with_the_new_messages() {
+    for (kind, mut e) in brokers().into_iter().take(3) {
+        let to = Subscription {
+            is_ephemeral: true,
+            ..only_new(&kind, GROUP)
+        };
+        for number in [1, 3, 5] {
+            e.subscribe(&to, CONSUMER).unwrap();
+            assert_eq!(kind.read(&mut e, GROUP), None, "{}", kind.name);
+            kind.publish(&mut e, number).unwrap();
+            kind.reads(&mut e, GROUP, number..number + 1);
+            assert!(!e.is_saved(&kind.log_id(), GROUP).unwrap(), "{}", kind.name);
+            e.unsubscribe(kind.stream, GROUP, CONSUMER);
+            kind.publish(&mut e, number + 1).unwrap();
+        }
+    }
+}
+
+/// Retention keeps nothing for it that is older. If nobody has read it when its consumer leaves, it still stays, because only
+/// it knows which messages are new.
+#[test]
+fn a_group_that_starts_with_the_new_messages_only_keeps_those() {
+    for (kind, mut e) in brokers().into_iter().take(3) {
+        let to = only_new(&kind, GROUP);
+        e.subscribe(&to, CONSUMER).unwrap();
+        e.unsubscribe(kind.stream, GROUP, CONSUMER);
+        kind.publish(&mut e, 1).unwrap();
+        assert_eq!(e.first_needed(&kind.log_id(), 2), 1, "{}", kind.name);
+        kind.reads(&mut e, GROUP, 1..2);
+    }
+}
+
+/// Then the consumer hears of it, and nobody has used the group. The next time, it starts with the messages that are new then.
+#[test]
+fn a_group_is_as_before_if_its_start_cannot_be_saved() {
+    for (kind, group) in kinds_and_groups::<FaultFs<InMemoryFs>>() {
+        for is_paused in [false, true] {
+            if is_paused && group.is_empty() {
+                continue;
+            }
+            let mut refusals = 0;
+            // Each change of the disk fails once, until there are no more.
+            for broken in 1..20 {
+                let (mut e, control, _) = open_faulty(EngineConfig {
+                    storage_mode: kind.storage_mode,
+                    ..config(10, 5)
+                });
+                (kind.declare)(&mut e).unwrap();
+                kind.publish(&mut e, 0).unwrap();
+                if is_paused {
+                    e.pause_group_in_stream(kind.stream, group, 1).unwrap();
+                }
+                control.fail_change_on(broken);
+                let answer = e.subscribe(&only_new(&kind, group), CONSUMER);
+                if control.is_failure_pending() {
+                    answer.unwrap();
+                    break;
+                }
+                let name = format!("{}, change {broken}", kind.name);
+                if answer.is_err() {
+                    refusals += 1;
+                    let g = e.group_at(&kind.log_id(), group);
+                    assert_eq!(g.is_some(), is_paused || group.is_empty(), "{name}");
+                    assert!(!g.is_some_and(|g| g.touched), "{name}");
+                    assert_eq!(g.is_some_and(|g| g.paused.is_some()), is_paused, "{name}");
+                    let position = g.map_or(Offset::ZERO, |g| g.backlog.committed());
+                    assert_eq!(position, Offset::ZERO, "{name}");
+                    // It does not keep any messages.
+                    for log in e.logs_of_group(&kind.group(group)) {
+                        assert_eq!(e.first_needed(&log, 9), 9, "{name}");
+                    }
+                    kind.publish(&mut e, 1).unwrap();
+                    e.subscribe(&only_new(&kind, group), CONSUMER).unwrap();
+                }
+                kind.publish(&mut e, 2).unwrap();
+                if is_paused {
+                    e.pause_group_in_stream(kind.stream, group, 0).unwrap();
+                }
+                kind.reads(&mut e, group, 2..3);
+            }
+            assert!(refusals >= 2, "{}: {refusals}", kind.name);
+        }
+    }
+}
+
+/// Somebody can pause a group before its first consumer comes. That is not using it.
+#[test]
+fn a_paused_group_can_start_with_the_new_messages() {
+    for (kind, mut e) in brokers() {
+        let pause = |e: &mut TestEngine<Fs>, millis| {
+            e.pause_group_in_stream(kind.stream, GROUP, millis).unwrap();
+        };
+        pause(&mut e, 1);
+        if matches!(kind.name, "default" | "named" | "shared") {
+            // It is there to stay, so this is refused, and changes nothing.
+            let to = Subscription {
+                is_ephemeral: true,
+                ..only_new(&kind, GROUP)
+            };
+            let refused = e.subscribe(&to, CONSUMER);
+            assert!(matches!(
+                refused,
+                Err(EngineError::EphemeralGroupConflict { .. })
+            ));
+            let position = e
+                .group_at(&kind.log_id(), GROUP)
+                .unwrap()
+                .backlog
+                .committed();
+            assert_eq!(position, Offset::ZERO, "{}", kind.name);
+        }
+        e.subscribe(&only_new(&kind, GROUP), CONSUMER).unwrap();
+        kind.publish(&mut e, 1).unwrap();
+        assert_eq!(kind.read(&mut e, GROUP), None, "{}", kind.name);
+        pause(&mut e, 0);
+        kind.reads(&mut e, GROUP, 1..2);
     }
 }
