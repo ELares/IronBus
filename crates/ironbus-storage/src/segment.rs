@@ -5396,6 +5396,17 @@ mod tests {
         base_offset: u64,
         covered_end_seq: u64,
     ) -> (Arc<InMemoryFile>, Vec<u64>, u64) {
+        build_compacted_with(6, seqs, base_seq, base_offset, covered_end_seq)
+    }
+
+    /// The same with this many bytes in each payload.
+    fn build_compacted_with(
+        payload_len: usize,
+        seqs: &[u64],
+        base_seq: u64,
+        base_offset: u64,
+        covered_end_seq: u64,
+    ) -> (Arc<InMemoryFile>, Vec<u64>, u64) {
         let h = SegmentHeader {
             segment_id: 7,
             base_seq: Seq::new(base_seq),
@@ -5411,8 +5422,8 @@ mod tests {
             // advances synchronously even though the frame group-commits at seal).
             positions.push(w.write_pos());
             let off = Offset::new(base_offset + (s - base_seq));
-            w.append_at(off, &rec(s, &[u8::try_from(i).unwrap(); 6]), b"")
-                .unwrap();
+            let payload = vec![u8::try_from(i).unwrap(); payload_len];
+            w.append_at(off, &rec(s, &payload), b"").unwrap();
         }
         let footer_start = w.write_pos();
         let footer = SegmentFooter {
@@ -5534,6 +5545,69 @@ mod tests {
         let (footer, meta) = (scan.footer.unwrap(), scan.compaction_meta().unwrap());
         write_compacted_end(&file, &footer, meta, scan.valid_end).unwrap();
         assert!(file.snapshot() == intact);
+    }
+
+    /// A file is not taken for a segment that it is not, even if its header cannot be read.
+    #[test]
+    fn a_lost_header_is_not_restored_for_another_segment() {
+        let (file, _, _) = build_compacted(&[100, 102, 105], 100, 1000, 106);
+        file.write_all_at(&[0xff; SEGMENT_HEADER_LEN], 0).unwrap();
+        let open = |id| {
+            let reader = SegmentReader::open_compacted_without_header(Arc::clone(&file), id);
+            reader.unwrap().map(|reader| *reader.header())
+        };
+        let header = open(7).unwrap();
+        assert_eq!(
+            (header.base_offset, header.base_seq),
+            (Offset::new(1000), Seq::new(100))
+        );
+        assert_eq!(open(8), None);
+    }
+
+    /// Neither does the block of another one. It has no id, but it does not fit.
+    #[test]
+    fn the_block_of_another_segment_is_replaced() {
+        for (first, end) in [(0, 999), (1003, 1006), (1006, 2000)] {
+            let (file, _, footer_start) = build_compacted(&[100, 102, 105], 100, 1000, 106);
+            let intact = file.snapshot();
+            let other = CompactionMeta {
+                covered_base_offset: first,
+                covered_end_offset: end,
+                covered_base_seq: first,
+                covered_end_seq: end,
+                highest_covered_source_id: 7,
+            };
+            let block = footer_start + SEGMENT_FOOTER_LEN as u64;
+            file.write_all_at(&other.encode(), block).unwrap();
+            let (mut scan, damaged) = damage_in(&file);
+            assert!(damaged.is_empty() && scan.stale_footer && !scan.has_new_damage());
+            assert_eq!(scan.offsets(), 1000..1006);
+            scan.settle_coverage(Some(1000), Some(1006));
+            let (footer, meta) = (scan.footer.unwrap(), *scan.compaction_meta().unwrap());
+            write_compacted_end(&file, &footer, &meta, scan.valid_end).unwrap();
+            // Nobody needs the highest id of the segments that it has replaced.
+            let block = block..block + 32;
+            let is_restored = |byte: usize| file.snapshot()[byte] == intact[byte];
+            let block = usize::try_from(block.start).unwrap()..usize::try_from(block.end).unwrap();
+            assert!(block.clone().all(is_restored) && (0..block.start).all(is_restored));
+        }
+    }
+
+    /// In the space of a long record that cannot be read, there could have been several short ones. The footer knows how many.
+    #[test]
+    fn a_long_damaged_record_counts_once() {
+        let (file, at, end) = build_compacted_with(100, &[100, 104, 110], 100, 1000, 111);
+        file.write_all_at(&[0xff; 8], at[1]).unwrap();
+        let scan = || {
+            let reader = SegmentReader::open(Arc::clone(&file)).unwrap();
+            let scan = reader.scan_compacted().unwrap();
+            assert_eq!(scan.damaged.len(), 1);
+            assert_eq!((scan.damaged[0].from, scan.damaged[0].to), (1001, 1010));
+            (scan.damaged[0].records, scan.record_count)
+        };
+        assert_eq!(scan(), (1, 3));
+        file.write_all_at(&[0; SEGMENT_FOOTER_LEN], end).unwrap();
+        assert_eq!(scan(), (3, 5));
     }
 
     // --- At-rest AEAD encryption, end-to-end at the segment level (#780) ---

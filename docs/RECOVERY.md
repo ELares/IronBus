@@ -726,9 +726,11 @@ header or end alone costs nothing:
 - If both are damaged, the log is not opened, with either setting.
 
 Two limits: a compacted segment that is blank as a whole looks like a new segment that was never
-used. If the log is not complete without it, the log is not opened. If several files are damaged
-at once, so that the segments no longer follow each other, it is not opened either
-(`SegmentChainBroken`). In both cases, nothing is changed.
+used. If the log is not complete without it, the log is not opened. But if it was the first one,
+nothing else says that there was something before the second one. Then the log begins there, and
+an entry for 0 bytes in the loss report is the only trace. If several files are damaged at once,
+so that the segments no longer follow each other, the log is not opened (`SegmentChainBroken`),
+and nothing is changed.
 
 All of this is a function of the bytes on the disk (I4), and the end of the log never moves back.
 It is tested in `crates/ironbus-storage/tests/compaction_crash.rs` and `housekeeping.rs` (crashes

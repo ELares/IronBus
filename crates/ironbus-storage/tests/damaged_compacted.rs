@@ -501,6 +501,24 @@ fn an_empty_file_is_kept_if_something_is_missing() {
     }
 }
 
+/// A crash can leave an empty file behind, which the next start deletes. But if that is refused, nothing changes.
+#[test]
+fn a_refused_start_keeps_an_empty_file() {
+    Compacted::for_each(|log, id| {
+        let fs = copy(&log.fs);
+        let (offset, bytes) = log.frames(id).swap_remove(0);
+        flip(&fs, id, bytes.start + 45, 0);
+        fs.create_new(&segment_file_name(20)).unwrap();
+        let before = files(&fs);
+        assert!(open(&fs, DamagedSegments::Refuse).is_err_and(|error| error.is_damage()));
+        assert!(is_as_before(&fs, &before));
+        let opened = open(&fs, DamagedSegments::Accept).unwrap();
+        let (found, lost) = read(&opened, 1_000);
+        assert_eq!(found, log.only(|message| message != offset));
+        assert_eq!(lost.len(), 1);
+    });
+}
+
 /// The broker was killed when it had finished a segment and had not started the next one yet. Then the compacted segment has
 /// the highest number, but the log goes on after the last ordinary one.
 #[test]

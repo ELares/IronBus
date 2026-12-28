@@ -1161,6 +1161,7 @@ mod tests {
                         }
                     }
                     Err(StorageError::Damaged(range)) => {
+                        assert_eq!(range.records, range.to - range.from);
                         assert_eq!(range.from, next);
                         assert!(range.to > next);
                         lost.push((id.name(), range.from, range.to));

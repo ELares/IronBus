@@ -3,11 +3,13 @@
 //! cost no message, the log must go on taking new ones, and what could not be done must be made up for.
 
 use ironbus_core::clock::ManualClock;
+use ironbus_core::format::SEGMENT_HEADER_LEN;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::cold::{ColdStorageConfig, FsColdStore};
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
+use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{
     Append, Housekeeping, Log, LogConfig, RetentionBounds, HOUSEKEEPING_PAUSE_NANOS,
 };
@@ -91,6 +93,48 @@ fn segments_that_are_not_worth_compacting_are_only_read_again_for_a_reason() {
     clock.advance_millis(CompactionConfig::enabled().tombstone_ttl_ms + 1);
     assert!(is_read(&mut log), "the messages have expired");
     assert!(log.durable_record_count() < 5);
+}
+
+/// A message without content deletes its key. As long as an older message of the key is there, the deletion has to stay, too,
+/// or whoever reads the log would take the older one for the current one.
+#[test]
+fn a_deleted_key_does_not_come_back() {
+    let (mut log, clock) = open(FaultFs::new(InMemoryFs::new()).0);
+    let config = CompactionConfig {
+        min_dirty_ratio_permille: 100,
+        ..CompactionConfig::enabled()
+    };
+    let last_of = |log: &TestLog, key: &[u8]| {
+        let records = records(log).into_iter();
+        let last = records.filter(|record| record.key == key).last();
+        last.map(|record| record.payload.to_vec())
+    };
+    append(&mut log, b"alpha", b"secret");
+    append(&mut log, b"beta", b"");
+    for version in 0..8 {
+        append(&mut log, b"other", &[version; 12]);
+    }
+    let first = log.maybe_compact(&config).unwrap();
+    assert!(first.dropped > 0);
+    append(&mut log, b"alpha", b"");
+    for version in 0..8 {
+        append(&mut log, b"other", &[version; 12]);
+    }
+    clock.advance_millis(config.tombstone_ttl_ms + 1);
+    let second = log.maybe_compact(&config).unwrap();
+    assert!(second.dropped > 0 && second.covered_base_offset == first.covered_end_offset);
+    assert_eq!(last_of(&log, b"alpha").as_deref(), Some(&b""[..]));
+
+    // If nothing is in front of them, it goes when it is old enough.
+    let (mut log, clock) = open(FaultFs::new(InMemoryFs::new()).0);
+    append(&mut log, b"alpha", b"secret");
+    append(&mut log, b"alpha", b"");
+    for version in 0..8 {
+        append(&mut log, b"other", &[version; 12]);
+    }
+    clock.advance_millis(config.tombstone_ttl_ms + 1);
+    assert!(log.maybe_compact(&config).unwrap().dropped > 0);
+    assert_eq!(last_of(&log, b"alpha"), None);
 }
 
 /// The segment behind the one to be deleted may begin with messages that compaction has dropped.
@@ -488,6 +532,30 @@ fn a_restart_after_a_kill_completes_the_pass() {
         let done = housekeep(&mut log, true);
         assert!(done.failed.is_none(), "{context}, then {done:?}");
         assert_settled(log, &after, &context);
+    }
+    panic!("a pass has too many steps");
+}
+
+/// A power loss can leave any part of what is not synced. A file with messages but without a header would keep the log from
+/// being opened, because nobody could tell that it is not finished.
+#[test]
+fn a_compacted_segment_has_its_header_before_anything_else() {
+    let mut unfinished = 0;
+    for changes in 0..MANY {
+        let Some(disk) = killed_after(changes) else {
+            assert!(unfinished > 1, "{unfinished}");
+            return;
+        };
+        let newest = segment_file_name(segment_ids(&disk).unwrap().pop().unwrap());
+        let len = disk.open(&newest).unwrap().len().unwrap();
+        disk.simulate_power_loss_with(u64::MAX);
+        let kept = disk.open(&newest).unwrap().len().unwrap();
+        let header = SEGMENT_HEADER_LEN as u64;
+        assert!(
+            kept >= len.min(header) || len <= header,
+            "{changes}: {kept} of {len}"
+        );
+        unfinished += u64::from(kept < len);
     }
     panic!("a pass has too many steps");
 }
