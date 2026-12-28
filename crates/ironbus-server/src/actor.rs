@@ -16,7 +16,8 @@
 //! - GROUP COMMIT: the actor drains a batch of pending [`Publish::WithReply`]s, appends each with
 //!   [`Engine::append_no_sync`] (no fsync), issues ONE [`Engine::commit_batch`] (`fdatasync`) that
 //!   covers the whole batch, and only THEN acks the batch. This amortizes the fsync and removes the
-//!   head-of-line block.
+//!   head-of-line block. Messages for named streams wait for the end of the pass, too. Then each of their
+//!   logs is synced once ([`Engine::commit_named`]).
 //!
 //! Pings (and anything that needs no engine state) are answered by the connection handler WITHOUT
 //! touching the actor, so a stalled produce `sync_data` on one producer's group never blocks another
@@ -26,7 +27,7 @@
 //! unchanged. On the PIPELINED sync tier (#1040) a job does NOT quiesce the in-flight barrier: it
 //! observes a consistent, MONOTONE durable head that may trail the appended head by the in-flight
 //! window (reads are bounded by the flushed frontier, which only advances at durability), and an
-//! in-job inline barrier (a txn `commit_batch`, a `force_sync`, a named-stream `commit_tick`)
+//! in-job inline barrier (a txn `commit_batch`, a `force_sync`)
 //! composes safely — the overtaken flight's late completion is a FULL no-op and the in-job-covered
 //! waiters release at the post-job reconcile.
 //!
@@ -50,7 +51,7 @@
 //! - No lost replies / no deadlock: every command gets exactly one reply; a closed channel is a typed
 //!   [`ActorGone`], never a panic, so neither side hangs forever if the other dies.
 
-use crate::engine::{AppendOutcome, AsyncCommit, DiskFullPolicy, Engine, EngineError};
+use crate::engine::{AppendOutcome, AsyncCommit, Destination, DiskFullPolicy, Engine, EngineError};
 use crate::flusher::{spawn_flusher, FlushJob, SyncDone};
 use crate::liveness::ActorWatchdog;
 use crate::produce_gate::ProduceCapGate;
@@ -69,6 +70,10 @@ use std::sync::mpsc::{
 };
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+mod named;
+
+use named::{wait_for_more, NamedPublishes};
 
 use crate::cluster::client_ack::{ClientAckGate, ClusterProduceRouting};
 use crate::cluster::dataplane::{AckDisposition, FollowerReadOutcome};
@@ -266,6 +271,33 @@ impl OwnedAppend {
         let ids = ids.map_or(0, |ids| ids.producer_id.len() + ids.msg_id.len());
         let body = self.key.len() + self.headers.len() + self.payload.len();
         (std::mem::size_of::<OwnedAppend>() + body + ids) as u64
+    }
+}
+
+/// Where a message goes: an owned [`Destination`] that can cross the actor channel.
+#[derive(Clone, Debug, Default)]
+pub struct OwnedDestination {
+    /// The name of the stream. That of the default stream is empty.
+    pub stream: String,
+    /// The subject that the message was published to, if any.
+    pub subject: Vec<u8>,
+    /// The priority level, for a stream that has some.
+    pub priority: u8,
+}
+
+impl OwnedDestination {
+    pub(crate) fn destination(&self) -> Destination<'_> {
+        Destination {
+            stream: &self.stream,
+            subject: &self.subject,
+            priority: self.priority,
+        }
+    }
+
+    /// How many bytes of memory it takes.
+    fn size(&self) -> u64 {
+        let names = self.stream.len() + self.subject.len();
+        (std::mem::size_of::<OwnedDestination>() + names) as u64
     }
 }
 
@@ -655,6 +687,8 @@ enum Publish {
     WithReply {
         /// The owned produce payload.
         append: OwnedAppend,
+        /// Where it goes. `None` is the default stream, without a subject.
+        to: Option<Box<OwnedDestination>>,
         /// The one-shot reply channel for the produce outcome (sent only after the covering fsync).
         reply: SyncSender<ProduceOutcome>,
     },
@@ -701,7 +735,10 @@ impl Publish {
     /// How many bytes of memory it takes while it waits for the actor.
     fn size(&self) -> u64 {
         match self {
-            Publish::WithReply { append, .. } | Publish::NoReply { append } => append.size(),
+            Publish::WithReply { append, to, .. } => {
+                append.size() + to.as_ref().map_or(0, |to| to.size())
+            }
+            Publish::NoReply { append } => append.size(),
             Publish::NoReplyBatch { appends, .. } => appends.iter().map(OwnedAppend::size).sum(),
         }
     }
@@ -1024,12 +1061,25 @@ impl<F: Filesystem + 'static, C: Clock + 'static> EngineHandle<F, C> {
             self.cap_gate.record_fast_reject();
             return Ok(ProduceSubmission::Ready(ProduceOutcome::AtCapacity));
         }
+        self.submit(None, append)
+    }
+
+    /// Sends a message to the actor, and returns without waiting for its outcome.
+    fn submit(
+        &self,
+        to: Option<Box<OwnedDestination>>,
+        append: OwnedAppend,
+    ) -> Result<ProduceSubmission, ActorGone> {
         // Take a RECYCLED reply channel from this connection's pool (#475) instead of allocating a
         // fresh `sync_channel(1)` per publish. Clone its `tx` into the command (a cheap `Arc` bump);
         // the pair's `rx` rides with the submission and recycles on `wait`.
         let channel = pool_take(&self.reply_pool);
         let reply = channel.tx.clone();
-        if self.publish(Publish::WithReply { append, reply }).is_err() {
+        // The no-pre-ack-fsync tiers get the spin-assisted wait (#1032); the sync tier parks (fixed at spawn time, see the
+        // field's doc). A message for a named stream waits for a sync whatever the level is, so its producer parks, too.
+        let spin = self.reply_spin && to.is_none();
+        let publish = Publish::WithReply { append, to, reply };
+        if self.publish(publish).is_err() {
             // The actor is gone: return the unused channel to the pool (the cloned `tx` we just made is
             // dropped with the failed command) so a later handle op can still reuse it, and report it.
             pool_return(&self.reply_pool, channel);
@@ -1038,9 +1088,7 @@ impl<F: Filesystem + 'static, C: Clock + 'static> EngineHandle<F, C> {
         Ok(ProduceSubmission::Pending {
             channel,
             pool: Arc::clone(&self.reply_pool),
-            // The no-pre-ack-fsync tiers get the spin-assisted wait (#1032); the sync tier parks
-            // exactly as before (fixed at spawn time, see the field's doc).
-            spin: self.reply_spin,
+            spin,
             // Capture the shared liveness flag so `wait` can detect actor departure despite the
             // recycled channel's co-located `tx` keeping the reply channel open (#949).
             actor_alive: Arc::clone(&self.actor_alive),
@@ -1210,8 +1258,21 @@ impl<F: Filesystem + 'static, C: Clock + 'static> EngineHandle<F, C> {
         &self,
         append: OwnedAppend,
     ) -> Result<Receiver<ProduceOutcome>, ActorGone> {
+        self.publish_async(None, append)
+    }
+
+    /// The same as [`EngineHandle::produce_async`] for any stream.
+    ///
+    /// # Errors
+    /// Returns [`ActorGone`] if the actor already exited.
+    #[cfg(test)]
+    fn publish_async(
+        &self,
+        to: Option<Box<OwnedDestination>>,
+        append: OwnedAppend,
+    ) -> Result<Receiver<ProduceOutcome>, ActorGone> {
         let (reply, reply_rx) = sync_channel(1);
-        self.publish(Publish::WithReply { append, reply })?;
+        self.publish(Publish::WithReply { append, to, reply })?;
         Ok(reply_rx)
     }
 }
@@ -1357,6 +1418,26 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
     /// Returns [`ActorGone`] if the engine is no longer reachable.
     fn produce_submit(&self, append: OwnedAppend) -> Result<ProduceSubmission, ActorGone> {
         Ok(ProduceSubmission::Ready(self.produce(append)?))
+    }
+
+    /// Publishes a message to any stream, and returns without waiting for the outcome. All messages that wait at the same
+    /// time share their syncs, one for each log ([`EngineHandle`]). The default is for engines without a thread of their
+    /// own: it publishes the message at once, with a sync for it alone.
+    ///
+    /// # Errors
+    /// Returns [`ActorGone`] if the engine is no longer reachable.
+    fn publish_to(
+        &self,
+        to: OwnedDestination,
+        append: OwnedAppend,
+    ) -> Result<ProduceSubmission, ActorGone>
+    where
+        F: 'static,
+        C: Clone + 'static,
+    {
+        let shard = shard_of(&to.stream, self.shard_count());
+        let outcome = self.with_on_shard(shard, move |engine| publish_once(engine, &to, &append));
+        outcome.map(ProduceSubmission::Ready)
     }
 
     /// Submits a LEVEL-0 (no-ack / fire-and-forget) produce with NO reply channel (#495): the session
@@ -1651,6 +1732,14 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
         EngineHandle::produce_submit(self, append)
     }
 
+    fn publish_to(
+        &self,
+        to: OwnedDestination,
+        append: OwnedAppend,
+    ) -> Result<ProduceSubmission, ActorGone> {
+        self.submit(Some(Box::new(to)), append)
+    }
+
     fn produce_no_reply(&self, append: OwnedAppend) -> Result<(), ActorGone> {
         // The REAL no-reply L0 submit (#495): the cap pre-check, then a `Publish::NoReply` send
         // with NO reply channel, NO park, NO fsync-wait — the NATS-Core-speed path.
@@ -1875,6 +1964,16 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
 
     fn produce_submit(&self, append: OwnedAppend) -> Result<ProduceSubmission, ActorGone> {
         EngineAccess::produce_submit(self.primary(), append)
+    }
+
+    fn publish_to(
+        &self,
+        to: OwnedDestination,
+        append: OwnedAppend,
+    ) -> Result<ProduceSubmission, ActorGone> {
+        // Every message goes to the shard of its stream (#811).
+        let shard = shard_of(&to.stream, self.shards.len());
+        EngineAccess::publish_to(&self.shards[shard], to, append)
     }
 
     fn produce_no_reply(&self, append: OwnedAppend) -> Result<(), ActorGone> {
@@ -2204,6 +2303,42 @@ impl From<AppendOutcome> for ProduceOutcome {
     }
 }
 
+/// The outcome of a publish that `error` has ended.
+fn failed(error: EngineError) -> ProduceOutcome {
+    if error.is_fatal() {
+        ProduceOutcome::Fatal(error)
+    } else {
+        ProduceOutcome::Failed(error)
+    }
+}
+
+/// Publishes one message to any stream, and makes it durable.
+fn publish_once<F: Filesystem, C: Clock + Clone>(
+    engine: &mut Engine<F, C>,
+    to: &OwnedDestination,
+    append: &OwnedAppend,
+) -> ProduceOutcome {
+    if is_too_much(engine, append) {
+        return ProduceOutcome::FireAndForgetDropped;
+    }
+    let (message, dedup) = (append.message(), append.dedup_request());
+    let published = engine.publish(&to.destination(), &message, dedup);
+    if matches!(published, Ok(AppendOutcome::Appended(_))) {
+        engine.record_produce_ack_level(append.ack_level);
+    }
+    published.map_or_else(failed, ProduceOutcome::from)
+}
+
+/// Whether to drop a message for which nobody waits, because there are too many of them. The limit is one for the whole broker,
+/// whichever stream they are for.
+fn is_too_much<F: Filesystem, C: Clock + Clone>(
+    engine: &mut Engine<F, C>,
+    append: &OwnedAppend,
+) -> bool {
+    let bytes = u64::try_from(append.payload.len()).unwrap_or(u64::MAX);
+    append.fire_and_forget && !engine.fire_and_forget_admit(bytes)
+}
+
 /// Performs ONE one-message group commit (`append_no_sync_dedup` + `commit_batch`) on `engine`,
 /// mapping the result to a [`ProduceOutcome`] exactly as the actor does, so the test-only direct
 /// access paths preserve I2 (the outcome reflects the covering fsync), the shed/freeze taxonomy, and
@@ -2216,11 +2351,8 @@ fn produce_once<F: Filesystem, C: Clock + Clone>(
     // FIRE-AND-FORGET (QoS-0, #11) admission, decided FIRST and only for a fire-and-forget produce,
     // exactly as the real actor does, so the direct path preserves the QoS-0 drop-no-ack contract.
     // An exhausted bucket DROPS it (no append, no ack); the bucket governs only this tier.
-    if append.fire_and_forget {
-        let payload_bytes = u64::try_from(append.payload.len()).unwrap_or(u64::MAX);
-        if !engine.fire_and_forget_admit(payload_bytes) {
-            return ProduceOutcome::FireAndForgetDropped;
-        }
+    if is_too_much(engine, append) {
+        return ProduceOutcome::FireAndForgetDropped;
     }
     // The CoDel admission shed (#68), decided before the append exactly as the real actor does, so
     // the direct path preserves the load-shed taxonomy and the no-data-loss property (it never
@@ -2618,17 +2750,24 @@ where
     // Produces appended this pass but not yet durable: each parked reply is released only after the
     // single covering `commit_batch`, so a `PubAck` never precedes its fsync (I2).
     let mut pending: Vec<PendingProduce> = Vec::new();
+    let mut named = NamedPublishes::default();
     // The per-pass command batch, hoisted and reused across drains exactly like `pending` above (#828):
     // each pass `clear()`s it and `drain(..)`s it empty, so its backing capacity is retained instead of
     // freed and regrown-from-zero every batch. This actor is the single serialization point for all
     // produce/control work, so removing the per-batch alloc + ~log2(N) regrowth reallocs is pure win.
     let mut commands: Vec<Command<F, C>> = Vec::new();
+    // The command that has ended the wait for more messages at the end of the last pass ([`wait_for_more`]).
+    let mut carryover: Option<Command<F, C>> = None;
     loop {
         // Block for the next command; a disconnect (the last handle dropped) ends the loop after a
         // final drain so no acked-but-not-durable record is lost. While blocked here the actor is IDLE
         // (the watchdog was cleared at the end of the previous pass), so a quiet broker never trips it.
         // If none comes, this is a pass without one, for what the engine has to do on its own.
-        let Ok(first) = next_command(rx, &engine) else {
+        let first = match carryover.take() {
+            Some(command) => Ok(Some(command)),
+            None => next_command(rx, &engine),
+        };
+        let Ok(first) = first else {
             // Shutdown drain: mark BUSY across it so a wedged final fsync is still detectable, then exit.
             watchdog.mark_busy(clock.now_monotonic_nanos());
             flush_pending(&mut engine, &mut pending);
@@ -2656,7 +2795,7 @@ where
         while let Some(cmd) = command_iter.next() {
             match cmd {
                 Command::Publish(publish, bytes) => {
-                    process_publish(&mut engine, &mut pending, publish);
+                    process_publish(&mut engine, &mut pending, &mut named, publish);
                     queue_room.give_back(bytes);
                 }
                 // A non-produce job must observe a consistent durable head and keep the total durable
@@ -2684,6 +2823,7 @@ where
                 // is made durable before the checkpoints and the exit.
                 Command::Shutdown(reply) => {
                     flush_pending(&mut engine, &mut pending);
+                    named.commit(&mut engine);
                     let result = engine.checkpoint_all_groups();
                     let _ = reply.send(result);
                     // #802: with concurrent senders on the one shared channel the reachable order
@@ -2700,6 +2840,9 @@ where
         // The drain is exhausted: commit the parked produces with the ONE covering fsync, then release
         // their replies. This is the steady-state group commit boundary.
         flush_pending(&mut engine, &mut pending);
+        carryover = wait_for_more(&mut engine, &mut pending, &mut named, rx, queue_room);
+        flush_pending(&mut engine, &mut pending);
+        named.commit(&mut engine);
         // The batch just changed the durable byte total (an append grows it; a post-commit retention
         // reap can shrink it), so refresh the connection-thread fast-reject gate with the now-current
         // reading (#476). This is the ONE refresh that matters for steady-state load: a produce that
@@ -2794,6 +2937,7 @@ where
         cap_gate,
         queue_room,
     };
+    let mut named = NamedPublishes::default();
     // The per-pass command batch, hoisted and reused across drains (#828), exactly as in the
     // legacy loop.
     let mut commands: Vec<Command<F, C>> = Vec::new();
@@ -2861,16 +3005,15 @@ where
                 // only the park sink differs: the reply is stamped with its covering target and
                 // released by `release_ready` once the durable head reaches it (INV-1).
                 Command::Publish(publish, bytes) => {
-                    process_publish(&mut engine, &mut pipeline, publish);
+                    process_publish(&mut engine, &mut pipeline, &mut named, publish);
                     queue_room.give_back(bytes);
                 }
                 // E5: a Run job does NOT quiesce the pipeline (L9). The job observes a consistent,
                 // MONOTONE durable head that may trail the appended head by the in-flight window;
                 // reads are bounded by the flushed frontier, which only advances at durability
-                // (INV-2), and an in-job INLINE barrier (txn `commit_batch`, `force_sync`,
-                // named-stream `commit_tick`) composes via the all-or-nothing staleness guard
-                // (INV-6). The shed reconcile → job → cap-gate refresh sequence is the legacy
-                // arm's, verbatim; the post-job poll/release/reconcile converts any in-job barrier
+                // (INV-2), and an in-job INLINE barrier (txn `commit_batch`, `force_sync`)
+                // composes via the all-or-nothing staleness guard (INV-6). The shed reconcile → job →
+                // cap-gate refresh sequence is the legacy arm's; the post-job poll/release/reconcile converts any in-job barrier
                 // advance into ack releases and keeps the no-wedge lemma at this reconcile point.
                 Command::Run(job) => {
                     engine.record_fast_reject_sheds(cap_gate.take_unreconciled_fast_rejects());
@@ -2888,6 +3031,7 @@ where
                 // #802 shutdown-tail drain is unchanged.
                 Command::Shutdown(reply) => {
                     pipeline.quiesce_to_durable(&mut engine);
+                    named.commit(&mut engine);
                     let result = engine.checkpoint_all_groups();
                     let _ = reply.send(result);
                     drain_shutdown_replies(command_iter, rx);
@@ -2903,8 +3047,16 @@ where
         // no-wedge lemma's pass-end point). Then the legacy tail, verbatim.
         pipeline.poll_completions(&mut engine);
         pipeline.release_ready(&mut engine);
-        carryover = pipeline.finish_pass(&mut engine, rx);
+        if named.is_empty() {
+            carryover = pipeline.finish_pass(&mut engine, &mut named, rx);
+        } else {
+            // The syncs for named streams block the actor. If the default stream needs one, too, the flusher does it at the
+            // same time.
+            carryover = wait_for_more(&mut engine, &mut pipeline, &mut named, rx, queue_room);
+            pipeline.maybe_issue(&mut engine);
+        }
         pipeline.reconcile_writer_freeze(&mut engine, None);
+        named.commit(&mut engine);
         refresh_cap_gate(cap_gate, &mut engine);
         engine.do_what_is_due();
         engine.codel_queue_empty();
@@ -3216,6 +3368,7 @@ where
     fn finish_pass(
         &mut self,
         engine: &mut Engine<F, C>,
+        named: &mut NamedPublishes,
         rx: &Receiver<Command<F, C>>,
     ) -> Option<Command<F, C>> {
         if self.in_flight.is_some() {
@@ -3249,7 +3402,7 @@ where
                 {
                     match rx.recv_timeout(remaining) {
                         Ok(Command::Publish(publish, bytes)) => {
-                            process_publish(engine, self, publish);
+                            process_publish(engine, self, named, publish);
                             self.queue_room.give_back(bytes);
                         }
                         // A non-produce command ends the linger: dispatch the window now and
@@ -3570,19 +3723,24 @@ where
 fn process_publish<F, C>(
     engine: &mut Engine<F, C>,
     batch: &mut impl ProduceBatch<F, C>,
+    named: &mut NamedPublishes,
     publish: Publish,
 ) where
     F: Filesystem,
     C: Clock + Clone,
 {
     match publish {
-        Publish::WithReply { append, reply } => {
-            process_produce(engine, batch, &append, Some(reply));
-        }
-        Publish::NoReply { append } => process_produce(engine, batch, &append, None),
+        Publish::WithReply { append, to, reply } => match to {
+            Some(to) if !to.stream.is_empty() => named.add(engine, &to, &append, reply),
+            to => {
+                let subject = to.map_or_else(Vec::new, |to| to.subject);
+                process_produce(engine, batch, &append, &subject, Some(reply));
+            }
+        },
+        Publish::NoReply { append } => process_produce(engine, batch, &append, b"", None),
         Publish::NoReplyBatch { appends, buf_pool } => {
             for append in &appends {
-                process_produce(engine, batch, append, None);
+                process_produce(engine, batch, append, b"", None);
             }
             // The connection that sent the batch uses its buffer again (#775).
             l0_buf_return(&buf_pool, appends);
@@ -3610,6 +3768,7 @@ fn process_produce<F, C>(
     engine: &mut Engine<F, C>,
     batch: &mut impl ProduceBatch<F, C>,
     append: &OwnedAppend,
+    subject: &[u8],
     reply: Option<SyncSender<ProduceOutcome>>,
 ) where
     F: Filesystem,
@@ -3638,14 +3797,11 @@ fn process_produce<F, C>(
     // tier, so it NEVER touches the at-least-once path; a non-fire-and-forget produce skips this
     // entirely. When disabled (the default rate of 0), the bucket always admits, so a QoS-0 produce
     // under an unconfigured broker is appended-but-not-acked, never dropped.
-    if append.fire_and_forget {
-        let payload_bytes = u64::try_from(append.payload.len()).unwrap_or(u64::MAX);
-        if !engine.fire_and_forget_admit(payload_bytes) {
-            // Dropped by the bucket (counted in `ironbus_fire_and_forget_shed_total`): the producer
-            // fired and forgot, so send NO frame and keep the session.
-            send_outcome(&reply, ProduceOutcome::FireAndForgetDropped);
-            return;
-        }
+    if is_too_much(engine, append) {
+        // Dropped by the bucket (counted in `ironbus_fire_and_forget_shed_total`): the producer
+        // fired and forgot, so send NO frame and keep the session.
+        send_outcome(&reply, ProduceOutcome::FireAndForgetDropped);
+        return;
     }
     // CoDel controlled-delay shed (#68), decided BEFORE the append so it rejects only NEW work and
     // never drops an already-accepted record (I2 holds). The sojourn is `now - enqueue` on the
@@ -3697,7 +3853,7 @@ fn process_produce<F, C>(
     // Append (write, NO fsync) and park the reply; the covering fsync is issued once for the whole
     // batch by `flush_pending` below.
     let (message, dedup) = (append.message(), append.dedup_request());
-    match engine.append_no_sync_dedup_checked(&message, dedup, append.body_checksums) {
+    match engine.append_deduplicated(&message, dedup, append.body_checksums, subject) {
         Ok(AppendOutcome::Appended(offset)) => {
             // An accepted produce feeds the broker-side retry-budget accept count (#69), so the
             // observed retry ratio stays meaningful under load.
@@ -3967,7 +4123,7 @@ mod tests {
         let _ = actor.join();
     }
 
-    fn config() -> EngineConfig {
+    pub(super) fn config() -> EngineConfig {
         EngineConfig {
             min_splice_bytes: 0,
             consume_longpoll_ms: 0,
@@ -4034,7 +4190,7 @@ mod tests {
         (handle, actor, control)
     }
 
-    fn append(payload: &[u8]) -> OwnedAppend {
+    pub(super) fn append(payload: &[u8]) -> OwnedAppend {
         OwnedAppend {
             timestamp_ms: 0,
             flags: 0,
@@ -4057,7 +4213,7 @@ mod tests {
 
     /// A FIRE-AND-FORGET (QoS-0, #11) owned produce, for the actor-level fire-and-forget tier tests.
     /// A faf produce IS a Level-0 publish (#495), so its ack level is `NoAck`.
-    fn append_faf(payload: &[u8]) -> OwnedAppend {
+    pub(super) fn append_faf(payload: &[u8]) -> OwnedAppend {
         OwnedAppend {
             fire_and_forget: true,
             ack_level: ironbus_proto::message::AckLevel::NoAck,
@@ -4067,7 +4223,12 @@ mod tests {
 
     /// An owned produce that opts into dedup with `(producer_id, epoch, msg_id)` (#33), for the
     /// actor-level dedup tests.
-    fn append_dedup(payload: &[u8], producer_id: &[u8], epoch: u64, msg_id: &[u8]) -> OwnedAppend {
+    pub(super) fn append_dedup(
+        payload: &[u8],
+        producer_id: &[u8],
+        epoch: u64,
+        msg_id: &[u8],
+    ) -> OwnedAppend {
         OwnedAppend {
             timestamp_ms: 0,
             flags: 0,
@@ -6003,7 +6164,7 @@ mod tests {
     /// (the clones share one backing store), so a test can inspect the LIVE file image while the
     /// actor still owns the engine, or simulate a power cut mid-flight.
     #[allow(clippy::type_complexity)]
-    fn rig_probed_with(
+    pub(super) fn rig_probed_with(
         cfg: EngineConfig,
     ) -> (
         EngineHandle<FaultFs<InMemoryFs>, ManualClock>,
@@ -6071,7 +6232,7 @@ mod tests {
     /// the deterministic pass-stager: while the job blocks, everything the test queues lands in
     /// the channel and is drained TOGETHER in a later pass (or, queued during the SAME pass's
     /// drain, in the very next one), with no sleeps and no races.
-    fn send_blocking_job<F: Filesystem + Clone + 'static>(
+    pub(super) fn send_blocking_job<F: Filesystem + Clone + 'static>(
         handle: &EngineHandle<F, ManualClock>,
     ) -> (Receiver<()>, SyncSender<()>) {
         let (entered_tx, entered_rx) = sync_channel::<()>(1);
@@ -7491,13 +7652,14 @@ mod tests {
             &mut engine,
             &mut pipeline,
             &append(b"h1-solo"),
+            b"",
             Some(reply_tx),
         );
         assert_eq!(pipeline.parked.len(), 1, "the solo produce parked");
         assert!(reply_rx.try_recv().is_err(), "not acked before the barrier");
         // The pass ends with an EMPTY (still-connected) command channel.
         let (_cmd_tx, cmd_rx) = sync_channel::<Command<FaultFs<InMemoryFs>, ManualClock>>(4);
-        let carry = pipeline.finish_pass(&mut engine, &cmd_rx);
+        let carry = pipeline.finish_pass(&mut engine, &mut NamedPublishes::default(), &cmd_rx);
         assert!(carry.is_none(), "nothing was pulled off an empty channel");
         // ZERO flusher jobs: no flight exists and nothing crossed the job channel...
         assert!(
@@ -7554,14 +7716,36 @@ mod tests {
         // A burst window [A, B] dispatches the ONE FlushJob (held, un-completed, by the test).
         let (a_tx, a_rx) = sync_channel::<ProduceOutcome>(1);
         let (b_tx, b_rx) = sync_channel::<ProduceOutcome>(1);
-        process_produce(&mut engine, &mut pipeline, &append(b"h1g-a"), Some(a_tx));
-        process_produce(&mut engine, &mut pipeline, &append(b"h1g-b"), Some(b_tx));
-        assert!(pipeline.finish_pass(&mut engine, &cmd_rx).is_none());
+        process_produce(
+            &mut engine,
+            &mut pipeline,
+            &append(b"h1g-a"),
+            b"",
+            Some(a_tx),
+        );
+        process_produce(
+            &mut engine,
+            &mut pipeline,
+            &append(b"h1g-b"),
+            b"",
+            Some(b_tx),
+        );
+        assert!(pipeline
+            .finish_pass(&mut engine, &mut NamedPublishes::default(), &cmd_rx)
+            .is_none());
         assert!(pipeline.in_flight.is_some(), "the burst window dispatched");
         // A SOLO produce lands in a later pass while that flight is outstanding.
         let (c_tx, c_rx) = sync_channel::<ProduceOutcome>(1);
-        process_produce(&mut engine, &mut pipeline, &append(b"h1g-c"), Some(c_tx));
-        assert!(pipeline.finish_pass(&mut engine, &cmd_rx).is_none());
+        process_produce(
+            &mut engine,
+            &mut pipeline,
+            &append(b"h1g-c"),
+            b"",
+            Some(c_tx),
+        );
+        assert!(pipeline
+            .finish_pass(&mut engine, &mut NamedPublishes::default(), &cmd_rx)
+            .is_none());
         // THE GUARD: no inline barrier ran (the durable head is pinned at zero — an inline
         // `commit_batch` would have advanced it and released everything), and no second job was
         // staged (depth-1: the job channel still holds exactly the FIRST window's job).
@@ -7782,23 +7966,52 @@ mod tests {
         // channel — costing at most its 200 us cap, then staging the job the test now holds).
         let (a_tx, a_rx) = sync_channel::<ProduceOutcome>(1);
         let (b_tx, b_rx) = sync_channel::<ProduceOutcome>(1);
-        process_produce(&mut engine, &mut pipeline, &append(b"h2g-a"), Some(a_tx));
-        process_produce(&mut engine, &mut pipeline, &append(b"h2g-b"), Some(b_tx));
-        assert!(pipeline.finish_pass(&mut engine, &cmd_rx).is_none());
+        process_produce(
+            &mut engine,
+            &mut pipeline,
+            &append(b"h2g-a"),
+            b"",
+            Some(a_tx),
+        );
+        process_produce(
+            &mut engine,
+            &mut pipeline,
+            &append(b"h2g-b"),
+            b"",
+            Some(b_tx),
+        );
+        assert!(pipeline
+            .finish_pass(&mut engine, &mut NamedPublishes::default(), &cmd_rx)
+            .is_none());
         assert!(pipeline.in_flight.is_some(), "the first window dispatched");
         // Sustained staged load: a NEXT burst pass [D, E] ends while the flight is outstanding,
         // with another command already queued behind it.
         let (d_tx, d_rx) = sync_channel::<ProduceOutcome>(1);
         let (e_tx, e_rx) = sync_channel::<ProduceOutcome>(1);
-        process_produce(&mut engine, &mut pipeline, &append(b"h2g-d"), Some(d_tx));
-        process_produce(&mut engine, &mut pipeline, &append(b"h2g-e"), Some(e_tx));
+        process_produce(
+            &mut engine,
+            &mut pipeline,
+            &append(b"h2g-d"),
+            b"",
+            Some(d_tx),
+        );
+        process_produce(
+            &mut engine,
+            &mut pipeline,
+            &append(b"h2g-e"),
+            b"",
+            Some(e_tx),
+        );
         let (queued_tx, _queued_rx) = sync_channel::<ProduceOutcome>(1);
         let queued = Publish::WithReply {
             append: append(b"h2g-queued"),
+            to: None,
             reply: queued_tx,
         };
         cmd_tx.send(Command::Publish(queued, 0)).unwrap();
-        assert!(pipeline.finish_pass(&mut engine, &cmd_rx).is_none());
+        assert!(pipeline
+            .finish_pass(&mut engine, &mut NamedPublishes::default(), &cmd_rx)
+            .is_none());
         // THE GUARD: the queued command was NOT consumed (no linger engaged behind the flight),
         // and no second barrier exists in any form (depth-1 job channel; durable head pinned).
         assert!(
@@ -8079,8 +8292,10 @@ mod tests {
         // Fill sealed segments via solo inline passes.
         for i in 0..24u8 {
             let (tx, rx) = sync_channel::<ProduceOutcome>(1);
-            process_produce(&mut engine, &mut pipeline, &append(&[i; 48]), Some(tx));
-            assert!(pipeline.finish_pass(&mut engine, &cmd_rx).is_none());
+            process_produce(&mut engine, &mut pipeline, &append(&[i; 48]), b"", Some(tx));
+            assert!(pipeline
+                .finish_pass(&mut engine, &mut NamedPublishes::default(), &cmd_rx)
+                .is_none());
             assert!(
                 matches!(rx.try_recv(), Ok(ProduceOutcome::Appended(_))),
                 "fill {i}"
@@ -8094,11 +8309,14 @@ mod tests {
                 &mut engine,
                 &mut pipeline,
                 &append(&[0xa0 + i; 48]),
+                b"",
                 Some(tx),
             );
             control.fail_remove_on(1);
             let target = control.remove_count() + 1;
-            assert!(pipeline.finish_pass(&mut engine, &cmd_rx).is_none());
+            assert!(pipeline
+                .finish_pass(&mut engine, &mut NamedPublishes::default(), &cmd_rx)
+                .is_none());
             let fired = control.remove_count() >= target;
             control.fail_remove_on(0);
             let reply = rx.try_recv();
