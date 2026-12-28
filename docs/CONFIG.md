@@ -261,7 +261,8 @@ deleting the oldest messages, and refuses new ones only if that does not help.
 Without a setting, a twentieth of the disk stays free, but at most 64 MiB. A larger value, for
 example `"2GiB"`, leaves more to others. With `0`, messages can use the disk up to the end. The
 rest of the broker may use the space that stays free: the positions of consumers, dead letters,
-the log in which a cluster keeps its metadata, what became of transactions, and compaction.
+the log in which a cluster keeps its metadata, and what became of transactions. Compaction may
+use half of it.
 
 The setting has no effect with `--storage memory`, and where the file system does not say how
 large it is.

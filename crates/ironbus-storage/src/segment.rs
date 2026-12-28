@@ -477,6 +477,15 @@ impl std::error::Error for StorageError {
         }
     }
 }
+
+/// The error for a record that a read finds damaged and a second look at it does not.
+pub(crate) fn unstable_read(segment_id: u64) -> StorageError {
+    StorageError::Io(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("segment {segment_id} returns different data each time it is read"),
+    ))
+}
+
 impl From<io::Error> for StorageError {
     fn from(e: io::Error) -> Self {
         if is_no_space(&e) {
@@ -1523,6 +1532,11 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
     #[must_use]
     pub fn max_timestamp_ms(&self) -> u64 {
         self.max_timestamp_ms
+    }
+
+    /// The sequence number of the last record, or of the first one that is to come if there is none.
+    pub(crate) fn last_seq(&self) -> Seq {
+        self.last_seq
     }
 
     /// The current write position (the byte length of the segment so far).

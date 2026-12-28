@@ -903,6 +903,7 @@ fn lag_of<C: Clock + Clone>(e: &Engine<Fs, C>, group: &str) -> Option<u64> {
 /// How far a consumer group of the default stream is behind is known after each poll that moves it.
 #[test]
 fn the_lag_follows_each_move() {
+    const MESSAGES: u64 = 20;
     let kind = kinds::<Fs>().into_iter().next().unwrap();
     let config = EngineConfig {
         default_message_ttl_ms: 1,
@@ -911,15 +912,16 @@ fn the_lag_follows_each_move() {
     let mut rig = Rig::open(kind, Fs::new(), config);
     let check = |rig: &Rig<Fs>, position: u64| {
         assert_eq!(rig.position(), position);
-        assert_eq!(lag_of(&rig.e, GROUP), Some(10 - position));
+        assert_eq!(lag_of(&rig.e, GROUP), Some(MESSAGES - position));
     };
     // The number of groups in the metrics is limited, so one that has not moved yet is not there.
     assert!(rig.is_idle());
     assert_eq!(lag_of(&rig.e, GROUP), None);
     // Now, only the last message with a key stays.
     rig.e.set_compaction_config(CompactionConfig::enabled());
-    for number in 0..10 {
-        rig.publish(number, b"key", "", b"");
+    for number in 0..20 {
+        let key = if number == 4 { "other" } else { "key" };
+        rig.publish(number, key.as_bytes(), "", b"");
     }
     let skip = |rig: &mut Rig<Fs>| match rig.poll() {
         Poll::Idle => None,
@@ -930,14 +932,15 @@ fn the_lag_follows_each_move() {
         other => panic!("{other:?}"),
     };
     let next = skip(&mut rig).unwrap();
-    let token = rig.take(u32::try_from(next).unwrap(), 1);
+    assert_eq!(next, 4);
+    let token = rig.take(4, 1);
     rig.settles(&token, AckOp::Ack);
     check(&rig, next + 1);
-    // The others are too old, but there are more gaps between them.
+    // The others are too old, but there is another gap in front of them.
     rig.clock.set_unix_millis(1);
-    let gaps = (0..10).map_while(|_| skip(&mut rig)).count();
+    let gaps = (0..MESSAGES).map_while(|_| skip(&mut rig)).count();
     assert!(gaps > 0);
-    check(&rig, 10);
+    check(&rig, MESSAGES);
 }
 
 /// The groups of other streams are not in this metric. They can have the same names.

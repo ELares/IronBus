@@ -347,9 +347,8 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
 
     /// [`Self::reader_for`], but classifying the compaction-retire race (#803): the off-actor plane
     /// re-opens sealed segments BY NAME and holds no handle across the snapshot-load/open gap, so a read
-    /// racing `compact_run`/`reap` can reach `fs.open` AFTER the actor has unlinked the source file
-    /// (`compaction.rs` retires sources BEFORE `republish_read_plane`, and an already-loaded snapshot
-    /// `Arc` still lists them). That surfaces as `Io(NotFound)` for data that still exists in the
+    /// racing a compaction or `reap` can reach `fs.open` AFTER the actor has unlinked the source file
+    /// (an already-loaded snapshot `Arc` still lists it). That surfaces as `Io(NotFound)` for data that still exists in the
     /// republished compacted segment. Return `Ok(None)` for exactly that case so the caller degrades to a
     /// single through-actor fallback (the authoritative current slot set) rather than propagating a
     /// spurious hard error that would drop the serve link. A segment whose header cannot be read goes the
@@ -980,9 +979,8 @@ mod tests {
         // inode alive and mask the race. The plane's slot-0 reader is therefore cold here.
         let plane = log.read_plane().unwrap();
 
-        // Retire the oldest sealed segment file out from under `plane` — the InMemoryFs clone shares the
-        // same store, so this removal is exactly what `compact_run` does before `republish_read_plane`.
-        // `plane`'s snapshot still lists the (now deleted) segment and its reader cache is cold.
+        // Delete the file of the oldest segment, as a compaction does (the clone shares the files). The snapshot of
+        // `plane` still lists it, and its reader cache is cold.
         let fs = log.filesystem().clone();
         let victim = oldest_segment_file(&fs);
         fs.remove(&victim).unwrap();

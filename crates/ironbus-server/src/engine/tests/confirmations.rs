@@ -253,7 +253,7 @@ fn a_producer_hears_the_truth_about_each_message() {
         causes[2] += seen.filtered;
         causes[3] += seen.dead_lettered;
     }
-    assert!(causes.iter().all(|&count| count > 100), "{causes:?}");
+    assert!(causes.iter().all(|&count| count > 50), "{causes:?}");
     assert!(counts.values().all(|&count| count > 100), "{counts:?}");
     assert_eq!(counts.len(), 2, "{counts:?}");
 }

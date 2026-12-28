@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 /// enforced by the layers above, exactly as for [`RandomAccessFile`].
 pub trait Filesystem: Send + Sync {
     /// The file handle this filesystem hands out.
-    type File: RandomAccessFile;
+    type File: RandomAccessFile + 'static;
 
     /// Opens an existing file for reading and writing.
     ///

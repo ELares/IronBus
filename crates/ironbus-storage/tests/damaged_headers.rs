@@ -343,7 +343,7 @@ fn a_header_next_to_a_compacted_segment_is_restored() {
     // A write to the newest one was interrupted. It is still the newest one if the header of the compacted one is damaged.
     let newest = segment(&fs, NEWEST);
     newest
-        .write_all_at(&[7; 30], newest.len().unwrap())
+        .write_all_at(&[7; 100], newest.len().unwrap())
         .unwrap();
     wipe(&fs, compacted, 0);
     log = open(&fs, DamagedSegments::Refuse).unwrap();

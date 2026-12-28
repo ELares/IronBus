@@ -239,16 +239,14 @@ still saved about the lost ones is corrected at the start (I5b). The id newtypes
 rather than wrapping, and the offset space treats `u64::MAX` as exhausted rather
 than reusing 0.
 
-**Why it holds under COMPACTION (#337).** Optional key-based compaction (`docs/COMPACTION.md`)
-upholds I5 too: a survivor rewritten into a `version=2` compacted segment keeps its ORIGINAL
-offset and ORIGINAL sequence verbatim, so compaction REMOVES offsets (leaving permanent sparse
-gaps) but never INVENTS, SHIFTS, or REUSES one. A compacted segment takes a FRESH, never-recycled
-segment id strictly greater than any id ever used (ADR 0002), so the active roll skips past it
-(`Log::next_fresh_segment_id`) and never collides. Recovery resolves an overlapping range from the
-v2 covered-range footer metadata and recomputes `next_offset`/`next_seq` from the covered SPANS
-(not the survivor count), so the offset/sequence head never regresses across a compaction + crash.
-The crash-recovery sweep (`compaction_crash.rs`) asserts the recovered survivor offsets are a
-strictly-increasing, unique subset of the originals' offsets, with the head unchanged.
+**Why it holds under COMPACTION (#337).** Compaction ([COMPACTION.md](COMPACTION.md)) writes the
+messages that stay to a new segment, and each of them keeps its offset and its sequence number.
+So it removes offsets, which leaves gaps, but it never adds, moves or reuses one. The new segment
+gets an id above all others of the log, and the next active one a higher one again
+(`Log::next_fresh_segment_id`). A start computes `next_offset` and `next_seq` from the ranges that
+the compacted segments say they stand for, and not from how many messages these have, so neither
+ever goes back. `compaction_crash.rs` and `compaction.rs` check the offsets after a crash at every
+step.
 
 **Where.** `Offset` and `Seq` in `crates/ironbus-core/src/types.rs`
 (`checked_next`, and the doc contract that `None` is a loud failure).
@@ -256,10 +254,9 @@ strictly-increasing, unique subset of the originals' offsets, with the head unch
 `scan_recover_chain` recompute `next_offset` and `next_seq` from the chain, in
 `crates/ironbus-storage/src/log.rs`. `AckCursor::ack` refuses to overflow the
 range end at `u64::MAX` (`acking_the_max_offset_never_overflows_or_collapses_committed`
-in `crates/ironbus-core/src/cursor.rs`). For compaction: `compaction::select_survivors` keeps the
-original ids, `SegmentWriter::append_at` writes a survivor at its original offset/seq,
-`Log::next_fresh_segment_id` allocates a never-colliding id, and
-`compaction::sort_out` resolves the overlap (all in `crates/ironbus-storage/src/`).
+in `crates/ironbus-core/src/cursor.rs`). For compaction: `compaction::pass::copy` and
+`SegmentWriter::append_at` keep the offsets, `Log::next_fresh_segment_id` finds the id, and
+`compaction::sort_out` decides which segments count (all in `crates/ironbus-storage/src/`).
 
 #### I5b: checkpoint lower bound (committed cursor)
 

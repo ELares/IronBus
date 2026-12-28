@@ -4477,6 +4477,7 @@ pub struct Engine<F: Filesystem, C: Clock> {
     idle_sweep_resumes_at: u64,
     /// The round through all logs that looks for messages to delete.
     round: idle::Round,
+    compacting: idle::Compacting,
     /// Which messages have come from the producers that give them ids or numbers, as far as the logs do not say it.
     recent: RecentMessages,
     /// How many producers that number their messages the broker knows.
@@ -4533,14 +4534,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// backpressure knob behaves exactly as today. See [`Backpressure`] and
     /// [`ironbus_core::backpressure`].
     backpressure: Backpressure,
-    /// The OPT-IN, OFF-BY-DEFAULT key-compaction configuration (#337): when enabled, after the
-    /// produce-path reaper runs the engine runs ONE rate-limited, off-hot-path compaction pass over
-    /// a run of adjacent dirty SEALED segments, rewriting the survivors (keeping their original
-    /// sparse offsets) into a fresh v2 compacted segment. It NEVER touches the active segment, so it
-    /// never races or blocks an append. The default is DISABLED, so a broker that does not opt in is
-    /// byte-for-byte unchanged. Set with [`Engine::set_compaction_config`]. The order is fixed and
-    /// load-bearing (`compact_and_delete`): the cheap whole-segment reaper runs FIRST, then the
-    /// compactor, so CPU and flash are never spent compacting a segment about to be reaped. See
+    /// Whether and how the logs are compacted (#337), which is off by default. It is part of the housekeeping of each log
+    /// ([`Log::housekeep`]), after retention, so that nothing is compacted that is deleted anyway. See
     /// [`ironbus_storage::compaction`] and `docs/COMPACTION.md`.
     compaction: ironbus_storage::compaction::CompactionConfig,
     /// The per-record write-path compression configuration (#430, ADR-0003), materialized at open
@@ -5311,6 +5306,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             housekeeping_failures: HousekeepingFailures::default(),
             idle_sweep_resumes_at: 0,
             round: idle::Round::default(),
+            compacting: idle::Compacting::default(),
             recent: RecentMessages::new(config.dedup),
             producer_limits: limits,
             // The durable binding-table checkpoint handle (#1106), opened above iff `bindings.ckpt`
@@ -5519,12 +5515,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(())
     }
 
-    /// Enables (or reconfigures) OPT-IN key compaction (#337), OFF by default. When enabled, the
-    /// engine runs ONE rate-limited, OFF-HOT-PATH compaction pass after each produce-path reaper run
-    /// (the `compact_and_delete` order: reaper first, then compactor). Compaction only ever touches
-    /// SEALED segments and writes a NEW v2 segment, never the active one, so it cannot race or block
-    /// an append. Pass a [`CompactionConfig`](ironbus_storage::compaction::CompactionConfig) with
-    /// `enabled: true` to turn it on; the default is disabled.
+    /// Changes whether and how the logs are compacted (#337), which is off by default. While a pass goes on, the engine
+    /// looks after it with [`Engine::do_what_is_due`]. If the log refuses messages when it is full
+    /// ([`DiskFullPolicy::DropNew`]), it is compacted then, and otherwise not before enough is new
+    /// ([`CompactionConfig::when_full`](ironbus_storage::compaction::CompactionConfig::when_full)).
     pub fn set_compaction_config(&mut self, config: ironbus_storage::compaction::CompactionConfig) {
         self.compaction = config;
     }
@@ -6517,11 +6511,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         // Per-stream RETENTION + COMPACTION (#566): now that this record is durable and acked, reclaim
         // disk on THIS stream's own log by reaping fully-consumed old sealed segments past its
-        // retention bound (floored at its own min-committed offset) and running one off-hot-path
-        // compaction pass — reusing the default stream's `Log::reap` / `Log::maybe_compact` machinery,
-        // per stream. Runs AFTER the durable commit, exactly as the default stream's
-        // `reap_for_retention` runs after `commit_batch`. A no-op unless retention or compaction is
-        // configured, so an unconfigured broker's named produce is byte-for-byte unchanged.
+        // retention bound (floored at its own min-committed offset), and compact it if that is due. Runs
+        // AFTER the durable commit, exactly as the default stream's `reap_for_retention` runs after
+        // `commit_batch`. A no-op unless retention or compaction is configured.
         self.reap_named_for_retention(id);
         Ok(offset)
     }
@@ -6608,11 +6600,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// contract): ONE reap over the ONE commit log, floored at [`Engine::shared_reap_floor`] — the
     /// minimum committed record (mapped to its shared-log offset) across EVERY stream's consumer
     /// groups — so no stream's un-consumed record is ever reclaimed, and one slow stream pins the
-    /// whole shared log (the honest tradeoff vs. per-stream reaps). Key compaction (#337) is NOT
-    /// wired for the shared log (its demux index is position-ordered and compaction would punch
-    /// interior holes in it), so `maybe_compact` is deliberately absent here. A no-op when retention
-    /// is off, so an unconfigured shared-mode broker reaps nothing. Returns how many bytes of messages it has
-    /// deleted.
+    /// whole shared log (the honest tradeoff vs. per-stream reaps). The shared log is never compacted
+    /// (#337): its demux index is position-ordered, and compaction would punch interior holes in it. A
+    /// no-op when retention is off, so an unconfigured shared-mode broker reaps nothing. Returns how many
+    /// bytes of messages it has deleted.
     fn shared_reap_for_retention(&mut self) -> u64 {
         self.reap_shared(SharedWal::housekeep)
     }
@@ -6996,9 +6987,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Per-partition retention + compaction (#693), the per-partition twin of
     /// [`Engine::reap_named_for_retention`]: reaps fully-consumed old sealed segments of partition
-    /// `idx`'s sub-log past the retention bound (floored at that partition's own min-committed offset)
-    /// and runs one off-hot-path compaction pass, reusing the same [`Log::housekeep`] machinery per
-    /// partition. A no-op unless retention or compaction is configured. Returns how many bytes of messages it has
+    /// `idx`'s sub-log past the retention bound (floored at that partition's own min-committed offset),
+    /// and compacts it if that is due, reusing the same [`Log::housekeep`] machinery per partition. A
+    /// no-op unless retention or compaction is configured. Returns how many bytes of messages it has
     /// deleted.
     fn reap_partition_for_retention(&mut self, id: &StreamId, idx: PartitionIndex) -> u64 {
         let protect_below = if self.retention == RetentionBounds::default() {
@@ -7006,10 +6997,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else {
             self.min_committed_offset_partition(id, idx)
         };
-        let (retention, compaction) = (self.retention, self.compaction);
-        self.partition_log_mut(id, idx)
-            .map(|log| log.housekeep(retention, protect_below, &compaction))
-            .map_or(0, |done| self.record_housekeeping(id.name(), done))
+        let (retention, compaction) = (self.retention, self.current_compaction());
+        let Some(log) = self.partition_log_mut(id, idx) else {
+            return 0;
+        };
+        let done = log.housekeep(retention, protect_below, &compaction);
+        self.track_compaction(id, Some(idx.get()), done.is_busy);
+        self.record_housekeeping(id.name(), done)
     }
 
     /// [`Engine::first_needed`] for a partition of `id` (#693).
@@ -9363,20 +9357,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// is full. A failure changes nothing about either ([`Engine::record_housekeeping`]). Returns how many bytes of
     /// messages it has deleted.
     ///
-    /// The `compact_and_delete` order (#337) is fixed and load-bearing: the cheap WHOLE-SEGMENT
-    /// reaper runs FIRST (so CPU and flash are never spent compacting a segment about to be
-    /// reaped), THEN, if an operator enabled compaction, one rate-limited pass of it. That only ever reads
-    /// SEALED segments and writes a NEW v2 segment, never the active one, so it does not race or block
-    /// the append path.
+    /// The log is also compacted if that is due (#337), but only after this, so that nothing is compacted
+    /// that is deleted anyway.
     fn reap_for_retention(&mut self) -> u64 {
         let protect_below = if self.retention == RetentionBounds::default() {
             0
         } else {
             self.min_committed_offset()
         };
+        let compaction = self.current_compaction();
         let done = self
             .log
-            .housekeep(self.retention, protect_below, &self.compaction);
+            .housekeep(self.retention, protect_below, &compaction);
+        self.track_compaction(&StreamId::default_stream(), None, done.is_busy);
         let deleted = self.record_housekeeping("", done);
         if deleted > 0 {
             self.give_up_deleted();
@@ -9408,8 +9401,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// The per-NAMED-stream twin of [`Engine::reap_for_retention`] (#566): reclaims disk on stream
     /// `id`'s OWN log by reaping fully-consumed old sealed segments once it trips any enabled
-    /// retention bound (size / age / count), then — if compaction is enabled — running ONE
-    /// off-hot-path key-compaction pass. It REUSES the SAME [`Log::housekeep`]
+    /// retention bound (size / age / count), and then compacts it if that is due. It REUSES the SAME [`Log::housekeep`]
     /// machinery the default stream uses, floored at THIS stream's own consumer protect offset
     /// ([`Engine::min_committed_offset_named`]) so a reap NEVER deletes a segment any of this stream's
     /// groups still needs. The SHARED engine retention policy (`self.retention` / `self.compaction`,
@@ -9417,9 +9409,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// streams are independent logs a high-churn stream ages out aggressively while an archival
     /// stream retains, on the same node (#566, the first-principles per-log-property framing).
     ///
-    /// The `compact_and_delete` ORDER is identical to the default (#337): the cheap WHOLE-SEGMENT
-    /// reaper runs FIRST (never compact a segment about to be reaped), THEN one rate-limited
-    /// compaction pass. A no-op when retention AND compaction are both off (the default), so an
+    /// A no-op when retention AND compaction are both off (the default), so an
     /// unconfigured broker's named-stream produce is byte-for-byte unchanged. A no-op too when the
     /// stream is not resident (its log is not open); the caller only reaps a resident stream.
     ///
@@ -9435,9 +9425,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else {
             self.min_committed_offset_named(id)
         };
-        let log = self.streams.get_mut(id);
-        log.map(|log| log.housekeep(self.retention, protect_below, &self.compaction))
-            .map_or(0, |done| self.record_housekeeping(id.name(), done))
+        let compaction = self.current_compaction();
+        let Some(log) = self.streams.get_mut(id) else {
+            return 0;
+        };
+        let done = log.housekeep(self.retention, protect_below, &compaction);
+        self.track_compaction(id, None, done.is_busy);
+        self.record_housekeeping(id.name(), done)
     }
 
     /// [`Engine::first_needed`] for the default stream.
@@ -16819,9 +16813,10 @@ mod tests {
                 assert!(records(&e) < 25, "{}", records(&e));
                 assert_eq!(e.housekeeping_failures(), expected);
             });
-            assert_eq!(events.len(), 1, "{events:?}");
+            let warnings: Vec<_> = events.iter().filter(|e| e.contains("WARN")).collect();
+            assert_eq!(warnings.len(), 1, "{events:?}");
             let fields = format!(r#""stream":"{stream}","step":"compaction""#);
-            assert!(events[0].contains(&fields), "{events:?}");
+            assert!(warnings[0].contains(&fields), "{events:?}");
         }
     }
 

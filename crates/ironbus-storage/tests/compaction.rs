@@ -1,0 +1,844 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Compaction, compared with a model that knows all messages that were ever published: whatever happens before, during and
+//! after a pass, the log has the last message of each key, all messages without a key, and no deleted key comes back.
+
+use ironbus_core::clock::ManualClock;
+use ironbus_core::types::{Offset, RecordFlags};
+use ironbus_storage::compaction::{CompactionConfig, CompactionMode};
+use ironbus_storage::fault::{FaultControl, FaultFs};
+use ironbus_storage::fs::{Filesystem, InMemoryFs};
+use ironbus_storage::io::RandomAccessFile;
+use ironbus_storage::limited::LimitedFs;
+use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig, RetentionBounds};
+use ironbus_storage::naming::{segment_file_name, segment_ids};
+use ironbus_storage::segment::{OwnedRecord, StorageError};
+use ironbus_storage::sim::SplitMix64;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+mod compacted;
+
+/// How long deletions stay.
+const TTL_MS: u64 = 1_000;
+
+/// When the clock starts.
+const START_MS: u64 = 1_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Message {
+    key: Vec<u8>,
+    payload: Vec<u8>,
+    timestamp_ms: u64,
+}
+
+/// A log, and all messages that were published to it, by their offsets.
+struct Rig<F: Filesystem> {
+    log: Log<F, Arc<ManualClock>>,
+    clock: Arc<ManualClock>,
+    published: Vec<Message>,
+    /// How many of these are safe.
+    synced: usize,
+}
+
+/// Small segments, which take about ten of the messages of these tests.
+fn small() -> LogConfig {
+    LogConfig {
+        max_segment_bytes: 700,
+        ..LogConfig::default()
+    }
+}
+
+/// Every new segment is a reason for a pass, and each call does one step of it.
+fn eager() -> CompactionConfig {
+    CompactionConfig {
+        min_dirty_ratio_permille: 0,
+        tombstone_ttl_ms: TTL_MS,
+        mode: CompactionMode::InSteps,
+        ..CompactionConfig::enabled()
+    }
+}
+
+fn at_once() -> CompactionConfig {
+    CompactionConfig {
+        mode: CompactionMode::AtOnce,
+        ..eager()
+    }
+}
+
+impl<F: Filesystem> Rig<F> {
+    fn open(fs: F, config: LogConfig) -> Result<Rig<F>, StorageError> {
+        let clock = Arc::new(ManualClock::at_unix_millis(START_MS));
+        Ok(Rig {
+            log: Log::open(fs, Arc::clone(&clock), config)?,
+            clock,
+            published: Vec::new(),
+            synced: 0,
+        })
+    }
+
+    fn restart(self, config: LogConfig) -> Result<Rig<F>, StorageError> {
+        let Rig {
+            log,
+            clock,
+            mut published,
+            synced,
+        } = self;
+        let log = Log::open(log.into_filesystem(), Arc::clone(&clock), config)?;
+        let end = usize::try_from(log.next_offset().get()).unwrap();
+        assert!(end >= synced, "{end} of {synced}");
+        published.truncate(end);
+        Ok(Rig {
+            log,
+            clock,
+            synced: published.len(),
+            published,
+        })
+    }
+
+    fn publish(&mut self, key: &[u8], payload: &[u8]) -> Result<(), StorageError> {
+        let message = Message {
+            key: key.to_vec(),
+            payload: payload.to_vec(),
+            timestamp_ms: self.log.now_unix_millis(),
+        };
+        self.published.push(message);
+        let offset = self.log.append(&Append {
+            timestamp_ms: self.log.now_unix_millis(),
+            flags: RecordFlags::EMPTY,
+            key,
+            headers: b"",
+            payload,
+        });
+        if offset.is_err() {
+            self.published.pop();
+        }
+        assert_eq!(offset?.get() + 1, self.published.len() as u64);
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.log.sync()?;
+        self.synced = self.published.len();
+        Ok(())
+    }
+
+    /// Publishes `count` messages with the keys `key-0` to `key-<keys - 1>` in turn.
+    fn publish_many(&mut self, count: usize, keys: usize) {
+        for i in 0..count {
+            let payload = format!("content {:04}", self.published.len());
+            self.publish(format!("key-{}", i % keys).as_bytes(), payload.as_bytes())
+                .unwrap();
+        }
+        self.sync().unwrap();
+    }
+
+    /// One call of the housekeeping. Returns whether a pass is going on after it.
+    fn keep_house(
+        &mut self,
+        bounds: RetentionBounds,
+        compaction: &CompactionConfig,
+    ) -> Result<bool, StorageError> {
+        let done = self.log.housekeep(bounds, u64::MAX, compaction);
+        match done.failed {
+            None => Ok(done.is_busy),
+            Some((_, error)) => Err(error),
+        }
+    }
+
+    /// Finishes the segment that is being written, and compacts the log until there is nothing left to do.
+    fn compact_all(&mut self, config: &CompactionConfig) {
+        self.log.seal_active_segment().unwrap();
+        // How many passes that takes depends on how many keys one can remember.
+        let mut unchanged = 0;
+        for _ in 0..1_000 {
+            let outcome = self.log.maybe_compact(config).unwrap();
+            unchanged += 1;
+            if outcome.compacted_segment_id.is_some() {
+                unchanged = 0;
+            } else if unchanged == 50 {
+                return;
+            }
+        }
+        panic!("the compaction does not come to an end");
+    }
+
+    fn read(&self) -> Vec<OwnedRecord> {
+        let mut records = Vec::new();
+        let mut next = self.log.earliest_offset();
+        while next < self.log.flushed_offset() {
+            let more = self.log.read_range(next, 7, None).unwrap();
+            let Some(last) = more.last() else {
+                break;
+            };
+            next = Offset::new(last.offset.get() + 1);
+            records.extend(more);
+        }
+        records
+    }
+
+    /// Makes sure that the log has what it has to have, and nothing else. Returns it.
+    fn check(&self, context: &str) -> Vec<OwnedRecord> {
+        let end = self.log.flushed_offset().get();
+        assert!(end >= self.synced as u64, "{context}: {end}");
+        let published = &self.published[..usize::try_from(end).unwrap()];
+        let records = self.read();
+        let mut found: HashMap<&[u8], u64> = HashMap::new();
+        let mut last_offset = None;
+        for record in &records {
+            let offset = record.offset.get();
+            assert!(Some(offset) > last_offset, "{context}: {offset}");
+            last_offset = Some(offset);
+            let message = &published[usize::try_from(offset).unwrap()];
+            assert_eq!(record.key, message.key, "{context}: {offset}");
+            assert_eq!(record.payload, message.payload, "{context}: {offset}");
+            assert_eq!(record.timestamp_ms, message.timestamp_ms, "{context}");
+            found.insert(&message.key, offset);
+        }
+        let earliest = self.log.earliest_offset().get();
+        let kept = (0..)
+            .zip(published)
+            .filter(|(offset, _)| *offset >= earliest);
+        let last: HashMap<&[u8], (u64, &Message)> = kept
+            .clone()
+            .map(|(offset, message)| (&message.key[..], (offset, message)))
+            .collect();
+        for (key, (offset, message)) in last {
+            if key.is_empty() {
+                continue;
+            }
+            let is_over = message.payload.is_empty()
+                && message.timestamp_ms + TTL_MS < self.log.now_unix_millis();
+            let found = found.get(key).copied();
+            assert!(
+                found == Some(offset) || (is_over && found.is_none()),
+                "{context}: the last message with the key {key:?} is {offset}, but the log has {found:?}"
+            );
+        }
+        let without_key =
+            |offset: &u64| published[usize::try_from(*offset).unwrap()].key.is_empty();
+        let expected = kept.map(|(offset, _)| offset).filter(without_key);
+        let found = records.iter().map(|record| record.offset.get());
+        assert!(expected.eq(found.filter(without_key)), "{context}");
+        records
+    }
+
+    /// Makes sure that no message is left that another one supersedes.
+    fn check_clean(&self, context: &str) {
+        let records = self.check(context);
+        let mut offsets = HashMap::new();
+        for record in records.iter().filter(|record| !record.key.is_empty()) {
+            let older = offsets.insert(record.key.clone(), record.offset);
+            assert_eq!(older, None, "{context}: {:?}", record.key);
+        }
+    }
+
+    /// Does something that a broker could do.
+    fn act(&mut self, random: &mut SplitMix64) -> Result<(), StorageError> {
+        let mut below = |n: u64| random.next_u64() % n;
+        match below(16) {
+            0..=5 => {
+                for _ in 0..=below(4) {
+                    let key = match below(12) {
+                        0 => String::new(),
+                        n => format!("key-{n}"),
+                    };
+                    let is_deletion = !key.is_empty() && below(4) == 0;
+                    let len = if below(20) == 0 { 400 } else { below(30) + 1 };
+                    let len = if is_deletion { 0 } else { len };
+                    let payload: Vec<u8> = (0..len).map(|_| below(256).to_le_bytes()[0]).collect();
+                    self.publish(key.as_bytes(), &payload)?;
+                }
+                self.sync()
+            }
+            6 => self.log.seal_active_segment(),
+            7 => {
+                self.clock.advance_millis(below(TTL_MS));
+                Ok(())
+            }
+            8 => self.log.reap_oldest_forced().map(|_| ()),
+            9 => {
+                let bounds = RetentionBounds {
+                    max_messages: 20 + below(60),
+                    ..RetentionBounds::default()
+                };
+                self.keep_house(bounds, &eager()).map(|_| ())
+            }
+            _ => self
+                .keep_house(RetentionBounds::default(), &eager())
+                .map(|_| ()),
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn a_log_is_always_as_good_as_one_without_compaction() {
+    let mut compacted = 0;
+    for seed in 0..60usize {
+        let mut random = SplitMix64::new(seed as u64);
+        // Few keys at a time, or few segments.
+        let config = CompactionConfig {
+            max_keys: [3, 5, 1_000][seed % 3],
+            max_source_segments: [1, 2, 8][seed / 3 % 3],
+            ..at_once()
+        };
+        let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+        for step in 0..400 {
+            let context = format!("seed {seed}, step {step}");
+            match random.next_u64() % 40 {
+                0 => rig = rig.restart(small()).unwrap(),
+                1 => compacted += rig.log.maybe_compact(&config).unwrap().dropped,
+                _ => rig.act(&mut random).unwrap(),
+            }
+            rig.check(&context);
+        }
+        rig.publish(b"", b"the end").unwrap();
+        rig.sync().unwrap();
+        rig.compact_all(&config);
+        rig.check_clean(&format!("seed {seed}, end"));
+    }
+    assert!(compacted > 1_000, "{compacted}");
+}
+
+/// The same with a disk that is full most of the time. Then a message can be refused, but none that was accepted is lost.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn a_full_disk_costs_no_message() {
+    let (mut refused, mut compacted) = (0, 0);
+    for seed in 200..260 {
+        let mut random = SplitMix64::new(seed);
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 100_000);
+        let config = LogConfig {
+            min_free_bytes: Some(400),
+            ..small()
+        };
+        let mut rig = Rig::open(fs, config).unwrap();
+        for step in 0..400 {
+            let context = format!("seed {seed}, step {step}");
+            match random.next_u64() % 40 {
+                0 => rig = rig.restart(config).unwrap(),
+                1..=4 => disk.set_free(random.next_u64() % 2_000),
+                5 => disk.set_free(100_000),
+                6..=7 => {
+                    let outcome = rig.log.maybe_compact(&at_once());
+                    compacted += outcome.map_or(0, |outcome| outcome.dropped);
+                }
+                _ => match rig.act(&mut random) {
+                    Err(StorageError::DiskFull(_)) => refused += 1,
+                    result => result.unwrap(),
+                },
+            }
+            rig.check(&context);
+        }
+        disk.set_free(100_000);
+        rig.publish(b"", b"the end").unwrap();
+        rig.sync().unwrap();
+        rig.compact_all(&at_once());
+        rig.check_clean(&format!("seed {seed}, end"));
+    }
+    assert!(refused > 100 && compacted > 1_000, "{refused}, {compacted}");
+}
+
+/// Does the same things as another run with this seed until something fails.
+fn run(fs: FaultFs<InMemoryFs>, seed: u64) -> (Option<Rig<FaultFs<InMemoryFs>>>, bool) {
+    let mut random = SplitMix64::new(seed);
+    let Ok(mut rig) = Rig::open(fs, small()) else {
+        return (None, false);
+    };
+    for _ in 0..150 {
+        if rig.act(&mut random).is_err() {
+            return (Some(rig), false);
+        }
+    }
+    (Some(rig), true)
+}
+
+/// Lets a broker be killed, or the computer lose its power, after each single change of a file or the directory.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn no_crash_costs_a_message() {
+    for seed in 100..103 {
+        let mut was_compacted = 0;
+        for changes in 1.. {
+            assert!(changes < 5_000);
+            let disk = InMemoryFs::new();
+            let (fs, control) = FaultFs::new(disk.clone());
+            control.stop_after(changes);
+            let (rig, is_complete) = run(fs, seed);
+            let Some(rig) = rig else {
+                continue;
+            };
+            if changes % 2 == 0 {
+                disk.simulate_power_loss_with(changes * 0x9E37_79B9);
+            }
+            let mut after = Rig {
+                log: Log::open(disk, Arc::clone(&rig.clock), small()).unwrap(),
+                clock: rig.clock,
+                published: rig.published,
+                synced: rig.synced,
+            };
+            let context = format!("seed {seed}, {changes} changes");
+            after.check(&context);
+            let ends = after.log.flushed_offset().get();
+            after.published.truncate(usize::try_from(ends).unwrap());
+            // What is left of the interrupted pass does no harm later.
+            after.publish(b"", b"the end").unwrap();
+            after.sync().unwrap();
+            after.compact_all(&at_once());
+            after.check_clean(&context);
+            let after = after.restart(small()).unwrap();
+            after.check_clean(&context);
+            was_compacted += usize::from(after.log.segment_count() < 5);
+            if is_complete {
+                break;
+            }
+        }
+        assert!(was_compacted > 100, "{was_compacted}");
+    }
+}
+
+/// The files of a log.
+fn len_of_segments(fs: &InMemoryFs) -> u64 {
+    let ids = segment_ids(fs).unwrap();
+    let len = |id| fs.open(&segment_file_name(id)).unwrap().len().unwrap();
+    ids.into_iter().map(len).sum()
+}
+
+#[test]
+fn nothing_happens_unless_it_is_turned_on() {
+    let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+    rig.publish_many(50, 2);
+    let outcome = rig.log.maybe_compact(&CompactionConfig::default());
+    assert_eq!(outcome.unwrap().compacted_segment_id, None);
+    assert_eq!(rig.check("").len(), 50);
+}
+
+/// The log takes no more space than its keys need, however long it is in use. What a pass has kept can go with the next one.
+#[test]
+fn a_compacted_log_does_not_grow() {
+    let disk = InMemoryFs::new();
+    let mut rig = Rig::open(disk.clone(), small()).unwrap();
+    for round in 0..40 {
+        rig.publish_many(30, 20);
+        rig.log
+            .maybe_compact(&CompactionConfig {
+                min_dirty_ratio_permille: 500,
+                ..at_once()
+            })
+            .unwrap();
+        let context = format!("round {round}");
+        rig.check(&context);
+        let len = len_of_segments(&disk);
+        assert!(len < 8 * 700, "{context}: {len}");
+    }
+}
+
+/// A pass is due when half of the finished segments is new, or anything is if there is no space.
+#[test]
+fn a_pass_waits_until_it_is_worth_it() {
+    let config = CompactionConfig {
+        min_dirty_ratio_permille: 500,
+        ..at_once()
+    };
+    let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+    // All of these stay.
+    rig.publish_many(100, 100);
+    rig.log.maybe_compact(&config).unwrap();
+    let finished = rig.log.segment_count() - 1;
+    let mut new = 0;
+    while rig.log.maybe_compact(&config).unwrap().dropped == 0 {
+        rig.publish_many(1, 1);
+        new = rig.log.segment_count() - 1 - finished;
+        assert!(new <= finished + 1);
+    }
+    assert!(
+        (finished - 1..=finished + 1).contains(&new),
+        "{new} of {finished}"
+    );
+
+    let limited = LogConfig {
+        max_total_bytes: 14 * 700,
+        ..small()
+    };
+    let mut rig = Rig::open(InMemoryFs::new(), limited).unwrap();
+    rig.publish_many(100, 100);
+    while !rig.log.is_at_capacity() {
+        assert_eq!(rig.log.maybe_compact(&config).unwrap().dropped, 0);
+        rig.publish_many(1, 1);
+    }
+    // If the oldest messages make room for new ones, that is no reason.
+    let patient = CompactionConfig {
+        when_full: false,
+        ..config
+    };
+    assert_eq!(rig.log.maybe_compact(&patient).unwrap().dropped, 0);
+    assert!(rig.log.maybe_compact(&config).unwrap().dropped > 0);
+    assert!(!rig.log.is_at_capacity());
+    rig.check("");
+}
+
+/// If compaction is turned off, the pass that is going on ends, and what it has written so far goes.
+#[test]
+fn a_pass_ends_when_compaction_is_turned_off() {
+    let bounds = RetentionBounds::default();
+    let mut unfinished = 0;
+    for steps in 1..50 {
+        let disk = InMemoryFs::new();
+        let mut rig = Rig::open(disk.clone(), small()).unwrap();
+        rig.publish_many(60, 6);
+        let mut is_busy = true;
+        for _ in 0..steps {
+            is_busy = is_busy && rig.keep_house(bounds, &eager()).unwrap();
+        }
+        if !is_busy {
+            assert!(unfinished > 0);
+            return;
+        }
+        let is_whole =
+            |rig: &Rig<InMemoryFs>| segment_ids(&disk).unwrap().len() == rig.log.segment_count();
+        unfinished += u32::from(!is_whole(&rig));
+        let off = CompactionConfig::default();
+        assert!(!rig.keep_house(bounds, &off).unwrap());
+        rig.keep_house(bounds, &off).unwrap();
+        rig.check("");
+        assert!(is_whole(&rig), "{steps}");
+    }
+    panic!("a pass has too many steps");
+}
+
+/// As older versions did not compact a segment twice, their logs can have messages in compacted segments that later ones
+/// supersede, and deletions that could not go because of them.
+#[test]
+fn what_older_versions_have_left_goes_too() {
+    let disk = InMemoryFs::new();
+    let mut rig = Rig::open(disk.clone(), small()).unwrap();
+    rig.publish(b"deleted", b"content").unwrap();
+    rig.publish_many(40, 3);
+    rig.publish(b"deleted", b"").unwrap();
+    rig.publish_many(40, 3);
+    let active = rig.log.active_segment_id();
+    let published = rig.published;
+    drop(rig.log);
+    let ids: Vec<u64> = (0..active).collect();
+    let (first, second) = ids.split_at(ids.len() / 2);
+    for (sources, new) in [(first, active + 1), (second, active + 2)] {
+        compacted::compact(&disk, sources, new, 0);
+        for &id in sources {
+            disk.remove(&segment_file_name(id)).unwrap();
+        }
+    }
+    let mut rig = Rig {
+        published,
+        ..Rig::open(disk, small()).unwrap()
+    };
+    let has_deleted = |rig: &Rig<InMemoryFs>| {
+        let records = rig.check("");
+        records.iter().filter(|r| r.key == "deleted").count()
+    };
+    assert_eq!(has_deleted(&rig), 2);
+    rig.clock.advance_millis(TTL_MS + 1);
+    rig.compact_all(&at_once());
+    rig.check_clean("");
+    assert_eq!(has_deleted(&rig), 0);
+}
+
+/// Damaged segments stay as they are, but the others are compacted. Deletions after the damaged one stay, too, because it can
+/// have older messages with the same keys.
+#[test]
+fn the_segments_around_a_damaged_one_are_compacted() {
+    let disk = InMemoryFs::new();
+    let mut rig = Rig::open(disk.clone(), small()).unwrap();
+    rig.publish_many(70, 5);
+    rig.publish(b"key-3", b"").unwrap();
+    rig.publish_many(2, 2);
+    rig.sync().unwrap();
+    let damaged = 25;
+    let segment = segment_ids(&disk).unwrap()[2];
+    let file = disk.open(&segment_file_name(segment)).unwrap();
+    let bytes = file.snapshot();
+    let content = b"content 0025";
+    let at = bytes
+        .windows(content.len())
+        .position(|bytes| bytes == content)
+        .unwrap();
+    file.write_all_at(b"C", at as u64).unwrap();
+
+    let accept = small().with_damaged_segments(DamagedSegments::Accept);
+    let mut rig = rig.restart(accept).unwrap();
+    rig.clock.advance_millis(TTL_MS + 1);
+    let is_damaged = |rig: &Rig<InMemoryFs>| {
+        let read = rig.log.read_range(Offset::new(damaged), 1, None);
+        matches!(read, Err(StorageError::Damaged(range)) if range.from == damaged)
+    };
+    let offsets = |rig: &Rig<InMemoryFs>| {
+        let mut offsets = Vec::new();
+        for offset in 0..rig.log.next_offset().get() {
+            let read = rig.log.read_range(Offset::new(offset), 1, None);
+            offsets.extend(read.iter().flatten().map(|record| record.offset.get()));
+        }
+        offsets.dedup();
+        offsets
+    };
+    // The second round is a restart that does not know of the damage yet.
+    for round in 0..2 {
+        rig.log.seal_active_segment().unwrap();
+        rig.log.maybe_compact(&at_once()).unwrap();
+        let left = offsets(&rig);
+        assert!(is_damaged(&rig));
+        assert!(segment_ids(&disk).unwrap().contains(&segment));
+        // One message is left of the segments before it, and all of its own.
+        assert!(left.len() < 25, "{left:?}");
+        assert!(left.contains(&70), "the deletion: {left:?}");
+        assert!(left.contains(&(damaged - 1)) && left.contains(&(damaged + 1)));
+        rig.publish_many(20, 2);
+        rig = rig.restart(accept).unwrap();
+        assert_eq!(rig.published.len(), 73 + 20 * (round + 1));
+    }
+
+    // When it is gone, so are its older messages, and the deletion can go.
+    while rig.log.earliest_offset().get() <= damaged {
+        rig.log.reap_oldest_forced().unwrap();
+    }
+    rig.compact_all(&at_once());
+    rig.check_clean("");
+    assert!(!offsets(&rig).contains(&70));
+}
+
+/// If the new messages have more keys than a pass can remember, the next ones go on.
+#[test]
+fn more_keys_than_fit_into_memory_take_more_passes() {
+    let config = CompactionConfig {
+        max_keys: 7,
+        ..at_once()
+    };
+    let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+    rig.publish_many(100, 40);
+    rig.log.seal_active_segment().unwrap();
+    let mut passes = 0;
+    loop {
+        let before = rig.check("").len();
+        rig.log.maybe_compact(&config).unwrap();
+        let after = rig.check("").len();
+        passes += 1;
+        assert!(passes < 50);
+        if after == 40 {
+            break;
+        }
+        assert!(after <= before);
+    }
+    assert!(passes > 5, "{passes}");
+}
+
+/// While a pass goes on, messages are published, and the oldest ones are deleted.
+#[test]
+fn a_pass_goes_on_when_its_segments_are_deleted() {
+    // After each number of steps
+    for steps in 0..40 {
+        let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+        rig.publish_many(100, 6);
+        let mut is_busy = false;
+        for _ in 0..steps {
+            let bounds = RetentionBounds::default();
+            is_busy = rig.keep_house(bounds, &eager()).unwrap();
+        }
+        let context = format!("{steps} steps");
+        // The limit for all logs of a tenant is reached.
+        let bounds = RetentionBounds {
+            max_messages: rig.log.durable_record_count() - 1,
+            ..RetentionBounds::default()
+        };
+        let done = rig.log.reap_with_active(bounds, u64::MAX);
+        assert!(done.failed.is_none(), "{context}: {done:?}");
+        assert_eq!(done.reaped.segments_reaped, 1, "{context}");
+        assert_eq!(done.is_busy, is_busy, "{context}");
+        for _ in 0..3 {
+            rig.log.reap_oldest_forced().unwrap();
+            rig.publish_many(4, 2);
+            rig.check(&context);
+        }
+        for _ in 0..200 {
+            rig.keep_house(RetentionBounds::default(), &eager())
+                .unwrap();
+            rig.check(&context);
+        }
+        rig.compact_all(&at_once());
+        rig.check_clean(&context);
+    }
+}
+
+/// The end of a log is cut off when a broker of a cluster has messages that the others do not. A pass that is going on must not
+/// bring them back, and others with the same offsets count as new.
+#[test]
+fn what_is_cut_off_does_not_come_back() {
+    let mut cuts = 0;
+    for steps in 0..30 {
+        let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+        rig.publish_many(35, 10);
+        // No message in front of the cut has one of these keys.
+        for i in 0..25 {
+            rig.publish(format!("other-{}", i % 5).as_bytes(), b"before the cut")
+                .unwrap();
+        }
+        rig.sync().unwrap();
+        for _ in 0..steps {
+            rig.keep_house(RetentionBounds::default(), &eager())
+                .unwrap();
+        }
+        let context = format!("{steps} steps");
+        match rig.log.truncate_to(Offset::new(35)) {
+            Err(StorageError::TruncateOutOfRange { .. }) => continue,
+            result => result.unwrap(),
+        };
+        cuts += 1;
+        rig.published.truncate(35);
+        rig.synced = 35;
+        rig.check(&context);
+        // The same offsets, but other messages.
+        rig.publish_many(20, 10);
+        rig.publish(b"", b"the end").unwrap();
+        rig.sync().unwrap();
+        let mut rig = rig.restart(small()).unwrap();
+        rig.compact_all(&at_once());
+        rig.check_clean(&context);
+    }
+    assert!(cuts > 5, "{cuts}");
+}
+
+/// If there is no space for a new segment, the pass leaves the old ones as they are, and a later one makes up for it.
+#[test]
+fn without_space_the_segments_stay() {
+    let bytes = 100_000;
+    let (fs, disk) = LimitedFs::new(InMemoryFs::new(), bytes);
+    let config = LogConfig {
+        min_free_bytes: Some(1_000),
+        ..small()
+    };
+    let mut rig = Rig::open(fs, config).unwrap();
+    rig.publish(b"key-0", b"").unwrap();
+    rig.publish_many(100, 12);
+    rig.log.seal_active_segment().unwrap();
+    rig.clock.advance_millis(TTL_MS + 1);
+    let used = bytes - disk.free();
+    disk.set_free(600);
+    for _ in 0..3 {
+        let outcome = rig.log.maybe_compact(&at_once()).unwrap();
+        assert_eq!(outcome.compacted_segment_id, None);
+        assert_eq!(rig.check("").len(), 101);
+    }
+    // There is space for a few messages.
+    disk.set_free(500 + 64 + 76 + 200);
+    rig.log.maybe_compact(&at_once()).unwrap();
+    rig.check("");
+    assert!(disk.free() > 840, "{}", disk.free());
+    disk.set_free(bytes);
+    rig.compact_all(&at_once());
+    rig.check_clean("");
+    assert!(used > 6_000 && rig.read().len() == 12);
+}
+
+/// With `CompactionMode::InBackground`, messages are published while a thread works on the log.
+#[test]
+#[cfg_attr(miri, ignore = "depends on time")]
+fn a_thread_compacts_the_log_while_messages_are_published() {
+    let config = CompactionConfig {
+        mode: CompactionMode::InBackground,
+        ..eager()
+    };
+    let disk = InMemoryFs::new();
+    let mut rig = Rig::open(disk.clone(), small()).unwrap();
+    let mut passes = 0;
+    let mut was_busy = false;
+    for _ in 0..10_000 {
+        rig.publish_many(5, 5);
+        let is_busy = rig.keep_house(RetentionBounds::default(), &config).unwrap();
+        passes += u32::from(was_busy && !is_busy);
+        was_busy = is_busy;
+        if passes == 5 {
+            break;
+        }
+        // The next pass waits for some time.
+        rig.clock.advance_millis(5_000);
+        if is_busy {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(passes, 5);
+    rig.check("");
+    assert!(rig.read().len() < rig.published.len() / 2);
+
+    // A stop does not wait until the pass is over, and the next start tidies up.
+    for _ in 0..1_000 {
+        rig.publish_many(5, 5);
+        rig.clock.advance_millis(5_000);
+        if rig.keep_house(RetentionBounds::default(), &config).unwrap() {
+            break;
+        }
+    }
+    let mut rig = rig.restart(small()).unwrap();
+    rig.check("after a restart");
+    rig.compact_all(&at_once());
+    rig.check_clean("in the end");
+}
+
+fn on_faulty_disk() -> (Rig<FaultFs<InMemoryFs>>, FaultControl) {
+    let (fs, control) = FaultFs::new(InMemoryFs::new());
+    (Rig::open(fs, small()).unwrap(), control)
+}
+
+/// A pass has only a small part of a segment in memory, however long the segments are.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn a_pass_reads_a_little_at_a_time() {
+    let (fs, control) = FaultFs::new(InMemoryFs::new());
+    let config = LogConfig {
+        max_segment_bytes: 4 << 20,
+        ..LogConfig::default()
+    };
+    let mut rig = Rig::open(fs, config).unwrap();
+    for i in 0..10_000 {
+        let payload = [0; 1_000];
+        rig.publish(format!("key-{}", i % 5_000).as_bytes(), &payload)
+            .unwrap();
+    }
+    rig.sync().unwrap();
+    let _ = control.take_largest_read();
+    let outcome = rig.log.maybe_compact(&at_once()).unwrap();
+    assert!(outcome.survivors > 1_000 && outcome.dropped > 1_000);
+    let largest = control.take_largest_read();
+    assert!(largest <= 256 * 1024, "{largest}");
+    rig.check("");
+}
+
+/// After a failure, the log is as before, and the next pass comes later, but nothing else has to wait for it.
+#[test]
+fn a_failed_pass_changes_nothing() {
+    let mut failures = 0;
+    for failing in 1.. {
+        assert!(failing < 200);
+        let (mut rig, control) = on_faulty_disk();
+        rig.publish_many(60, 6);
+        control.fail_change_on(failing);
+        let bounds = RetentionBounds::default();
+        let result = rig.keep_house(bounds, &at_once());
+        let context = format!("change {failing}");
+        rig.check(&context);
+        if control.is_failure_pending() {
+            assert!(result.is_ok(), "{context}");
+            break;
+        }
+        rig.publish_many(1, 1);
+        if result.is_err() {
+            failures += 1;
+            // It waits for a while.
+            let count = rig.log.segment_count();
+            rig.keep_house(bounds, &at_once()).unwrap();
+            assert_eq!(rig.log.segment_count(), count, "{context}");
+        }
+        rig.clock.advance_millis(10_000);
+        rig.keep_house(bounds, &at_once()).unwrap();
+        rig.compact_all(&at_once());
+        rig.check_clean(&context);
+    }
+    assert!(failures > 10, "{failures}");
+}

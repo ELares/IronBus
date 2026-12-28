@@ -144,6 +144,7 @@ reject a non-numeric value as a usage error before the broker opens.
 | `--max-retained-bytes <bytes>` | u64 | `0` = off (`DEFAULT_MAX_RETAINED_BYTES`) | bytes | Size-based retention: reap whole old fully-consumed sealed segments while the durable log exceeds this many record bytes. |
 | `--max-age-ms <ms>` | u64 | `0` = off (`DEFAULT_MAX_AGE_MS`) | milliseconds | Age-based retention: reap a fully-consumed sealed segment whose newest record is older than this. The active segment is finished in time, so a message goes at most about an eighth of this time later than it could. |
 | `--max-messages <n>` | u64 | `0` = off (`DEFAULT_MAX_MESSAGES`) | messages | Count-based retention: reap oldest fully-consumed sealed segments while the total durable record count exceeds this bound. |
+| `--compact` | flag | off | | Only keep the last message of each key, and all messages without one ([COMPACTION.md](COMPACTION.md)). Refused together with `--encryption-key-file` and with `--cluster-id`. |
 | `--max-groups <n>` | usize | `1024` (`DEFAULT_MAX_GROUPS`, aliased to `ironbus_server::engine::DEFAULT_MAX_GROUPS`); `0` = unlimited | count | Cap on live work-groups. A new NAMED group past the cap is rejected; the default group is exempt and never counted. |
 | `--max-streams <n>` | usize | `1024` (`DEFAULT_MAX_STREAMS`); `0` = unlimited | count | Cap on named streams. Each partition or priority lane counts as one. A new stream past the cap is rejected; the default stream is never counted. |
 | `--max-open-streams <n>` | usize | `1024` (`DEFAULT_MAX_OPEN_STREAMS`); `0` = as many as there are files for | count | Cap on the streams without partitions that are open at the same time. The one that was not used for the longest time is closed, and opened again when it is used. The broker lowers this if it cannot open enough files ([CONFIG.md](CONFIG.md#open-files)). |
@@ -247,7 +248,9 @@ here. Each row below is a pinned decision, not an accident:
 - `--compact` (#337): LEGAL, allowed and documented rather than refused. Compaction rewrites
   sealed segments in RAM exactly as on disk; for a keyed changelog topic it genuinely RECLAIMS
   RAM under the byte cap, so refusing it would remove a real tool. For a non-keyed workload it
-  is pointless (it only spends CPU), which is exactly as true on disk.
+  is pointless (it only spends CPU), which is exactly as true on disk. While it writes a new
+  segment, the store can take a quarter of `--max-total-bytes` more, which counts for
+  `--ram-ceiling-bytes`.
 - `--durability-level` / `--flush-interval-ms` / `--flush-max-bytes` / `--async-loss-ack`: LEGAL
   but VACUOUS. There is no fsync on the in-memory filesystem, so every level yields the same
   RAM-only loss contract; the gates are still enforced uniformly (`async`/`none` still demand
@@ -301,6 +304,7 @@ it). With no `--profile`, the default profile is `balanced`, whose values ARE th
 | `--max-retained-bytes` | `IRONBUS_MAX_RETAINED_BYTES` |
 | `--max-age-ms` | `IRONBUS_MAX_AGE_MS` |
 | `--max-messages` | `IRONBUS_MAX_MESSAGES` |
+| `--compact` | `IRONBUS_COMPACT` |
 | `--max-groups` | `IRONBUS_MAX_GROUPS` |
 | `--max-streams` | `IRONBUS_MAX_STREAMS` |
 | `--max-open-streams` | `IRONBUS_MAX_OPEN_STREAMS` |

@@ -18,7 +18,7 @@
 //! the one before.
 
 use bytes::Bytes;
-use ironbus_core::codec;
+use ironbus_core::codec::{self, RecordView};
 use ironbus_core::format::{
     header_offsets, FORMAT_VERSION, RECORD_HEADER_LEN, RECORD_SUBJECT_LEN_PREFIX,
     RECORD_TRAILER_LEN, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN,
@@ -158,6 +158,13 @@ impl Window {
     }
 }
 
+/// The number at the place `at` of the record `frame`.
+fn field(frame: &[u8], at: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&frame[at..at + 8]);
+    u64::from_le_bytes(bytes)
+}
+
 fn to_usize(n: u64) -> Result<usize, StorageError> {
     usize::try_from(n).map_err(|_| StorageError::SegmentFull)
 }
@@ -253,6 +260,17 @@ fn end_range(written: u64) -> std::ops::RangeInclusive<u64> {
     written.saturating_sub(behind)..=written.saturating_add(TOTAL_LEN_BYTES - 1)
 }
 
+/// A record that has been read, and where it is.
+#[derive(Debug)]
+pub(crate) struct Frame<'a> {
+    pub(crate) offset: u64,
+    /// How many bytes it has in the file.
+    pub(crate) len: u64,
+    pub(crate) record: RecordView<'a>,
+    /// The subject that it was published on, if any.
+    pub(crate) subject: &'a [u8],
+}
+
 /// What a walk finds where a record should start.
 enum Found {
     /// The record, intact.
@@ -333,6 +351,39 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         Ok(damaged)
     }
 
+    /// Hands the records from `from` to `to` to `take` until that returns `false`. If it gets to a damaged one before that,
+    /// it returns the position of this one.
+    pub(crate) fn read_records(
+        &self,
+        from: Position,
+        to: Position,
+        mut take: impl FnMut(&Frame<'_>) -> Result<bool, StorageError>,
+    ) -> Result<Option<Position>, StorageError> {
+        let is_sparse = self.header().is_compacted();
+        let mut window = Window::new((from.1, to.1), false);
+        let mut at = from;
+        while if is_sparse { at.1 < to.1 } else { at.0 < to.0 } {
+            let Ok((offset, bytes)) = self.bytes_at(&mut window, at, to)? else {
+                return Ok(Some(at));
+            };
+            let len = bytes.len() as u64;
+            let Ok((record, subject, _, _)) = codec::decode_with_names(bytes) else {
+                return Ok(Some(at));
+            };
+            let frame = Frame {
+                offset,
+                len,
+                record,
+                subject,
+            };
+            if !take(&frame)? {
+                break;
+            }
+            at = (offset + 1, at.1 + len);
+        }
+        Ok(None)
+    }
+
     /// Walks backwards from `to` and returns the position of the record closest to `at` that can be reached.
     /// The record at `at` itself is damaged, so this is always a later position.
     fn reach_back(&self, at: Position, to: Position) -> Result<Position, StorageError> {
@@ -383,6 +434,37 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         })
     }
 
+    /// The record at the position `at`, which ends at `to` or before, with its offset. Its body can still be damaged. In a
+    /// compacted segment, `at` has the lowest offset that it can have. If there is no such record, this returns why.
+    fn bytes_at<'w>(
+        &self,
+        window: &'w mut Window,
+        at: Position,
+        to: Position,
+    ) -> Result<Result<(u64, &'w [u8]), ReasonCode>, StorageError> {
+        let left = to.1.saturating_sub(at.1);
+        let head = window.get(self, at.1, at.1 + left.min(HEAD_BYTES))?;
+        let len = match codec::decoded_len(head) {
+            Ok(len) if len as u64 <= left => len as u64,
+            Ok(_) => return Ok(Err(ReasonCode::CorruptRecordBody)),
+            Err(_) => return Ok(Err(ReasonCode::CorruptRecordHeader)),
+        };
+        let frame = window.get(self, at.1, at.1 + len)?;
+        let header = self.header();
+        let index = field(frame, header_offsets::SEQ).wrapping_sub(header.base_seq.get());
+        let offset = header.base_offset.get().wrapping_add(index);
+        let is_expected = if header.is_compacted() {
+            (at.0..to.0).contains(&offset)
+        } else {
+            offset == at.0
+        };
+        Ok(if is_expected {
+            Ok((offset, frame))
+        } else {
+            Err(ReasonCode::SequenceGap)
+        })
+    }
+
     /// What is at the position `at`, where a record should start that ends at `to` or before. In a compacted segment, `at` has
     /// the lowest offset that it can have.
     fn look_at(
@@ -391,41 +473,22 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         at: Position,
         to: Position,
     ) -> Result<Found, StorageError> {
-        let left = to.1.saturating_sub(at.1);
-        let head = window.get(self, at.1, at.1 + left.min(HEAD_BYTES))?;
-        let len = match codec::decoded_len(head) {
-            Ok(len) if len as u64 <= left => len as u64,
-            Ok(_) => return Ok(Found::Nothing(ReasonCode::CorruptRecordBody)),
-            Err(_) => return Ok(Found::Nothing(ReasonCode::CorruptRecordHeader)),
+        let (offset, frame) = match self.bytes_at(window, at, to)? {
+            Ok(found) => found,
+            Err(reason) => return Ok(Found::Nothing(reason)),
         };
-        let frame = window.get(self, at.1, at.1 + len)?;
-        let field = |at: usize| {
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(&frame[at..at + 8]);
-            u64::from_le_bytes(bytes)
-        };
-        let header = self.header();
-        let index = field(header_offsets::SEQ).wrapping_sub(header.base_seq.get());
-        let offset = header.base_offset.get().wrapping_add(index);
-        let is_expected = if header.is_compacted() {
-            (at.0..to.0).contains(&offset)
-        } else {
-            offset == at.0
-        };
-        if !is_expected {
-            return Ok(Found::Nothing(ReasonCode::SequenceGap));
-        }
         // An encrypted record can be checked without its key: the checksum covers the encrypted bytes.
-        let intact = if header.is_encrypted() {
+        let intact = if self.header().is_encrypted() {
             codec::decode_encrypted(frame).is_ok()
         } else {
             codec::decode(frame).is_ok()
         };
+        let len = frame.len() as u64;
         Ok(if intact {
             Found::Intact {
                 offset,
                 len,
-                timestamp_ms: field(header_offsets::TIMESTAMP),
+                timestamp_ms: field(frame, header_offsets::TIMESTAMP),
             }
         } else {
             Found::BadBody { offset, len }

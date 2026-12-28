@@ -150,6 +150,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use ironbus_storage::admin::ResetTarget;
+use ironbus_storage::compaction::{CompactionConfig, CompactionMode, DEFAULT_MAX_KEYS};
 
 #[cfg(all(unix, not(feature = "zstd")))]
 use ironbus_core::compress::NoDictionaries;
@@ -1033,7 +1034,7 @@ USAGE:
                   [--backoff-ms <ms,ms,...>] [--max-in-flight <n>]
                   [--consumer-credit <n>] [--consumer-credit-bytes <n>] [--consume-longpoll-ms <ms>]
                   [--max-segment-bytes <n>] [--max-total-bytes <bytes>] [--min-free-bytes <bytes>]
-                  [--max-retained-bytes <bytes>] [--max-age-ms <ms>] [--max-messages <n>]
+                  [--max-retained-bytes <bytes>] [--max-age-ms <ms>] [--max-messages <n>] [--compact]
                   [--max-groups <n>] [--max-streams <n>] [--max-open-streams <n>]
                   [--group-idle-evict-ms <ms>]
                   [--disk-full-policy <drop-new|drop-oldest>]
@@ -1190,6 +1191,9 @@ Notes:
     --max-age-ms (a segment whose newest record is older than this many milliseconds), and
     --max-messages (total record count). A segment is reaped if ANY enabled bound trips, oldest
     first, never below the slowest consumer's committed offset, never the active segment.
+    --compact (off by default) only keeps the last message of each key, and all messages without a key,
+    whether or not they were read. It is for topics where only the current value of each key matters.
+    It does not work with --encryption-key-file, nor in a cluster. See docs/COMPACTION.md.
     --max-groups (default 1024, 0 = unlimited) caps the number of live work-groups, including the
     default group, so once the wire can name groups a client cannot exhaust memory by naming
     endless groups. A new named group past the cap is rejected; the default group is never counted.
@@ -5203,6 +5207,13 @@ fn validate_serve_invocation(
                 .to_string(),
         ));
     }
+    if cluster.is_some() && config.compact {
+        return Err(CliError::Usage(
+            "`--compact` is not supported in a cluster (`--cluster-id`) yet: a node would also compact messages that the \
+             others do not have. Disable one of them."
+                .to_string(),
+        ));
+    }
     // The cross-cluster GEO plane (#623) is likewise DURABLE: a mirror/source keeps its applied records
     // in a local on-disk log + a durable resume cursor (`geo.cursor`) so it resumes across a restart.
     // Under `--storage memory` it would lose both on every stop (re-pulling the whole origin each boot),
@@ -5505,6 +5516,21 @@ fn validate_durability(config: &ServeConfig) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Whether and how the broker compacts its logs. The keys that it remembers for that take at most a 32nd of the
+/// `--ram-ceiling-bytes`, if there is such a ceiling.
+fn compaction_config(config: &ServeConfig) -> CompactionConfig {
+    let max_keys = match config.ram_ceiling_bytes {
+        0 => DEFAULT_MAX_KEYS,
+        ceiling => CompactionConfig::keys_in(ceiling / 32).min(DEFAULT_MAX_KEYS),
+    };
+    CompactionConfig {
+        enabled: config.compact,
+        mode: CompactionMode::InBackground,
+        max_keys,
+        ..CompactionConfig::default()
+    }
+}
+
 /// The REFUSE-TO-BOOT RAM guard (#115, #19, #10): when `--ram-ceiling-bytes` is set (non-zero), the
 /// broker refuses to start if the WORST-CASE bounded-buffer footprint the configured caps imply
 /// PROVABLY exceeds the ceiling. The verdict is a pure function of the config (no live RSS, which at
@@ -5584,6 +5610,14 @@ fn validate_ram_ceiling(config: &ServeConfig) -> Result<(), CliError> {
         // above); when set the engine's per-prepare byte accounting holds the resident sum under it, so
         // the guard charges the exact budget — the txn sibling of `consumer_credit_bytes` on term 1.
         max_prepared_bytes: config.max_prepared_bytes,
+        // In memory, a new segment is there next to the ones whose place it takes. It is as long as any other, and that is a
+        // quarter of the store at most.
+        compaction_bytes: match config.storage {
+            StorageArg::Memory if config.compact => compaction_config(config)
+                .memory_bytes()
+                .saturating_add(config.max_segment_bytes.min(config.max_total_bytes / 4)),
+            StorageArg::Memory | StorageArg::Disk => compaction_config(config).memory_bytes(),
+        },
     };
     match ironbus_server::rss::fits_under_ram_ceiling(&footprint) {
         ironbus_server::rss::RamCeilingVerdict::Disabled
@@ -5704,13 +5738,9 @@ struct ServeConfig {
     /// segments while the log's total record count is over this many messages. `0` = disabled,
     /// the default.
     max_messages: u64,
-    /// OPT-IN key-based log compaction (#337), OFF by default. When `true` the broker enables the
-    /// off-hot-path compactor: after each produce-path reaper run it runs one rate-limited pass over
-    /// a run of adjacent dirty SEALED segments, rewriting the survivors (the latest record per key,
-    /// keeping their ORIGINAL sparse offsets) into a fresh v2 compacted segment. It is for
-    /// changelog / state-snapshot topics where only the latest value per key matters, and it costs
-    /// CPU + flash, so a general durable queue leaves it OFF (the default). It never touches the
-    /// active segment, so it never blocks an append. See `docs/COMPACTION.md`.
+    /// OPT-IN key-based log compaction (#337), OFF by default: only the last message of each key stays, and all
+    /// messages without one. It is for topics where only the current value of each key matters. See
+    /// `docs/COMPACTION.md`.
     compact: bool,
     /// The cap on the number of live work-groups, including the default (refs #240, #9, #10):
     /// bounds consumer-state memory once the wire can name groups, so an unauthenticated client
@@ -10105,10 +10135,6 @@ fn cmd_serve(
         config.max_retained_bytes,
         config.max_age_ms,
         config.max_messages,
-        // The #337 key-compaction opt-in is read only on the Unix serve path (it enables the
-        // engine's off-hot-path compactor), so the non-Unix stub must consume it too or the Windows
-        // `-D warnings` build trips field-never-read, invisible to a macOS reviewer (the recurring
-        // #288/#99 footgun).
         config.compact,
         config.max_groups,
         config.max_streams,
@@ -10643,12 +10669,7 @@ fn open_engine_with<F: Filesystem + Clone>(
         max_results: ironbus_core::txn::TxnConfig::results_for(config.max_prepared),
         timeout_ms: config.txn_timeout_ms,
     });
-    // Enable OPT-IN key compaction (#337) when `--compact` was passed (OFF by default). It runs the
-    // off-hot-path compactor after each produce-path reaper run; it never touches the active segment,
-    // so it cannot block an append. A broker without `--compact` is byte-for-byte unchanged.
-    if config.compact {
-        engine.set_compaction_config(ironbus_storage::compaction::CompactionConfig::enabled());
-    }
+    engine.set_compaction_config(compaction_config(config));
     // Declare the key_shared groups (#64) server-side: a configured group enters key_shared mode
     // when a consumer first subscribes. An empty slice is a no-op, so every group stays competing.
     engine.set_configured_key_shared_groups(key_shared_groups.iter().cloned());
@@ -18173,6 +18194,34 @@ mod tests {
         assert!(!is_accepted(&[group, ceiling].concat()));
     }
 
+    /// The keys that a compaction remembers count for the ceiling. If that is low, it remembers fewer of them.
+    #[test]
+    fn a_compaction_counts_for_the_ram_ceiling() {
+        let config = |args: &[&str]| parse_serve_flags(&serve_args(args)).unwrap().config;
+        let is_accepted = |args: &[&str]| validate_serve_config(&config(args)).is_ok();
+        let tiny = ["--profile", "edge-tiny", "--compact"];
+        let lower = [&tiny[..2], &["--ram-ceiling-bytes", "65000000"]].concat();
+        assert!(is_accepted(&tiny));
+        assert!(is_accepted(&lower));
+        assert!(!is_accepted(&[&lower[..], &["--compact"]].concat()));
+
+        let max_keys = |args: &[&str]| compaction_config(&config(args)).max_keys;
+        assert_eq!(max_keys(&tiny), 57_344);
+        assert_eq!(max_keys(&["--compact"]), DEFAULT_MAX_KEYS);
+        let generous = ["--compact", "--ram-ceiling-bytes", "100000000000"];
+        assert_eq!(max_keys(&generous), DEFAULT_MAX_KEYS);
+        let off = compaction_config(&config(&[]));
+        assert!(!off.enabled && off.memory_bytes() == 0);
+
+        // In memory, there must be room for a quarter of the store, too.
+        let in_memory = |bytes: &str, more: &[&str]| {
+            let store = ["--storage", "memory", "--ephemeral-loss-ack"];
+            is_accepted(&[&tiny[..2], &store, &["--max-total-bytes", bytes], more].concat())
+        };
+        assert!(in_memory("2400000", &[]) && !in_memory("2500000", &[]));
+        assert!(in_memory("230000", &["--compact"]) && !in_memory("250000", &["--compact"]));
+    }
+
     #[test]
     fn validate_refuses_edge_tiny_with_a_blown_up_max_prepared() {
         // #909: edge-tiny FITS at its lowered `--max-prepared` (2 slots), but restoring the shipped
@@ -22876,6 +22925,20 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             ),
             other => panic!("expected a Usage error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn compaction_is_refused_in_a_cluster() {
+        let check = |more: &[&str]| {
+            let args = ["serve", "--check-only", "--data-dir", "/tmp/never-created"];
+            run(&argv(&[&args, more].concat()), &mut Vec::new())
+        };
+        let cluster = ["--cluster-id", "1", "--cluster-peer", "1=127.0.0.1:7400"];
+        check(&["--compact"]).unwrap();
+        check(&cluster).unwrap();
+        let refused = check(&[&cluster[..], &["--compact"]].concat()).unwrap_err();
+        assert_eq!(refused.exit_code(), EXIT_USAGE);
+        assert!(refused.to_string().contains("in a cluster"), "{refused}");
     }
 
     #[test]

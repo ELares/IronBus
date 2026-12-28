@@ -13,17 +13,18 @@
 //!
 //! How the two clean compacted segments are placed on ONE disk (a pass committed a compacted segment, but
 //! neither its originals nor it were deleted before a later pass re-compacted the originals and committed a
-//! SECOND compacted segment): `compact_run` leaves the deletion of the sources to its caller, so running it
+//! SECOND compacted segment): the helper `compacted::compact` does not delete the sources, so running it
 //! twice over the same ones writes the LOWER-id and then the HIGHER-id compacted segment. The result is two
 //! committed, CRC-valid compacted segments whose covered ranges overlap, exactly as recovery must reconcile.
 
 use ironbus_core::clock::ManualClock;
 use ironbus_core::types::Offset;
-use ironbus_storage::compaction::{compact_run, CompactionConfig};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::log::{Append, Log, LogConfig};
 use ironbus_storage::naming::{segment_file_name, segment_ids};
 use ironbus_storage::segment::{OwnedRecord, SegmentReader};
+
+mod compacted;
 
 /// A tiny cap so a handful of keyed records roll into several sealed segments (multiple adjacent
 /// compaction sources, and a low-id source segment 0 distinct from the rest for the sub-range arm).
@@ -87,18 +88,7 @@ fn sealed_source_ids(fs: &InMemoryFs) -> (Vec<u64>, u64) {
 fn reference_survivors() -> Vec<OwnedRecord> {
     let (fs, _head) = build_dirty_log();
     let (sources, _active) = sealed_source_ids(&fs);
-    let out = compact_run(
-        &fs,
-        &ManualClock::new(),
-        &CompactionConfig::enabled(),
-        &sources,
-        HIGHER_ID,
-    )
-    .unwrap();
-    assert!(
-        out.compacted_segment_id.is_some() && out.survivors > 0,
-        "the reference full compaction produced a committed compacted segment"
-    );
+    compacted::compact(&fs, &sources, HIGHER_ID, 0);
     let recovered = Log::open(fs, ManualClock::new(), small_config()).unwrap();
     assert!(
         recovered.loss_report().is_empty(),
@@ -140,12 +130,10 @@ fn two_overlapping_compacted(lower_is_full: bool) -> InMemoryFs {
     } else {
         &full_sources[1..]
     };
-    let clock = ManualClock::new();
-    let cfg = CompactionConfig::enabled();
-    compact_run(&fs, &clock, &cfg, lower_sources, LOWER_ID).unwrap();
+    compacted::compact(&fs, lower_sources, LOWER_ID, 0);
 
     // Pass 2: write the HIGHER-id compacted segment over the FULL original run.
-    compact_run(&fs, &clock, &cfg, &full_sources, HIGHER_ID).unwrap();
+    compacted::compact(&fs, &full_sources, HIGHER_ID, 0);
 
     // The disk now holds the two committed compacted segments, an overlapping-covered-range pair recovery
     // must reconcile.

@@ -7,7 +7,6 @@ use ironbus_core::clock::ManualClock;
 use ironbus_core::codec;
 use ironbus_core::format::{COMPACTION_META_LEN, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN};
 use ironbus_core::types::{Offset, RecordFlags};
-use ironbus_storage::compaction::{compact_run, CompactionConfig};
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::fault::FaultFs;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
@@ -19,6 +18,8 @@ use ironbus_storage::segment::{OwnedRecord, StorageError};
 use ironbus_storage::sim::SplitMix64;
 use std::ops::Range;
 use std::sync::Arc;
+
+mod compacted;
 
 type TestLog = Log<InMemoryFs, ManualClock>;
 
@@ -80,8 +81,7 @@ impl Compacted {
         let mut ids = Vec::new();
         for (&(first, end), id) in runs.iter().zip(8..) {
             let run: Vec<u64> = (first..end).collect();
-            let clock = ManualClock::at_unix_millis(NOW);
-            compact_run(&fs, &clock, &CompactionConfig::enabled(), &run, id).unwrap();
+            compacted::compact(&fs, &run, id, NOW);
             for id in run {
                 fs.remove(&segment_file_name(id)).unwrap();
             }
