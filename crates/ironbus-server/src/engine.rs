@@ -652,8 +652,8 @@ pub struct EngineConfig {
     pub sync_max_dirty_bytes: u64,
     /// The PER-RECORD payload compression codec for NEW writes (#430, refs #387, #12, #75; ADR-0003):
     /// the produce path compresses each record's payload into the self-describing stored object
-    /// (the 9-byte descriptor then the codec stream) behind [`RecordFlags::COMPRESSED`], applied at
-    /// the single append seam ([`Engine::append_no_sync`]) so every produce entry (single produce,
+    /// (the 9-byte descriptor then the codec stream) behind [`RecordFlags::COMPRESSED`], applied before
+    /// a message is appended to whatever log it belongs to, so every produce entry (single produce,
     /// the actor's group-commit drain, dedup) and every downstream byte account (CRC, caps, segment
     /// roll, `durable_record_bytes`, the #118 write-amp meters) sees the STORED bytes.
     ///
@@ -6417,6 +6417,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(outcome);
         }
         let is_first = mark.is_some() && !self.known_named_streams.contains(&id);
+        let mut stored = Vec::new();
+        let compressed = self.compressed(message, &mut stored);
+        let message = compressed.as_ref().unwrap_or(message);
         let marked_headers;
         let marked;
         let message = match &mark {
@@ -6453,6 +6456,31 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         self.wake_all(&LogId { stream: id, part });
         Ok(AppendOutcome::Appended(offset))
+    }
+
+    /// The message as it is stored, if the broker compresses it. `stored` is empty before, and has the payload then.
+    ///
+    /// It leaves a message as it is if that would not make it smaller, if the producer has compressed it, and if its payload is
+    /// so long that no client would decompress it again ([`DEFAULT_MAX_DECOMPRESSED_BYTES`]).
+    fn compressed<'a>(&self, message: &Append<'a>, stored: &'a mut Vec<u8>) -> Option<Append<'a>> {
+        let len = message.payload.len();
+        if self.compress.codec == Codec::None
+            || message.flags.contains(RecordFlags::COMPRESSED)
+            || len < self.compress.raw_store_threshold
+            || len > DEFAULT_MAX_DECOMPRESSED_BYTES as usize
+        {
+            return None;
+        }
+        // It does not fail for a payload of this size. If it did, the message would be stored as it is.
+        let compressed = compress_payload(message.payload, &self.compress).ok()?;
+        compressed.compressed.then(|| {
+            *stored = compressed.stored;
+            Append {
+                flags: message.flags.with(RecordFlags::COMPRESSED),
+                payload: stored,
+                ..*message
+            }
+        })
     }
 
     /// Whether the messages of the named stream `id` are in a log of its own, and not in several ones or in one with
@@ -8000,7 +8028,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// half of group commit (#177): the append actor drains a batch of pending appends through here,
     /// then issues ONE `commit_batch` covering them all.
     ///
-    /// This is also the single write-path COMPRESSION seam (#430, ADR-0003): with a non-`None`
+    /// This is also the write-path COMPRESSION seam of the default stream (#430, ADR-0003): with a non-`None`
     /// [`EngineConfig::compression`] codec, the payload is compressed HERE, before
     /// `append_making_room`, so the CRC, the byte-cap and segment-roll checks,
     /// `durable_record_bytes`, and the #118 write-amp meters all account the STORED bytes. The two
@@ -8129,59 +8157,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 return Err(EngineError::DueTimeInjected { due_unix_ms })
             }
         };
-        // The write-path compression seam (#430, ADR-0003). The pass-through guard on an ALREADY
-        // COMPRESSED message is load-bearing: the wire legally delivers bit 0 set (a producer may
-        // publish a pre-compressed stored object), and compressing it again would wrap a
-        // descriptor in a descriptor and decode to garbage. (The DLQ redrive also re-injects
-        // records carrying the flag, but it appends via `Log::append` directly and never reaches
-        // this seam; the flag is preserved verbatim there.)
-        //
-        // Store RAW when the payload exceeds the readers' per-unit decompressed cap
-        // (`DEFAULT_MAX_DECOMPRESSED_BYTES`): every shipped reader (the client fetch decode, the
-        // CLI dump/peek) rejects a compressed descriptor whose claimed `uncompressed_len` is over
-        // that cap BEFORE allocating (the #76 bomb guard), so compressing such a payload would
-        // durably ACK a record those readers refuse with `DecompressedTooLarge` (a consumer stall
-        // on a pseudo-poison record). The write side must never emit a record the shipped read
-        // side refuses; a raw store never consults the cap, so an over-cap record (legal up to
-        // the record bound) stays readable everywhere.
-        let comp;
-        let stored;
-        let to_append: &Append<'_> = if self.compress.codec == Codec::None
-            || message.flags.contains(RecordFlags::COMPRESSED)
-            || message.payload.len() > DEFAULT_MAX_DECOMPRESSED_BYTES as usize
-        {
-            message
-        } else {
-            match compress_payload(message.payload, &self.compress) {
-                Ok(c) if c.compressed => {
-                    comp = c;
-                    stored = Append {
-                        timestamp_ms: message.timestamp_ms,
-                        flags: message.flags.with(comp.flag()),
-                        key: message.key,
-                        headers: message.headers,
-                        payload: &comp.stored,
-                    };
-                    &stored
-                }
-                // A raw store (the sub-threshold or never-expand guard fired, the stored bytes
-                // are the payload byte-for-byte) or a compress error (only `PayloadTooLarge`,
-                // unreachable for wire-bounded payloads under the record cap): append the
-                // ORIGINAL message unchanged, so the produce error taxonomy is exactly the
-                // historical one and a raw-stored record is byte-identical to a no-compression
-                // write.
-                _ => message,
-            }
-        };
-        // Trust the off-actor precomputed checksum ONLY when the stored body IS the producer's
-        // original body (the pass-through path). If the compression seam substituted `to_append =
-        // &stored`, the body differs, so drop the precomputed value and let the codec recompute over
-        // the compressed bytes. `ptr::eq` distinguishes the pass-through (`to_append == message`) from
-        // the compressed store (`to_append == &stored`).
-        let effective_precomputed = if core::ptr::eq(to_append, message) {
-            precomputed
-        } else {
-            None
+        let mut stored = Vec::new();
+        let compressed = self.compressed(message, &mut stored);
+        // The checksums are those of the message as the producer has sent it.
+        let (to_append, effective_precomputed) = match &compressed {
+            Some(compressed) => (compressed, None),
+            None => (message, precomputed),
         };
         // The mark comes last, because it has the checksums of everything else as it is stored. Besides, a delay that is cut
         // off at the end of the headers must not go on in it.
@@ -24120,6 +24101,95 @@ mod tests {
         )
         .unwrap();
         assert_eq!(back, original, "the decode recovers the original payload");
+    }
+
+    /// The messages of each kind of stream are compressed if that makes them smaller. A message that the producer has numbered
+    /// is still recognised when it comes again, also after a restart.
+    #[test]
+    fn all_streams_have_compressed_messages() {
+        use ironbus_core::compress::{decompress_payload, NoDictionaries};
+        for kind in kinds::<InMemoryFs>() {
+            let name = kind.name;
+            let config = EngineConfig {
+                storage_mode: kind.storage_mode,
+                ..lz4_config()
+            };
+            let disk = InMemoryFs::new();
+            let open = || Engine::open(disk.clone(), Arc::new(ManualClock::new()), config.clone());
+            let mut e = open().unwrap();
+            (kind.declare)(&mut e).unwrap();
+            let payloads = [
+                (compressible(5_000), true),
+                (incompressible(5_000), false),
+                (compressible(20), false),
+            ];
+            let publish = |e: &mut TestEngine<_>, number: usize| {
+                let to = Destination {
+                    stream: kind.stream,
+                    subject: b"",
+                    priority: 0,
+                };
+                let request = DedupRequest {
+                    producer_id: b"producer",
+                    epoch: 1,
+                    msg_id: b"",
+                    seq: Some(number as u64),
+                };
+                let message = part_keyed(b"key", &payloads[number].0);
+                let outcome = e.publish(&to, &message, Some(request)).unwrap();
+                e.commit_batch().unwrap();
+                outcome
+            };
+            for number in 0..payloads.len() {
+                let outcome = publish(&mut e, number);
+                let is_new = matches!(outcome, AppendOutcome::Appended(_));
+                assert!(is_new, "{name}: {outcome:?}");
+            }
+            for (payload, is_smaller) in &payloads {
+                let d = message((kind.poll)(&mut e, "g", 0).unwrap());
+                let (flags, stored) = (d.record.flags, &d.record.payload);
+                assert_eq!(
+                    flags.contains(RecordFlags::COMPRESSED),
+                    *is_smaller,
+                    "{name}"
+                );
+                assert_eq!(stored.len() < payload.len(), *is_smaller, "{name}");
+                let max = DEFAULT_MAX_DECOMPRESSED_BYTES;
+                let read = decompress_payload(flags, stored, &NoDictionaries, max).unwrap();
+                assert!(read == *payload, "{name}");
+            }
+            // The other logs only know numbers until the broker stops.
+            if ["default", "named"].contains(&name) {
+                drop(e);
+                e = open().unwrap();
+            }
+            let again = publish(&mut e, 0);
+            assert!(
+                matches!(again, AppendOutcome::Duplicate(_)),
+                "{name}: {again:?}"
+            );
+        }
+    }
+
+    /// The connection computes the checksums of a message as the producer has sent it. A compressed one needs others, and with
+    /// these, nobody could read it.
+    #[test]
+    fn a_compressed_message_has_checksums_of_its_own() {
+        for payload in [
+            compressible(5_000),
+            compressible(200_000),
+            incompressible(5_000),
+        ] {
+            let record = append_at(&payload);
+            let checksums = BodyChecksums::compute(record.key, record.headers, record.payload);
+            let mut e = open(lz4_config());
+            e.append_no_sync_checked(&record, Some(checksums), b"")
+                .unwrap();
+            e.commit_batch().unwrap();
+            let read = e.log.read_from(Offset::ZERO, 1).unwrap();
+            let is_compressed = read[0].flags.contains(RecordFlags::COMPRESSED);
+            assert_eq!(is_compressed, read[0].payload != payload);
+        }
     }
 
     #[test]

@@ -183,7 +183,7 @@ fn a_full_tenant_can_go_on_when_its_messages_have_been_read() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let users = dir.join("users.toml");
-    // Each message takes up 1,044 bytes.
+    // Each message takes up 1,044 bytes, because the broker does not compress them.
     write_secret(
         &users,
         "[[tenant]]\nname = \"acme\"\nmax_storage_bytes = 3900\n",
@@ -198,7 +198,9 @@ fn a_full_tenant_can_go_on_when_its_messages_have_been_read() {
     }
     let start = |options: &[&str]| {
         let auth = ["--auth-config", users.to_str().unwrap()];
-        Broker::start(&dir.join("data"), &[&auth, options].concat())
+        let uncompressed = ["--compression", "none"];
+        let options = [&auth, &uncompressed, options].concat();
+        Broker::start(&dir.join("data"), &options)
     };
     let publish = |client: &mut Client, stream| client.publish_to(stream, &message(&[7; 1000]));
     let assert_refused = |client: &mut Client| {

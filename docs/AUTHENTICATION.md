@@ -505,7 +505,8 @@ matter who has created or published it, and also after a restart.
   a tenant that has reached `max_storage_bytes` cannot publish any more, even if all of its
   messages have been read. The broker warns about that when it starts.
 - A message takes up 44 bytes in addition to its key, headers and payload. Its subject is
-  stored, too, and with `--storage-mode shared-wal` also the name of its stream.
+  stored, too, and with `--storage-mode shared-wal` also the name of its stream. If the broker
+  [compresses](CLI.md#serve-online-unix-only-in-v1) the payload, what is left of it counts.
 - When a new message does not fit, the broker first deletes what retention does not keep and
   all consumers of the tenant have read. If that is not enough, it refuses the message with
   `ERR_TENANT_MAX_STORAGE_BYTES`, also with `--disk-full-policy drop-oldest`, and logs a warning.
