@@ -144,7 +144,7 @@ impl FileLayer {
 /// the identical parse path as an env value and the precedence stays a single mechanism. Returns
 /// `None` for a key that has no flag/env knob (none today, but additive-safe). The mapping is the
 /// inverse of `docs/CONFIG.md` section 3's flag column.
-fn key_to_env_name(key: &str) -> Option<&'static str> {
+pub(crate) fn key_to_env_name(key: &str) -> Option<&'static str> {
     let env = match key {
         "profile" => "IRONBUS_PROFILE",
         "storage.segment_size" => "IRONBUS_MAX_SEGMENT_BYTES",
@@ -464,19 +464,13 @@ mod tests {
         );
     }
 
-    /// `reload_running_config` changes only these in a running broker.
     #[test]
     fn the_document_promises_no_reload_that_does_not_happen() {
         let hot = rows().filter(|row| row.contains("| HOT"));
         let mut hot: Vec<_> = hot.filter_map(|row| row.split('`').nth(1)).collect();
         hot.sort_unstable();
-        let live = [
-            "disk_full_policy",
-            "log_level",
-            "max_age_ms",
-            "max_messages",
-            "max_retained_bytes",
-        ];
+        let mut live = crate::reload::LIVE.map(|key| key.rsplit('.').next().unwrap());
+        live.sort_unstable();
         assert_eq!(hot, live);
     }
 

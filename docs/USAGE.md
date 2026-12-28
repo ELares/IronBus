@@ -443,15 +443,10 @@ the restart, which is the correct at-least-once behavior. The everyday `pub`/`su
 also resumes cleanly because each short-lived `sub` connection closes and flushes its
 cursor on disconnect.
 
-SIGINT and SIGTERM stop gracefully; SIGHUP no longer stops the broker. SIGHUP is now the
-runtime config-reload trigger (#380, refs #88): it re-reads the `--config` file and applies
-the live-reloadable subset (the consumer-safe retention bounds, the disk-full policy and the log level) to
-the running broker without dropping connections. A change to a restart-required key is
-reported on stderr but not applied live (it takes effect on the next restart); a cold-key
-change is rejected. With no `--config` set, SIGHUP is a logged no-op. To change a
-restart-required knob, edit the file (or env vars or flags) and restart the broker. Because
-SIGHUP no longer stops the broker, the packaged systemd unit's `Restart=on-failure` footgun
-no longer applies to it: a `kill -HUP` reloads config and leaves the broker UP.
+SIGINT and SIGTERM stop gracefully. SIGHUP does not stop the broker: it
+[reads the `--config` file again](CONFIG.md#what-a-reload-does), and changes the limits for
+retention, the policy for a full disk and the log level at once. For each other setting that has
+changed in the file, it says that it needs a restart.
 
 The per-message delivery-attempt count is ALSO durable, so `MaxDeliver` is a hard
 guarantee across an unclean restart, not best-effort. Each group's in-flight
