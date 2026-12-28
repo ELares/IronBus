@@ -10,7 +10,8 @@ use crate::CliError;
 use crate::{
     escape_json, lock_stopped_broker, lost_position,
     selection::{
-        find_logs, map_log_err, members_of, name_of, name_of_group, open_data_dir, prefix_of,
+        find_logs, map_log_err, members_of, name_of, name_of_group, open_data_dir, open_to_read,
+        prefix_of,
     },
     unreadable_json,
 };
@@ -119,7 +120,7 @@ fn list(flags: &Flags, group: Option<&str>, out: &mut impl Write) -> Result<(), 
     } else {
         selection.logs(data_dir)?
     };
-    let data = open_data_dir(data_dir)?;
+    let data = open_to_read(data_dir)?;
     let is_meant = |name: &str| group.map_or(true, |group| name == group);
     let mut found = Found::default();
     let mut result = Ok(());

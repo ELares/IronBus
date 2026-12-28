@@ -816,7 +816,8 @@ every byte.
   v1 marker), `cursors_of`, `read_dead_letters`, and `quarantine::persisted_bytes`.
   Exit codes (the frozen scheme): **0** clean (a torn-tail-only result stays 0, the
   data-loss boundary of section 1.3), **3** it found and reported real data-loss
-  corruption, a cursor-vs-log mismatch OR a damaged cursor, **2** the data dir is missing, **4** the
+  corruption, a cursor-vs-log mismatch, a damaged cursor or damaged subject bindings
+  (`bindings.ckpt`; the broker starts without them), **2** the data dir is missing, **4** the
   chain of a log is structurally unreadable (or a future layout marker blocks the open,
   section 1.1). The report covers all other logs then too. Damaged records that were given
   up earlier are only a note, and so is a damaged header or footer that costs nothing.
@@ -826,7 +827,7 @@ every byte.
   `damaged_headers`, `damaged_footers`, `start_refused`, `unavailable_streams`, the `cursors`
   array (a mismatch has `past_end: true`), the `unreadable_cursors` (with `damaged: false` for one whose very first write a crash
   has torn, so that there was no position to lose), `dlq_records` (the dead letters of all streams),
-  `quarantine_bytes`,
+  `bindings_lost`, `quarantine_bytes`,
   `layout_version`, and the `exit_code`.
 
 - **`ironbus repair --data-dir <dir> [--apply --force] [--json]`** — the MUTATING
@@ -967,6 +968,14 @@ oracle for a restore exactly as it is for a repair.
   the target holds a byte-faithful copy of the captured dir, so it **passes `verify`** (every
   cursor ≤ the log head, every DLQ entry resolvable) and a broker resumes from the restored
   cursors exactly as it would from the source. `--json` emits `ironbus.cli.restore.v1`.
+
+**Without stopping the broker**, take a snapshot of its disk (with ZFS, Btrfs, LVM or the cloud
+provider), and make the backup from that. A snapshot is like the disk after a power failure, which
+is what a start is made for: nothing is missing that was confirmed with the durability level `sync`,
+but groups can get messages again that they have confirmed a moment before. `backup`, `verify` and all
+other commands that only look at a data directory do not need the right to write to it, so the snapshot
+can be mounted read-only. A plain copy of the files of a running broker is not enough, because it has
+each file at another moment.
 
 Both copy the files in pieces, so they only need a few megabytes of memory, however much data there
 is. A backup does not have the space that a log reserves for its next messages. That only is a row

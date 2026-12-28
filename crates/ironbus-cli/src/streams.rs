@@ -8,7 +8,8 @@ use crate::CliError;
 use crate::{
     escape_json, lock_stopped_broker, map_offline_err,
     selection::{
-        find_logs, map_log_err, members_of, name_of, name_of_group, open_data_dir, Selection,
+        find_logs, map_log_err, members_of, name_of, name_of_group, open_data_dir, open_to_read,
+        Selection,
     },
     SystemClock,
 };
@@ -150,7 +151,7 @@ fn list(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliError>
         (log, range)
     });
     let logs: Vec<_> = logs.collect();
-    let bindings = open_data_dir(data_dir).and_then(|data| {
+    let bindings = open_to_read(data_dir).and_then(|data| {
         let (bindings, are_lost) = open_bindings(&data, data_dir)?;
         if are_lost {
             return Err(lost_bindings());
@@ -243,7 +244,10 @@ fn bindings_json(bindings: &[Binding]) -> String {
 
 /// The subjects that are bound to streams. Also says whether they are all lost, because their file is damaged.
 #[cfg(unix)]
-fn open_bindings(data: &StdFs, data_dir: &Path) -> Result<(Bindings<StdFs>, bool), CliError> {
+pub(crate) fn open_bindings(
+    data: &StdFs,
+    data_dir: &Path,
+) -> Result<(Bindings<StdFs>, bool), CliError> {
     let bindings = check_layout_marker(data).and_then(|_| Bindings::open(data));
     bindings.map_err(|error| match &error {
         // Perhaps a newer version has written them. The broker does not start with them either.

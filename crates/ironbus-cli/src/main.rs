@@ -183,6 +183,8 @@ use ironbus_server::health::{serve_health_connz_draining, DataDisk};
 #[cfg(unix)]
 use ironbus_storage::admin::{cursors_of, unreadable_cursors, CursorStatus, UnreadableCursor};
 #[cfg(unix)]
+use ironbus_storage::bindings::BINDINGS_FILE;
+#[cfg(unix)]
 use ironbus_storage::damage::DamagedRange;
 #[cfg(unix)]
 use ironbus_storage::dead_letter_tools::DeadLetterPlace;
@@ -10949,7 +10951,7 @@ fn cmd_inspect(
     payload: InspectPayload,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let reader = OfflineReader::open(StdFs::new(data_dir.to_path_buf()))
+    let reader = OfflineReader::open(StdFs::read_only(data_dir.to_path_buf()))
         .map_err(|e| map_offline_err(data_dir, &e))?;
     let resolver = inspect_dict_resolver(data_dir);
     let mut shown: u64 = 0;
@@ -11037,7 +11039,7 @@ impl Missing {
 /// degrade (or the `--require-dict` strict failure).
 #[cfg(all(unix, feature = "zstd"))]
 fn inspect_dict_resolver(data_dir: &Path) -> CachingDictResolver {
-    let fs = StdFs::new(data_dir.to_path_buf());
+    let fs = StdFs::read_only(data_dir.to_path_buf());
     let mut resolver = CachingDictResolver::new();
     if fs.subdir_exists(DICTS_SUBDIR).unwrap_or(false) {
         if let Ok(store) = DictSidecarStore::open(&fs) {
@@ -11392,6 +11394,8 @@ struct VerifyReport {
     cursor_mismatches: usize,
     /// The cursors that cannot be read, with their logs. A damaged one trips the non-zero exit too (#1206).
     unreadable_cursors: Vec<(String, UnreadableCursor)>,
+    /// Whether the file with the bindings of subjects to streams is damaged. The broker starts without them then.
+    are_bindings_lost: bool,
     /// The count of durable DLQ records the read-only DLQ scan decoded (an integrity signal: the DLQ
     /// opened and decoded cleanly; a corrupt DLQ surfaces as a structural error before this).
     dlq_records: usize,
@@ -11434,10 +11438,11 @@ impl VerifyReport {
     /// or a damaged cursor (the fsck found a problem), else 0. A torn-tail-only result stays 0 (recovery's data-loss boundary). A missing dir (2) and a future
     /// layout (4) are mapped before the report is built.
     fn exit_code(&self) -> u8 {
+        let is_damaged = self.cursor_mismatches > 0
+            || self.damaged_cursors().next().is_some()
+            || self.are_bindings_lost;
         match self.plan.exit_code() {
-            0 if self.cursor_mismatches + self.damaged_cursors().count() > 0 => {
-                EXIT_HANDLED_CORRUPTION
-            }
+            0 if is_damaged => EXIT_HANDLED_CORRUPTION,
             code => code,
         }
     }
@@ -11459,14 +11464,16 @@ impl VerifyReport {
 /// 4. Count the dead letters of all streams ([`DeadLetterPlace`]) and report the forensic
 ///    [`quarantine`](ironbus_storage::quarantine) footprint
 ///    via [`ironbus_storage::quarantine::persisted_bytes`] (both read-only).
+/// 5. Read the file with the bindings of subjects to streams.
 ///
 /// It writes the structured result (human, or `--json` `ironbus.cli.verify.v1`) and returns the exit
 /// code: 0 clean (or torn-tail-only), 3 it found and reported data-loss corruption, a cursor
-/// mismatch or a damaged cursor, 2 the data dir is missing, 4 the chain is structurally unreadable or a
+/// mismatch, a damaged cursor or damaged bindings, 2 the data dir is missing, 4 the chain is structurally unreadable or a
 /// future layout marker blocks the open. It is the read-only twin of `repair`: it detects + reports, never
 /// repairs.
 #[cfg(unix)]
 fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), CliError> {
+    let fs = selection::open_to_read(data_dir)?;
     // 1) The segment integrity scan: read-only, the same plan `scrub` computes (so the two agree). And
     // 3) every consumer cursor, validated against the durable range of its log. A cursor past the end
     //    is a cursor-vs-log mismatch the broker would clamp on next start; verify reports it.
@@ -11484,7 +11491,6 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
     })?;
     // If all named streams share one log, there are no messages next to their cursors, so the scan has not found these.
     if !plan.is_missing_records(SHARED_WAL_SUBDIR) {
-        let fs = StdFs::new(data_dir.to_path_buf());
         match StreamLog::in_shared_log(&fs) {
             Ok(streams) => {
                 for (log, range) in streams.into_iter().flatten() {
@@ -11501,17 +11507,16 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
 
     // 2) The layout marker (#670), read-only: a future marker is a structural block (exit 4), exactly
     //    as the broker would refuse the open; an absent/torn marker is treated as v1 WITHOUT writing.
-    let layout_version = match check_layout_marker(&StdFs::new(data_dir.to_path_buf()))
-        .map_err(|e| map_offline_err(data_dir, &e))?
-    {
+    let marker = check_layout_marker(&fs).map_err(|e| map_offline_err(data_dir, &e))?;
+    let layout_version = match marker {
         LayoutMarker::Present(v) => Some(v),
         LayoutMarker::AbsentTreatedAsV1 => None,
     };
+    let (_, are_bindings_lost) = streams::open_bindings(&fs, data_dir)?;
 
     // 4) The dead letters of all streams (read-only count) and the forensic quarantine footprint
     //    (read-only). If some of the dead letters cannot be read, the plan says so.
     let map_err = |e: StorageError| map_offline_err(data_dir, &e);
-    let fs = StdFs::new(data_dir.to_path_buf());
     let mut dlq_records = 0;
     for place in DeadLetterPlace::all(&fs).map_err(map_err)? {
         if plan.is_unreadable(&place.path()) {
@@ -11524,7 +11529,7 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
             }
         }
     }
-    let logs = find_logs(StdFs::new(data_dir.to_path_buf()))
+    let logs = find_logs(fs)
         .map_err(|e| map_offline_err(data_dir, &e))?
         .into_iter();
     let quarantine_bytes = logs
@@ -11537,6 +11542,7 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
         cursors,
         cursor_mismatches,
         unreadable_cursors: unreadable,
+        are_bindings_lost,
         dlq_records,
         quarantine_bytes,
     };
@@ -11545,11 +11551,12 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
     if report.exit_code() == EXIT_HANDLED_CORRUPTION {
         // The structured result is already on stdout; the non-zero return only carries the exit code.
         return Err(CliError::HandledCorruption(format!(
-            "verify found {} data-loss corruption span(s) ({} byte(s)), {} cursor mismatch(es) and {} damaged cursor(s)",
+            "verify found {} data-loss corruption span(s) ({} byte(s)), {} cursor mismatch(es) and {} damaged cursor(s){}",
             report.plan.data_loss_spans,
             report.plan.data_loss_bytes,
             report.cursor_mismatches,
             report.damaged_cursors().count(),
+            if report.are_bindings_lost { ", and the bindings of subjects are damaged" } else { "" },
         )));
     }
     Ok(())
@@ -11650,6 +11657,12 @@ fn write_verify_human(
             lost_position(),
         )?;
     }
+    if report.are_bindings_lost {
+        writeln!(
+            out,
+            "  {BINDINGS_FILE}: damaged, so the broker does not know which subjects are bound to which streams"
+        )?;
+    }
     report.plan.write_notes(false, out)?;
     report.write_cursor_note(out)?;
     report.plan.write_refusal(out)?;
@@ -11717,6 +11730,7 @@ fn write_verify_json(
         )?;
     }
     write!(out, "],")?;
+    write!(out, "\"bindings_lost\":{},", report.are_bindings_lost)?;
     write!(out, "\"dlq_records\":{},", report.dlq_records)?;
     write!(out, "\"quarantine_bytes\":{},", report.quarantine_bytes)?;
     match report.layout_version {
@@ -11961,7 +11975,7 @@ impl ScrubPlan {
         mut each: impl FnMut(&str, &OfflineReader<StdFs>) -> Result<(), StorageError>,
     ) -> Result<ScrubPlan, CliError> {
         let mut plan = ScrubPlan::default();
-        let logs = find_logs(StdFs::new(data_dir.to_path_buf()));
+        let logs = find_logs(StdFs::read_only(data_dir.to_path_buf()));
         for (log, fs) in logs.map_err(|e| map_offline_err(data_dir, &e))? {
             let read = OfflineReader::open_as(fs, is_cut_at_damage(&log)).and_then(|reader| {
                 each(&log, &reader)?;
@@ -12526,13 +12540,18 @@ fn lock_stopped_broker(data_dir: &Path, verb: &str) -> Result<dirlock::DirLock, 
         )));
     }
     dirlock::prepare_data_dir(data_dir).map_err(|e| map_dir_error(&e))?;
-    dirlock::DirLock::acquire(data_dir).map_err(|e| match e {
+    dirlock::DirLock::acquire(data_dir).map_err(|error| map_lock_err(data_dir, verb, &error))
+}
+
+#[cfg(unix)]
+fn map_lock_err(data_dir: &Path, verb: &str, error: &dirlock::DirError) -> CliError {
+    match error {
         dirlock::DirError::AlreadyLocked(_) => CliError::Unreachable(format!(
             "cannot {verb} {}: a broker holds its exclusive lock (stop the broker first)",
             data_dir.display()
         )),
-        other => map_dir_error(&other),
-    })
+        other => map_dir_error(other),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -12686,7 +12705,14 @@ fn cmd_backup(
 ) -> Result<(), CliError> {
     // Take the SOURCE lock FIRST so a running broker blocks the backup (exit 5) before any read: a
     // live writer's data dir is not a consistent point.
-    let _lock = lock_stopped_broker(data_dir, "back up")?;
+    if !data_dir.exists() {
+        return Err(CliError::NotFound(format!(
+            "no data directory at {}",
+            data_dir.display()
+        )));
+    }
+    let lock = dirlock::DirLock::acquire_to_read(data_dir);
+    let _lock = lock.map_err(|error| map_lock_err(data_dir, "back up", &error))?;
     // Every backup would have all earlier ones in it, and a restore would delete them.
     if is_inside(backup_out, data_dir) {
         return Err(CliError::Usage(format!(
@@ -12698,7 +12724,7 @@ fn cmd_backup(
     // Prepare the destination directory (create at 0700 if absent, reject a non-directory / unwritable
     // path) so the snapshot writes into a real, owner-only directory.
     dirlock::prepare_data_dir(backup_out).map_err(|e| map_dir_error(&e))?;
-    let src = StdFs::new(data_dir.to_path_buf());
+    let src = StdFs::read_only(data_dir.to_path_buf());
     let dst = StdFs::new(backup_out.to_path_buf());
     let outcome = ironbus_storage::admin::snapshot_data_dir(&src, &dst)
         .map_err(|e| map_backup_err(data_dir, backup_out, e))?;
@@ -12778,7 +12804,7 @@ fn cmd_restore(
     // Prepare + lock the TARGET data dir (create at 0700 if absent). The lock blocks a running broker
     // from being restored over (exit 5); the prepare makes the target a real, writable directory.
     let _lock = lock_stopped_broker_create(data_dir, "restore into")?;
-    let backup_fs = StdFs::new(from.to_path_buf());
+    let backup_fs = StdFs::read_only(from.to_path_buf());
     let dst = StdFs::new(data_dir.to_path_buf());
     let outcome = ironbus_storage::admin::restore_data_dir(&backup_fs, &dst, force)
         .map_err(|e| map_backup_err(from, data_dir, e))?;
@@ -12791,13 +12817,7 @@ fn cmd_restore(
 #[cfg(unix)]
 fn lock_stopped_broker_create(data_dir: &Path, verb: &str) -> Result<dirlock::DirLock, CliError> {
     dirlock::prepare_data_dir(data_dir).map_err(|e| map_dir_error(&e))?;
-    dirlock::DirLock::acquire(data_dir).map_err(|e| match e {
-        dirlock::DirError::AlreadyLocked(_) => CliError::Unreachable(format!(
-            "cannot {verb} {}: a broker holds its exclusive lock (stop the broker first)",
-            data_dir.display()
-        )),
-        other => map_dir_error(&other),
-    })
+    dirlock::DirLock::acquire(data_dir).map_err(|error| map_lock_err(data_dir, verb, &error))
 }
 
 /// Writes the `restore` result: the human line or the versioned `ironbus.cli.restore.v1` `--json`
@@ -13093,7 +13113,7 @@ fn read_on_disk_format_version(data_dir: &Path) -> Result<Option<u8>, CliError> 
     use ironbus_storage::fs::Filesystem;
     use ironbus_storage::io::RandomAccessFile;
     use ironbus_storage::naming::{segment_file_name, segment_ids};
-    let fs = StdFs::new(data_dir.to_path_buf());
+    let fs = StdFs::read_only(data_dir.to_path_buf());
     let ids = segment_ids(&fs)
         .map_err(|e| CliError::Internal(format!("listing {}: {e}", data_dir.display())))?;
     let Some(&first) = ids.first() else {

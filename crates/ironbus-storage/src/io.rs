@@ -1337,6 +1337,15 @@ impl StdFile {
         Ok(StdFile { file })
     }
 
+    /// Opens an existing file only for reading. Whatever would change it fails.
+    ///
+    /// # Errors
+    /// Propagates the underlying IO error.
+    pub fn open_to_read(path: &std::path::Path) -> io::Result<StdFile> {
+        let file = std::fs::File::open(path)?;
+        Ok(StdFile { file })
+    }
+
     /// Creates a file for reading and writing, TRUNCATING any existing file at the
     /// path. This is destructive: for a durable segment that must never clobber an
     /// existing one, use [`StdFile::create_new`]. Intended for scratch and tests.

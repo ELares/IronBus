@@ -7,7 +7,9 @@ use crate::CliError;
 #[cfg(unix)]
 use crate::{
     escape_json, lock_stopped_broker, map_offline_err,
-    selection::{map_log_err, members_of, name_of, name_of_group, open_data_dir, prefix_of},
+    selection::{
+        map_log_err, members_of, name_of, name_of_group, open_data_dir, open_to_read, prefix_of,
+    },
     write_loss, Missing, StdFs, SystemClock,
 };
 #[cfg(unix)]
@@ -198,7 +200,7 @@ impl Summary {
 #[cfg(unix)]
 fn ls(flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
     let data_dir = &*flags.data_dir;
-    let data = open_data_dir(data_dir)?;
+    let data = open_to_read(data_dir)?;
     let places = DeadLetterPlace::all(&data).map_err(|e| map_offline_err(data_dir, &e))?;
     let (mut result, mut damage) = (Ok(()), Ok(()));
     let mut listed = Vec::new();
@@ -304,7 +306,7 @@ pub(crate) fn peek(
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let places = selection.places(data_dir)?;
-    let data = open_data_dir(data_dir)?;
+    let data = open_to_read(data_dir)?;
     let mut left = limit.unwrap_or(u64::MAX);
     let mut result = Ok(());
     for place in &places {
@@ -460,7 +462,7 @@ fn purge(flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
     let (data_dir, selection) = (&*flags.data_dir, &flags.selection);
     let names = selection.names();
     if !flags.is_forced {
-        let data = open_data_dir(data_dir)?;
+        let data = open_to_read(data_dir)?;
         let (mut records, mut not_redriven, mut are_all_read) = (0, 0, true);
         for place in selection.places(data_dir)? {
             // Being unreadable does not keep them from being deleted.

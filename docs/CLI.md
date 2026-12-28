@@ -31,7 +31,7 @@ flag and code does.
 | `peek` | offline (reads `--data-dir`) | Unix only in v1 | Show a bounded window of durable records from a stopped broker's data directory. |
 | `dump` | offline (reads `--data-dir`) | Unix only in v1 | Stream every durable record (or, with `--dlq`, the dead letters of a stream). |
 | `scrub` | offline (reads `--data-dir`) | Unix only in v1 | Strictly read-only full integrity scan: report every corruption / torn-tail / checksum issue (the plan). Never writes. |
-| `verify` | offline (reads `--data-dir`) | Unix only in v1 | Check everything a broker has stored: messages, positions of groups, dead letters, and the version of the format. Never writes. (#601) |
+| `verify` | offline (reads `--data-dir`) | Unix only in v1 | Check everything a broker has stored: messages, positions of groups, bindings of subjects, dead letters, and the version of the format. Never writes. (#601) |
 | `repair` | offline (reads `--data-dir`) | Unix only in v1 | Default the same read-only plan as `scrub`; `--apply` quarantines and truncates under the exclusive lock (recovery made explicit). |
 | `backup` | OFFLINE (reads `--data-dir`, writes `--out`) | Unix only in v1 | Point-consistent snapshot of the log + cursors + DLQ into a backup directory tree (`MANIFEST` + `data/` copy + per-file CRC32C), under the exclusive lock on the source (exit 5 if a broker is running). (#607) |
 | `restore` | OFFLINE (reads `--from`, writes `--data-dir`) | Unix only in v1 | Validate a backup WHOLE (version + every file's CRC) and materialize a data dir from it, fail-closed. Refuses a corrupt/wrong-version backup (nothing written) and a non-empty target without `--force`. A restored dir passes `verify`. (#607) |
@@ -79,7 +79,9 @@ anywhere.
   `dlq`) read the data directory themselves, with NO server running. They show what the broker would find at
   its next start: damaged messages are left out, and the ones after them are still there. Only the log of
   `--storage-mode shared-wal` ends at the first damage. What is missing is reported, never hidden. Those that
-  only look never change the directory; the others do so under its exclusive lock.
+  only look never change the directory, and do not need the right to write to it. So they also work in a
+  snapshot of the disk of a running broker that is mounted read-only. The others change it under its
+  exclusive lock.
 - **Dual-mode**: `top` is BOTH. Its LIVE mode is an `/admin` HTTP client (any platform); its
   OFFLINE mode is a pure file-derived reader (Unix only in v1). Which mode runs is chosen by the
   flag (`--addr`/`--health-addr` vs `--data-dir`), and a mandatory banner names the active mode so
@@ -853,6 +855,9 @@ CRC32C/length of every captured file + the captured durable offsets / cursor / D
 consistency self-check) and a `data/` subtree that is a faithful, recursively-enumerated copy of the
 data dir. The CLI `LOCK` file is excluded. The manifest is written LAST, so a crash mid-backup leaves
 a backup a restore rejects (no manifest), never one promising files not on disk.
+
+To back up a broker without stopping it, take a snapshot of its disk, and make the backup from that
+([RECOVERY.md](RECOVERY.md) section 8.5).
 
 If one of the logs has damaged records that keep the broker from starting, or cannot be read,
 `backup` exits with `4` and writes nothing, so that a damaged backup does not take the place of
