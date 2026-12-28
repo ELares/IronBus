@@ -268,8 +268,8 @@ const PAGES: &[Page] = &[
   Several brokers:
     --cluster-id <n>
         The number of this broker in a cluster. It needs a --cluster-peer for each member.
-    --cluster-peer <n>=<host:port>
-    --cluster-peer-client <n>=<host:port>
+    --cluster-peer <n>=<ip:port>
+    --cluster-peer-client <n>=<ip:port>
         A member with its address for the other members, and the one for clients, which they are
         told if they have reached the wrong broker. Once for each member.
     --cluster-secret-file <file>
@@ -280,16 +280,16 @@ const PAGES: &[Page] = &[
     --cluster-pending-learner <n>
         Joins a running cluster without a vote. The other members get the second flag with its
         number before.
-    --mirror <stream>=<host:port>/<stream>
-    --source <stream>=<host:port>/<stream>,...
+    --mirror <stream>=<ip:port>/<stream>
+    --source <stream>=<ip:port>/<stream>,...
     --cluster-domain <name>
-    --cluster-link <name>=<host:port>
-    --leaf-hub <name or host:port>
+    --cluster-link <name>=<ip:port>
+    --leaf-hub <name or ip:port>
     --leaf-mirror <stream>=<stream>
     --leaf-forward <stream>=<stream>
     --leaf-hub-serve <stream>
     --gateway-domain <name>
-    --gateway <name>=<host:port>
+    --gateway <name>=<ip:port>
     --federate <stream>=@<name>/<stream>
         Copy messages from and to brokers that are not in the same cluster. Clients cannot read
         these copies yet, so all of this is not useful for now.",
@@ -824,6 +824,42 @@ mod tests {
             }
         }
         arms
+    }
+
+    #[test]
+    fn the_reference_has_every_command() {
+        let reference = include_str!("../../../docs/CLI.md");
+        let has_row = |command: &&str| {
+            let mut rows = reference.lines().filter(|line| line.starts_with("| `"));
+            rows.any(|row| {
+                let mut names = row.split(" | ").next().unwrap_or(row).split('`');
+                names.any(|name| name.split(' ').next() == Some(*command))
+            })
+        };
+        let commands = COMMAND_TREE.iter().map(|command| command.name);
+        let missing: Vec<_> = commands.filter(|command| !has_row(command)).collect();
+        assert!(missing.is_empty(), "docs/CLI.md has no row for {missing:?}");
+    }
+
+    /// Somebody who looks a setting up there should not believe that it does not exist.
+    #[test]
+    fn the_reference_has_every_setting_of_serve() {
+        let reference = include_str!("../../../docs/CLI.md");
+        let (_, serve) = reference.split_once("\n## `serve`").unwrap();
+        let (serve, _) = serve.split_once("\n## ").unwrap();
+        let has_row = |setting: &&str| {
+            let mut rows = serve.lines().filter_map(|line| line.strip_prefix("| `"));
+            rows.any(|row| {
+                row.strip_prefix(setting)
+                    .is_some_and(|rest| rest.starts_with([' ', '`']))
+            })
+        };
+        let settings = arms("collect_serve_flags");
+        let missing: Vec<_> = settings
+            .into_iter()
+            .filter(|setting| !has_row(setting))
+            .collect();
+        assert!(missing.is_empty(), "docs/CLI.md has no row for {missing:?}");
     }
 
     /// The flags at the beginning of the lines of a page.

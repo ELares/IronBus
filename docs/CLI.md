@@ -14,18 +14,9 @@ end-to-end demo, see the prose guide [`USAGE.md`](USAGE.md). The two are complem
 USAGE.md tells you how to use the binary, this file is the complete table of what every
 flag and code does.
 
-> Scope: this map covers the command surface that the binary SHIPS today. The frozen
-> design in issue #136 specifies a larger verb tree (`tap`, `wire`, `info`, `consumer`,
-> `segments`, `dlq`, `retention`, `config`, `recovery report`, `completions`) and a
-> versioned `--json` schema contract; those verbs are NOT implemented in the current binary
-> and are deliberately absent here. The `scrub` and `repair` verbs (#92) and their
-> versioned `--json` schemas (`ironbus.cli.scrub.v1` / `ironbus.cli.repair.v1`), the
-> `top` verb (#93) with its `ironbus.cli.top.v1` `--json` schema, and the OFFLINE mutating
-> `admin consumer-reset` / `admin dlq-redrive` verbs (#299) with their
-> `ironbus.cli.admin-consumer-reset.v2` / `ironbus.cli.admin-dlq-redrive.v1` schemas, ARE
-> implemented and documented below (the MUTATING WIRE admin verbs and `force-reap` remain
-> deferred to the authed admin surface #380/#106). This reference enumerates only what
-> `main.rs` actually parses and runs.
+> Scope: what the `ironbus` binary does today. `ironbus help` lists the commands, and `ironbus help <command>`
+> explains one of them in a few words, with all its flags. Tests compare these pages with what the program
+> accepts, and the settings of `serve` with the tables below.
 
 ## Command summary
 
@@ -33,15 +24,19 @@ flag and code does.
 |------------|------|----------|--------------|
 | `serve` | online (runs the broker) | Unix only in v1 | Open the on-disk log under `--data-dir` (or, with the opt-in `--storage memory`, an ephemeral in-memory log, #443) and serve the wire protocol on `--addr`. |
 | `config validate` | offline (no broker) | any | Parse + fully validate a serve config (from the same flags / env / `--config` file `serve` reads) and report ok/errors WITHOUT starting the broker (#637). Exit 0 valid, frozen nonzero usage code invalid. Same validator as `serve --check-only`. |
+| `passwd` | neither (the `--auth-config` file) | Unix only in v1 | Create, change or remove a user who can log in. The broker reads the file at its next start. (#631) |
 | `pub` | online (connects) | any | Append one message and print its durable offset. |
 | `sub` | online (connects) | any | Fetch up to a credit of messages, print each, optionally dispose of the batch. |
 | `cumulative-ack` | online (connects) | any | Commit a BROADCAST group's cursor up to (exclusive) `--up-to` in one move (ack-all-up-to-offset, #288). |
 | `peek` | offline (reads `--data-dir`) | Unix only in v1 | Show a bounded window of durable records from a stopped broker's data directory. |
 | `dump` | offline (reads `--data-dir`) | Unix only in v1 | Stream every durable record (or, with `--dlq`, the dead letters of a stream). |
 | `scrub` | offline (reads `--data-dir`) | Unix only in v1 | Strictly read-only full integrity scan: report every corruption / torn-tail / checksum issue (the plan). Never writes. |
+| `verify` | offline (reads `--data-dir`) | Unix only in v1 | Check everything a broker has stored: messages, positions of groups, dead letters, and the version of the format. Never writes. (#601) |
 | `repair` | offline (reads `--data-dir`) | Unix only in v1 | Default the same read-only plan as `scrub`; `--apply` quarantines and truncates under the exclusive lock (recovery made explicit). |
 | `backup` | OFFLINE (reads `--data-dir`, writes `--out`) | Unix only in v1 | Point-consistent snapshot of the log + cursors + DLQ into a backup directory tree (`MANIFEST` + `data/` copy + per-file CRC32C), under the exclusive lock on the source (exit 5 if a broker is running). (#607) |
 | `restore` | OFFLINE (reads `--from`, writes `--data-dir`) | Unix only in v1 | Validate a backup WHOLE (version + every file's CRC) and materialize a data dir from it, fail-closed. Refuses a corrupt/wrong-version backup (nothing written) and a non-empty target without `--force`. A restored dir passes `verify`. (#607) |
+| `migrate` | offline (reads `--data-dir`) | Unix only in v1 | Say whether this version has to convert the data directory. All versions so far have the same format. (#562) |
+| `admin` | online (polls `/admin`) | any | Print the segments of a running broker, and where each group is. (#99) |
 | `admin consumer-reset` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Another name for `group reset`. (#299) |
 | `admin dlq-redrive` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Another name for `dlq redrive`. (#299) |
 | `group ls` / `group info <name>` | OFFLINE read-only (reads `--data-dir`) | Unix only in v1 | List the work-groups of every stream with their committed offset, their lag, and whether the offset is in range / those of one name. No lock. (#586) |
@@ -57,7 +52,14 @@ flag and code does.
 | `dlq redrive` | OFFLINE MUTATING | Unix only in v1 | Put the dead letters of a stream back into it. Can be repeated: another run only takes those that are new. Under the exclusive lock. (#595) |
 | `dlq purge` | OFFLINE MUTATING | Unix only in v1 | DELETE the dead letters of a stream, also if they cannot be read. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#595) |
 | `context` | neither (a file of the user) | any | Save how to reach a broker under a name: its address, a login, TLS. `context use <name>` chooses one for the online commands. (#581) |
-| `top` | LIVE (polls `/admin`) any; OFFLINE (reads `--data-dir`) Unix only in v1 | Strictly read-only status view. LIVE polls the broker's `/admin` v1 JSON; OFFLINE renders only the file-derived panels behind a mandatory banner. |
+| `top` | LIVE (polls `/admin`) or OFFLINE (reads `--data-dir`) | LIVE any; OFFLINE Unix only in v1 | Strictly read-only status view. LIVE polls the broker's `/admin` v1 JSON; OFFLINE renders only the file-derived panels behind a mandatory banner. |
+| `report <subject>` | online (polls `/metrics`) | any | Print the `groups`, `streams`, `storage`, `recovery` or `connections` of a running broker as a table. (#589) |
+| `server <verb>` | online (health endpoints) | any | Ask a running broker how it is: `info`, `healthz`, `ready`, or `check` for monitoring like Nagios. (#592) |
+| `bench` | online (starts its own broker, or `--addr`) | Unix only in v1 | Measure how many messages go through a broker in a second, and how long they take. (#94) |
+| `dev` | online (runs the broker) | Unix only in v1 | Start a broker to try things out, with a stream to look at. It deletes its files at the end. (#796) |
+| `upgrade` / `rollback` / `record-start` | neither (the program itself) | Unix only in v1 | Put a new version in the place of the old one, take the old one back, and count failed starts ([DISTRIBUTION.md](DISTRIBUTION.md)). |
+| `dict train` / `dict install` / `dict ls` | offline | Unix only in v1 | Dictionaries that compress many small messages better, in builds with the `zstd` feature ([DICTIONARY_LIFECYCLE.md](DICTIONARY_LIFECYCLE.md)). |
+| `completion <shell>` / `cheat` | neither | any | Print a script that completes commands in `bash`, `zsh` or `fish` / examples of the most common commands. (#598) |
 | `help` / `--help` / `-h` | neither | any | List all commands. `help <command>` and `<command> --help` explain one of them with all its flags, and `help serve` has all settings of the broker. |
 | `version` / `--version` / `-V` | neither | any | Print a single `ironbus <version>` line. |
 
@@ -73,14 +75,11 @@ anywhere.
   `--addr` (default `127.0.0.1:7777`, loopback only). `pub` and `sub` connect to a
   running broker; `serve` IS the broker. If the broker cannot be reached, an online verb
   exits 5 (unreachable).
-- **Offline** verbs (`peek`, `dump`, `scrub`, `repair`, `backup`, `restore`) decode the on-disk
-  data directory directly with NO server running, via the storage crate's `OfflineReader` (and, for
-  `repair --apply`, `Log::open`). They read only up to the durable high-water mark and stop
-  at the first torn or bad-CRC record (the same boundary recovery uses), marking, never
-  hiding, any tail they skipped. `peek`/`dump`/`scrub`/`backup` never mutate the source directory;
-  `repair --apply` and `restore` write, and only under the exclusive data-dir lock. There is no online
-  fallback for the offline verbs: they are pure offline readers (or, for `repair --apply` / `restore`,
-  an offline recovery / materialization).
+- **Offline** verbs (`peek`, `dump`, `scrub`, `verify`, `repair`, `backup`, `restore`, `group`, `stream`,
+  `dlq`) read the data directory themselves, with NO server running. They show what the broker would find at
+  its next start: damaged messages are left out, and the ones after them are still there. Only the log of
+  `--storage-mode shared-wal` ends at the first damage. What is missing is reported, never hidden. Those that
+  only look never change the directory; the others do so under its exclusive lock.
 - **Dual-mode**: `top` is BOTH. Its LIVE mode is an `/admin` HTTP client (any platform); its
   OFFLINE mode is a pure file-derived reader (Unix only in v1). Which mode runs is chosen by the
   flag (`--addr`/`--health-addr` vs `--data-dir`), and a mandatory banner names the active mode so
@@ -175,7 +174,9 @@ reject a non-numeric value as a usage error before the broker opens.
 | `--max-age-ms <ms>` | u64 | `0` = off (`DEFAULT_MAX_AGE_MS`) | milliseconds | Age-based retention: reap a fully-consumed sealed segment whose newest record is older than this. The active segment is finished in time, so a message goes at most about an eighth of this time later than it could. |
 | `--max-messages <n>` | u64 | `0` = off (`DEFAULT_MAX_MESSAGES`) | messages | Count-based retention: reap oldest fully-consumed sealed segments while the total durable record count exceeds this bound. |
 | `--compact` | flag | off | | Only keep the last message of each key, and all messages without one ([COMPACTION.md](COMPACTION.md)). Refused together with `--encryption-key-file` and with `--cluster-id`. |
-| `--max-groups <n>` | usize | `1024` (`DEFAULT_MAX_GROUPS`, aliased to `ironbus_server::engine::DEFAULT_MAX_GROUPS`); `0` = unlimited | count | Cap on live work-groups. A new NAMED group past the cap is rejected; the default group is exempt and never counted. |
+| `--max-groups <n>` | usize | `1024` (`DEFAULT_MAX_GROUPS`, aliased to `ironbus_server::engine::DEFAULT_MAX_GROUPS`); `0` = unlimited | count | Cap on live work-groups. A new NAMED group past the cap is rejected; the group without a name counts, but is never rejected. |
+| `--group-expiry-ms <ms>` | u64 | `0` = never | ms | Removes a group that nobody has used for so long, with its position. Without this, the messages that such a group has not confirmed stay for good. At least `300000` (5 minutes). |
+| `--group-idle-evict-ms <ms>` | u64 | `0` = never | ms | Takes a group out of memory that has confirmed everything and that nobody has used for so long. It keeps its position, and goes on there when somebody uses it. |
 | `--max-streams <n>` | usize | `1024` (`DEFAULT_MAX_STREAMS`); `0` = unlimited | count | Cap on named streams. Each partition or priority lane counts as one. A new stream past the cap is rejected; the default stream is never counted. |
 | `--max-open-streams <n>` | usize | `1024` (`DEFAULT_MAX_OPEN_STREAMS`); `0` = as many as there are files for | count | Cap on the streams without partitions that are open at the same time. The one that was not used for the longest time is closed, and opened again when it is used. The broker lowers this if it cannot open enough files ([CONFIG.md](CONFIG.md#open-files)). |
 | `--ram-ceiling-bytes <n>` | u64 | `0` = unset (`DEFAULT_RAM_CEILING_BYTES`; the `edge-tiny` profile sets `67108864` = 64 MiB) | bytes | The refuse-to-boot RAM ceiling (#115, #19). `0` leaves the guard OFF and `ironbus_ram_headroom_bytes` reports the `-1` sentinel. When set, the broker REFUSES to start (usage error, exit 1, naming the overage) if the WORST-CASE bounded-buffer footprint the configured caps imply provably exceeds it, and the `ironbus_ram_headroom_bytes` gauge reports a real `ceiling - RSS` headroom. The worst case is provable from the CONFIG (`max_connections * consumer_credit_bytes` in-flight payloads, plus the per-group cursor/lease state and a fixed overhead), NOT a boot-time RSS reading (RSS at boot is near-zero and meaningless). With a ceiling below 512 MiB, the publishes that wait for the thread that writes the log take at most a 32nd of it together, instead of 16 MiB. See `docs/RAM_BUDGET.md` for the formula. |
@@ -191,8 +192,10 @@ reject a non-numeric value as a usage error before the broker opens.
 | `--broadcast-group <name>` | string, REPEATABLE | none (empty) | n/a | Mark a NAMED group BROADCAST (#288): a group-of-one that sees every record in order, so it accepts the `cumulative-ack` verb. The group MUST be named: the DEFAULT/empty group (`--broadcast-group ""`) cannot be a broadcast group (its consumers never SUB a name, so the group-of-one subscriber cap could not bind it) and is rejected as a startup usage error. Mutually exclusive with `key_shared`. A broadcast group is enforced as a true group-of-one: it accepts AT MOST ONE active subscriber (a second concurrent SUB is rejected). Pass once per group; a group not named stays plain competing and rejects cumulative ack. An empty/bad name or the group cap is a startup usage error. |
 | `--visibility-timeout-ms <n>` | u64 | `30000` (`DEFAULT_VISIBILITY_MS`) | milliseconds | How long a delivered message stays in flight before it may redeliver. Must be at least 1. The lease hard cap is the larger of 5 minutes (`DEFAULT_HARD_CAP_MS = 300000`) and this. |
 | `--health-addr <host:port>` | string | off (not set) | host:port | If set, also serve `GET /healthz`, `/readyz`, and `/metrics` (and `/admin` with `--enable-admin`) on this HTTP port. Loopback by default; a non-loopback bind requires `--health-allow-public` (see below). |
-| `--health-allow-public` | flag (no value) | off (false) | n/a | Acknowledge a NON-LOOPBACK `--health-addr` bind (#95). The health surface is UNAUTHENTICATED and UNENCRYPTED (TLS #107 and auth #106 are not yet implemented), so by default a non-loopback bind refuses to start; this flag binds it anyway with a loud startup WARN. Loopback binds ignore this flag. Covers the health surface only; the wire `--addr` bind has no such override. |
+| `--health-allow-public` | flag (no value) | off (false) | n/a | Acknowledge a NON-LOOPBACK `--health-addr` bind (#95). The health surface has no login and no encryption, also if clients need both, so by default a non-loopback bind refuses to start; this flag binds it anyway with a loud startup WARN. Loopback binds ignore this flag. Covers the health surface only; the wire `--addr` bind has no such override. |
 | `--health-liveness-window-ms <n>` | u64 | `10000` (10 s, `DEFAULT_HEALTH_LIVENESS_WINDOW_MS`); `0` = disabled | milliseconds | The `/healthz` liveness HYSTERESIS WINDOW (#95): `/healthz` returns 503 only after the broker's accept loop has gone this long with no monotonic-clock progress tick, so a slow-but-progressing fsync never fails liveness and a healthy idle node stays 200. `0` disables the watchdog (static-200 `/healthz` while up). |
+| `--actor-watchdog-bound-ms <ms>` | u64 | `30000` (30 s); `0` = off | ms | `/healthz` and `/readyz` fail if one step of the broker's work takes longer, for example because the disk hangs. |
+| `--enable-admin` | flag (no value) | off (false) | n/a | Also answers `GET /admin` on the `--health-addr`, with the state of the streams and groups as JSON. `ironbus top` and `ironbus admin` need it. |
 | `--enable-otlp-export` | flag (no value) | off (false) | n/a | Turn ON OTLP span export (#99, #352). Honored only when the broker is built with the non-default `otlp` Cargo feature; the DEFAULT shipped binary links no opentelemetry, so setting this on a default build logs a clear `WARN: ... built WITHOUT the otlp feature` line and export stays off. When built with `otlp` and set, a drain thread ships the bounded span queue to `--otlp-endpoint` over plaintext gRPC (no TLS), dropping-and-counting under backpressure so a slow collector never blocks a produce. |
 | `--otlp-endpoint <url>` | string | `http://127.0.0.1:4317` (when export is on) | OTLP/gRPC URL | The OTLP collector endpoint the span exporter ships to (#352), e.g. `http://127.0.0.1:4317` (plaintext gRPC, the standard OTLP/gRPC port). Read only when `--enable-otlp-export` is set AND the `otlp` feature is built in. |
 | `--codel-target-ms <n>` | u64 | `0` (DISABLED, `DEFAULT_CODEL_TARGET_MS`) | milliseconds | The CoDel time-in-queue (sojourn) shedding TARGET (#68): the acceptable standing produce-admission latency before the load-shed begins. `0` (the default) DISABLES CoDel, so a zero-config broker is unchanged (byte-cap shed + consumer credit only). A non-zero value opts in (the RFC 8289 recommended value is 5 ms) and the engine CLAMPS it to `[1 ms, 1 s]`, never rejecting it. A sustained admission sojourn above it for one `--codel-interval-ms` window sheds NEW produces with a typed "shed under load" signal; it NEVER drops an already-accepted record (I2 holds). |
@@ -202,13 +205,84 @@ reject a non-numeric value as a usage error before the broker opens.
 | `--fire-and-forget-msg-rate <n>` | u64 | `0` (DISABLED) | messages/second | The fire-and-forget (un-credited) admission token bucket's MESSAGE rate (#69): caps the QoS-0-equivalent tier so it cannot bypass the consumer-credit brake or starve credited traffic. `0` (with the byte rate) DISABLES the bucket (the tier is ungoverned, as today). The doc default is `5000`. |
 | `--fire-and-forget-byte-rate <n>` | u64 | `0` (DISABLED) | bytes/second | The fire-and-forget token bucket's BYTE rate (#69). `0` (with the message rate) disables the bucket. The doc default is `5242880` (5 MiB/s). |
 | `--fire-and-forget-refill-ms <n>` | u64 | `100` | milliseconds | The fire-and-forget token bucket's refill granularity (#69): sizes the burst ceiling (`rate * refill_ms / 1000`). A message whose payload is longer than that is always dropped. |
-| `--egress-limit <n>` | u32 | `16` (`DEFAULT_EGRESS_LIMIT`) | count | The starting / static-floor EGRESS concurrency limit for the AIMD downstream limiter (#69): in-flight requests to a downstream sink, adapted up additively (+1 on a clean window) and down multiplicatively (x0.5 on a timeout / 429 / 503), bounded to `[4, 128]`. `0` is treated as the default floor (16). |
+| `--egress-limit <n>` | u32 | `0` = off (`DEFAULT_EGRESS_LIMIT`) | messages | Adapts how many messages one request gets to how fast consumers confirm them: between 4 and 128, beginning with this number (#69, #402). |
 | `--wal-fsync-headroom-bytes <n>` | u64 | `0` (DISABLED, `DEFAULT_WAL_FSYNC_HEADROOM_BYTES`) | bytes | The fsync-HEADROOM admission credit (#378): the most un-fsynced (buffered-but-not-durable) record bytes the BUFFERED write frontier may run ahead of the DURABLE frontier. `0` (the default) DISABLES it (a zero-config broker is unchanged). When set, a new produce that would push the un-fsynced backlog past the headroom first forces a group-commit drain; under `--durability-level sync` the drain frees the headroom and the produce is admitted (THROTTLE, never loses), under a relaxed level the drain defers the fsync so the produce is SHED with a typed `wal fsync headroom exhausted` signal (bounding the loss window). It NEVER drops an already-accepted record (I2 holds) and never wedges on an oversized produce. Reuses the engine's `unsynced_bytes()` frontier (#341). |
 | `--drain-timeout-ms <n>` | u64 | `30000` (30 s, `DEFAULT_DRAIN_TIMEOUT_MS`); `0` = wait indefinitely | milliseconds | The graceful-shutdown DRAIN TIMEOUT (#637). On `SIGTERM`/`SIGINT` the broker FIRST flips `/readyz` to 503 (so an orchestrator stops routing new work to it), THEN drains in-flight work (flush the pending produce batch + checkpoint every group, the #195 path), and force-exits if the drain has not finished within this window — so a k8s-style `terminationGracePeriod` never hangs. A force-exit loses NO acked data (every ack was fsynced before its ack, I2); at most the final cursor checkpoint is skipped, so a restart may redeliver up to `--checkpoint-interval` of already-acked messages (the at-least-once contract). `0` waits indefinitely (the historical unbounded drain). |
 | `--audit-log <stderr\|@path>` | string | off (no audit stream) | `stderr` or `@<path>` | The security AUDIT-EVENT stream sink (#635): where structured `authn_outcome` / `authz_denial` / `secret_permission_refusal` / `config_change` events are written. `stderr` writes to the broker's stderr log stream; `@<path>` appends to an owner-only (`0600`) audit file. Each event carries the identity NAME and the mechanism/scope/verb tags only — NEVER a credential (the emitter has no field for one). Off by default (a single relaxed counter bump, no formatting, no IO). A reference, never an inline secret. |
 | `--log-level <level>` | enum | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace` | The least severe events to log. The log goes to stderr, one JSON object per line ([METRICS.md](METRICS.md#logs)). The config-file key is `log_level` under `[observability]`, and SIGHUP applies a change to it. |
 | `--damaged-segments <refuse\|accept>` | enum | `refuse` | `refuse` or `accept` | What to do at the start if messages in a finished segment are damaged (#1133). `refuse`: the broker does not start, says where the damage is, and changes no segment. If the damage is in a named stream, the broker starts without that stream. `accept`: it gives the damaged messages up, reports them, copies their bytes to `quarantine/`, and keeps all others. The segment remembers that, so one start with `accept` is enough until more is damaged. What `accept` does not cover is in [RECOVERY.md section 3.6](RECOVERY.md#36-damage-in-a-finished-segment-when-the-broker-starts-1133). The config-file key is `damaged_segments` under `[storage]`. |
 | `--check-only` | flag (no value) | off | n/a | VALIDATE the serve config (the same checks `serve` runs at startup: the storage/cluster/geo interplay, the data-dir rule, the tuning ranges, and on Unix the fail-closed bind invariant + secret-file `StrictModes`) and exit WITHOUT binding, locking, or opening anything (#637). Exit 0 on valid (`ok: serve config is valid`), the frozen nonzero usage code on invalid. The in-process twin of `config validate`. |
+
+#### Who can connect
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--auth-config <file>` | none | The users, and what each of them may do ([AUTHENTICATION.md](AUTHENTICATION.md#the-identity-table)). `ironbus passwd` puts them there. Only its owner may be able to read the file. |
+| `--tls-cert <file>` | none | The certificate of the broker (PEM). Clients then connect with TLS 1.3, and only so ([TRANSPORT.md](TRANSPORT.md#1-tls-13-transport)). Like the next two, only in builds with the `tls` feature, which the published binaries do not have. |
+| `--tls-key <file>` | none | The private key for it (PEM). |
+| `--tls-client-ca <file>` | none | Only lets in clients with a certificate from this authority. Needs `--tls-cert` and `--tls-key`. |
+| `--insecure-plaintext-wire` | off | Allows clients to connect to an address that others can reach although nothing encrypts the messages and passwords ([TRANSPORT.md](TRANSPORT.md#2-the-bind-invariant)). |
+| `--insecure-plaintext-peers` | off | The same for the connections between brokers. |
+| `--max-preauth-connections <n>` | `128`; `0` = no limit | How many clients can be connected that have not logged in yet. This and the next two only count for an address that others can reach ([TRANSPORT.md](TRANSPORT.md#3-pre-authentication-dos-defenses)). |
+| `--preauth-rate-per-ip <n>` | `10`; `0` = no limit | How many connections one computer can open in a second. It can open four times as many at once if it has not opened any for a while. |
+| `--auth-failure-lockout <n>` | `5`; `0` = never | After so many failed logins within a minute, a computer is locked out for 5 minutes. |
+
+#### What is written to the disk, and how
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--storage-mode <per-stream\|shared-wal>` | `per-stream` | `shared-wal` keeps all named streams in one log, for very many small streams. They cannot have partitions, filters or streaming consumers then, and messages are deleted for all of them together. A data directory keeps its mode. |
+| `--encryption-key-file <file>` | none | Encrypts the messages on the disk with the 32 bytes in this file ([AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md#serve-configuration-phase-3-1165)). Only in builds with the `encryption` feature. |
+| `--encryption-key-id <n>` | none | Any number above 0 that stands for this key. Needed with `--encryption-key-file`. |
+| `--encryption-suite <auto\|aes-256-gcm\|chacha20-poly1305>` | `auto` | The algorithm. `auto` takes the one that is faster on this processor. |
+| `--io-mode <buffered\|direct\|auto>` | `buffered` | `direct` writes past the cache of the system, which can be faster on network disks; `auto` does so if it finds such a disk. Only on Linux, and not on Btrfs, ZFS or bcachefs. A confirmed message is just as safe. |
+| `--sync-max-dirty-bytes <n>` | `16777216` (16 MiB); `0` = no limit | With `--durability-level sync`, publishers wait while so many bytes are on their way to the disk. |
+| `--tindex-stride-records <n>` | `1024` | The index for the search by time has one entry for so many messages. |
+| `--no-zero-copy-sendfile` | off | Streaming consumers get what is on the disk without a copy in the memory of the broker. This turns that off. |
+| `--min-splice-bytes <n>` | `65536` (64 KiB) | From how many bytes on they get it that way. |
+| `--commit-gather-us <n>` | n/a | Has no effect any more. |
+| `--append-shards <auto\|n>` | `1` | Has no effect yet. |
+
+#### Messages that are late, repeated or in a transaction
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--default-message-ttl-ms <ms>` | `0` = no limit | How long a message can wait for its consumers if it does not say so itself. |
+| `--max-delay-ms <ms>` | `259200000` (3 days); `0` = no limit | How far in the future a message can be due. |
+| `--dead-letter-exchange <name,...>` | `dlq` | Where dead letters go. Each of up to 16 places gets all of them. `dlq` is the usual one. |
+| `--dead-letter-expired` | off | Messages whose time is over go there, too. Needs `--dead-letter-exchange`. |
+| `--dedup-max-ids <n>` | `100000` | How many message ids of a producer the broker remembers. It does not store a message with one of them again. |
+| `--dedup-window-ms <ms>` | `120000` (2 minutes) | For how long it remembers them. |
+| `--dedup-max-producers <n>` | `4096` | How many producers it remembers for each stream, and four times as many for all streams together. |
+| `--max-prepared <n>` | `65536` | How many transactions can be open. |
+| `--max-prepared-bytes <n>` | `0` = no limit | How much memory their messages can take. |
+| `--txn-timeout-ms <ms>` | `900000` (15 minutes); `0` = never | When a transaction is rolled back that nobody ends. |
+
+#### Several brokers
+
+Clients cannot read the copies that the flags from `--mirror` on make, so these are not useful for now.
+Addresses have to be numbers, such as `10.0.0.2:7400`, not names.
+
+| Flag | Meaning |
+|------|---------|
+| `--cluster-id <n>` | The number of this broker in a cluster. |
+| `--cluster-peer <n>=<ip:port>` | A member of the cluster and its address for the others. Once for each member, this broker included. |
+| `--cluster-peer-client <n>=<ip:port>` | The address of a member for clients. A client that has reached the wrong broker is told the right one. |
+| `--cluster-secret-file <file>` | The secret that the members have in common ([TRANSPORT.md](TRANSPORT.md#25-the-cluster-peer-wire-the-same-invariant--interim-hmac-authentication-1067)). |
+| `--cluster-peer-auth <off\|permissive\|signed\|required>` | How strictly the members check that the others know it. With a secret, the default is `required`. |
+| `--cluster-join-as-learner` | Joins a running cluster without a vote. |
+| `--cluster-pending-learner <n>` | Tells the other members before that the broker with this number is about to join. |
+| `--mirror <stream>=<ip:port>/<stream>` | Copies a stream of another broker into one that nobody else can write to. |
+| `--source <stream>=<ip:port>/<stream>,...` | Copies one or more streams of other brokers into one of this broker. |
+| `--cluster-domain <name>` | The name of this cluster, for others that copy from it. |
+| `--cluster-link <name>=<ip:port>` | Where the cluster with this name is. |
+| `--leaf-hub <name or ip:port>` | The central broker of this one, which can be away for some time. |
+| `--leaf-mirror <stream>=<stream>` | Copies a stream from there. |
+| `--leaf-forward <stream>=<stream>` | Copies a stream to there. |
+| `--leaf-hub-serve <stream>` | Accepts copies for this stream, on the central broker. |
+| `--gateway-domain <name>` | The name of this cluster in a federation. |
+| `--gateway <name>=<ip:port>` | Where another cluster of the federation is. |
+| `--federate <stream>=@<name>/<stream>` | Copies a stream of another cluster of the federation. |
 
 ### `serve` validation (each a usage error, exit 1)
 
@@ -306,76 +380,27 @@ and the offline verbs" above).
 
 ### Environment-variable mapping and precedence (#89)
 
-Every `serve` setting can also be supplied via an environment variable, so the same key
-surface works as a foreground binary, a systemd unit, or a container with no config file.
-The variable name is `IRONBUS_<FLAG>`: the flag name minus its leading `--`, uppercased,
-with each `-` replaced by `_`. The **precedence is flag > env > FILE > default**: an
-explicit command-line flag overrides the env var, which overrides the `--config` TOML FILE
-value (#382), which overrides the compiled default. The compiled default for each knob is
-supplied by the active `--profile` (#87), which is itself applied below the file, env, and
-flag layers, so the full chain is **profile < FILE < env < flag** (the profile sets a
-knob's starting value, then the file, an env var, or a flag for that same knob overrides
-it). With no `--profile`, the default profile is `balanced`, whose values ARE the compiled
-`DEFAULT_*` constants; with no `--config`, the file layer is absent, so the historical
-`flag > env > default` behavior is byte-for-byte unchanged.
+Most settings of `serve` can also come from an environment variable, so a systemd unit or a container
+needs no file. Its name is `IRONBUS_` and the name of the flag in capitals, with `_` for each `-`:
+`--max-total-bytes` is `IRONBUS_MAX_TOTAL_BYTES`.
 
-| Flag | Environment variable |
-|------|----------------------|
-| `--addr` | `IRONBUS_ADDR` |
-| `--data-dir` | `IRONBUS_DATA_DIR` |
-| `--profile` | `IRONBUS_PROFILE` (`edge-tiny`/`balanced`/`throughput`) |
-| `--max-connections` | `IRONBUS_MAX_CONNECTIONS` |
-| `--checkpoint-interval` | `IRONBUS_CHECKPOINT_INTERVAL` |
-| `--max-deliver` | `IRONBUS_MAX_DELIVER` |
-| `--allow-unlimited-deliver` | `IRONBUS_ALLOW_UNLIMITED_DELIVER` (`true`/`1` or `false`/`0`) |
-| `--backoff-ms` | `IRONBUS_BACKOFF_MS` (comma-separated, e.g. `100,500,2000`) |
-| `--max-in-flight` | `IRONBUS_MAX_IN_FLIGHT` |
-| `--consumer-credit` | `IRONBUS_CONSUMER_CREDIT` |
-| `--consumer-credit-bytes` | `IRONBUS_CONSUMER_CREDIT_BYTES` |
-| `--consume-longpoll-ms` | `IRONBUS_CONSUME_LONGPOLL_MS` |
-| `--max-segment-bytes` | `IRONBUS_MAX_SEGMENT_BYTES` |
-| `--max-total-bytes` | `IRONBUS_MAX_TOTAL_BYTES` |
-| `--min-free-bytes` | `IRONBUS_MIN_FREE_BYTES` |
-| `--max-retained-bytes` | `IRONBUS_MAX_RETAINED_BYTES` |
-| `--max-age-ms` | `IRONBUS_MAX_AGE_MS` |
-| `--max-messages` | `IRONBUS_MAX_MESSAGES` |
-| `--compact` | `IRONBUS_COMPACT` |
-| `--max-groups` | `IRONBUS_MAX_GROUPS` |
-| `--max-streams` | `IRONBUS_MAX_STREAMS` |
-| `--max-open-streams` | `IRONBUS_MAX_OPEN_STREAMS` |
-| `--group-idle-evict-ms` | `IRONBUS_GROUP_IDLE_EVICT_MS` |
-| `--group-expiry-ms` | `IRONBUS_GROUP_EXPIRY_MS` |
-| `--ram-ceiling-bytes` | `IRONBUS_RAM_CEILING_BYTES` |
-| `--disk-full-policy` | `IRONBUS_DISK_FULL_POLICY` |
-| `--durability-level` | `IRONBUS_DURABILITY_LEVEL` |
-| `--flush-interval-ms` | `IRONBUS_FLUSH_INTERVAL_MS` |
-| `--flush-max-bytes` | `IRONBUS_FLUSH_MAX_BYTES` |
-| `--async-loss-ack` | `IRONBUS_ASYNC_LOSS_ACK` |
-| `--storage` | `IRONBUS_STORAGE` (`disk`/`memory`, #443) |
-| `--ephemeral-loss-ack` | `IRONBUS_EPHEMERAL_LOSS_ACK` (`true`/`1` or `false`/`0`) |
-| `--wal-fsync-headroom-bytes` | `IRONBUS_WAL_FSYNC_HEADROOM_BYTES` |
-| `--visibility-timeout-ms` | `IRONBUS_VISIBILITY_TIMEOUT_MS` |
-| `--health-addr` | `IRONBUS_HEALTH_ADDR` |
-| `--health-allow-public` | `IRONBUS_HEALTH_ALLOW_PUBLIC` (`true`/`1` or `false`/`0`) |
-| `--health-liveness-window-ms` | `IRONBUS_HEALTH_LIVENESS_WINDOW_MS` |
-| `--enable-admin` | `IRONBUS_ENABLE_ADMIN` (`true`/`1` or `false`/`0`) |
-| `--enable-otlp-export` | `IRONBUS_ENABLE_OTLP_EXPORT` (`true`/`1` or `false`/`0`) |
-| `--otlp-endpoint` | `IRONBUS_OTLP_ENDPOINT` |
+These flags have no variable: `--config`, `--allow-unknown-config`, those that can be given several times
+(`--key-shared-group`, `--broadcast-group`), and those for several brokers, apart from `--cluster-secret-file`,
+`--cluster-peer-auth` and `--insecure-plaintext-peers`.
 
-A bad env value (e.g. non-numeric where a number is expected, or an unknown
-`IRONBUS_DISK_FULL_POLICY`) is a usage error (exit 1) that **names the env var**, exactly
-as a bad flag value names the flag. The repeatable `--key-shared-group` is command-line
-only (no single-var mapping, since a list with a per-group meaning does not flatten to one
-scalar). The compiled-in named PROFILES and the `--profile` selector are implemented
-(#87, see `--profile` above); the TOML config FILE (`--config`), its strict typed-key /
-literal-grammar / coupled-set validation, and the immutable-config atomic re-read RELOAD
-engine are implemented (#382, see `--config` above and `docs/CONFIG.md`). The reload engine
-runs as a startup self-check when `--config` is set, and SIGHUP is now the runtime trigger
-(#380, refs #88): it re-reads `--config` and applies the live-reloadable subset (the retention
-bounds + the disk-full policy) to the running broker, with restart-required keys reported but
-not applied live, so applying those requires restarting the broker. The other remaining residual is the MUTATING
-wire `CONFIG SET`/`SAVE` admin verbs, which need the #106 connection-scoped auth (there is
-no unauthenticated remote config mutation).
+If a setting comes from several places, the first of these counts:
+
+1. the flag
+2. the environment variable
+3. the `--config` file ([CONFIG.md](CONFIG.md))
+4. the `--profile`
+5. the default
+
+A flag that takes no value is on with `true` or `1`, and off with `false` or `0`. A value that is not
+allowed is a usage error (exit 1) that names the variable. A variable that belongs to no setting is ignored.
+
+SIGHUP reads the `--config` file again. The limits for retention, the policy for a full disk and the log
+level change at once. Everything else needs a restart.
 
 ### `serve` data_dir lifecycle and the single-broker lock (#89)
 
@@ -454,12 +479,19 @@ fail-closed usage error naming the address and exits 1.
 
 ### `/healthz` liveness vs `/readyz` readiness (#95)
 
-`/healthz` is LIVENESS: it answers 200 while the broker's accept loop is making progress and flips
-to 503 only after `--health-liveness-window-ms` (default 10 s) of no progress, on a monotonic clock
-so a wall-clock step never drives it. A slow-but-progressing fsync keeps `/healthz` 200, an idle node
-stays 200 (idle is progress), and a writer frozen by a fatal fsync still returns `/healthz` 200
-(liveness is not readiness). `/readyz` is READINESS: it answers 503 while the durable-log writer is
-frozen or the broker is shutting down, and 200 once it accepts writes.
+`/healthz` says whether the broker is alive. It answers 503 if
+
+- the broker has not come to accepting connections for `--health-liveness-window-ms`,
+- one step of its work takes longer than `--actor-watchdog-bound-ms`, for example because the disk hangs, or
+- the thread that does this work has ended, although nobody stops the broker.
+
+Times are measured on a clock that nobody can set. A broker that has nothing to do is alive, and so is one
+that cannot write any more because the disk has reported an error.
+
+`/readyz` says whether it can do its work. It answers 503 while the broker stops, if its work hangs or has
+ended, as above, and once it cannot write any more; the text says why. Otherwise it is `ready`. The text goes
+on with `, but ...` if a part of the broker does not work: streams that are not available because of damage,
+or a disk that is full or almost full.
 
 ## `pub` (online; any platform)
 
