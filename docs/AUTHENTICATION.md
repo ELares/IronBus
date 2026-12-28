@@ -512,6 +512,9 @@ belongs to no tenant.
 `max_streams`, `max_storage_bytes` and `max_bindings` count what there is in the streams of the
 tenant, no matter who has created, published or bound it, and also after a restart.
 
+The name of a stream has at most 127 bytes, and the name of a group 120. The name of the tenant and
+the `/` after it count, too.
+
 - **A message counts until it is deleted**, and that needs one of the
   [retention options](CONFIG.md#retention-retention). Without any, nothing is ever deleted, and
   a tenant that has reached `max_storage_bytes` cannot publish any more, even if all of its

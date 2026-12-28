@@ -110,7 +110,7 @@ when deciding where to deploy the broker.
   is access. Tracked in #106.
 - **Resource exhaustion via unbounded group names.**
   *Mitigated.* A new named work-group is created only if its name validates and the
-  per-engine group cap allows it: `validate_group_name` requires 1 to 128
+  per-engine group cap allows it: `validate_group_name` requires 1 to 120
   graphic-ASCII bytes (no spaces, control bytes, or non-ASCII), and `poll_in`
   rejects a new group past `max_groups` (default 1024, `0` = unlimited) with the
   typed `EngineError::TooManyGroups` *before allocating anything*
@@ -197,7 +197,7 @@ contains controls that actually run.
 | Per-source-IP connect rate limit (token bucket, bounded map + LRU eviction), global half-open cap, failed-auth lockout — all O(1)-bounded, clock-injected, pre-handler; `rejected_total{reason}` | `PreAuthGuard`, `preauth.rs`; `serve_inner`, `server.rs` (#633) | T6 (credential brute force), T7 (per-source flood) |
 | 30 s without progress end a connection before the login, in the middle of a request, or while an answer is written; connected clients that do nothing make room once a connection was refused | `CONNECTION_TIMEOUT` / `can_stay`, `server.rs` | T7 (slowloris) |
 | Frame length validated before allocation, hard 16 MiB + 64 KiB cap | `decode_frame_with_cap`, `frame.rs` | T7 (oversized-frame DoS) |
-| Named-group cap (default 1024) + name validation (1 to 128 graphic-ASCII) | `validate_group_name` / `poll_in`, `engine.rs` | T7 (group-name memory exhaustion, #240) |
+| Named-group cap (default 1024) + name validation (1 to 120 graphic-ASCII) | `validate_group_name` / `poll_in`, `engine.rs` | T7 (group-name memory exhaustion, #240) |
 | Named-stream cap (default 1024), in which each partition counts, and at most 4096 partitions per stream | `check_stream_cap` / `check_partition_cap`, `engine.rs` | T7 (memory, file-handle and disk exhaustion, #863) |
 | Dedup producer-window cap (default 4096) with LRU eviction + 256-byte `producer_id`/`msg_id` caps | `DedupRegistry::make_room_for`, `dedup.rs`; `Session::handle_pub`, `session.rs` | T7 (distinct-`producer_id` dedup memory exhaustion, #33) |
 | Per-consumer credit (message count auto-tunes 64 floor -> 2048 ceiling, RAM-bounded by the firm 8 MiB byte budget) bounds one connection's in-flight set | `Session::grant`, `session.rs` | T7 (one consumer starving peers, #65, #552) |

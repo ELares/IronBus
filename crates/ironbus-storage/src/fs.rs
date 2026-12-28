@@ -350,6 +350,15 @@ impl DirState {
     }
 }
 
+/// Refuses a name that is too long for a real disk.
+fn check_length(name: &str) -> io::Result<()> {
+    if name.len() > 255 {
+        let reason = "file name too long";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
+    }
+    Ok(())
+}
+
 impl Filesystem for InMemoryFs {
     type File = Arc<InMemoryFile>;
 
@@ -362,6 +371,7 @@ impl Filesystem for InMemoryFs {
     }
 
     fn create_new(&self, name: &str) -> io::Result<Self::File> {
+        check_length(name)?;
         let key = self.key(name);
         let mut g = self.lock();
         if g.live.contains_key(&key) {
@@ -413,6 +423,7 @@ impl Filesystem for InMemoryFs {
                 "subdirectory name must be a single path component",
             ));
         }
+        check_length(name)?;
         // A subdirectory is a deeper key prefix over the SAME shared store, so a power loss hits its
         // segment files too. No backing entry needs creating: the flat store materializes a
         // directory lazily as its files appear.

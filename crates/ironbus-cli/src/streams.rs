@@ -14,7 +14,7 @@ use crate::{
     SystemClock,
 };
 use ironbus_core::subject::SubjectPattern;
-use ironbus_storage::naming::is_valid_stream_name;
+use ironbus_storage::naming::{is_valid_stream_name, MAX_STREAM_NAME_LEN};
 #[cfg(unix)]
 use ironbus_storage::{
     admin::{create_stream, purge_log, remove_stream},
@@ -76,7 +76,7 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
             let stream = &flags.names[0];
             if !is_valid_stream_name(stream) {
                 return Err(CliError::Usage(format!(
-                    "stream create needs a valid NAMED stream name (1 to 128 graphic-ASCII bytes), got {stream:?} \
+                    "stream create needs a valid NAMED stream name (1 to {MAX_STREAM_NAME_LEN} graphic-ASCII bytes), got {stream:?} \
                      (the default stream \"\" always exists and cannot be created)"
                 )));
             }
@@ -91,7 +91,7 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
             })?;
             if !stream.is_empty() && !is_valid_stream_name(stream) {
                 return Err(CliError::Usage(format!(
-                    "{verb} needs a valid target stream name (1 to 128 graphic-ASCII bytes) or \"\" \
+                    "{verb} needs a valid target stream name (1 to {MAX_STREAM_NAME_LEN} graphic-ASCII bytes) or \"\" \
                      for the default stream, got {stream:?}"
                 )));
             }
@@ -114,7 +114,7 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
                 }
                 Some(stream) if !is_valid_stream_name(stream) => {
                     return Err(CliError::Usage(format!(
-                        "{verb} needs a valid NAMED stream name (1 to 128 graphic-ASCII bytes), got {stream:?}"
+                        "{verb} needs a valid NAMED stream name (1 to {MAX_STREAM_NAME_LEN} graphic-ASCII bytes), got {stream:?}"
                     )));
                 }
                 _ => {}

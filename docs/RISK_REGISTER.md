@@ -89,7 +89,7 @@ the defending mechanism and a test cited to the source.
   (`EngineConfig.max_groups`, default 1024, `serve --max-groups`) rejects a new
   NAMED group past the cap with the typed `EngineError::TooManyGroups` before
   allocating; the default group `""` is exempt and uncounted; names are validated
-  (1 to 128 graphic-ASCII bytes) with `EngineError::InvalidGroupName` (#240). Idle
+  (1 to 120 graphic-ASCII bytes) with `EngineError::InvalidGroupName` (#240). Idle
   named-group eviction (`EngineConfig.group_idle_evict_ms`, `0` = disabled,
   `serve --group-idle-evict-ms`) reclaims a slot from a fully-caught-up,
   lease-free, idle named group, durably checkpointing it at the head before

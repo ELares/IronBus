@@ -194,16 +194,20 @@ pub fn parse_partition_subdir_name(dir: &str) -> Option<u32> {
     u32::from_str_radix(idx, 16).ok()
 }
 
-/// The maximum byte length of a NAMED stream's name, matching the engine's `MAX_GROUP_NAME_LEN`
-/// (128): a stream id is named under the same graphic-ASCII, length-bounded discipline as a
-/// work-group, so the two name spaces validate identically and a stream name is always short enough
-/// to hex-encode into a path component well within any filesystem's name limit (128 bytes -> 256 hex
-/// chars).
-pub const MAX_STREAM_NAME_LEN: usize = 128;
+/// So long can the name of a file or a directory be, in bytes. This is the same for all common file systems.
+const MAX_FILE_NAME_LEN: usize = 255;
+
+/// The longest name of a stream, in bytes. Its directory has two characters for each of them ([`stream_subdir_name`]).
+///
+/// This and [`MAX_GROUP_NAME_LEN`] include the name of a tenant and the `/` after it.
+pub const MAX_STREAM_NAME_LEN: usize = MAX_FILE_NAME_LEN / 2;
+
+/// The longest name of a consumer group, in bytes. The longer one of the names of its files is that with the delivery counts
+/// ([`attempts_checkpoint_name`]): it has 14 characters more than two for each of these bytes.
+pub const MAX_GROUP_NAME_LEN: usize = (MAX_FILE_NAME_LEN - 14) / 2;
 
 /// Whether `name` is a valid NAMED stream name: 1 to [`MAX_STREAM_NAME_LEN`] graphic-ASCII bytes.
-/// This is the SAME rule the engine's `validate_group_name` (and `admin::validate_group`) applies to
-/// a work-group name, reused so a stream id and a work-group id share one validation contract.
+/// The names of work-groups can have the same characters, but are a little shorter ([`MAX_GROUP_NAME_LEN`]).
 ///
 /// Note the DEFAULT stream `""` (the empty name) is intentionally NOT valid here: it is today's root
 /// log, addressed by the empty name as a special case by the caller, never created as a `streams/`
@@ -384,6 +388,24 @@ mod tests {
         assert_eq!(groups, vec!["orders", ""]);
     }
 
+    /// The longest names can be used on a disk, and longer ones could not.
+    #[test]
+    fn the_longest_names_fit_a_disk() {
+        assert_eq!((MAX_STREAM_NAME_LEN, MAX_GROUP_NAME_LEN), (127, 120));
+        let longest = |names: &[String]| names.iter().map(String::len).max().unwrap();
+        for more in [0, 1] {
+            let stream = "s".repeat(MAX_STREAM_NAME_LEN + more);
+            let group = "g".repeat(MAX_GROUP_NAME_LEN + more);
+            let of_stream = longest(&[stream_subdir_name(&stream)]);
+            let of_group = longest(&[
+                cursor_checkpoint_name(&group),
+                attempts_checkpoint_name(&group),
+            ]);
+            assert_eq!(of_stream > MAX_FILE_NAME_LEN, more == 1, "{of_stream}");
+            assert_eq!(of_group > MAX_FILE_NAME_LEN, more == 1, "{of_group}");
+        }
+    }
+
     #[test]
     fn hex_encode_is_lowercase_and_two_digits_per_byte() {
         assert_eq!(hex_encode(b""), "");
@@ -488,7 +510,7 @@ mod tests {
 
     #[test]
     fn is_valid_stream_name_matches_the_group_rule() {
-        // 1..=128 graphic-ASCII bytes, exactly like a work-group name.
+        // 1..=127 graphic-ASCII bytes.
         assert!(is_valid_stream_name("orders"));
         assert!(is_valid_stream_name("a/b")); // graphic ASCII; the filesystem-unsafe `/` is handled by hex-encoding
         assert!(is_valid_stream_name(&"n".repeat(MAX_STREAM_NAME_LEN)));

@@ -375,7 +375,7 @@ at most 4 times as many, and one each if there are more streams than that. Measu
 4,096 in one stream: 1.7 MiB with ids of 32 bytes, 4.3 MiB with ids of 256 bytes, which
 is the maximum for a client. Some logs do not have the numbers of their messages. For all of
 their streams together, the broker remembers `--dedup-max-producers` more, with the name of
-the stream each time. The refuse-to-boot guard charges `5 * dedup_max_producers * ~1776` bytes
+the stream each time. The refuse-to-boot guard charges `5 * dedup_max_producers * ~1773` bytes
 for this: 35 MiB with the default, 0.5 MiB with `edge-tiny`. While the broker saves the
 producers of a stream ([CONTRACTS.md](CONTRACTS.md), "Saved producers"), they take about
 as much again for a moment. The guard does not charge that.
@@ -616,7 +616,7 @@ term5 (fixed overhead + one OS-thread stack per connection)
 term6 (the opt-in per-producer dedup windows, #878)
      = dedup_max_producers * dedup_max_ids * DEDUP_ENTRY_BYTES (~704 bytes:
        each id stored TWICE — HashMap key + VecDeque slot — plus headers/slack)
-     + dedup_max_producers * DEDUP_PRODUCER_KEY_BYTES (~1776 bytes)
+     + dedup_max_producers * DEDUP_PRODUCER_KEY_BYTES (~1773 bytes)
      + 5 * dedup_max_producers * DEDUP_PRODUCER_KEY_BYTES for the producers that
        number their messages, in all streams together
   producer_id is wire-supplied, so the window COUNT is bounded only by the caps,
