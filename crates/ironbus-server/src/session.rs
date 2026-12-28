@@ -2426,10 +2426,10 @@ impl Session {
     /// Produces a MULTI-TENANT connection's plain `Pub` to the tenant's own default stream (#765),
     /// synchronously via the engine's id-routed produce (the named-stream Level-1-equivalent path a
     /// `PubTo` uses). Reached ONLY on a multi-tenant
-    /// connection, so the single-tenant pipelined root path is byte-for-byte unchanged. A fire-and-
-    /// forget (Level-0) publish still receives NO reply; an at-least-once publish gets its `PubAck`
-    /// after the tenant stream's covering fsync. A message with a number from its producer or a `msg_id` is stored once.
-    /// L0-batch is the same documented follow-up as on the `PubTo` named-stream path.
+    /// connection, so the single-tenant pipelined root path is byte-for-byte unchanged. An at-least-once publish gets
+    /// its `PubAck` after the sync that covers it. A fire-and-forget (Level-0) one gets no answer, and counts for the
+    /// limit of such messages, but the connection waits for its sync, too (#1193). A message with a number from its
+    /// producer or a `msg_id` is stored once.
     fn produce_to_tenant_default<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
@@ -5965,23 +5965,28 @@ fn publish_and_answer<
         .map(|sink| (sink, produce_span(stream, &append.headers)));
     let (stream, subject) = (stream.to_owned(), subject.to_vec());
     let outcome = engine.with_on_shard(shard, move |e| {
+        // The limit is one for the whole broker, so it does not matter which stream the message is for.
+        let size = u64::try_from(append.payload.len()).unwrap_or(u64::MAX);
+        if fire_and_forget && !e.fire_and_forget_admit(size) {
+            return Ok(ProduceOutcome::FireAndForgetDropped);
+        }
         let to = Destination {
             stream: &stream,
             subject: &subject,
             priority,
         };
-        let outcome = e.publish(&to, &append.message(), append.dedup_request());
-        if matches!(outcome, Ok(AppendOutcome::Appended(_))) {
+        let outcome = e.publish(&to, &append.message(), append.dedup_request())?;
+        if matches!(outcome, AppendOutcome::Appended(_)) {
             // The per-ack-level PRODUCE throughput (#571) is the count of all messages that are stored.
             e.record_produce_ack_level(append.ack_level);
         }
-        outcome
+        Ok::<_, EngineError>(outcome.into())
     })?;
-    if let (Some((sink, span)), Ok(AppendOutcome::Appended(_))) = (span, &outcome) {
+    if let (Some((sink, span)), Ok(ProduceOutcome::Appended(_))) = (span, &outcome) {
         sink.emit(span);
     }
     let outcome = match outcome {
-        Ok(outcome) => outcome.into(),
+        Ok(outcome) => outcome,
         Err(e) if e.is_fatal() => ProduceOutcome::Fatal(e),
         // A non-fatal storage shed (a byte-cap drop, etc.) is a typed, connection-preserving reject, never a silent drop.
         Err(e) => {
@@ -6004,7 +6009,10 @@ fn write_pub_reply(
 ) -> Result<(), SessionError> {
     match outcome {
         ProduceOutcome::Appended(offset) => {
-            reply_pub_ack(out, FrameType::PubAck, offset);
+            // The default stream has an outcome of its own for them (below), the other streams of a tenant have not.
+            if !fire_and_forget {
+                reply_pub_ack(out, FrameType::PubAck, offset);
+            }
             Ok(())
         }
         // A FIRE-AND-FORGET (QoS-0, #11, #402) produce sends NO frame, in BOTH dispositions: when
@@ -14947,6 +14955,51 @@ pub(crate) mod tests {
         );
     }
 
+    /// The client does not wait for an answer to such a message. It would take one for the answer to its next request.
+    #[test]
+    fn a_tenant_gets_no_answer_to_a_fire_and_forget_message() {
+        let auth = mt_auth(&[(b"acme-token", &[Scope::Publish], "acme")], &[]);
+        for flags in [PUB_FLAG_FIRE_AND_FORGET, 1 << PUB_FLAG_ACK_LEVEL_SHIFT] {
+            let e = DirectEngine::new(engine());
+            let mut s = mt_session(&e, &auth, 1, b"acme-token", false);
+            let mut requests = frame(FrameType::Pub, &pub_body_with_flags(flags, b"first"));
+            requests.extend(pub_frame(b"second"));
+            let mut out = Vec::new();
+            s.process(&e, &requests, &mut out).unwrap();
+            let second = (FrameType::PubAck, 1u64.to_le_bytes().to_vec());
+            assert_eq!(decode_all(&out), [second], "{flags}");
+            assert_eq!(e.engine_mut().stream_head("acme").get(), 2, "{flags}");
+        }
+    }
+
+    /// There is one limit for the messages of this kind, whoever sends them.
+    #[test]
+    fn a_tenants_fire_and_forget_messages_are_limited() {
+        let auth = mt_auth(&[(b"acme-token", &[Scope::Publish], "acme")], &[]);
+        // Room for three of them at once.
+        let config = EngineConfig {
+            fire_and_forget_msg_rate: 3,
+            fire_and_forget_refill_ms: 1_000,
+            ..test_config()
+        };
+        let engine = Engine::open(InMemoryFs::new(), ManualClock::new(), config).unwrap();
+        let e = DirectEngine::new(engine);
+        let mut s = mt_session(&e, &auth, 1, b"acme-token", false);
+        let mut requests = Vec::new();
+        for _ in 0..5 {
+            let body = pub_body_with_flags(PUB_FLAG_FIRE_AND_FORGET, b"message");
+            requests.extend(frame(FrameType::Pub, &body));
+        }
+        // The other messages do not count.
+        requests.extend(pub_frame(b"message"));
+        let mut out = Vec::new();
+        s.process(&e, &requests, &mut out).unwrap();
+        let last = (FrameType::PubAck, 3u64.to_le_bytes().to_vec());
+        assert_eq!(decode_all(&out), [last]);
+        let engine = e.engine_mut();
+        assert_eq!(engine.backpressure_snapshot().fire_and_forget_shed, 2);
+    }
+
     /// A tenant's messages are in a stream of its own, and only those of the default stream are confirmed by a consumer.
     /// So the broker says no, instead of letting the producer wait. A producer without a tenant is not concerned.
     #[test]
@@ -14954,7 +15007,8 @@ pub(crate) mod tests {
         let auth = mt_auth(&[(b"acme-token", &[Scope::Publish], "acme")], &[]);
         let e = DirectEngine::new(engine());
         let mut s = mt_session(&e, &auth, 1, b"acme-token", false);
-        for (level, expected) in [(2, FrameType::Err), (1, FrameType::PubAck)] {
+        // Without a level in its flags, a message is confirmed by the broker only.
+        for (level, expected) in [(2, FrameType::Err), (0, FrameType::PubAck)] {
             let flags = level << PUB_FLAG_ACK_LEVEL_SHIFT;
             let publish = frame(FrameType::Pub, &pub_body_with_flags(flags, b"message"));
             let mut out = Vec::new();
