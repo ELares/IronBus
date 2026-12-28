@@ -1196,6 +1196,7 @@ mod tests {
     /// has it, before it deletes messages, writes another save, or stores a message with a number. If that does not work, it
     /// replaces this save, and not the one before it.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_save_that_a_start_has_found_does_not_vanish() {
         for (next, is_first) in [Next::Reap, Next::Drop, Next::Save, Next::Publish]
             .into_iter()

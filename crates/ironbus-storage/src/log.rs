@@ -7368,6 +7368,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn seek_by_time_matches_brute_force_scan_incl_non_monotonic() {
         let ts = non_monotonic_timestamps();
         let log = build_time_log(time_config(), &ts);
@@ -10763,6 +10764,7 @@ mod tests {
 
     /// The index of a compacted segment takes no more memory than that of any other, however short the messages are.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn the_index_of_a_compacted_segment_has_an_entry_per_stride() {
         let mut log = open_mem(LogConfig::default());
         for number in 0..3_000u32 {

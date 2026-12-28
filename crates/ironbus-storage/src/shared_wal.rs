@@ -2000,6 +2000,7 @@ mod tests {
     /// Both streams lose their oldest messages, whether or not they were read, and the others keep their positions.
     /// Without space for that, nothing is lost.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn the_oldest_messages_can_make_room() {
         for is_told in [true, false] {
             let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 200_000);
