@@ -613,6 +613,17 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         self.table.overdue(self.log.now_monotonic(), max)
     }
 
+    /// When there is something to do again without a request, on the monotonic clock: the next step of a cleaning, or a
+    /// transaction whose time is over. `None` if there is nothing.
+    #[must_use]
+    pub fn due_at(&self) -> Option<u64> {
+        let is_cleaning = !matches!(self.next_step, NextStep::Begin);
+        if is_cleaning && self.log.is_housekeeping_due() {
+            return Some(0);
+        }
+        self.table.next_overdue()
+    }
+
     /// The open transactions: their ids and messages.
     pub fn messages(&self) -> impl Iterator<Item = (&[u8], &HalfMessage)> {
         let messages = self.messages.iter();
@@ -1314,10 +1325,12 @@ mod tests {
         let expected = contents(&store);
         store.clean().unwrap();
         assert!(matches!(store.next_step, NextStep::StoreAgain(..)));
+        assert_eq!(store.due_at(), Some(0));
         space.set_free(2_500);
         for _ in 0..3 {
             assert!(store.clean().is_err());
             // It does not try it all the time.
+            assert_ne!(store.due_at(), Some(0));
             store.clean().unwrap();
             assert_eq!(contents(&store), expected);
             assert_eq!(contents(&start_with(&disk, config).unwrap()), expected);
@@ -1329,6 +1342,13 @@ mod tests {
         store.clean().unwrap();
         assert!(store.log().durable_record_bytes() < before / 2);
         assert_eq!(contents(&start_with(&disk, config).unwrap()), expected);
+        // Now the next thing is the end of the transactions that are still open.
+        assert_eq!(store.due_at(), store.table().next_overdue());
+        assert_ne!(store.due_at(), Some(0));
+        for id in [0, 5, 10, 15] {
+            end(&mut store, &[id], TxnOutcome::RolledBack);
+        }
+        assert_eq!(store.due_at(), None);
     }
 
     /// Not even the first cleaning after an update holds the broker up, which can find a lot to delete.

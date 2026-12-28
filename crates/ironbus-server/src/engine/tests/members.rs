@@ -399,3 +399,20 @@ fn a_subscription_that_is_refused_changes_nothing() {
         assert!(!e.stream_exists("none"));
     }
 }
+
+/// When nobody uses a group for a while, only the disk still knows it. A pause brings it back into memory, although nobody reads
+/// it yet. Its messages must stay all the time.
+#[test]
+fn a_pause_does_not_give_up_the_messages_of_a_group() {
+    let mut e = open(config_with_idle_evict_ms(10));
+    produce(&mut e, b"message");
+    drain_named(&mut e, "g", 0);
+    drain_named(&mut e, "other", 11 * MS);
+    assert!(!e.has_group("g"));
+    produce(&mut e, b"message");
+    drain_named(&mut e, "other", 11 * MS);
+    assert_eq!(e.min_committed_offset(), 1);
+    e.pause_group_in("g", 1_000).unwrap();
+    assert!(e.has_group("g"));
+    assert_eq!(e.min_committed_offset(), 1);
+}

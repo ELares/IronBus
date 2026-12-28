@@ -597,7 +597,7 @@ fn six_messages() -> (TestLog, FaultControl, Arc<ManualClock>) {
         append(&mut log, b"", &[7; 30]);
     }
     assert_eq!(log.segment_count(), 3);
-    clock.set_unix_millis(1000);
+    clock.set_unix_millis(900);
     (log, control, clock)
 }
 
@@ -621,9 +621,9 @@ fn the_active_segment_is_deleted_too_if_nothing_keeps_it() {
         (size(6 * one), 6, 6),
         (size(2 * one), 6, 2),
         (size(2 * one - 1), 6, 0),
-        (age(1000), 6, 6),
-        (age(999), 6, 0),
-        (age(999), 5, 2),
+        (age(900), 6, 6),
+        (age(899), 6, 0),
+        (age(899), 5, 2),
     ] {
         let context = format!("{bounds:?} {protect_below}");
         let (mut log, control, _clock) = six_messages();
@@ -649,7 +649,7 @@ fn the_active_segment_is_deleted_too_if_nothing_keeps_it() {
 /// finished for a message that is too young.
 #[test]
 fn the_active_segment_has_an_age_of_its_own() {
-    for (max_age_ms, left) in [(1000, 6), (999, 2), (500, 2), (499, 0)] {
+    for (max_age_ms, left) in [(900, 6), (899, 2), (400, 2), (399, 0)] {
         for restarts in [false, true] {
             let context = format!("{max_age_ms} {restarts}");
             let (mut log, mut clock) = open(FaultFs::new(InMemoryFs::new()).0);
@@ -660,7 +660,7 @@ fn the_active_segment_has_an_age_of_its_own() {
             if restarts {
                 (log, clock) = open(log.into_filesystem());
             }
-            clock.set_unix_millis(1000);
+            clock.set_unix_millis(900);
             let bounds = RetentionBounds {
                 max_age_ms,
                 ..RetentionBounds::default()
@@ -670,6 +670,46 @@ fn the_active_segment_has_an_age_of_its_own() {
             assert!(done.failed.is_none(), "{context}: {done:?}");
             assert_eq!(log.durable_record_count(), left, "{context}");
             assert_eq!(log.active_segment_id() != active, left == 0, "{context}");
+        }
+    }
+}
+
+/// A segment goes when its newest message is too old. So a log with few messages must not put the next ones into the
+/// same segment for too long. It takes another one after an eighth of the time that messages are kept, or after a second
+/// if that is longer.
+#[test]
+fn the_active_segment_is_finished_after_a_part_of_the_time_that_messages_are_kept() {
+    for (max_age_ms, limit) in [
+        (1, 1_000),
+        (8_000, 1_000),
+        (8_008, 1_001),
+        (80_000, 10_000),
+        (0, u64::MAX),
+    ] {
+        for restarts in [false, true] {
+            let context = format!("{max_age_ms} {restarts}");
+            let (mut log, mut clock) = open(FaultFs::new(InMemoryFs::new()).0);
+            // The second segment is started later than the first one. Its message is not too old for long.
+            append_at(&mut log, 100_000, b"", b"message");
+            clock.set_unix_millis(5);
+            log.seal_active_segment().unwrap();
+            append_at(&mut log, 100_000, b"", b"message");
+            let active = log.active_segment_id();
+            if restarts {
+                (log, clock) = open(log.into_filesystem());
+            }
+            let bounds = RetentionBounds {
+                max_age_ms,
+                ..RetentionBounds::default()
+            };
+            for passed in [limit.min(50_000) - 1, limit.min(50_000)] {
+                clock.set_unix_millis(5 + passed);
+                let done = log.housekeep(bounds, 2, &CompactionConfig::default());
+                assert!(done.failed.is_none(), "{context}: {done:?}");
+                let is_finished = log.active_segment_id() != active;
+                assert_eq!(is_finished, passed == limit, "{context}, {passed}");
+            }
+            assert_eq!(log.durable_record_count(), 2, "{context}");
         }
     }
 }

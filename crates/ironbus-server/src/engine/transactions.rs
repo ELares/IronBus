@@ -278,9 +278,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// Does what is due for the transactions without a request: ends those whose time is over, and deletes what nobody needs any
-    /// more ([`TxnStore::clean`]). The broker does this after each round of requests, never in the middle of one: that could be
-    /// the commit of a transaction that is ended here.
-    pub(crate) fn look_after_transactions(&mut self) {
+    /// more ([`TxnStore::clean`]). This must not happen in the middle of a request: that could be the commit of a transaction
+    /// that is ended here.
+    pub(super) fn look_after_transactions(&mut self) {
         self.end_overdue_transactions();
         let cleaned = self.txn.as_mut().map_or(Ok(()), TxnStore::clean);
         if let Err(error) = cleaned {

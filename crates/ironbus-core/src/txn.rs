@@ -438,6 +438,12 @@ impl TxnTable {
         due
     }
 
+    /// When [`TxnTable::overdue`] finds something again, or `None` if no transaction is open.
+    #[must_use]
+    pub fn next_overdue(&self) -> Option<u64> {
+        self.ends.first().map(|(at, _)| *at)
+    }
+
     /// Changes an open transaction, and what is due for it.
     fn change(&mut self, txn_id: &[u8], change: impl FnOnce(&mut OpenTxn)) {
         if let Some(mut txn) = self.take(txn_id) {
@@ -861,6 +867,8 @@ mod tests {
                     }
                 }
 
+                let next = model.open.iter().map(|(_, txn)| txn.ends_at).min();
+                prop_assert_eq!(table.next_overdue(), next);
                 prop_assert_eq!(table.open_count(), model.open.len());
                 prop_assert_eq!(table.open_ids().count(), model.open.len());
                 for (id, txn) in &model.open {

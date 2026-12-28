@@ -1169,15 +1169,12 @@ time is over. The broker finishes the commit instead. If it cannot find out whet
 message is stored, or cannot write down the result, the transaction stays open, and the
 broker tries it again some seconds later.
 
-The broker looks at the time whenever it has answered requests. If there are none at all, a
-transaction can stay open for longer.
-
 **How much space they take.** `txn/` needs the messages of the open transactions, and what
 became of the last 65,536 others (fewer with a low `--max-prepared`, see
 [CONFIG.md](CONFIG.md)). When it has more than twice of what is needed, and 4 MiB more, the
 broker stores the needed part once more and then deletes everything before that. It does
-this in small steps after it has answered requests. If it ends in between, nothing is lost.
-If a step fails, it tries it again after 10 seconds, and counts it as
+this in small steps, so that no request has to wait for long. If it ends in between,
+nothing is lost. If a step fails, it tries it again after 10 seconds, and counts it as
 `ironbus_housekeeping_failures_total{step="transactions"}`.
 
 **On a full disk**, a message that is prepared is treated like one that is published:

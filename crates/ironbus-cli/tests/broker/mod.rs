@@ -103,9 +103,11 @@ impl Broker {
     /// `command` must set an address for the health requests.
     fn with_health(command: Command) -> (Broker, String) {
         let (broker, stdout) = Broker::launch(Stdio::piped(), Stdio::piped(), command);
-        let mut line = String::new();
-        stdout.unwrap().read_line(&mut line).unwrap();
-        let addr = after(&line, "ironbus health endpoints on ").to_string();
+        let prefix = "ironbus health endpoints on ";
+        // There can be warnings before it.
+        let mut lines = stdout.unwrap().lines().map(Result::unwrap);
+        let line = lines.find(|line| line.starts_with(prefix));
+        let addr = after(&line.unwrap(), prefix).to_string();
         (broker, addr)
     }
 
