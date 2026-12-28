@@ -1007,7 +1007,7 @@ can never become durable behind it, and the writer **cannot self-thaw**. Recover
 - If it is the log of a named stream, only this stream takes no more messages. Its producers get `ERR_STORAGE` with the
   reason and keep their connections, its consumers still get the messages from before, and all other streams go on. The
   broker counts as ready. The alert is `IronbusStreamsUnavailable` then: `ironbus_streams_unavailable` counts the stream
-  as soon as it has refused a message. In the mode `shared-wal`, all named streams share one log, and the broker is not
+  as soon as it has refused a message. The log of the transactions counts like a stream, too. In the mode `shared-wal`, all named streams share one log, and the broker is not
   ready if that one stops.
 - `/readyz` returns **503 `writer frozen: <reason>`**, so a load balancer pulls the broker out of
   rotation (`/healthz` may still be 200 if the event loop is otherwise ticking — readyz is the
@@ -1099,7 +1099,8 @@ which finds out. The same is true for a stream that is not available because it 
 
 If a sync fails in `txn/`, there are no commits, rollbacks and new transactions until the
 next start. A commit does not even do A then: maybe the disk already says that the
-transaction is rolled back.
+transaction is rolled back. Producers get `ERR_STORAGE` with the reason, and keep their
+connections.
 
 This is the recovery half of the I2 ack-implies-durable contract (section 1.3 /
 [DURABILITY.md](DURABILITY.md)), specialized to the 2PC commit point.

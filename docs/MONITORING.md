@@ -89,7 +89,7 @@ Each row answers one operator question:
 | `IronbusConsumerTruncation` | `truncations_total` rises | a live consumer lost a span of records |
 | `IronbusDamagedMessages` | `damage_skips_total` rises | messages are damaged on disk; a consumer was moved past them |
 | `IronbusRecoveryDataLoss` | `recovery_data_loss_bytes > 0` | the broker has found, at its start or when it opened a stream again, that previously-durable data is lost |
-| `IronbusStreamsUnavailable` | `streams_unavailable > 0` | the files of a stream are damaged, not all of its partitions could be created, or a sync of its log failed; the broker runs without it |
+| `IronbusStreamsUnavailable` | `streams_unavailable > 0` | the files of a stream are damaged, not all of its partitions could be created, or a sync of its log failed; the broker runs without it. The log of the transactions counts like a stream |
 | `IronbusDiskFull` | `disk_full == 1` | there is no space for more messages; consumers go on |
 
 Each **act-now** alert has a response runbook. `IronbusWriterFrozen` → the frozen-writer

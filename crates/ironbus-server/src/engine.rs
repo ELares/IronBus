@@ -816,6 +816,12 @@ pub enum EngineError {
         /// Why, as it goes on after "because".
         reason: String,
     },
+    /// The log of the transactions has stopped, because its last records may not be on the disk. So the broker can neither take a
+    /// new transaction nor write down what became of one. Everything else goes on.
+    TransactionsStopped {
+        /// Why ([`Log::freeze_reason`]).
+        reason: String,
+    },
     /// A stream was declared that exists already, but with another number of partitions, or with partitions
     /// instead of priority lanes. That never changes, because the messages of a key would move to another
     /// partition.
@@ -1092,6 +1098,12 @@ impl core::fmt::Display for EngineError {
             }
             EngineError::StreamUnavailable { name, reason } => {
                 write!(f, "stream {name:?} is not available, because {reason}")
+            }
+            EngineError::TransactionsStopped { reason } => {
+                write!(
+                    f,
+                    "transactions are not available until the broker is restarted ({reason})"
+                )
             }
             EngineError::StreamExists {
                 name,
@@ -6872,10 +6884,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             || self.unavailable.contains_key(stream)
     }
 
-    /// The number of streams that are not available, or that take no messages ([`EngineError::StreamUnavailable`]).
+    /// The number of streams that are not available, or that take no messages ([`EngineError::StreamUnavailable`]). The log of
+    /// the transactions counts like a stream ([`EngineError::TransactionsStopped`]).
     #[must_use]
     pub fn unavailable_streams(&self) -> usize {
-        self.unavailable.len() + self.stopped.len()
+        let transactions = usize::from(self.why_transactions_stopped().is_some());
+        self.unavailable.len() + self.stopped.len() + transactions
     }
 
     /// Why a log of the named stream `id` has stopped, that is, takes no messages until the next start
