@@ -9,6 +9,7 @@ mod commands;
 use broker::{message, Broker};
 use bytes::Bytes;
 use commands::{connect, files, ironbus, try_ironbus, ORDERS};
+use ironbus_client::proto::PubBody;
 use ironbus_core::clock::ManualClock;
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use ironbus_storage::dlq::DlqSink;
@@ -50,17 +51,25 @@ fn give_up(broker: Broker, data: &Path, options: &[&str], streams: &[&str]) {
     broker.stop();
 }
 
+/// A message that was sent long ago.
+fn old(payload: &[u8]) -> PubBody<'_> {
+    PubBody {
+        timestamp_ms: 1,
+        ..message(payload)
+    }
+}
+
 /// Makes dead letters of the default stream, of `orders`, which has a subject, and of both levels of `jobs`.
 fn five_dead_letters(data: &Path) {
     let broker = Broker::start(data, &ONCE);
     let mut client = connect(&broker);
     client.bind_subject("orders", "order.*").unwrap();
     client.declare_priority_stream("jobs", 2).unwrap();
-    client.produce(&message(b"a")).unwrap();
-    let ordered = client.publish_subject("order.new", &message(b"b"));
+    client.produce(&old(b"a")).unwrap();
+    let ordered = client.publish_subject("order.new", &old(b"b"));
     ordered.unwrap();
     for (priority, payload) in [(0, b"c"), (1, b"d"), (1, b"e")] {
-        let published = client.publish_to_with_priority("jobs", priority, &message(payload));
+        let published = client.publish_to_with_priority("jobs", priority, &old(payload));
         published.unwrap();
     }
     drop(client);
@@ -115,7 +124,7 @@ fn dead_letters_of_every_stream_are_shown() {
     assert!(verified.contains(" 5 DLQ record(s)"), "{verified}");
 
     let letter =
-        "dlq_offset=0 source_offset=0 group=\"workers\" attempt=2 ts_ms=0 bytes=1 key_bytes=0 \
+        "dlq_offset=0 source_offset=0 group=\"workers\" attempt=2 ts_ms=1 bytes=1 key_bytes=0 \
                   reason=max-deliver-exceeded";
     for command in ["dlq peek", "dump --dlq"] {
         let peek = |more: &str| ironbus(data, &format!("{command} {more}"));
@@ -123,7 +132,7 @@ fn dead_letters_of_every_stream_are_shown() {
         let expected = format!("stream=\"orders\" {letter} subject=\"order.new\" redriven=false\n");
         assert_eq!(peek("--stream orders"), expected);
         let expected = "{\"stream\":\"orders\",\"dlq_offset\":0,\"source_offset\":0,\"group\":\"workers\",\"attempt\":2,\
-                        \"ts_ms\":0,\"bytes\":1,\"key_bytes\":0,\"reason\":\"max-deliver-exceeded\",\
+                        \"ts_ms\":1,\"bytes\":1,\"key_bytes\":0,\"reason\":\"max-deliver-exceeded\",\
                         \"subject\":\"order.new\",\"redriven\":false}\n";
         assert_eq!(peek("--stream orders --json"), expected);
         let starts = |shown: &str, levels: &[u32]| {
@@ -243,7 +252,7 @@ fn a_message_that_is_put_back_is_not_too_old() {
         let data = tempfile::tempdir().unwrap();
         let data = data.path();
         let broker = Broker::start(data, &ONCE);
-        let published = connect(&broker).publish_to("orders", &message(b"a"));
+        let published = connect(&broker).publish_to("orders", &old(b"a"));
         published.unwrap();
         give_up(broker, data, &ONCE, &["orders"]);
         ironbus(data, &format!("dlq redrive --stream orders {flag}"));

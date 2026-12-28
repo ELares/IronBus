@@ -6361,6 +6361,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 name: stream.to_string(),
             });
         }
+        let message = &self.with_a_time(message);
         // The DELAYED-delivery resolution seam (V2-M4, #555), the NAMED-stream produce chokepoint
         // (the default stream resolved above, inside `append_no_sync_checked`): reject an over-max
         // `DLY1` request or a raw wire `DUE1` (the #555 injection hardening — only the broker
@@ -8062,6 +8063,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.append_to_default(message, precomputed, subject, None)
     }
 
+    /// A message as it is stored. If its producer does not say when it was sent (0), that is now. Otherwise it would
+    /// count as sent in 1970, so it would be too old for every TTL, and for retention by age.
+    pub(crate) fn with_a_time<'a>(&self, message: &Append<'a>) -> Append<'a> {
+        let timestamp_ms = match message.timestamp_ms {
+            0 => self.log.now_unix_millis(),
+            said => said,
+        };
+        Append {
+            timestamp_ms,
+            ..*message
+        }
+    }
+
     /// Appends a message to the default stream. With a `mark`, the message says there who has published it. The
     /// `precomputed` checksums are those of the message without it.
     fn append_to_default(
@@ -8071,6 +8085,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         subject: &[u8],
         mark: Option<&ProducerMark<'_>>,
     ) -> Result<Offset, EngineError> {
+        let message = &self.with_a_time(message);
         // The DELAYED-delivery resolution seam (V2-M4, #555), the default-stream produce
         // chokepoint: a `DLY1` wire request in the headers is REJECTED over the configured max or
         // rewritten IN PLACE to the broker-clock-anchored absolute `DUE1` due-instant, BEFORE the

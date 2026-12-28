@@ -127,6 +127,38 @@ fn a_message_that_is_too_old_is_not_delivered() {
     }
 }
 
+/// A producer need not say when it has sent a message. Then it does not count as sent in 1970, or it would be too old at once.
+#[test]
+fn a_message_without_a_time_gets_that_of_the_broker() {
+    const NOW: u64 = 1_700_000_000_000;
+    for kind in kinds() {
+        let config = EngineConfig {
+            storage_mode: kind.storage_mode,
+            default_message_ttl_ms: 1000,
+            ..config(10, 5)
+        };
+        let clock = Arc::new(ManualClock::at_unix_millis(NOW));
+        let mut e = Engine::open(Fs::new(), clock.clone(), config).unwrap();
+        (kind.declare)(&mut e).unwrap();
+        let message = |timestamp_ms| Append {
+            timestamp_ms,
+            ..part_keyed(b"key", b"message")
+        };
+        e.txn_prepare(b"id", kind.stream, &message(0), b"").unwrap();
+        clock.advance_millis(500);
+        for time in [0, NOW - 100] {
+            e.produce_in_stream(kind.stream, &message(time)).unwrap();
+        }
+        e.txn_commit(b"id").unwrap();
+        for time in [NOW + 500, NOW - 100, NOW] {
+            match (kind.poll)(&mut e, GROUP, 0).unwrap() {
+                Poll::Message(d) => assert_eq!(d.record.timestamp_ms, time, "{}", kind.name),
+                other => panic!("{}: {other:?}", kind.name),
+            }
+        }
+    }
+}
+
 /// A streaming consumer reads the log as it is, so it still gets messages that are too old.
 #[test]
 fn a_streaming_consumer_still_gets_old_messages() {

@@ -899,7 +899,7 @@ Source: `message.rs`. Variable parts use explicit u16 length prefixes.
 | field         | type   | width | notes |
 |---------------|--------|-------|-------|
 | `flags`       | u8     | 1     | producer record flags (the server derives storage flags like `HAS_KEY`); bit 7 (`PUB_FLAG_HAS_DEDUP`, `0b1000_0000`) is a WIRE-only signal that the opt-in dedup block follows, bit 6 (`PUB_FLAG_FIRE_AND_FORGET`, `0b0100_0000`) is a WIRE-only QoS-0 marker (#11), bit 5 (`PUB_FLAG_HAS_SEQ`, `0b0010_0000`) is a WIRE-only signal that the dedup block ends with a number, and bits 3 and 4 (`PUB_FLAG_ACK_LEVEL_MASK`) are the ack level; ALL of these bits (`PUB_WIRE_ONLY_FLAGS`) are masked OFF before the byte becomes a stored record flag |
-| `timestamp_ms`| u64    | 8     | producer time, milliseconds |
+| `timestamp_ms`| u64    | 8     | producer time, milliseconds; with 0, the message gets the time of the broker. A TTL and retention by age count from it |
 | `key_len`     | u16    | 2     | length of the key |
 | `key`         | bytes  | `key_len` | routing/ordering key (empty if none) |
 | `hdr_len`     | u16    | 2     | length of the headers |
