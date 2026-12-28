@@ -348,8 +348,9 @@ hint) is the **fire-and-forget token bucket** already specified in
 [BACKPRESSURE.md](BACKPRESSURE.md), "The fire-and-forget token bucket." This document
 does NOT redefine it; it ties the PFLOW wire signal to it:
 
-- Fire-and-forget publishes are governed by a separate per-connection token bucket
-  (default 5000 msg/s, 5 MiB/s, 100 ms refill, per BACKPRESSURE.md), distinct from
+- Fire-and-forget publishes are governed by a token bucket of their own, one for all
+  connections (off by default; 5000 msg/s, 5 MiB/s, 100 ms refill are recommended, per
+  BACKPRESSURE.md), distinct from
   the durable-path consumer credit. A fire-and-forget message consumes one message
   token and `payload_size` byte tokens.
 - **Drop-and-report, never block.** When the bucket is empty (or PFLOW pause is
