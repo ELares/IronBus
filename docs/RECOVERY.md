@@ -969,6 +969,17 @@ oracle for a restore exactly as it is for a repair.
   cursor ≤ the log head, every DLQ entry resolvable) and a broker resumes from the restored
   cursors exactly as it would from the source. `--json` emits `ironbus.cli.restore.v1`.
 
+Both copy the files in pieces, so they only need a few megabytes of memory, however much data there
+is. A backup does not have the space that a log reserves for its next messages. That only is a row
+of zeros at the end of the newest segment, up to 64 MiB for each log, and no log needs it when it is
+opened.
+
+While it writes, `restore` marks the target as unfinished: `layout.meta` has the version 4294967295
+until everything is there and synced. A broker refuses such a directory like one of a newer version,
+also an older broker that does not know this number. Without that, it would start with whatever is
+there after a power loss or on a full disk, and nobody would notice that messages or whole streams are
+missing. `restore --force` completes it.
+
 The point-consistency argument, restated: a backup is consistent BY CONSTRUCTION because it
 is taken at a single quiescent point (stopped broker + exclusive lock + settled checkpoints),
 and `verify` is the proof — a round trip (fill → backup → restore to a fresh dir → `verify`)

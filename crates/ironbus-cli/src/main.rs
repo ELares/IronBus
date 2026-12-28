@@ -11788,11 +11788,14 @@ fn map_offline_err(data_dir: &Path, e: &StorageError) -> CliError {
         StorageError::Io(io) if io.kind() == io::ErrorKind::NotFound => {
             CliError::NotFound(format!("no data directory at {at}"))
         }
-        // A segment that a newer version has written is not damaged, but it cannot be read either.
+        // What a newer version has written is not damaged, but it cannot be read either. The same goes for a directory that a
+        // restore has not finished.
         e if e.is_damage()
             || matches!(
                 e,
-                StorageError::Segment(_) | StorageError::SegmentHeader { .. }
+                StorageError::Segment(_)
+                    | StorageError::SegmentHeader { .. }
+                    | StorageError::IncompatibleLayoutVersion { .. }
             ) =>
         {
             CliError::Corrupt(format!("corrupt data directory at {at}: {e}"))
@@ -13086,18 +13089,35 @@ fn run_restore(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
 /// fail-closed validation rejection (invalid/corrupt/wrong-version backup) or a non-empty target is a
 /// USAGE error (exit 1, the operator handed a bad backup or an unforced clobber), and a storage fault
 /// is classified exactly as the read-only offline verbs classify it (missing dir -> 2, corrupt chain
-/// -> 4, IO fault -> 70).
+/// -> 4, IO fault -> 70). `from` is the directory that was read, `to` the one that was written.
 #[cfg(unix)]
-fn map_backup_err(data_dir: &Path, e: ironbus_storage::admin::BackupError) -> CliError {
+fn map_backup_err(from: &Path, to: &Path, e: ironbus_storage::admin::BackupError) -> CliError {
     use ironbus_storage::admin::BackupError;
+    let to = to.display();
     match e {
         BackupError::InvalidManifest(_)
         | BackupError::IncompatibleVersion { .. }
         | BackupError::CorruptBackup(_)
+        | BackupError::BackupExists
         | BackupError::TargetNotEmpty(_) => CliError::Usage(e.to_string()),
-        BackupError::Log { path, error } => map_offline_err(&data_dir.join(path), &error),
-        BackupError::Storage(s) => map_offline_err(data_dir, &s),
+        BackupError::Log { path, error } => map_offline_err(&from.join(path), &error),
+        BackupError::Storage(e) => map_offline_err(from, &e),
+        BackupError::Write(StorageError::Io(e)) => CliError::Internal(format!("writing {to}: {e}")),
+        BackupError::Write(e) => CliError::Internal(format!("writing {to}: {e}")),
     }
+}
+
+/// Whether `path` is the directory `dir`, or is somewhere in it. It does not have to exist yet.
+#[cfg(unix)]
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    let Ok(dir) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    let mut existing = path.ancestors().filter_map(|path| {
+        let is_here = path.as_os_str().is_empty();
+        std::fs::canonicalize(if is_here { Path::new(".") } else { path }).ok()
+    });
+    existing.next().is_some_and(|path| path.starts_with(dir))
 }
 
 /// Runs `backup` (#607): take the EXCLUSIVE data-dir lock on the SOURCE (exit 5 if a broker is
@@ -13114,13 +13134,21 @@ fn cmd_backup(
     // Take the SOURCE lock FIRST so a running broker blocks the backup (exit 5) before any read: a
     // live writer's data dir is not a consistent point.
     let _lock = lock_stopped_broker(data_dir, "back up")?;
+    // Every backup would have all earlier ones in it, and a restore would delete them.
+    if is_inside(backup_out, data_dir) {
+        return Err(CliError::Usage(format!(
+            "the backup must be outside of the data directory, but {} is in {}",
+            backup_out.display(),
+            data_dir.display()
+        )));
+    }
     // Prepare the destination directory (create at 0700 if absent, reject a non-directory / unwritable
     // path) so the snapshot writes into a real, owner-only directory.
     dirlock::prepare_data_dir(backup_out).map_err(|e| map_dir_error(&e))?;
     let src = StdFs::new(data_dir.to_path_buf());
     let dst = StdFs::new(backup_out.to_path_buf());
     let outcome = ironbus_storage::admin::snapshot_data_dir(&src, &dst)
-        .map_err(|e| map_backup_err(data_dir, e))?;
+        .map_err(|e| map_backup_err(data_dir, backup_out, e))?;
     write_backup_result(data_dir, backup_out, &outcome, json, out)
 }
 
@@ -13185,13 +13213,22 @@ fn cmd_restore(
             from.display()
         )));
     }
+    // With `--force`, the restore deletes what is in the data directory. That must not be the backup.
+    if is_inside(from, data_dir) || is_inside(data_dir, from) {
+        return Err(CliError::Usage(format!(
+            "the backup and the data directory must not be in each other, because a restore deletes what was in the data \
+             directory: {}, {}",
+            from.display(),
+            data_dir.display()
+        )));
+    }
     // Prepare + lock the TARGET data dir (create at 0700 if absent). The lock blocks a running broker
     // from being restored over (exit 5); the prepare makes the target a real, writable directory.
     let _lock = lock_stopped_broker_create(data_dir, "restore into")?;
     let backup_fs = StdFs::new(from.to_path_buf());
     let dst = StdFs::new(data_dir.to_path_buf());
     let outcome = ironbus_storage::admin::restore_data_dir(&backup_fs, &dst, force)
-        .map_err(|e| map_backup_err(from, e))?;
+        .map_err(|e| map_backup_err(from, data_dir, e))?;
     write_restore_result(from, data_dir, &outcome, json, out)
 }
 

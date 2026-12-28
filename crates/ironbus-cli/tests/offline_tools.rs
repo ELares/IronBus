@@ -931,6 +931,8 @@ fn compacted_logs_are_checked_and_repaired() {
             ],
         );
     }
+    let another = dir.path().join("another");
+    let make_backup = format!("backup --out {}", another.display());
     assert_eq!(ironbus(&make_backup, &data).0, 4);
     refused(&data, &[]);
     assert_unchanged(&data, &before);

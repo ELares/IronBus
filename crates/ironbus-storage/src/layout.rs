@@ -111,6 +111,10 @@ pub(crate) const LAYOUT_MARKER_FILE: &str = "layout.meta";
 /// not match is treated as absent, never as a versioned marker.
 const LAYOUT_MAGIC: [u8; 4] = *b"IBDD";
 
+/// Instead of a version, this says that the data directory is being restored from a backup, and that a part of it can be
+/// missing. Every broker refuses it, also one that does not know this number: to that, it is a layout of the future.
+pub const UNFINISHED_RESTORE: u32 = u32::MAX;
+
 /// The decoded marker payload: magic (4) + layout version (4, little-endian `u32`). The CRC, slot
 /// framing, and dual-slot torn-write tolerance are provided by the [`Checkpoint`] this rides in, so
 /// this struct only encodes the meaningful fields.
@@ -188,7 +192,7 @@ pub fn open_or_upgrade<F: Filesystem>(fs: &F) -> Result<u32, StorageError> {
     // 2) Absent / torn / corrupt / foreign / unreadable: this IS layout v1. Write the v1 marker
     //    BEST-EFFORT (a single-log dir is already byte-for-byte v1, so this records a fact and
     //    reinterprets nothing); a write failure is swallowed and retried on the next open.
-    let _ = write_v1_marker(fs);
+    let _ = write_marker(fs, LAYOUT_VERSION);
     Ok(LAYOUT_VERSION)
 }
 
@@ -247,9 +251,18 @@ fn read_marker_version<F: Filesystem>(fs: &F) -> Option<u32> {
     decode_marker(&payload)
 }
 
-/// Best-effort durable write of the v1 marker, creating `layout.meta` if absent. Returns an IO error
-/// to the caller, which swallows it: a filesystem that cannot persist the marker still opens the log.
-fn write_v1_marker<F: Filesystem>(fs: &F) -> Result<(), StorageError> {
+/// Marks the data directory as [`UNFINISHED_RESTORE`]. This is on the disk when it returns.
+///
+/// # Errors
+/// An IO error.
+pub(crate) fn mark_unfinished_restore<F: Filesystem>(fs: &F) -> Result<(), StorageError> {
+    write_marker(fs, UNFINISHED_RESTORE)?;
+    fs.sync_dir().map_err(StorageError::Io)
+}
+
+/// Writes the marker, creating `layout.meta` if absent. Its content is durable then, but a new entry in the directory is not
+/// yet.
+fn write_marker<F: Filesystem>(fs: &F, version: u32) -> Result<(), StorageError> {
     let file = if fs.exists(LAYOUT_MARKER_FILE).map_err(StorageError::Io)? {
         fs.open(LAYOUT_MARKER_FILE).map_err(StorageError::Io)?
     } else {
@@ -257,7 +270,7 @@ fn write_v1_marker<F: Filesystem>(fs: &F) -> Result<(), StorageError> {
             .map_err(StorageError::Io)?
     };
     let (mut checkpoint, _recovered) = Checkpoint::open(file)?;
-    checkpoint.write(&encode_marker(LAYOUT_VERSION))
+    checkpoint.write(&encode_marker(version))
 }
 
 #[cfg(test)]
