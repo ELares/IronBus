@@ -2331,6 +2331,8 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
 
     /// How often the broker looks after a silent client in these tests.
     const TICK: Duration = Duration::from_millis(20);
+    /// How long a client waits for the broker.
+    const PATIENCE: Duration = Duration::from_secs(60);
 
     struct Client {
         stream: TcpStream,
@@ -2341,8 +2343,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         /// It sends its login at once, which can be empty. That fails if the broker has already hung up.
         fn new(addr: std::net::SocketAddr, login: &[u8]) -> Client {
             let mut stream = TcpStream::connect(addr).unwrap();
-            let patience = Some(Duration::from_secs(60));
-            stream.set_read_timeout(patience).unwrap();
+            stream.set_read_timeout(Some(PATIENCE)).unwrap();
             let _ = stream.write_all(login);
             let unread = Vec::new();
             Client { stream, unread }
@@ -2382,9 +2383,17 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
             if !fire_and_forget {
                 assert_eq!(self.answer().0, FrameType::PubAck);
             }
-            let (ty, body) = self.ask(FrameType::Flow, &1u32.to_le_bytes());
-            let types = (ty, self.answer().0);
-            assert_eq!(types, (FrameType::Deliver, FrameType::FlowEnd));
+            // Without a confirmation, nobody knows when it is on the disk. Before that, no consumer gets it.
+            let start = Instant::now();
+            let (mut ty, mut body) = (FrameType::FlowEnd, Vec::new());
+            while ty == FrameType::FlowEnd {
+                assert!(start.elapsed() < PATIENCE, "the message does not come");
+                (ty, body) = self.ask(FrameType::Flow, &1u32.to_le_bytes());
+            }
+            assert_eq!(
+                (ty, self.answer().0),
+                (FrameType::Deliver, FrameType::FlowEnd)
+            );
             let message = decode_deliver(&body).unwrap();
             assert!(message.payload == payload, "another message");
             let ack = AckBody {

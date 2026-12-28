@@ -145,7 +145,7 @@ struct Rig<F: Filesystem> {
     e: DirectEngine<F, Arc<ManualClock>>,
     session: Session,
     published: usize,
-    /// The frame of a message has at most this many bytes.
+    /// Each frame has at most this many bytes, also if there is no message in it.
     longest: usize,
     /// The last message that was damaged, if nobody has read anything since.
     fresh_damage: Option<usize>,
@@ -252,7 +252,7 @@ impl<F: Filesystem + Clone + 'static> Rig<F> {
             e: DirectEngine::new(engine),
             session,
             published: 0,
-            longest: 0,
+            longest: 100,
             fresh_damage: None,
             old_damage: None,
             tokens: Vec::new(),
