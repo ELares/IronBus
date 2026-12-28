@@ -8,6 +8,7 @@ mod commands;
 
 use broker::{message, Broker};
 use commands::{connect, fails, files, ironbus, ORDERS};
+use ironbus_client::{ClientError, ServerErrorCode};
 use ironbus_core::clock::ManualClock;
 use ironbus_core::cursor::AckCursor;
 use ironbus_core::types::{Offset, RecordFlags};
@@ -15,6 +16,7 @@ use ironbus_storage::bindings::BINDINGS_FILE;
 use ironbus_storage::checkpoint::{BindingsCheckpoint, Checkpoint};
 use ironbus_storage::fs::{Filesystem as _, StdFs};
 use ironbus_storage::log::{Append, LogConfig, RetentionBounds};
+use ironbus_storage::naming::{MAX_GROUP_NAME_LEN, MAX_STREAM_NAME_LEN};
 use ironbus_storage::shared_wal::SharedWal;
 use ironbus_storage::streamset::StreamId;
 use std::path::Path;
@@ -812,4 +814,45 @@ fn what_does_not_exist_is_not_found() {
         fails(&missing, command, 2);
     }
     assert!(files(data) == before, "a refused command changed something");
+}
+
+/// The names of streams and groups are parts of file names. The longest ones that the broker allows fit there, and longer
+/// ones are refused for what they are.
+#[test]
+fn the_longest_names_can_be_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let stream = "s".repeat(MAX_STREAM_NAME_LEN);
+    let group = "g".repeat(MAX_GROUP_NAME_LEN);
+    let settings = ["--checkpoint-interval", "1"];
+
+    let broker = Broker::start(&data, &settings);
+    publish(&broker, &[("", None, "one"), (&stream, None, "one")]);
+    let mut client = connect(&broker);
+    for stream in ["", &stream] {
+        client.subscribe_to(stream, &group).unwrap();
+        let messages = client.fetch(10).unwrap().messages;
+        let [message] = messages.as_slice() else {
+            panic!("{messages:?}")
+        };
+        assert!(client.ack(message.offset, message.generation).unwrap());
+        let refused = client.subscribe_to(stream, &format!("{group}g"));
+        assert_eq!(code(refused), Some(ServerErrorCode::InvalidGroupName));
+    }
+    let refused = client.publish_to(&format!("{stream}s"), &message(b"one"));
+    assert_eq!(code(refused), Some(ServerErrorCode::InvalidStreamName));
+    broker.stop();
+
+    let position = format!("group \"{group}\" committed=1 lag=0 (in-range)\n");
+    let expected = format!("{position}stream=\"{stream}\" {position}");
+    assert_eq!(ironbus(&data, "group ls"), expected);
+    let (_, complaint) = fails(&data, &format!("stream create {stream}s"), 1);
+    assert!(complaint.contains("1 to 127 "), "{complaint}");
+}
+
+fn code<T: std::fmt::Debug>(answer: Result<T, ClientError>) -> Option<ServerErrorCode> {
+    match answer {
+        Err(ClientError::Server(error)) => error.code(),
+        other => panic!("{other:?}"),
+    }
 }

@@ -491,7 +491,7 @@ ironbus sub --addr 127.0.0.1:7777 --group workers --max 10 --ack
 Each group has its own committed cursor and its own in-flight lease set over the shared
 log, and every group advances independently: a broadcast group (used by one consumer)
 sees every message, while a competing group (shared by several members) hands each
-message to exactly one member. Group names are 1 to 128 graphic-ASCII bytes. The broker
+message to exactly one member. Group names are 1 to 120 graphic-ASCII bytes. The broker
 refuses a subscription with another name, or if the stream already has `--max-groups` groups.
 
 Per-group cursors are durable: each named group checkpoints to its own

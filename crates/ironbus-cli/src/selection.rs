@@ -7,7 +7,7 @@ use crate::{escape_json, map_offline_err, StdFs};
 use crate::{parse_reset_target, take_number, take_value, CliError};
 use ironbus_storage::admin::ResetTarget;
 use ironbus_storage::dlq::DeadLetterExchange;
-use ironbus_storage::naming::is_valid_stream_name;
+use ironbus_storage::naming::{is_valid_stream_name, MAX_STREAM_NAME_LEN};
 #[cfg(unix)]
 use ironbus_storage::{
     fs::Filesystem as _,
@@ -59,7 +59,7 @@ impl Selection {
                 let name = take_value("--stream", args, i)?;
                 if !name.is_empty() && !is_valid_stream_name(&name) {
                     return Err(CliError::Usage(format!(
-                        "`--stream` needs a stream name (1 to 128 graphic-ASCII bytes, or \"\" for the default \
+                        "`--stream` needs a stream name (1 to {MAX_STREAM_NAME_LEN} graphic-ASCII bytes, or \"\" for the default \
                          stream), got {name:?}"
                     )));
                 }

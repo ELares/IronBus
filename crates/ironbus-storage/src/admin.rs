@@ -40,6 +40,7 @@ use crate::log::{AtRestCrypto, Log, LogConfig};
 use crate::naming::{
     attempts_checkpoint_name, cursor_checkpoint_name, cursor_checkpoint_names,
     is_valid_stream_name, parse_segment_file_name, segment_file_name, segment_ids,
+    MAX_GROUP_NAME_LEN,
 };
 use crate::offline::{find_logs, OfflineReader};
 use crate::segment::StorageError;
@@ -134,13 +135,6 @@ impl std::error::Error for AdminError {
         }
     }
 }
-
-/// The maximum work-group name length the broker accepts (the engine's `MAX_GROUP_NAME_LEN`,
-/// mirrored here so the offline reset rejects exactly the names the broker's group discovery would
-/// skip). Kept a small const rather than a server dependency so `ironbus-storage` stays free of
-/// `ironbus-server`; a divergence would only make the offline verb stricter or looser than the
-/// engine, which a test in the CLI (the broker resumes the reset group) guards against.
-const MAX_GROUP_NAME_LEN: usize = 128;
 
 /// Validates a work-group name against the broker's rule: the empty default group is always valid;
 /// any other name must be 1 to [`MAX_GROUP_NAME_LEN`] graphic-ASCII bytes. A name the engine would

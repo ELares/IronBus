@@ -60,7 +60,9 @@ use ironbus_storage::log::{
     ReapOutcome, RetentionBounds, SyncTicket, HOUSEKEEPING_PAUSE_NANOS,
 };
 use ironbus_storage::loss::LossAggregate;
-use ironbus_storage::naming::{parse_stream_subdir_name, stream_subdir_name, MAX_STREAM_NAME_LEN};
+use ironbus_storage::naming::{
+    parse_stream_subdir_name, stream_subdir_name, MAX_GROUP_NAME_LEN, MAX_STREAM_NAME_LEN,
+};
 use ironbus_storage::partitioned::{
     partition_count_in, PartitionRecovery, PartitionedStream, MAX_PARTITIONS,
 };
@@ -2588,9 +2590,6 @@ pub const DEFAULT_FIRE_AND_FORGET_REFILL_MS: u64 = 100;
 /// The default starting / static-floor egress concurrency limit for `serve` (#69): the doc default
 /// floor of 16 (the AIMD bounds `[4, 128]` always apply). See [`EngineConfig::egress_limit`].
 pub const DEFAULT_EGRESS_LIMIT: u32 = 16;
-
-/// The longest a named work-group name may be (#240): bounds per-name memory.
-const MAX_GROUP_NAME_LEN: usize = 128;
 
 /// Validates a new work-group name: 1 to [`MAX_GROUP_NAME_LEN`] graphic-ASCII bytes (no
 /// spaces, control bytes, or non-ASCII), so a client cannot exhaust memory or smuggle
