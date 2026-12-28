@@ -1277,6 +1277,7 @@ mod tests {
     /// Whoever sends exactly as much as the rate allows gets everything through, and of twice as much, half of it. That is so for
     /// each rate, and however often a message comes.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_token_bucket_lets_through_what_the_rate_allows() {
         const SECOND: u64 = 1_000_000_000;
         const COUNT: u64 = 10_000;
