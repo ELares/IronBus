@@ -69,7 +69,7 @@ use ironbus_storage::segment::{OwnedRecord, RawByteRun, StorageError};
 use ironbus_storage::shared_wal::{SharedWal, SharedWalRecovery, StorageMode};
 use ironbus_storage::streamset::{CommitOutcome, StreamError, StreamId, StreamRecovery, StreamSet};
 use ironbus_storage::txn::TxnStore;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -803,6 +803,9 @@ pub enum EngineError {
     /// A named stream is not available because its own files, or those of one of its partitions, are damaged,
     /// or because there was no space for a partition that it lacks. The other streams are. It stays like this
     /// until the files are repaired and the broker starts again.
+    ///
+    /// Also what a producer hears if a log of the stream has stopped, because its last messages may not be on the disk. The
+    /// messages before them can still be consumed.
     StreamUnavailable {
         /// The name of the stream.
         name: String,
@@ -4064,6 +4067,9 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// The streams that exist, but cannot be used ([`EngineError::StreamUnavailable`]). None of them is in
     /// [`Engine::known_named_streams`] or [`Engine::partitioned`].
     unavailable: UnavailableStreams,
+    /// Named streams that have refused a message because one of their logs has stopped ([`Engine::why_stopped`]). They take none
+    /// until the next start, because such a log is never closed.
+    stopped: BTreeSet<StreamId>,
     /// The idle window in NANOSECONDS after which a fully-caught-up, lease-free NAMED group is
     /// evicted from memory (#277): the configured `group_idle_evict_ms` converted to nanoseconds at
     /// open (the clock seam is in nanoseconds). `0` means DISABLED (never evict). The sweep
@@ -4920,6 +4926,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             max_open_streams: config.max_open_streams,
             known_named_streams,
             unavailable,
+            stopped: BTreeSet::new(),
             // The idle-eviction window (#277), converted from milliseconds to the clock seam's
             // nanoseconds and saturated rather than overflowed. `0` (disabled) stays 0, so the
             // sweep is a no-op unless an operator opts in.
@@ -5824,7 +5831,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         F: Clone,
     {
         if !to.stream.is_empty() {
-            return self.publish_to_named(to, message, dedup.as_ref());
+            let published = self.publish_to_named(to, message, dedup.as_ref());
+            if let Err(EngineError::Storage(StorageError::WriterFrozen)) = published {
+                self.check_not_stopped(&StreamId::named(to.stream)?)?;
+            }
+            return published;
         }
         let outcome = self.append_deduplicated(message, dedup, None, to.subject)?;
         if outcome.offset().is_some() {
@@ -6145,9 +6156,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let outcome: CommitOutcome = self.streams.commit_tick();
         // #861: a named stream whose covering `fdatasync` FAILED this tick is now FROZEN read-only -
         // its durable head did NOT advance and its parked acks were NOT released. `commit_tick` never
-        // returns `Err` by contract; the caller MUST inspect `froze`. Surface a FATAL `WriterFrozen`
-        // instead of acking a non-durable record, exactly as the default stream's `commit_batch()?`
-        // does. Acking here would violate I2 (ack-implies-durable, per stream): the producer would be
+        // returns `Err` by contract; the caller MUST inspect `froze`. Surface `WriterFrozen` instead of
+        // acking a non-durable record, exactly as the default stream's `commit_batch()?` does.
+        // `Engine::publish` makes an error about this stream of it. Acking here would violate I2 (ack-implies-durable, per stream): the producer would be
         // told the record is durable while the disk barrier faulted, and a power cut would lose it from
         // the torn tail. This also covers the txn-commit-to-a-named-stream path, which routes here.
         if outcome.froze.contains(id) {
@@ -6556,7 +6567,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Returns the partition it landed in and the [`Offset`] within that partition.
     ///
     /// The durability contract is per PARTITION: the record is acked only after its partition's covering
-    /// `fdatasync`; a partition whose barrier FROZE surfaces a fatal [`StorageError::WriterFrozen`]
+    /// `fdatasync`; a partition whose barrier FROZE surfaces [`StorageError::WriterFrozen`]
     /// instead of acking a non-durable record (I2, ack-implies-durable). Per-partition retention runs
     /// after the durable commit, exactly as the named-stream produce reaps after its commit.
     ///
@@ -6826,7 +6837,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// there is no re-prioritization; within a lane records stay strict FIFO-by-offset.
     ///
     /// The durability contract is per LANE, identical to [`Engine::produce_partitioned`]: the record is
-    /// acked only after its lane's covering `fdatasync`; a lane whose barrier FROZE surfaces a fatal
+    /// acked only after its lane's covering `fdatasync`; a lane whose barrier FROZE surfaces
     /// [`StorageError::WriterFrozen`] rather than acking a non-durable record (I2). Per-lane retention
     /// runs after the durable commit.
     ///
@@ -6977,10 +6988,41 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             || self.unavailable.contains_key(stream)
     }
 
-    /// The number of streams that are not available ([`EngineError::StreamUnavailable`]).
+    /// The number of streams that are not available, or that take no messages ([`EngineError::StreamUnavailable`]).
     #[must_use]
     pub fn unavailable_streams(&self) -> usize {
-        self.unavailable.len()
+        self.unavailable.len() + self.stopped.len()
+    }
+
+    /// Why a log of the named stream `id` has stopped, that is, takes no messages until the next start
+    /// ([`Log::freeze_reason`]). `None` if all of them take messages, or if the stream is closed.
+    fn why_stopped(&self, id: &StreamId) -> Option<&str> {
+        let own = self.streams.get(id).and_then(Log::freeze_reason);
+        let parts = self.partitioned.get(id).map(|parts| {
+            let mut indexes = (0..parts.count().get()).map(PartitionIndex::new);
+            indexes.find_map(|part| parts.partition(part)?.freeze_reason())
+        });
+        own.or_else(|| match parts {
+            Some(parts) => parts,
+            None => self.shared_wal.as_ref()?.shared_log().freeze_reason(),
+        })
+    }
+
+    /// Refuses a message for the named stream `id` if one of its logs has stopped.
+    ///
+    /// # Errors
+    /// [`EngineError::StreamUnavailable`]. Unlike the error of the log, it does not end the connection of the producer, because
+    /// the other streams go on.
+    fn check_not_stopped(&mut self, id: &StreamId) -> Result<(), EngineError> {
+        let Some(reason) = self.why_stopped(id) else {
+            return Ok(());
+        };
+        let reason = format!("it takes no messages until the broker is restarted ({reason})");
+        self.stopped.insert(id.clone());
+        Err(EngineError::StreamUnavailable {
+            name: id.name().to_string(),
+            reason,
+        })
     }
 
     /// Refuses a stream that is not available ([`EngineError::StreamUnavailable`]). Each way to use a named stream
@@ -10616,15 +10658,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Whether the broker is healthy: the durable log writer is not frozen. A frozen writer
     /// (after a fatal fsync or a failed segment roll) keeps serving reads but refuses writes,
     /// so it is not ready.
+    ///
+    /// That goes for the default stream, and for the log that all named streams share in the mode `shared-wal`. If only one
+    /// named stream has stopped, the rest of the broker works. See [`Engine::unavailable_streams`].
     #[must_use]
     pub fn is_healthy(&self) -> bool {
-        self.log.is_writable()
+        self.freeze_reason().is_none()
     }
 
     /// Why the broker refuses writes, once a failed disk operation has frozen its writer.
     #[must_use]
     pub fn freeze_reason(&self) -> Option<&str> {
-        self.log.freeze_reason()
+        let shared = || self.shared_wal.as_ref()?.shared_log().freeze_reason();
+        self.log.freeze_reason().or_else(shared)
     }
 
     /// The number of segments the durable log currently holds (sealed predecessors plus the one
@@ -25039,38 +25085,56 @@ mod tests {
         );
     }
 
+    /// If a sync of a stream fails, nobody can say what of its last messages is on the disk. It takes no more then, and the broker
+    /// says so. If it is a named stream with a log of its own, the producer keeps its connection, and all other streams go on.
     #[test]
-    fn a_named_stream_produce_whose_fdatasync_fails_returns_fatal_not_an_ack() {
-        use ironbus_storage::fault::FaultFs;
-        // #861 regression: when a named stream's covering fdatasync FAILS, `commit_tick` freezes that
-        // stream (it lands in `froze`, NOT `synced`) and by contract returns no `Err`. `produce_in_stream`
-        // MUST inspect `froze` and surface a FATAL `WriterFrozen`, exactly like the default stream's
-        // `commit_batch()?` - otherwise it acks a NON-DURABLE record (I2 violation) that a power cut loses
-        // from the torn tail.
-        let (faultfs, control) = FaultFs::new(InMemoryFs::new());
-        let mut e = Engine::open(faultfs, ManualClock::new(), config(10, 5)).unwrap();
-
-        // First produce succeeds (declares the stream; the fsync is clean).
-        assert_eq!(
-            e.produce_in_stream("orders", &append_at(b"durable"))
-                .unwrap(),
-            Offset::new(0)
-        );
-
-        // Arm an fsync fault, then produce again: the cross-stream commit tick's fdatasync fails and
-        // freezes the stream. The fix turns that into a FATAL error rather than acking offset 1.
-        control.set_fail_sync(true);
-        let err = e
-            .produce_in_stream("orders", &append_at(b"not-durable"))
-            .expect_err("a frozen named stream must NOT ack - it must return a fatal error");
-        assert!(
-            err.is_fatal(),
-            "the frozen-named-stream error must be fatal (the session then sends a fatal frame, not a PubAck): {err:?}"
-        );
-        assert!(
-            matches!(err, EngineError::Storage(StorageError::WriterFrozen)),
-            "expected WriterFrozen, got: {err:?}"
-        );
+    fn a_stream_takes_no_more_messages_after_a_failed_sync() {
+        for kind in kinds() {
+            let name = kind.name;
+            let has_own_log = !["default", "shared"].contains(&name);
+            let (fs, control) = FaultFs::new(InMemoryFs::new());
+            let config = EngineConfig {
+                storage_mode: kind.storage_mode,
+                ..config(10, 5)
+            };
+            let start = || {
+                let clock = Arc::new(ManualClock::new());
+                Engine::open(fs.clone(), clock, config.clone()).unwrap()
+            };
+            let mut e = start();
+            (kind.declare)(&mut e).unwrap();
+            kind.publish(&mut e, 0).unwrap();
+            control.set_fail_sync(true);
+            for number in 1..4 {
+                let error = kind.publish(&mut e, number).expect_err(name);
+                assert_eq!(error.is_fatal(), name == "default", "{name}: {error}");
+                assert_eq!(error.code().as_str(), "ERR_STORAGE", "{name}");
+                // The disk works again, but nobody knows what it has lost.
+                control.set_fail_sync(false);
+                assert_eq!(
+                    e.unavailable_streams(),
+                    usize::from(name != "default"),
+                    "{name}"
+                );
+                assert_eq!(e.is_healthy(), has_own_log, "{name}");
+                assert_eq!(e.freeze_reason().is_none(), has_own_log, "{name}");
+                if name != "default" {
+                    let text = error.to_string();
+                    let is_clear = text.contains(r#"stream "s" is not available"#)
+                        && text.contains("until the broker is restarted (");
+                    assert!(is_clear, "{name}: {text}");
+                }
+            }
+            kind.reads(&mut e, "g", 0..1);
+            if has_own_log {
+                publish_to(&mut e, "", b"");
+                publish_to(&mut e, "other", b"");
+            }
+            drop(e);
+            let mut e = start();
+            assert!(e.is_healthy() && e.unavailable_streams() == 0, "{name}");
+            kind.publish(&mut e, 4).unwrap();
+        }
     }
 
     #[test]
@@ -25627,7 +25691,8 @@ mod tests {
             assert_eq!(e.named_stream_count(), 2, "with the broken one");
         }
         let error = try_publish_to(&mut e, "a", b"", b"").unwrap_err();
-        assert!(error.is_fatal(), "{error}");
+        assert!(error.to_string().contains("fsync failed"), "{error}");
+        assert_eq!(e.unavailable_streams(), 1);
     }
 
     /// Damage can take the end of a log, and other messages come in the place of those that are gone.

@@ -258,8 +258,8 @@ fn a_rollback_needs_to_know_whether_the_message_is_stored() {
             control.set_fail_sync(false);
             assert_eq!(log(&e, stream).next_offset(), Offset::new(2));
             for _ in 0..2 {
-                let is_refused = e.txn_rollback(b"id").is_err_and(|e| e.is_fatal());
-                assert!(is_refused, "{stream:?}");
+                let refused = e.txn_rollback(b"id").unwrap_err();
+                assert!(has_stopped(stream, &refused), "{stream:?}: {refused}");
             }
             e.txn_rollback(b"other").unwrap();
             drop(e);
@@ -619,6 +619,11 @@ fn a_refused_message_can_come_again() {
     }
 }
 
+/// Whether `error` says that a sync of `stream` has failed. For the default stream, it ends the connection.
+fn has_stopped(stream: &str, error: &EngineError) -> bool {
+    error.code().as_str() == "ERR_STORAGE" && error.is_fatal() == stream.is_empty()
+}
+
 /// After a failed sync, nobody knows whether the last messages are on the disk. So the broker does not say that it has them,
 /// however often the producer asks.
 #[test]
@@ -630,12 +635,13 @@ fn a_failed_sync_confirms_nothing() {
         let mut send = |seq| publish(&mut e, stream, b"p", seq, &append_at(b"message"));
         send(0).unwrap();
         control.set_fail_sync(true);
-        let failed = send(1);
-        assert!(failed.is_err_and(|e| e.is_fatal()), "{stream:?}");
-        control.set_fail_sync(false);
-        for seq in [0, 1, 2] {
-            let again = send(seq);
-            assert!(again.is_err_and(|e| e.is_fatal()), "{stream:?}: {seq}");
+        for seq in [1, 0, 1, 2] {
+            let refused = send(seq).unwrap_err();
+            assert!(
+                has_stopped(stream, &refused),
+                "{stream:?}, {seq}: {refused}"
+            );
+            control.set_fail_sync(false);
         }
         drop(e);
 

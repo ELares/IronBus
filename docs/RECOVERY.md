@@ -993,8 +993,12 @@ can never become durable behind it, and the writer **cannot self-thaw**. Recover
 - The `IronbusWriterFrozen` alert fires: `ironbus_writer_healthy == 0` (the **act-now** alert
   table under [MONITORING.md](MONITORING.md) → Alerts).
 - The log says `writes to this log have stopped until the broker is restarted`, and gives the failed operation
-  and the operating system's error in `reason`. For a named stream this is the only sign: the
-  alert and `/readyz` cover the default stream.
+  and the operating system's error in `reason`.
+- If it is the log of a named stream, only this stream takes no more messages. Its producers get `ERR_STORAGE` with the
+  reason and keep their connections, its consumers still get the messages from before, and all other streams go on. The
+  broker counts as ready. The alert is `IronbusStreamsUnavailable` then: `ironbus_streams_unavailable` counts the stream
+  as soon as it has refused a message. In the mode `shared-wal`, all named streams share one log, and the broker is not
+  ready if that one stops.
 - `/readyz` returns **503 `writer frozen: <reason>`**, so a load balancer pulls the broker out of
   rotation (`/healthz` may still be 200 if the event loop is otherwise ticking — readyz is the
   authoritative freeze signal, see [health.rs](../crates/ironbus-server/src/health.rs)).

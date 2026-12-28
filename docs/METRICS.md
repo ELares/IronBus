@@ -172,7 +172,7 @@ always reported, never silently accepted.
 ```
 ironbus_recovery_truncated_bytes              total bytes dropped at the last recovery (the grand total, includes torn tails)
 ironbus_recovery_data_loss_bytes              bytes of REAL data loss at the last recovery (the total with torn_tail excluded)
-ironbus_streams_unavailable                   named streams that are not available, for example because their files are damaged
+ironbus_streams_unavailable                   named streams that are not available, or that take no messages after a failed disk operation
 ironbus_recovery_loss_bytes{reason=...}       bytes dropped at the last recovery, by reason
 ironbus_recovery_loss_records{reason=...}     records dropped at the last recovery, by reason
 ironbus_quarantine_bytes                      persisted on-disk bytes of the forensic quarantine store (surviving restart)
@@ -209,7 +209,9 @@ a gauge (no `_total`), so it is outside the frozen counter set by construction.
 without because their files are damaged: at the start, or when a stream is opened again that was
 closed to stay within `--max-open-streams`. It also counts a partitioned stream if only a part of
 it exists: a crash interrupted its creation, and the start had no space for the rest; or creating it
-failed, and the part could not be removed. `/readyz` stays at
+failed, and the part could not be removed. And it counts a stream that has refused a message because a disk
+operation on its log has failed, such as a sync: it takes no more messages until the broker is restarted
+([RECOVERY.md section 8.6](RECOVERY.md)). `/readyz` stays at
 200, because all other streams are served, but its text has the number too. The broker's log
 names each of these streams once, with the reason, and [RECOVERY.md section 3.6](RECOVERY.md)
 says what to do. It is `0` again once the damage is repaired or accepted, or there is space,
