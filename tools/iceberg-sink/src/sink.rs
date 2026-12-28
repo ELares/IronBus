@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use ironbus_client::{Client, ClientConfig, Message};
+use ironbus_client::{Client, ClientConfig, ClientError, Message};
 use ironbus_proto::message::ConsumeTier;
 
 use crate::config::{RunMode, SinkConfig};
@@ -16,7 +16,8 @@ use crate::table::{IcebergTable, Record};
 pub struct SinkStats {
     /// The number of records newly written to the table (post-dedup).
     pub records_written: u64,
-    /// The number of messages that the broker reported as lost, and the table therefore lacks.
+    /// The number of messages that the table lacks because the broker reported them as lost, or because nobody can decompress
+    /// them.
     pub records_lost: u64,
     /// The number of non-empty windows committed as snapshots.
     pub batches: u64,
@@ -91,9 +92,20 @@ pub fn run(cfg: &SinkConfig) -> Result<SinkStats> {
     // Where to go on: everything before it is in the table, or lost.
     let mut position = table.next_offset();
     loop {
-        let fetch = client
-            .stream_fetch(position as u64, cfg.batch_max_records, cfg.batch_max_bytes)
-            .context("fetching a window from the broker")?;
+        let answer =
+            client.stream_fetch(position as u64, cfg.batch_max_records, cfg.batch_max_bytes);
+        if let Err(ClientError::Decompress { source, offset, .. }) = &answer {
+            // If only the codec or the dictionary is missing here, another build of this program can read the message.
+            if !source.is_poison() {
+                eprintln!(
+                    "ironbus-iceberg-sink: message {offset} cannot be decompressed ({source}), and is missing from the table"
+                );
+                stats.records_lost += 1;
+                position = *offset as i64 + 1;
+                continue;
+            }
+        }
+        let fetch = answer.context("fetching a window from the broker")?;
 
         let start = position;
         for lost in &fetch.truncations {

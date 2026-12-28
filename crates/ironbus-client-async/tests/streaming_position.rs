@@ -245,6 +245,55 @@ async fn a_batch_is_committed_even_if_the_next_one_cannot_be_read() {
     }
 }
 
+/// A consumer gets the messages in front of one that it cannot read, then an error, and can go on after it.
+#[tokio::test]
+async fn a_consumer_can_go_on_after_a_message_that_it_cannot_read() {
+    for read_ahead in [false, true] {
+        let read = |start: u64, max| {
+            let garbled = deliver_with(1, RecordFlags::COMPRESSED.bits(), b"", b"\xffgarbled");
+            let log = [deliver(0), garbled, deliver(2), deliver(3)];
+            let start = usize::try_from(start).unwrap();
+            log.into_iter().skip(start).take(max).collect()
+        };
+        let (addr, commits) = serving(read, never);
+        let mut client = AsyncClient::connect(addr).await.unwrap();
+        let mut consumer = consumer_of(&mut client, &config(read_ahead)).await;
+        assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [0]);
+        // It is on its way already if the consumer reads ahead, but it does not stop this.
+        consumer.commit_now().await.unwrap();
+        assert_eq!(consumer.committed_offset(), 1);
+        for _ in 0..2 {
+            let unreadable = consumer.next_batch().await;
+            assert!(
+                matches!(unreadable, Err(ClientError::Decompress { offset: 1, .. })),
+                "{unreadable:?}"
+            );
+        }
+        consumer.seek(2).await.unwrap();
+        assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [2, 3]);
+        assert_eq!(consumer.finish().await.unwrap(), 4);
+        assert_eq!(commits.try_iter().collect::<Vec<_>>(), [1, 4]);
+    }
+}
+
+/// A consumer can go back, too. What it has committed stays committed.
+#[tokio::test]
+async fn a_consumer_can_read_messages_again() {
+    for read_ahead in [false, true] {
+        let (addr, commits) = log(&[0, 1, 2, 3], never);
+        let mut client = AsyncClient::connect(addr).await.unwrap();
+        let mut consumer = consumer_of(&mut client, &config(read_ahead)).await;
+        assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [0, 1]);
+        assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [2, 3]);
+        consumer.seek(0).await.unwrap();
+        assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [0, 1]);
+        assert_eq!(consumer.committed_offset(), 2);
+        assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [2, 3]);
+        assert_eq!(consumer.finish().await.unwrap(), 4);
+        assert_eq!(commits.try_iter().collect::<Vec<_>>(), [2, 4]);
+    }
+}
+
 #[tokio::test]
 async fn committing_now_covers_the_batch_in_hand_and_keeps_the_next_one() {
     for read_ahead in [false, true] {

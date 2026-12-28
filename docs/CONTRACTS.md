@@ -1021,8 +1021,10 @@ else its rejection set is a subset of the readers'. A violation is rejected with
 carrying `malformed compressed descriptor: <detail>` and nothing is appended (no offset is
 consumed); a fire-and-forget violation is dropped with NO frame (the QoS-0 no-frame contract).
 `dict_id` and stream CONTENT are deliberately not judged at produce (a reader capability and
-codec work, respectively), so a corrupt stream behind a well-shaped descriptor remains a
-read-side `ClientError::Decompress`. The gate sits at the WIRE boundary only: the engine's own
+codec work, respectively), so only a reader notices a corrupt stream behind a well-shaped
+descriptor. The Rust clients return such a message apart from the others (`Fetch::unreadable`), and a
+streaming fetch that starts with one fails with `ClientError::Decompress`. The gate sits at the
+WIRE boundary only: the engine's own
 compressed writes and the DLQ redrive's direct re-injection do not pass through it. Rollout
 coupling: because this produce gate rejects an UNREGISTERED codec id, registering a future codec
 id requires brokers to learn the new id BEFORE producers emit it (upgrade brokers first, then

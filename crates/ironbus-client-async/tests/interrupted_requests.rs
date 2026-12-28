@@ -281,7 +281,7 @@ async fn an_empty_stream_name_is_answered_like_a_produce() {
 }
 
 #[tokio::test]
-async fn a_message_that_does_not_decompress_leaves_the_client_usable() {
+async fn a_message_that_cannot_be_decompressed_does_not_take_the_others_with_it() {
     let mut client = connect(answering(|ty| match ty {
         FrameType::Flow => {
             let compressed = RecordFlags::COMPRESSED.bits();
@@ -291,11 +291,10 @@ async fn a_message_that_does_not_decompress_leaves_the_client_usable() {
         _ => vec![pong()],
     }))
     .await;
-    let fetched = client.fetch(8).await;
-    assert!(
-        matches!(fetched, Err(ClientError::Decompress { .. })),
-        "{fetched:?}"
-    );
+    let fetched = client.fetch(8).await.unwrap();
+    assert_eq!((fetched.messages.len(), fetched.unreadable.len()), (1, 1));
+    assert_eq!(fetched.messages[0].offset, 1);
+    assert_eq!(fetched.unreadable[0].message.offset, 0);
     client.ping().await.unwrap();
 }
 

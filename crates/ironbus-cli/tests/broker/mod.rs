@@ -263,3 +263,26 @@ pub fn message(payload: &[u8]) -> PubBody<'_> {
         payload,
     }
 }
+
+/// Runs a command in the folder `at`, with the contexts in the file `config`. Returns its exit code, what it prints, and
+/// what it complains about.
+pub fn ironbus(at: &Path, config: &Path, command: &str) -> (Option<i32>, String, String) {
+    let mut process = Command::new(env!("CARGO_BIN_EXE_ironbus"))
+        .env_clear()
+        .env("IRONBUS_CONFIG", config)
+        .current_dir(at)
+        .args(command.split_whitespace())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while process.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = process.kill();
+    let output = process.wait_with_output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let code = output.status.code();
+    (code, text(output.stdout), text(output.stderr))
+}

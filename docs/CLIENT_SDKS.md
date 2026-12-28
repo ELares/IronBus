@@ -163,6 +163,14 @@ for _, m := range res.Messages {
 }
 ```
 
+The clients decompress what is stored compressed. A producer can also send messages that are
+compressed already, and the broker does not check whether anybody can decompress them. The Rust
+clients return one that they cannot decompress in `batch.unreadable`, with the reason and the
+payload as it is stored. It is leased like the others. So drop it with **term**, or leave it:
+then it comes again, and is dead-lettered after `max_deliver` attempts. For a Go client, the broker
+decompresses the messages. It leaves out one for which it cannot do that, which is dead-lettered in
+the end, too.
+
 ### Streaming (Tier-S, ordered replay — Rust)
 
 A single ordered reader that pulls the log in **windows** by offset and commits
@@ -187,7 +195,9 @@ A consumer goes on where its group has got to with its commits, and a new group 
 the first message. `StreamConsumerConfig::start` can also be an offset or a time. If the
 broker has deleted the next messages, or they are damaged, the batch says which ones and
 goes on after them (`gaps` or `truncations`). A refused commit is returned as an error once;
-the next call goes on with the next batch.
+the next call goes on with the next batch. If the client cannot decompress a message,
+`next_batch` returns those in front of it, and then `ClientError::Decompress`, until
+`stream.seek(offset + 1)` goes on after it.
 
 Streams with partitions or priority levels cannot be read like this. With
 `--storage-mode shared-wal`, only the default stream can.
