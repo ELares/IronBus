@@ -228,6 +228,17 @@ pub enum Bound {
     Count(u64),
 }
 
+/// Where a run has its messages in a log that others use, too. A broker of its own has no others.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Place {
+    /// The offset after everything that was there before the run.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) start: u64,
+    /// The number of its first message. The others follow, and no other run is likely to have the same ones.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) first_number: u64,
+}
+
 /// The fully-parsed, validated `bench` invocation.
 // Each bool here is an INDEPENDENT, orthogonal CLI flag (`--no-fsync`, `--stream`,
 // `--fire-and-forget`, `--json`), each mapping 1:1 to a documented option, not interdependent state
@@ -261,6 +272,9 @@ pub struct BenchConfig {
     /// What every client of the run connects with: TLS and the login, or nothing special for a broker of its own.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) client: ClientConfig,
+    /// What tells the messages of this run from all others that are there.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) place: Place,
     /// Dry-run (#1027): run the spawned isolated broker at `interval` durability (ack on the
     /// page-cache write, bounded-loss forced-fdatasync window — the honest "relaxed" tier a real
     /// `serve --durability-level interval` runs) AND batch its cursor checkpoints instead of one
@@ -998,6 +1012,7 @@ pub fn parse_bench(args: &[String], random_suffix: &str) -> Result<BenchConfig, 
         live_addr,
         login,
         client: ClientConfig::default(),
+        place: Place::default(),
         no_fsync,
         stream,
         fire_and_forget,
