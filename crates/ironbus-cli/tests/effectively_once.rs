@@ -47,7 +47,7 @@
 )]
 
 use ironbus_client::proto::{PubBody, PubDedup};
-use ironbus_client::{Client, ClientConfig, ProduceAck, TxnId};
+use ironbus_client::{Client, ProduceAck, TxnId};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -242,13 +242,8 @@ fn publish_seq_to(client: &mut Client, stream: &str, seq: u64, payload: &[u8]) -
     ack.expect("sequenced produce")
 }
 
-/// Connects a client that can use named streams.
 fn connect(addr: &str) -> Client {
-    let config = ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    };
-    Client::connect_with(addr, &config).expect("connect")
+    Client::connect(addr).expect("connect")
 }
 
 /// All messages of a stream. `""` is the default stream.

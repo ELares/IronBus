@@ -46,7 +46,6 @@ fn start(dir: &Path) -> Broker {
 fn login(broker: &Broker, user: &str, password: &str) -> Result<Client, ClientError> {
     let material = pack_password_material(user.as_bytes(), password.as_bytes()).unwrap();
     let config = ClientConfig {
-        understands_streams: true,
         read_timeout: Some(broker::PATIENCE),
         credential: Some(AuthCredential {
             mechanism: AuthMechanism::Password,

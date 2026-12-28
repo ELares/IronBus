@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! ASYNC TIER-S STREAMING CONSUME: the tokio twin of the synchronous `streaming_consumer` example.
 //!
-//! Same model as the sync client (same wire, same types): negotiate Tier-S in the handshake,
-//! `subscribe` to mark the group streaming, then pull the log in WINDOWS with
+//! Same model as the sync client (same wire, same types): [`AsyncClient::streaming_consumer`] joins a
+//! group of a stream, which then pulls the log in WINDOWS with
 //! [`AsyncStreamingConsumer::next_batch`], which advances the cursor, prefetches the next window, and
-//! commits the cumulative offset periodically. The caller processes each window and awaits the next —
-//! it does NOT ack records individually. Delivery is at-least-once:
+//! commits the cumulative offset periodically. The caller processes each window and awaits the next, and
+//! does NOT ack records individually. Delivery is at-least-once:
 //! `[committed_offset(), next_offset())` redelivers on a crash, so processing must be idempotent, and
-//! [`AsyncStreamingConsumer::finish`] flushes a final commit. A rerun reads
-//! everything again: to resume, save the committed offset and pass it as `StreamConsumerConfig::start_offset`.
+//! [`AsyncStreamingConsumer::finish`] flushes a final commit. The next consumer of the group goes on
+//! there, so a rerun only reads the new messages.
 //!
 //! One `AsyncClient` per task: the wire is request-response FIFO per connection.
 //!
@@ -20,8 +20,8 @@
 //! cargo run -p ironbus-client-async --example streaming_consumer_async -- 127.0.0.1:7777
 //! ```
 
-use ironbus_client_async::proto::{ConsumeTier, PubBody};
-use ironbus_client_async::{AsyncClient, ClientConfig};
+use ironbus_client_async::proto::PubBody;
+use ironbus_client_async::AsyncClient;
 
 /// The broker address: the first CLI argument, else `IRONBUS_ADDR`, else the loopback default.
 fn broker_addr() -> String {
@@ -60,21 +60,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("seeded {seeded} records");
 
-    // Negotiate Tier-S in the handshake, then subscribe (which marks the group streaming server-side).
-    let config = ClientConfig {
-        understands_streaming: true,
-        default_consume_tier: Some(ConsumeTier::Streaming),
-        ..ClientConfig::default()
-    };
-    let mut consumer = AsyncClient::connect_with(addr.as_str(), &config).await?;
-    assert!(
-        consumer.streaming_enabled(),
-        "the broker did not confirm the streaming tier"
+    // The empty name is the default stream.
+    let mut consumer = AsyncClient::connect(addr.as_str()).await?;
+    let mut stream = consumer
+        .streaming_consumer("", "example-async-stream-reader")
+        .await?;
+    println!(
+        "connected to {addr}, starting at offset {}",
+        stream.next_offset()
     );
-    consumer.subscribe("example-async-stream-reader").await?;
-    println!("connected to {addr} with Tier-S streaming negotiated");
 
-    let mut stream = consumer.streaming_consumer("example-async-stream-reader");
     let mut total = 0u64;
     loop {
         let batch = stream.next_batch().await?;

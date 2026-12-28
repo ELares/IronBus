@@ -229,12 +229,8 @@ fn run_dev_impl(args: DevArgs, out: &mut impl Write) -> Result<(), CliError> {
     // From here on, `session`'s Drop is the cleanup backstop on every exit path.
     let mut session = DevSession { child, data_dir };
 
-    // 4. Advertise stream addressing so declare/bind/publish-to work, and reuse this readiness
-    //    connection to declare the demo topology.
-    let config = ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    };
+    // 4. Reuse this readiness connection to declare the demo topology.
+    let config = ClientConfig::default();
     let mut client = wait_for_broker(&wire, &config, &mut session.child)?;
     if !client.streams_enabled() {
         return Err(CliError::Internal(

@@ -62,18 +62,19 @@ use ironbus_core::request_reply::{self, CorrelationId};
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameError, FrameType};
 use ironbus_proto::message::{
-    decode_dead_letter, decode_deliver, decode_deliver_batch, decode_gap_marker, decode_info,
-    decode_not_leader, decode_produce_confirm, decode_pub_ack, decode_stream_info_response,
-    decode_truncated, decode_txn_resolve, encode_ack, encode_bind_subject, encode_connect,
-    encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub, encode_pub_subject,
-    encode_pub_to, encode_stream_commit, encode_stream_declare, encode_stream_fetch,
-    encode_stream_info, encode_sub, encode_sub_subject, encode_sub_to, encode_txn_check_result,
-    encode_txn_listen, encode_txn_prepare, encode_txn_resolve, produce_confirm_status, AckBody,
-    AckLevel, AckOp, BindSubjectBody, BodyError, ConnectBody, ConsumeTier, CumulativeAckBody,
-    DeliverBody, FetchBody, PauseGroupBody, PubBody, PubSubjectBody, PubToBody, StreamCommitBody,
-    StreamDeclareBody, StreamFetchBody, StreamInfoBody, StreamInfoResponseBody, SubBody,
-    SubSubjectBody, SubToBody, TxnCheckDecision, TxnCheckResultBody, TxnListenBody, TxnPrepareBody,
-    TxnResolveBody, PUB_FLAG_ACK_LEVEL_MASK, PUB_FLAG_ACK_LEVEL_SHIFT,
+    decode_dead_letter, decode_deliver, decode_deliver_batch, decode_flow_end, decode_gap_marker,
+    decode_info, decode_not_leader, decode_produce_confirm, decode_pub_ack,
+    decode_stream_info_response, decode_truncated, decode_txn_resolve, encode_ack,
+    encode_bind_subject, encode_connect, encode_cumulative_ack, encode_fetch, encode_pause_group,
+    encode_pub, encode_pub_subject, encode_pub_to, encode_stream_commit, encode_stream_declare,
+    encode_stream_fetch, encode_stream_info, encode_sub, encode_sub_subject, encode_sub_to,
+    encode_txn_check_result, encode_txn_listen, encode_txn_prepare, encode_txn_resolve,
+    produce_confirm_status, AckBody, AckLevel, AckOp, BindSubjectBody, BodyError, ConnectBody,
+    ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody, PubBody,
+    PubSubjectBody, PubToBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody,
+    StreamInfoBody, StreamInfoResponseBody, SubBody, SubSubjectBody, SubToBody, TxnCheckDecision,
+    TxnCheckResultBody, TxnListenBody, TxnPrepareBody, TxnResolveBody, PUB_FLAG_ACK_LEVEL_MASK,
+    PUB_FLAG_ACK_LEVEL_SHIFT,
 };
 // The connection-scoped auth wire surface (#631, #884): the credential type and the encoder that
 // appends the auth section to an already-encoded `Connect` body. Re-exported below so a caller can
@@ -482,43 +483,25 @@ pub struct ClientConfig {
     /// the adopted default in `Info` once that path lands (#497); until then a `Some` request is sent
     /// and decoded by the server but not yet echoed back.
     pub default_ack_level: Option<AckLevel>,
-    /// Whether this client ADVERTISES that it understands the streaming consume tier (Tier-S, #543,
-    /// V2-M1): when `true`, the `Connect` sets the [`CONNECT_FLAG_UNDERSTANDS_STREAMING`] capability
-    /// bit, so the server may serve this connection at Tier-S and honor a Tier-S `default_consume_tier`.
-    /// When `false` (the default, backward-compatible) the client does not advertise it and is ALWAYS
-    /// served Tier-W — byte-for-byte today's behavior — and any Tier-S default it set is ignored. A
-    /// caller checks [`Client::streaming_enabled`] after connecting to learn whether the server
-    /// confirmed it.
+    /// Whether the client tells the broker that it can read with streaming fetches (Tier-S, #543), which it can: `true` is the
+    /// default. A broker heeds a [`ClientConfig::default_consume_tier`] of [`ConsumeTier::Streaming`] only then.
+    /// [`Client::streaming_enabled`] is whether the broker can do this, too.
     pub understands_streaming: bool,
-    /// The connection-wide DEFAULT consume tier this client REQUESTS in its `Connect` handshake body
-    /// (#543, V2-M1), or `None` to defer to the server default (Tier-W). When `Some(tier)`,
-    /// `connect_with` sends the raw tier value (see [`ConsumeTier::as_u8`]) so a subscription that does
-    /// not pick its own tier adopts this default server-side. Only HONORED when `understands_streaming`
-    /// is also `true`; a Tier-S default without the capability is ignored. `None` (the default,
-    /// backward-compatible) sends no default tier, so the body carries no tier byte and the server
-    /// applies Tier-W.
+    /// How all groups that this connection subscribes to are read (#543). `None` (the default) leaves that to each of them: a
+    /// [`Client::streaming_consumer`] streams, and the others get messages that they acknowledge one by one. With
+    /// [`ConsumeTier::Streaming`] all of them stream, which is for a client that sends [`Client::stream_fetch`] itself.
     pub default_consume_tier: Option<ConsumeTier>,
-    /// Whether this client ADVERTISES that it understands the raw-framed `DeliverBatch` frame (tag 26,
-    /// #541, M1-I5): when `true`, the `Connect` sets the [`CONNECT_FLAG_UNDERSTANDS_DELIVER_BATCH`]
-    /// capability bit, so the server MAY deliver a contiguous Tier-S run as ONE `DeliverBatch` (the
-    /// records' on-disk frame bytes, which this client decodes locally) instead of N per-record
-    /// `Deliver` frames. When `false` (the default, backward-compatible) the client does not advertise
-    /// it and ALWAYS receives per-record `Deliver` frames — byte-for-byte today's behavior. A caller
-    /// checks [`Client::deliver_batch_enabled`] after connecting to learn whether the server confirmed
-    /// it. The decoded `Message`s are IDENTICAL either way; this only changes the wire framing.
+    /// Whether the broker can send many messages as they lie on its disk, in one frame (`DeliverBatch`, #541), which takes it
+    /// less work: `true` is the default. The [`Message`]s are the same either way. [`Client::deliver_batch_enabled`] is
+    /// whether the broker can do this, too.
     ///
     /// The broker does not check the messages of such a run. If one is damaged on its disk, the fetch
     /// returns those before it, and the next one starts with it: it reports the damaged messages
     /// ([`Fetch::gaps`] or [`Fetch::truncations`]) and goes on behind them.
     pub understands_deliver_batch: bool,
-    /// Whether this client ADVERTISES that it understands the stream-addressed wire verbs
-    /// (`StreamDeclare`/`StreamInfo`/`PubTo`/`SubTo`, tags 28-31, #588, V2-M2-I10): when `true`, the
-    /// `Connect` sets the [`CONNECT_FLAG_UNDERSTANDS_STREAMS`] capability bit, so the server confirms it
-    /// in `Info` and the client may declare / publish-to / subscribe-to NAMED streams by id
-    /// ([`Client::declare_stream`] / [`Client::publish_to`] / [`Client::subscribe_to`]). When `false`
-    /// (the default, backward-compatible) the client uses only the default-stream verbs — byte-for-byte
-    /// today's behavior. A caller checks [`Client::streams_enabled`] after connecting to learn whether
-    /// the server confirmed it.
+    /// Whether the client can use streams other than the default one (#588), for example with [`Client::declare_stream`],
+    /// [`Client::publish_to`], [`Client::subscribe_to`] and [`Client::streaming_consumer`]: `true` is the default.
+    /// [`Client::streams_enabled`] is whether the broker can do this, too.
     pub understands_streams: bool,
     /// Whether this client ADVERTISES that it can DECODE a compression-codec-encoded delivery — the
     /// per-record `COMPRESSED` flag and `descriptor + codec-stream` payload a `--compression` broker
@@ -540,9 +523,7 @@ pub struct ClientConfig {
     /// work-group's filter, delivering ONLY matching records with one coalesced
     /// `GapMarker(reason = FILTERED)` per skipped run (advertise
     /// [`ClientConfig::request_gap_marker`] too to receive those markers as typed [`Gap`]s instead
-    /// of nothing). When `false` (the default, backward-compatible) the client does not advertise it
-    /// and a filtered subscribe is FAIL-CLOSED rejected by the server with a typed error — an old
-    /// client (or one that opted out) can never be silently placed in filtered mode.
+    /// of nothing). `true` is the default. When `false`, the server refuses a filtered subscribe.
     pub request_subject_filter: bool,
     /// Whether this client ADVERTISES that it understands (and intends to use) EPHEMERAL consumer
     /// groups (#771): when `true`, the `Connect` sets the ephemeral-groups capability bit
@@ -552,9 +533,8 @@ pub struct ClientConfig {
     /// keeps NO durable broker state (no cursor/attempts checkpoints, ever) and is REAPED in full
     /// the moment its last subscriber disconnects or unsubscribes; at-least-once holds within the
     /// subscription's lifetime only, and a re-subscribe starts fresh at the earliest retained
-    /// offset. When `false` (the default, backward-compatible) the flag is not advertised, the
-    /// `Connect` body is byte-for-byte the layout without it, and the ephemeral subscribe fails
-    /// locally with a typed error (never a silent durable subscribe against an old server).
+    /// offset. `true` is the default. When `false`, the ephemeral subscribe fails locally with a typed
+    /// error, as it does with an old server.
     pub request_ephemeral_groups: bool,
     /// The connection-scoped authentication credential this client presents in its `Connect`
     /// handshake (#631, #884), or `None` (the default) for an unauthenticated connection. When
@@ -604,40 +584,21 @@ impl Default for ClientConfig {
             // it sends a byte-for-byte pre-#494 `Connect` body and the server applies its own default
             // (#494, #496). A caller opts into a connection default by setting this.
             default_ack_level: None,
-            // Off by default: an unconfigured client does not advertise streaming support, so it is
-            // always served Tier-W exactly as before (#543). A caller that wants the streaming tier
-            // opts in by setting this (and typically a Tier-S `default_consume_tier`).
-            understands_streaming: false,
-            // None by default: an unconfigured client requests no connection-wide default consume tier,
-            // so it sends no tier byte and the server applies Tier-W (#543). A caller opts into a
-            // connection default by setting this AND `understands_streaming`.
+            // The client can do all of this, so the broker may know. It does nothing with it until the client asks for it. Only
+            // the way to send many messages differs, and the messages are the same.
+            understands_streaming: true,
+            understands_deliver_batch: true,
+            understands_streams: true,
+            request_subject_filter: true,
+            request_ephemeral_groups: true,
+            // This would apply to all groups of the connection.
             default_consume_tier: None,
-            // Off by default: an unconfigured client does not advertise DeliverBatch support, so it
-            // always receives per-record `Deliver` frames exactly as before (#541). A caller opts into
-            // the raw-framed batch path by setting this (typically alongside `understands_streaming`).
-            understands_deliver_batch: false,
-            // Off by default: an unconfigured client does not advertise stream addressing, so it uses
-            // only the default-stream verbs exactly as before (#588). A caller that wants to address
-            // named streams opts in by setting this.
-            understands_streams: false,
             // ON by default (#1066): this client decodes compression (every client has since #430), so
             // it advertises the capability and a `--compression` broker may ship it stored-compressed
             // records verbatim. This is safe by construction and preserves the broker's zero-CPU
             // passthrough. A caller wrapping a legacy consumer that cannot decode the descriptor sets it
             // `false` to force the broker to decompress before delivery (the silent-corruption guard).
             understands_compressed_delivery: true,
-            // Off by default: an unconfigured client does not advertise the subject-filter mode, so
-            // its `Connect` flags2 byte is byte-for-byte the pre-#594 layout and a filtered
-            // subscribe is fail-closed rejected by the server. A caller that wants the filtered
-            // consume path opts in by setting this (typically alongside `understands_streams` and
-            // `request_gap_marker`).
-            request_subject_filter: false,
-            // Off by default: an unconfigured client does not advertise ephemeral groups, so its
-            // `Connect` flags2 byte is byte-for-byte the pre-#771 layout and the ephemeral
-            // subscribe fails locally with a typed error. A caller that wants connection-lifetime
-            // consumer groups opts in by setting this (typically alongside `understands_streams`,
-            // since the ephemeral flag rides the `SubTo` verb).
-            request_ephemeral_groups: false,
             // None by default: an unconfigured client presents NO credential, so `connect_with`
             // appends no auth section and the `Connect` body is byte-for-byte the pre-#631 layout — an
             // unauthenticated connect to a no-auth broker is unchanged (#884). A caller opts into auth
@@ -742,6 +703,9 @@ pub struct Fetch {
     /// which case a skipped span arrives here as a typed [`Gap`] instead of in `truncations`. Usually
     /// empty.
     pub gaps: Vec<Gap>,
+    /// Where the broker has started to read, after a [`Client::stream_fetch_by_time`]. It is also there if there are no
+    /// messages, so that the next fetch can go on with [`Fetch::next_offset`]. A broker of version 0.1.0 does not say it.
+    pub start_offset: Option<u64>,
 }
 
 impl Fetch {
@@ -2862,11 +2826,12 @@ impl Client {
                         reason: g.reason,
                     });
                 }
-                // The FlowEnd frame terminates the batch (its body is the delivered count). A
+                // The FlowEnd frame terminates the batch. A
                 // pending decompression failure is surfaced HERE, after the whole batch
                 // (including this FlowEnd) has been consumed, so the connection is left exactly
                 // where a successful fetch would leave it.
                 FrameType::FlowEnd => {
+                    let end = decode_flow_end(body).map_err(ClientError::Body)?;
                     // Drain the terminating FlowEnd before returning so the connection is left framed
                     // for the next request, exactly as the old `read_frame` (drain-then-return) did.
                     self.buf.drain(..consumed);
@@ -2878,6 +2843,7 @@ impl Client {
                             dead_letters,
                             truncations,
                             gaps,
+                            start_offset: end.start,
                         }),
                     };
                 }
@@ -2966,30 +2932,19 @@ impl Client {
     /// capped at the negotiated per-consumer credit (#292) when the server advertised one, exactly as
     /// the per-record and batch-pull fetches cap. The negotiated value governs the pull, so the client
     /// never over-requests past what it agreed to.
-    fn send_stream_fetch(
-        &mut self,
-        start_offset: u64,
-        max_records: u32,
-        max_bytes: u64,
-        start_time_ms: Option<u64>,
-        end_time_ms: Option<u64>,
-    ) -> Result<usize, ClientError> {
-        let max_records = match self.negotiated_credit {
-            Some(credit) => max_records.min(credit),
-            None => max_records,
-        };
-        let req = StreamFetchBody {
-            start_offset,
-            max_records,
-            max_bytes,
-            start_time_ms,
-            end_time_ms,
-            ..StreamFetchBody::default()
-        };
+    fn send_stream_fetch(&mut self, mut fetch: StreamFetchBody) -> Result<usize, ClientError> {
+        let credit = self.negotiated_credit.unwrap_or(u32::MAX);
+        fetch.max_records = fetch.max_records.min(credit);
         let mut body = Vec::new();
-        encode_stream_fetch(&req, &mut body);
+        encode_stream_fetch(&fetch, &mut body);
         self.send(FrameType::StreamFetch, &body)?;
-        Ok(usize::try_from(max_records).unwrap_or(usize::MAX))
+        Ok(usize::try_from(fetch.max_records).unwrap_or(usize::MAX))
+    }
+
+    /// Sends this streaming fetch and reads the answer.
+    fn stream_fetch_with(&mut self, fetch: StreamFetchBody) -> Result<Fetch, ClientError> {
+        let limit = self.send_stream_fetch(fetch)?;
+        self.read_stream_fetch_response(limit)
     }
 
     /// Reads the response to a previously-sent `StreamFetch` (the read half of
@@ -3019,14 +2974,17 @@ impl Client {
     /// fence on this path) and MUST be settled by offset via [`Client::stream_commit`], never by
     /// [`Client::ack`].
     ///
-    /// The connection MUST have negotiated Tier-S ([`ClientConfig::understands_streaming`], confirmed
-    /// by [`Client::streaming_enabled`]) and be [`Client::subscribe`]d to a streaming group; otherwise
+    /// The connection MUST be subscribed to a streaming group: [`Client::streaming_consumer`] does that, and so does
+    /// [`Client::subscribe`] with a [`ClientConfig::default_consume_tier`] of [`ConsumeTier::Streaming`]. Otherwise
     /// the server rejects the verb with a [`ClientError::Server`]. The ergonomic batched-default loop
     /// (a handle that fetches windows and auto-commits periodically, WITH bounded read-ahead) is
     /// [`Client::streaming_consumer`]; reach for this raw method only for precise, hand-driven control.
     ///
+    /// If the messages at `start_offset` have been deleted or are damaged, the answer begins with a notice about them
+    /// ([`Fetch::gaps`] or [`Fetch::truncations`]).
+    ///
     /// - `start_offset`: the inclusive offset to begin the contiguous read at (the consumer's
-    ///   position).
+    ///   position). The server refuses one after the end of the stream.
     /// - `max_records`: the most records to return, capped at the negotiated per-consumer credit
     ///   (#292) when the server advertised one.
     /// - `max_bytes`: the byte budget (`0` = unbounded by bytes; the record count and the durable
@@ -3042,8 +3000,12 @@ impl Client {
         max_records: u32,
         max_bytes: u64,
     ) -> Result<Fetch, ClientError> {
-        let limit = self.send_stream_fetch(start_offset, max_records, max_bytes, None, None)?;
-        self.read_stream_fetch_response(limit)
+        self.stream_fetch_with(StreamFetchBody {
+            start_offset,
+            max_records,
+            max_bytes,
+            ..StreamFetchBody::default()
+        })
     }
 
     /// STREAMING (Tier-S) SEEK-BY-TIME fetch (#772): the wall-clock twin of [`Client::stream_fetch`].
@@ -3067,9 +3029,13 @@ impl Client {
         max_records: u32,
         max_bytes: u64,
     ) -> Result<Fetch, ClientError> {
-        let limit =
-            self.send_stream_fetch(0, max_records, max_bytes, Some(start_time_ms), end_time_ms)?;
-        self.read_stream_fetch_response(limit)
+        self.stream_fetch_with(StreamFetchBody {
+            max_records,
+            max_bytes,
+            start_time_ms: Some(start_time_ms),
+            end_time_ms,
+            ..StreamFetchBody::default()
+        })
     }
 
     /// STREAMING (Tier-S, #544 / #550) periodic CUMULATIVE COMMIT: advances the streaming group's
@@ -3122,36 +3088,79 @@ impl Client {
     ///
     /// AT-LEAST-ONCE is preserved: the consumer commits only what it has processed, so a crash
     /// redelivers the uncommitted (including the prefetched-but-unprocessed) window and loses nothing.
-    /// See [`StreamConsumerConfig`] for the window size, the commit cadence, the starting offset, and
+    /// See [`StreamConsumerConfig`] for the window size, the commit cadence, the start, and
     /// the precise-commit opt-out; [`Client::streaming_consumer`] uses the defaults.
     ///
-    /// The connection MUST have negotiated Tier-S and be [`Client::subscribe`]d to the streaming
-    /// `group` (the handle commits to that group name) before the first batch.
-    #[must_use]
-    pub fn streaming_consumer<'a>(&'a mut self, group: &str) -> StreamingConsumer<'a> {
-        self.streaming_consumer_with(group, &StreamConsumerConfig::default())
+    /// The consumer reads `stream` (an empty name is the default one, and any other has to exist) in the group `group`, and
+    /// goes on where that has got to with its commits. A new group begins with the first message. The connection is subscribed
+    /// to the group from then on, also when the consumer is gone.
+    ///
+    /// # Errors
+    /// Returns a [`ClientError`] on an IO error, or if the server refuses the subscription: there is no such stream, or its
+    /// messages cannot be streamed, because it has partitions or priority levels, or because the server keeps all streams in
+    /// one log.
+    pub fn streaming_consumer<'a>(
+        &'a mut self,
+        stream: &str,
+        group: &str,
+    ) -> Result<StreamingConsumer<'a>, ClientError> {
+        self.streaming_consumer_with(stream, group, &StreamConsumerConfig::default())
     }
 
     /// Opens the batched-default streaming consumer (Tier-S, #550) with an explicit
-    /// [`StreamConsumerConfig`]: the window size, the periodic-commit cadence, the starting offset, and
+    /// [`StreamConsumerConfig`]: the window size, the periodic-commit cadence, the start, and
     /// whether read-ahead is on. See [`Client::streaming_consumer`] for the default-config entry point
     /// and the full contract.
-    #[must_use]
+    ///
+    /// # Errors
+    /// As [`Client::streaming_consumer`]. A server of version 0.1.0 only knows [`StreamStart::Offset`], and only streams if
+    /// that is the [`ClientConfig::default_consume_tier`].
     pub fn streaming_consumer_with<'a>(
         &'a mut self,
+        stream: &str,
         group: &str,
         config: &StreamConsumerConfig,
-    ) -> StreamingConsumer<'a> {
-        StreamingConsumer {
+    ) -> Result<StreamingConsumer<'a>, ClientError> {
+        self.subscribe_with(&SubToBody {
+            stream_id: stream.as_bytes(),
+            group: group.as_bytes(),
+            streaming: true,
+            ..SubToBody::default()
+        })?;
+        let start = self.find_start(config.start)?;
+        Ok(StreamingConsumer {
             client: self,
             group: group.to_string(),
             config: config.clone(),
-            next_offset: config.start_offset,
-            committed: config.start_offset,
+            next_offset: start,
+            committed: start,
             batches_since_commit: 0,
             prefetch: None,
             stashed: None,
-        }
+        })
+    }
+
+    /// The offset that `start` means for the group that this connection streams.
+    fn find_start(&mut self, start: StreamStart) -> Result<u64, ClientError> {
+        // A fetch without messages is enough to hear where it would start.
+        let nothing = StreamFetchBody::default();
+        let fetch = match start {
+            StreamStart::Offset(offset) => return Ok(offset),
+            StreamStart::GroupPosition => StreamFetchBody {
+                from_position: true,
+                ..nothing
+            },
+            StreamStart::Time(time_ms) => StreamFetchBody {
+                // 0 stands for no time there.
+                start_time_ms: Some(time_ms.max(1)),
+                ..nothing
+            },
+        };
+        let answer = self.stream_fetch_with(fetch)?;
+        let start = answer.start_offset;
+        start.ok_or(ClientError::CapabilityNotNegotiated(
+            "a streaming consumer that leaves its start to the broker (#550)",
+        ))
     }
 
     /// Acknowledges a fetched message by its offset and fencing generation. Returns `true`
@@ -3912,7 +3921,11 @@ impl Client {
     /// negotiated, an unknown stream, or a malformed name), [`ClientError::Body`] on an over-large
     /// field, or a frame/connection error.
     pub fn subscribe_to(&mut self, stream: &str, group: &str) -> Result<(), ClientError> {
-        self.subscribe_with(stream, group, None, false)
+        self.subscribe_with(&SubToBody {
+            stream_id: stream.as_bytes(),
+            group: group.as_bytes(),
+            ..SubToBody::default()
+        })
     }
 
     /// Reads one partition of `stream` from now on, as a member of `group` (#693). The first partition has the number 0, and
@@ -3931,28 +3944,17 @@ impl Client {
         partition: u32,
         group: &str,
     ) -> Result<(), ClientError> {
-        self.subscribe_with(stream, group, Some(partition), false)
+        self.subscribe_with(&SubToBody {
+            stream_id: stream.as_bytes(),
+            group: group.as_bytes(),
+            partition: Some(partition),
+            ..SubToBody::default()
+        })
     }
 
-    fn subscribe_with(
-        &mut self,
-        stream: &str,
-        group: &str,
-        partition: Option<u32>,
-        ephemeral: bool,
-    ) -> Result<(), ClientError> {
+    fn subscribe_with(&mut self, to: &SubToBody<'_>) -> Result<(), ClientError> {
         let mut body = Vec::new();
-        encode_sub_to(
-            &SubToBody {
-                stream_id: stream.as_bytes(),
-                group: group.as_bytes(),
-                partition,
-                ephemeral,
-                ..SubToBody::default()
-            },
-            &mut body,
-        )
-        .map_err(ClientError::Body)?;
+        encode_sub_to(to, &mut body).map_err(ClientError::Body)?;
         self.call_ok(FrameType::SubTo, &body)
     }
 
@@ -3986,7 +3988,12 @@ impl Client {
                 "ephemeral consumer groups (#771)",
             ));
         }
-        self.subscribe_with(stream, group, None, true)
+        self.subscribe_with(&SubToBody {
+            stream_id: stream.as_bytes(),
+            group: group.as_bytes(),
+            ephemeral: true,
+            ..SubToBody::default()
+        })
     }
 
     // ---- subject-addressed routing (#585, M2-I9) ----
@@ -4750,10 +4757,9 @@ pub struct StreamConsumerConfig {
     /// is treated as `1` (commit after every window). This is the at-least-once knob: a crash
     /// redelivers at most this many windows, the one in hand included.
     pub commit_every_batches: u32,
-    /// The offset to begin consuming at: normally the consumer's last committed offset (so a reconnect
-    /// resumes exactly where it left off and the uncommitted span redelivers). Defaults to `0` (the
-    /// log's start).
-    pub start_offset: u64,
+    /// Where the consumer starts. Defaults to [`StreamStart::GroupPosition`], so that it resumes where it left off and
+    /// the uncommitted span redelivers.
+    pub start: StreamStart,
     /// Whether bounded READ-AHEAD is on (the default): when `true`, the handle pipelines the NEXT
     /// window's `StreamFetch` the moment it reads the current batch, so the next response is already
     /// arriving while the caller processes — hiding the fetch round-trip behind processing. At most ONE
@@ -4769,10 +4775,24 @@ impl Default for StreamConsumerConfig {
             max_records: DEFAULT_STREAM_FETCH_RECORDS,
             max_bytes: 0,
             commit_every_batches: DEFAULT_STREAM_COMMIT_EVERY_BATCHES,
-            start_offset: 0,
+            start: StreamStart::default(),
             read_ahead: true,
         }
     }
+}
+
+/// Where a [`StreamingConsumer`] starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StreamStart {
+    /// Where the group has got to with its commits. A new group starts with the first message of the stream.
+    #[default]
+    GroupPosition,
+    /// At this offset, whatever the group has committed: 0 is the first message of the stream. Commits never move the group
+    /// back, so it stays where it is until the consumer gets past that.
+    Offset(u64),
+    /// At the first message with this time or a later one, in milliseconds since the Unix epoch. If there is none, the
+    /// consumer gets the messages that are published from now on.
+    Time(u64),
 }
 
 /// One batch handed back by [`StreamingConsumer::next_batch`]: the contiguous run of streaming
@@ -4845,7 +4865,7 @@ impl StreamBatch {
 ///   read before the error is returned by the next call. A refused commit is tried again a few windows later
 ///   with the position reached by then.
 /// - An interrupted request closes it. Whatever was not committed is delivered again to a new consumer
-///   that starts at [`StreamingConsumer::committed_offset`].
+///   of the group.
 ///
 /// Dropping the handle without [`StreamingConsumer::finish`] is safe too: the next request on the
 /// [`Client`] discards a read-ahead that is still in flight.
@@ -4859,9 +4879,8 @@ pub struct StreamingConsumer<'a> {
     /// The next offset to fetch from: one past everything handed to the caller. This is the consumer's
     /// own cursor.
     next_offset: u64,
-    /// The highest offset the handle has COMMITTED up to (exclusive). Starts at `start_offset` (already
-    /// durable from a prior run). The retention floor for this group is pinned here, not at
-    /// `next_offset`.
+    /// The highest offset the handle has COMMITTED up to (exclusive). Starts where the consumer starts.
+    /// The retention floor for this group is pinned here, not at `next_offset`.
     committed: u64,
     /// How many windows have been handed out since the last commit: once it has reached
     /// `commit_every_batches`, the next call commits up to `next_offset` and resets this to `0`.
@@ -4960,7 +4979,7 @@ impl StreamingConsumer<'_> {
         // drained stream durably checkpoints. This runs before the read-ahead is sent: a `StreamCommit`
         // is a request/REPLY round-trip on this single FIFO connection, so it needs a CLEAN wire.
         if drained || commit_due {
-            // A refusal can be final, when retention has passed this offset. So it is reported once, and
+            // A refusal can be final, if the stream has lost its last messages. So it is reported once, and
             // the commit is not due again until the next few windows: the next call returns the held one.
             self.batches_since_commit = 0;
             self.commit_now()?;
@@ -4973,13 +4992,12 @@ impl StreamingConsumer<'_> {
         // it. The prefetched window obeys the same `max_records` / `max_bytes` budget, so the outstanding
         // memory is at most two windows and never an unbounded buffer.
         if self.config.read_ahead && !drained {
-            let limit = self.client.send_stream_fetch(
-                next_offset,
-                self.window_records(),
-                self.config.max_bytes,
-                None,
-                None,
-            )?;
+            let limit = self.client.send_stream_fetch(StreamFetchBody {
+                start_offset: next_offset,
+                max_records: self.window_records(),
+                max_bytes: self.config.max_bytes,
+                ..StreamFetchBody::default()
+            })?;
             self.client.owed = Owed::ReadAhead(limit);
             self.prefetch = Some(limit);
         }
@@ -7794,7 +7812,7 @@ toYtkjmdU2eQ2pK/3gM=
     fn messages_can_be_settled_on_every_kind_of_stream() {
         let (addr, shutdown, handle) = start_server();
         for stream in ["", "orders", "alerts"] {
-            let mut c = Client::connect_with(addr, &config_understanding_streams()).unwrap();
+            let mut c = Client::connect(addr).unwrap();
             if stream == "alerts" {
                 c.declare_priority_stream(stream, 2).unwrap();
             }
@@ -8507,15 +8525,7 @@ toYtkjmdU2eQ2pK/3gM=
         script.extend(frame(FrameType::FlowEnd, &3u32.to_le_bytes()));
         let (addr, handle) = raw_server(script);
 
-        let mut c = Client::connect_with(
-            addr,
-            &ClientConfig {
-                understands_deliver_batch: true,
-                understands_streaming: true,
-                ..ClientConfig::default()
-            },
-        )
-        .unwrap();
+        let mut c = Client::connect(addr).unwrap();
         assert!(c.deliver_batch_enabled(), "the capability is confirmed");
         let messages = c.fetch(10).unwrap().messages;
         assert_eq!(messages.len(), 3);
@@ -8570,14 +8580,7 @@ toYtkjmdU2eQ2pK/3gM=
         {
             let clean = on_disk_record_bytes(0, &recs);
             let (addr, handle) = raw_server(deliver_batch_script(&clean, 1));
-            let mut c = Client::connect_with(
-                addr,
-                &ClientConfig {
-                    understands_deliver_batch: true,
-                    ..ClientConfig::default()
-                },
-            )
-            .unwrap();
+            let mut c = Client::connect(addr).unwrap();
             let msgs = c.fetch(10).unwrap().messages;
             assert_eq!(msgs.len(), 1, "the clean batch yields the one record");
             assert_eq!(msgs[0].payload, b"good-record");
@@ -8592,14 +8595,7 @@ toYtkjmdU2eQ2pK/3gM=
         let last = record_bytes.len() - ironbus_core::format::RECORD_TRAILER_LEN - 1;
         record_bytes[last] ^= 0xFF;
         let (addr, handle) = raw_server(deliver_batch_script(&record_bytes, 1));
-        let mut c = Client::connect_with(
-            addr,
-            &ClientConfig {
-                understands_deliver_batch: true,
-                ..ClientConfig::default()
-            },
-        )
-        .unwrap();
+        let mut c = Client::connect(addr).unwrap();
         let err = c.fetch(10).unwrap_err();
         assert!(
             matches!(err, ClientError::BadResponse(_)),
@@ -8812,31 +8808,6 @@ toYtkjmdU2eQ2pK/3gM=
 
     // --- Tier-S batched-default streaming consumer (#550) -------------------------------------
 
-    /// A `ClientConfig` that negotiates Tier-S: advertises streaming + `DeliverBatch` and requests the
-    /// streaming connection default, so a SUB auto-marks its group streaming server-side (the wiring
-    /// the batched-default consumer rides on).
-    fn streaming_config() -> ClientConfig {
-        ClientConfig {
-            understands_streaming: true,
-            default_consume_tier: Some(ConsumeTier::Streaming),
-            understands_deliver_batch: true,
-            ..ClientConfig::default()
-        }
-    }
-
-    /// Connects a Tier-S consumer subscribed to `group` against the given address, asserting the
-    /// streaming tier negotiated. The connection's streaming default makes the SUB mark the group
-    /// streaming, so the consumer's `stream_fetch` / `stream_commit` are accepted.
-    fn connect_streaming(addr: std::net::SocketAddr, group: &str) -> Client {
-        let mut c = Client::connect_with(addr, &streaming_config()).unwrap();
-        assert!(
-            c.streaming_enabled(),
-            "the server confirmed the streaming tier"
-        );
-        c.subscribe(group).unwrap();
-        c
-    }
-
     /// Produces `n` single-byte records (offsets `0..n`) on a fresh producer connection, so a
     /// streaming consumer has a durable prefix to read.
     fn produce_n(addr: std::net::SocketAddr, n: u64) {
@@ -8859,21 +8830,20 @@ toYtkjmdU2eQ2pK/3gM=
     fn streaming_consumer_default_fetches_in_batches_and_commits_periodically_not_per_record() {
         // #550: the batched DEFAULT. A window of 4 over 10 records is 3 fetches (4 + 4 + 2), and a
         // commit cadence of 2 commits once windows 1 and 2 are processed, and again on drain: NOT once
-        // per record. We drive the consumer to drain, then a SECOND streaming consumer subscribed to the
+        // per record. We drive the consumer to drain, then a SECOND streaming consumer of the
         // SAME group resumes from the committed offset and sees NOTHING (everything was committed),
         // proving the periodic commit advanced the durable cursor cumulatively.
         let (addr, shutdown, handle) = start_server();
         produce_n(addr, 10);
 
-        let mut c = connect_streaming(addr, "s");
+        let mut c = Client::connect(addr).unwrap();
         let cfg = StreamConsumerConfig {
             max_records: 4,
-            max_bytes: 0,
             commit_every_batches: 2,
-            start_offset: 0,
             read_ahead: false,
+            ..StreamConsumerConfig::default()
         };
-        let mut consumer = c.streaming_consumer_with("s", &cfg);
+        let mut consumer = c.streaming_consumer_with("", "s", &cfg).unwrap();
 
         let b0 = consumer.next_batch().unwrap();
         assert_eq!(
@@ -8916,21 +8886,13 @@ toYtkjmdU2eQ2pK/3gM=
         );
         drop(c);
 
-        // A fresh consumer resuming from the committed offset sees nothing: the periodic cumulative
+        // A fresh consumer of the group sees nothing: the periodic cumulative
         // commit durably advanced the group cursor past every record (no per-record ack was needed).
-        let mut c2 = connect_streaming(addr, "s");
-        let committed = c2.streaming_consumer_with(
-            "s",
-            &StreamConsumerConfig {
-                start_offset: 10,
-                ..cfg.clone()
-            },
-        );
-        drop(committed);
-        // Re-fetch from the committed head directly: empty.
-        let resumed = c2.stream_fetch(10, 16, 0).unwrap();
+        let mut c2 = Client::connect(addr).unwrap();
+        let mut resumed = c2.streaming_consumer("", "s").unwrap();
+        assert_eq!(resumed.next_offset(), 10);
         assert!(
-            resumed.messages.is_empty(),
+            resumed.next_batch().unwrap().is_empty(),
             "everything below 10 was committed"
         );
 
@@ -8943,19 +8905,19 @@ toYtkjmdU2eQ2pK/3gM=
     fn streaming_at_least_once_a_crash_mid_window_redelivers_only_the_uncommitted_span() {
         // #550 / #544: at-least-once by construction. The consumer fetches [0,10) with a window of 4
         // and a cadence of 2, so [0,8) is committed but [8,10) is NOT when it "crashes" (drops the
-        // connection). A reconnecting consumer resuming from the committed offset (8) re-reads exactly
+        // connection). A reconnecting consumer resumes from the committed offset (8) and re-reads exactly
         // the uncommitted span [8,10) — none lost, only the uncommitted window redelivered.
         let (addr, shutdown, handle) = start_server();
         produce_n(addr, 10);
 
-        let mut c = connect_streaming(addr, "s");
+        let mut c = Client::connect(addr).unwrap();
         let cfg = StreamConsumerConfig {
             max_records: 4,
             commit_every_batches: 2,
             read_ahead: false,
             ..StreamConsumerConfig::default()
         };
-        let mut consumer = c.streaming_consumer_with("s", &cfg);
+        let mut consumer = c.streaming_consumer_with("", "s", &cfg).unwrap();
 
         let mut seen = Vec::new();
         // Three windows: [0,4), [4,8), [8,10). Asking for the third says that the first two are
@@ -8977,9 +8939,10 @@ toYtkjmdU2eQ2pK/3gM=
         drop(consumer);
         drop(c);
 
-        // Reconnect and resume from the last committed offset: re-read the uncommitted span.
-        let mut c2 = connect_streaming(addr, "s");
-        let redelivered = c2.stream_fetch(committed, 16, 0).unwrap();
+        // Reconnect and go on: the consumer re-reads the uncommitted span.
+        let mut c2 = Client::connect(addr).unwrap();
+        let mut resumed = c2.streaming_consumer("", "s").unwrap();
+        let redelivered = resumed.next_batch().unwrap();
         let redelivered_offsets: Vec<u64> = redelivered.messages.iter().map(|m| m.offset).collect();
         assert_eq!(
             redelivered_offsets,
@@ -9004,14 +8967,15 @@ toYtkjmdU2eQ2pK/3gM=
         produce_n(addr, 20);
 
         let drain = |read_ahead: bool| -> Vec<(u64, Vec<u8>)> {
-            let mut c = connect_streaming(addr, "s");
+            let mut c = Client::connect(addr).unwrap();
             let cfg = StreamConsumerConfig {
                 max_records: 3,
                 commit_every_batches: 4,
                 read_ahead,
                 ..StreamConsumerConfig::default()
             };
-            let mut consumer = c.streaming_consumer_with("s", &cfg);
+            let group = format!("read-ahead-{read_ahead}");
+            let mut consumer = c.streaming_consumer_with("", &group, &cfg).unwrap();
             let mut out = Vec::new();
             loop {
                 let batch = consumer.next_batch().unwrap();
@@ -9056,7 +9020,7 @@ toYtkjmdU2eQ2pK/3gM=
         let (addr, shutdown, handle) = start_server();
         produce_n(addr, 6);
 
-        let mut c = connect_streaming(addr, "s");
+        let mut c = Client::connect(addr).unwrap();
         let cfg = StreamConsumerConfig {
             max_records: 100,
             // A byte budget below one record's encoded size: the floor-of-one still delivers a single
@@ -9066,7 +9030,7 @@ toYtkjmdU2eQ2pK/3gM=
             read_ahead: true,
             ..StreamConsumerConfig::default()
         };
-        let mut consumer = c.streaming_consumer_with("s", &cfg);
+        let mut consumer = c.streaming_consumer_with("", "s", &cfg).unwrap();
         let mut offsets = Vec::new();
         let mut windows = 0u32;
         loop {
@@ -9102,20 +9066,15 @@ toYtkjmdU2eQ2pK/3gM=
     }
 
     #[test]
-    fn tier_w_lease_mode_is_unchanged_a_non_streaming_client_fetches_and_acks_per_record() {
-        // #550: back-compat. A default (non-streaming) client is served Tier-W exactly as before — it
-        // leases per record and acks by fencing generation — and the new streaming-default consumer
-        // changes nothing about it. The lease generation is real (non-zero is allowed) and the ack
-        // commits, the unchanged work-queue contract.
+    fn an_ordinary_subscription_still_leases_and_acks_per_record() {
+        // #550: a client that can stream gets Tier-W all the same, unless it asks for something else: it
+        // leases per record and acks by fencing generation. The lease generation is real (non-zero is
+        // allowed) and the ack commits, the unchanged work-queue contract.
         let (addr, shutdown, handle) = start_server();
         produce_n(addr, 3);
 
-        // A plain client: no streaming advertised, so it is Tier-W.
         let mut c = Client::connect(addr).unwrap();
-        assert!(
-            !c.streaming_enabled(),
-            "an unconfigured client stays Tier-W"
-        );
+        assert!(c.streaming_enabled());
         let fetched = c
             .fetch_batch(3, 0, std::time::Duration::from_secs(1), false)
             .unwrap();
@@ -9147,12 +9106,15 @@ toYtkjmdU2eQ2pK/3gM=
 
     // ===== Stream-addressed wire verbs (#588, V2-M2-I10), END-TO-END over the REAL server =====
 
-    /// A client config that advertises the stream-addressing capability (#588).
-    fn config_understanding_streams() -> ClientConfig {
-        ClientConfig {
-            understands_streams: true,
+    /// A client that knows only the default stream.
+    fn connect_old(addr: std::net::SocketAddr) -> Client {
+        let config = ClientConfig {
+            understands_streams: false,
             ..ClientConfig::default()
-        }
+        };
+        let client = Client::connect_with(addr, &config).unwrap();
+        assert!(!client.streams_enabled());
+        client
     }
 
     #[test]
@@ -9162,17 +9124,14 @@ toYtkjmdU2eQ2pK/3gM=
         // client is never told it may address named streams. The negotiation is the server->client AND.
         let (addr, shutdown, handle) = start_server();
 
-        let capable = Client::connect_with(addr, &config_understanding_streams()).unwrap();
+        let capable = Client::connect(addr).unwrap();
         assert!(
             capable.streams_enabled(),
             "the server confirms stream addressing for a client that advertised it"
         );
 
-        let old = Client::connect(addr).unwrap();
-        assert!(
-            !old.streams_enabled(),
-            "a client that did not advertise stream addressing is never told it may use it"
-        );
+        // `connect_old` checks that a client that did not advertise it is never told it may use it.
+        let old = connect_old(addr);
 
         drop(capable);
         drop(old);
@@ -9187,7 +9146,7 @@ toYtkjmdU2eQ2pK/3gM=
         // work-group, CONSUMES the record via that group, and ACKS it. StreamInfo reports the stream
         // exists with the right durable head along the way.
         let (addr, shutdown, handle) = start_server();
-        let mut c = Client::connect_with(addr, &config_understanding_streams()).unwrap();
+        let mut c = Client::connect(addr).unwrap();
         assert!(c.streams_enabled());
 
         // A query before declare: the named stream does not exist yet.
@@ -9267,8 +9226,7 @@ toYtkjmdU2eQ2pK/3gM=
     #[test]
     fn a_stream_with_partitions_is_read_one_partition_at_a_time() {
         let (addr, shutdown, handle) = start_server();
-        let config = config_understanding_streams();
-        let mut c = Client::connect_with(addr, &config).unwrap();
+        let mut c = Client::connect(addr).unwrap();
         for _ in 0..2 {
             c.declare_partitioned_stream("orders", 3).unwrap();
         }
@@ -9293,7 +9251,7 @@ toYtkjmdU2eQ2pK/3gM=
         }
         let mut found: Vec<(Vec<u8>, u32, u8)> = Vec::new();
         for partition in 0..3 {
-            let mut reader = Client::connect_with(addr, &config).unwrap();
+            let mut reader = Client::connect(addr).unwrap();
             reader
                 .subscribe_to_partition("orders", partition, "workers")
                 .unwrap();
@@ -9357,7 +9315,7 @@ toYtkjmdU2eQ2pK/3gM=
         // (`NoStreamForSubject`), never a silent drop, and a WILDCARD subscribe subject is the
         // typed `InvalidSubject` reject (wildcards live on the bind side this phase).
         let (addr, shutdown, handle) = start_server();
-        let mut c = Client::connect_with(addr, &config_understanding_streams()).unwrap();
+        let mut c = Client::connect(addr).unwrap();
         assert!(c.streams_enabled());
 
         // Bind `orders.*` -> `orders`; the bind DECLARES the target stream (declare-on-bind), and a
@@ -9442,13 +9400,10 @@ toYtkjmdU2eQ2pK/3gM=
         handle.join().unwrap();
     }
 
-    /// A `ClientConfig` advertising the streams, subject-filter, AND gap-marker capabilities (#594):
-    /// what a filtered consumer connects with, so it may use `subscribe_subject_filtered` and
-    /// receive the `GapMarker(reason = FILTERED)` skips as typed [`Gap`]s.
+    /// What a filtered consumer connects with (#594) to receive the `GapMarker(reason = FILTERED)` skips
+    /// as typed [`Gap`]s.
     fn config_for_filtered_consume() -> ClientConfig {
         ClientConfig {
-            understands_streams: true,
-            request_subject_filter: true,
             request_gap_marker: true,
             ..ClientConfig::default()
         }
@@ -9520,11 +9475,15 @@ toYtkjmdU2eQ2pK/3gM=
 
     #[test]
     fn a_filtered_subscribe_without_the_capability_is_fail_closed_rejected() {
-        // A streams-capable client that did NOT opt into `request_subject_filter` is REFUSED a
+        // A client without `request_subject_filter` is REFUSED a
         // filtered subscribe with a typed server error (never silently placed in filtered mode, and
         // never silently served unfiltered).
         let (addr, shutdown, handle) = start_server();
-        let mut c = Client::connect_with(addr, &config_understanding_streams()).unwrap();
+        let config = ClientConfig {
+            request_subject_filter: false,
+            ..ClientConfig::default()
+        };
+        let mut c = Client::connect_with(addr, &config).unwrap();
         c.bind_subject("", "msg.>").unwrap();
         let err = c
             .subscribe_subject_filtered("msg.orders.*", "workers")
@@ -9544,7 +9503,7 @@ toYtkjmdU2eQ2pK/3gM=
         // named streams are fully independent over the wire (their own logs AND their own per-stream
         // work-group cursors). The consumer on B sees only B's record; the default stream stays empty.
         let (addr, shutdown, handle) = start_server();
-        let mut producer = Client::connect_with(addr, &config_understanding_streams()).unwrap();
+        let mut producer = Client::connect(addr).unwrap();
         producer.declare_stream("stream-a").unwrap();
         producer.declare_stream("stream-b").unwrap();
 
@@ -9565,7 +9524,7 @@ toYtkjmdU2eQ2pK/3gM=
             .unwrap();
 
         // A consumer bound to stream B sees ONLY B's record, never A's.
-        let mut consumer = Client::connect_with(addr, &config_understanding_streams()).unwrap();
+        let mut consumer = Client::connect(addr).unwrap();
         consumer.subscribe_to("stream-b", "g").unwrap();
         let mut got = Vec::new();
         for _ in 0..10 {
@@ -9630,8 +9589,7 @@ toYtkjmdU2eQ2pK/3gM=
         let (addr, shutdown, handle) = start_server();
 
         // The old client produces to the default stream the classic way.
-        let mut old = Client::connect(addr).unwrap();
-        assert!(!old.streams_enabled());
+        let mut old = connect_old(addr);
         let body = |p: &'static [u8]| PubBody {
             flags: 0,
             timestamp_ms: 0,
@@ -9646,7 +9604,7 @@ toYtkjmdU2eQ2pK/3gM=
 
         // A streams-capable client publishes to the EMPTY stream id: it MUST land in the default stream
         // at the next default offset, indistinguishable from a plain `produce`.
-        let mut capable = Client::connect_with(addr, &config_understanding_streams()).unwrap();
+        let mut capable = Client::connect(addr).unwrap();
         let off_empty = capable.publish_to("", &body(b"via-empty-id")).unwrap();
         assert_eq!(
             off_empty, 1,
@@ -9686,8 +9644,7 @@ toYtkjmdU2eQ2pK/3gM=
         // stream-addressed verbs with a typed server error — it can never reach the named-stream path
         // by accident. (The default-stream verbs stay fully available, exercised above.)
         let (addr, shutdown, handle) = start_server();
-        let mut old = Client::connect(addr).unwrap();
-        assert!(!old.streams_enabled());
+        let mut old = connect_old(addr);
 
         let declare = old.declare_stream("nope");
         assert!(
@@ -10704,7 +10661,11 @@ toYtkjmdU2eQ2pK/3gM=
         // WITHOUT the advertised capability the ephemeral subscribe fails LOCALLY with the typed
         // error — the client never puts the flag on the wire toward a server that did not confirm
         // it (an OLD server would tolerate the byte and silently bind a DURABLE group).
-        let mut plain = Client::connect(addr).unwrap();
+        let config = ClientConfig {
+            request_ephemeral_groups: false,
+            ..ClientConfig::default()
+        };
+        let mut plain = Client::connect_with(addr, &config).unwrap();
         assert!(!plain.ephemeral_groups_enabled());
         assert!(matches!(
             plain.subscribe_ephemeral("", "eph"),
@@ -10713,14 +10674,7 @@ toYtkjmdU2eQ2pK/3gM=
         drop(plain);
         // WITH it: the server confirms in Info, the subscribe binds, and consumption is the
         // ordinary lease/ack path.
-        let cfg = ClientConfig {
-            request_ephemeral_groups: true,
-            // The ephemeral flag rides the `SubTo` verb (tag 31), which is gated on the streams
-            // capability as a whole — so an ephemeral consumer advertises BOTH.
-            understands_streams: true,
-            ..ClientConfig::default()
-        };
-        let mut c = Client::connect_with(addr, &cfg).unwrap();
+        let mut c = Client::connect(addr).unwrap();
         assert!(c.ephemeral_groups_enabled());
         c.subscribe_ephemeral("", "eph").unwrap();
         let fetched = c
@@ -10753,17 +10707,6 @@ toYtkjmdU2eQ2pK/3gM=
 
     // ---- request/reply (RPC) over subjects (#764, V2-M4-I5) ----
 
-    /// The requester/responder capability set: stream addressing (subjects) + ephemeral groups (the
-    /// reply inbox). The no-auth test broker grants every scope, so `bind_subject` (needed by the
-    /// responder registration and the inbox binding) works.
-    fn rr_config() -> ClientConfig {
-        ClientConfig {
-            understands_streams: true,
-            request_ephemeral_groups: true,
-            ..ClientConfig::default()
-        }
-    }
-
     /// Acceptance #1 (positive): a request to a subject with one responder returns that responder's
     /// correlated reply within the timeout. End-to-end over the real broker: an echo responder on its
     /// own thread + the requester on the main thread.
@@ -10772,7 +10715,7 @@ toYtkjmdU2eQ2pK/3gM=
         let (addr, shutdown, handle) = start_server();
         let (registered_tx, registered_rx) = std::sync::mpsc::channel();
         let responder = std::thread::spawn(move || {
-            let mut r = Client::connect_with(addr, &rr_config()).unwrap();
+            let mut r = Client::connect(addr).unwrap();
             r.register_responder("rpc.echo", "workers").unwrap();
             registered_tx.send(()).unwrap();
             // Echo the request payload with a suffix, so the reply is verifiably the responder's.
@@ -10786,7 +10729,7 @@ toYtkjmdU2eQ2pK/3gM=
         // Only publish once the responder has BOUND the subject (else the request fast-fails).
         registered_rx.recv().unwrap();
 
-        let mut req = Client::connect_with(addr, &rr_config()).unwrap();
+        let mut req = Client::connect(addr).unwrap();
         let reply = req
             .request("rpc.echo", b"ping", Duration::from_secs(5))
             .unwrap();
@@ -10804,7 +10747,7 @@ toYtkjmdU2eQ2pK/3gM=
     #[test]
     fn request_to_an_unregistered_subject_fast_fails_no_responders() {
         let (addr, shutdown, handle) = start_server();
-        let mut req = Client::connect_with(addr, &rr_config()).unwrap();
+        let mut req = Client::connect(addr).unwrap();
 
         let started = std::time::Instant::now();
         let err = req
@@ -10831,10 +10774,10 @@ toYtkjmdU2eQ2pK/3gM=
         let (addr, shutdown, handle) = start_server();
         // A helper that REGISTERS (binds the subject + subscribes) but never serves; kept alive so the
         // subject stays bound for the requester's publish.
-        let mut silent = Client::connect_with(addr, &rr_config()).unwrap();
+        let mut silent = Client::connect(addr).unwrap();
         silent.register_responder("rpc.silent", "workers").unwrap();
 
-        let mut req = Client::connect_with(addr, &rr_config()).unwrap();
+        let mut req = Client::connect(addr).unwrap();
         let err = req
             .request("rpc.silent", b"x", Duration::from_millis(400))
             .unwrap_err();
@@ -10861,7 +10804,7 @@ toYtkjmdU2eQ2pK/3gM=
         for _ in 0..2 {
             let reg_tx = reg_tx.clone();
             responders.push(std::thread::spawn(move || {
-                let mut r = Client::connect_with(addr, &rr_config()).unwrap();
+                let mut r = Client::connect(addr).unwrap();
                 // SAME group name = competing consumers over the one request stream.
                 r.register_responder("rpc.lb", "workers").unwrap();
                 reg_tx.send(()).unwrap();
@@ -10877,7 +10820,7 @@ toYtkjmdU2eQ2pK/3gM=
         reg_rx.recv().unwrap();
         reg_rx.recv().unwrap();
 
-        let mut req = Client::connect_with(addr, &rr_config()).unwrap();
+        let mut req = Client::connect(addr).unwrap();
         for _ in 0..K {
             let reply = req.request("rpc.lb", b"q", Duration::from_secs(5)).unwrap();
             assert_eq!(reply.payload, b"q-ok", "exactly one correlated reply");
@@ -10906,7 +10849,7 @@ toYtkjmdU2eQ2pK/3gM=
         for i in 0..N {
             let reg_tx = reg_tx.clone();
             responders.push(std::thread::spawn(move || {
-                let mut r = Client::connect_with(addr, &rr_config()).unwrap();
+                let mut r = Client::connect(addr).unwrap();
                 // DISTINCT group per responder = independent copies of every request (fan-out).
                 r.register_responder("rpc.fanout", &format!("grp-{i}"))
                     .unwrap();
@@ -10923,7 +10866,7 @@ toYtkjmdU2eQ2pK/3gM=
             reg_rx.recv().unwrap();
         }
 
-        let mut req = Client::connect_with(addr, &rr_config()).unwrap();
+        let mut req = Client::connect(addr).unwrap();
         let replies = req
             .request_many("rpc.fanout", b"q", N, Duration::from_secs(3))
             .unwrap();
@@ -10958,7 +10901,7 @@ toYtkjmdU2eQ2pK/3gM=
         // GOOD responder: echoes with the correct (echoed) correlation id.
         let good_tx = reg_tx.clone();
         let good = std::thread::spawn(move || {
-            let mut r = Client::connect_with(addr, &rr_config()).unwrap();
+            let mut r = Client::connect(addr).unwrap();
             r.register_responder("rpc.mismatch", "good").unwrap();
             good_tx.send(()).unwrap();
             r.serve_requests(1, Duration::from_secs(3), |_req| b"GOOD".to_vec())
@@ -10969,7 +10912,7 @@ toYtkjmdU2eQ2pK/3gM=
         // reply subject but stamps a WRONG correlation id, which the requester must ignore.
         let bad_tx = reg_tx.clone();
         let bad = std::thread::spawn(move || {
-            let mut r = Client::connect_with(addr, &rr_config()).unwrap();
+            let mut r = Client::connect(addr).unwrap();
             r.register_responder("rpc.mismatch", "bad").unwrap();
             bad_tx.send(()).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -11009,7 +10952,7 @@ toYtkjmdU2eQ2pK/3gM=
         reg_rx.recv().unwrap();
         reg_rx.recv().unwrap();
 
-        let mut req = Client::connect_with(addr, &rr_config()).unwrap();
+        let mut req = Client::connect(addr).unwrap();
         let reply = req
             .request("rpc.mismatch", b"q", Duration::from_secs(3))
             .unwrap();
@@ -11035,7 +10978,7 @@ toYtkjmdU2eQ2pK/3gM=
         let (addr, shutdown, handle) = start_server();
         let (registered_tx, registered_rx) = std::sync::mpsc::channel();
         let responder = std::thread::spawn(move || {
-            let mut r = Client::connect_with(addr, &rr_config()).unwrap();
+            let mut r = Client::connect(addr).unwrap();
             r.register_responder("rpc.eph", "workers").unwrap();
             registered_tx.send(()).unwrap();
             r.serve_requests(K, Duration::from_secs(5), <[u8]>::to_vec)
@@ -11043,7 +10986,7 @@ toYtkjmdU2eQ2pK/3gM=
         });
         registered_rx.recv().unwrap();
 
-        let mut req = Client::connect_with(addr, &rr_config()).unwrap();
+        let mut req = Client::connect(addr).unwrap();
         for n in 0..K {
             let reply = req
                 .request(
@@ -11058,7 +11001,7 @@ toYtkjmdU2eQ2pK/3gM=
 
         // A brand-new ephemeral consumer of the inbox log sees ALL K replies from offset 0: the
         // per-request inbox groups were reaped, leaving no durable cursor that would hide records.
-        let mut reader = Client::connect_with(addr, &rr_config()).unwrap();
+        let mut reader = Client::connect(addr).unwrap();
         reader
             .subscribe_ephemeral(request_reply::INBOX_STREAM, "audit")
             .unwrap();

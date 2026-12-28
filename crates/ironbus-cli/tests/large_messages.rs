@@ -20,8 +20,6 @@ struct Consumer {
 impl Consumer {
     fn new(broker: &Broker, is_streaming: bool) -> Consumer {
         let mut client = broker.connect_with(ClientConfig {
-            understands_deliver_batch: true,
-            understands_streaming: is_streaming,
             default_consume_tier: is_streaming.then_some(ConsumeTier::Streaming),
             ..ClientConfig::default()
         });

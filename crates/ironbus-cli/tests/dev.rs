@@ -16,7 +16,7 @@
 //! `/proc`-style process state, so the whole file is gated off the Windows build.
 #![cfg(unix)]
 
-use ironbus_client::{Client, ClientConfig};
+use ironbus_client::Client;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -176,15 +176,7 @@ fn dev_quickstart_declares_seeds_roundtrips_and_cleans_up_on_sigterm() {
     );
 
     // --- Acceptance 1 + 2: the demo stream is pre-declared, and --seed 5 is consumable from it. ---
-    let config = ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    };
-    let mut client = Client::connect_with(&wire, &config).expect("connect a streams client to dev");
-    assert!(
-        client.streams_enabled(),
-        "dev broker should negotiate stream addressing"
-    );
+    let mut client = Client::connect(&wire).expect("connect to dev");
     let demo = client.stream_info("demo").expect("stream_info(demo)");
     assert!(
         demo.exists,

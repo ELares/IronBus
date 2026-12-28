@@ -7,17 +7,14 @@
 //! model: a single ordered reader that pulls the log in WINDOWS by offset and commits its cursor
 //! CUMULATIVELY (not per record), the shape a throughput drain or a replay wants.
 //!
-//! Tier-S is a NEGOTIATED capability. The connection advertises it (via [`ClientConfig::understands_streaming`]
-//! and a streaming [`ClientConfig::default_consume_tier`]); the `subscribe` then marks the group
-//! streaming server-side, and [`Client::streaming_consumer`] rides that wiring. [`StreamingConsumer::next_batch`]
+//! [`Client::streaming_consumer`] joins a group of a stream. [`StreamingConsumer::next_batch`]
 //! fetches the next window, advances the cursor, PREFETCHES the window after it (bounded read-ahead),
 //! and commits the cumulative offset every few windows. The caller processes each window and calls
-//! `next_batch` again — it does NOT ack records one by one.
+//! `next_batch` again, and does NOT ack records one by one.
 //!
 //! Delivery is at-least-once: everything in `[committed_offset(), next_offset())` redelivers on a
-//! crash, so processing must be idempotent. [`StreamingConsumer::finish`] flushes a final commit. A
-//! consumer starts at [`StreamConsumerConfig::start_offset`], which is 0 here, so a rerun of this example
-//! reads everything again. To resume, save the committed offset and start there.
+//! crash, so processing must be idempotent. [`StreamingConsumer::finish`] flushes a final commit. The
+//! next consumer of the group goes on there, so a rerun of this example only reads the new messages.
 //!
 //! Run a broker, then the example:
 //!
@@ -27,8 +24,8 @@
 //! cargo run -p ironbus-client --example streaming_consumer -- 127.0.0.1:7777
 //! ```
 
-use ironbus_client::{Client, ClientConfig};
-use ironbus_proto::message::{ConsumeTier, PubBody};
+use ironbus_client::Client;
+use ironbus_proto::message::PubBody;
 
 /// The broker address: the first CLI argument, else `IRONBUS_ADDR`, else the loopback default.
 fn broker_addr() -> String {
@@ -65,28 +62,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("seeded {seeded} records");
 
-    // Negotiate the streaming tier in the handshake: advertise that this client understands Tier-S
-    // AND request it as the connection default, so the `subscribe` below marks the group streaming
-    // server-side (which is what makes `stream_fetch` / `stream_commit` accepted). `streaming_enabled()`
-    // reports the negotiated AND of client-advertised and server-confirmed.
-    let config = ClientConfig {
-        understands_streaming: true,
-        default_consume_tier: Some(ConsumeTier::Streaming),
-        ..ClientConfig::default()
-    };
-    let mut consumer = Client::connect_with(&addr, &config)?;
-    assert!(
-        consumer.streaming_enabled(),
-        "the broker did not confirm the streaming tier"
+    // Open the batched-default streaming consumer. The empty name is the default stream. What the group has
+    // committed is durable broker-side state, keyed by its name. The window size, the commit cadence and the start
+    // come from `StreamConsumerConfig::default()`; `streaming_consumer_with` takes other ones.
+    let mut consumer = Client::connect(&addr)?;
+    let mut stream = consumer.streaming_consumer("", "example-stream-reader")?;
+    println!(
+        "connected to {addr}, starting at offset {}",
+        stream.next_offset()
     );
-    // The streaming group's committed cursor is durable broker-side state, keyed by this group name.
-    consumer.subscribe("example-stream-reader")?;
-    println!("connected to {addr} with Tier-S streaming negotiated");
-
-    // Open the batched-default streaming consumer. Its window size and commit cadence come from
-    // `StreamConsumerConfig::default()`; `streaming_consumer_with` takes an explicit config to tune
-    // the window / cadence / start offset / read-ahead.
-    let mut stream = consumer.streaming_consumer("example-stream-reader");
 
     let mut total = 0u64;
     // Pull windows until the stream drains to its durable head (an EMPTY window). Asking for the next one
@@ -95,9 +79,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let batch = stream.next_batch()?;
 
-        // A window can also carry a notice about messages that are damaged on the broker's disk, and
-        // therefore lost. A real reader should at least log it. (With `request_gap_marker` it arrives in
-        // `batch.gaps` instead.)
+        // A window can also carry a notice about messages that are gone: the broker has deleted them because of
+        // its limits, or they are damaged on its disk. A real reader should at least log it. (With
+        // `request_gap_marker` it arrives in `batch.gaps` instead.)
         for lost in &batch.truncations {
             println!(
                 "{} messages before offset {} are lost",
@@ -119,8 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Flush a final commit and report the durable cursor. To go on from here in the next run, save this
-    // offset and pass it as `StreamConsumerConfig::start_offset`.
+    // Flush a final commit and report the durable cursor. The next run goes on from here.
     let committed = stream.finish()?;
     println!("done: streamed {total} records; durable cursor now at offset {committed}");
     Ok(())

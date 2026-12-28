@@ -65,14 +65,14 @@ use ironbus_core::compress::{decompress_payload, NoDictionaries, DEFAULT_MAX_DEC
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
 use ironbus_proto::message::{
-    decode_dead_letter, decode_deliver, decode_deliver_batch, decode_gap_marker, decode_info,
-    decode_not_leader, decode_pub_ack, decode_stream_info_response, encode_ack, encode_connect,
-    encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub, encode_pub_to,
-    encode_stream_commit, encode_stream_declare, encode_stream_fetch, encode_stream_info,
-    encode_sub, encode_sub_to, encode_txn_prepare, encode_txn_resolve, AckBody, AckLevel, AckOp,
-    ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody, PubBody,
-    PubToBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody, StreamInfoBody, SubBody,
-    SubToBody, TxnPrepareBody, TxnResolveBody,
+    decode_dead_letter, decode_deliver, decode_deliver_batch, decode_flow_end, decode_gap_marker,
+    decode_info, decode_not_leader, decode_pub_ack, decode_stream_info_response, encode_ack,
+    encode_connect, encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub,
+    encode_pub_to, encode_stream_commit, encode_stream_declare, encode_stream_fetch,
+    encode_stream_info, encode_sub, encode_sub_to, encode_txn_prepare, encode_txn_resolve, AckBody,
+    AckLevel, AckOp, ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody,
+    PauseGroupBody, PubBody, PubToBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody,
+    StreamInfoBody, SubBody, SubToBody, TxnPrepareBody, TxnResolveBody,
 };
 // The connection-scoped auth encoder (#631, #884): appends the auth section the broker verifies to
 // an already-encoded `Connect` body. A verbatim port of the sync client's `connect_with` auth wiring;
@@ -113,8 +113,8 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 pub use ironbus_client::{
     pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError, DeadLetter,
     Fetch, Gap, Message, ProduceAck, ProgressOutcome, ServerError, ServerErrorCode, StreamBatch,
-    StreamConsumerConfig, StreamInfo, Truncation, TxnId, DEFAULT_STREAM_COMMIT_EVERY_BATCHES,
-    DEFAULT_STREAM_FETCH_RECORDS,
+    StreamConsumerConfig, StreamInfo, StreamStart, Truncation, TxnId,
+    DEFAULT_STREAM_COMMIT_EVERY_BATCHES, DEFAULT_STREAM_FETCH_RECORDS,
 };
 
 // Re-export the SHARED client TLS config (ADR-0004 / #957) under the `tls` feature, so an async caller
@@ -1055,6 +1055,7 @@ impl AsyncClient {
                     });
                 }
                 FrameType::FlowEnd => {
+                    let end = decode_flow_end(body).map_err(ClientError::Body)?;
                     // Drain the terminating FlowEnd before returning so the connection is left framed
                     // for the next request, exactly as the old `read_frame` (drain-then-return) did.
                     self.buf.drain(..consumed);
@@ -1066,6 +1067,7 @@ impl AsyncClient {
                             dead_letters,
                             truncations,
                             gaps,
+                            start_offset: end.start,
                         }),
                     };
                 }
@@ -1565,7 +1567,12 @@ impl AsyncClient {
     /// an unknown stream, or a malformed name), [`ClientError::Body`] on an over-large field, or a
     /// frame/connection error.
     pub async fn subscribe_to(&mut self, stream: &str, group: &str) -> Result<(), ClientError> {
-        self.subscribe_with(stream, group, None, false).await
+        self.subscribe_with(&SubToBody {
+            stream_id: stream.as_bytes(),
+            group: group.as_bytes(),
+            ..SubToBody::default()
+        })
+        .await
     }
 
     /// Reads one partition of `stream` from now on, as a member of `group` (#693). The first partition has the number 0, and
@@ -1584,29 +1591,18 @@ impl AsyncClient {
         partition: u32,
         group: &str,
     ) -> Result<(), ClientError> {
-        self.subscribe_with(stream, group, Some(partition), false)
-            .await
+        self.subscribe_with(&SubToBody {
+            stream_id: stream.as_bytes(),
+            group: group.as_bytes(),
+            partition: Some(partition),
+            ..SubToBody::default()
+        })
+        .await
     }
 
-    async fn subscribe_with(
-        &mut self,
-        stream: &str,
-        group: &str,
-        partition: Option<u32>,
-        ephemeral: bool,
-    ) -> Result<(), ClientError> {
+    async fn subscribe_with(&mut self, to: &SubToBody<'_>) -> Result<(), ClientError> {
         let mut body = Vec::new();
-        encode_sub_to(
-            &SubToBody {
-                stream_id: stream.as_bytes(),
-                group: group.as_bytes(),
-                partition,
-                ephemeral,
-                ..SubToBody::default()
-            },
-            &mut body,
-        )
-        .map_err(ClientError::Body)?;
+        encode_sub_to(to, &mut body).map_err(ClientError::Body)?;
         self.call_ok(FrameType::SubTo, &body).await
     }
 
@@ -1634,7 +1630,13 @@ impl AsyncClient {
                 "ephemeral consumer groups (#771)",
             ));
         }
-        self.subscribe_with(stream, group, None, true).await
+        self.subscribe_with(&SubToBody {
+            stream_id: stream.as_bytes(),
+            group: group.as_bytes(),
+            ephemeral: true,
+            ..SubToBody::default()
+        })
+        .await
     }
 
     // ---- durable Tier-S streaming consume (#544 / #550) ----
@@ -1650,30 +1652,20 @@ impl AsyncClient {
     /// the per-record and batch-pull fetches cap.
     async fn send_stream_fetch(
         &mut self,
-        start_offset: u64,
-        max_records: u32,
-        max_bytes: u64,
-        start_time_ms: Option<u64>,
-        end_time_ms: Option<u64>,
+        mut fetch: StreamFetchBody,
     ) -> Result<usize, ClientError> {
-        let max_records = match self.negotiated_credit {
-            Some(credit) => max_records.min(credit),
-            None => max_records,
-        };
+        let credit = self.negotiated_credit.unwrap_or(u32::MAX);
+        fetch.max_records = fetch.max_records.min(credit);
         let mut body = Vec::new();
-        encode_stream_fetch(
-            &StreamFetchBody {
-                start_offset,
-                max_records,
-                max_bytes,
-                start_time_ms,
-                end_time_ms,
-                ..StreamFetchBody::default()
-            },
-            &mut body,
-        );
+        encode_stream_fetch(&fetch, &mut body);
         self.send(FrameType::StreamFetch, &body).await?;
-        Ok(usize::try_from(max_records).unwrap_or(usize::MAX))
+        Ok(usize::try_from(fetch.max_records).unwrap_or(usize::MAX))
+    }
+
+    /// Sends this streaming fetch and reads the answer.
+    async fn stream_fetch_with(&mut self, fetch: StreamFetchBody) -> Result<Fetch, ClientError> {
+        let limit = self.send_stream_fetch(fetch).await?;
+        self.read_stream_fetch_response(limit).await
     }
 
     /// Reads the response to a previously-sent `StreamFetch` (the read half of
@@ -1700,12 +1692,16 @@ impl AsyncClient {
     /// messages carry `generation = 0` (there is no fence on this path) and MUST be settled by offset via
     /// [`AsyncClient::stream_commit`], never by [`AsyncClient::ack`].
     ///
-    /// The connection MUST have negotiated Tier-S ([`ClientConfig::understands_streaming`], confirmed by
-    /// [`AsyncClient::streaming_enabled`]) and be subscribed to a streaming group; otherwise the server
-    /// rejects the verb with a [`ClientError::Server`]. The ergonomic batched-default loop is
+    /// The connection MUST be subscribed to a streaming group: [`AsyncClient::streaming_consumer`] does that, and so does
+    /// [`AsyncClient::subscribe`] with a [`ClientConfig::default_consume_tier`] of [`ConsumeTier::Streaming`]. Otherwise the
+    /// server rejects the verb with a [`ClientError::Server`]. The ergonomic batched-default loop is
     /// [`AsyncClient::streaming_consumer`]; reach for this raw method only for precise, hand-driven control.
     ///
-    /// - `start_offset`: the inclusive offset to begin the contiguous read at.
+    /// If the messages at `start_offset` have been deleted or are damaged, the answer begins with a notice about them
+    /// ([`Fetch::gaps`] or [`Fetch::truncations`]).
+    ///
+    /// - `start_offset`: the inclusive offset to begin the contiguous read at. The server refuses one after the end of the
+    ///   stream.
     /// - `max_records`: the most records to return, capped at the negotiated per-consumer credit (#292)
     ///   when the server advertised one.
     /// - `max_bytes`: the byte budget (`0` = unbounded by bytes; the record count and the durable prefix
@@ -1720,10 +1716,13 @@ impl AsyncClient {
         max_records: u32,
         max_bytes: u64,
     ) -> Result<Fetch, ClientError> {
-        let limit = self
-            .send_stream_fetch(start_offset, max_records, max_bytes, None, None)
-            .await?;
-        self.read_stream_fetch_response(limit).await
+        self.stream_fetch_with(StreamFetchBody {
+            start_offset,
+            max_records,
+            max_bytes,
+            ..StreamFetchBody::default()
+        })
+        .await
     }
 
     /// STREAMING (Tier-S) SEEK-BY-TIME fetch (#772): the async wall-clock twin of
@@ -1745,10 +1744,14 @@ impl AsyncClient {
         max_records: u32,
         max_bytes: u64,
     ) -> Result<Fetch, ClientError> {
-        let limit = self
-            .send_stream_fetch(0, max_records, max_bytes, Some(start_time_ms), end_time_ms)
-            .await?;
-        self.read_stream_fetch_response(limit).await
+        self.stream_fetch_with(StreamFetchBody {
+            max_records,
+            max_bytes,
+            start_time_ms: Some(start_time_ms),
+            end_time_ms,
+            ..StreamFetchBody::default()
+        })
+        .await
     }
 
     /// STREAMING (Tier-S, #544 / #550) periodic CUMULATIVE COMMIT: advances the streaming group's
@@ -1785,33 +1788,75 @@ impl AsyncClient {
     /// record, and PREFETCHES the next window while the caller processes the current batch — the Kafka /
     /// NATS-pull ergonomic default.
     ///
-    /// The connection MUST have negotiated Tier-S and be subscribed to the streaming `group` (the handle
-    /// commits to that group name) before the first batch.
-    #[must_use]
-    pub fn streaming_consumer<'a>(&'a mut self, group: &str) -> AsyncStreamingConsumer<'a> {
-        self.streaming_consumer_with(group, &StreamConsumerConfig::default())
+    /// The consumer reads `stream` (an empty name is the default one, and any other has to exist) in the group `group`, and
+    /// goes on where that has got to with its commits. A new group begins with the first message. The connection is subscribed
+    /// to the group from then on, also when the consumer is gone.
+    ///
+    /// # Errors
+    /// As [`ironbus_client::Client::streaming_consumer`].
+    pub async fn streaming_consumer<'a>(
+        &'a mut self,
+        stream: &str,
+        group: &str,
+    ) -> Result<AsyncStreamingConsumer<'a>, ClientError> {
+        self.streaming_consumer_with(stream, group, &StreamConsumerConfig::default())
+            .await
     }
 
     /// Opens the batched-default streaming consumer (Tier-S, #550) with an explicit
-    /// [`StreamConsumerConfig`]: the window size, the periodic-commit cadence, the starting offset, and
+    /// [`StreamConsumerConfig`]: the window size, the periodic-commit cadence, the start, and
     /// whether read-ahead is on. The async port of [`ironbus_client::Client::streaming_consumer_with`].
     /// See [`AsyncClient::streaming_consumer`] for the default-config entry point and the full contract.
-    #[must_use]
-    pub fn streaming_consumer_with<'a>(
+    ///
+    /// # Errors
+    /// As [`ironbus_client::Client::streaming_consumer_with`].
+    pub async fn streaming_consumer_with<'a>(
         &'a mut self,
+        stream: &str,
         group: &str,
         config: &StreamConsumerConfig,
-    ) -> AsyncStreamingConsumer<'a> {
-        AsyncStreamingConsumer {
+    ) -> Result<AsyncStreamingConsumer<'a>, ClientError> {
+        self.subscribe_with(&SubToBody {
+            stream_id: stream.as_bytes(),
+            group: group.as_bytes(),
+            streaming: true,
+            ..SubToBody::default()
+        })
+        .await?;
+        let start = self.find_start(config.start).await?;
+        Ok(AsyncStreamingConsumer {
             client: self,
             group: group.to_string(),
             config: config.clone(),
-            next_offset: config.start_offset,
-            committed: config.start_offset,
+            next_offset: start,
+            committed: start,
             batches_since_commit: 0,
             prefetch: None,
             stashed: None,
-        }
+        })
+    }
+
+    /// The offset that `start` means for the group that this connection streams.
+    async fn find_start(&mut self, start: StreamStart) -> Result<u64, ClientError> {
+        // A fetch without messages is enough to hear where it would start.
+        let nothing = StreamFetchBody::default();
+        let fetch = match start {
+            StreamStart::Offset(offset) => return Ok(offset),
+            StreamStart::GroupPosition => StreamFetchBody {
+                from_position: true,
+                ..nothing
+            },
+            StreamStart::Time(time_ms) => StreamFetchBody {
+                // 0 stands for no time there.
+                start_time_ms: Some(time_ms.max(1)),
+                ..nothing
+            },
+        };
+        let answer = self.stream_fetch_with(fetch).await?;
+        let start = answer.start_offset;
+        start.ok_or(ClientError::CapabilityNotNegotiated(
+            "a streaming consumer that leaves its start to the broker (#550)",
+        ))
     }
 
     /// PREPAREs a transactional half-message on `stream` (a NAMED stream id; empty selects the default),
@@ -2199,7 +2244,7 @@ impl AsyncFireForgetProducer<'_> {
 ///   read before the error is returned by the next call. A refused commit is tried again a few windows later
 ///   with the position reached by then.
 /// - An interrupted or cancelled call closes it. Whatever was not committed is delivered again to a new consumer
-///   that starts at [`AsyncStreamingConsumer::committed_offset`].
+///   of the group.
 ///
 /// Dropping the handle without [`AsyncStreamingConsumer::finish`] is safe too: the next request on the
 /// [`AsyncClient`] discards a read-ahead that is still in flight.
@@ -2213,7 +2258,7 @@ pub struct AsyncStreamingConsumer<'a> {
     /// The next offset to fetch from: one past everything handed to the caller (the consumer's own
     /// cursor).
     next_offset: u64,
-    /// The highest offset the handle has COMMITTED up to (exclusive). Starts at `start_offset`.
+    /// The highest offset the handle has COMMITTED up to (exclusive). Starts where the consumer starts.
     committed: u64,
     /// How many windows have been handed out since the last commit; once it has reached
     /// `commit_every_batches`, the next call commits up to `next_offset` and resets this to `0`.
@@ -2314,7 +2359,7 @@ impl AsyncStreamingConsumer<'_> {
         // drained stream durably checkpoints. This runs before the read-ahead is sent: a `StreamCommit`
         // is a request/REPLY round-trip on this single FIFO connection, so it needs a CLEAN wire.
         if drained || commit_due {
-            // A refusal can be final, when retention has passed this offset. So it is reported once, and
+            // A refusal can be final, if the stream has lost its last messages. So it is reported once, and
             // the commit is not due again until the next few windows: the next call returns the held one.
             self.batches_since_commit = 0;
             self.commit_now().await?;
@@ -2326,13 +2371,12 @@ impl AsyncStreamingConsumer<'_> {
         if self.config.read_ahead && !drained {
             let limit = self
                 .client
-                .send_stream_fetch(
-                    next_offset,
-                    self.window_records(),
-                    self.config.max_bytes,
-                    None,
-                    None,
-                )
+                .send_stream_fetch(StreamFetchBody {
+                    start_offset: next_offset,
+                    max_records: self.config.max_records.max(1),
+                    max_bytes: self.config.max_bytes,
+                    ..StreamFetchBody::default()
+                })
                 .await?;
             self.client.owed = Owed::ReadAhead(limit);
             self.prefetch = Some(limit);
@@ -3099,12 +3143,7 @@ mod tests {
         let mut script = info_with_ephemeral(true);
         script.extend_from_slice(&frame(FrameType::Ok, b""));
         let (addr, handle) = raw_server(script);
-        let cfg = ClientConfig {
-            request_ephemeral_groups: true,
-            understands_streams: true,
-            ..ClientConfig::default()
-        };
-        let mut c = AsyncClient::connect_with(addr, &cfg).await.unwrap();
+        let mut c = AsyncClient::connect(addr).await.unwrap();
         assert!(c.ephemeral_groups_enabled());
         c.subscribe_ephemeral("orders", "eph").await.unwrap();
         drop(c);
@@ -3114,7 +3153,7 @@ mod tests {
         // LOCALLY with the typed error and puts NOTHING on the wire — an old server would tolerate
         // the flag byte and silently bind a DURABLE group, the exact failure this gate forecloses.
         let (addr, handle) = raw_server(info_with_ephemeral(false));
-        let mut c = AsyncClient::connect_with(addr, &cfg).await.unwrap();
+        let mut c = AsyncClient::connect(addr).await.unwrap();
         assert!(!c.ephemeral_groups_enabled());
         assert!(matches!(
             c.subscribe_ephemeral("orders", "eph").await,

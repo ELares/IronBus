@@ -18,9 +18,7 @@
 //! to NO stream is a typed `NoStreamForSubject` rejection — never a silent drop — and a subject
 //! covered by TWO OR MORE streams is a typed `AmbiguousSubject` rejection.
 //!
-//! Subjects ride the stream-addressing capability, so connect with
-//! [`ClientConfig::understands_streams`] set. On an auth-enabled broker, `bind_subject` mutates
-//! routing state and therefore needs the `admin` scope.
+//! On an auth-enabled broker, `bind_subject` mutates routing state and therefore needs the `admin` scope.
 //!
 //! Run a broker, then the example:
 //!
@@ -30,7 +28,7 @@
 //! cargo run -p ironbus-client --example subjects_wildcard -- 127.0.0.1:7777
 //! ```
 
-use ironbus_client::{Client, ClientConfig, ClientError, ServerErrorCode};
+use ironbus_client::{Client, ClientError, ServerErrorCode};
 use ironbus_proto::message::PubBody;
 
 /// The broker address: the first CLI argument, else `IRONBUS_ADDR`, else the loopback default.
@@ -62,16 +60,8 @@ fn body(payload: &[u8]) -> PubBody<'_> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = broker_addr();
-    let config = ClientConfig {
-        understands_streams: true, // subjects ride the stream-addressing capability
-        ..ClientConfig::default()
-    };
-    let mut client = Client::connect_with(&addr, &config)?;
-    assert!(
-        client.streams_enabled(),
-        "the broker did not confirm stream addressing"
-    );
-    println!("connected to {addr} with stream addressing negotiated");
+    let mut client = Client::connect(&addr)?;
+    println!("connected to {addr}");
 
     // ---- Bind patterns to streams -------------------------------------------------------------
     // `orders.*` covers any TWO-token subject under orders (orders.us, orders.eu — but not
@@ -107,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // time. Fetch/ack then follow the same lease discipline as everywhere else (see the
     // consume_ack_group example). A wildcard in the SUBSCRIBED subject is rejected fail-closed
     // this phase; wildcards belong to bind patterns.
-    let mut consumer = Client::connect_with(&addr, &config)?;
+    let mut consumer = Client::connect(&addr)?;
     consumer.subscribe_subject("orders.us", "order-workers")?;
     let mut drained = 0u32;
     let mut idle_polls = 0u32;

@@ -7,10 +7,8 @@
 //! a BLOCKING std thread; the async client connects to it over loopback via `tokio::net::TcpStream`.
 //! This proves the async client speaks the same wire as the broker, end to end.
 
-use ironbus_client_async::proto::{ConsumeTier, PubBody};
-use ironbus_client_async::{
-    AsyncClient, ClientConfig, ClientError, ProgressOutcome, StreamConsumerConfig,
-};
+use ironbus_client_async::proto::PubBody;
+use ironbus_client_async::{AsyncClient, ClientError, ProgressOutcome, StreamConsumerConfig};
 use ironbus_core::clock::Clock;
 use ironbus_core::delivery::DeliveryConfig;
 use ironbus_core::lease::LeaseConfig;
@@ -270,27 +268,6 @@ async fn async_coalescing_faf_producer_flushes_and_leaves_no_desync() {
     handle.join().unwrap();
 }
 
-/// A `ClientConfig` that advertises the stream-addressing capability (#588), so the server confirms
-/// `streams_enabled()` and the stream-addressed verbs are accepted.
-fn config_understanding_streams() -> ClientConfig {
-    ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    }
-}
-
-/// A `ClientConfig` that negotiates Tier-S (#543 / #550): advertises streaming + `DeliverBatch` and
-/// requests the streaming connection default, so a SUB auto-marks its group streaming server-side — the
-/// wiring the durable [`AsyncStreamingConsumer`] rides on.
-fn config_streaming() -> ClientConfig {
-    ClientConfig {
-        understands_streaming: true,
-        default_consume_tier: Some(ConsumeTier::Streaming),
-        understands_deliver_batch: true,
-        ..ClientConfig::default()
-    }
-}
-
 /// The LOAD-BEARING producer path for the gateway migration: `produce_window` writes a window of N
 /// publishes with one coalesced write and drains N `PubAck`s FIFO, returning the offsets in input order.
 /// This proves the pipelined durable producer is wire-compatible end to end against the real broker:
@@ -476,13 +453,8 @@ async fn async_term_drops_and_progress_extends_against_a_real_server() {
 async fn async_stream_addressed_declare_publish_consume_round_trip() {
     let (addr, shutdown, handle) = start_server();
 
-    let mut c = AsyncClient::connect_with(addr, &config_understanding_streams())
-        .await
-        .unwrap();
-    assert!(
-        c.streams_enabled(),
-        "the server confirms stream addressing for a client that advertised it"
-    );
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    assert!(c.streams_enabled(), "the server confirms stream addressing");
 
     // A query before declare: the named stream does not exist yet.
     let info = c.stream_info("s").await.unwrap();
@@ -546,12 +518,25 @@ async fn async_stream_addressed_declare_publish_consume_round_trip() {
     handle.join().unwrap();
 }
 
+/// Nobody has to switch on what both sides can do.
+#[tokio::test]
+async fn a_client_needs_no_settings() {
+    let (addr, shutdown, handle) = start_server();
+    let client = AsyncClient::connect(addr).await.unwrap();
+    assert!(client.streams_enabled());
+    assert!(client.streaming_enabled());
+    assert!(client.deliver_batch_enabled());
+    assert!(client.ephemeral_groups_enabled());
+    drop(client);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
 /// A stream with partitions (#693): each message is in one of them, and each partition has a position of its own.
 #[tokio::test]
 async fn a_stream_with_partitions_is_read_one_partition_at_a_time() {
     let (addr, shutdown, handle) = start_server();
-    let config = config_understanding_streams();
-    let mut client = AsyncClient::connect_with(addr, &config).await.unwrap();
+    let mut client = AsyncClient::connect(addr).await.unwrap();
     client
         .declare_partitioned_stream("orders", 3)
         .await
@@ -623,29 +608,22 @@ async fn async_streaming_consumer_durably_consumes_and_commits_against_a_real_se
         }
     }
 
-    // A Tier-S consumer subscribed to a streaming group consumes in windows of 4 with a commit cadence
+    // A Tier-S consumer consumes in windows of 4 with a commit cadence
     // of 2 (commit once windows 1 and 2 are processed, and on drain: periodic, NOT per record). Read-ahead
     // off keeps the assertions on committed/next offsets deterministic.
-    let mut c = AsyncClient::connect_with(addr, &config_streaming())
-        .await
-        .unwrap();
-    assert!(
-        c.streaming_enabled(),
-        "the server confirmed the streaming tier"
-    );
-    c.subscribe("s").await.unwrap();
+    let mut c = AsyncClient::connect(addr).await.unwrap();
 
     let cfg = StreamConsumerConfig {
         max_records: 4,
-        max_bytes: 0,
         commit_every_batches: 2,
-        start_offset: 0,
         read_ahead: false,
+        ..StreamConsumerConfig::default()
     };
 
     let mut seen = Vec::new();
     {
-        let mut consumer = c.streaming_consumer_with("s", &cfg);
+        let consumer = c.streaming_consumer_with("", "s", &cfg).await;
+        let mut consumer = consumer.unwrap();
 
         let b0 = consumer.next_batch().await.unwrap();
         assert_eq!(
@@ -706,13 +684,11 @@ async fn async_streaming_consumer_durably_consumes_and_commits_against_a_real_se
 
     // A fresh streaming consumer resuming from the committed offset sees nothing: the periodic
     // cumulative commit durably advanced the group cursor past every record (no per-record ack needed).
-    let mut c2 = AsyncClient::connect_with(addr, &config_streaming())
-        .await
-        .unwrap();
-    c2.subscribe("s").await.unwrap();
-    let resumed = c2.stream_fetch(10, 16, 0).await.unwrap();
+    let mut c2 = AsyncClient::connect(addr).await.unwrap();
+    let mut resumed = c2.streaming_consumer("", "s").await.unwrap();
+    assert_eq!(resumed.next_offset(), 10);
     assert!(
-        resumed.messages.is_empty(),
+        resumed.next_batch().await.unwrap().is_empty(),
         "everything below offset 10 was durably committed"
     );
 
@@ -729,7 +705,7 @@ async fn async_streaming_consumer_durably_consumes_and_commits_against_a_real_se
 #[cfg(feature = "tls")]
 mod tls {
     use super::*;
-    use ironbus_client_async::TlsClientConfig;
+    use ironbus_client_async::{ClientConfig, TlsClientConfig};
 
     // A long-lived self-signed server cert + key for "localhost", and a DIFFERENT (wrong) trust anchor.
     // The SAME embedded fixtures the sync client's TLS test uses (rcgen pulls banned ring, so no runtime

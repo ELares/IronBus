@@ -14,19 +14,12 @@ const FILES: &str = "-n 100";
 /// Each priority lane is a log with a file of its own.
 const TOO_MANY: u32 = 200;
 
-fn connect(broker: &Broker) -> Client {
-    broker.connect_with(ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    })
-}
-
 /// The next start must not try to open all the lanes again.
 #[test]
 fn a_stream_that_needs_too_many_files_is_not_created() {
     let data = tempfile::tempdir().unwrap();
     let broker = Broker::start_with_files(FILES, data.path(), &[]);
-    let mut client = connect(&broker);
+    let mut client = broker.connect();
     let error = client.declare_priority_stream("jobs", TOO_MANY);
     let error = error.unwrap_err();
     assert!(matches!(error, ClientError::Server(_)), "{error}");
@@ -38,7 +31,7 @@ fn a_stream_that_needs_too_many_files_is_not_created() {
     broker.stop();
 
     let broker = Broker::start_with_files(FILES, data.path(), &[]);
-    let mut client = connect(&broker);
+    let mut client = broker.connect();
     client.declare_priority_stream("jobs", 3).unwrap();
     client.subscribe_to("jobs", "workers").unwrap();
     let fetched = client.fetch(10).unwrap();
@@ -50,7 +43,7 @@ fn a_stream_that_needs_too_many_files_is_not_created() {
 fn a_start_with_too_few_files_says_so_only_a_few_times() {
     let data = tempfile::tempdir().unwrap();
     let broker = Broker::start(data.path(), &[]);
-    let mut client = connect(&broker);
+    let mut client = broker.connect();
     client.declare_priority_stream("jobs", TOO_MANY).unwrap();
     broker.stop();
 
@@ -68,7 +61,7 @@ fn a_start_with_too_few_files_says_so_only_a_few_times() {
 fn the_broker_raises_its_limit() {
     let data = tempfile::tempdir().unwrap();
     let broker = Broker::start_with_files("-S -n 100", data.path(), &[]);
-    let mut client = connect(&broker);
+    let mut client = broker.connect();
     client.declare_priority_stream("jobs", TOO_MANY).unwrap();
     let log = broker.stop();
     assert!(!log.iter().any(|line| line.contains("open files")));
@@ -82,7 +75,7 @@ fn there_can_be_more_streams_than_files() {
     let mut log = Vec::new();
     for round in 0..2 {
         let broker = Broker::start_with_files(FILES, data.path(), &[]);
-        let mut client = connect(&broker);
+        let mut client = broker.connect();
         for stream in &streams {
             let payload = format!("{round} {stream}");
             client
@@ -96,7 +89,7 @@ fn there_can_be_more_streams_than_files() {
     assert!(!log.iter().any(|line| line.contains("cannot")), "{log:?}");
 
     let broker = Broker::start_with_files(FILES, data.path(), &[]);
-    let mut client = connect(&broker);
+    let mut client = broker.connect();
     for stream in &streams {
         client.subscribe_to(stream, "workers").unwrap();
         let messages = client.fetch(10).unwrap().messages;
@@ -113,7 +106,7 @@ fn a_consumer_leaves_files_for_others() {
     let data = tempfile::tempdir().unwrap();
     let small_segments = ["--max-segment-bytes", "4096"];
     let broker = Broker::start_with_files(FILES, data.path(), &small_segments);
-    let mut client = connect(&broker);
+    let mut client = broker.connect();
     let payloads: Vec<_> = (0..150).map(random).collect();
     let messages: Vec<_> = payloads.iter().map(|p| message(p)).collect();
     client.produce_window(&messages).unwrap();
@@ -131,7 +124,7 @@ fn a_consumer_leaves_files_for_others() {
     // It needs a new segment and a new log.
     client.produce(&messages[0]).unwrap();
     client.publish_to("other", &messages[0]).unwrap();
-    let _another_client = connect(&broker);
+    let _another_client = broker.connect();
     broker.stop();
 }
 
@@ -141,7 +134,7 @@ fn a_shared_log_needs_no_files_for_streams() {
     let data = tempfile::tempdir().unwrap();
     let mode = ["--storage-mode", "shared-wal"];
     let broker = Broker::start_with_files(FILES, data.path(), &mode);
-    let mut client = connect(&broker);
+    let mut client = broker.connect();
     for stream in 0..90 {
         let stream = format!("stream-{stream}");
         client.publish_to(&stream, &message(b"payload")).unwrap();

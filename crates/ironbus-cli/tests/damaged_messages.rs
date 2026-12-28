@@ -50,8 +50,6 @@ impl Way {
 
     fn connect(self, broker: &Broker, restarts: u32) -> Client {
         let mut client = broker.connect_with(ClientConfig {
-            understands_streams: true,
-            understands_streaming: self.streaming,
             default_consume_tier: self.streaming.then_some(ConsumeTier::Streaming),
             request_gap_marker: self.gap_marker,
             understands_deliver_batch: self.batches,
@@ -131,19 +129,15 @@ fn read_batches(
     max_records: u32,
     read_ahead: bool,
 ) -> (Vec<Vec<u8>>, Vec<(u64, u64)>) {
-    let mut client = broker.connect_with(ClientConfig {
-        understands_streaming: true,
-        default_consume_tier: Some(ConsumeTier::Streaming),
-        ..ClientConfig::default()
-    });
+    let mut client = broker.connect();
     let group = format!("batches{max_records}{read_ahead}");
-    client.subscribe(&group).unwrap();
     let config = StreamConsumerConfig {
         max_records,
         read_ahead,
         ..StreamConsumerConfig::default()
     };
-    let mut consumer = client.streaming_consumer_with(&group, &config);
+    let consumer = client.streaming_consumer_with("", &group, &config);
+    let mut consumer = consumer.unwrap();
     let (mut payloads, mut lost) = (Vec::new(), Vec::new());
     loop {
         let batch = consumer.next_batch().unwrap();
@@ -204,10 +198,7 @@ fn check_every_way(broker: &Broker, intact: &[Vec<u8>], restarts: u32) {
 fn a_client_gets_every_intact_message_and_is_told_which_one_is_lost() {
     let dir = tempfile::tempdir().unwrap();
     let broker = Broker::start(dir.path(), &["--max-segment-bytes", "4096"]);
-    let mut producer = broker.connect_with(ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    });
+    let mut producer = broker.connect();
     producer.declare_stream("orders").unwrap();
     for number in 0..MESSAGES {
         let payload = payload(number);

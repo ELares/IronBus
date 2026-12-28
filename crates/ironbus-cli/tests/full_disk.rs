@@ -5,7 +5,7 @@
 mod broker;
 
 use broker::{message, random, Broker};
-use ironbus_client::{Client, ClientConfig, ClientError, ServerErrorCode};
+use ironbus_client::{Client, ClientError, ServerErrorCode};
 use ironbus_storage::io::DiskSpace;
 use std::fs::File;
 use std::io::Write;
@@ -15,10 +15,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// `stream` is "" for the default stream, which has a group commit.
 fn connect(broker: &Broker, stream: &str, group: &str) -> Client {
-    let mut client = broker.connect_with(ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    });
+    let mut client = broker.connect();
     if !stream.is_empty() {
         client.declare_stream(stream).unwrap();
     }
