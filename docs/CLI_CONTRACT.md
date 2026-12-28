@@ -352,10 +352,11 @@ verbs take the same exclusive data-dir lock as `admin consumer-reset` (exit 5 if
 {"schema":"ironbus.cli.group-ls.v2","groups":[{"stream":"<name>","partition":null,"group":"<name>","committed":7,"lag":3,"in_range":true}],"unreadable":[],"unreadable_logs":[],"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.group-info.v2","groups":[{"stream":"<name>","partition":null,"group":"<name>","committed":7,"lag":3,"in_range":true}],"unreadable":[],"unreadable_logs":[],"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.group-rm.v1","stream":"<name>","partition":null,"group":"<name>","removed":true,"ok":true,"exit_code":0}
-{"schema":"ironbus.cli.stream-ls.v2","logs":[{"stream":"","partition":null,"kind":"stream","earliest_retained":0,"durable_head":4,"records":4,"has_loss":false}],"ok":true,"exit_code":0}
-{"schema":"ironbus.cli.stream-info.v2","logs":[{"stream":"<name>","partition":0,"kind":"partition","earliest_retained":0,"durable_head":0,"records":0,"has_loss":false}],"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.stream-ls.v2","logs":[{"stream":"","partition":null,"kind":"stream","earliest_retained":0,"durable_head":4,"records":4,"has_loss":false}],"bindings":[{"subject":"order.>","stream":"<name>"}],"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.stream-info.v2","logs":[{"stream":"<name>","partition":0,"kind":"partition","earliest_retained":0,"durable_head":0,"records":0,"has_loss":false}],"bindings":[],"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.stream-create.v1","stream":"<name>","created":true,"ok":true,"exit_code":0}
-{"schema":"ironbus.cli.stream-bind.v1","subject":"order.>","stream":"<name>","target_declared":true,"route_persisted":false,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.stream-bind.v1","subject":"order.>","stream":"<name>","target_declared":true,"newly_bound":true,"route_persisted":true,"ok":true,"exit_code":0}
+{"schema":"ironbus.cli.stream-unbind.v1","subject":"order.>","stream":"<name>","ok":true,"exit_code":0}
 {"schema":"ironbus.cli.stream-rm.v1","stream":"<name>","partition":null,"records_dropped":5,"segments_removed":1,"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.dlq-ls.v2","records":4,"damaged_records":0,"logs":[{"stream":"<name>","partition":null,"exchange":"dlq","records":4,"not_redriven":1,"by_group":[{"group":"<name>","records":4}],"damaged_records":0}],"ok":true,"exit_code":0}
 {"schema":"ironbus.cli.dlq-purge.v1","stream":"<name>","partition":null,"exchange":"dlq","records_dropped":4,"not_redriven":1,"segments_removed":1,"ok":true,"exit_code":0}
@@ -376,6 +377,8 @@ that nobody knows how far behind the groups there are, as
 In `stream-ls` and `stream-info`, `logs` has an entry for each stream, or for each partition or level of a
 stream that has some. `kind` is `stream`, `partition` or `level`. If the messages cannot be read, the entry has
 only `stream`, `partition`, `kind`, and `unreadable`, a text that says why, and the exit code is 4.
+`bindings` says which subjects are bound to which streams. It is `null` if that cannot be read. If the file is
+damaged, the exit code is 3, unless messages cannot be read either.
 (`ironbus.cli.stream-ls.v1` had `streams` and `count` instead and left streams with partitions or levels out,
 `ironbus.cli.group-ls.v1` was about the default stream only, and the `info` objects had the members of the one
 entry themselves.)
@@ -390,9 +393,8 @@ default stream only, and had its `by_group` instead of `logs`.)
 record stream; `dlq redrive` reuses `ironbus.cli.admin-dlq-redrive.v1`. The `group-purge` and
 `stream-purge` objects have the same fields as those of `-rm`. If `stream rm` removes a stream whose
 log cannot be read, its object also has `unreadable`, a text that says why, and `records_dropped` is `0`.
-`stream bind`'s `route_persisted` is always `false`: this verb only makes sure that the target stream
-exists (`target_declared` says whether it was created). A client binds the subject over the wire while
-the broker runs (`BindSubject`, admin scope), and the broker saves that.
+In `stream-bind`, `target_declared` says whether the stream was created, and `newly_bound` whether the subject was
+not bound to it before. `route_persisted` is always `true` (earlier versions only created the stream, and said `false`).
 
 #### The error/result object (every command; emitted on a non-zero exit)
 
@@ -515,15 +517,15 @@ verbosity and never changes a command's output contract or exit code.
 
 [`CLI.md`](CLI.md) freezes the SHIPPED exit-code scheme from the `EXIT_*` constants in
 `main.rs`: `0` clean, `1` usage, `2` not-found, `3` handled corruption, `4` corrupt-blocked,
-`5` unreachable, `70+` internal. This section is about `3`. The binary returns it for the first
-of the two conditions below; `consumer lag` does not exist yet.
+`5` unreachable, `70+` internal. This section is about `3`. The binary returns it for all of
+the conditions below except the second one, because `consumer lag` does not exist yet.
 
 ### 3.1 What exit `3` means
 
 Exit `3` is **handled corruption / a structured-but-degraded result**: the command RAN TO
 COMPLETION and produced a structured result, but that result reports a degraded condition
 the operator should alert on. It is the code that lets an alert fire WITHOUT the command
-itself having failed. Three conditions return `3`:
+itself having failed. Four conditions return `3`:
 
 1. A read-only inspection (`scrub`, `verify`, `peek`, `dump`, `dlq ls`), or `repair`, completed and
    reported one or more SKIPPED records: it read past a corrupt span, marked it
@@ -533,6 +535,8 @@ itself having failed. Three conditions return `3`:
    number, but the number breaches the operator's threshold.
 3. The saved position of a work-group is damaged (`verify`, `group ls`, `group info`) or lies past the
    end of its log (`verify`).
+4. The file that says which subjects are bound to which streams is damaged (`stream ls`, `stream info`, `stream bind`,
+   `stream unbind`).
 
 In all these cases the command SUCCEEDED at its job (it scrubbed, it dumped, it measured); the
 non-zero code communicates the DEGRADED FINDING, not a command failure. Under `--json` the

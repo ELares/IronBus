@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The commands for the streams in the data directory of a stopped broker (#586): `stream ls`, `info`, `create`, `bind`,
-//! `purge` and `rm`.
+//! `unbind`, `purge` and `rm`.
 
 use crate::selection::Flags;
 use crate::CliError;
@@ -17,11 +17,13 @@ use ironbus_storage::naming::is_valid_stream_name;
 #[cfg(unix)]
 use ironbus_storage::{
     admin::{create_stream, purge_log, remove_stream},
-    fs::Filesystem as _,
-    layout::SHARED_WAL_SUBDIR,
+    bindings::{BindError, Binding, Bindings, BINDINGS_FILE},
+    fs::{Filesystem as _, StdFs},
+    layout::{check_layout_marker, SHARED_WAL_SUBDIR},
     log::LogConfig,
     segment::StorageError,
     stream_logs::{LogRange, StreamLog},
+    streamset::StreamId,
 };
 use std::io::Write;
 #[cfg(unix)]
@@ -40,6 +42,9 @@ const STREAM_CREATE_SCHEMA_VERSION: u32 = 1;
 /// The same for `stream bind` (`ironbus.cli.stream-bind.vN`).
 #[cfg(unix)]
 const STREAM_BIND_SCHEMA_VERSION: u32 = 1;
+/// The same for `stream unbind` (`ironbus.cli.stream-unbind.vN`).
+#[cfg(unix)]
+const STREAM_UNBIND_SCHEMA_VERSION: u32 = 1;
 /// The same for `stream purge` and `stream rm` (`ironbus.cli.stream-purge.vN` and `ironbus.cli.stream-rm.vN`).
 #[cfg(unix)]
 const STREAM_PURGE_SCHEMA_VERSION: u32 = 1;
@@ -50,7 +55,9 @@ const STREAM_PURGE_SCHEMA_VERSION: u32 = 1;
 /// [`CliError::Usage`] for a wrong subcommand, flag or name. The others are those of the subcommand.
 pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let (sub, rest) = args.split_first().ok_or_else(|| {
-        CliError::Usage("stream needs a subcommand (ls|info|create|bind|purge|rm)".to_string())
+        CliError::Usage(
+            "stream needs a subcommand (ls|info|create|bind|unbind|purge|rm)".to_string(),
+        )
     })?;
     let verb = format!("stream {sub}");
     let parse = |names, more: &[&str]| Flags::parse(&verb, rest, names, more);
@@ -74,7 +81,7 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
             }
             create(&flags, stream, out)
         }
-        "bind" => {
+        "bind" | "unbind" => {
             let flags = parse(2, &[])?;
             let (subject, stream) = (&flags.names[0], &flags.names[1]);
             // The broker refuses such a pattern, too.
@@ -83,11 +90,14 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
             })?;
             if !stream.is_empty() && !is_valid_stream_name(stream) {
                 return Err(CliError::Usage(format!(
-                    "stream bind needs a valid target stream name (1 to 128 graphic-ASCII bytes) or \"\" \
+                    "{verb} needs a valid target stream name (1 to 128 graphic-ASCII bytes) or \"\" \
                      for the default stream, got {stream:?}"
                 )));
             }
-            bind(&flags, subject, stream, out)
+            match sub.as_str() {
+                "bind" => bind(&flags, subject, stream, out),
+                _ => unbind(&flags, subject, stream, out),
+            }
         }
         "purge" | "rm" => {
             let more: &[&str] = match sub.as_str() {
@@ -111,13 +121,14 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
             delete(&verb, &flags, out)
         }
         other => Err(CliError::Usage(format!(
-            "unknown stream subcommand `{other}` (expected ls|info|create|bind|purge|rm)"
+            "unknown stream subcommand `{other}` (expected ls|info|create|bind|unbind|purge|rm)"
         ))),
     }
 }
 
-/// Runs `stream ls`, or `stream info` for one stream: tells which messages each log has. Changes nothing, and takes no
-/// lock. If a log cannot be read, the others are still listed, and the exit code tells about it.
+/// Runs `stream ls`, or `stream info` for one stream: tells which messages each log has, and which subjects are bound to
+/// the streams. Changes nothing, and takes no lock. If a log cannot be read, the others are still listed, and the exit code
+/// tells about it.
 #[cfg(unix)]
 fn list(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
     let (data_dir, selection) = (&*flags.data_dir, &flags.selection);
@@ -139,6 +150,21 @@ fn list(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliError>
         (log, range)
     });
     let logs: Vec<_> = logs.collect();
+    let bindings = open_data_dir(data_dir).and_then(|data| {
+        let (bindings, are_lost) = open_bindings(&data, data_dir)?;
+        if are_lost {
+            return Err(lost_bindings());
+        }
+        let mut bindings = bindings.entries().to_vec();
+        let stream = selection.stream.as_deref();
+        bindings.retain(|(_, id)| stream.map_or(true, |stream| id.name() == stream));
+        Ok(bindings)
+    });
+    let bindings = bindings.map_err(|error| {
+        if result.is_ok() {
+            result = Err(error);
+        }
+    });
     if flags.json {
         let version = match verb {
             "stream info" => STREAM_INFO_SCHEMA_VERSION,
@@ -147,9 +173,10 @@ fn list(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliError>
         let logs = logs.iter().map(|(log, range)| log_json(log, range));
         writeln!(
             out,
-            "{{\"schema\":\"ironbus.cli.{}.v{version}\",\"logs\":[{}],\"ok\":{},\"exit_code\":{}}}",
+            "{{\"schema\":\"ironbus.cli.{}.v{version}\",\"logs\":[{}],\"bindings\":{},\"ok\":{},\"exit_code\":{}}}",
             verb.replace(' ', "-"),
             logs.collect::<Vec<_>>().join(","),
+            bindings.map_or_else(|()| "null".to_string(), |bindings| bindings_json(&bindings)),
             result.is_ok(),
             result.as_ref().map_or_else(CliError::exit_code, |()| 0),
         )?;
@@ -175,6 +202,10 @@ fn list(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliError>
             Err(error) => writeln!(out, "cannot be read: {error}")?,
         }
     }
+    for (subject, stream) in bindings.unwrap_or_default() {
+        let stream = name_of_group(stream.name());
+        writeln!(out, "subject {subject:?} stream={stream}")?;
+    }
     result
 }
 
@@ -197,19 +228,53 @@ fn log_json(log: &StreamLog, range: &Result<LogRange, String>) -> String {
     format!("{{{members}\"kind\":\"{kind}\",{range}}}")
 }
 
+/// The JSON list of the subjects that are bound to streams.
+#[cfg(unix)]
+fn bindings_json(bindings: &[Binding]) -> String {
+    let bindings = bindings.iter().map(|(subject, stream)| {
+        format!(
+            "{{\"subject\":\"{}\",\"stream\":\"{}\"}}",
+            escape_json(subject),
+            escape_json(stream.name()),
+        )
+    });
+    format!("[{}]", bindings.collect::<Vec<_>>().join(","))
+}
+
+/// The subjects that are bound to streams. Also says whether they are all lost, because their file is damaged.
+#[cfg(unix)]
+fn open_bindings(data: &StdFs, data_dir: &Path) -> Result<(Bindings<StdFs>, bool), CliError> {
+    let bindings = check_layout_marker(data).and_then(|_| Bindings::open(data));
+    bindings.map_err(|error| match &error {
+        // Perhaps a newer version has written them. The broker does not start with them either.
+        StorageError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            CliError::Corrupt(format!("{}: {e}", data_dir.display()))
+        }
+        error => map_offline_err(data_dir, error),
+    })
+}
+
+#[cfg(unix)]
+fn lost_bindings() -> CliError {
+    CliError::HandledCorruption(format!(
+        "it is lost which subjects were bound to which streams, because {BINDINGS_FILE} is damaged"
+    ))
+}
+
 /// Creates a stream while no broker is running ([`create_stream`]). Returns whether there was none.
 #[cfg(unix)]
-fn create_if_absent(data_dir: &Path, stream: &str) -> Result<bool, CliError> {
-    let _lock = lock_stopped_broker(data_dir, "create a stream in")?;
+fn create_if_absent(data: &StdFs, data_dir: &Path, stream: &str) -> Result<bool, CliError> {
     let (clock, config) = (SystemClock::new(), LogConfig::default());
-    let created = create_stream(&open_data_dir(data_dir)?, clock, config, stream);
+    let created = create_stream(data, clock, config, stream);
     created.map_err(|error| map_offline_err(data_dir, &error))
 }
 
 /// Runs `stream create`.
 #[cfg(unix)]
 fn create(flags: &Flags, stream: &str, out: &mut impl Write) -> Result<(), CliError> {
-    let created = create_if_absent(&flags.data_dir, stream)?;
+    let data_dir = &*flags.data_dir;
+    let _lock = lock_stopped_broker(data_dir, "create a stream in")?;
+    let created = create_if_absent(&open_data_dir(data_dir)?, data_dir, stream)?;
     if flags.json {
         writeln!(
             out,
@@ -227,34 +292,98 @@ fn create(flags: &Flags, stream: &str, out: &mut impl Write) -> Result<(), CliEr
     Ok(())
 }
 
-/// Runs `stream bind`: creates the stream that a subject is to be bound to. The binding itself needs a running broker,
-/// which saves it. So this only makes sure that there is a stream, and says so.
+/// Runs `stream bind`: binds a subject to a stream, which it creates if there is none, as the broker does for a client.
 #[cfg(unix)]
 fn bind(flags: &Flags, subject: &str, stream: &str, out: &mut impl Write) -> Result<(), CliError> {
+    let data_dir = &*flags.data_dir;
+    let _lock = lock_stopped_broker(data_dir, "bind a subject in")?;
+    let data = open_data_dir(data_dir)?;
+    let (mut bindings, are_lost) = open_bindings(&data, data_dir)?;
     // The default stream always exists.
-    let declared = !stream.is_empty() && create_if_absent(&flags.data_dir, stream)?;
+    let created = !stream.is_empty() && create_if_absent(&data, data_dir, stream)?;
+    let bound = bindings.bind(&data, subject, id_of(stream)?);
+    let is_new = bound.map_err(|error| map_bind_err(data_dir, &error))?;
+    // It can be read by now, so nobody else would say it.
+    let result = if are_lost {
+        Err(lost_bindings())
+    } else {
+        Ok(())
+    };
     if flags.json {
         writeln!(
             out,
-            "{{\"schema\":\"ironbus.cli.stream-bind.v{STREAM_BIND_SCHEMA_VERSION}\",\"subject\":\"{}\",\"stream\":\"{}\",\"target_declared\":{declared},\"route_persisted\":false,\"ok\":true,\"exit_code\":0}}",
+            "{{\"schema\":\"ironbus.cli.stream-bind.v{STREAM_BIND_SCHEMA_VERSION}\",\"subject\":\"{}\",\"stream\":\"{}\",\"target_declared\":{created},\"newly_bound\":{is_new},\"route_persisted\":true,\"ok\":{},\"exit_code\":{}}}",
+            escape_json(subject),
+            escape_json(stream),
+            result.is_ok(),
+            result.as_ref().map_or_else(CliError::exit_code, |()| 0),
+        )?;
+        return result;
+    }
+    let target = name_of_group(stream);
+    if created {
+        writeln!(out, "stream bind: created stream {target}")?;
+    }
+    let what = if is_new { "bound" } else { "was already bound" };
+    writeln!(
+        out,
+        "stream bind: subject {subject:?} {what} to stream {target}"
+    )?;
+    result
+}
+
+/// Runs `stream unbind`: takes back a binding. The stream stays, with its messages.
+#[cfg(unix)]
+fn unbind(
+    flags: &Flags,
+    subject: &str,
+    stream: &str,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let data_dir = &*flags.data_dir;
+    let _lock = lock_stopped_broker(data_dir, "unbind a subject in")?;
+    let data = open_data_dir(data_dir)?;
+    let (mut bindings, are_lost) = open_bindings(&data, data_dir)?;
+    if are_lost {
+        return Err(lost_bindings());
+    }
+    let unbound = bindings.unbind(&data, subject, &id_of(stream)?);
+    let target = name_of_group(stream);
+    if !unbound.map_err(|error| map_bind_err(data_dir, &error))? {
+        return Err(CliError::NotFound(format!(
+            "subject {subject:?} is not bound to stream {target}"
+        )));
+    }
+    if flags.json {
+        writeln!(
+            out,
+            "{{\"schema\":\"ironbus.cli.stream-unbind.v{STREAM_UNBIND_SCHEMA_VERSION}\",\"subject\":\"{}\",\"stream\":\"{}\",\"ok\":true,\"exit_code\":0}}",
             escape_json(subject),
             escape_json(stream),
         )?;
         return Ok(());
     }
-    let target = name_of_group(stream);
-    let what = if declared {
-        format!("declared target stream {target}")
-    } else {
-        format!("target stream {target} already exists")
-    };
-    writeln!(out, "stream bind: {what} for subject {subject:?}")?;
     writeln!(
         out,
-        "note: the subject is NOT bound yet. This command only makes sure that the stream exists. A client with the \
-         admin scope binds the subject while the broker runs (BindSubject), and the broker keeps that from then on."
+        "stream unbind: subject {subject:?} is no longer bound to stream {target}"
     )?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn id_of(stream: &str) -> Result<StreamId, CliError> {
+    if stream.is_empty() {
+        return Ok(StreamId::default_stream());
+    }
+    StreamId::named(stream).map_err(|error| CliError::Usage(error.to_string()))
+}
+
+#[cfg(unix)]
+fn map_bind_err(data_dir: &Path, error: &BindError) -> CliError {
+    match error {
+        BindError::Storage(error) => map_offline_err(data_dir, error),
+        error => CliError::Usage(format!("the subject cannot be bound: {error}")),
+    }
 }
 
 /// Runs `stream purge` or `stream rm` while no broker is running ([`purge_log`], [`remove_stream`]). Without `--force`,
@@ -362,6 +491,10 @@ fn create(_: &Flags, _: &str, _: &mut impl Write) -> Result<(), CliError> {
 #[cfg(not(unix))]
 fn bind(_: &Flags, _: &str, _: &str, _: &mut impl Write) -> Result<(), CliError> {
     Err(unix_only("stream bind"))
+}
+#[cfg(not(unix))]
+fn unbind(_: &Flags, _: &str, _: &str, _: &mut impl Write) -> Result<(), CliError> {
+    Err(unix_only("stream unbind"))
 }
 #[cfg(not(unix))]
 fn delete(verb: &str, _: &Flags, _: &mut impl Write) -> Result<(), CliError> {

@@ -167,7 +167,13 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
             },
             Cmd {
                 name: "bind",
-                about: "Create the stream for a subject",
+                about: "Bind a subject to a stream",
+                flags: &["--data-dir"],
+                subs: &[],
+            },
+            Cmd {
+                name: "unbind",
+                about: "Take back a binding",
                 flags: &["--data-dir"],
                 subs: &[],
             },
