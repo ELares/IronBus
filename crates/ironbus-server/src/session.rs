@@ -3150,7 +3150,8 @@ impl Session {
 
     /// Handles a Fetch (#489): a Flow with more limits. See [`Session::deliver`].
     ///
-    /// After `expires_ms`, the client gets what there is by then. 0 is no limit. With `no_wait`, it gets what is ready.
+    /// After `expires_ms`, the client gets what there is by then. If there is nothing, it waits so long for a message
+    /// ([`longest_wait`]). 0 is no limit. With `no_wait`, it gets what is ready.
     fn handle_fetch<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &mut self,
         engine: &E,
@@ -3172,10 +3173,8 @@ impl Session {
             limit_ms => {
                 let now = engine.with(|e| e.now_monotonic())?;
                 let deadline = now.saturating_add(limit_ms.saturating_mul(1_000_000));
-                (
-                    Some(deadline),
-                    longpoll.min(Duration::from_millis(limit_ms)),
-                )
+                let patience = longest_wait(Duration::from_millis(limit_ms), longpoll);
+                (Some(deadline), patience)
             }
         };
         let wanted = Wanted {
@@ -5584,6 +5583,16 @@ fn strip_tenant_txn_id<'a>(tenant: Option<&crate::tenant::TenantId>, txn_id: &'a
 /// How long an answer to a consumer can be held up by messages that it does not get and is not told about, unless
 /// its request says how long the answer may take. See [`Session::poll_next`].
 const MAX_QUIET_NANOS: u64 = 1_000_000_000;
+
+/// How long a Fetch can wait for messages, whatever its client says. If the client is gone, the broker only notices when it
+/// answers. An operator who wants longer waits says so (`--consume-longpoll-ms`).
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a Fetch waits whose client wants to wait for `wanted`. `longpoll` is how long a client waits that does not say
+/// anything about it.
+fn longest_wait(wanted: Duration, longpoll: Duration) -> Duration {
+    wanted.min(longpoll.max(LONGEST_WAIT))
+}
 
 /// The safety cap on a single pass's pipelined produce window (#450): how many produces a session
 /// may PARK (submitted to the actor, ack not yet awaited) before it must release the window. It
@@ -17812,30 +17821,6 @@ pub(crate) mod tests {
             let frames: Vec<_> = decode_all(&out).into_iter().map(|(ty, _)| ty).collect();
             assert_eq!(frames, [FrameType::Truncated, FrameType::FlowEnd]);
             assert!(elapsed < std::time::Duration::from_secs(4), "{elapsed:?}");
-            drop(s);
-            drop(handle);
-            actor.join().unwrap();
-        }
-    }
-
-    #[test]
-    fn longpoll_is_bounded_by_the_time_limit_of_a_fetch() {
-        // Whichever of the two is shorter.
-        for (budget_ms, limit_ms) in [(5_000, 100), (100, 5_000)] {
-            let (handle, actor) = longpoll_rig(budget_ms);
-            let mut s = longpoll_consumer(&handle);
-            let mut out = Vec::new();
-            let start = std::time::Instant::now();
-            let request = fetch_frame(10, 0, limit_ms, false);
-            s.process(&handle, &request, &mut out).unwrap();
-            let elapsed = start.elapsed();
-            assert_eq!(flow_end_count(&out), 0);
-            let expected = std::time::Duration::from_millis(100);
-            assert!(elapsed >= expected, "{budget_ms} {limit_ms}: {elapsed:?}");
-            assert!(
-                elapsed < 40 * expected,
-                "{budget_ms} {limit_ms}: {elapsed:?}"
-            );
             drop(s);
             drop(handle);
             actor.join().unwrap();

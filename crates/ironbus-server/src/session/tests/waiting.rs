@@ -141,6 +141,55 @@ fn a_waiting_consumer_gets_a_new_message() {
     }
 }
 
+/// A client can say with each request how long it wants to wait. Then this counts, and not what the broker does by default.
+#[test]
+fn a_client_can_say_how_long_it_waits() {
+    for longpoll_ms in [0, 1, PATIENCE_MS] {
+        for kind in KINDS {
+            let config = EngineConfig {
+                consume_longpoll_ms: longpoll_ms,
+                ..config(60_000)
+            };
+            let broker = Broker::new(kind, config);
+            let mut consumer = broker.consumer();
+            let waiting = fetch_frame(1, 0, PATIENCE_MS, false);
+            let answer = scope(|scope| {
+                let consumer = scope.spawn(|| consumer.send(&waiting));
+                broker.wait_for(&consumer);
+                broker.publish(7, b"");
+                consumer.join().unwrap()
+            });
+            assert_eq!(delivered_payloads(&answer), [[7]], "{kind}, {longpoll_ms}");
+
+            for (limit_ms, no_wait) in [(50, false), (PATIENCE_MS, true)] {
+                let started = Instant::now();
+                let answer = consumer.send(&fetch_frame(1, 0, limit_ms, no_wait));
+                let messages = delivered_payloads(&answer);
+                assert!(messages.is_empty(), "{kind}, {longpoll_ms}: {messages:?}");
+                let has_waited = started.elapsed() >= Duration::from_millis(50);
+                assert_eq!(has_waited, !no_wait, "{kind}, {longpoll_ms}");
+            }
+        }
+    }
+}
+
+/// The broker would not notice for so long that a client is gone.
+#[test]
+fn no_client_waits_for_ever() {
+    let [second, minute, day] = [1, 60, 86_400].map(Duration::from_secs);
+    for (wanted, longpoll, expected) in [
+        (second, Duration::ZERO, second),
+        (second, minute, second),
+        (minute, Duration::ZERO, LONGEST_WAIT),
+        (minute, second, LONGEST_WAIT),
+        (day, minute, minute),
+        (Duration::MAX, minute, minute),
+    ] {
+        let wait = longest_wait(wanted, longpoll);
+        assert_eq!(wait, expected, "{wanted:?}, {longpoll:?}");
+    }
+}
+
 /// A consumer that asks for several messages gets what there is. It does not wait until there are that many.
 #[test]
 fn a_consumer_does_not_wait_for_more_messages() {

@@ -163,6 +163,13 @@ for _, m := range res.Messages {
 }
 ```
 
+`fetch` returns at once if there is no message, unless the broker is set up to wait
+(`--consume-longpoll-ms`). So do not call it in a loop without a pause. Rather say how long the broker
+may wait, with `fetch_batch(64, 0, Duration::from_secs(10), false)` in Rust or `Expires` in Go. The
+answer comes as soon as there is a message. The broker waits for 30 seconds at most (or as long as its
+setting says if that is more). The connection can do nothing else in this time, and a consumer that
+still holds messages gets its answer early enough to confirm them.
+
 The clients decompress what is stored compressed. A producer can also send messages that are
 compressed already, and the broker does not check whether anybody can decompress them. The Rust
 clients return one that they cannot decompress in `batch.unreadable`, with the reason and the

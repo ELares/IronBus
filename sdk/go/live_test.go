@@ -720,6 +720,45 @@ func TestLiveFetchLimits(t *testing.T) {
 	}
 }
 
+// TestLiveFetchWaits makes sure that the broker waits for a message as long as
+// the client wants, and that it answers before the client gives up.
+func TestLiveFetchWaits(t *testing.T) {
+	addr := startBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	consumer, producer := liveConnect(t, ctx, addr), liveConnect(t, ctx, addr)
+	if err := consumer.Subscribe(ctx, "workers"); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	published := make(chan error, 1)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		_, err := producer.Produce(ctx, &Message{Payload: []byte("message")})
+		published <- err
+	}()
+	started := time.Now()
+	got, err := consumer.Fetch(ctx, FetchOptions{MaxRecords: 1, Expires: 20 * time.Second})
+	if err != nil || len(got.Messages) != 1 {
+		t.Fatalf("the consumer has got %v (%v)", got, err)
+	}
+	if took := time.Since(started); took < 250*time.Millisecond || took > 15*time.Second {
+		t.Fatalf("the answer took %v", took)
+	}
+	if err := <-published; err != nil {
+		t.Fatalf("produce: %v", err)
+	}
+
+	short, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	got, err = consumer.Fetch(short, FetchOptions{MaxRecords: 1, Expires: 20 * time.Second})
+	if err != nil || len(got.Messages) != 0 {
+		t.Fatalf("with a short context, the consumer has got %v (%v)", got, err)
+	}
+	if err := consumer.Ping(ctx); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+}
+
 // TestLiveEphemeralGroup makes sure that nothing is left of an ephemeral group
 // when its consumer has gone.
 func TestLiveEphemeralGroup(t *testing.T) {

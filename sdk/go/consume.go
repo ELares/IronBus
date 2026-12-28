@@ -81,10 +81,29 @@ type FetchOptions struct {
 	// MaxBytes bounds the total payload-equivalent bytes (0 = unbounded by
 	// bytes; the server applies a floor of one record).
 	MaxBytes uint64
-	// Expires is the server-side drain deadline budget (0 = none).
+	// Expires is how long the broker waits for a message if there is none. As
+	// soon as there is one, the answer comes, and it takes no longer than this
+	// in any case. The broker waits for at most 30 seconds (or as long as its
+	// setting --consume-longpoll-ms says if that is more), and for at most three
+	// quarters of the time that the context has left, because an answer that
+	// comes too late would cost the connection. With 0, that setting counts, and
+	// the default is not to wait. A broker of version 0.1.0 never waits longer
+	// than the setting says.
 	Expires time.Duration
 	// NoWait makes the server return immediately with whatever is ready.
 	NoWait bool
+}
+
+// expiresMS is Expires for the broker, in milliseconds.
+func (o *FetchOptions) expiresMS(ctx context.Context) uint64 {
+	if o.Expires <= 0 {
+		return 0
+	}
+	expires := o.Expires
+	if deadline, ok := ctx.Deadline(); ok {
+		expires = min(expires, time.Until(deadline)/4*3)
+	}
+	return uint64(max(1, expires.Milliseconds()))
 }
 
 // Subscribe joins a work-group on the default stream (an empty group selects
@@ -114,14 +133,10 @@ func (c *Client) Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, er
 	if c.info.NegotiatedCredit != nil && maxRecords > *c.info.NegotiatedCredit {
 		maxRecords = *c.info.NegotiatedCredit
 	}
-	expiresMS := uint64(0)
-	if opts.Expires > 0 {
-		expiresMS = uint64(opts.Expires / time.Millisecond)
-	}
 	body := wire.AppendFetch(nil, &wire.FetchBody{
 		MaxRecords: maxRecords,
 		MaxBytes:   opts.MaxBytes,
-		ExpiresMS:  expiresMS,
+		ExpiresMS:  opts.expiresMS(ctx),
 		NoWait:     opts.NoWait,
 	})
 	if err := c.send(ctx, wire.TagFetch, body); err != nil {

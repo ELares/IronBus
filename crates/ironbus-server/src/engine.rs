@@ -712,7 +712,8 @@ pub struct EngineConfig {
     pub dead_letter_expired: bool,
     /// How long the broker can hold back its answer if there are no messages for a consumer, in milliseconds (long polling,
     /// #1100). As soon as there is one, the consumer gets it. So it need not ask again and again. With 0 (the default), it
-    /// gets the empty answer at once. The engine itself never waits: a [`Session`](crate::session::Session) does.
+    /// gets the empty answer at once. This is for requests that do not say themselves how long they wait. The engine itself
+    /// never waits: a [`Session`](crate::session::Session) does.
     pub consume_longpoll_ms: u64,
     /// The MINIMUM spliceable-run size in BYTES for the Linux `sendfile(2)` zero-copy consume path
     /// (#1198, the tunability principle): a spliceable run whose on-disk byte length is BELOW this

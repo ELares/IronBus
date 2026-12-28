@@ -436,7 +436,9 @@ stream. If this has partitions, the largest one makes room.
 
 With `--consume-longpoll-ms`, a consumer that asks for messages when there are none has to wait so
 long for its answer. If there is one before that, because somebody has published it, because it is
-due, or because another consumer has not finished it, the consumer gets it at once. A consumer that
+due, or because another consumer has not finished it, the consumer gets it at once. This is for
+requests that do not say themselves how long they wait, as `fetch_batch` can in the clients: the
+broker waits up to 30 s for those, also if this setting is `0`. A consumer that
 holds messages has its answer while there is still time to confirm them, because it cannot do that
 while it waits. Choose less than the time after which its client gives up. That is 30 s by default
 in the synchronous Rust client.
