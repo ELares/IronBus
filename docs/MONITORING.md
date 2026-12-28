@@ -106,8 +106,8 @@ Warnings cover degrading-but-not-down posture: `IronbusPowerLossUnsafe` (relaxed
 durability is active), `IronbusFsyncP99High` (> 6 ms SLO), `IronbusConsumerLagHigh`,
 `IronbusRedeliveryStorm`, `IronbusDeadLettering`, `IronbusBackpressureShedding`,
 `IronbusProduceSaturated`, `IronbusWriteAmplificationHigh` (>= 4x), `IronbusRamHeadroomLow`,
-`IronbusDailyWriteBudgetOver`, `IronbusHousekeepingFailing` (old segments cannot be deleted, so the disk
-fills up), `IronbusDiskFillingUp` (within a day, if it goes on like this). Info covers notable events that are not outages:
+`IronbusDailyWriteBudgetOver`, `IronbusHousekeepingFailing` (for example, old segments cannot be
+deleted, so the disk fills up, or dead letters cannot be stored), `IronbusDiskFillingUp` (within a day, if it goes on like this). Info covers notable events that are not outages:
 `IronbusRestarted`, `IronbusHardCrashRecovered`, `IronbusConsumerOverflowSaturated`,
 `IronbusConsumerLabelsDropped`.
 

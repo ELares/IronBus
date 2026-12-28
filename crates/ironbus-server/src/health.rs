@@ -2333,15 +2333,17 @@ fn housekeeping_failure_lines(failures: HousekeepingFailures) -> String {
         idle_groups,
         positions,
         transactions,
+        dead_letters,
     } = failures;
     format!(
-        "# HELP ironbus_housekeeping_failures_total Failed steps of the work that follows a commit or a confirmation, by step. No message is affected, and each is tried again later.\n\
+        "# HELP ironbus_housekeeping_failures_total Failed steps of the work beside storing and delivering messages, by step. No message is lost, and each is tried again later.\n\
          # TYPE ironbus_housekeeping_failures_total counter\n\
          ironbus_housekeeping_failures_total{{step=\"retention\"}} {retention}\n\
          ironbus_housekeeping_failures_total{{step=\"compaction\"}} {compaction}\n\
          ironbus_housekeeping_failures_total{{step=\"idle_groups\"}} {idle_groups}\n\
          ironbus_housekeeping_failures_total{{step=\"positions\"}} {positions}\n\
-         ironbus_housekeeping_failures_total{{step=\"transactions\"}} {transactions}\n"
+         ironbus_housekeeping_failures_total{{step=\"transactions\"}} {transactions}\n\
+         ironbus_housekeeping_failures_total{{step=\"dead_letters\"}} {dead_letters}\n"
     )
 }
 
@@ -6346,6 +6348,7 @@ mod tests {
             idle_groups: 3,
             positions: 4,
             transactions: 5,
+            dead_letters: 6,
         });
         let steps = [
             "retention",
@@ -6353,6 +6356,7 @@ mod tests {
             "idle_groups",
             "positions",
             "transactions",
+            "dead_letters",
         ];
         for (step, count) in steps.iter().zip(1..) {
             let line = format!(r#"ironbus_housekeeping_failures_total{{step="{step}"}} {count}"#);

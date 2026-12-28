@@ -70,14 +70,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Refuses what has to be written down if the log of the transactions has stopped.
     ///
     /// # Errors
-    /// [`EngineError::TransactionsStopped`]. Unlike the error of the log, it does not end the connection of the producer, because
+    /// [`EngineError::LogStopped`]. Unlike the error of the log, it does not end the connection of the producer, because
     /// everything else goes on.
     fn check_transactions_go_on(&self) -> Result<(), EngineError> {
         let Some(reason) = self.why_transactions_stopped() else {
             return Ok(());
         };
-        let reason = reason.to_string();
-        Err(EngineError::TransactionsStopped { reason })
+        Err(EngineError::LogStopped {
+            what: "transactions",
+            reason: reason.to_string(),
+        })
     }
 
     /// What a producer hears if something about a transaction could not be written down because of `error`. If that has stopped
