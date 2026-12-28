@@ -2,6 +2,7 @@
 //! Tests for transactions. Those about commits that a crash has interrupted are in the module `numbered`.
 
 use super::*;
+use ironbus_core::delay::{encode_delay_headers, Delay, DUE_HEADER_MAGIC};
 use ironbus_core::txn::{TxnConfig, TxnError, TxnOutcome, DEFAULT_TXN_TIMEOUT_MS};
 use ironbus_proto::message::TxnCheckDecision::{Commit, Rollback, Unknown};
 
@@ -77,6 +78,60 @@ fn nobody_gets_a_message_before_its_transaction_is_committed() {
         drop(e);
         kind.reads(&mut start(&disk, &config), "i", 0..3);
     }
+}
+
+/// If only the commit was refused, it would be too late: the producer has done its own part already.
+#[test]
+fn what_a_commit_cannot_store_is_refused_before() {
+    let config = |kind: &Kind<Fs>, max_delay_ms| EngineConfig {
+        storage_mode: kind.storage_mode,
+        max_delay_ms,
+        ..config(10, 5)
+    };
+    for kind in kinds() {
+        let disk = Fs::new();
+        let mut e = start(&disk, &config(&kind, 1_000));
+        (kind.declare)(&mut e).unwrap();
+        let mut prepare = |headers: &[u8]| {
+            let message = part_keyed(b"key", &[0; 4]);
+            let message = Append { headers, ..message };
+            e.txn_prepare(b"id", kind.stream, &message, b"")
+        };
+        let delay = |millis| encode_delay_headers(Delay::from_millis(millis), b"");
+        let own_time = [&DUE_HEADER_MAGIC[..], &[0; 8]].concat();
+        let refused = prepare(&own_time).unwrap_err();
+        let is_own_time = matches!(refused, EngineError::DueTimeInjected { .. });
+        assert!(is_own_time, "{}: {refused:?}", kind.name);
+        let refused = prepare(&delay(1_001)).unwrap_err();
+        let is_too_long = matches!(refused, EngineError::DelayTooLong { .. });
+        assert!(is_too_long, "{}: {refused:?}", kind.name);
+        prepare(&delay(1_000)).unwrap();
+        assert_eq!(e.open_transactions(), 1);
+
+        // This one was allowed. That counts, also if the limit is lower now. The delay begins with the commit.
+        drop(e);
+        let mut e = start(&disk, &config(&kind, 1));
+        let message = part_keyed(b"key", &[0; 4]);
+        let headers = &delay(1_000);
+        let message = Append { headers, ..message };
+        e.txn_prepare(b"id", kind.stream, &message, b"").unwrap();
+        let refused = e.txn_prepare(b"other", kind.stream, &message, b"");
+        assert!(refused.is_err(), "{}", kind.name);
+        wait(&e, 5_000);
+        e.txn_commit(b"id").unwrap();
+        wait(&e, 999);
+        assert_eq!(kind.read(&mut e, "g"), None, "{}", kind.name);
+        wait(&e, 1);
+        kind.reads(&mut e, "g", 0..1);
+    }
+
+    let mut e = start(&Fs::new(), &super::config(10, 5));
+    e.set_mirror_read_only_streams(["copy".to_string()]);
+    let refused = prepare(&mut e, b"id", "copy", 0).unwrap_err();
+    assert!(
+        matches!(refused, EngineError::MirrorReadOnly { .. }),
+        "{refused:?}"
+    );
 }
 
 #[test]

@@ -32,6 +32,7 @@ use ironbus_core::compress::{
 };
 use ironbus_core::confirm::{ConfirmConfig, ConfirmRegistry, ConfirmStatus, ReadyConfirm};
 use ironbus_core::cursor::AckCursor;
+use ironbus_core::delay::{resolve_delay_headers, DelayHeaderError};
 use ironbus_core::delivery::DeliveryConfig;
 use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
 use ironbus_core::keyshared::{KeyOrdering, MemberId};
@@ -5287,6 +5288,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         !self.mirror_read_only.is_empty() && self.mirror_read_only.contains(stream)
     }
 
+    /// Refuses to store a client's message in the copy of another broker's stream (#623): only that one writes there.
+    fn check_no_mirror(&self, stream: &str) -> Result<(), EngineError> {
+        if self.is_mirror_read_only(stream) {
+            let name = stream.to_string();
+            return Err(EngineError::MirrorReadOnly { name });
+        }
+        Ok(())
+    }
+
     /// Declares whether CROSS-TENANT SHARING is configured on this broker (#1170, ITEM 1). Set `true`
     /// ONCE at serve time when — and only when — a non-empty [`crate::tenant::SharingRegistry`] is wired
     /// (which implies tenancy is active and the server-scoping invariant holds). It GATES the
@@ -5890,55 +5900,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             subject,
             priority,
         } = to;
-        // READ-ONLY MIRROR guard (#623): a client produce to a configured cross-cluster mirror is
-        // rejected fail-closed BEFORE any declare/append, so a mirror's only writer stays the geo
-        // mirror-apply path (single-writer preserved). The check is a single set lookup, skipped entirely
-        // when no mirror is configured (the non-geo byte-identical path).
-        if self.is_mirror_read_only(stream) {
-            return Err(EngineError::MirrorReadOnly {
-                name: stream.to_string(),
-            });
-        }
+        self.check_no_mirror(stream)?;
         let message = &self.with_a_time(message);
-        // The DELAYED-delivery resolution seam (V2-M4, #555), the NAMED-stream produce chokepoint
-        // (the default stream resolved above, inside `append_no_sync_checked`): reject an over-max
-        // `DLY1` request or a raw wire `DUE1` (the #555 injection hardening — only the broker
-        // mints `DUE1`; internal already-minted records re-inject via verbatim `Log::append`
-        // copies below this seam), else rewrite the request in place to the broker-clock-anchored
-        // `DUE1` instant BEFORE the partitioned / shared-WAL / per-stream-log branches below, so
-        // every named storage mode stores the same resolved instant. The no-request fast path is
-        // untouched (zero allocation).
-        let delayed_headers;
-        let delayed;
-        let message: &Append<'_> = match ironbus_core::delay::resolve_delay_headers(
-            message.headers,
-            self.log.now_unix_millis(),
-            self.max_delay_ms,
-        ) {
-            Ok(None) => message,
-            Ok(Some(patched)) => {
-                delayed_headers = patched;
-                delayed = Append {
-                    timestamp_ms: message.timestamp_ms,
-                    flags: message.flags,
-                    key: message.key,
-                    headers: &delayed_headers,
-                    payload: message.payload,
-                };
-                &delayed
-            }
-            Err(ironbus_core::delay::DelayHeaderError::TooLong(e)) => {
-                return Err(EngineError::DelayTooLong {
-                    requested_ms: e.requested_ms,
-                    max_ms: e.max_ms,
-                })
-            }
-            // A raw wire `DUE1` (the broker-only stored form): the #555 injection reject — it
-            // would bypass both the max-delay bound and the broker-clock anchor.
-            Err(ironbus_core::delay::DelayHeaderError::DueInjected { due_unix_ms }) => {
-                return Err(EngineError::DueTimeInjected { due_unix_ms })
-            }
-        };
+        let delayed_headers = self.with_due_time(message.headers)?;
+        let delayed = delayed_headers.as_ref().map(|headers| Append {
+            headers,
+            ..*message
+        });
+        let message = delayed.as_ref().unwrap_or(message);
         let id = StreamId::named(stream)?;
         self.check_available(stream)?;
         // What the log says is known for longer than what the broker remembers. But not every log can say it.
@@ -7660,6 +7629,31 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
+    /// The headers that the broker stores for a message with a delay (#555): they say when it is over, by the broker's own
+    /// clock, whatever the timestamp of the message is. `None` if it has no delay.
+    ///
+    /// # Errors
+    /// [`EngineError::DelayTooLong`] if the delay is longer than allowed, and [`EngineError::DueTimeInjected`] if the producer
+    /// has written the time itself, which would be a way around that.
+    fn with_due_time(&self, headers: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
+        // That of a transaction was allowed when it was prepared. If the limit is lower now, it is too late to refuse it.
+        let max_ms = if self.is_committing {
+            0
+        } else {
+            self.max_delay_ms
+        };
+        let stored = resolve_delay_headers(headers, self.log.now_unix_millis(), max_ms);
+        stored.map_err(|error| match error {
+            DelayHeaderError::TooLong(error) => EngineError::DelayTooLong {
+                requested_ms: error.requested_ms,
+                max_ms: error.max_ms,
+            },
+            DelayHeaderError::DueInjected { due_unix_ms } => {
+                EngineError::DueTimeInjected { due_unix_ms }
+            }
+        })
+    }
+
     /// Appends a message to the default stream. With a `mark`, the message says there who has published it. The
     /// `precomputed` checksums are those of the message without it.
     fn append_to_default(
@@ -7670,48 +7664,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         mark: Option<&ProducerMark<'_>>,
     ) -> Result<Offset, EngineError> {
         let message = &self.with_a_time(message);
-        // The DELAYED-delivery resolution seam (V2-M4, #555), the default-stream produce
-        // chokepoint: a `DLY1` wire request in the headers is REJECTED over the configured max or
-        // rewritten IN PLACE to the broker-clock-anchored absolute `DUE1` due-instant, BEFORE the
-        // compression seam below, so the stored record (and the replicated frame) carries the
-        // resolved instant. The producer's wall clock never anchors visibility: `now` comes from
-        // the engine's wall seam, never from the producer-controlled `timestamp_ms`. A headers
-        // blob with no request is untouched (`Ok(None)`, the zero-allocation fast path); a RAW
-        // `DUE1` block is REJECTED fail-closed (the #555 injection hardening: only the broker
-        // mints `DUE1` — internal already-minted records re-inject via verbatim `Log::append`
-        // copies below this seam, never through here). When the headers ARE rewritten, the off-actor
-        // precomputed body checksum no longer describes the stored bytes, so it is DROPPED and the
-        // codec recomputes — exactly the compression seam's discipline.
-        let delayed_headers;
-        let delayed;
-        let (message, precomputed) = match ironbus_core::delay::resolve_delay_headers(
-            message.headers,
-            self.log.now_unix_millis(),
-            self.max_delay_ms,
-        ) {
-            Ok(None) => (message, precomputed),
-            Ok(Some(patched)) => {
-                delayed_headers = patched;
-                delayed = Append {
-                    timestamp_ms: message.timestamp_ms,
-                    flags: message.flags,
-                    key: message.key,
-                    headers: &delayed_headers,
-                    payload: message.payload,
-                };
-                (&delayed, None)
-            }
-            Err(ironbus_core::delay::DelayHeaderError::TooLong(e)) => {
-                return Err(EngineError::DelayTooLong {
-                    requested_ms: e.requested_ms,
-                    max_ms: e.max_ms,
-                })
-            }
-            // A raw wire `DUE1` (the broker-only stored form): the #555 injection reject — it
-            // would bypass both the max-delay bound and the broker-clock anchor.
-            Err(ironbus_core::delay::DelayHeaderError::DueInjected { due_unix_ms }) => {
-                return Err(EngineError::DueTimeInjected { due_unix_ms })
-            }
+        let delayed_headers = self.with_due_time(message.headers)?;
+        let delayed = delayed_headers.as_ref().map(|headers| Append {
+            headers,
+            ..*message
+        });
+        let (message, precomputed) = match &delayed {
+            // Other headers have other checksums.
+            Some(delayed) => (delayed, None),
+            None => (message, precomputed),
         };
         let mut stored = Vec::new();
         let compressed = self.compressed(message, &mut stored);
