@@ -5416,6 +5416,7 @@ mod tests {
 #[allow(clippy::similar_names, clippy::too_many_lines)]
 mod live_runtime_tests {
     use super::*;
+    use crate::cluster::free_addr;
     use crate::cluster::isr::IsrConfig;
     use crate::cluster::state_machine::Placement;
     use ironbus_core::clock::ManualClock;
@@ -5425,7 +5426,7 @@ mod live_runtime_tests {
     use ironbus_storage::fs::StdFs;
     use ironbus_storage::io::RandomAccessFile;
     use ironbus_storage::log::{Append, Log, LogConfig};
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+    use std::net::SocketAddr;
     use std::time::{Duration, Instant};
 
     // A real on-disk StdFs backend (real sockets + real files), but a deterministic ManualClock at
@@ -5518,15 +5519,6 @@ mod live_runtime_tests {
         let mut frame = Vec::new();
         proto_encode_frame(FrameType::PubAck, &body, &mut frame).expect("PubAck frame encodes");
         frame
-    }
-
-    /// Bind an ephemeral loopback port, read it, drop the listener (the runtime rebinds it). A small
-    /// TOCTOU window, fine for a quiet in-process loopback test.
-    fn free_port() -> u16 {
-        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral");
-        let p = l.local_addr().unwrap().port();
-        drop(l);
-        p
     }
 
     fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -5640,7 +5632,7 @@ mod live_runtime_tests {
         // are derived from the metadata addr via `dataplane_addr`).
         let data_addrs: BTreeMap<u64, SocketAddr> = [1u64, 2, 3]
             .into_iter()
-            .map(|id| (id, SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))))
+            .map(|id| (id, free_addr()))
             .collect();
 
         let leader_dir = tempfile::tempdir().expect("leader dir");
@@ -5817,9 +5809,8 @@ mod live_runtime_tests {
             epoch: 1,
         };
         let placements: BTreeMap<u64, Placement> = [(P, placement)].into_iter().collect();
-        let data_addrs: BTreeMap<u64, SocketAddr> = (1u64..=3)
-            .map(|id| (id, SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))))
-            .collect();
+        let data_addrs: BTreeMap<u64, SocketAddr> =
+            (1u64..=3).map(|id| (id, free_addr())).collect();
 
         let dir = tempfile::tempdir().expect("dir");
         let leader_log = leaked_disk_leader(dir.path(), 10);
@@ -5880,9 +5871,8 @@ mod live_runtime_tests {
             min_isr: 1,
             max_lag_records: 0,
         };
-        let data_addrs: BTreeMap<u64, SocketAddr> = (1u64..=2)
-            .map(|id| (id, SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))))
-            .collect();
+        let data_addrs: BTreeMap<u64, SocketAddr> =
+            (1u64..=2).map(|id| (id, free_addr())).collect();
 
         let leader_dir = tempfile::tempdir().expect("leader dir");
         let leader_log = leaked_disk_leader(leader_dir.path(), 20);
@@ -6008,7 +5998,7 @@ mod live_runtime_tests {
         let placements: BTreeMap<u64, Placement> = [(P, placement)].into_iter().collect();
         let data_addrs: BTreeMap<u64, SocketAddr> = [1u64, 2, 3]
             .into_iter()
-            .map(|id| (id, SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))))
+            .map(|id| (id, free_addr()))
             .collect();
 
         // The LEADER (node 1): 25 records produced + fsync'd; serves through the off-actor read plane.
@@ -6299,9 +6289,8 @@ mod live_runtime_tests {
             min_isr: 1,
             max_lag_records: 0,
         };
-        let data_addrs: BTreeMap<u64, SocketAddr> = (1u64..=2)
-            .map(|id| (id, SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))))
-            .collect();
+        let data_addrs: BTreeMap<u64, SocketAddr> =
+            (1u64..=2).map(|id| (id, free_addr())).collect();
 
         // A leader log with a backlog WELL ABOVE the catch-up threshold, so a fresh follower (at
         // offset 0) is unambiguously RE-REPLICATING and its catch-up runs through the throttled path.
@@ -6409,13 +6398,12 @@ mod live_runtime_tests {
             min_isr: 1,
             max_lag_records: 0,
         };
-        let data_addrs: BTreeMap<u64, SocketAddr> = (1u64..=2)
-            .map(|id| (id, SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))))
-            .collect();
+        let data_addrs: BTreeMap<u64, SocketAddr> =
+            (1u64..=2).map(|id| (id, free_addr())).collect();
 
         // Node 1's advertised CLIENT address (its `--addr` listener), DISTINCT from its data-plane peer
         // address above — exactly what `--cluster-peer-client 1=<client-addr>` populates.
-        let leader_client_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+        let leader_client_addr = free_addr();
         let advertise: BTreeMap<u64, SocketAddr> =
             [(1u64, leader_client_addr)].into_iter().collect();
 
@@ -6518,7 +6506,7 @@ mod live_runtime_tests {
         .unwrap();
         // A fresh self-addr so this second follower runtime does not collide with `f_rt`'s still-bound
         // data-plane port (the routing decision needs only the local role, not a live peer to dial).
-        let f2_self = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+        let f2_self = free_addr();
         let mut f_rt2 = DataPlaneRuntime::start_with_client_gate_aware(
             follower_server2,
             f2_self,
@@ -6617,10 +6605,8 @@ mod live_runtime_tests {
             min_isr: 1,
             max_lag_records: 0,
         };
-        let data_addrs: BTreeMap<u64, SocketAddr> = [1u64, 2]
-            .into_iter()
-            .map(|id| (id, SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))))
-            .collect();
+        let data_addrs: BTreeMap<u64, SocketAddr> =
+            [1u64, 2].into_iter().map(|id| (id, free_addr())).collect();
 
         // The LEADER (node 1): a real on-disk leader serving through its read plane. Its committed HW is
         // its read plane's flushed frontier (>= served_end).
@@ -6787,10 +6773,8 @@ mod live_runtime_tests {
             min_isr: 1,
             max_lag_records: 0,
         };
-        let data_addrs: BTreeMap<u64, SocketAddr> = [1u64, 2]
-            .into_iter()
-            .map(|id| (id, SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))))
-            .collect();
+        let data_addrs: BTreeMap<u64, SocketAddr> =
+            [1u64, 2].into_iter().map(|id| (id, free_addr())).collect();
 
         // Bring a leader up briefly to let the follower replicate, then STOP it so the confirm can't reach
         // it. The follower keeps the replicated prefix; only the live leader confirm is now unavailable.
@@ -6907,10 +6891,8 @@ mod live_runtime_tests {
             min_isr: 1,
             max_lag_records: 0,
         };
-        let data_addrs: BTreeMap<u64, SocketAddr> = [1u64, 2]
-            .into_iter()
-            .map(|id| (id, SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))))
-            .collect();
+        let data_addrs: BTreeMap<u64, SocketAddr> =
+            [1u64, 2].into_iter().map(|id| (id, free_addr())).collect();
 
         // A leader runtime to let the follower replicate the prefix, then stopped (the clean tier needs
         // no live leader at all once replicated — it serves locally with no confirm).

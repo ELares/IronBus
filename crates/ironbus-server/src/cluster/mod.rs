@@ -376,6 +376,28 @@ pub(crate) fn heavy_cluster_test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// An address on this host at which nothing listens, for tests that have to tell others where they are going to listen.
+///
+/// A port that the system has chosen can go to somebody else once the socket that got it is closed, such as to the next
+/// connection of another test. The system chooses none from this range, and no other test in this program gets the same one.
+#[cfg(all(test, unix))]
+pub(crate) fn free_addr() -> std::net::SocketAddr {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static TRIES: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let tries = TRIES.fetch_add(1, Ordering::Relaxed);
+        assert!(tries < 10_000, "no port is free");
+        // Several such programs can run at the same time.
+        let first = std::process::id() % 100 * 100;
+        let port = 20_000 + (first + tries) % 10_000;
+        let port = u16::try_from(port).expect("it is below 30,000");
+        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        if std::net::TcpListener::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+}
+
 /// Handle the result of spawning a detached per-link reader thread from a cluster accept loop (#870).
 ///
 /// The cluster accept loops (the metadata-plane listener, the data-plane peer listener, and the

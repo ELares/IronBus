@@ -551,13 +551,14 @@ const _: () = {
 )]
 mod tests {
     use super::*;
+    use crate::cluster::free_addr;
     use crate::cluster::geo::{GeoFrame, GeoLink, MirrorApplier, OriginCursorStore};
     use crate::cluster::leaf::{LeafForwarder, LeafFrame, LeafLink, LeafPushCursor};
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::{Offset, RecordFlags};
     use ironbus_storage::fs::StdFs;
     use ironbus_storage::log::{Append, Log, LogConfig};
-    use std::net::{Ipv4Addr, TcpStream};
+    use std::net::TcpStream;
 
     /// The per-pull budgets the client uses (the geo plane's own pull max constants are private; a
     /// generous request makes a multi-round catch-up over the real socket).
@@ -624,13 +625,6 @@ mod tests {
             }
         }
         next
-    }
-
-    fn free_addr() -> SocketAddr {
-        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral");
-        let a = l.local_addr().unwrap();
-        drop(l);
-        a
     }
 
     /// Scale a GENEROUS base wait by the observed host slowdown (#618): a local copy of the runtime
