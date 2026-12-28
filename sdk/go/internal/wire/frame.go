@@ -59,6 +59,7 @@ const (
 	TagPubSubject      = 35
 	TagSubSubject      = 36
 	TagNotLeader       = 42
+	TagUnbindSubject   = 53
 )
 
 // FrameError is a malformed frame envelope (a zero or over-cap length prefix).

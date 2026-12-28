@@ -161,6 +161,9 @@ impl ErrorCode {
     /// (#585). Maps [`EngineError::AmbiguousSubject`].
     pub const ERR_AMBIGUOUS_SUBJECT: ErrorCode = ErrorCode("ERR_AMBIGUOUS_SUBJECT");
 
+    /// The pattern that a client wants to unbind is not bound to this stream. Maps [`EngineError::SubjectNotBound`].
+    pub const ERR_SUBJECT_NOT_BOUND: ErrorCode = ErrorCode("ERR_SUBJECT_NOT_BOUND");
+
     /// A produce presented a STALE producer epoch (a zombie session reusing an old `producer_id`,
     /// #33): the broker rejects it (`AppendOutcome::Fenced`, the wire `fenced: stale producer
     /// epoch`). Not an `EngineError`: it is an `AppendOutcome`. The contract's `ERR_PRODUCER_FENCED`.
@@ -278,6 +281,7 @@ impl ErrorCode {
             EngineError::BindingTableFull { .. } => Self::ERR_BINDING_TABLE_FULL,
             EngineError::NoStreamForSubject { .. } => Self::ERR_NO_STREAM_FOR_SUBJECT,
             EngineError::AmbiguousSubject { .. } => Self::ERR_AMBIGUOUS_SUBJECT,
+            EngineError::SubjectNotBound { .. } => Self::ERR_SUBJECT_NOT_BOUND,
             EngineError::GenerationExhausted => Self::ERR_GENERATION_EXHAUSTED,
             EngineError::MissingRecord { .. } => Self::ERR_MISSING_RECORD,
             EngineError::ZeroMaxInFlight => Self::ERR_ZERO_MAX_IN_FLIGHT,
@@ -541,6 +545,13 @@ mod tests {
                     matched: 2,
                 },
                 ErrorCode::ERR_AMBIGUOUS_SUBJECT,
+            ),
+            (
+                EngineError::SubjectNotBound {
+                    pattern: "order.>".to_string(),
+                    stream: "orders".to_string(),
+                },
+                ErrorCode::ERR_SUBJECT_NOT_BOUND,
             ),
             (
                 EngineError::GenerationExhausted,

@@ -865,16 +865,25 @@ fn build_vectors() -> Vec<Vector> {
         &mut body,
     )
     .expect("bind-subject encodes");
+    // The request that takes a binding back has the same body.
+    let fields = format!(
+        "{{\"stream_id_hex\":\"{}\",\"pattern_hex\":\"{}\"}}",
+        hex(b"orders"),
+        hex(b"order.>")
+    );
     push!(
         "bind_subject",
         "bind_subject",
         FrameType::BindSubject,
+        body.clone(),
+        fields.clone(),
+    );
+    push!(
+        "unbind_subject",
+        "bind_subject",
+        FrameType::UnbindSubject,
         body,
-        format!(
-            "{{\"stream_id_hex\":\"{}\",\"pattern_hex\":\"{}\"}}",
-            hex(b"orders"),
-            hex(b"order.>")
-        ),
+        fields,
     );
 
     let mut body = Vec::new();

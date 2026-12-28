@@ -221,6 +221,14 @@ client `Ping`).
 | `Ack` (8), including the Nack/Term/Progress ops | `subscribe` |
 | `Flow` (10) | `subscribe` |
 
+The requests that came later:
+
+| Requests (tags) | Required scope |
+| --- | --- |
+| `PubTo` (30), `PubSubject` (35), `TxnPrepare` (44), `TxnCommit` (45), `TxnRollback` (46), `TxnCheckResult` (48), `TxnListen` (49) | `publish` |
+| `CumulativeAck` (19), `Fetch` (23), `StreamFetch` (24), `StreamCommit` (25), `StreamInfo` (29), `SubTo` (31), `SubSubject` (36) | `subscribe` |
+| `StreamDeclare` (28), `BindSubject` (34), `PauseGroup` (52), `UnbindSubject` (53) | `admin` |
+
 A verb whose pinned scope set lacks the required scope is an Authorization
 Violation, indistinguishable on the wire from an authentication failure.
 

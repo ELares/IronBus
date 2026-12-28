@@ -89,6 +89,8 @@ pub enum ServerErrorCode {
     NoStreamForSubject,
     /// `ERR_AMBIGUOUS_SUBJECT`: a subject-addressed publish resolved to two-or-more bound streams.
     AmbiguousSubject,
+    /// `ERR_SUBJECT_NOT_BOUND`: the pattern that a client wants to unbind is not bound to this stream.
+    SubjectNotBound,
     /// `ERR_GENERATION_EXHAUSTED`: the lease generation space is exhausted (unreachable in practice).
     GenerationExhausted,
     /// `ERR_MISSING_RECORD`: an internal invariant broke (a deliverable offset had no record).
@@ -150,6 +152,7 @@ impl ServerErrorCode {
             "ERR_BINDING_TABLE_FULL" => Self::BindingTableFull,
             "ERR_NO_STREAM_FOR_SUBJECT" => Self::NoStreamForSubject,
             "ERR_AMBIGUOUS_SUBJECT" => Self::AmbiguousSubject,
+            "ERR_SUBJECT_NOT_BOUND" => Self::SubjectNotBound,
             "ERR_GENERATION_EXHAUSTED" => Self::GenerationExhausted,
             "ERR_MISSING_RECORD" => Self::MissingRecord,
             "ERR_ZERO_MAX_IN_FLIGHT" => Self::ZeroMaxInFlight,
@@ -192,6 +195,7 @@ impl ServerErrorCode {
             Self::BindingTableFull => "ERR_BINDING_TABLE_FULL",
             Self::NoStreamForSubject => "ERR_NO_STREAM_FOR_SUBJECT",
             Self::AmbiguousSubject => "ERR_AMBIGUOUS_SUBJECT",
+            Self::SubjectNotBound => "ERR_SUBJECT_NOT_BOUND",
             Self::GenerationExhausted => "ERR_GENERATION_EXHAUSTED",
             Self::MissingRecord => "ERR_MISSING_RECORD",
             Self::ZeroMaxInFlight => "ERR_ZERO_MAX_IN_FLIGHT",

@@ -3343,6 +3343,8 @@ fn read_subject<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], BodyError> {
 /// pattern, wildcards allowed). The broker registers `(pattern -> stream)` and replies `Ok`, or `Err`
 /// on a malformed pattern / stream name or a fork-bound rejection.
 ///
+/// The `UnbindSubject` frame (tag 53), which takes the binding back, has the same body.
+///
 /// Layout (version+length framed): `body_version: u8`, `field_len: u16`, then the v1 block:
 /// `stream_id: u16-len + bytes`, `pattern: u16-len + bytes`. Trailing block bytes are tolerated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

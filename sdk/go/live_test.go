@@ -547,4 +547,18 @@ func TestLiveSubjectsWildcard(t *testing.T) {
 	if !errors.As(err, &serverErr) || serverErr.Code != ErrCodeInvalidSubject {
 		t.Fatalf("wildcard subscribe = %v, want %s", err, ErrCodeInvalidSubject)
 	}
+
+	// Without the pattern, nobody can publish to these subjects any more.
+	for _, want := range []bool{true, false} {
+		if was, err := c.UnbindSubject(ctx, "orders", "order.>"); err != nil || was != want {
+			t.Fatalf("unbind = (%v, %v), want %v", was, err, want)
+		}
+	}
+	if _, err := c.UnbindSubject(ctx, "orders", "a..b"); !errors.As(err, &serverErr) {
+		t.Fatalf("unbind of an invalid pattern = %v, want a *ServerError", err)
+	}
+	_, err = c.ProduceSubject(ctx, "order.us.created", &Message{Payload: []byte("x")})
+	if !errors.As(err, &serverErr) || serverErr.Code != ErrCodeNoStreamForSubject {
+		t.Fatalf("publish after unbind = %v, want %s", err, ErrCodeNoStreamForSubject)
+	}
 }

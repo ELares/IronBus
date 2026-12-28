@@ -11,6 +11,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 
 ### Added
 
+- **A subject pattern can be removed from a stream.** `unbind_subject` in the Rust client and `UnbindSubject` in the Go client take a binding back (the new request `UnbindSubject`, tag 53, for a user with the scope `admin`). Before, nothing could remove one. The stream stays, with its messages and consumers. A pattern that is not bound to this stream is told as such, by the new code `ERR_SUBJECT_NOT_BOUND` (refs #585).
 - `serve --txn-timeout-ms` (also `IRONBUS_TXN_TIMEOUT_MS`, and `txn_timeout_ms` under `[delivery]` in the config file) says how long a transaction can stay open before the broker rolls it back: 15 minutes by default, and 0 for no limit. The metric `ironbus_transactions_open` is the number of open transactions, and `ironbus_transactions_timed_out_total` counts those that the broker has given up (refs #640).
 - `publish_to_dedup` and `publish_subject_dedup` in the Rust client (the async client has the first one), and `ProduceToDedup` and `ProduceSubjectDedup` in the Go client, publish a message with a number to a named stream, and say whether the broker had it already (refs #638).
 - `ironbus_damage_skips_total` and `ironbus_damage_skipped_records_total` count damaged messages that consumers were moved past, and the alert `IronbusDamagedMessages` watches them (#1074).

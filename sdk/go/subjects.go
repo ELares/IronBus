@@ -2,6 +2,7 @@ package ironbus
 
 import (
 	"context"
+	"errors"
 
 	"github.com/ELares/IronBus/sdk/go/internal/wire"
 )
@@ -12,6 +13,24 @@ import (
 // zero bound streams is ErrCodeNoStreamForSubject and to two or more is
 // ErrCodeAmbiguousSubject.
 func (c *Client) BindSubject(ctx context.Context, stream, pattern string) error {
+	return c.changeBinding(ctx, wire.TagBindSubject, stream, pattern)
+}
+
+// UnbindSubject takes back BindSubject: pattern no longer belongs to stream. It
+// returns whether it did before. Messages for the subjects that match it are
+// refused from now on, unless they belong to a stream by another pattern. The
+// stream stays, with its messages and its consumers. A broker that is older
+// than this request answers with an error.
+func (c *Client) UnbindSubject(ctx context.Context, stream, pattern string) (bool, error) {
+	err := c.changeBinding(ctx, wire.TagUnbindSubject, stream, pattern)
+	var refused *ServerError
+	if errors.As(err, &refused) && refused.Code == ErrCodeSubjectNotBound {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (c *Client) changeBinding(ctx context.Context, tag byte, stream, pattern string) error {
 	body, err := wire.AppendBindSubject(nil, &wire.BindSubjectBody{
 		StreamID: []byte(stream),
 		Pattern:  []byte(pattern),
@@ -19,7 +38,7 @@ func (c *Client) BindSubject(ctx context.Context, stream, pattern string) error 
 	if err != nil {
 		return err
 	}
-	if err := c.send(ctx, wire.TagBindSubject, body); err != nil {
+	if err := c.send(ctx, tag, body); err != nil {
 		return err
 	}
 	return c.expectTag(ctx, wire.TagOk)

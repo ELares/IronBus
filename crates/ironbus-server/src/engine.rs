@@ -976,6 +976,13 @@ pub enum EngineError {
         /// How many bound streams matched (always `>= 2`).
         matched: usize,
     },
+    /// The pattern that a client wants to unbind is not bound to this stream.
+    SubjectNotBound {
+        /// The pattern.
+        pattern: String,
+        /// The name of the stream, empty for the default one.
+        stream: String,
+    },
     /// A transactional half-message verb (#640, V2-M8) was rejected by the pure lifecycle: an
     /// unknown / spent txn id, a conflicting resolve (commit-after-rollback or rollback-after-commit,
     /// which is REFUSED, never flipped), too many concurrently-prepared transactions, or an over-long
@@ -1164,6 +1171,9 @@ impl core::fmt::Display for EngineError {
                 "subject {subject:?} resolves to {matched} bound streams (single-home: a subject must \
                  resolve to exactly one stream; overlap fan-out is opt-in)"
             ),
+            EngineError::SubjectNotBound { pattern, stream } => {
+                write!(f, "the subject pattern {pattern:?} is not bound to the stream {stream:?}")
+            }
             EngineError::Txn(e) => write!(f, "transaction error: {e}"),
             EngineError::TxnCheckUnauthorized => write!(
                 f,
@@ -7494,6 +7504,29 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         self.bindings.bind(self.log.filesystem(), pattern, id)?;
         Ok(self.binding_generation())
+    }
+
+    /// Takes back [`Engine::bind_subject`]. Messages for the subjects that match `pattern` are refused from now on, unless they
+    /// belong to a stream by another pattern. The stream stays, with its messages and consumers, also those that have
+    /// subscribed by such a subject.
+    ///
+    /// # Errors
+    /// [`EngineError::SubjectNotBound`] if `pattern` is not bound to `stream`, [`EngineError::InvalidSubject`] or
+    /// [`EngineError::InvalidStreamName`], or what writing the file returns. The bindings have not changed then.
+    pub fn unbind_subject(&mut self, stream: &str, pattern: &str) -> Result<(), EngineError> {
+        SubjectPattern::parse(pattern)?;
+        let id = if stream.is_empty() {
+            StreamId::default_stream()
+        } else {
+            StreamId::named(stream)?
+        };
+        if self.bindings.unbind(self.log.filesystem(), pattern, &id)? {
+            return Ok(());
+        }
+        Err(EngineError::SubjectNotBound {
+            pattern: pattern.to_string(),
+            stream: stream.to_string(),
+        })
     }
 
     /// Resolves the literal `subject` to a single bound stream under the FAIL-CLOSED single-home default
@@ -27149,6 +27182,49 @@ mod tests {
             produce_subject(&mut e2, "order.us.created", b"o0").unwrap(),
             Offset::new(0)
         );
+    }
+
+    /// Without its binding, a subject belongs to no stream, also after a restart. What was published to it stays where it is.
+    #[test]
+    fn a_subject_can_be_unbound() {
+        let fs = InMemoryFs::new();
+        let open = || Engine::open(fs.clone(), ManualClock::new(), config(10, 5)).unwrap();
+        let mut e = open();
+        for (stream, pattern) in [("orders", "order.>"), ("orders", "refund.*"), ("", "log.*")] {
+            e.bind_subject(stream, pattern).unwrap();
+        }
+        for subject in ["order.new", "refund.new", "log.new"] {
+            produce_subject(&mut e, subject, b"message").unwrap();
+        }
+        let generation = e.binding_generation();
+        for (stream, pattern, expected) in [
+            ("orders", "order.>", None),
+            ("orders", "order.>", Some("ERR_SUBJECT_NOT_BOUND")),
+            ("orders", "order.*", Some("ERR_SUBJECT_NOT_BOUND")),
+            ("orders", "log.*", Some("ERR_SUBJECT_NOT_BOUND")),
+            ("missing", "refund.*", Some("ERR_SUBJECT_NOT_BOUND")),
+            ("orders", "a..b", Some("ERR_INVALID_SUBJECT")),
+            ("no name", "a.b", Some("ERR_INVALID_STREAM_NAME")),
+            ("", "log.*", None),
+        ] {
+            let refusal = e.unbind_subject(stream, pattern).err();
+            let code = refusal.as_ref().map(|error| error.code().as_str());
+            assert_eq!(code, expected, "{stream:?}, {pattern}");
+        }
+        assert_eq!(e.binding_generation(), generation + 2);
+        for messages in [2, 3] {
+            for subject in ["order.new", "log.new"] {
+                let error = produce_subject(&mut e, subject, b"message").unwrap_err();
+                assert_eq!(error.code().as_str(), "ERR_NO_STREAM_FOR_SUBJECT");
+            }
+            produce_subject(&mut e, "refund.new", b"message").unwrap();
+            assert_eq!(e.stream_head("orders"), Offset::new(messages + 1));
+            drop(e);
+            e = open();
+            assert_eq!(e.binding_count(), 1);
+        }
+        assert_eq!(e.stream_head(""), Offset::new(1));
+        assert!(!e.stream_exists("missing"));
     }
 
     #[test]

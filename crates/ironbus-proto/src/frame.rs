@@ -514,6 +514,11 @@ pub enum FrameType {
     /// `pause_ms: u64 LE`). A NEW append-only tag an old client never sends; tags 1-51 are
     /// byte-for-byte unchanged.
     PauseGroup,
+    /// A client takes back a [`FrameType::BindSubject`]: a pattern no longer belongs to a stream. The body is the same,
+    /// a [`crate::message::BindSubjectBody`]. The stream, its messages and its consumers stay. The answer is
+    /// [`FrameType::Ok`], or [`FrameType::Err`] with the code `ERR_SUBJECT_NOT_BOUND` if this pattern was not bound to this
+    /// stream. A broker that does not know this request says so and changes nothing.
+    UnbindSubject,
 }
 
 impl FrameType {
@@ -573,6 +578,7 @@ impl FrameType {
             FrameType::RaftAuth => 50,
             FrameType::DataPlaneAuth => 51,
             FrameType::PauseGroup => 52,
+            FrameType::UnbindSubject => 53,
         }
     }
 
@@ -634,6 +640,7 @@ impl FrameType {
             50 => FrameType::RaftAuth,
             51 => FrameType::DataPlaneAuth,
             52 => FrameType::PauseGroup,
+            53 => FrameType::UnbindSubject,
             _ => return None,
         })
     }
@@ -766,7 +773,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const ALL_TYPES: [FrameType; 52] = [
+    const ALL_TYPES: [FrameType; 53] = [
         FrameType::Connect,
         FrameType::Info,
         FrameType::Ping,
@@ -819,6 +826,7 @@ mod tests {
         FrameType::RaftAuth,
         FrameType::DataPlaneAuth,
         FrameType::PauseGroup,
+        FrameType::UnbindSubject,
     ];
 
     #[test]
@@ -829,8 +837,10 @@ mod tests {
             assert!(seen.insert(tag), "duplicate tag {tag}");
             assert_eq!(FrameType::from_u8(tag), Some(ty));
         }
-        assert_eq!(FrameType::from_u8(0), None);
-        assert_eq!(FrameType::from_u8(255), None);
+        for tag in 0..=255 {
+            assert_eq!(FrameType::from_u8(tag).is_some(), seen.contains(&tag));
+        }
+        assert!(seen.into_iter().eq(1..=53), "there is a gap");
     }
 
     #[test]
@@ -889,6 +899,7 @@ mod tests {
         assert_eq!(FrameType::RaftAuth.as_u8(), 50);
         assert_eq!(FrameType::DataPlaneAuth.as_u8(), 51);
         assert_eq!(FrameType::PauseGroup.as_u8(), 52);
+        assert_eq!(FrameType::UnbindSubject.as_u8(), 53);
     }
 
     #[test]
@@ -911,8 +922,7 @@ mod tests {
         // TxnPrepare/TxnCommit/TxnRollback (#640, V2-M8); 47-49 are the back-check verbs
         // TxnCheck/TxnCheckResult/TxnListen (#640 part 2); 50 is the RaftAuth interim-peer-auth tag
         // (#1067 Inc 2); 51 is the DataPlaneAuth interim data-plane peer-auth tag (#1067 Inc 3); 52 is
-        // the consumer PauseGroup verb (#771, V2-M1); 53 is now the next-free (still unknown) tag, so
-        // it frames but is not known.
+        // the consumer PauseGroup verb (#771, V2-M1).
         assert_eq!(FrameType::from_u8(37), Some(FrameType::AckReplicated));
         assert_eq!(
             FrameType::from_u8(38),
@@ -932,7 +942,6 @@ mod tests {
         assert_eq!(FrameType::from_u8(50), Some(FrameType::RaftAuth));
         assert_eq!(FrameType::from_u8(51), Some(FrameType::DataPlaneAuth));
         assert_eq!(FrameType::from_u8(52), Some(FrameType::PauseGroup));
-        assert_eq!(FrameType::from_u8(53), None);
         for ty in [
             FrameType::BindSubject,
             FrameType::PubSubject,
@@ -979,8 +988,7 @@ mod tests {
         // CommittedHwQuery confirm (#739); 44-46 are the transactional half-message verbs (#640); 47-48
         // are the back-check verbs TxnCheck/TxnCheckResult/TxnListen (#640 part 2); 50 is the RaftAuth
         // interim-peer-auth tag (#1067 Inc 2); 51 is the DataPlaneAuth data-plane peer-auth tag
-        // (#1067 Inc 3); 52 is the consumer PauseGroup verb (#771); 53 is the next-free (still
-        // unknown) tag.
+        // (#1067 Inc 3); 52 is the consumer PauseGroup verb (#771).
         assert_eq!(FrameType::from_u8(37), Some(FrameType::AckReplicated));
         assert_eq!(
             FrameType::from_u8(38),
@@ -1000,7 +1008,6 @@ mod tests {
         assert_eq!(FrameType::from_u8(50), Some(FrameType::RaftAuth));
         assert_eq!(FrameType::from_u8(51), Some(FrameType::DataPlaneAuth));
         assert_eq!(FrameType::from_u8(52), Some(FrameType::PauseGroup));
-        assert_eq!(FrameType::from_u8(53), None);
         for ty in [
             FrameType::StreamDeclare,
             FrameType::StreamInfo,
@@ -1049,7 +1056,7 @@ mod tests {
         // ADDITIVE: tags 1-43 are byte-for-byte unchanged, and a non-transactional client never sends
         // them; 47-49 are the back-check verbs (#640 part 2), 50 is the RaftAuth peer-auth tag
         // (#1067 Inc 2), 51 is the DataPlaneAuth data-plane peer-auth tag (#1067 Inc 3), 52 is the
-        // consumer PauseGroup verb (#771), 53 is the next-free (still unknown) tag.
+        // consumer PauseGroup verb (#771).
         assert_eq!(FrameType::TxnPrepare.as_u8(), 44);
         assert_eq!(FrameType::TxnCommit.as_u8(), 45);
         assert_eq!(FrameType::TxnRollback.as_u8(), 46);
@@ -1083,8 +1090,7 @@ mod tests {
         // ADDITIVE: tags 1-46 are byte-for-byte unchanged, and a client that never registers a
         // transaction-state listener never sees or sends them; 50 is the RaftAuth peer-auth tag
         // (#1067 Inc 2), 51 is the DataPlaneAuth data-plane peer-auth tag (#1067 Inc 3), 52 is the
-        // consumer PauseGroup verb (#771), 53 is the next-free (still unknown) tag, so it frames
-        // but is not a known type.
+        // consumer PauseGroup verb (#771).
         assert_eq!(FrameType::TxnCheck.as_u8(), 47);
         assert_eq!(FrameType::TxnCheckResult.as_u8(), 48);
         assert_eq!(FrameType::TxnListen.as_u8(), 49);
@@ -1094,7 +1100,6 @@ mod tests {
         assert_eq!(FrameType::from_u8(50), Some(FrameType::RaftAuth));
         assert_eq!(FrameType::from_u8(51), Some(FrameType::DataPlaneAuth));
         assert_eq!(FrameType::from_u8(52), Some(FrameType::PauseGroup));
-        assert_eq!(FrameType::from_u8(53), None);
         for ty in [
             FrameType::TxnCheck,
             FrameType::TxnCheckResult,
@@ -1173,7 +1178,6 @@ mod tests {
         assert_eq!(FrameType::from_u8(50), Some(FrameType::RaftAuth));
         assert_eq!(FrameType::from_u8(51), Some(FrameType::DataPlaneAuth));
         assert_eq!(FrameType::from_u8(52), Some(FrameType::PauseGroup));
-        assert_eq!(FrameType::from_u8(53), None);
         for ty in [FrameType::StreamFetch, FrameType::StreamCommit] {
             let mut buf = Vec::new();
             encode_frame(ty, b"\x07\x08", &mut buf).unwrap();
@@ -1225,7 +1229,6 @@ mod tests {
         assert_eq!(FrameType::from_u8(50), Some(FrameType::RaftAuth));
         assert_eq!(FrameType::from_u8(51), Some(FrameType::DataPlaneAuth));
         assert_eq!(FrameType::from_u8(52), Some(FrameType::PauseGroup));
-        assert_eq!(FrameType::from_u8(53), None);
         let mut buf = Vec::new();
         encode_frame(FrameType::DeliverBatch, b"\x09\x0a", &mut buf).unwrap();
         match decode_frame(&buf).unwrap() {
@@ -1420,7 +1423,7 @@ mod tests {
         /// An unknown type tag still decodes at the envelope level (forward compatibility):
         /// the body and length are recovered; only `from_u8` reports it unknown.
         #[test]
-        fn an_unknown_type_tag_still_frames(tag in 53u8..=255, body in prop::collection::vec(any::<u8>(), 0..256)) {
+        fn an_unknown_type_tag_still_frames(tag in 54u8..=255, body in prop::collection::vec(any::<u8>(), 0..256)) {
             let frame_len = 1u32 + u32::try_from(body.len()).unwrap();
             let mut buf = frame_len.to_le_bytes().to_vec();
             buf.push(tag);

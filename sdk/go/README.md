@@ -33,7 +33,8 @@ for _, m := range res.Messages {
   8 MiB cap before allocation plus an aggregate fetch-window ceiling).
 - Named streams: `DeclareStream` / `QueryStream` / `ProduceTo` /
   `SubscribeTo`; subjects incl. `*`/`>` wildcard BIND patterns:
-  `BindSubject` / `ProduceSubject` / `SubscribeSubject`. `ProduceToDedup` and
+  `BindSubject` / `ProduceSubject` / `SubscribeSubject`, and `UnbindSubject`
+  takes a pattern back. `ProduceToDedup` and
   `ProduceSubjectDedup` do the same for messages with a number, which the
   broker stores only once. A named-stream or
   subject binding is drained with the per-record Flow verb (tag 10)
