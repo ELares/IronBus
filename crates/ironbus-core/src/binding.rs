@@ -43,6 +43,8 @@
 //! `ironbus-core`'s IO-free invariant (enforced by `tools/io-free-check`). The wire framing and the
 //! storage-side wiring (mapping the resolved `T` to a real stream log) land in `ironbus-server`.
 
+use std::collections::BTreeSet;
+
 use crate::resolve_cache::ResolveCache;
 use crate::subject::Subject;
 use crate::sublist::SublistSnapshot;
@@ -96,22 +98,20 @@ impl<T> Resolution<T> {
 /// [`Resolution::Ambiguous`]. This is the one place the single-home policy lives, shared by the cached
 /// and uncached resolve paths so they can never disagree.
 ///
-/// The slice is the trie's match result for a literal subject (every bound stream whose pattern matched).
-/// It is reduced WITHOUT allocating and without inspecting target identity beyond counting — two
-/// DISTINCT streams binding the same subject is ambiguous, and so is one stream that (pathologically)
-/// registered two patterns both matching the subject; either way a single record cannot pick one
-/// destination, so both are refused under the single-home default. (Deduplicating a single stream that
-/// matched via two of its own patterns into one route is a refinement the binding API avoids by not
-/// registering a stream's overlapping patterns; it is called out in the #585 scope, not silently
-/// collapsed here.)
+/// The slice is the trie's match result for a literal subject: the target of each pattern that matches it. So a stream is
+/// in it several times if more than one of its patterns match, for example `order.>` and `order.us.*`. It is still the only
+/// stream for this subject then.
 #[must_use]
-pub fn single_home<T: Clone>(matched: &[T]) -> Resolution<T> {
-    match matched {
-        [] => Resolution::NoStream,
-        [one] => Resolution::Routed(one.clone()),
-        many => Resolution::Ambiguous {
-            matched: many.len(),
-        },
+pub fn single_home<T: Clone + Ord>(matched: &[T]) -> Resolution<T> {
+    let Some(first) = matched.first() else {
+        return Resolution::NoStream;
+    };
+    if matched.iter().all(|stream| stream == first) {
+        return Resolution::Routed(first.clone());
+    }
+    let streams: BTreeSet<_> = matched.iter().collect();
+    Resolution::Ambiguous {
+        matched: streams.len(),
     }
 }
 
@@ -122,7 +122,7 @@ pub fn single_home<T: Clone>(matched: &[T]) -> Resolution<T> {
 /// This is the uncached twin of [`resolve_single_home_cached`] and shares the exact [`single_home`]
 /// reduction, so the two return identical outcomes for the same subject + routing table.
 #[must_use]
-pub fn resolve_single_home<T: Clone>(
+pub fn resolve_single_home<T: Clone + Ord>(
     snapshot: &SublistSnapshot<T>,
     subject: &Subject<'_>,
 ) -> Resolution<T> {
@@ -147,7 +147,7 @@ pub fn resolve_single_home<T: Clone>(
 /// stale stream: the next resolve sees the advanced [`SublistSnapshot`](crate::sublist) generation, drops
 /// the cached answer, and re-resolves against the new table.
 #[must_use]
-pub fn resolve_single_home_cached<T: Clone>(
+pub fn resolve_single_home_cached<T: Clone + Ord>(
     cache: &mut ResolveCache<T>,
     snapshot: &SublistSnapshot<T>,
     subject: &Subject<'_>,
@@ -223,6 +223,32 @@ mod tests {
         assert_eq!(
             single_home(&[7u32, 8, 9]),
             Resolution::Ambiguous { matched: 3 }
+        );
+    }
+
+    /// Several patterns of one stream can match a subject. That says no less clearly where it belongs.
+    #[test]
+    fn a_stream_with_several_matching_patterns_counts_once() {
+        let one = [("order.>", 1), ("order.us.*", 1), ("order.us.created", 1)];
+        let two = [&one[..], &[("*.us.*", 2), (">", 2)]].concat();
+        for (entries, expected) in [
+            (&one[..], Resolution::Routed(1)),
+            (&two[..], Resolution::Ambiguous { matched: 2 }),
+        ] {
+            let snap = SublistSnapshot::new(bindings(entries));
+            let mut cache = ResolveCache::new();
+            let subj = subject("order.us.created");
+            assert_eq!(resolve_single_home(&snap, &subj), expected);
+            let cached = resolve_single_home_cached(&mut cache, &snap, &subj);
+            assert_eq!(cached, expected);
+        }
+        assert_eq!(
+            single_home(&[7, 8, 7]),
+            Resolution::Ambiguous { matched: 2 }
+        );
+        assert_eq!(
+            single_home(&[7, 7, 8]),
+            Resolution::Ambiguous { matched: 2 }
         );
     }
 
