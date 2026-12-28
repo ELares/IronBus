@@ -11,7 +11,7 @@
 
 use crate::bench::{
     bench_subject_name, fill_payload, percentiles_us, AckMode, BenchConfig, BenchReport, Bound,
-    ConsumeTier, Mode, BENCH_NAMESPACE_PREFIX, ROUND_TRIP_TOKEN_LEN,
+    ConsumeTier, Mode, Place, BENCH_NAMESPACE_PREFIX, ROUND_TRIP_TOKEN_LEN,
 };
 use crate::{
     context, login, materialized_config_line, open_disk_engine, open_memory_engine, CliError,
@@ -24,9 +24,11 @@ use ironbus_proto::message::{gap_reason, ConsumeTier as ProtoConsumeTier, PubBod
 use ironbus_server::actor::{spawn_actor_with_gather, DEFAULT_CHANNEL_BOUND};
 use ironbus_server::server::serve;
 use ironbus_storage::fs::{EphemeralFs, Filesystem, StdFs};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +51,9 @@ pub fn execute(cfg: &BenchConfig) -> Result<BenchReport, CliError> {
         Some(addr) => {
             let mut cfg = cfg.clone();
             cfg.client = context::resolve_client_config(addr, &cfg.login)?;
+            if cfg.mode.measures_latency() {
+                cfg.place = find_place(&cfg, addr)?;
+            }
             drive_load(&cfg, addr)
         }
         None => execute_isolated(cfg),
@@ -372,6 +377,44 @@ fn drive_load(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError> {
         Mode::Subscribe => run_subscribe(cfg, addr),
         Mode::RoundTrip => run_round_trip(cfg, addr),
     }
+}
+
+/// Moves the group of this run beyond everything that a live broker has already. Otherwise, the run would read all of that
+/// first, and count it. A message that is not part of the run shows where to begin.
+fn find_place(cfg: &BenchConfig, addr: &str) -> Result<Place, CliError> {
+    let marker = PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload: b"ironbus bench",
+    };
+    let before = connect(cfg, addr)?
+        .produce(&marker)
+        .map_err(|e| classify(addr, "producing to", &e))?;
+    let start = before + 1;
+    // Only a streaming consumer can go to any position. It leaves the group before the run uses it in another way.
+    let mut consumer = connect_streaming(cfg, addr)?;
+    subscribe_group(&mut consumer, addr, &cfg.group)?;
+    consumer
+        .stream_commit(&cfg.group, start)
+        .and_then(|()| consumer.unsubscribe())
+        .map_err(|e| classify(addr, "moving the group on", &e))?;
+    Ok(Place {
+        start,
+        first_number: RandomState::new().build_hasher().finish(),
+    })
+}
+
+/// Whether a message is one of this run. Others can publish to a live broker at the same time.
+fn is_own(cfg: &BenchConfig, payload: &[u8]) -> bool {
+    const MOST_MESSAGES: u64 = 1 << 40;
+    let number = payload.get(8..16).and_then(|bytes| bytes.try_into().ok());
+    number.is_some_and(|number| {
+        u64::from_le_bytes(number).wrapping_sub(cfg.place.first_number) < MOST_MESSAGES
+    })
 }
 
 /// Connects a client to `addr`.
@@ -757,7 +800,7 @@ fn publish_plain_loop(
         let seq = seq_base + produced;
         fill_payload(&mut payload, cfg.payload_shape, seq, ROUND_TRIP_TOKEN_LEN);
         stamp_seq(&mut payload, seq);
-        samples.push(produce_one(client, addr, &mut payload, started)?);
+        samples.push(produce_one(client, addr, &mut payload, started)?.0);
         produced += 1;
         pace(rate_hz, produced, started);
     }
@@ -1164,7 +1207,7 @@ fn preload_plain(cfg: &BenchConfig, addr: &str, preload: u64) -> Result<(), CliE
         for i in 0..n {
             let mut b = vec![0u8; cfg.payload_bytes];
             fill_payload(&mut b, cfg.payload_shape, seq + i, ROUND_TRIP_TOKEN_LEN);
-            stamp_seq(&mut b, seq + i);
+            stamp_seq(&mut b, cfg.place.first_number.wrapping_add(seq + i));
             bufs.push(b);
         }
         let bodies: Vec<PubBody<'_>> = bufs
@@ -1223,7 +1266,7 @@ fn preload_subjects(cfg: &BenchConfig, addr: &str, preload: u64, n: u32) -> Resu
     for seq in 0..preload {
         let slot = usize::try_from(seq % slots).unwrap_or(0);
         fill_payload(&mut payload, cfg.payload_shape, seq, ROUND_TRIP_TOKEN_LEN);
-        stamp_seq(&mut payload, seq);
+        stamp_seq(&mut payload, cfg.place.first_number.wrapping_add(seq));
         let result = producer.publish_subject(
             &subjects[slot],
             &PubBody {
@@ -1261,11 +1304,14 @@ fn preload_subjects(cfg: &BenchConfig, addr: &str, preload: u64, n: u32) -> Resu
 /// records producer-to-consumer latency through the real #6 path, so the fsync cost is honest.
 fn run_round_trip(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError> {
     let started = Instant::now();
+    // The offset after the newest message of the producer.
+    let end = Arc::new(AtomicU64::new(0));
 
     // The producer runs on its own thread so the consumer can drain concurrently (the round trip).
     let producer_handle = {
         let cfg = cfg.clone();
         let addr = addr.to_string();
+        let end = Arc::clone(&end);
         std::thread::Builder::new()
             .name("ironbus-bench-producer".to_string())
             .spawn(move || -> Result<(u64, Vec<u64>), CliError> {
@@ -1280,8 +1326,14 @@ fn run_round_trip(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError
                         produced,
                         ROUND_TRIP_TOKEN_LEN,
                     );
-                    stamp_seq(&mut payload, produced);
-                    fsync_samples.push(produce_one(&mut pub_client, &addr, &mut payload, started)?);
+                    let number = cfg.place.first_number.wrapping_add(produced);
+                    stamp_seq(&mut payload, number);
+                    let (latency, stored_at) =
+                        produce_one(&mut pub_client, &addr, &mut payload, started)?;
+                    fsync_samples.push(latency);
+                    if let Some(offset) = stored_at {
+                        end.store(offset + 1, Ordering::Release);
+                    }
                     produced += 1;
                     pace(cfg.target_rate_hz, produced, started);
                 }
@@ -1295,6 +1347,7 @@ fn run_round_trip(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError
     subscribe_group(&mut consumer, addr, &cfg.group)?;
     let mut latencies: Vec<u64> = Vec::new();
     let mut recorded: u64 = 0;
+    let mut position: u64 = 0;
     loop {
         // Before the fetch, so that an empty one means that nothing is left. The producer can also have ended with an
         // error, and then nothing more comes either.
@@ -1302,18 +1355,21 @@ fn run_round_trip(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError
         let fetched = fetch_batch(&mut consumer, addr, cfg.fetch_batch)?;
         let now = Instant::now();
         for m in &fetched.messages {
-            if let Some(sent) = read_round_trip_time(&m.payload, started) {
+            let sent = read_round_trip_time(&m.payload, started);
+            if let Some(sent) = sent.filter(|_| is_own(cfg, &m.payload)) {
                 let latency_ns =
                     u64::try_from(now.duration_since(sent).as_nanos()).unwrap_or(u64::MAX);
                 latencies.push(latency_ns);
                 recorded += 1;
             }
+            position = position.max(m.offset + 1);
             ack_one(&mut consumer, addr, m.offset, m.generation)?;
         }
+        // Others can go on publishing for good, so an empty answer may never come.
+        if is_produced && (fetched.messages.is_empty() || position >= end.load(Ordering::Acquire)) {
+            break;
+        }
         if fetched.messages.is_empty() {
-            if is_produced {
-                break;
-            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -1354,21 +1410,22 @@ const DRAINED_GRACE_POLLS: u32 = 100;
 
 /// Whether [`drain`] should stop. Pure so the termination logic is unit-tested without a broker.
 ///
-/// Count bound: stop once the queue is drained (`empty_streak > 0`, the last fetch was empty) AND
-/// either every expected record arrived (the normal full drain) OR the queue has stayed empty for
-/// [`DRAINED_GRACE_POLLS`] (the rest were SHED under the broker's byte cap and will never arrive --
+/// Count bound: stop once every expected record arrived and a fetch had none of this run (`has_own`; on a
+/// live broker, others can go on publishing, so an empty fetch may never come), OR the queue has stayed empty for
+/// [`DRAINED_GRACE_POLLS`] (the rest were SHED under the broker's byte cap and will never arrive:
 /// the producer already finished, so a sustained-empty queue cannot refill). Without the grace, a
 /// shed/lossy preload hangs the drain forever waiting for `recorded >= expected`.
 fn drain_should_stop(
     bound: Bound,
     recorded: u64,
     expected: u64,
+    has_own: bool,
     empty_streak: u32,
     drain_started: Instant,
 ) -> bool {
     match bound {
         Bound::Count(_) => {
-            empty_streak > 0 && (recorded >= expected || empty_streak >= DRAINED_GRACE_POLLS)
+            (!has_own && recorded >= expected) || empty_streak >= DRAINED_GRACE_POLLS
         }
         Bound::Duration(d) => drain_started.elapsed() >= d,
     }
@@ -1431,14 +1488,16 @@ fn drain(
             }
         }
         acks.clear();
+        let recorded_before = recorded;
         for m in &fetched.messages {
-            if let Some(sent) = read_round_trip_time(&m.payload, produce_started) {
+            let sent = read_round_trip_time(&m.payload, produce_started);
+            if let Some(sent) = sent.filter(|_| is_own(cfg, &m.payload)) {
                 // The read-back latency: time from the message's produce instant to its delivery.
                 let latency_ns = u64::try_from(now.saturating_duration_since(sent).as_nanos())
                     .unwrap_or(u64::MAX);
                 latencies.push(latency_ns);
+                recorded += 1;
             }
-            recorded += 1;
             match cfg.consume_ack {
                 // FAIR (#464): collect this batch's leases and settle them ALL in one pipelined
                 // `ack_many` round-trip below, so the drain measures fetch + batch-ack throughput
@@ -1463,7 +1522,15 @@ fn drain(
         } else {
             0
         };
-        if drain_should_stop(cfg.bound, recorded, expected, empty_streak, drain_started) {
+        let has_own = recorded > recorded_before;
+        if drain_should_stop(
+            cfg.bound,
+            recorded,
+            expected,
+            has_own,
+            empty_streak,
+            drain_started,
+        ) {
             break;
         }
         if fetched.messages.is_empty() {
@@ -1519,6 +1586,7 @@ fn drain_streaming(
     let stream_cfg = StreamConsumerConfig {
         max_records: cfg.fetch_batch,
         max_bytes: 0,
+        start_offset: cfg.place.start,
         read_ahead: true,
         ..StreamConsumerConfig::default()
     };
@@ -1532,20 +1600,30 @@ fn drain_streaming(
             .next_batch()
             .map_err(|e| classify(addr, "streaming-fetching from", &e))?;
         let now = Instant::now();
+        let recorded_before = recorded;
         for m in &batch.messages {
-            if let Some(sent) = read_round_trip_time(&m.payload, produce_started) {
+            let sent = read_round_trip_time(&m.payload, produce_started);
+            if let Some(sent) = sent.filter(|_| is_own(cfg, &m.payload)) {
                 let latency_ns = u64::try_from(now.saturating_duration_since(sent).as_nanos())
                     .unwrap_or(u64::MAX);
                 latencies.push(latency_ns);
+                recorded += 1;
             }
-            recorded += 1;
         }
         empty_streak = if batch.messages.is_empty() {
             empty_streak.saturating_add(1)
         } else {
             0
         };
-        if drain_should_stop(cfg.bound, recorded, expected, empty_streak, drain_started) {
+        let has_own = recorded > recorded_before;
+        if drain_should_stop(
+            cfg.bound,
+            recorded,
+            expected,
+            has_own,
+            empty_streak,
+            drain_started,
+        ) {
             break;
         }
         if batch.messages.is_empty() {
@@ -1680,13 +1758,14 @@ fn read_round_trip_time(payload: &[u8], started: Instant) -> Option<Instant> {
 /// its `PubAck` only after the covering group-commit `fdatasync` completes (invariant I2), so this
 /// is the honest per-op durable write cost, the basis of the reported fsync cost. Maps a fatal
 /// client error to the frozen exit codes; a non-fatal capacity shed is tolerated (the overload
-/// workload) and reported with the elapsed time so the shed path is still timed.
+/// workload) and reported with the elapsed time so the shed path is still timed. Also returns the
+/// offset of the message, unless it was shed.
 fn produce_one(
     client: &mut Client,
     addr: &str,
     payload: &mut [u8],
     started: Instant,
-) -> Result<u64, CliError> {
+) -> Result<(u64, Option<u64>), CliError> {
     stamp_send_time(payload, started);
     let call_start = Instant::now();
     let result = client.produce(&PubBody {
@@ -1700,8 +1779,8 @@ fn produce_one(
     });
     let latency_ns = u64::try_from(call_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
     match result {
-        Ok(_) => Ok(latency_ns),
-        Err(e) if is_shed(&e) => Ok(latency_ns),
+        Ok(offset) => Ok((latency_ns, Some(offset))),
+        Err(e) if is_shed(&e) => Ok((latency_ns, None)),
         Err(e) => Err(classify(addr, "producing to", &e)),
     }
 }
@@ -2131,21 +2210,23 @@ mod tests {
 
     #[test]
     fn drain_stops_on_full_count_and_on_shed_but_not_before_caught_up() {
-        let t = Instant::now();
+        let stops = |recorded, has_own, empty_streak| {
+            let bound = Bound::Count(500);
+            drain_should_stop(bound, recorded, 500, has_own, empty_streak, Instant::now())
+        };
         // Full drain: every expected record arrived and the queue is empty -> stop.
-        assert!(drain_should_stop(Bound::Count(500), 500, 500, 1, t));
-        // Still receiving (last fetch non-empty -> streak 0): keep going.
-        assert!(!drain_should_stop(Bound::Count(500), 200, 500, 0, t));
+        assert!(stops(500, false, 1));
+        // The same if others go on publishing, so that the queue is never empty.
+        assert!(stops(500, false, 0));
+        // Still receiving: keep going.
+        assert!(!stops(500, true, 0));
+        assert!(!stops(200, true, 0));
         // Caught up but short of expected after only a brief empty: could be transient, keep waiting.
-        assert!(!drain_should_stop(Bound::Count(500), 200, 500, 1, t));
+        assert!(!stops(200, false, 1));
+        // Only messages of others for a while, but ours are still to come.
+        assert!(!stops(200, false, 0));
         // Sustained-empty below expected (records were shed): stop instead of hanging forever.
-        assert!(drain_should_stop(
-            Bound::Count(500),
-            200,
-            500,
-            DRAINED_GRACE_POLLS,
-            t
-        ));
+        assert!(stops(200, false, DRAINED_GRACE_POLLS));
     }
 
     use super::DataDirGuard;

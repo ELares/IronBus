@@ -15,9 +15,13 @@
 // readable.
 #![allow(clippy::doc_markdown)]
 
+mod broker;
+
+use broker::{message, Broker};
+use ironbus_client::Client;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The freshly-built `ironbus` binary (Cargo sets this for the crate's integration tests).
 const BIN: &str = env!("CARGO_BIN_EXE_ironbus");
@@ -75,6 +79,7 @@ fn run_bench_in(tmp: &PrivateTmp, args: &[&str]) -> Output {
         .arg("bench")
         .args(args)
         .env("TMPDIR", tmp.path())
+        .env("IRONBUS_CONFIG", tmp.path().join("contexts.toml"))
         .output()
         .expect("spawn ironbus bench")
 }
@@ -669,4 +674,54 @@ fn human_output_describes_the_isolated_target() {
     );
     assert!(stdout.contains("ironbus-bench-"), "stdout: {stdout}");
     assert!(stdout.contains("fsync cost"), "stdout: {stdout}");
+}
+
+/// Others use a live broker, too: before the run, and at the same time.
+#[test]
+fn a_live_run_counts_its_own_messages_only() {
+    struct Ended<'a>(&'a AtomicBool);
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let tmp = PrivateTmp::new();
+    // Without a sync for each message, one publisher is faster than a consumer that confirms each one.
+    let settings = ["--durability-level", "none", "--async-loss-ack"];
+    let broker = Broker::start(&tmp.path().join("data"), &settings);
+    let addr = broker.addr();
+    let publish = |count: u32, has_ended: &AtomicBool| {
+        let mut client = Client::connect(addr).unwrap();
+        for _ in 0..count {
+            if has_ended.load(Ordering::Relaxed) {
+                break;
+            }
+            client.produce(&message(&[7; 100])).unwrap();
+        }
+    };
+    let has_ended = AtomicBool::new(false);
+    publish(500, &has_ended);
+    std::thread::scope(|scope| {
+        let _ended = Ended(&has_ended);
+        let others = scope.spawn(|| publish(1_000_000, &has_ended));
+        for (arguments, expected) in [
+            ("--mode round-trip", 20.0),
+            ("--mode subscribe", 20.0),
+            ("--mode subscribe --per-message-ack", 20.0),
+            ("--mode subscribe --consume-tier streaming", 20.0),
+            ("--mode subscribe --subjects 2 --filter bench.s0", 10.0),
+        ] {
+            let mut all = vec!["--count", "20", "--json", "--addr", addr];
+            all.push("--i-understand-this-is-live");
+            all.extend(arguments.split(' '));
+            let output = run_bench_in(&tmp, &all);
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{arguments}: {output:?}");
+            assert_eq!(json_number(&report, "produced"), Some(20.0), "{report}");
+            let recorded = json_number(&report, "recorded");
+            assert_eq!(recorded, Some(expected), "{arguments}: {report}");
+        }
+        assert!(!others.is_finished(), "the others have stopped publishing");
+    });
 }
