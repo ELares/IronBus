@@ -21,7 +21,8 @@ The sections below mark each part honestly.
 > direction and the structured body are specified, not implemented (#72-impl /
 > #11).** IronBus **today** ships a `Flow` frame (tag 10) whose body is a single
 > four-byte little-endian `u32` credit and nothing else: there is no direction
-> flag, no byte budget, and no pause bit on the wire. The credit accounting, the
+> flag, no byte budget, and no pause bit in it. (A consumer that wants to limit the
+> bytes of an answer, or the time for it, sends a `Fetch` instead, tag 23.) The credit accounting, the
 > zero-credit hold, and the reconnect reset described in
 > [Part 1](#part-1-the-consumer-credit-direction-flow) are **real and cited to the
 > source**. The structured body, the PFLOW producer direction, the byte budget,

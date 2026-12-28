@@ -332,14 +332,16 @@ the last one there (`Producers` in `crates/ironbus-storage/src/producers.rs`).
 **Statement.** Exactly one logical writer mints offsets and owns the active
 segment file descriptor at a time.
 
-**Why it holds.** The engine is synchronous and owns the one `Log`; the network
-server wraps it behind a `Mutex` (`SharedEngine = Arc<Mutex<Engine>>`), so all
-access is serialized and one append actor owns the engine. The `SegmentWriter`
-is the single owner of the active segment's file handle; readers open their own
-handles and never write.
+**Why it holds.** One thread, the append actor, owns the `Engine` with all its logs.
+The connections have threads of their own, and send it what it should do through a
+queue. So nothing else ever writes to a log. Two other threads help it, but give no
+message its offset: one calls `fdatasync` for a file that the actor has written, and
+one writes what compaction leaves of finished segments into new files. The
+`SegmentWriter` is the single owner of the active segment's file handle; readers open
+their own handles and never write.
 
-**Where.** `SharedEngine` (the `Mutex`-serialized engine) in
-`crates/ironbus-server/src/server.rs`; the single-writer comment in
+**Where.** The actor in `crates/ironbus-server/src/actor.rs`, and its helper in
+`crates/ironbus-server/src/flusher.rs`; the single-writer comment in
 `crates/ironbus-server/src/engine.rs`; the single-owner `SegmentWriter` and the
 single-writer note in `crates/ironbus-storage/src/{segment,log}.rs`; the
 `Offset` doc ("assigned by the single append actor") in
@@ -446,21 +448,9 @@ is open work tracked under the invariant-checker harness, #120.
 These are named in the issue or the README but are not enforced in code today.
 Listed so a contributor does not mistake a spec for a guarantee.
 
-- **Opt-in ack-on-buffer durability levels (I2 exception): IMPLEMENTED.** The
-  README lists `fdatasync` (default), `interval`, and `none` durability modes. All
-  are now implemented (#341, #379): `sync` (the fsync-before-ack default that holds
-  I2), plus the strictly opt-in `interval` (bounded loss), `async`, and `none`
-  (unbounded loss, gated behind `--async-loss-ack`) levels. They are the
-  explicitly-labeled, off-by-default exception to I2; I2 above is conditioned on
-  `durability_level=sync`. Tracking: durability #6, #341, #379. No longer pending.
-
-- **Persistent producer-id high-water (part of I6, #33): IMPLEMENTED for the default
-  stream and for named streams.** The opt-in per-producer dedup window (`ironbus_core::dedup::DedupRegistry`,
-  keyed by `msg_id`) stays SESSION-scoped: it is lost on broker restart. But a producer
-  can number its messages instead (#638), and each number is in the log with its message,
-  so that dedup survives a restart and a crash. Pending: the same on partitioned and
-  priority streams and for the shared WAL, where the numbers are only known until the
-  broker stops.
+- **The numbers of producers in streams with partitions or priority levels, and in the
+  shared WAL (part of I6).** There, the broker only knows them until it stops (#638).
+  In all other streams they are in the log with their messages.
 
 - **The full invariant-checker harness and corpus wiring.** The pure checkers
   exist (`invariants.rs`), but the harness that runs I1 to I8 against the corpus
@@ -649,4 +639,4 @@ defined as the code uses it.
 | DLQ sink and exactly-once move | `ironbus-storage/src/dlq.rs` |
 | IO seam, fdatasync vs fsync model | `ironbus-storage/src/{io,fs,fault}.rs` |
 | Engine: cursor commit, DLQ move, credit, group cap | `ironbus-server/src/engine.rs` |
-| Single-writer Mutex over the engine | `ironbus-server/src/server.rs` |
+| The one thread that owns the engine | `ironbus-server/src/actor.rs` |
