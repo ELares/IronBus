@@ -65,18 +65,18 @@ is already waiting for the broker, so give every context a deadline.
 
 `internal/wire/testdata/golden_vectors.json` is the language-neutral
 golden-frame corpus exported by the NORMATIVE Rust encoders. `go test ./...`
-decodes every vector and re-encodes it byte-identically. Regenerate after a
-(deliberate, reviewed) wire change:
+decodes every vector and re-encodes it byte-identically. A test in Rust fails if
+the file is not what these encoders write today. After a deliberate change of
+the protocol, write it anew:
 
 ```sh
-IRONBUS_EXPORT_GO_VECTORS="$PWD/sdk/go/internal/wire/testdata" \
-  cargo test -p ironbus-proto --test export_go_vectors
+IRONBUS_WRITE_GO_VECTORS=1 cargo test -p ironbus-proto --test go_vectors
 ```
 
 ## Live integration tests
 
-Env-gated OFF in CI (no release binary there; see
-`.github/workflows/go-sdk.yml`). Locally:
+They start a broker and use it. CI runs them for every change, with the broker
+of the same commit. Locally:
 
 ```sh
 cargo build --release

@@ -2,9 +2,8 @@ package ironbus
 
 // Live integration tests against a real `ironbus serve` broker.
 //
-// Gated by the IRONBUS_LIVE environment variable (any non-empty value): CI
-// runs the vector conformance tests only, because it has no release binary.
-// Locally:
+// They only run if the IRONBUS_LIVE environment variable is set (to any
+// non-empty value). CI does that with the broker of the same commit. Locally:
 //
 //	cargo build --release
 //	cd sdk/go && IRONBUS_LIVE=1 go test ./...
