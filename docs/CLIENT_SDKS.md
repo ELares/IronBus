@@ -213,6 +213,56 @@ let offset = client.transact(&txn, "", &message, || {
 })?;
 ```
 
+## Streams with partitions or priority levels
+
+A stream with **partitions** has several logs. Each message goes to one of them: those with
+the same key always to the same one, and those without a key to each in turn. The order of
+the messages is kept within a partition. So several consumers can read a stream at the same
+time, one partition each, and still get the messages of a key in their order.
+
+```rust
+// Rust. This needs a `ClientConfig` with `understands_streams: true`.
+client.declare_partitioned_stream("orders", 8)?;    // once; it never changes
+client.publish_to("orders", &message)?;             // the key picks the partition
+
+let partitions = client.stream_info("orders")?.partitions;
+client.subscribe_to_partition("orders", 3, "billing")?; // the first one is 0
+let batch = client.fetch(64)?;
+```
+
+```go
+// Go
+_ = client.DeclarePartitionedStream(ctx, "orders", 8)
+_, _ = client.ProduceTo(ctx, "orders", &ironbus.Message{Key: []byte("customer-12"), Payload: p})
+info, _ := client.QueryStream(ctx, "orders") // info.Partitions
+_ = client.SubscribeToPartition(ctx, "orders", 3, "billing")
+res, _ := client.Fetch(ctx, ironbus.FetchOptions{MaxRecords: 64})
+```
+
+A group has a position in each partition. A client reads one partition at a time, so it
+takes one client for each. The broker does not share the partitions out among the consumers
+of a group: they have to agree on who reads which, for example by a number in their
+configuration. Offsets count within a partition.
+
+A stream with **priority levels** (2 to 256) also has several logs, and a consumer gets the
+messages of the highest level first. It subscribes to the stream as to any other.
+
+```rust
+client.declare_priority_stream("alarms", 3)?;              // Rust: the levels are 0, 1 and 2
+client.publish_to_with_priority("alarms", 2, &message)?;   // 2 comes first
+client.subscribe_to("alarms", "desk")?;
+```
+
+```go
+_ = client.DeclarePriorityStream(ctx, "alarms", 3) // Go
+_, _ = client.ProduceToWithPriority(ctx, "alarms", 2, &ironbus.Message{Payload: p})
+_ = client.SubscribeTo(ctx, "alarms", "desk")
+```
+
+Neither kind can have ephemeral groups, groups with a filter, or streaming consumers. There is
+none of them with `--storage-mode shared-wal`, or with encryption at rest. Each partition and
+each level counts as one of the `--max-streams`.
+
 ## Subjects (NATS-style routing — Rust & Go)
 
 Bind a subject **pattern** (`*` = one token, `>` = trailing tokens) to a named

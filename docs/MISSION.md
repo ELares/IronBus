@@ -81,7 +81,7 @@ Genuinely not shipped, marked as such everywhere they appear:
 
 | Roadmap item | Status | Note |
 | --- | --- | --- |
-| Partitions through the engine + multi-partition replication | **TARGET** | The partition math is built in storage but not wired to the engine / wire / CLI; cluster replication covers the default log until it lands. [V2-M2](#v2-roadmap-the-single-node-milestones), #693. |
+| Replication of named streams and partitions | **TARGET** | A single broker has streams with partitions, and the client libraries can use them. A cluster replicates only the default stream. [V2-M2](#v2-roadmap-the-single-node-milestones), #693. |
 | Routing richness — priorities / delayed / request-reply | **TARGET** | Per-message TTL enforcement exists in the engine (operator surface open, #710) and reason-tagged dead-lettering ships; optional priorities (#553), scheduled / delayed messages (#555), and request-reply RPC (#764) are not built. [V2-M4](#v2-roadmap-the-single-node-milestones). |
 | TLS 1.3 + mTLS transport | **TARGET — the wire is plaintext today** | No TLS stack is linked; `--tls-*` material is reserved and **refused at startup** (#766). Until it lands, run on loopback or use `--insecure-plaintext-wire` with auth on a trusted network. [V2-M7](#v2-roadmap-the-single-node-milestones). |
 | Links between clusters: mirrors, sources, leaf nodes, federation | **TARGET** | The links and their saved positions are built and tested, and messages are copied. But the copies go into logs that no stream of the broker knows of, so clients cannot read them. A leaf node does not forward what clients publish, and a federated stream is always the origin's default stream. `serve` warns about that. [V2-C7](#v2-roadmap-the-clustering-milestones), #1075. |
@@ -108,16 +108,16 @@ issues. This is a competitive map, not a claim that the gaps are closed.
 
 ### Shipped and wired (feature parity reached; scope edges in §2b)
 
-- **Multi-stream + subjects + wildcards** — wired end-to-end; partitions are the remaining M2 gap (#693).
-- **Multi-node clustering**: metadata Raft + per-partition ISR replication + `C2-fsync` quorum acks + follower reads + divergence self-heal, behind `--cluster-id / --cluster-peer`; default-log replication today, multi-partition (#693) and CI-gated benches (#636) pending.
+- **Streams, subjects, wildcards, partitions, priority levels**: wired end to end (#693, #553).
+- **Multi-node clustering**: metadata Raft + per-partition ISR replication + `C2-fsync` quorum acks + follower reads + divergence self-heal, behind `--cluster-id / --cluster-peer`; only for the default stream today, named ones (#693) and CI-gated benches (#636) are pending.
 - **Reliability** — idempotent producer + transactional messaging (M8), effectively-once across restart + offline gap.
 - **Observability** — verify / repair / backup / restore + latency histograms + recovery counters (M6).
 - **Security** — 3-mechanism auth × 3 scopes + pre-auth DoS + graceful drain (M7); the TLS transport is the gap.
 
 ### Still target (not built)
 
-- Partitions through the engine + multi-partition replication → V2-M2 (#693).
-- Routing priorities / delayed / request-reply → V2-M4 (#553 / #555 / #764).
+- Replication of named streams and partitions → V2-M2 (#693).
+- Routing: delayed messages, request-reply → V2-M4 (#555 / #764).
 - TLS 1.3 + mTLS transport — the wire is plaintext today → V2-M7 (#766).
 - Links between clusters that clients can use → V2-C7 (#1075).
 - Tiered storage → V2-M10 (#643).

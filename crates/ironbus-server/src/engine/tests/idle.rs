@@ -60,6 +60,62 @@ fn old_messages_go_without_a_request() {
     }
 }
 
+/// A client can ask where a stream begins and ends (#693). In one with partitions or levels, only each of them could say so.
+#[test]
+fn the_broker_knows_where_a_stream_begins() {
+    for kind in kinds::<Fs>() {
+        let name = kind.name;
+        let config = EngineConfig {
+            storage_mode: kind.storage_mode,
+            max_age_ms: 80_000,
+            ..config(10, 5)
+        };
+        let mut e = start(Fs::new(), &config);
+        assert_eq!(
+            e.stream_info(kind.stream).unwrap().exists,
+            kind.stream.is_empty(),
+            "{name}"
+        );
+        (kind.declare)(&mut e).unwrap();
+        for number in 0..3 {
+            kind.publish(&mut e, number).unwrap();
+        }
+        let has_parts = matches!(name, "partitioned" | "priority");
+        let info = |earliest, head| StreamInfoResponseBody {
+            exists: true,
+            head: if has_parts { 0 } else { head },
+            earliest: if has_parts { 0 } else { earliest },
+            partitions: if has_parts { 2 } else { 1 },
+            has_priorities: name == "priority",
+        };
+        assert_eq!(e.stream_info(kind.stream).unwrap(), info(0, 3), "{name}");
+        wait(&mut e, 200_000);
+        assert_eq!(first_kept(&e, &kind), 3, "{name}");
+        kind.publish(&mut e, 3).unwrap();
+        assert_eq!(e.stream_info(kind.stream).unwrap(), info(3, 4), "{name}");
+    }
+}
+
+/// If a stream cannot be opened right now, the answer is an error, and not that it holds nothing.
+#[test]
+fn a_stream_that_cannot_be_opened_is_not_called_empty() {
+    let (fs, control) = FaultFs::new(Fs::new());
+    let config = EngineConfig {
+        max_open_streams: 1,
+        ..config(10, 5)
+    };
+    let mut e = start(fs, &config);
+    // The second one closes the first one.
+    for stream in ["first", "second"] {
+        publish_to(&mut e, stream, b"key");
+    }
+    control.set_fail_read(true);
+    let refused = e.stream_info("first");
+    assert!(refused.is_err(), "{refused:?}");
+    control.set_fail_read(false);
+    assert_eq!(e.stream_info("first").unwrap().head, 1);
+}
+
 /// A stream with few messages would have all of them in one segment for very long.
 #[test]
 fn a_message_stays_only_a_little_longer_than_its_time() {

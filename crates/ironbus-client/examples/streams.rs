@@ -76,9 +76,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     client.declare_stream("orders")?;
     client.declare_stream("payments")?;
 
-    // `stream_info` reports existence and the durable head (the offset the NEXT record gets).
-    let (exists, head) = client.stream_info("orders")?;
-    println!("stream orders: exists={exists} head={head}");
+    // `stream_info` says, among other things, whether a stream exists, and which offset its next message gets.
+    let info = client.stream_info("orders")?;
+    println!("stream orders: exists={} head={}", info.exists, info.head);
 
     // Publish into each stream BY ID. Each stream assigns offsets from its OWN offset space, and
     // each ack means the record is fsynced-durable in THAT stream's log.

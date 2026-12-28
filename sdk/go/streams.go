@@ -6,13 +6,24 @@ import (
 	"github.com/ELares/IronBus/sdk/go/internal/wire"
 )
 
-// StreamInfo is the reply to a named-stream query.
+// StreamInfo is what the broker knows about a stream (QueryStream).
 type StreamInfo struct {
 	// Exists reports whether the stream has been declared (or produced to).
 	// The default stream "" always exists.
 	Exists bool
-	// Head is the stream's durable head (flushed) offset; 0 when absent.
+	// Head is the offset after its last message. It is 0 if the stream has
+	// partitions or priority levels, because each of them counts its messages
+	// itself.
 	Head uint64
+	// Earliest is the offset of its first message that has not been deleted,
+	// the same as Head if it holds none.
+	Earliest uint64
+	// Partitions is how many partitions it has, or priority levels if
+	// HasPriorities is set. It is 1 for a stream without them, and 0 if the
+	// stream does not exist, or if the broker is too old to say (0.1.0).
+	Partitions uint32
+	// HasPriorities says whether it has priority levels.
+	HasPriorities bool
 }
 
 // DeclareStream creates-or-ensures a named stream (idempotent). The empty name
@@ -20,7 +31,39 @@ type StreamInfo struct {
 // declared. Requires the streams capability (on by default; see
 // Config.NoStreams).
 func (c *Client) DeclareStream(ctx context.Context, stream string) error {
-	body, err := wire.AppendStreamDeclare(nil, []byte(stream))
+	return c.declare(ctx, &wire.StreamDeclareBody{StreamID: []byte(stream)})
+}
+
+// DeclarePartitionedStream creates a stream with partitions, 1 to 4,096.
+// Nothing happens if it exists already with as many.
+//
+// Each message goes to one of them: those with the same key always to the same
+// one, and those without a key to each in turn. The order of the messages is
+// kept within a partition. So several consumers can read a stream at the same
+// time, one partition each (SubscribeToPartition), and still get the messages
+// of a key in their order. The number of partitions never changes, because the
+// messages of a key would move to another one.
+func (c *Client) DeclarePartitionedStream(ctx context.Context, stream string, partitions uint32) error {
+	return c.declare(ctx, &wire.StreamDeclareBody{
+		StreamID:   []byte(stream),
+		Partitions: partitions,
+	})
+}
+
+// DeclarePriorityStream creates a stream with priority levels, 2 to 256.
+// Nothing happens if it exists already with as many. ProduceToWithPriority says
+// which level a message goes to, and a consumer (SubscribeTo) gets those of the
+// highest level first.
+func (c *Client) DeclarePriorityStream(ctx context.Context, stream string, levels uint32) error {
+	return c.declare(ctx, &wire.StreamDeclareBody{
+		StreamID:      []byte(stream),
+		Partitions:    levels,
+		HasPriorities: true,
+	})
+}
+
+func (c *Client) declare(ctx context.Context, b *wire.StreamDeclareBody) error {
+	body, err := wire.AppendStreamDeclare(nil, b)
 	if err != nil {
 		return err
 	}
@@ -30,8 +73,8 @@ func (c *Client) DeclareStream(ctx context.Context, stream string) error {
 	return c.expectTag(ctx, wire.TagOk)
 }
 
-// QueryStream reports whether a named stream exists and, if so, its durable
-// head offset.
+// QueryStream asks what the broker knows about a stream, which does not have
+// to exist.
 func (c *Client) QueryStream(ctx context.Context, stream string) (StreamInfo, error) {
 	body, err := wire.AppendStreamInfoRequest(nil, []byte(stream))
 	if err != nil {
@@ -50,7 +93,7 @@ func (c *Client) QueryStream(ctx context.Context, stream string) (StreamInfo, er
 		if err != nil {
 			return StreamInfo{}, c.fail(err)
 		}
-		return StreamInfo{Exists: resp.Exists, Head: resp.Head}, nil
+		return StreamInfo(*resp), nil
 	case wire.TagErr:
 		code, message := wire.DecodeErrBody(reply)
 		return StreamInfo{}, &ServerError{Code: code, Message: message}
@@ -63,7 +106,14 @@ func (c *Client) QueryStream(ctx context.Context, stream string) (StreamInfo, er
 // of Produce). The empty stream name routes to the default stream. The broker
 // declares the stream on first produce.
 func (c *Client) ProduceTo(ctx context.Context, stream string, m *Message) (ProduceAck, error) {
-	prefix, err := streamPrefix(stream)
+	return c.ProduceToWithPriority(ctx, stream, 0, m)
+}
+
+// ProduceToWithPriority does what ProduceTo does for a stream with priority
+// levels (DeclarePriorityStream). The lowest level is 0. A priority above the
+// highest level means the highest one. Other streams ignore it.
+func (c *Client) ProduceToWithPriority(ctx context.Context, stream string, priority uint8, m *Message) (ProduceAck, error) {
+	prefix, err := streamPrefix(stream, priority)
 	if err != nil {
 		return ProduceAck{}, err
 	}
@@ -78,7 +128,7 @@ func (c *Client) ProduceTo(ctx context.Context, stream string, m *Message) (Prod
 // numbers in a stream with partitions or priority levels, and in all named
 // streams of a broker in the shared-WAL mode.
 func (c *Client) ProduceToDedup(ctx context.Context, stream string, m *Message, d Dedup) (ProduceAck, error) {
-	prefix, err := streamPrefix(stream)
+	prefix, err := streamPrefix(stream, 0)
 	if err != nil {
 		return ProduceAck{}, err
 	}
@@ -90,9 +140,26 @@ func (c *Client) ProduceToDedup(ctx context.Context, stream string, m *Message, 
 // streams is two unrelated cursors). The stream must already exist. A
 // named-stream binding is drained with the per-record Flow verb (see Fetch).
 func (c *Client) SubscribeTo(ctx context.Context, stream, group string) error {
+	return c.subscribeTo(ctx, stream, group, nil)
+}
+
+// SubscribeToPartition reads one partition of a stream from now on, as a member
+// of group. The first partition has the number 0, and QueryStream says how many
+// there are.
+//
+// The group has a position in each partition. A Client reads one of them at a
+// time, so whoever wants to read all of them needs a Client for each. The broker
+// does not share them out: the consumers have to agree on who reads which. If
+// two of a group read the same one, each message goes to one of the two.
+func (c *Client) SubscribeToPartition(ctx context.Context, stream string, partition uint32, group string) error {
+	return c.subscribeTo(ctx, stream, group, &partition)
+}
+
+func (c *Client) subscribeTo(ctx context.Context, stream, group string, partition *uint32) error {
 	body, err := wire.AppendSubTo(nil, &wire.SubToBody{
-		StreamID: []byte(stream),
-		Group:    []byte(group),
+		StreamID:  []byte(stream),
+		Group:     []byte(group),
+		Partition: partition,
 	})
 	if err != nil {
 		return err
@@ -109,10 +176,6 @@ func (c *Client) SubscribeTo(ctx context.Context, stream, group string) error {
 
 // streamPrefix encodes the version + field_len + stream-id prefix a PubTo body
 // places before the verbatim PUB tail.
-func streamPrefix(stream string) ([]byte, error) {
-	body, err := wire.AppendPubTo(nil, &wire.PubToBody{StreamID: []byte(stream)})
-	if err != nil {
-		return nil, err
-	}
-	return body, nil
+func streamPrefix(stream string, priority uint8) ([]byte, error) {
+	return wire.AppendPubTo(nil, &wire.PubToBody{StreamID: []byte(stream), Priority: priority})
 }

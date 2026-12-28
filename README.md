@@ -6,7 +6,7 @@
 
 **A single durable, crash-safe message queue for the edge, in one static Rust binary.**
 
-> Status: active development, with most of the mission shipped. The single-node broker, multi-stream + subjects + wildcards, a real multi-node cluster (C1 to C7), idempotent + transactional produce, three-mechanism auth, and the observability + recovery tooling are all built, wired, and CI-gated. The remaining gaps are tracked per item: partitions through the engine ([#693](https://github.com/ELares/IronBus/issues/693)), TLS in the released binaries ([#766](https://github.com/ELares/IronBus/issues/766)), and routing richness ([#553](https://github.com/ELares/IronBus/issues/553), [#555](https://github.com/ELares/IronBus/issues/555), [#764](https://github.com/ELares/IronBus/issues/764)). Code lands one small, reviewed, CI-gated PR at a time. Start at the [vision EPIC (#1)](https://github.com/ELares/IronBus/issues/1).
+> Status: active development, with most of the mission shipped. The single-node broker, multi-stream + subjects + wildcards, a real multi-node cluster (C1 to C7), idempotent + transactional produce, three-mechanism auth, and the observability + recovery tooling are all built, wired, and CI-gated. The remaining gaps are tracked per item: named streams in a cluster ([#693](https://github.com/ELares/IronBus/issues/693)), TLS in the released binaries ([#766](https://github.com/ELares/IronBus/issues/766)), and routing richness ([#553](https://github.com/ELares/IronBus/issues/553), [#555](https://github.com/ELares/IronBus/issues/555), [#764](https://github.com/ELares/IronBus/issues/764)). Code lands one small, reviewed, CI-gated PR at a time. Start at the [vision EPIC (#1)](https://github.com/ELares/IronBus/issues/1).
 >
 > **Where this is going:** the v2 mission is for IronBus to be feature-rich and decisively better than NATS on every front, **single node or clustered**, with clustering a first-class goal (not post-1.0) — and most of it has shipped. Read **[docs/MISSION.md](docs/MISSION.md)** — it is scrupulously explicit, in three tiers, about what is measured today, what is shipped and wired (with scope edges), and what is still target.
 
@@ -57,17 +57,17 @@ explicit status in [docs/MISSION.md](docs/MISSION.md) §2.** The mission is for 
 and decisively better than NATS on every front, single node **or clustered**. Single node is the
 zero-config default the cluster degrades to, not the ceiling:
 
-- **Multi-stream + subjects + wildcards ship today; partitions are the remaining gap.** Named streams,
-  subject routing, and `*` / `>` wildcards are wired end-to-end (an unbound subject is a typed fail-closed
-  reject); partitions are built in storage but not yet wired through the engine (V2-M2, #693). A KV store
-  and an object store are non-goals: IronBus stays a pure message bus.
+- **Streams, subjects, wildcards, partitions and priority levels ship today.** Named streams, subject
+  routing, and `*` / `>` wildcards work end to end (a message for a subject that belongs to no stream is
+  refused), and a stream can have partitions or priority levels (#693, #553). A KV store and an object
+  store are non-goals: IronBus stays a pure message bus.
 - **A real multi-node cluster ships today; clustering is first-class.** Beyond the zero-config single node
   (`fdatasync` before ack), a genuine cluster runs behind `--cluster-id / --cluster-peer`: a metadata Raft
   group, per-partition ISR pull replication, a `fsync`'d-on-a-quorum ack default, leader-epoch fencing, and
   footer / CRC divergence self-heal that **preserve** every durability / recovery / edge / flash-wear
   guarantee below; the cluster recovery invariants (CI1–CI4) extend the single-node
-  bounded-and-reported-loss discipline across replicas. Scope edge: replication covers the default log
-  today (multi-partition awaits #693) and the cluster benchmarks are not yet CI-gated (#636).
+  bounded-and-reported-loss discipline across replicas. Scope edge: replication covers only the default
+  stream today, and the cluster benchmarks are not yet CI-gated (#636).
 
 **IronBus is explicitly NOT (these are durable non-goals):**
 
@@ -322,6 +322,16 @@ N named independent logs plus subject routing with `*` / `>` wildcards, wired en
 ironbus stream create events --data-dir /var/lib/ironbus
 ironbus stream bind 'sensors.>' events --data-dir /var/lib/ironbus
 ironbus stream ls --data-dir /var/lib/ironbus
+```
+
+### Partitions and priority levels
+
+A stream can have up to 4,096 partitions. The messages of a key are always in the same one, in their order, and several consumers can read a stream at the same time, one partition each. Or it has up to 256 priority levels, and consumers get the messages of the highest one first. The [client libraries](docs/CLIENT_SDKS.md#streams-with-partitions-or-priority-levels) create such streams. Not there yet: consumers that share the partitions of a stream among themselves without an agreement of their own.
+
+```rust
+client.declare_partitioned_stream("orders", 8)?;
+client.publish_to("orders", &message)?; // the key picks the partition
+client.subscribe_to_partition("orders", 3, "billing")?;
 ```
 
 ### Work-groups: competing / key-shared / broadcast
@@ -653,7 +663,7 @@ What runs behind those flags (V2-C1 through V2-C6, all merged; see [docs/MISSION
 - **Leader-epoch fencing + footer/CRC divergence self-heal**: silent replica drift and minority-corruption faults become bounded, reported, automatically repaired events (the cluster recovery invariants CI1–CI4 extend the single-node I1–I3 discipline). A produce to a non-leader returns a typed `NotLeader` redirect with a leader hint; the clients follow it.
 - **Follower reads** (consume scales with replicas).
 
-Scope edges, stated plainly: replication covers the single default log today (multi-partition replication awaits the #693 partition wiring), and the cluster benchmarks are not yet CI-gated ([#636](https://github.com/ELares/IronBus/issues/636)) — the [benchmark table](#benchmarks) above is single-node only.
+What is missing: a cluster replicates only the default stream, no named ones, and the cluster benchmarks are not yet CI-gated ([#636](https://github.com/ELares/IronBus/issues/636)). The [benchmark table](#benchmarks) above is for a single node.
 
 ---
 
@@ -759,7 +769,7 @@ A fresh-eyes second pass over every issue resolved over one hundred design quest
 
 | Question | Decision |
 | --- | --- |
-| Logical scope | Multi-stream + subjects + wildcards over one node today; partitions are the remaining v2 item (#693, see [docs/MISSION.md](docs/MISSION.md)). A KV store and an object store are non-goals (IronBus stays a pure message bus). |
+| Logical scope | Streams, subjects, wildcards, partitions and priority levels (see [docs/MISSION.md](docs/MISSION.md)). A KV store and an object store are non-goals (IronBus stays a pure message bus). |
 | Delivery contract | At-least-once, pull-based in v1. SQS-style visibility-timeout leases (default 30s, hard cap 5 minutes), persisted redelivery count, default max-deliver 5, then dead-letter queue. |
 | Ordering | Total durable order of the log. Per-group at-least-once, not per-group strict in-order delivery. Exactly-once is a non-goal. |
 | Storage model | Log-is-WAL: a publish is one framed, checksummed, record-aligned append to the active segment, and that append is the durable record. No separate WAL file. The offset index is derived and rebuildable. |
@@ -771,7 +781,7 @@ A fresh-eyes second pass over every issue resolved over one hundred design quest
 | Bounded loss report | After any skip, report (records_lost, bytes_lost, segments_affected) plus the offset range and a reason enum, via a log line, a recovery report file, and a Prometheus counter. Loss is capped at 64 MiB per event and at 1 percent of durable bytes per recovery, or 64 MiB if that is more; a log that exceeds either is not opened. |
 | Runtime | tokio (multi-threaded), with the durability commit on a dedicated thread. io_uring is a deferred, feature-flagged, Linux 5.10 and newer optimization, never the foundation, to protect the Cross Platform tenet. |
 | Targets | First-class: aarch64, x86_64, armv7 musl static binaries, kernel floor Linux 4.19. Best-effort, CI-built: macOS. Windows is a non-goal for v1. |
-| Replication | A real multi-node cluster ships today (metadata Raft + leader/follower ISR pull replication, `fsync`'d-on-a-quorum ack default, leader-epoch fencing, divergence self-heal) behind `--cluster-id / --cluster-peer`, preserving the single-node durability/recovery/edge guarantees. Default-log replication today; multi-partition awaits #693 and the cluster benchmarks are not yet CI-gated (#636) — see [docs/MISSION.md](docs/MISSION.md). |
+| Replication | A real multi-node cluster ships today (metadata Raft + leader/follower ISR pull replication, `fsync`'d-on-a-quorum ack default, leader-epoch fencing, divergence self-heal) behind `--cluster-id / --cluster-peer`, preserving the single-node durability/recovery/edge guarantees. Only the default stream is replicated today, and the cluster benchmarks are not yet CI-gated (#636), see [docs/MISSION.md](docs/MISSION.md). |
 | License | Dual `MIT OR Apache-2.0` across the whole workspace. |
 | MSRV | Rust 1.78, may rise only in a minor release, new floor always at least 6 months old. |
 
@@ -785,7 +795,7 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 
 | Not built yet | Tracking | Note |
 | --- | --- | --- |
-| Partitions through the engine | [#693](https://github.com/ELares/IronBus/issues/693) | Partition math exists in storage only; not wired through engine/wire/CLI. Cluster replication covers the single default log until this lands. |
+| Replication of named streams | [#693](https://github.com/ELares/IronBus/issues/693) | A cluster replicates only the default stream, no named ones, whether they have partitions or not. |
 | TLS in the released binaries | [#766](https://github.com/ELares/IronBus/issues/766) | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build. |
 | Encryption at rest | [#780](https://github.com/ELares/IronBus/issues/780) | Phase 1 shipped (opt-in `encryption` feature): pure-Rust AEAD core + on-disk format + segment encrypt/decrypt + reason codes, OFF/byte-identical by default. Follow-on: live-broker config wiring across all read paths, Argon2id/TEE key sources. |
 | Priorities / delayed messages / request-reply RPC | [#553](https://github.com/ELares/IronBus/issues/553) / [#555](https://github.com/ELares/IronBus/issues/555) / [#764](https://github.com/ELares/IronBus/issues/764) | The V2-M4 routing-richness set. (Per-message TTL enforcement exists in the engine; its operator surface is open, [#710](https://github.com/ELares/IronBus/issues/710).) |

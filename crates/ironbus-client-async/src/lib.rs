@@ -113,7 +113,7 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 pub use ironbus_client::{
     pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError, DeadLetter,
     Fetch, Gap, Message, ProduceAck, ProgressOutcome, ServerError, ServerErrorCode, StreamBatch,
-    StreamConsumerConfig, Truncation, TxnId, DEFAULT_STREAM_COMMIT_EVERY_BATCHES,
+    StreamConsumerConfig, StreamInfo, Truncation, TxnId, DEFAULT_STREAM_COMMIT_EVERY_BATCHES,
     DEFAULT_STREAM_FETCH_RECORDS,
 };
 
@@ -1348,6 +1348,25 @@ impl AsyncClient {
         self.declare_stream_with(stream, 1, false).await
     }
 
+    /// Creates a stream with `partitions` partitions, 1 to 4,096 (#693). Nothing happens if it exists already with as many.
+    ///
+    /// Each message goes to one of them: those with the same key always to the same one, and those without a key to each in
+    /// turn. The order of the messages is kept within a partition. So several consumers can read a stream at the same time, one
+    /// partition each ([`AsyncClient::subscribe_to_partition`]), and still get the messages of a key in their order.
+    ///
+    /// The number of partitions never changes, because the messages of a key would move to another one.
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, for example because the stream exists with another number of
+    /// partitions, or because of `--max-streams`, where each partition counts. Another error if the connection fails.
+    pub async fn declare_partitioned_stream(
+        &mut self,
+        stream: &str,
+        partitions: u32,
+    ) -> Result<(), ClientError> {
+        self.declare_stream_with(stream, partitions, false).await
+    }
+
     /// CREATE-OR-ENSURE a PRIORITY-MODE stream with `levels` priority lanes (#553): the async port of
     /// [`ironbus_client::Client::declare_priority_stream`]. `levels` must be `>= 2`; delivery drains the
     /// highest-priority non-empty lane first. MUTUALLY EXCLUSIVE with key-partitioning.
@@ -1362,12 +1381,6 @@ impl AsyncClient {
         self.declare_stream_with(stream, levels, true).await
     }
 
-    /// The shared `StreamDeclare` path behind [`AsyncClient::declare_stream`] and
-    /// [`AsyncClient::declare_priority_stream`], sending the additive `partition_count` + `priority`
-    /// flag and awaiting the body-less `Ok`.
-    ///
-    /// # Errors
-    /// As [`AsyncClient::declare_stream`].
     async fn declare_stream_with(
         &mut self,
         stream: &str,
@@ -1429,17 +1442,13 @@ impl AsyncClient {
         self.pause_group(stream, group, 0).await
     }
 
-    /// Queries a NAMED stream's existence and durable head (#588): the `StreamInfo` verb. The async port
-    /// of [`ironbus_client::Client::stream_info`]. Returns `(exists, head)` — `exists = true` and the
-    /// stream's durable head offset when the stream is open, or `(false, 0)` when it does not exist. The
-    /// default stream (the empty name) always reports `exists = true`. Requires the stream-addressing
-    /// capability (see [`AsyncClient::declare_stream`]).
+    /// Asks what the broker knows about `stream` (#588): whether it exists, its first and last offset, and how many partitions or
+    /// priority levels it has. It does not have to exist. The empty name is the default stream.
     ///
     /// # Errors
-    /// Returns [`ClientError::Server`] if the server rejects the query (capability not negotiated, or a
-    /// malformed name), [`ClientError::Body`] on an over-large field, [`ClientError::BadResponse`] on a
-    /// malformed reply, or a frame/connection error.
-    pub async fn stream_info(&mut self, stream: &str) -> Result<(bool, u64), ClientError> {
+    /// [`ClientError::Server`] if the broker cannot tell, for example because the files of the stream are damaged, or another
+    /// error if the connection fails.
+    pub async fn stream_info(&mut self, stream: &str) -> Result<StreamInfo, ClientError> {
         let mut body = Vec::new();
         encode_stream_info(
             &StreamInfoBody {
@@ -1452,7 +1461,7 @@ impl AsyncClient {
             FrameType::StreamInfo => {
                 let resp = decode_stream_info_response(body)
                     .map_err(|_| ClientError::BadResponse("malformed stream-info response"))?;
-                Ok((resp.exists, resp.head))
+                Ok(resp.into())
             }
             other => Err(ClientError::Unexpected(other)),
         })
@@ -1556,13 +1565,43 @@ impl AsyncClient {
     /// an unknown stream, or a malformed name), [`ClientError::Body`] on an over-large field, or a
     /// frame/connection error.
     pub async fn subscribe_to(&mut self, stream: &str, group: &str) -> Result<(), ClientError> {
+        self.subscribe_with(stream, group, None, false).await
+    }
+
+    /// Reads one partition of `stream` from now on, as a member of `group` (#693). The first partition has the number 0, and
+    /// [`AsyncClient::stream_info`] says how many there are.
+    ///
+    /// The group has a position in each partition. A connection reads one of them at a time, so whoever wants to read all of
+    /// them needs a connection for each. The broker does not share them out: the consumers have to agree on who reads which. If
+    /// two of a group read the same one, each message goes to one of the two.
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, for example because there is no such stream or partition, or another
+    /// error if the connection fails.
+    pub async fn subscribe_to_partition(
+        &mut self,
+        stream: &str,
+        partition: u32,
+        group: &str,
+    ) -> Result<(), ClientError> {
+        self.subscribe_with(stream, group, Some(partition), false)
+            .await
+    }
+
+    async fn subscribe_with(
+        &mut self,
+        stream: &str,
+        group: &str,
+        partition: Option<u32>,
+        ephemeral: bool,
+    ) -> Result<(), ClientError> {
         let mut body = Vec::new();
         encode_sub_to(
             &SubToBody {
                 stream_id: stream.as_bytes(),
                 group: group.as_bytes(),
-                partition: None,
-                ephemeral: false,
+                partition,
+                ephemeral,
             },
             &mut body,
         )
@@ -1594,18 +1633,7 @@ impl AsyncClient {
                 "ephemeral consumer groups (#771)",
             ));
         }
-        let mut body = Vec::new();
-        encode_sub_to(
-            &SubToBody {
-                stream_id: stream.as_bytes(),
-                group: group.as_bytes(),
-                partition: None,
-                ephemeral: true,
-            },
-            &mut body,
-        )
-        .map_err(ClientError::Body)?;
-        self.call_ok(FrameType::SubTo, &body).await
+        self.subscribe_with(stream, group, None, true).await
     }
 
     // ---- durable Tier-S streaming consume (#544 / #550) ----

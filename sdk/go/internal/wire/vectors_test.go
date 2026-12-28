@@ -291,41 +291,64 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 			t.Fatalf("gap marker = %+v, want %+v", *g, want)
 		}
 		return AppendGapMarker(nil, g)
-	case "stream_declare", "stream_info_request":
+	case "stream_declare":
+		var f struct {
+			StreamIDHex   string `json:"stream_id_hex"`
+			Partitions    uint32 `json:"partitions"`
+			HasPriorities bool   `json:"has_priorities"`
+		}
+		mustJSON(t, v.Fields, &f)
+		b, err := DecodeStreamDeclare(body)
+		if err != nil {
+			t.Fatalf("decode stream declare: %v", err)
+		}
+		if !bytes.Equal(b.StreamID, mustHex(t, f.StreamIDHex)) || b.Partitions != max(f.Partitions, 1) || b.HasPriorities != f.HasPriorities {
+			t.Fatalf("stream declare = %+v, want %+v", b, f)
+		}
+		out, err := AppendStreamDeclare(nil, b)
+		if err != nil {
+			t.Fatalf("re-encode stream declare: %v", err)
+		}
+		return out
+	case "stream_info_request":
 		var f struct {
 			StreamIDHex string `json:"stream_id_hex"`
 		}
 		mustJSON(t, v.Fields, &f)
-		var id []byte
-		var err error
-		if v.Kind == "stream_declare" {
-			id, err = DecodeStreamDeclare(body)
-		} else {
-			id, err = DecodeStreamInfoRequest(body)
-		}
+		id, err := DecodeStreamInfoRequest(body)
 		if err != nil {
-			t.Fatalf("decode %s: %v", v.Kind, err)
+			t.Fatalf("decode stream info request: %v", err)
 		}
 		if !bytes.Equal(id, mustHex(t, f.StreamIDHex)) {
 			t.Fatalf("stream id = %x, want %s", id, f.StreamIDHex)
 		}
-		out, err := AppendStreamDeclare(nil, id)
+		out, err := AppendStreamInfoRequest(nil, id)
 		if err != nil {
-			t.Fatalf("re-encode %s: %v", v.Kind, err)
+			t.Fatalf("re-encode stream info request: %v", err)
 		}
 		return out
 	case "stream_info_response":
 		var f struct {
-			Exists bool   `json:"exists"`
-			Head   string `json:"head"`
+			Exists        bool   `json:"exists"`
+			Head          string `json:"head"`
+			Earliest      string `json:"earliest"`
+			Partitions    uint32 `json:"partitions"`
+			HasPriorities bool   `json:"has_priorities"`
 		}
 		mustJSON(t, v.Fields, &f)
 		resp, err := DecodeStreamInfoResponse(body)
 		if err != nil {
 			t.Fatalf("decode stream info response: %v", err)
 		}
-		if resp.Exists != f.Exists || resp.Head != u64Field(t, f.Head) {
-			t.Fatalf("stream info response = %+v, want %+v", resp, f)
+		want := StreamInfoResponse{
+			Exists:        f.Exists,
+			Head:          u64Field(t, f.Head),
+			Earliest:      u64Field(t, f.Earliest),
+			Partitions:    f.Partitions,
+			HasPriorities: f.HasPriorities,
+		}
+		if *resp != want {
+			t.Fatalf("stream info response = %+v, want %+v", *resp, want)
 		}
 		return AppendStreamInfoResponse(nil, resp)
 	case "pub_to", "pub_subject":
@@ -333,6 +356,7 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 			StreamIDHex string `json:"stream_id_hex"`
 			SubjectHex  string `json:"subject_hex"`
 			PubBodyHex  string `json:"pub_body_hex"`
+			Priority    uint8  `json:"priority"`
 		}
 		mustJSON(t, v.Fields, &f)
 		nameHex := f.StreamIDHex
@@ -345,6 +369,9 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 		}
 		if !bytes.Equal(inner.StreamID, mustHex(t, nameHex)) {
 			t.Fatalf("name = %x, want %s", inner.StreamID, nameHex)
+		}
+		if inner.Priority != f.Priority {
+			t.Fatalf("priority = %d, want %d", inner.Priority, f.Priority)
 		}
 		if !bytes.Equal(inner.PubBodyBytes, mustHex(t, f.PubBodyHex)) {
 			t.Fatalf("pub body tail = %x, want %s", inner.PubBodyBytes, f.PubBodyHex)
@@ -360,9 +387,10 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 		return out
 	case "sub_to", "sub_subject":
 		var f struct {
-			StreamIDHex string `json:"stream_id_hex"`
-			SubjectHex  string `json:"subject_hex"`
-			GroupHex    string `json:"group_hex"`
+			StreamIDHex string  `json:"stream_id_hex"`
+			SubjectHex  string  `json:"subject_hex"`
+			GroupHex    string  `json:"group_hex"`
+			Partition   *uint32 `json:"partition"`
 		}
 		mustJSON(t, v.Fields, &f)
 		nameHex := f.StreamIDHex
@@ -375,6 +403,9 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 		}
 		if !bytes.Equal(st.StreamID, mustHex(t, nameHex)) || !bytes.Equal(st.Group, mustHex(t, f.GroupHex)) {
 			t.Fatalf("%s = %+v, want name %s group %s", v.Kind, st, nameHex, f.GroupHex)
+		}
+		if (st.Partition == nil) != (f.Partition == nil) || (f.Partition != nil && *st.Partition != *f.Partition) {
+			t.Fatalf("%s reads another partition than %s says", v.Kind, v.Fields)
 		}
 		out, err := AppendSubTo(nil, st)
 		if err != nil {

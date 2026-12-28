@@ -2722,32 +2722,39 @@ pub fn decode_stream_info(body: &[u8]) -> Result<StreamInfoBody<'_>, BodyError> 
     Ok(StreamInfoBody { stream_id })
 }
 
-/// The server's reply to a `StreamInfo` query (the `StreamInfo` RESPONSE body, tag 29, #588): whether
-/// the queried stream EXISTS and, if so, its durable head offset. The default stream `""` always
-/// reports `exists = true`. An unknown future `exists` byte is folded to `false` by the decoder (never
-/// an error), so the field stays forward-compatible.
+/// The answer to a `StreamInfo` request (tag 29, #588): what the broker knows about a stream.
 ///
-/// Layout (version+length framed): `body_version: u8`, `field_len: u16`, then the v1 block:
-/// `exists: u8` (`0` = absent, `1` = present), `head: u64 LE` (the durable head; `0` when absent).
+/// It is `body_version: u8`, `field_len: u16`, and then `field_len` bytes: `exists: u8`, `head: u64`, and since #693
+/// `earliest: u64`, `partitions: u32`, `has_priorities: u8`, all of them little-endian. An older broker sends only the first
+/// two, and an older client skips the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct StreamInfoResponseBody {
-    /// Whether the queried stream exists (has been declared / produced-to). The default stream is
-    /// always `true`.
+    /// Whether there is such a stream. The default one always exists.
     pub exists: bool,
-    /// The stream's durable head (flushed) offset; `0` when the stream does not exist.
+    /// The offset after its last message. 0 if it does not exist, and if it has partitions or priority levels, because each
+    /// of them counts its messages itself.
     pub head: u64,
+    /// The offset of its first message that has not been deleted. The same as `head` if it holds none.
+    pub earliest: u64,
+    /// How many partitions it has, or priority levels if `has_priorities` is set. 1 for a stream without them, and 0 if it
+    /// does not exist, or if the broker is too old to say.
+    pub partitions: u32,
+    /// Whether it has priority levels.
+    pub has_priorities: bool,
 }
 
-/// The number of bytes in the `StreamInfo` RESPONSE v1 known-field block: `exists: u8` + `head: u64`.
-const STREAM_INFO_RESP_V1_FIELD_LEN: u16 = 1 + 8;
+const STREAM_INFO_RESPONSE_LEN: u16 = 1 + 8 + 8 + 4 + 1;
 
 /// Encodes a `StreamInfo` RESPONSE body onto the end of `out` (#588): the version byte, the v1
 /// field-block length, then the v1 block.
 pub fn encode_stream_info_response(resp: &StreamInfoResponseBody, out: &mut Vec<u8>) {
     out.push(STREAM_WIRE_BODY_VERSION);
-    out.extend_from_slice(&STREAM_INFO_RESP_V1_FIELD_LEN.to_le_bytes());
+    out.extend_from_slice(&STREAM_INFO_RESPONSE_LEN.to_le_bytes());
     out.push(u8::from(resp.exists));
     out.extend_from_slice(&resp.head.to_le_bytes());
+    out.extend_from_slice(&resp.earliest.to_le_bytes());
+    out.extend_from_slice(&resp.partitions.to_le_bytes());
+    out.push(u8::from(resp.has_priorities));
 }
 
 /// Decodes a `StreamInfo` RESPONSE body (#588), cap-before-alloc and panic-free. A short block reads
@@ -2766,9 +2773,13 @@ pub fn decode_stream_info_response(body: &[u8]) -> Result<StreamInfoResponseBody
     let field_len = r.u16()? as usize;
     let block = r.take(field_len)?;
     let mut fr = Reader::new(block);
-    let exists = fr.u8().unwrap_or(0) == 1;
-    let head = fr.u64().unwrap_or(0);
-    Ok(StreamInfoResponseBody { exists, head })
+    Ok(StreamInfoResponseBody {
+        exists: fr.u8().unwrap_or(0) == 1,
+        head: fr.u64().unwrap_or(0),
+        earliest: fr.u64().unwrap_or(0),
+        partitions: fr.u32().unwrap_or(0),
+        has_priorities: fr.u8().unwrap_or(0) == 1,
+    })
 }
 
 /// A producer's publish to a NAMED stream (the `PubTo` frame body, tag 30, #588): an explicit target
@@ -6242,14 +6253,37 @@ mod tests {
     }
 
     #[test]
-    fn stream_info_response_round_trips_existence_and_head() {
-        // #588: the StreamInfo response carries exists + head; a non-existent stream reports head 0.
-        for (exists, head) in [(true, 42u64), (false, 0), (true, 0)] {
-            let resp = StreamInfoResponseBody { exists, head };
+    fn what_is_known_about_a_stream_round_trips() {
+        for (exists, head, earliest, partitions, has_priorities) in [
+            (true, 42, 7, 1, false),
+            (false, 0, 0, 0, false),
+            (true, 0, 0, 8, false),
+            (true, 0, 0, 3, true),
+        ] {
+            let resp = StreamInfoResponseBody {
+                exists,
+                head,
+                earliest,
+                partitions,
+                has_priorities,
+            };
             let mut buf = Vec::new();
             encode_stream_info_response(&resp, &mut buf);
-            assert_eq!(decode_stream_info_response(&buf).unwrap(), resp);
+            assert_eq!(decode_stream_info_response(&buf), Ok(resp));
         }
+    }
+
+    /// Brokers from before #693 say only whether a stream exists, and where it ends.
+    #[test]
+    fn an_older_answer_about_a_stream_can_be_read() {
+        let mut old = vec![STREAM_WIRE_BODY_VERSION, 9, 0, 1];
+        old.extend_from_slice(&42u64.to_le_bytes());
+        let answer = StreamInfoResponseBody {
+            exists: true,
+            head: 42,
+            ..StreamInfoResponseBody::default()
+        };
+        assert_eq!(decode_stream_info_response(&old), Ok(answer));
     }
 
     #[test]

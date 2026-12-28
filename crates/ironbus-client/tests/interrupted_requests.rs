@@ -137,6 +137,9 @@ const REQUESTS: &[(&str, Request)] = &[
     ("unsubscribe", Client::unsubscribe),
     ("cumulative_ack", |c| c.cumulative_ack("g", 1)),
     ("declare_stream", |c| c.declare_stream("s")),
+    ("declare_partitioned_stream", |c| {
+        c.declare_partitioned_stream("s", 3)
+    }),
     ("declare_priority_stream", |c| {
         c.declare_priority_stream("s", 3)
     }),
@@ -165,6 +168,9 @@ const REQUESTS: &[(&str, Request)] = &[
         .map(drop)
     }),
     ("subscribe_to", |c| c.subscribe_to("s", "g")),
+    ("subscribe_to_partition", |c| {
+        c.subscribe_to_partition("s", 1, "g")
+    }),
     ("subscribe_ephemeral", |c| c.subscribe_ephemeral("s", "g")),
     ("bind_subject", |c| c.bind_subject("s", "a.*")),
     ("unbind_subject", |c| c.unbind_subject("s", "a.*").map(drop)),
