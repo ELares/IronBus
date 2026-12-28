@@ -763,6 +763,11 @@ If one of the logs has damaged records that keep the broker from starting, or ca
 `backup` exits with `4` and writes nothing, so that a damaged backup does not take the place of
 an intact one. After `repair --apply --force` it goes through.
 
+`--out` must not have a backup in it yet, not even a part of one, and it must not be in the data
+directory. Otherwise, `backup` exits with `1` and writes nothing. It only needs a few megabytes of
+memory, however large the data directory is. The space that a log reserves for its next messages
+is left out, so the backup can be smaller than the data directory.
+
 The human line reports the captured file/byte counts, the durable range, and the cursor/DLQ counts.
 The `--json` form:
 
@@ -788,7 +793,17 @@ incomplete, or wrong-version backup is REJECTED with **NOTHING written to the ta
 partial restore. It REFUSES to clobber a NON-EMPTY `--data-dir` without `--force`, and takes the
 exclusive lock on the target (exit 5 if a broker holds it). After a restore the target is a
 byte-faithful copy of the captured dir, so it **passes `verify`** (every cursor ≤ the log head, every
-DLQ entry resolvable) and a broker resumes from the restored cursors. The `--json` form:
+DLQ entry resolvable) and a broker resumes from the restored cursors.
+
+If `restore` is interrupted while it writes, for example because the disk is full, the target stays
+marked as unfinished. No broker starts with it then, and `verify` and `backup` exit with `4`, because
+some of the messages can be missing. Run `restore` again, with `--force`.
+
+The backup and the data directory must not be in each other. With `--force`, the restore would delete
+the backup together with the old data, so it exits with `1` then and changes nothing. It reads the
+whole backup twice, first to check it and then to copy it, and only needs a few megabytes of memory.
+
+The `--json` form:
 
 ```json
 {"schema":"ironbus.cli.restore.v1","from":"<backup-dir>","data_dir":"<dir>","files":<n>,"bytes":<b>,"durable_head":<h>,"earliest_retained":<e>,"cursors":<c>,"dlq_records":<d>,"ok":true,"exit_code":0}

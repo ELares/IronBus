@@ -30,10 +30,12 @@
 //! scheme.
 
 use crate::checkpoint::{Checkpoint, RecoveredCheckpoint};
-use crate::dlq::read_dlq_entries;
+use crate::dlq::DLQ_SUBDIR;
 use crate::fs::Filesystem;
 use crate::io::{last_nonzero_end, RandomAccessFile};
-use crate::layout::SHARED_WAL_SUBDIR;
+use crate::layout::{
+    check_layout_marker, mark_unfinished_restore, LAYOUT_MARKER_FILE, SHARED_WAL_SUBDIR,
+};
 use crate::log::{AtRestCrypto, Log, LogConfig};
 use crate::naming::{
     attempts_checkpoint_name, cursor_checkpoint_name, cursor_checkpoint_names,
@@ -47,6 +49,7 @@ use ironbus_core::clock::Clock;
 use ironbus_core::cursor::AckCursor;
 use ironbus_core::producer_seq::SeqConfig;
 use ironbus_core::types::Offset;
+use std::io;
 
 /// A target offset for an offline consumer reset: an explicit offset, the earliest retained record,
 /// or the durable head. `Earliest` and `Latest` resolve against the live durable range so an
@@ -667,6 +670,8 @@ pub enum BackupError {
     /// written to the target dir, so a corrupt backup never yields a partial restore. Carries the
     /// offending relative path and a reason.
     CorruptBackup(String),
+    /// There is a backup already where the new one is to be, or a part of one.
+    BackupExists,
     /// The target data directory is NON-EMPTY and `--force` was not given, so the restore refuses to
     /// clobber it. Carries the count of existing entries so the CLI can report what it would have
     /// overwritten.
@@ -679,9 +684,11 @@ pub enum BackupError {
         /// Why the broker would refuse it.
         error: StorageError,
     },
-    /// A storage/IO error reading the source dir, reading the backup, or writing the target. Carries
-    /// the underlying [`StorageError`] so the CLI classifies it exactly as the other offline verbs do.
+    /// A storage/IO error reading the source dir or the backup. Carries the underlying [`StorageError`] so the CLI
+    /// classifies it exactly as the other offline verbs do.
     Storage(StorageError),
+    /// The backup, or the restored data directory, cannot be written. Often, its disk is full.
+    Write(StorageError),
 }
 
 impl core::fmt::Display for BackupError {
@@ -693,6 +700,9 @@ impl core::fmt::Display for BackupError {
                 "backup format version {found} is newer than this build supports ({supported})"
             ),
             BackupError::CorruptBackup(m) => write!(f, "corrupt or incomplete backup: {m}"),
+            BackupError::BackupExists => f.write_str(
+                "there already is a backup in the directory for the new one, or a part of one; choose another directory",
+            ),
             BackupError::TargetNotEmpty(n) => write!(
                 f,
                 "target data directory is not empty ({n} existing entr{}); pass --force to overwrite",
@@ -700,6 +710,7 @@ impl core::fmt::Display for BackupError {
             ),
             BackupError::Log { path, error } => write!(f, "in {path}: {error}"),
             BackupError::Storage(e) => write!(f, "{e}"),
+            BackupError::Write(e) => write!(f, "cannot write: {e}"),
         }
     }
 }
@@ -707,10 +718,13 @@ impl core::fmt::Display for BackupError {
 impl std::error::Error for BackupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            BackupError::Log { error, .. } | BackupError::Storage(error) => Some(error),
+            BackupError::Log { error, .. }
+            | BackupError::Storage(error)
+            | BackupError::Write(error) => Some(error),
             BackupError::InvalidManifest(_)
             | BackupError::IncompatibleVersion { .. }
             | BackupError::CorruptBackup(_)
+            | BackupError::BackupExists
             | BackupError::TargetNotEmpty(_) => None,
         }
     }
@@ -723,8 +737,13 @@ impl From<StorageError> for BackupError {
 }
 
 /// A convenience: lift a bare `io::Error` into a [`BackupError::Storage`] wrapping [`StorageError::Io`].
-fn io_err(e: std::io::Error) -> BackupError {
+fn io_err(e: io::Error) -> BackupError {
     BackupError::Storage(StorageError::Io(e))
+}
+
+/// The same for what cannot be written.
+fn write_err(e: io::Error) -> BackupError {
+    BackupError::Write(StorageError::Io(e))
 }
 
 /// One captured file recorded in the manifest: its path RELATIVE to the captured `data/` root (with
@@ -780,53 +799,85 @@ pub struct RestoreOutcome {
     pub dlq_records: usize,
 }
 
-/// Recursively lists every file in a filesystem subtree as `(rel_path, bytes)` pairs, `/`-separated
-/// relative to the subtree root, skipping the CLI `LOCK` file AT THE ROOT ONLY (a deeper `LOCK` is a
-/// real captured byte, though no IronBus subtree writes one). Deterministic: files then subdirs, each
-/// in the backend's sorted order, so two snapshots of the same bytes produce byte-identical manifests.
-///
-/// This is the heart of the FAITHFUL round trip: it copies EVERY file the data dir holds — segments,
-/// cursor checkpoints, `counters.ckpt`, `layout.meta`, the `dlq-redrive.ckpt` watermark, the `dlq/`
-/// subtree, any `streams/<hex>/` subtree, the `quarantine/` forensic store — by enumeration, so the
-/// backup is the data dir's committed content with no per-artifact special-casing to drift.
-fn collect_tree<F: Filesystem>(
-    fs: &F,
-    prefix: &str,
-    out: &mut Vec<(String, Vec<u8>)>,
-) -> Result<(), BackupError> {
-    let at_root = prefix.is_empty();
-    for name in fs.list().map_err(io_err)? {
-        // The CLI lock is transient, not storage state, and a restored dir must not carry a foreign
-        // lock token: skip it at the root (the only place the broker/CLI writes it).
-        if at_root && name == LOCK_FILE_NAME {
-            continue;
-        }
-        let file = fs.open(&name).map_err(io_err)?;
-        let len = usize::try_from(file.len().map_err(io_err)?).map_err(|_| {
-            BackupError::Storage(StorageError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "file too large to capture in one buffer",
-            )))
-        })?;
-        let mut bytes = vec![0u8; len];
-        file.read_exact_at(&mut bytes, 0).map_err(io_err)?;
-        let rel = if at_root {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        out.push((rel, bytes));
+/// How much of a file is in memory at once while it is copied or checked.
+const COPY_BYTES: usize = 1 << 20;
+
+/// How much a backup keeps of the zeros at the end of a segment. The last record can end with up to three.
+const KEPT_ZEROS: u64 = 4096;
+
+/// Reads the first `len` bytes of `file`, gives them to `take` in pieces, each with its position, and returns their CRC32C.
+fn read_in_pieces<F: RandomAccessFile>(
+    file: &F,
+    len: u64,
+    mut take: impl FnMut(&[u8], u64) -> Result<(), BackupError>,
+) -> Result<u32, BackupError> {
+    let piece_len = |rest: u64| usize::try_from(rest).map_or(COPY_BYTES, |n| n.min(COPY_BYTES));
+    let mut buffer = vec![0; piece_len(len)];
+    let (mut at, mut crc32c) = (0, 0);
+    while at < len {
+        let piece = &mut buffer[..piece_len(len - at)];
+        file.read_exact_at(piece, at).map_err(io_err)?;
+        crc32c = crc32c::crc32c_append(crc32c, piece);
+        take(piece, at)?;
+        at += piece.len() as u64;
     }
-    for dir in fs.list_subdirs().map_err(io_err)? {
-        let child = fs.subdir(&dir).map_err(io_err)?;
-        let child_prefix = if at_root {
-            dir.clone()
-        } else {
-            format!("{prefix}/{dir}")
-        };
-        collect_tree(&child, &child_prefix, out)?;
+    Ok(crc32c)
+}
+
+/// The paths of all files below `fs`, always in the same order, with those of one directory together. `prefix` is the path of
+/// `fs` below the data directory, empty or with a `/` at its end.
+///
+/// These are all that there are, so nothing can be forgotten here when the broker gets a new kind of file. Only the `LOCK` of
+/// the data directory is left out, because it says who uses that one.
+fn list_tree<F: Filesystem>(fs: &F, prefix: &str, paths: &mut Vec<String>) -> io::Result<()> {
+    for name in fs.list()? {
+        if !(prefix.is_empty() && name == LOCK_FILE_NAME) {
+            paths.push(format!("{prefix}{name}"));
+        }
+    }
+    for dir in fs.list_subdirs()? {
+        list_tree(&fs.subdir(&dir)?, &format!("{prefix}{dir}/"), paths)?;
     }
     Ok(())
+}
+
+/// Splits the path of a file into that of its directory, which is empty for the data directory itself, and its name.
+fn split_path(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// The directory `path` below `root`. It is created if it does not exist.
+fn dir_at<F: Filesystem + Clone>(root: &F, path: &str) -> io::Result<F> {
+    let mut dirs = path.split('/').filter(|name| !name.is_empty());
+    dirs.try_fold(root.clone(), |dir, name| dir.subdir(name))
+}
+
+/// Copies the file `path` below the data directory from the directory `from` to `to`. The content of the new file is durable
+/// then, but its entry in the directory is not yet.
+fn back_up_file<S: Filesystem, D: Filesystem>(
+    from: &S,
+    to: &D,
+    path: &str,
+) -> Result<BackupFileEntry, BackupError> {
+    let (_, name) = split_path(path);
+    let file = from.open(name).map_err(io_err)?;
+    let mut len = file.len().map_err(io_err)?;
+    if parse_segment_file_name(name).is_some() {
+        // A log reserves space for its next records, up to the size of a segment. It is full of zeros, and no log needs it
+        // when it is opened.
+        let end = last_nonzero_end(&file, 0, len).map_err(io_err)?;
+        len = len.min(end.saturating_add(KEPT_ZEROS));
+    }
+    let copy = to.create_new(name).map_err(write_err)?;
+    let crc32c = read_in_pieces(&file, len, |piece, at| {
+        copy.write_all_at(piece, at).map_err(write_err)
+    })?;
+    copy.sync_all().map_err(write_err)?;
+    Ok(BackupFileEntry {
+        rel_path: path.to_string(),
+        crc32c,
+        len,
+    })
 }
 
 /// Captures the consistency self-check fields (the durable range, the cursor count, the DLQ depth)
@@ -846,15 +897,22 @@ fn capture_consistency_fields<F: Filesystem + Clone>(
     let durable_head = reader.durable_head().get();
     // Nobody has accepted new damage yet, so the backup must not take the place of an intact one.
     reader.refuse_new_damage()?;
+    let mut dlq_records = 0;
     for (path, fs) in find_logs(fs.clone())? {
         if path.is_empty() {
             continue;
         }
-        let checked = OfflineReader::open(fs).and_then(|reader| reader.refuse_new_damage());
-        checked.map_err(|error| BackupError::Log { path, error })?;
+        let checked = OfflineReader::open(fs).and_then(|reader| {
+            reader.refuse_new_damage()?;
+            Ok(reader.intact_records())
+        });
+        let is_dlq = path == DLQ_SUBDIR;
+        let records = checked.map_err(|error| BackupError::Log { path, error })?;
+        if is_dlq {
+            dlq_records = usize::try_from(records).unwrap_or(usize::MAX);
+        }
     }
     let cursors = cursor_checkpoint_names(fs).map_err(io_err)?.len();
-    let dlq_records = read_dlq_entries(fs)?.len();
     Ok((earliest_retained, durable_head, cursors, dlq_records))
 }
 
@@ -947,7 +1005,7 @@ fn decode_manifest(payload: &[u8]) -> Result<DecodedManifest, BackupError> {
         .ok_or_else(|| BackupError::InvalidManifest("malformed files line".to_string()))?;
 
     // One entry per remaining line: `<crc> <len> <rel_path>`.
-    let mut files = Vec::with_capacity(declared);
+    let mut files = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -989,36 +1047,103 @@ fn decode_manifest(payload: &[u8]) -> Result<DecodedManifest, BackupError> {
 
 /// Writes `bytes` to a fresh file `name` under `fs`, creating it, fsyncing its content, and fsyncing
 /// the directory so the new entry is crash-durable — the same write-then-dir-sync discipline the
-/// segment/checkpoint writers use. `create_new` is used so a restore can never silently clobber a file
-/// (the caller has already proven the target is empty or forced an explicit clear).
-fn write_durable_file<F: Filesystem>(fs: &F, name: &str, bytes: &[u8]) -> Result<(), BackupError> {
-    let file = fs.create_new(name).map_err(io_err)?;
-    if !bytes.is_empty() {
-        file.write_all_at(bytes, 0).map_err(io_err)?;
+/// segment/checkpoint writers use. `create_new` is used so that it can never silently clobber a file.
+fn write_durable_file<F: Filesystem>(fs: &F, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let file = fs.create_new(name)?;
+    file.write_all_at(bytes, 0)?;
+    file.sync_all()?;
+    fs.sync_dir()
+}
+
+/// Reads the manifest of a backup. One that is missing or foreign, or that a newer version has written, is refused.
+fn read_manifest<B: Filesystem>(backup: &B) -> Result<DecodedManifest, BackupError> {
+    if !backup.exists(BACKUP_MANIFEST_FILE).map_err(io_err)? {
+        return Err(BackupError::InvalidManifest(
+            "no MANIFEST at the backup root".to_string(),
+        ));
     }
-    file.sync_all().map_err(io_err)?;
-    fs.sync_dir().map_err(io_err)?;
+    let file = backup.open(BACKUP_MANIFEST_FILE).map_err(io_err)?;
+    let len = usize::try_from(file.len().map_err(io_err)?)
+        .map_err(|_| BackupError::InvalidManifest("manifest too large".to_string()))?;
+    let mut bytes = vec![0; len];
+    file.read_exact_at(&mut bytes, 0).map_err(io_err)?;
+    let manifest = decode_manifest(&bytes)?;
+    if manifest.version > BACKUP_FORMAT_VERSION {
+        return Err(BackupError::IncompatibleVersion {
+            found: manifest.version,
+            supported: BACKUP_FORMAT_VERSION,
+        });
+    }
+    Ok(manifest)
+}
+
+/// Opens the file `path` of a backup. `None` if it is not there.
+fn open_captured<B: Filesystem + Clone>(data: &B, path: &str) -> io::Result<Option<B::File>> {
+    let (dirs, name) = split_path(path);
+    let mut dir = data.clone();
+    for name in dirs.split('/').filter(|name| !name.is_empty()) {
+        if !dir.subdir_exists(name)? {
+            return Ok(None);
+        }
+        dir = dir.subdir(name)?;
+    }
+    if dir.exists(name)? {
+        dir.open(name).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Reads a file of a backup, gives it to `take` in pieces, each with its position, and checks that it is what the manifest
+/// says.
+fn read_captured<B: Filesystem + Clone>(
+    data: &B,
+    entry: &BackupFileEntry,
+    take: impl FnMut(&[u8], u64) -> Result<(), BackupError>,
+) -> Result<(), BackupError> {
+    let path = &entry.rel_path;
+    let Some(file) = open_captured(data, path).map_err(io_err)? else {
+        return Err(BackupError::CorruptBackup(format!(
+            "file {path} listed in the manifest is missing from the backup"
+        )));
+    };
+    let len = file.len().map_err(io_err)?;
+    if len != entry.len {
+        return Err(BackupError::CorruptBackup(format!(
+            "file {path} has length {len}, manifest says {}",
+            entry.len
+        )));
+    }
+    let crc32c = read_in_pieces(&file, len, take)?;
+    if crc32c != entry.crc32c {
+        return Err(BackupError::CorruptBackup(format!(
+            "file {path} failed CRC check (got {crc32c:#010x}, manifest {:#010x})",
+            entry.crc32c
+        )));
+    }
     Ok(())
 }
 
-/// Walks a `/`-separated relative path to its parent directory filesystem, creating each intermediate
-/// subdir on the way (mirroring the source tree's shape under the backup or restore root), and returns
-/// `(parent_fs, leaf_name)`. A single-component path returns `(root.clone(), path)`. Every component is
-/// a real on-disk name, so `subdir` (which rejects `.`/`..`/`/`) is safe.
-fn descend_to_parent<F: Filesystem + Clone>(
-    root: &F,
-    rel_path: &str,
-) -> Result<(F, String), BackupError> {
-    let mut components: Vec<&str> = rel_path.split('/').collect();
-    let leaf = components
-        .pop()
-        .ok_or_else(|| BackupError::CorruptBackup(format!("empty path {rel_path:?}")))?
-        .to_string();
-    let mut cur = root.clone();
-    for comp in components {
-        cur = cur.subdir(comp).map_err(io_err)?;
+/// Copies files of a backup, which are all of the same directory, to where they belong below `target`. All of it is durable
+/// when this returns.
+fn restore_files<B: Filesystem + Clone, D: Filesystem + Clone>(
+    data: &B,
+    target: &D,
+    files: &[&BackupFileEntry],
+) -> Result<(), BackupError> {
+    let Some(first) = files.first() else {
+        return Ok(());
+    };
+    let dir = dir_at(target, split_path(&first.rel_path).0).map_err(write_err)?;
+    for entry in files {
+        let (_, name) = split_path(&entry.rel_path);
+        let file = dir.create_new(name).map_err(write_err)?;
+        read_captured(data, entry, |piece, at| {
+            file.write_all_at(piece, at).map_err(write_err)
+        })?;
+        file.sync_all().map_err(write_err)?;
     }
-    Ok((cur, leaf))
+    dir.sync_dir().map_err(write_err)
 }
 
 /// Takes a POINT-CONSISTENT snapshot of a STOPPED broker's data directory (#607): the log + the
@@ -1035,45 +1160,41 @@ fn descend_to_parent<F: Filesystem + Clone>(
 /// offsets / cursor / DLQ counts (the consistency self-check a restore re-validates). The CLI `LOCK`
 /// file is excluded (it is a transient advisory lock, not storage state).
 ///
+/// The space that a log reserves for its next records is left out. The files are copied in pieces, so it does not matter for
+/// the memory how much data there is.
+///
 /// # Errors
-/// [`BackupError::Storage`] for an IO fault or a structurally-unreadable source (a dir that does not
-/// even open as a log is refused — a backup of an unreadable dir is useless).
+/// [`BackupError::BackupExists`] if there already is a backup in `dst`. [`BackupError::Storage`] for a source that cannot be
+/// read, or that does not even open as a log, because a backup of it would be useless. The same goes for one that a restore
+/// has left unfinished. [`BackupError::Write`] if the backup cannot be written; it has no manifest then.
 pub fn snapshot_data_dir<S, D>(src: &S, dst: &D) -> Result<BackupOutcome, BackupError>
 where
     S: Filesystem + Clone,
     D: Filesystem + Clone,
 {
+    if dst.exists(BACKUP_MANIFEST_FILE).map_err(io_err)?
+        || dst.subdir_exists(BACKUP_DATA_SUBDIR).map_err(io_err)?
+    {
+        return Err(BackupError::BackupExists);
+    }
+    check_layout_marker(src)?;
     // The consistency self-check fields, read under the quiescent (stopped + locked) image. These also
     // validate the source opens as a log: a corrupt source is refused here before anything is written.
     let (earliest_retained, durable_head, cursors, dlq_records) = capture_consistency_fields(src)?;
 
-    // Enumerate every file in the source tree (root + subdirs), reading its bytes. Excludes the LOCK
-    // file at the root. This is the faithful copy: every committed artifact, by enumeration.
-    //
-    // TODO(perf/r5 follow-up): the ACTIVE segment is captured at its full preallocated LOGICAL
-    // length (`docs/PREALLOCATION.md`): the broker extends it ahead of its records, so this
-    // verbatim copy reads and stores up to `max_segment_bytes` (64 MiB default) of
-    // never-written zeros in EVERY backup. Correctness is unaffected (a restore + open recovers
-    // and silently truncates the zero tail), but the backup is bloated; a sparse-aware capture
-    // (bound the active segment's read at its recovered `valid_end`, recorded in the manifest) is
-    // deliberately NOT implemented in the preallocation change and is filed as a follow-up.
-    let mut captured: Vec<(String, Vec<u8>)> = Vec::new();
-    collect_tree(src, "", &mut captured)?;
-
-    // Materialize the `data/` subtree under the backup root, computing each file's CRC32C + length for
-    // the manifest as we write it. `subdir` creates `data/` on first use.
-    let data_root = dst.subdir(BACKUP_DATA_SUBDIR).map_err(io_err)?;
-    let mut entries = Vec::with_capacity(captured.len());
-    let mut total_bytes = 0u64;
-    for (rel, bytes) in &captured {
-        let (parent, leaf) = descend_to_parent(&data_root, rel)?;
-        write_durable_file(&parent, &leaf, bytes)?;
-        entries.push(BackupFileEntry {
-            rel_path: rel.clone(),
-            crc32c: crc32c::crc32c(bytes),
-            len: bytes.len() as u64,
-        });
-        total_bytes += bytes.len() as u64;
+    // The whole list first, because the backup can be somewhere below the data directory.
+    let mut paths = Vec::new();
+    list_tree(src, "", &mut paths).map_err(io_err)?;
+    let data = dst.subdir(BACKUP_DATA_SUBDIR).map_err(write_err)?;
+    let mut entries = Vec::with_capacity(paths.len());
+    for paths in paths.chunk_by(|a, b| split_path(a).0 == split_path(b).0) {
+        let (dir, _) = split_path(&paths[0]);
+        let from = dir_at(src, dir).map_err(io_err)?;
+        let to = dir_at(&data, dir).map_err(write_err)?;
+        for path in paths {
+            entries.push(back_up_file(&from, &to, path)?);
+        }
+        to.sync_dir().map_err(write_err)?;
     }
 
     // Write the manifest LAST (after every captured file is durable), so a crash mid-backup leaves a
@@ -1086,11 +1207,11 @@ where
         cursors,
         dlq_records,
     );
-    write_durable_file(dst, BACKUP_MANIFEST_FILE, &manifest)?;
+    write_durable_file(dst, BACKUP_MANIFEST_FILE, &manifest).map_err(write_err)?;
 
     Ok(BackupOutcome {
         files: entries.len(),
-        bytes: total_bytes,
+        bytes: entries.iter().map(|entry| entry.len).sum(),
         durable_head,
         earliest_retained,
         cursors,
@@ -1110,6 +1231,12 @@ where
 /// `--force` ([`BackupError::TargetNotEmpty`]). With `force`, an existing target is CLEARED first (its
 /// files and subtrees removed) so the restored tree is exactly the backup's, never a merge.
 ///
+/// If it is interrupted after that, no broker starts with the incomplete target
+/// ([`UNFINISHED_RESTORE`](crate::layout::UNFINISHED_RESTORE)). Running it again with `force` completes it.
+///
+/// The files are copied in pieces, so it does not matter for the memory how much data there is. `dst` must not be a directory
+/// above `backup` or below it, because the backup would be cleared with it.
+///
 /// After this returns the target holds a byte-faithful copy of the captured data dir, so it PASSES
 /// `verify` (point-consistent: every cursor ≤ the log head, every DLQ entry resolvable) and a broker
 /// resumes from the restored cursors exactly as it would from the source.
@@ -1117,7 +1244,8 @@ where
 /// # Errors
 /// [`BackupError::InvalidManifest`] / [`BackupError::IncompatibleVersion`] / [`BackupError::CorruptBackup`]
 /// for an untrustworthy backup (fail-closed, nothing written); [`BackupError::TargetNotEmpty`] if the
-/// target is non-empty without `force`; [`BackupError::Storage`] for an IO fault.
+/// target is non-empty without `force`; [`BackupError::Storage`] if the backup cannot be read, or if a newer version of the
+/// broker has written its data directory; [`BackupError::Write`] if the target cannot be written.
 pub fn restore_data_dir<B, D>(
     backup: &B,
     dst: &D,
@@ -1127,30 +1255,17 @@ where
     B: Filesystem + Clone,
     D: Filesystem + Clone,
 {
-    // 1) Read + validate the manifest. A missing/unreadable/foreign manifest is refused fail-closed.
-    if !backup.exists(BACKUP_MANIFEST_FILE).map_err(io_err)? {
-        return Err(BackupError::InvalidManifest(
-            "no MANIFEST at the backup root".to_string(),
-        ));
-    }
-    let manifest_file = backup.open(BACKUP_MANIFEST_FILE).map_err(io_err)?;
-    let mlen = usize::try_from(manifest_file.len().map_err(io_err)?)
-        .map_err(|_| BackupError::InvalidManifest("manifest too large".to_string()))?;
-    let mut mbytes = vec![0u8; mlen];
-    manifest_file
-        .read_exact_at(&mut mbytes, 0)
-        .map_err(io_err)?;
-    let manifest = decode_manifest(&mbytes)?;
-    if manifest.version > BACKUP_FORMAT_VERSION {
-        return Err(BackupError::IncompatibleVersion {
-            found: manifest.version,
-            supported: BACKUP_FORMAT_VERSION,
-        });
+    // 1) Read the manifest, and refuse a target that is not EMPTY unless `force`. The LOCK file (which the CLI
+    //    created when it took the restore lock on the target) does NOT count as content.
+    let manifest = read_manifest(backup)?;
+    let existing = non_lock_entries(dst)?;
+    if !existing.is_empty() && !force {
+        return Err(BackupError::TargetNotEmpty(existing.len()));
     }
 
-    // 2) Re-read every captured file from the backup tree and check its CRC32C + length against the
-    //    manifest. This is done WHOLE, into memory, BEFORE any write to the target, so a corrupt or
-    //    truncated backup is rejected with the target untouched (fail-closed: never a partial restore).
+    // 2) Read every captured file from the backup tree and check its CRC32C + length against the
+    //    manifest. This is done WHOLE, BEFORE any write to the target, so a corrupt or truncated
+    //    backup is rejected with the target untouched (fail-closed: never a partial restore).
     let data_root = if backup.subdir_exists(BACKUP_DATA_SUBDIR).map_err(io_err)? {
         backup.subdir(BACKUP_DATA_SUBDIR).map_err(io_err)?
     } else if manifest.files.is_empty() {
@@ -1162,64 +1277,39 @@ where
             "manifest lists files but the backup has no data/ subtree".to_string(),
         ));
     };
-    let mut validated: Vec<(String, Vec<u8>)> = Vec::with_capacity(manifest.files.len());
-    let mut total_bytes = 0u64;
+    check_layout_marker(&data_root)?;
     for entry in &manifest.files {
-        let (parent, leaf) = descend_to_parent(&data_root, &entry.rel_path)?;
-        if !parent.exists(&leaf).map_err(io_err)? {
-            return Err(BackupError::CorruptBackup(format!(
-                "file {} listed in the manifest is missing from the backup",
-                entry.rel_path
-            )));
-        }
-        let file = parent.open(&leaf).map_err(io_err)?;
-        let actual_len = file.len().map_err(io_err)?;
-        if actual_len != entry.len {
-            return Err(BackupError::CorruptBackup(format!(
-                "file {} has length {actual_len}, manifest says {}",
-                entry.rel_path, entry.len
-            )));
-        }
-        let mut bytes = vec![
-            0u8;
-            usize::try_from(actual_len).map_err(|_| io_err(
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "file too large")
-            ))?
-        ];
-        file.read_exact_at(&mut bytes, 0).map_err(io_err)?;
-        let actual_crc = crc32c::crc32c(&bytes);
-        if actual_crc != entry.crc32c {
-            return Err(BackupError::CorruptBackup(format!(
-                "file {} failed CRC check (got {actual_crc:#010x}, manifest {:#010x})",
-                entry.rel_path, entry.crc32c
-            )));
-        }
-        total_bytes += actual_len;
-        validated.push((entry.rel_path.clone(), bytes));
+        read_captured(&data_root, entry, |_, _| Ok(()))?;
     }
 
-    // 3) Guard the target: it must be EMPTY unless `force`. The LOCK file (which the CLI created when
-    //    it took the restore lock on the target) does NOT count as content. With `force`, clear the
-    //    target so the restored tree is exactly the backup's.
-    let existing = non_lock_entries(dst)?;
-    if !existing.is_empty() {
-        if !force {
-            return Err(BackupError::TargetNotEmpty(existing.len()));
-        }
-        clear_dir(dst, &|name| name == LOCK_FILE_NAME).map_err(io_err)?;
+    // 3) From here on, a broker refuses the target until it is complete. Otherwise, it would start with whatever is there if
+    //    the restore is interrupted, and nobody would notice what is missing. Then clear the target, so that the restored
+    //    tree is exactly the backup's.
+    mark_unfinished_restore(dst).map_err(BackupError::Write)?;
+    let stays = |name: &str| name == LOCK_FILE_NAME || name == LAYOUT_MARKER_FILE;
+    clear_dir(dst, &stays).map_err(write_err)?;
+
+    // 4) Copy the files. They are not in memory any more since they were checked, so this checks them again.
+    let (marker, files): (Vec<_>, Vec<_>) = manifest
+        .files
+        .iter()
+        .partition(|entry| entry.rel_path == LAYOUT_MARKER_FILE);
+    let is_same_dir = |a: &&BackupFileEntry, b: &&BackupFileEntry| {
+        split_path(&a.rel_path).0 == split_path(&b.rel_path).0
+    };
+    for files in files.chunk_by(is_same_dir) {
+        restore_files(&data_root, dst, files)?;
     }
 
-    // 4) Materialize the validated bytes into the target. Every file is fsynced and its directory
-    //    dir-synced, so the restored dir is crash-durable. Because every byte was validated in step 2,
-    //    this phase only writes known-good content.
-    for (rel, bytes) in &validated {
-        let (parent, leaf) = descend_to_parent(dst, rel)?;
-        write_durable_file(&parent, &leaf, bytes)?;
-    }
+    // 5) Everything is there and durable, so the marker of the backup takes the place of the other one. The target is good
+    //    without any, too, because the broker then writes a new one.
+    dst.remove(LAYOUT_MARKER_FILE).map_err(write_err)?;
+    dst.sync_dir().map_err(write_err)?;
+    restore_files(&data_root, dst, &marker)?;
 
     Ok(RestoreOutcome {
-        files: validated.len(),
-        bytes: total_bytes,
+        files: manifest.files.len(),
+        bytes: manifest.files.iter().map(|entry| entry.len).sum(),
         durable_head: manifest.durable_head,
         earliest_retained: manifest.earliest_retained,
         cursors: manifest.cursors,
@@ -1265,7 +1355,7 @@ pub(crate) fn clear_dir<F: Filesystem>(
 mod tests {
     use super::*;
     use crate::dead_letter_tools::{DeadLetterPlace, MessageTime};
-    use crate::dlq::{DlqSink, DLQ_SUBDIR};
+    use crate::dlq::{read_dlq_entries, DlqSink};
     use crate::fs::InMemoryFs;
     use crate::log::Append;
     use crate::naming::segment_file_name;
@@ -1892,10 +1982,14 @@ mod tests {
     /// The complete sorted list of `(rel_path, bytes)` across a data dir's whole tree (root + subdirs),
     /// excluding the LOCK file, so two dirs can be compared byte-for-byte. Reuses the snapshot walker.
     fn tree_image(fs: &InMemoryFs) -> Vec<(String, Vec<u8>)> {
-        let mut v = Vec::new();
-        collect_tree(fs, "", &mut v).unwrap();
-        v.sort();
-        v
+        let mut paths = Vec::new();
+        list_tree(fs, "", &mut paths).unwrap();
+        let content = |path: &str| {
+            let (dir, name) = split_path(path);
+            dir_at(fs, dir).unwrap().open(name).unwrap().snapshot()
+        };
+        let files = paths.into_iter().map(|path| (content(&path), path));
+        files.map(|(bytes, path)| (path, bytes)).collect()
     }
 
     /// Builds a rich source data dir: a main log, named-stream logs, several work-group cursors (one

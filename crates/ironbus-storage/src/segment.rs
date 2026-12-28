@@ -12,6 +12,7 @@ use crate::io::{
     cut_off, is_no_space, is_too_many_files, last_nonzero_end, no_space, RandomAccessFile,
     Reservation,
 };
+use crate::layout::UNFINISHED_RESTORE;
 use crate::loss::{CapViolation, LossEvent, ReasonCode};
 use bytes::{Bytes, BytesMut};
 use ironbus_core::codec::{self, BodyChecksums, DecodeError, RecordView};
@@ -407,6 +408,13 @@ impl core::fmt::Display for StorageError {
                 f,
                 "daily physical write budget reached ({bytes_today} of {budget} bytes today); \
                  produce rejected"
+            ),
+            StorageError::IncompatibleLayoutVersion {
+                found: UNFINISHED_RESTORE,
+                ..
+            } => f.write_str(
+                "a restore from a backup was interrupted here, so a part of the data can be missing; run it again \
+                 with --force",
             ),
             StorageError::IncompatibleLayoutVersion { found, supported } => write!(
                 f,
