@@ -39,15 +39,15 @@ use ironbus_core::lease::{LeaseConfig, LeaseTable, LeaseToken};
 use ironbus_core::partition::{PartitionCount, PartitionIndex};
 use ironbus_core::producer_mark::ProducerMark;
 use ironbus_core::subject::{Subject, SubjectError, SubjectPattern};
-use ironbus_core::sublist::{Sublist, SublistBuilder, SublistError, SublistSnapshot};
+use ironbus_core::sublist::{SublistError, SublistSnapshot};
 use ironbus_core::ttl::{Deadline, Ttl};
 use ironbus_core::txn::TxnConfig;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_proto::message::MAX_BATCH_LEN;
+use ironbus_storage::bindings::{BindError, Bindings};
 use ironbus_storage::checkpoint::{
-    record_checkpoint_damage, AttemptsCheckpoint, BindingsCheckpoint, Checkpoint,
-    CheckpointArtifact, CountersCheckpoint, RecoveredCheckpoint, SlotCheckpoint, ATTEMPTS_PAYLOAD,
-    BINDINGS_PAYLOAD, MAX_PAYLOAD,
+    record_checkpoint_damage, AttemptsCheckpoint, Checkpoint, CheckpointArtifact,
+    CountersCheckpoint, RecoveredCheckpoint, SlotCheckpoint, ATTEMPTS_PAYLOAD, MAX_PAYLOAD,
 };
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::DeadLetterExchange;
@@ -1264,6 +1264,16 @@ impl From<SublistError> for EngineError {
             // reason); a fork-bound rejection is the binding-SET rejection.
             SublistError::InvalidPattern(p) => EngineError::InvalidSubject(p),
             other => EngineError::BindRejected(other),
+        }
+    }
+}
+
+impl From<BindError> for EngineError {
+    fn from(error: BindError) -> Self {
+        match error {
+            BindError::Refused(error) => error.into(),
+            BindError::Full { max_bytes } => EngineError::BindingTableFull { max_bytes },
+            BindError::Storage(error) => error.into(),
         }
     }
 }
@@ -3822,274 +3832,6 @@ impl WorkGroup {
     }
 }
 
-/// The PER-NAMED-STREAM engine state (#676, V2-M2-I2b): each named stream owns its OWN
-/// `groups: BTreeMap<GroupName, WorkGroup>` (the lease / `AckCursor` / 0-1-2-ack core
-/// RE-INSTANTIATED per stream, UNCHANGED logic), exactly as the DEFAULT stream `""` owns
-/// [`Engine::groups`]. The named stream's durable LOG itself lives in the [`Engine::streams`]
-/// [`StreamSet`] (so the cross-stream `commit_tick` barrier, #678/#564, coordinates its
-/// durability); this struct holds only the per-stream CONSUMER state that mirrors the default
-/// stream's group machinery.
-///
-/// Scope (#676, #681): a named stream's consume path here re-instantiates the SAME competing
-/// work-group primitives the default stream uses — the [`AckCursor`], the [`LeaseTable`], the
-/// 0/1/2 ack spectrum — independently per stream, PLUS the durable per-group cursor (#681): each
-/// group's committed watermark is checkpointed to its own `streams/<hex(name)>/cursor-<hex(group)>.ckpt`
-/// (the default stream's `cursor-<hex>.ckpt` machinery, scoped to the stream's subdir) and RESUMED at
-/// open, so a named-stream consumer resumes at its committed offset after a restart. The richer
-/// sub-paths a named stream does NOT yet thread (a per-stream DLQ, retry-throttle + durable
-/// per-message ATTEMPT checkpoints, key-shared routing, the Tier-S streaming mode, and the per-stream
-/// metric LABELS) are FLAGGED as the #681 follow-up (M2-I5 retention, M2-I14 metrics); they are inert
-/// here, never REMOVED from the default stream.
-/// The subject->stream BINDING table (#585, V2-M2-I9): the authoritative registry of
-/// `(SubjectPattern -> StreamId)` bindings PLUS the wait-free routing trie ([`SublistSnapshot`]) it
-/// compiles to. The registry (`entries`) is the source of truth a rebuild reads; the `snapshot` is the
-/// immutable, generation-stamped trie a publish resolves against wait-free.
-///
-/// # Bind = stage + durable checkpoint + swap (invalidates every connection's resolve cache)
-///
-/// A bind [`stage`](BindingTable::stage)s a `pattern -> stream` entry (tentative registry insert +
-/// a fresh immutable trie rebuilt from the whole registry), the engine then fsyncs the FULL table to
-/// the durable `bindings.ckpt` (#1106), and only after the snapshot is durable does
-/// [`commit`](BindingTable::commit) [`SublistSnapshot::store`] the trie — which bumps the snapshot's
-/// monotonic generation. Each connection's
-/// [`ResolveCache`](ironbus_core::resolve_cache::ResolveCache) compares that generation on its next
-/// resolve and drops its stale cached answer (one O(1) compare, no global flush — the beat over
-/// NATS's per-change global Sublist-cache flush). The rebuild is the rare, amortized cost a bind
-/// pays; every resolve against the installed trie is wait-free.
-///
-/// # Fail-closed at ingest
-///
-/// A bind validates the pattern through the #567 grammar BEFORE registering it, and the trie rebuild
-/// is itself fail-closed on the fork bound (#568): a binding SET whose worst-case wildcard fork
-/// frontier would exceed the cap is REFUSED and the PREVIOUS table is left installed unchanged, so a
-/// bad bind never corrupts routing and never silently truncates a match. The durable snapshot rides
-/// the same discipline: a table whose snapshot would exceed the checkpoint slot
-/// ([`BINDINGS_PAYLOAD`]) or whose checkpoint write fails is [`unstage`](BindingTable::unstage)d,
-/// so the installed trie, the registry, and the durable snapshot can never diverge.
-struct BindingTable {
-    /// The authoritative `(pattern, stream)` registry, the source of truth a rebuild reads. An owned
-    /// pattern string + its target stream; the same pattern may appear for two DISTINCT streams (which
-    /// makes any subject they both cover ambiguous under single-home). DURABLE since #1106: the full
-    /// registry is snapshotted to `bindings.ckpt` (fsynced) before every bind acks, and recovered at
-    /// [`Engine::open`], so subject routing survives a restart without any client re-binding.
-    entries: Vec<(String, StreamId)>,
-    /// The compiled, wait-free routing trie: a publish resolves a literal subject against this
-    /// snapshot (directly or through a per-connection resolve cache) with no lock and no walk on a
-    /// cache hit. Rebuilt and swapped on every successful `bind`, advancing its generation.
-    ///
-    /// Held behind an `Arc` (#811 C3) so the SAME wait-free snapshot is SHARED with every
-    /// [`crate::actor::EngineHandle`]: a connection thread resolves a subject OFF the actor against
-    /// this exact object, and `bind_subject` publishes a rebuilt trie through the `ArcSwap` it wraps
-    /// (an interior-mutability `store`, so the shared `Arc` never has to be replaced), visible to
-    /// every reader. The `Arc` wrapper changes no routing behavior — it is the same snapshot, merely
-    /// reachable from the connection threads without a round-trip through the actor.
-    snapshot: Arc<SublistSnapshot<StreamId>>,
-}
-
-impl BindingTable {
-    /// An empty binding table: no subject is bound, so every resolve is a fail-closed `NoStream` until a
-    /// `bind` registers a pattern. The trie starts at generation 0.
-    fn new() -> BindingTable {
-        BindingTable {
-            entries: Vec::new(),
-            snapshot: Arc::new(SublistSnapshot::empty()),
-        }
-    }
-
-    /// A clone of the SHARED wait-free snapshot `Arc` (#811 C3), handed to each
-    /// [`crate::actor::EngineHandle`] at `spawn_actor` time so a connection thread resolves a subject
-    /// off the actor against the SAME snapshot `bind_subject` publishes to.
-    fn snapshot_arc(&self) -> Arc<SublistSnapshot<StreamId>> {
-        Arc::clone(&self.snapshot)
-    }
-
-    /// Builds an immutable routing trie from the current registry (generation `0`; the snapshot restamps
-    /// it monotonically on `store`). Fail-closed on the #568 fork bound.
-    fn build(&self) -> Result<Sublist<StreamId>, SublistError> {
-        let mut b = SublistBuilder::new();
-        for (pattern, stream) in &self.entries {
-            // Re-validate + register each stored pattern. `bind` only ever stores patterns that parsed,
-            // so an insert error here is an internal-invariant surface, never reached via the public API.
-            b.insert(pattern, stream.clone())
-                .map_err(SublistError::InvalidPattern)?;
-        }
-        b.build(0)
-    }
-
-    /// Rebuilds a table from the durable snapshot's decoded `entries` at [`Engine::open`] (#1106),
-    /// building + installing the trie ONCE for the whole recovered registry (the generation restarts
-    /// at 1; per-connection resolve caches are per-process, so they rebuild naturally). Every stored
-    /// pattern re-validates through the #567 grammar inside `build`, and the #568 fork bound is
-    /// re-enforced — a persisted set only ever passed BOTH at bind time, so an error here means the
-    /// snapshot did not come from a healthy broker and the caller fails the open closed.
-    ///
-    /// # Errors
-    /// [`SublistError::InvalidPattern`] / [`SublistError::ForkLimitExceeded`] as for a live bind.
-    fn from_entries(entries: Vec<(String, StreamId)>) -> Result<BindingTable, SublistError> {
-        let table = BindingTable {
-            entries,
-            snapshot: Arc::new(SublistSnapshot::empty()),
-        };
-        let trie = table.build()?;
-        table.snapshot.store(trie);
-        Ok(table)
-    }
-
-    /// STAGES `pattern -> stream` (#1106): validates the pattern, dup-checks, tentatively registers
-    /// the entry, and rebuilds the trie WITHOUT installing it. `Ok(None)` is the idempotent no-op —
-    /// the identical pair is already bound (and already in the durable snapshot), so there is nothing
-    /// to persist and nothing to swap. `Ok(Some(trie))` means the entry is now in the registry and
-    /// `trie` is the rebuilt table, NOT yet visible to any resolve: the caller MUST either
-    /// [`commit`](Self::commit) it (after the durable checkpoint write succeeds) or
-    /// [`unstage`](Self::unstage) it (on any persistence failure), so the installed trie, the
-    /// registry, and the durable snapshot can never diverge. On a fork-bound rejection the registry
-    /// is rolled back HERE and the previous trie stays installed (a bad bind never corrupts routing).
-    ///
-    /// # Errors
-    /// [`SublistError::InvalidPattern`] for a malformed pattern, or [`SublistError::ForkLimitExceeded`]
-    /// if the resulting binding set would exceed the fork bound.
-    fn stage(
-        &mut self,
-        pattern: &str,
-        stream: StreamId,
-    ) -> Result<Option<Sublist<StreamId>>, SublistError> {
-        // Validate the pattern at the boundary (fail-closed) before it can enter the registry.
-        SubjectPattern::parse(pattern).map_err(SublistError::InvalidPattern)?;
-        // Idempotent: an identical (pattern, stream) pair is already bound -> no rebuild, no duplicate.
-        if self
-            .entries
-            .iter()
-            .any(|(p, s)| p == pattern && *s == stream)
-        {
-            return Ok(None);
-        }
-        // Tentatively register, then rebuild. On a fork-bound rejection, ROLL BACK the registry so the
-        // installed trie and the registry stay consistent (the previous table remains the truth).
-        self.entries.push((pattern.to_owned(), stream));
-        match self.build() {
-            Ok(trie) => Ok(Some(trie)),
-            Err(e) => {
-                self.entries.pop();
-                Err(e)
-            }
-        }
-    }
-
-    /// Rolls back the entry a [`stage`](Self::stage) tentatively registered because its durable
-    /// persistence failed (#1106): the registry reverts to exactly the installed (and durable) table,
-    /// so a failed bind leaves NO trace — not in memory, not on disk — and the previous trie stays
-    /// the truth every resolve sees.
-    fn unstage(&mut self) {
-        self.entries.pop();
-    }
-
-    /// Atomically swaps the staged `trie` in, returning the new generation (#1106). Called ONLY after
-    /// the staged table's snapshot is durably on disk (fsynced), so the ack a client receives — and
-    /// every resolve against the new trie — can never name a binding a restart would forget. The
-    /// generation bump is what invalidates every connection's resolve cache (#569).
-    fn commit(&mut self, trie: Sublist<StreamId>) -> u64 {
-        self.snapshot.store(trie)
-    }
-
-    /// Encodes the FULL registry as the durable snapshot payload (#1106): the version byte, a `u32`
-    /// entry count, then per entry a `u32`-length-prefixed pattern and a `u32`-length-prefixed stream
-    /// name (`""` = the default stream). `u32` prefixes deliberately over-provision so NO length can
-    /// ever truncate silently; the total size is bounded by the [`BINDINGS_PAYLOAD`] cap check the
-    /// engine performs BEFORE writing (a snapshot over the cap is a typed fail-closed reject, so the
-    /// count below always fits `u32` by construction).
-    fn snapshot_payload(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            1 + 4
-                + self
-                    .entries
-                    .iter()
-                    .map(|(p, s)| 8 + p.len() + s.name().len())
-                    .sum::<usize>(),
-        );
-        out.push(BINDINGS_SNAPSHOT_VERSION);
-        // Each entry frames as `u32` plen + pattern + `u32` slen + name = 8 bytes of overhead over a
-        // 9-byte minimum entry, so after the 5-byte header the `BINDINGS_PAYLOAD` cap check bounds a
-        // WRITTEN snapshot to ~6.8k worst-case minimal entries (~1400-1600 typical); `u32::MAX` is
-        // unreachable for any table that can exist in memory, so the saturation below is a formality,
-        // never a truncation that could be persisted (an over-cap payload is rejected before the write).
-        let count = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&count.to_le_bytes());
-        for (pattern, stream) in &self.entries {
-            let plen = u32::try_from(pattern.len()).unwrap_or(u32::MAX);
-            out.extend_from_slice(&plen.to_le_bytes());
-            out.extend_from_slice(pattern.as_bytes());
-            let slen = u32::try_from(stream.name().len()).unwrap_or(u32::MAX);
-            out.extend_from_slice(&slen.to_le_bytes());
-            out.extend_from_slice(stream.name().as_bytes());
-        }
-        out
-    }
-
-    /// The number of registered bindings (for tests/metrics).
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
-/// Splits a `u32`-length-prefixed field off `bytes` (#1106): the field bytes plus the remainder, or
-/// `None` if the prefix or the field itself runs past the end (a truncated or corrupt snapshot —
-/// the caller fails closed). Bounds-checked; never panics, never over-reads.
-fn take_len_prefixed(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    if bytes.len() < 4 {
-        return None;
-    }
-    let (len_bytes, rest) = bytes.split_at(4);
-    let len = usize::try_from(u32::from_le_bytes(len_bytes.try_into().ok()?)).ok()?;
-    if rest.len() < len {
-        return None;
-    }
-    Some(rest.split_at(len))
-}
-
-/// Decodes a durable binding-table snapshot (#1106) back into its `(pattern, stream)` entries, or
-/// `None` for ANY malformation: an unknown version byte (a future layout this broker must not
-/// mis-decode), a truncated field, non-UTF-8 bytes, an invalid stream name, or trailing garbage.
-/// The binding table is LOAD-BEARING routing state — an acked bind silently dropped would re-open
-/// the exact NoStream-after-restart gap #1106 closes — so the caller ([`Engine::open`]) FAILS THE
-/// OPEN CLOSED on `None` rather than starting with a silently emptied routing table. (A TORN slot
-/// never reaches here: the dual-slot CRC discipline already discarded it, falling back to the prior
-/// durable snapshot — and a torn slot can only be a write that never acked.) Pattern grammar and the
-/// fork bound are re-validated by the subsequent [`BindingTable::from_entries`] rebuild.
-fn decode_bindings_snapshot(bytes: &[u8]) -> Option<Vec<(String, StreamId)>> {
-    let (&version, after_version) = bytes.split_first()?;
-    if version != BINDINGS_SNAPSHOT_VERSION {
-        return None;
-    }
-    if after_version.len() < 4 {
-        return None;
-    }
-    let (count_bytes, mut rest) = after_version.split_at(4);
-    let count = u32::from_le_bytes(count_bytes.try_into().ok()?);
-    // Grow by parsing, never by pre-reserving the claimed count: a corrupt-but-CRC-valid count can
-    // claim billions, but every real entry consumes at least 8 bytes of the (slot-capped) payload,
-    // so the allocation stays bounded by the bytes that actually exist.
-    let mut entries = Vec::new();
-    for _ in 0..count {
-        let (pattern_bytes, r) = take_len_prefixed(rest)?;
-        let (stream_bytes, r) = take_len_prefixed(r)?;
-        rest = r;
-        let pattern = core::str::from_utf8(pattern_bytes).ok()?.to_owned();
-        let stream = core::str::from_utf8(stream_bytes).ok()?;
-        // `""` is the default stream (bindable, #585); a named stream re-validates its name rule so a
-        // corrupt name can never reach the filesystem layer.
-        let id = if stream.is_empty() {
-            StreamId::default_stream()
-        } else {
-            StreamId::named(stream).ok()?
-        };
-        entries.push((pattern, id));
-    }
-    if !rest.is_empty() {
-        return None; // trailing garbage: not a snapshot this broker wrote — fail closed
-    }
-    Some(entries)
-}
-
 /// Whether every literal subject matched by `filter` is ALSO matched by `binding` (#594-B): the
 /// pattern-SUBSET test that resolves a filtered subscribe's covering stream. Both are #567 patterns
 /// (`*` = any one token, a final `>` = one-or-more trailing tokens). Token-aligned, mirroring
@@ -4139,6 +3881,8 @@ fn filter_covered_by_binding(filter: &SubjectPattern<'_>, binding: &SubjectPatte
     }
 }
 
+/// The groups of a named stream. Its log is in [`Engine::streams`]. They work in the same way as those of the default stream
+/// ([`Engine::groups`]), but a group with the same name in another stream has nothing to do with them (#676).
 struct NamedStream {
     /// This stream's competing work-groups, keyed by group name, byte-for-byte the SAME machinery
     /// as the default stream's [`Engine::groups`] — independent per stream so the same group NAME
@@ -4230,14 +3974,9 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// `declare`); the default stream `""` is NEVER a key here (it uses [`Engine::groups`]). Empty
     /// for a deployment that never names a stream, so the default path costs nothing.
     named_streams: BTreeMap<StreamId, NamedStream>,
-    /// The subject->stream BINDING table (#585, V2-M2-I9): the registry of `(SubjectPattern -> StreamId)`
-    /// bindings plus the wait-free routing trie ([`SublistSnapshot`]) it builds. A `BindSubject` adds a
-    /// `pattern -> stream` entry and rebuilds the immutable trie, swapping a fresh generation in — which
-    /// is exactly the signal each connection's resolve cache watches to drop a stale routing answer
-    /// (#569). A subject-addressed publish resolves through this table to ONE bound stream (single-home,
-    /// fail-closed). Empty until the first bind, so a deployment that never binds a subject costs nothing
-    /// here and the explicit-stream-id (#588) + default-stream paths are entirely unaffected.
-    bindings: BindingTable,
+    /// Which subjects belong to which stream (#585). A message that is published to a subject goes to the only stream that the
+    /// subject belongs to, or is refused.
+    bindings: Bindings<F>,
     /// Per-work-group consumer state, keyed by group name. The default group (`""`) is the
     /// durable one (checkpointed to `cursor.ckpt`); named groups are independent
     /// broadcast/competing cursors, in-memory for now (durable per-group state is #60).
@@ -4482,19 +4221,6 @@ pub struct Engine<F: Filesystem, C: Clock> {
     recent: RecentMessages,
     /// How many producers that number their messages the broker knows.
     producer_limits: ProducerLimits,
-    /// The durable subject->stream BINDING TABLE checkpoint (#1106): a CRC'd dual-slot
-    /// `bindings.ckpt` at the data-dir ROOT (broker-global routing state, so the SAME artifact in
-    /// both storage modes) holding the FULL `(pattern -> stream)` registry. UNLIKE the cadence-driven
-    /// checkpoints it is rewritten + fsynced ON EVERY BINDING MUTATION, BEFORE the `BindSubject`
-    /// ack and BEFORE the rebuilt trie is swapped in — bindings mutate rarely (admin-scoped, no
-    /// unbind verb yet), so the full-table write costs nothing at bind frequency and buys the
-    /// ack-implies-durable guarantee: a client whose bind was acked finds the binding routing after
-    /// any restart. On [`Engine::open`] the snapshot rebuilds [`Self::bindings`]; it is LOAD-BEARING
-    /// (a CRC-valid-but-undecodable snapshot fails the open closed, see `open`), while a TORN slot —
-    /// only ever a write that never acked — falls back to the prior durable table via the dual-slot
-    /// discipline. `None` until the first bind, so a broker that never binds a subject never creates
-    /// the file (the disk image is unchanged).
-    bindings_checkpoint: Option<BindingsCheckpoint<F::File>>,
     /// The DURABILITY LEVEL (#341, #379): the default [`DurabilityLevel::Sync`] acks only after the
     /// covering fsync (I2 holds, zero acked loss). The relaxed levels ack before the covering fsync
     /// for a documented loss window. Read on every `commit_batch` to decide whether to issue the
@@ -4577,24 +4303,6 @@ const COUNTERS_CHECKPOINT: &str = "counters.ckpt";
 /// never collides with the cursor or counters checkpoints (`attempts.` vs `cursor.`/`counters.`),
 /// and named groups use `attempts-<hex>.ckpt`.
 const ATTEMPTS_CHECKPOINT: &str = "attempts.ckpt";
-
-/// The file name of the durable subject->stream BINDING TABLE checkpoint (#1106). It never collides
-/// with the other root checkpoints (`bindings.` vs `cursor.`/`counters.`/`attempts.`/
-/// `producers-`). It is opened LAZILY: a broker that never binds
-/// a subject never creates it, so the disk image of a deployment that never uses subject routing is
-/// byte-for-byte unchanged. It lives at the data-dir ROOT in BOTH storage modes (per-stream and
-/// shared-WAL): the binding table is broker-global routing state, not per-stream state.
-const BINDINGS_CHECKPOINT: &str = "bindings.ckpt";
-
-/// The version byte that leads every durable binding-table snapshot (#1106), so a future layout can
-/// be told apart fail-closed: a v1 broker REFUSES to open a snapshot with an unknown version rather
-/// than mis-decoding it (the binding table is load-bearing routing state).
-const BINDINGS_SNAPSHOT_VERSION: u8 = 1;
-
-/// The result of opening the durable subject->stream BINDING TABLE checkpoint (#1106): the dual-slot
-/// handle (only `Some` if the file already existed at open — it is created lazily on the first bind)
-/// plus the recovered snapshot bytes, or `None` if the file was absent or both slots were torn.
-type RecoveredBindings<File> = (Option<BindingsCheckpoint<File>>, Option<Vec<u8>>);
 
 /// The result of [`Engine::open_log_and_streams`] (#676): the DEFAULT stream's root [`Log`] paired
 /// with the per-NAMED-stream [`StreamSet`] substrate, plus each opened stream's INDEPENDENT
@@ -5151,44 +4859,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let mut known_named_streams =
             shared_known.unwrap_or_else(|| stream_recoveries.into_keys().collect());
         known_named_streams.retain(|id| !unavailable.contains_key(id.name()));
-        // Recover the durable subject->stream BINDING TABLE (#1106) — deliberately AFTER every
-        // stream substrate above (per-stream logs, shared WAL, partitioned streams) has recovered,
-        // so routing state never precedes the streams it routes to. The snapshot is LOAD-BEARING
-        // routing config: a CRC-valid-but-undecodable payload fails the open CLOSED (mirroring the
-        // shared-WAL reap checkpoint) rather than silently emptying the table — an acked bind
-        // silently dropped would re-open the exact NoStream-after-restart gap #1106 closes. A TORN
-        // slot (only ever a write that never acked) already fell back to the prior durable snapshot
-        // inside the dual-slot open; an absent file recovers the empty table (nothing was ever
-        // bound). Recovery does NOT re-declare the bound streams: a recovered binding whose target
-        // stream no longer exists on disk is KEPT (dangling), matching the live semantics — a
-        // binding is routing config that may outlive its stream, and a later subject publish
-        // re-materializes the target via declare-on-first-produce. Not declaring also keeps a
-        // binding to a PARTITIONED stream (#693/#1119) recovery-clean: no shadow `streams/<hex>/`
-        // subtree is created, and the produce path's partitioned-first routing resolves it exactly
-        // as before the restart.
-        let (bindings_checkpoint, recovered_bindings) = Self::open_bindings_checkpoint(&log)?;
-        let bindings = match recovered_bindings {
-            Some(payload) => {
-                let entries = decode_bindings_snapshot(&payload).ok_or_else(|| {
-                    StorageError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "the subject-binding checkpoint (bindings.ckpt) is undecodable; refusing \
-                         to open rather than silently drop acked subject bindings (fail-closed)",
-                    ))
-                })?;
-                BindingTable::from_entries(entries).map_err(|e| {
-                    StorageError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "the subject-binding checkpoint (bindings.ckpt) holds a table this \
-                             broker cannot rebuild ({e}); refusing to open rather than silently \
-                             drop acked subject bindings (fail-closed)"
-                        ),
-                    ))
-                })?
-            }
-            None => BindingTable::new(),
-        };
+        // A subject can be bound to a stream that is not there. The first message for it creates the stream.
+        let (bindings, is_damaged) = Bindings::open(log.filesystem())?;
+        if is_damaged {
+            let damaged = RecoveredCheckpoint::Damaged;
+            observe_checkpoint_damage(damaged, CheckpointArtifact::Bindings);
+        }
         let mut engine = Engine {
             log,
             // The per-named-stream LOG substrate (#676), opened above; recovered named streams (if
@@ -5204,12 +4880,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // consume lazily creates its entry; a deployment that never names a stream keeps this
             // empty, so the default path is byte-for-byte today.
             named_streams,
-            // The subject->stream binding table (#585), DURABLE since #1106: recovered above from
-            // `bindings.ckpt` (rebuilt + trie-installed in one pass), so subject routing survives a
-            // restart WITHOUT any client re-binding — a `PubSubject` that resolved before the
-            // restart resolves identically after it. Empty when the file is absent (nothing was ever
-            // bound); a deployment that never binds keeps this empty and never creates the file, so
-            // the default + explicit-stream-id paths are byte-for-byte unaffected.
             bindings,
             groups,
             group_last_checkpointed,
@@ -5309,9 +4979,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             compacting: idle::Compacting::default(),
             recent: RecentMessages::new(config.dedup),
             producer_limits: limits,
-            // The durable binding-table checkpoint handle (#1106), opened above iff `bindings.ckpt`
-            // already exists; else `None` until the first bind lazily creates it.
-            bindings_checkpoint,
             // The durability level (#341, #379): default `sync` is the historical durable broker
             // (ack only after the covering fsync, I2). The interval window is held in nanoseconds on
             // the monotonic clock seam; the time-window anchor is seeded to the open instant so a
@@ -5628,57 +5295,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.registry
                 .set_consumer_committed(name.as_bytes(), g.backlog.committed().get());
         }
-    }
-
-    /// Opens the durable subject->stream BINDING TABLE checkpoint (#1106) at [`Engine::open`] and
-    /// recovers the last durable snapshot. Only opened if the file EXISTS (it is created lazily on
-    /// the first bind by [`Engine::ensure_bindings_checkpoint`], so a broker that never binds a
-    /// subject never creates it and its disk image is unchanged). A TORN slot is surfaced as the
-    /// prior durable slot (or `None` if no slot ever completed) by the dual-slot fallback — safe,
-    /// because a torn write is by construction a bind that never acked; the DECODE of the recovered
-    /// bytes is the caller's, which fails the open closed on an undecodable (CRC-valid) payload.
-    ///
-    /// # Errors
-    /// Propagates a genuine IO error from opening or reading the bindings checkpoint file.
-    fn open_bindings_checkpoint(
-        log: &Log<F, C>,
-    ) -> Result<RecoveredBindings<F::File>, EngineError> {
-        let fs = log.filesystem();
-        if !fs.exists(BINDINGS_CHECKPOINT)? {
-            return Ok((None, None));
-        }
-        let file = fs.open(BINDINGS_CHECKPOINT)?;
-        let (checkpoint, state) = BindingsCheckpoint::open(file)?;
-        Ok((
-            Some(checkpoint),
-            observe_checkpoint_damage(state, CheckpointArtifact::Bindings),
-        ))
-    }
-
-    /// Opens (creating + directory-fsyncing if absent) the durable binding-table checkpoint (#1106)
-    /// on the FIRST bind: lazy creation keeps
-    /// the disk image of a deployment that never binds a subject byte-for-byte unchanged. A no-op
-    /// once the handle exists.
-    ///
-    /// # Errors
-    /// Propagates a genuine IO error from creating or opening the checkpoint file.
-    fn ensure_bindings_checkpoint(&mut self) -> Result<(), EngineError> {
-        if self.bindings_checkpoint.is_some() {
-            return Ok(());
-        }
-        let file = {
-            let fs = self.log.filesystem();
-            if fs.exists(BINDINGS_CHECKPOINT)? {
-                fs.open(BINDINGS_CHECKPOINT)?
-            } else {
-                let f = fs.create_new(BINDINGS_CHECKPOINT)?;
-                fs.sync_dir()?; // the new file's directory entry must be durable
-                f
-            }
-        };
-        let (checkpoint, _) = BindingsCheckpoint::open(file)?;
-        self.bindings_checkpoint = Some(checkpoint);
-        Ok(())
     }
 
     /// Opens (creating if absent) the durable resilience-counters checkpoint (#98) and recovers the
@@ -7853,81 +7469,31 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     // resolve cache. The explicit-stream-id (#588) and default-stream paths are untouched.
     // ===================================================================================
 
-    /// BINDS the subject `pattern` to the stream named `stream` (#585): registers `pattern -> stream` in
-    /// the routing trie, DURABLY persists the full binding table (#1106, fsynced to `bindings.ckpt`
-    /// BEFORE this returns — so before any ack and before the new trie is visible), and atomically
-    /// swaps the rebuilt, generation-advanced trie in (invalidating every connection's resolve
-    /// cache). A client whose bind was acked therefore finds the binding routing after ANY restart —
-    /// no re-bind required. The named stream is `declare`d on bind (materializing its independent
-    /// log + recovery) so a subsequent subject-addressed publish has a destination log; the DEFAULT
-    /// stream (the EMPTY name) is always present and is `declare`-free. The `pattern` is a #567 PATTERN
-    /// (wildcards `*`/`>` allowed). Idempotent: re-binding the same `(pattern, stream)` pair is a no-op
-    /// success (no rewrite — the pair is already in the durable snapshot). Returns the new routing
-    /// generation. On ANY persistence failure the staged entry is rolled back and the PREVIOUS table
-    /// stays installed and durable, so an errored bind leaves no trace in memory or on disk.
+    /// Binds the subjects that match `pattern` to `stream` (#585), and creates the stream if it does not exist. Returns the
+    /// number of this version of the bindings.
+    ///
+    /// The binding is synced before anybody can use it ([`Bindings::bind`]), so it is there after a restart. If `pattern` is
+    /// bound to `stream` already, nothing happens.
     ///
     /// # Errors
-    /// [`EngineError::InvalidSubject`] for a malformed pattern, [`EngineError::InvalidStreamName`] for a
-    /// malformed named stream, [`EngineError::BindRejected`] if the resulting binding SET would exceed
-    /// the trie's #568 fork bound (the previous table stays installed),
-    /// [`EngineError::BindingTableFull`] if the resulting table's durable snapshot would exceed the
-    /// checkpoint slot (#1106, fail-closed — the previous table stays installed), or
-    /// [`EngineError::Storage`] from declaring the stream's log or writing the checkpoint.
+    /// [`EngineError::InvalidSubject`] or [`EngineError::InvalidStreamName`], [`EngineError::BindRejected`] if there would be
+    /// too many wildcards in all patterns together, [`EngineError::BindingTableFull`] if there are too many bindings, or
+    /// what [`Engine::declare_stream`] and writing the file return. The bindings have not changed then.
     pub fn bind_subject(&mut self, stream: &str, pattern: &str) -> Result<u64, EngineError>
     where
         F: Clone,
     {
-        // Validate the pattern up front (fail-closed) so a malformed pattern never declares a stream.
+        // Nobody should get a new stream for a pattern that is not valid.
         SubjectPattern::parse(pattern)?;
         let id = if stream.is_empty() {
-            // The default stream is always open (it is the root log), so binding a subject TO the default
-            // stream is legitimate and declare-free: a subject-addressed publish then lands in "".
             StreamId::default_stream()
         } else {
             let id = StreamId::named(stream)?;
-            // Declare-on-bind: the stream must have a log to receive a subject-addressed publish later,
-            // exactly as declare-on-first-produce gives the id-routed path one (idempotent).
             self.declare_stream(stream)?;
             id
         };
-        // STAGE: validate + dup-check + tentative registry insert + fail-closed trie rebuild. The
-        // rebuilt trie is NOT yet visible; a fork-bound rejection rolled the registry back inside.
-        let Some(trie) = self.bindings.stage(pattern, id)? else {
-            // Idempotent re-bind of an identical pair: already installed AND already durable.
-            return Ok(self.bindings.snapshot.generation());
-        };
-        // PERSIST BEFORE SWAP, SWAP BEFORE ACK (#1106): the full staged table is snapshotted and
-        // fsynced first, so by the time the caller (the session) acks, the binding is durable — and
-        // by the time any resolve can route through the new trie, a restart is guaranteed to recover
-        // it. Any failure here unstages the entry: the installed trie, the registry, and the durable
-        // snapshot never diverge, and the client's error means "nothing changed".
-        let payload = self.bindings.snapshot_payload();
-        if payload.len() > BINDINGS_PAYLOAD {
-            // Fail-closed slot bound (the #863 pattern): the table that WOULD result no longer fits
-            // one durable snapshot slot, so the bind is refused BEFORE anything is written — never a
-            // truncated snapshot, never an unpersistable in-memory table.
-            self.bindings.unstage();
-            return Err(EngineError::BindingTableFull {
-                max_bytes: BINDINGS_PAYLOAD,
-            });
-        }
-        let persisted = self.ensure_bindings_checkpoint().and_then(|()| {
-            match self.bindings_checkpoint.as_mut() {
-                Some(cp) => Ok(cp.write(&payload)?),
-                // Unreachable: `ensure_bindings_checkpoint` just installed the handle; treated as a
-                // storage fault rather than a panic so a bind can never take the broker down.
-                None => Err(EngineError::Storage(StorageError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "the bindings checkpoint handle vanished after ensure",
-                )))),
-            }
-        });
-        if let Err(e) = persisted {
-            self.bindings.unstage();
-            return Err(e);
-        }
-        // COMMIT: the snapshot is durable; install the trie and advance the generation (#569).
-        Ok(self.bindings.commit(trie))
+        self.bindings.bind(self.log.filesystem(), pattern, id)?;
+        Ok(self.binding_generation())
     }
 
     /// Resolves the literal `subject` to a single bound stream under the FAIL-CLOSED single-home default
@@ -7943,7 +7509,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn resolve_subject(&self, subject: &str) -> Result<StreamId, EngineError> {
         let subj = Subject::parse_literal(subject)?;
         let mut matched = Vec::new();
-        self.bindings.snapshot.match_into(&subj, &mut matched);
+        self.bindings.snapshot().match_into(&subj, &mut matched);
         match single_home(&matched) {
             Resolution::Routed(id) => Ok(id),
             Resolution::NoStream => Err(EngineError::NoStreamForSubject {
@@ -7991,14 +7557,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// For tests/metrics.
     #[must_use]
     pub fn binding_count(&self) -> usize {
-        self.bindings.len()
+        self.bindings.entries().len()
     }
 
     /// The current routing-table generation (#585): bumped on every successful [`Engine::bind_subject`].
     /// A per-connection resolve cache compares it to detect a bind change. For tests.
     #[must_use]
     pub fn binding_generation(&self) -> u64 {
-        self.bindings.snapshot.generation()
+        self.bindings.snapshot().generation()
     }
 
     /// Borrows the wait-free routing [`SublistSnapshot`] (#585) so a per-connection resolve cache can
@@ -8007,7 +7573,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// and generation-stamped, so the cache's generation-guard detects a bind change with one compare.
     #[must_use]
     pub fn binding_snapshot(&self) -> &SublistSnapshot<StreamId> {
-        self.bindings.snapshot.as_ref()
+        self.bindings.snapshot()
     }
 
     /// A clone of the SHARED subject-routing snapshot `Arc` (#811 C3): the same `ArcSwap`
@@ -8017,7 +7583,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// observes the latest committed bindings, exactly as an in-actor resolve does.
     #[must_use]
     pub fn binding_snapshot_arc(&self) -> Arc<SublistSnapshot<StreamId>> {
-        self.bindings.snapshot_arc()
+        Arc::clone(self.bindings.snapshot())
     }
 
     /// Appends `message` durably-pending (write, NO fsync) and records the produce statistics that
@@ -10084,7 +9650,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Collect the DISTINCT streams whose bound pattern covers the filter (a stream may cover it via
         // several of its own patterns — count it once, so its own overlap is not spuriously ambiguous).
         let mut covering: Vec<StreamId> = Vec::new();
-        for (bp, stream) in &self.bindings.entries {
+        for (bp, stream) in self.bindings.entries() {
             if owner.is_some_and(|tenant| !tenant.owns_stream(stream.name())) {
                 continue;
             }
@@ -11115,6 +10681,8 @@ mod tests {
     use ironbus_core::delivery::DeliveryConfig;
     use ironbus_core::keyshared::{KeyRouter, RouteDecision};
     use ironbus_core::types::RecordFlags;
+    use ironbus_storage::bindings::BINDINGS_FILE;
+    use ironbus_storage::checkpoint::{BindingsCheckpoint, BINDINGS_PAYLOAD};
     use ironbus_storage::fault::{FaultControl, FaultFs};
     use ironbus_storage::fs::InMemoryFs;
     use ironbus_storage::io::Reservation::{Kept, Nothing, Unsure};
@@ -27599,7 +27167,7 @@ mod tests {
         }
         // Corrupt a CRC-covered payload byte in slot 0 (the newest write): the slot layout is
         // [seq: 8][len: 2][payload: BINDINGS_PAYLOAD][crc: 4], so byte 10 is the payload's first.
-        let f = fs.open(BINDINGS_CHECKPOINT).unwrap();
+        let f = fs.open(BINDINGS_FILE).unwrap();
         let mut b = [0u8; 1];
         f.read_exact_at(&mut b, 10).unwrap();
         f.write_all_at(&[b[0] ^ 0xff], 10).unwrap();
@@ -27637,11 +27205,10 @@ mod tests {
         }
         {
             // Write a CRC-valid slot with an unknown version byte through the REAL checkpoint codec.
-            let file = fs.create_new(BINDINGS_CHECKPOINT).unwrap();
+            let file = fs.create_new(BINDINGS_FILE).unwrap();
             fs.sync_dir().unwrap();
             let (mut cp, _) = BindingsCheckpoint::open(file).unwrap();
-            cp.write(&[BINDINGS_SNAPSHOT_VERSION + 1, 0, 0, 0, 0])
-                .unwrap();
+            cp.write(&[2, 0, 0, 0, 0]).unwrap();
         }
         let err = Engine::open(fs, ManualClock::new(), config(10, 5)).err();
         assert!(
@@ -27662,17 +27229,10 @@ mod tests {
             let _e = Engine::open(fs.clone(), ManualClock::new(), config(10, 5)).unwrap();
         }
         {
-            let file = fs.create_new(BINDINGS_CHECKPOINT).unwrap();
-            fs.sync_dir().unwrap();
-            let (mut cp, _) = BindingsCheckpoint::open(file).unwrap();
-            // version 1, count 1, pattern "ghost.>", stream "ghost" (never declared on this disk).
-            let mut payload = vec![BINDINGS_SNAPSHOT_VERSION];
-            payload.extend_from_slice(&1u32.to_le_bytes());
-            payload.extend_from_slice(&7u32.to_le_bytes());
-            payload.extend_from_slice(b"ghost.>");
-            payload.extend_from_slice(&5u32.to_le_bytes());
-            payload.extend_from_slice(b"ghost");
-            cp.write(&payload).unwrap();
+            // The stream "ghost" was never declared on this disk.
+            let (mut bindings, _) = Bindings::open(&fs).unwrap();
+            let ghost = StreamId::named("ghost").unwrap();
+            assert!(bindings.bind(&fs, "ghost.>", ghost).unwrap());
         }
         let mut e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
         assert_eq!(
@@ -27788,7 +27348,7 @@ mod tests {
             produce(&mut e, b"no-subjects-here");
         }
         assert!(
-            !fs.exists(BINDINGS_CHECKPOINT).unwrap(),
+            !fs.exists(BINDINGS_FILE).unwrap(),
             "no bind, no bindings.ckpt"
         );
         {
@@ -27796,7 +27356,7 @@ mod tests {
             e.bind_subject("orders", "order.>").unwrap();
         }
         assert!(
-            fs.exists(BINDINGS_CHECKPOINT).unwrap(),
+            fs.exists(BINDINGS_FILE).unwrap(),
             "the first bind creates the checkpoint"
         );
     }
