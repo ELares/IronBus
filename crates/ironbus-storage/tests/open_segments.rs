@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! How many finished segments stay open. The limit is for a whole process, so this test has one of its own.
+//! How many segments stay open after a read. The limit is for a whole process, so this test has one of its own.
 
 use ironbus_core::clock::ManualClock;
 use ironbus_core::types::{Offset, RecordFlags};
@@ -61,13 +61,13 @@ fn all_logs_together_keep_only_so_many_segments_open() {
         let ids = logs.iter().map(LimitedLog::active_segment_id);
         usize::try_from(ids.sum::<u64>()).unwrap()
     };
-    // Without a limit, all of them stay open, once for each kind of reader.
+    // Without a limit, all of them stay open, once for each kind of reader. Only the first kind reads the newest segments.
     let (some, disk) = logs(3);
     let written = disk.open_files();
     some.iter().for_each(read);
-    assert_eq!(disk.open_files() - written, finished(&some));
+    assert_eq!(disk.open_files() - written, finished(&some) + 3);
     some.iter().for_each(read_beside);
-    assert_eq!(disk.open_files() - written, 2 * finished(&some));
+    assert_eq!(disk.open_files() - written, 2 * finished(&some) + 3);
     assert!(finished(&some) > 30, "{}", finished(&some));
     drop(some);
     assert_eq!(disk.open_files(), 0);
@@ -75,7 +75,7 @@ fn all_logs_together_keep_only_so_many_segments_open() {
     set_max_kept_open(5);
     let (some, disk) = logs(3);
     let written = disk.open_files();
-    // A log that finds no room can keep one, but only for the first kind of reader.
+    // A log that finds no room can keep a finished one, but only for the first kind of reader.
     some.iter().for_each(read_beside);
     assert_eq!(disk.open_files() - written, 5);
     some.iter().for_each(read);

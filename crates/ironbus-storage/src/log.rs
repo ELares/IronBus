@@ -801,7 +801,8 @@ const DEFAULT_SEALED_READER_CACHE_CAP: usize = 256;
 
 /// A small FIFO-bounded cache of opened [`SegmentReader`]s keyed by SEALED segment id (#808), used by the
 /// through-actor `Log` read path so a repeated `read_from` over a hot sealed segment does ONE
-/// open+fstat+header-CRC, not one per read. The active (growing) segment is NEVER cached. Interior
+/// open+fstat+header-CRC, not one per read. The active (growing) segment is NEVER in here: see
+/// [`Log::active_reader`]. Interior
 /// mutability (the read path is `&self`), single-writer / never aliased across threads — the same
 /// rationale as `segment_indexes`. Holds only derived data: dropping or rebuilding an entry changes
 /// nothing a reader observes (same bytes, same per-record CRC), it only re-pays the open. Entries are
@@ -1118,9 +1119,11 @@ pub struct Log<F: Filesystem, C: Clock> {
     /// The resident, FIFO-bounded cache of OPENED sealed-segment readers (#808): the through-actor read
     /// path (e.g. the Tier-W per-record poll, which reads `read_from(off, 1)` per delivered message)
     /// reuses one opened `SegmentReader` per sealed segment instead of re-opening (open+fstat+header-CRC)
-    /// on every read. The active segment is never cached (it grows); evicted in lockstep with the seek
-    /// index by [`Log::evict_segment_index`] at retirement.
+    /// on every read. Evicted in lockstep with the seek index by [`Log::evict_segment_index`] at
+    /// retirement.
     sealed_readers: SealedReaderCache<F>,
+    /// The same for the active segment, see [`Log::active_reader`].
+    kept_active_reader: std::cell::RefCell<Option<KeptReader<F::File>>>,
     /// The lock-free, off-actor consume READ plane (#539): the shared atomic flushed frontier plus
     /// the arc-swapped immutable snapshot of the SEALED segments + their seek anchors, which any
     /// number of reader threads observe with NO lock and NO append-actor round-trip. The single
@@ -1697,6 +1700,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     // skips a would-be-incomplete `.tindex` and a later seek rebuilds from frames.
                     active_time_anchors_complete: false,
                     sealed_readers: SealedReaderCache::new(DEFAULT_SEALED_READER_CACHE_CAP),
+                    kept_active_reader: std::cell::RefCell::new(None),
                     // The off-actor read plane (#539) is built lazily on the first consumer
                     // `read_plane()` call; a never-read log pays nothing.
                     read_plane: std::cell::RefCell::new(None),
@@ -2292,6 +2296,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             active_time_anchor_base: 0,
             active_time_anchors_complete: false,
             sealed_readers: SealedReaderCache::new(DEFAULT_SEALED_READER_CACHE_CAP),
+            kept_active_reader: std::cell::RefCell::new(None),
             // The off-actor read plane (#539) is built lazily on the first consumer `read_plane()`.
             read_plane: std::cell::RefCell::new(None),
             pending_roll: None,
@@ -2597,6 +2602,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.charge_physical(SEGMENT_HEADER_LEN as u64);
         self.active = Some(self.configured(writer));
         self.active_id = id;
+        self.kept_active_reader.take();
         // A fresh active segment starts empty; its per-segment retention metadata is filled in
         // when it is later sealed on a roll (from the writer's running totals).
         self.segments.push(SegmentSlot {
@@ -4171,6 +4177,20 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         matches!(known, Ok(Some(known)) if known > len as u64)
     }
 
+    /// The active segment, for a read of records whose place is known. The first one opens it, and then it stays open
+    /// (#808), if this process has not too many files open. Because the segment grows, this reader does not know how long
+    /// it is. Whoever needs that takes [`Log::sealed_reader_for`].
+    fn active_reader(&self) -> Result<Arc<SegmentReader<F::File>>, StorageError> {
+        let mut kept = self.kept_active_reader.borrow_mut();
+        let is_active = |reader: &SegmentReader<_>| reader.header().segment_id == self.active_id;
+        if let Some((reader, _)) = kept.as_ref().filter(|(reader, _)| is_active(reader)) {
+            return Ok(Arc::clone(reader));
+        }
+        let reader = Arc::new(self.open_reader(self.active_id)?);
+        *kept = Permit::take().map(|permit| (Arc::clone(&reader), Some(permit)));
+        Ok(reader)
+    }
+
     /// The opened [`SegmentReader`] for segment `id`, served from the resident reader cache (#808) for a
     /// SEALED segment (opened on first touch, reused thereafter) and opened FRESH for the active segment
     /// (which grows, so its length/tail must never be cached). The returned `Arc` is cheap to clone and
@@ -4250,16 +4270,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let seg_start = bounds.start_v.max(slot.base_offset);
         // A read that falls short of what the segment holds has met the byte cap or a damaged record. Either
         // way it ends there, and the next one goes on from there or reports the damage.
-        let (records, gap, complete) =
+        let (records, complete) =
             self.read_dense(slot, seg_start, (remaining, budget), |reader, seek| {
-                // No byte cap here: the records before `seg_start` would be charged to it.
-                // `push_record` applies it.
-                let first = Offset::new(seek.from.0);
-                let records = reader.scan_from(seek.from.1, first, seek.read_end, seek.want)?;
-                let complete = records.len() == seek.want;
-                Ok((records.len() > seek.gap).then_some((records, seek.gap, complete)))
+                let wanted = seek.want.saturating_sub(seek.gap);
+                let records = reader.scan_after_gap(seek.from, seek.gap, seek.read_end, wanted)?;
+                let complete = records.len() == wanted;
+                Ok((!records.is_empty()).then_some((records, complete)))
             })?;
-        for record in records.into_iter().skip(gap) {
+        // The window has room for more than the byte cap allows. `push_record` applies that.
+        for record in records {
             if Self::push_record(record, bounds, out, byte_total) {
                 return Ok(true);
             }
@@ -6135,9 +6154,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         limits: Limits,
         read: impl Fn(&Arc<SegmentReader<F::File>>, &Seek) -> Result<Option<T>, StorageError>,
     ) -> Result<T, StorageError> {
-        // #808: reuse an opened reader for a SEALED segment (the consume hot path: Tier-W polls
-        // `read_from(off, 1)` per delivered message), re-opening only the growing active segment.
-        let reader = self.sealed_reader_for(slot.id)?;
+        // #808: reuse an opened reader, because each group reads its messages one by one.
+        let reader = if slot.id == self.active_id {
+            self.active_reader()?
+        } else {
+            self.sealed_reader_for(slot.id)?
+        };
         let seek = self.seek_in_segment(slot, offset, limits)?;
         if let Some(found) = read(&reader, &seek)? {
             return Ok(found);
@@ -6269,6 +6291,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // Drop the cached open reader (and its fd) for the retired segment in lockstep (#808), so a
         // reaped/compacted-away segment's fd is released, not leaked.
         self.sealed_readers.evict(id);
+        let kept = self.kept_active_reader.get_mut();
+        let is_same = |(reader, _): &KeptReader<_>| reader.header().segment_id == id;
+        if kept.as_ref().is_some_and(is_same) {
+            *kept = None;
+        }
     }
 
     /// Rebuilds a sealed segment's sparse `.tindex` anchors from a validating scan of its durable
@@ -10357,6 +10384,82 @@ mod tests {
         );
     }
 
+    /// Reads of the active segment go through the same open file, however much it has grown. As soon as there is another
+    /// active segment, or none of the old records is left, the file is closed, so that its space can be used again.
+    #[test]
+    fn the_active_segment_stays_open_for_reads() {
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 20);
+        let (fs, control) = crate::fault::FaultFs::new(fs);
+        let mut log = Log::open(fs, ManualClock::new(), LogConfig::default()).unwrap();
+        let append = |log: &mut Log<_, _>, numbers: std::ops::Range<u8>| {
+            for number in numbers {
+                log.append(&rec(&[number; 100])).unwrap();
+            }
+            log.sync().unwrap();
+        };
+        let read_all = |log: &Log<_, _>| {
+            for number in 0..log.flushed_offset().get() {
+                let records = log.read_from(Offset::new(number), 1).unwrap();
+                assert_eq!(records[0].payload[..], [u8::try_from(number).unwrap(); 100]);
+            }
+        };
+        append(&mut log, 0..1);
+        let (opened, open) = (control.open_count(), disk.open_files());
+        for end in [50, 100, 150] {
+            let start = u8::try_from(log.flushed_offset().get()).unwrap();
+            append(&mut log, start..end);
+            read_all(&log);
+            assert_eq!(control.open_count(), opened + 1);
+        }
+        assert_eq!(disk.open_files(), open + 1);
+
+        // The last records are replaced by others.
+        log.truncate_to(Offset::new(70)).unwrap();
+        assert_eq!(disk.open_files(), open);
+        append(&mut log, 70..80);
+        read_all(&log);
+        assert_eq!(disk.open_files(), open + 1);
+        let old = log.active_segment_id();
+        log.seal_active_segment().unwrap();
+        assert_ne!(log.active_segment_id(), old);
+        assert_eq!(disk.open_files(), open);
+        append(&mut log, 80..90);
+        read_all(&log);
+        assert_eq!(disk.open_files(), open + 2, "both segments");
+    }
+
+    /// Whether it has been read before or not. The file is longer than what is in it, because it has space for the next
+    /// records. But here, it has grown beyond that.
+    #[test]
+    fn damage_in_the_active_segment_is_found_at_its_new_end() {
+        for is_open in [false, true] {
+            let mut log = open_mem(LogConfig::default());
+            log.append(&rec(&[1; 10_000])).unwrap();
+            log.sync().unwrap();
+            if is_open {
+                assert_eq!(log.read_from(Offset::ZERO, 1).unwrap().len(), 1);
+            }
+            for number in 2..60 {
+                log.append(&rec(&[number; 10_000])).unwrap();
+            }
+            log.sync().unwrap();
+            let name = segment_file_name(log.active_segment_id());
+            let file = log.filesystem().open(&name).unwrap();
+            // The headers of the last two records.
+            let end = SEGMENT_HEADER_LEN as u64 + log.durable_record_bytes();
+            for back in [2, 1] {
+                file.write_all_at(&[0xff; 4], end - back * 10_044).unwrap();
+            }
+            let read = |offset| log.read_from(Offset::new(offset), 9);
+            assert_eq!(read(50).unwrap().len(), 7);
+            let lost = read(57).unwrap_err();
+            let StorageError::Damaged(range) = lost else {
+                panic!("{lost}");
+            };
+            assert_eq!((range.from, range.to), (57, 59), "{is_open}");
+        }
+    }
+
     #[test]
     fn a_log_keeps_only_so_many_segments_open() {
         let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 20);
@@ -10372,7 +10475,7 @@ mod tests {
             let records = log.read_range(Offset::new(number.into()), 1, None).unwrap();
             assert_eq!(records[0].payload[..], [number]);
         }
-        assert_eq!(disk.open_files() - written, 3);
+        assert_eq!(disk.open_files() - written, 3 + 1, "and the active one");
     }
 
     #[test]

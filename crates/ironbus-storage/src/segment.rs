@@ -2779,15 +2779,52 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         if max == 0 || start_byte >= read_end {
             return Ok(Vec::new());
         }
+        let body = self.read_window(start_byte, read_end)?;
+        self.decode_run(&body, start_offset, max, max_bytes)
+    }
+
+    /// Reads up to `max` records like [`SegmentReader::scan_from`], but starts after the first `gap` ones, which it steps
+    /// over: it checks nothing but their headers. So this is fast, and it does not matter if the rest of one is damaged.
+    /// Returns no records if one of them has a damaged header, because then it is not known where the next one starts.
+    pub(crate) fn scan_after_gap(
+        &self,
+        (start_offset, start_byte): Position,
+        gap: usize,
+        read_end: u64,
+        max: usize,
+    ) -> Result<Vec<OwnedRecord>, StorageError> {
+        if max == 0 || start_byte >= read_end {
+            return Ok(Vec::new());
+        }
+        let body = self.read_window(start_byte, read_end)?;
+        let skipped = walk_frame_run(&body, gap, None, |_| {});
+        if skipped.count < gap {
+            return Ok(Vec::new());
+        }
+        let first = Offset::new(start_offset.saturating_add(gap as u64));
+        self.decode_run(&body.slice(skipped.bytes..), first, max, None)
+    }
+
+    /// Reads the part of the file from `start_byte` to `read_end`. The records in it are slices of the buffer (#480), so
+    /// however many they are, this is one read and one allocation.
+    fn read_window(&self, start_byte: u64, read_end: u64) -> Result<Bytes, StorageError> {
         let len = usize::try_from(read_end.saturating_sub(start_byte))
             .map_err(|_| StorageError::SegmentFull)?;
-        // ONE read into a shared `Bytes` buffer; each materialized record refcount-slices it (#480),
-        // so a seek-and-read-forward is one allocation + refcounted slices on the consume hot path,
-        // not O(records) allocations + O(bytes) copied. The buffer outlives the returned records.
         // Read straight into fresh (unzeroed) capacity: the read fully overwrites it (#813 / #815).
-        let body = self.read_into_fresh(len, start_byte)?;
+        self.read_into_fresh(len, start_byte)
+    }
+
+    /// The records at the start of `body`, within the limits that [`SegmentReader::scan_range`] describes. The first one has
+    /// the offset `start_offset`.
+    fn decode_run(
+        &self,
+        body: &Bytes,
+        start_offset: Offset,
+        max: usize,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<OwnedRecord>, StorageError> {
         if let Some(key) = &self.header.key {
-            return self.decrypt_range(key, &body, start_offset, max, max_bytes);
+            return self.decrypt_range(key, body, start_offset, max, max_bytes);
         }
         let mut records = Vec::with_capacity(max.min(64));
         let mut cursor = 0usize;
@@ -2811,7 +2848,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             // Frame CRC-validated by the decode above before the slice is taken.
             records.push(OwnedRecord::from_view(
                 Offset::new(next_offset),
-                &body,
+                body,
                 &view,
                 subject,
                 tag,
@@ -2822,7 +2859,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         Ok(records)
     }
 
-    /// Does the same as [`SegmentReader::scan_range`] for an encrypted segment.
+    /// Does the same as [`SegmentReader::decode_run`] for an encrypted segment.
     fn decrypt_range(
         &self,
         key: &KeyInfo,
@@ -4030,6 +4067,51 @@ mod tests {
                 .scan_from(first, Offset::new(base_offset), valid_end, usize::MAX)
                 .unwrap();
             assert_eq!(all, scan.records, "full forward read equals scan");
+        }
+    }
+
+    /// Reads the segment of `reader`, which has these `records`, from its start, and steps over some of them.
+    fn assert_steps_over(reader: &SegmentReader<impl RandomAccessFile>, records: &[OwnedRecord]) {
+        let from = (reader.header.base_offset.get(), SEGMENT_HEADER_LEN as u64);
+        let end = reader.records_end();
+        for gap in 0..=records.len() + 1 {
+            for max in 0..=records.len() + 1 {
+                let found = reader.scan_after_gap(from, gap, end, max).unwrap();
+                let wanted = records.iter().skip(gap).take(max);
+                assert!(found.iter().eq(wanted), "{gap} {max}: {found:?}");
+            }
+        }
+        let nothing = reader.scan_after_gap((from.0, end), 0, end, 1);
+        assert_eq!(nothing.unwrap(), []);
+    }
+
+    /// Only a damaged header hides what comes after it.
+    #[test]
+    fn damage_in_a_record_that_is_stepped_over_does_not_matter() {
+        let file = Arc::new(InMemoryFile::new());
+        let mut writer = SegmentWriter::create(Arc::clone(&file), header()).unwrap();
+        let start = usize::try_from(writer.write_pos()).unwrap();
+        for seq in 0..3 {
+            writer.append(&rec(seq, b"a message")).unwrap();
+        }
+        writer.seal().unwrap();
+        let reader = SegmentReader::open(Arc::clone(&file)).unwrap();
+        assert_steps_over(&reader, &reader.scan().unwrap().records);
+        for (damaged_byte, is_found) in [(RECORD_HEADER_LEN + 1, true), (1, false)] {
+            let mut bytes = file.snapshot();
+            bytes[start + damaged_byte] ^= 1;
+            let reader = SegmentReader::open(InMemoryFile::from_bytes(bytes)).unwrap();
+            let read = |gap| {
+                let from = (0, start as u64);
+                let found = reader.scan_after_gap(from, gap, reader.records_end(), 1);
+                let offsets = found.unwrap().into_iter().map(|record| record.offset.get());
+                offsets.collect::<Vec<_>>()
+            };
+            assert!(read(0).is_empty());
+            for gap in [1, 2] {
+                let expected = if is_found { vec![gap as u64] } else { vec![] };
+                assert_eq!(read(gap), expected, "{damaged_byte}");
+            }
         }
     }
 
@@ -5467,10 +5549,12 @@ mod tests {
                 assert!(is_in(&plain) && !is_in(&sealed), "{part}");
             }
 
-            let expected = SegmentReader::open(InMemoryFile::from_bytes(plain)).unwrap();
-            let expected = expected.scan().unwrap().records;
+            let plain = SegmentReader::open(InMemoryFile::from_bytes(plain)).unwrap();
+            let expected = plain.scan().unwrap().records;
             assert_eq!(expected.len(), records.len());
+            assert_steps_over(&plain, &expected);
             let reader = reader(sealed, (KEY_ID, 1));
+            assert_steps_over(&reader, &expected);
             let scan = reader.scan().unwrap();
             assert!(scan.clean && scan.footer.is_some());
             assert_eq!(scan.records, expected);
