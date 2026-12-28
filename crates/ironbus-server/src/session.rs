@@ -60,8 +60,8 @@ use ironbus_proto::message::{
     encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
     parse_connect_auth, produce_confirm_status, pub_ack_level, AckLevel, AckOp, ConsumeTier,
     CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, GapMarkerBody, InfoBody,
-    NotLeaderBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup, StreamInfoResponseBody,
-    TruncatedBody, TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
+    NotLeaderBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup, TruncatedBody,
+    TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
 };
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
@@ -4302,10 +4302,8 @@ impl Session {
         Ok(())
     }
 
-    /// Handles a `StreamInfo` query (#588, M2-I10): reply a `StreamInfo` RESPONSE frame carrying
-    /// whether the named stream EXISTS and, if so, its durable head offset. The default stream `""`
-    /// always reports `exists = true`. GATED on the negotiated streams capability; a malformed id is a
-    /// typed `Err`. Never panics, never declares (a query is read-only).
+    /// Handles a `StreamInfo` (#588, #693): a client asks what the broker knows about a stream. Only for clients that
+    /// understand streams. It creates nothing.
     fn handle_stream_info<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
@@ -4347,31 +4345,15 @@ impl Session {
             }
             Resolved::Cross { name, .. } | Resolved::Local(name) => name,
         };
-        // One round-trip reads both the existence bit and the durable head: the head is meaningful only
-        // when the stream exists, and `stream_head` reports `0` for an unknown/malformed stream (which
-        // the response folds with `exists = false`), so the two reads are consistent.
-        // #811 C2: `stream_head` reads the named stream's OWN durable log head, state OWNED by
-        // `shard_of(stream)`, so route the probe to that stream's shard (the existence bit is read in the
-        // same job). Byte-for-byte `with` at K = 1 (`shard_of` → 0).
         let shard = crate::actor::shard_of(&stream, engine.shard_count());
-        // The head comes first: if the stream is closed right now, that opens it, and shows whether its
-        // files are damaged. Then nobody can tell what the stream holds, so the answer is an error.
-        let resp = engine.with_on_shard(shard, move |e| {
-            let head = e.stream_head(&stream).get();
-            let exists = e.stream_exists(&stream);
-            let available = e.check_available(&stream);
-            available.map(|()| StreamInfoResponseBody { exists, head })
-        })?;
-        let resp = match resp {
-            Ok(resp) => resp,
-            Err(e) => {
-                reply_err_coded(out, e.code().as_str(), &e.to_string());
-                return Ok(());
+        match engine.with_on_shard(shard, move |e| e.stream_info(&stream))? {
+            Ok(info) => {
+                let mut answer = Vec::new();
+                encode_stream_info_response(&info, &mut answer);
+                reply(out, FrameType::StreamInfo, &answer);
             }
-        };
-        let mut resp_body = Vec::new();
-        encode_stream_info_response(&resp, &mut resp_body);
-        reply(out, FrameType::StreamInfo, &resp_body);
+            Err(e) => reply_err_coded(out, e.code().as_str(), &e.to_string()),
+        }
         Ok(())
     }
 
@@ -6166,6 +6148,7 @@ pub(crate) mod tests {
             "poll_in_stream_member",
             "committed_offset_in_stream",
             // Durable head / existence / residency reads of the stream's own log.
+            "stream_info",
             "stream_head",
             "stream_exists",
             "is_named_stream_resident",

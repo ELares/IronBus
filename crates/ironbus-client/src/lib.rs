@@ -71,9 +71,9 @@ use ironbus_proto::message::{
     encode_txn_listen, encode_txn_prepare, encode_txn_resolve, produce_confirm_status, AckBody,
     AckLevel, AckOp, BindSubjectBody, BodyError, ConnectBody, ConsumeTier, CumulativeAckBody,
     DeliverBody, FetchBody, PauseGroupBody, PubBody, PubSubjectBody, PubToBody, StreamCommitBody,
-    StreamDeclareBody, StreamFetchBody, StreamInfoBody, SubBody, SubSubjectBody, SubToBody,
-    TxnCheckDecision, TxnCheckResultBody, TxnListenBody, TxnPrepareBody, TxnResolveBody,
-    PUB_FLAG_ACK_LEVEL_MASK, PUB_FLAG_ACK_LEVEL_SHIFT,
+    StreamDeclareBody, StreamFetchBody, StreamInfoBody, StreamInfoResponseBody, SubBody,
+    SubSubjectBody, SubToBody, TxnCheckDecision, TxnCheckResultBody, TxnListenBody, TxnPrepareBody,
+    TxnResolveBody, PUB_FLAG_ACK_LEVEL_MASK, PUB_FLAG_ACK_LEVEL_SHIFT,
 };
 // The connection-scoped auth wire surface (#631, #884): the credential type and the encoder that
 // appends the auth section to an already-encoded `Connect` body. Re-exported below so a caller can
@@ -310,6 +310,36 @@ impl From<io::Error> for ClientError {
 /// The stable, machine-readable server rejection code (#883, #35), re-exported from `ironbus-proto`.
 #[doc(no_inline)]
 pub use ironbus_proto::err::ServerErrorCode;
+
+/// What the broker knows about a stream ([`Client::stream_info`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StreamInfo {
+    /// Whether there is such a stream. The default one always exists.
+    pub exists: bool,
+    /// The offset after its last message. 0 if it has partitions or priority levels, because each of them counts its
+    /// messages itself.
+    pub head: u64,
+    /// The offset of its first message that has not been deleted. The same as `head` if it holds none.
+    pub earliest: u64,
+    /// How many partitions it has, or priority levels if `has_priorities` is set. 1 for a stream without them, and 0 if it does
+    /// not exist, or if the broker is too old to say (0.1.0).
+    pub partitions: u32,
+    /// Whether it has priority levels.
+    pub has_priorities: bool,
+}
+
+impl From<StreamInfoResponseBody> for StreamInfo {
+    fn from(body: StreamInfoResponseBody) -> StreamInfo {
+        StreamInfo {
+            exists: body.exists,
+            head: body.head,
+            earliest: body.earliest,
+            partitions: body.partitions,
+            has_priorities: body.has_priorities,
+        }
+    }
+}
 
 /// A server rejection: the stable machine-readable [`ServerErrorCode`] the broker tagged it with (when
 /// one applies), plus the human message it sent (#883). Carried by [`ClientError::Server`].
@@ -3357,6 +3387,25 @@ impl Client {
         self.declare_stream_with(stream, 1, false)
     }
 
+    /// Creates a stream with `partitions` partitions, 1 to 4,096 (#693). Nothing happens if it exists already with as many.
+    ///
+    /// Each message goes to one of them: those with the same key always to the same one, and those without a key to each in
+    /// turn. The order of the messages is kept within a partition. So several consumers can read a stream at the same time, one
+    /// partition each ([`Client::subscribe_to_partition`]), and still get the messages of a key in their order.
+    ///
+    /// The number of partitions never changes, because the messages of a key would move to another one.
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, for example because the stream exists with another number of
+    /// partitions, or because of `--max-streams`, where each partition counts. Another error if the connection fails.
+    pub fn declare_partitioned_stream(
+        &mut self,
+        stream: &str,
+        partitions: u32,
+    ) -> Result<(), ClientError> {
+        self.declare_stream_with(stream, partitions, false)
+    }
+
     /// CREATE-OR-ENSURE a PRIORITY-MODE stream with `levels` priority lanes (M4-I3, #553): the
     /// `StreamDeclare` verb with the priority flag set. A produce to this stream via
     /// [`Client::publish_to_with_priority`] routes to the lane of its priority, and delivery drains the
@@ -3375,12 +3424,6 @@ impl Client {
         self.declare_stream_with(stream, levels, true)
     }
 
-    /// The shared `StreamDeclare` path behind [`Client::declare_stream`] (single-log) and
-    /// [`Client::declare_priority_stream`] (priority lanes): sends the additive `partition_count` +
-    /// `priority` flag and awaits the body-less `Ok`.
-    ///
-    /// # Errors
-    /// As [`Client::declare_stream`].
     fn declare_stream_with(
         &mut self,
         stream: &str,
@@ -3444,17 +3487,13 @@ impl Client {
         self.pause_group(stream, group, 0)
     }
 
-    /// Queries a NAMED stream's existence and durable head (#588, M2-I10): the `StreamInfo` verb.
-    /// Returns `(exists, head)` — `exists = true` and the stream's durable head offset when the stream
-    /// is open, or `(false, 0)` when it does not exist. The default stream (the empty name) always
-    /// reports `exists = true`. Requires the stream-addressing capability (see
-    /// [`Client::declare_stream`]).
+    /// Asks what the broker knows about `stream` (#588): whether it exists, its first and last offset, and how many partitions or
+    /// priority levels it has. It does not have to exist. The empty name is the default stream.
     ///
     /// # Errors
-    /// Returns [`ClientError::Server`] if the server rejects the query (capability not negotiated, or a
-    /// malformed name), [`ClientError::Body`] on an over-large field, [`ClientError::BadResponse`] on a
-    /// malformed reply, or a frame/connection error.
-    pub fn stream_info(&mut self, stream: &str) -> Result<(bool, u64), ClientError> {
+    /// [`ClientError::Server`] if the broker cannot tell, for example because the files of the stream are damaged, or another
+    /// error if the connection fails.
+    pub fn stream_info(&mut self, stream: &str) -> Result<StreamInfo, ClientError> {
         let mut body = Vec::new();
         encode_stream_info(
             &StreamInfoBody {
@@ -3467,7 +3506,7 @@ impl Client {
             FrameType::StreamInfo => {
                 let resp = decode_stream_info_response(body)
                     .map_err(|_| ClientError::BadResponse("malformed stream-info response"))?;
-                Ok((resp.exists, resp.head))
+                Ok(resp.into())
             }
             other => Err(ClientError::Unexpected(other)),
         })
@@ -3872,13 +3911,42 @@ impl Client {
     /// negotiated, an unknown stream, or a malformed name), [`ClientError::Body`] on an over-large
     /// field, or a frame/connection error.
     pub fn subscribe_to(&mut self, stream: &str, group: &str) -> Result<(), ClientError> {
+        self.subscribe_with(stream, group, None, false)
+    }
+
+    /// Reads one partition of `stream` from now on, as a member of `group` (#693). The first partition has the number 0, and
+    /// [`Client::stream_info`] says how many there are.
+    ///
+    /// The group has a position in each partition. A connection reads one of them at a time, so whoever wants to read all of
+    /// them needs a connection for each. The broker does not share them out: the consumers have to agree on who reads which. If
+    /// two of a group read the same one, each message goes to one of the two.
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, for example because there is no such stream or partition, or another
+    /// error if the connection fails.
+    pub fn subscribe_to_partition(
+        &mut self,
+        stream: &str,
+        partition: u32,
+        group: &str,
+    ) -> Result<(), ClientError> {
+        self.subscribe_with(stream, group, Some(partition), false)
+    }
+
+    fn subscribe_with(
+        &mut self,
+        stream: &str,
+        group: &str,
+        partition: Option<u32>,
+        ephemeral: bool,
+    ) -> Result<(), ClientError> {
         let mut body = Vec::new();
         encode_sub_to(
             &SubToBody {
                 stream_id: stream.as_bytes(),
                 group: group.as_bytes(),
-                partition: None,
-                ephemeral: false,
+                partition,
+                ephemeral,
             },
             &mut body,
         )
@@ -3916,18 +3984,7 @@ impl Client {
                 "ephemeral consumer groups (#771)",
             ));
         }
-        let mut body = Vec::new();
-        encode_sub_to(
-            &SubToBody {
-                stream_id: stream.as_bytes(),
-                group: group.as_bytes(),
-                partition: None,
-                ephemeral: true,
-            },
-            &mut body,
-        )
-        .map_err(ClientError::Body)?;
-        self.call_ok(FrameType::SubTo, &body)
+        self.subscribe_with(stream, group, None, true)
     }
 
     // ---- subject-addressed routing (#585, M2-I9) ----
@@ -9132,16 +9189,16 @@ toYtkjmdU2eQ2pK/3gM=
         assert!(c.streams_enabled());
 
         // A query before declare: the named stream does not exist yet.
-        let (exists, _head) = c.stream_info("orders").unwrap();
-        assert!(!exists, "an undeclared named stream does not exist");
+        let info = c.stream_info("orders").unwrap();
+        assert!(!info.exists, "an undeclared named stream does not exist");
 
         // Declare it (idempotent), then a re-declare is still Ok.
         c.declare_stream("orders").unwrap();
         c.declare_stream("orders").unwrap();
-        let (exists, head) = c.stream_info("orders").unwrap();
-        assert!(exists, "the declared named stream now exists");
+        let info = c.stream_info("orders").unwrap();
+        assert!(info.exists, "the declared named stream now exists");
         assert_eq!(
-            head, 0,
+            info.head, 0,
             "a freshly declared stream has an empty durable head"
         );
 
@@ -9163,9 +9220,9 @@ toYtkjmdU2eQ2pK/3gM=
             "the named stream has its own offset space"
         );
 
-        let (_exists, head) = c.stream_info("orders").unwrap();
+        let info = c.stream_info("orders").unwrap();
         assert_eq!(
-            head, 2,
+            info.head, 2,
             "the named stream's durable head advanced to two records"
         );
 
@@ -9203,6 +9260,91 @@ toYtkjmdU2eQ2pK/3gM=
         handle.join().unwrap();
     }
 
+    /// A stream with partitions (#693): the messages of a key are in one of them, in their order, and a group has a position in
+    /// each.
+    #[test]
+    fn a_stream_with_partitions_is_read_one_partition_at_a_time() {
+        let (addr, shutdown, handle) = start_server();
+        let config = config_understanding_streams();
+        let mut c = Client::connect_with(addr, &config).unwrap();
+        for _ in 0..2 {
+            c.declare_partitioned_stream("orders", 3).unwrap();
+        }
+        let info = StreamInfo {
+            exists: true,
+            partitions: 3,
+            ..StreamInfo::default()
+        };
+        assert_eq!(c.stream_info("orders").unwrap(), info);
+
+        for number in 0..30u8 {
+            let message = PubBody {
+                flags: 0,
+                timestamp_ms: 0,
+                key: &[b'a' + number % 5],
+                headers: b"",
+                dedup: None,
+                fire_and_forget: false,
+                payload: &[number],
+            };
+            c.publish_to("orders", &message).unwrap();
+        }
+        let mut found: Vec<(Vec<u8>, u32, u8)> = Vec::new();
+        for partition in 0..3 {
+            let mut reader = Client::connect_with(addr, &config).unwrap();
+            reader
+                .subscribe_to_partition("orders", partition, "workers")
+                .unwrap();
+            loop {
+                let messages = reader.fetch(4).unwrap().messages;
+                if messages.is_empty() {
+                    break;
+                }
+                for m in messages {
+                    assert!(reader.ack(m.offset, m.generation).unwrap());
+                    found.push((m.key, partition, m.payload[0]));
+                }
+            }
+        }
+        assert_eq!(found.len(), 30);
+        for key in b'a'..=b'e' {
+            let of_key: Vec<_> = found.iter().filter(|(k, _, _)| k == &[key]).collect();
+            let numbers: Vec<u8> = of_key.iter().map(|(_, _, number)| *number).collect();
+            let all: Vec<u8> = (key - b'a'..30).step_by(5).collect();
+            assert_eq!(numbers, all, "the messages of a key come in their order");
+            assert!(
+                of_key
+                    .iter()
+                    .all(|(_, partition, _)| *partition == of_key[0].1),
+                "{of_key:?}"
+            );
+        }
+        let used: std::collections::BTreeSet<u32> = found.iter().map(|(_, p, _)| *p).collect();
+        assert!(used.len() > 1, "all keys are in one partition");
+
+        // What cannot be, and why.
+        let mut refused = |request: &dyn Fn(&mut Client) -> Result<(), ClientError>| {
+            let Err(ClientError::Server(error)) = request(&mut c) else {
+                panic!("the broker has to refuse this");
+            };
+            (error.code(), error.message)
+        };
+        let (code, why) = refused(&|c| c.subscribe_to_partition("orders", 3, "workers"));
+        assert_eq!(code, Some(ServerErrorCode::UnsupportedSubscription));
+        assert!(why.contains("does not have that many partitions"), "{why}");
+        let (code, why) = refused(&|c| c.subscribe_to("orders", "workers"));
+        assert_eq!(code, Some(ServerErrorCode::UnsupportedSubscription));
+        assert!(why.contains("which partition"), "{why}");
+        let (_, why) = refused(&|c| c.declare_partitioned_stream("orders", 4));
+        assert!(why.contains("exists already, with 3 partitions"), "{why}");
+        let (_, why) = refused(&|c| c.declare_priority_stream("urgent", 1));
+        assert!(why.contains("2 to 256 priority levels, not 1"), "{why}");
+
+        drop(c);
+        shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+
     #[test]
     fn bind_publish_subscribe_consume_ack_by_subject_end_to_end() {
         // TEETH (#585): the whole subject-addressed round-trip over the REAL wire server — a
@@ -9220,8 +9362,8 @@ toYtkjmdU2eQ2pK/3gM=
         // re-bind is a benign idempotent success.
         c.bind_subject("orders", "orders.*").unwrap();
         c.bind_subject("orders", "orders.*").unwrap();
-        let (exists, _head) = c.stream_info("orders").unwrap();
-        assert!(exists, "the bind declared its target stream");
+        let info = c.stream_info("orders").unwrap();
+        assert!(info.exists, "the bind declared its target stream");
 
         // Publish by two LITERAL subjects the pattern covers: both land in `orders`' own log.
         let body = |p: &'static [u8]| PubBody {

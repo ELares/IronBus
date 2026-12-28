@@ -796,10 +796,10 @@ numbers, planes, and purposes:
 | 25  | `StreamCommit` | client to server | Tier-S cumulative cursor commit for a streaming group (#550) |
 | 26  | `DeliverBatch` | server to client | one contiguous Tier-S run as raw on-disk frame bytes; capability-gated (an old client always gets per-record `Deliver`s) (#541) |
 | 27  | `Raft` | peer only | embedded metadata-Raft message envelope; a client never sends or receives it (#578) |
-| 28  | `StreamDeclare` | client to server | declare/ensure a named stream (#588) |
-| 29  | `StreamInfo` | client to server | named-stream existence + durable head query (#588) |
+| 28  | `StreamDeclare` | client to server | create a stream if there is none with this name (#588), with partitions (#693) or priority levels (#553) if there are more than one |
+| 29  | `StreamInfo` | client to server | ask what the broker knows about a stream (#588). The answer has the same tag: whether it exists, its last and first offset, and how many partitions or priority levels it has (#693). A broker of version 0.1.0 leaves out everything after the last offset |
 | 30  | `PubTo` | client to server | stream-addressed publish (stream id + embedded `PubBody`) (#588) |
-| 31  | `SubTo` | client to server | stream-addressed subscribe (stream id + group) (#588) |
+| 31  | `SubTo` | client to server | stream-addressed subscribe (stream id + group) (#588), to one partition if the stream has them (#693) |
 | 32  | `FetchRecords` | peer only | ISR follower fetch request (`from_offset` + caps); encoder/decoder in `ironbus-server` `cluster::replication` |
 | 33  | `FetchResponse` | peer only | the leader's records + high-watermark reply to `FetchRecords` |
 | 34  | `BindSubject` | client to server | bind a `*`/`>` subject pattern to a named stream; `admin`-scoped under auth (#585); DURABLE since #1106 — the full binding table is fsynced to `bindings.ckpt` BEFORE the `Ok` ack, so an acked bind survives any restart with no re-bind |

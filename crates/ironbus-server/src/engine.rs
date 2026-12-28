@@ -43,7 +43,7 @@ use ironbus_core::sublist::{SublistError, SublistSnapshot};
 use ironbus_core::ttl::{Deadline, Ttl};
 use ironbus_core::txn::TxnConfig;
 use ironbus_core::types::{Offset, RecordFlags};
-use ironbus_proto::message::MAX_BATCH_LEN;
+use ironbus_proto::message::{StreamInfoResponseBody, MAX_BATCH_LEN};
 use ironbus_storage::bindings::{BindError, Bindings};
 use ironbus_storage::checkpoint::{
     record_checkpoint_damage, AttemptsCheckpoint, Checkpoint, CheckpointArtifact,
@@ -836,6 +836,11 @@ pub enum EngineError {
         /// Whether these are priority lanes.
         is_priority: bool,
     },
+    /// A stream was declared with a number of priority levels that no stream can have. It is 2 to 256.
+    WrongLevelCount {
+        /// How many it should have.
+        levels: u32,
+    },
     /// A new stream has more partitions or priority lanes than the broker may open logs for: each one counts
     /// against the cap of [`EngineError::TooManyStreams`], and one stream has at most [`MAX_PARTITIONS`].
     /// Rejected before anything is created.
@@ -1108,6 +1113,12 @@ impl core::fmt::Display for EngineError {
                     "{what} are not available until the broker is restarted ({reason})"
                 )
             }
+            EngineError::WrongLevelCount { levels } => write!(
+                f,
+                "a stream can have {} to {} priority levels, not {levels}",
+                PRIORITY_LEVELS.start(),
+                PRIORITY_LEVELS.end()
+            ),
             EngineError::StreamExists {
                 name,
                 partitions,
@@ -3218,9 +3229,12 @@ where
     Ok(Some((stream, consumers, recoveries)))
 }
 
-/// The bit shift separating the LANE (top 8 bits) from the lane OFFSET (low 56 bits) in a composite
-/// priority delivery offset (#553). 56 bits of offset is `~7.2e16` records per lane — unreachable in
-/// practice — and 8 bits of lane covers the 256-lane `Engine::MAX_PRIORITY_LEVELS` ceiling.
+/// How many priority levels a stream can have (#553). One would have nothing to come before, and a message has one byte for
+/// its priority.
+const PRIORITY_LEVELS: std::ops::RangeInclusive<u32> = 2..=256;
+
+/// The offset of a message in a stream with priority levels has its level in the highest 8 bits (#553), which is enough for all
+/// [`PRIORITY_LEVELS`]. The other 56 bits are its offset in the level, which is more than anybody can publish.
 pub(crate) const PRIORITY_LANE_SHIFT: u64 = 56;
 
 /// Composes a priority stream's COMPOSITE delivery offset (#553): the `lane` in the top 8 bits, the
@@ -6647,12 +6661,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     // no priorities to order), so priority mode requires `P >= 2`.
     // ===================================================================================
 
-    /// The maximum number of priority LEVELS (lanes) a priority-mode stream may declare (#553): the top
-    /// 8 bits of the composite delivery offset carry the lane, so at most `256` lanes are addressable.
-    /// A wire `priority` byte is a `u8` (`0..=255`), so this also matches the produce field's range —
-    /// every representable priority maps to a lane (saturating at the top when `priority >= P`).
-    const MAX_PRIORITY_LEVELS: u32 = 256;
-
     /// Whether `stream` is an OPT-IN PRIORITY-LANE stream (#553): declared via
     /// [`Engine::declare_priority_stream`], so a produce routes by priority and a consume drains the
     /// highest-priority lane first. `false` for the default stream, a single named stream, and a
@@ -6668,7 +6676,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// flag on the `StreamDeclare` wire verb. Opens (or idempotently re-ensures) a [`PartitionedStream`]
     /// of `P = levels` independent sub-logs under `prstreams/<hex(name)>/`, marked priority-mode, where
     /// lane `i` is priority level `i` (higher = delivered first). Requires `2 <= levels <= 256` (a single
-    /// lane has no priorities to order; the ceiling is [`Engine::MAX_PRIORITY_LEVELS`]).
+    /// lane has no priorities to order).
     ///
     /// Idempotent: re-declaring an existing priority stream with the SAME `levels` is `Ok(false)`; a
     /// FIRST declare is `Ok(true)`. Re-declaring with a DIFFERENT `levels` (a repartition, which would
@@ -6676,7 +6684,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// a KEY-partitioned stream, is rejected fail-closed — the two partitioned modes never overlap.
     ///
     /// # Errors
-    /// [`EngineError::InvalidStreamName`] for `levels < 2` or `> 256`, the empty/default name, or a
+    /// [`EngineError::WrongLevelCount`]; [`EngineError::InvalidStreamName`] for the empty/default name, or a
     /// malformed named name; [`EngineError::StreamExists`] for a name already resident in another mode or
     /// with a different level count; [`EngineError::TooManyPartitions`] at the distinct-stream cap; a
     /// [`shared_mode_unsupported`] reject in shared-WAL mode (priority streams are per-stream-log
@@ -6689,12 +6697,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     where
         F: Clone,
     {
-        // Priority mode needs at least two lanes (nothing to order with one), and at most one lane per
-        // representable priority level (the composite-offset lane field is 8 bits).
-        if !(2..=Self::MAX_PRIORITY_LEVELS).contains(&levels) {
-            return Err(EngineError::InvalidStreamName {
-                name: stream.to_string(),
-            });
+        if !PRIORITY_LEVELS.contains(&levels) {
+            return Err(EngineError::WrongLevelCount { levels });
         }
         // At-rest encryption FAIL-CLOSED (#780 phase 3): a priority-lane stream is backed by the same
         // crypto-unaware `PartitionedStream` primitive (lane sub-logs under `prstreams/`), so its
@@ -7022,47 +7026,46 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .map_or(Offset::ZERO, |g| g.backlog.committed())
     }
 
-    /// The durable head (flushed offset) of the stream named `stream` (#676): the default stream's
-    /// head from [`Engine::log`], or a NAMED stream's head from its own log in the [`StreamSet`]
-    /// (`Offset::ZERO` for an unknown named stream). Lets a test assert a produce to a named stream
-    /// advanced ONLY that stream's head, not the default's (cross-stream data isolation).
+    /// What there is to say about `stream` to a client that asks for it (#588, #693). If the stream is closed right now, that
+    /// opens it, because only its files say where it begins and ends.
     ///
-    /// A named stream the hot-set LRU EVICTED (#565) has its log CLOSED, so a plain `self.streams.get`
-    /// would return `None` and report head `0` — WRONGLY, since the stream still EXISTS and its records
-    /// are durable on disk (the #565/#588 `StreamInfo` review finding). Unlike
-    /// [`stream_exists`](Self::stream_exists) — which answers a pure existence question with no on-disk
-    /// data and so never reopens — the head LIVES on disk in the stream's segments, so it can only be
-    /// read by reopening the log. This takes `&mut self` and REOPENS an evicted-but-known stream through
-    /// the established [`ensure_named_stream_resident`](Self::ensure_named_stream_resident) path (which
-    /// recovers the durable head from disk and re-admits the stream to the hot set, evicting the LRU
-    /// victim to stay within `max_open_streams`), so the reported head is the true durable head, not 0.
-    /// A genuinely-unknown stream is NOT reopened (nothing to recover) and reports `Offset::ZERO`,
-    /// folding with `stream_exists == false`. A reopen I/O fault degrades to `Offset::ZERO` rather than
-    /// surfacing — a metadata read never costs correctness, and the caller already treats 0 as "no head".
+    /// # Errors
+    /// [`EngineError::StreamUnavailable`] if its files are damaged, or a storage error if it cannot be opened.
+    pub fn stream_info(&mut self, stream: &str) -> Result<StreamInfoResponseBody, EngineError> {
+        self.check_available(stream)?;
+        if !self.stream_exists(stream) {
+            return Ok(StreamInfoResponseBody::default());
+        }
+        let log = LogId::whole(stream)?;
+        if let Some(parts) = self.partitioned.get(&log.stream) {
+            return Ok(StreamInfoResponseBody {
+                exists: true,
+                partitions: parts.count().get(),
+                has_priorities: self.priority_streams.contains(&log.stream),
+                ..StreamInfoResponseBody::default()
+            });
+        }
+        if !log.stream.is_default() {
+            self.ensure_named_stream_resident(&log.stream)?;
+        }
+        let (earliest, end) = self
+            .source_of(&log)
+            .map_or((Offset::ZERO, Offset::ZERO), |source| {
+                (source.earliest(), source.end())
+            });
+        Ok(StreamInfoResponseBody {
+            exists: true,
+            head: end.get(),
+            earliest: earliest.get(),
+            partitions: 1,
+            has_priorities: false,
+        })
+    }
+
+    /// The offset after the last message of `stream`. 0 if it does not exist, or cannot be opened, or has partitions or
+    /// priority levels.
     pub fn stream_head(&mut self, stream: &str) -> Offset {
-        if stream.is_empty() {
-            return self.log.flushed_offset();
-        }
-        let Ok(id) = StreamId::named(stream) else {
-            return Offset::ZERO;
-        };
-        // SHARED-WAL mode (#597): the head is the stream's durable POSITION length, read straight
-        // off the resident demux index (no fd, so no reopen dance; an unknown stream reads 0,
-        // folding with `stream_exists == false` exactly as the default mode's `None` does).
-        if let Some(wal) = self.shared_wal.as_ref() {
-            return Offset::new(wal.stream_durable_len(&id));
-        }
-        // Reopen an evicted-but-KNOWN named stream so its durable head is read from disk rather than
-        // folded to 0; a never-declared stream is left untouched (its `get` below stays `None` -> ZERO).
-        if !self.streams.is_open(&id)
-            && self.known_named_streams.contains(&id)
-            && self.ensure_named_stream_resident(&id).is_err()
-        {
-            return Offset::ZERO;
-        }
-        self.streams
-            .get(&id)
-            .map_or(Offset::ZERO, Log::flushed_offset)
+        Offset::new(self.stream_info(stream).unwrap_or_default().head)
     }
 
     /// The number of OPEN named streams (#676), EXCLUDING the always-present default stream: `0` for

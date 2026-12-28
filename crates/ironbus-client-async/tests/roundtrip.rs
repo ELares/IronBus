@@ -485,15 +485,15 @@ async fn async_stream_addressed_declare_publish_consume_round_trip() {
     );
 
     // A query before declare: the named stream does not exist yet.
-    let (exists, _head) = c.stream_info("s").await.unwrap();
-    assert!(!exists, "an undeclared named stream does not exist");
+    let info = c.stream_info("s").await.unwrap();
+    assert!(!info.exists, "an undeclared named stream does not exist");
 
     // Declare it (idempotent), then a re-declare is still Ok.
     c.declare_stream("s").await.unwrap();
     c.declare_stream("s").await.unwrap();
-    let (exists, head) = c.stream_info("s").await.unwrap();
-    assert!(exists, "the declared named stream now exists");
-    assert_eq!(head, 0, "a freshly declared stream has an empty head");
+    let info = c.stream_info("s").await.unwrap();
+    assert!(info.exists, "the declared named stream now exists");
+    assert_eq!(info.head, 0, "a freshly declared stream has an empty head");
 
     // Publish to the NAMED stream by id: the first record lands at the stream's OWN offset 0.
     let off = c
@@ -516,8 +516,11 @@ async fn async_stream_addressed_declare_publish_consume_round_trip() {
         "the named stream has its own offset space starting at 0"
     );
 
-    let (_exists, head) = c.stream_info("s").await.unwrap();
-    assert_eq!(head, 1, "the named stream's durable head advanced by one");
+    let info = c.stream_info("s").await.unwrap();
+    assert_eq!(
+        info.head, 1,
+        "the named stream's durable head advanced by one"
+    );
 
     // Subscribe to the named stream's work-group and consume + ack the record via that group.
     c.subscribe_to("s", "g").await.unwrap();
@@ -538,6 +541,55 @@ async fn async_stream_addressed_declare_publish_consume_round_trip() {
             .unwrap(),
         "the named-stream record acks"
     );
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+/// A stream with partitions (#693): each message is in one of them, and each partition has a position of its own.
+#[tokio::test]
+async fn a_stream_with_partitions_is_read_one_partition_at_a_time() {
+    let (addr, shutdown, handle) = start_server();
+    let config = config_understanding_streams();
+    let mut client = AsyncClient::connect_with(addr, &config).await.unwrap();
+    client
+        .declare_partitioned_stream("orders", 3)
+        .await
+        .unwrap();
+    let info = client.stream_info("orders").await.unwrap();
+    assert!(info.exists && !info.has_priorities, "{info:?}");
+    assert_eq!(info.partitions, 3);
+
+    let message = |payload: &'static [u8]| PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload,
+    };
+    // Without a key, each one goes to the next partition.
+    for payload in [b"a", b"b", b"c"] {
+        client
+            .publish_to("orders", &message(payload))
+            .await
+            .unwrap();
+    }
+    let mut found = Vec::new();
+    for partition in 0..3 {
+        client
+            .subscribe_to_partition("orders", partition, "workers")
+            .await
+            .unwrap();
+        let fetched = client.fetch(10).await.unwrap().messages;
+        assert_eq!(fetched.len(), 1, "partition {partition}");
+        assert_eq!(fetched[0].offset, 0);
+        client.ack(0, fetched[0].generation).await.unwrap();
+        found.push(fetched[0].payload.clone());
+    }
+    found.sort();
+    assert_eq!(found, [b"a", b"b", b"c"]);
 
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();

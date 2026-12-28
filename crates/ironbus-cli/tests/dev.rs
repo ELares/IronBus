@@ -185,8 +185,11 @@ fn dev_quickstart_declares_seeds_roundtrips_and_cleans_up_on_sigterm() {
         client.streams_enabled(),
         "dev broker should negotiate stream addressing"
     );
-    let (exists, _head) = client.stream_info("demo").expect("stream_info(demo)");
-    assert!(exists, "the `demo` stream should be PRE-DECLARED by dev");
+    let demo = client.stream_info("demo").expect("stream_info(demo)");
+    assert!(
+        demo.exists,
+        "the `demo` stream should be PRE-DECLARED by dev"
+    );
 
     // Consume the seeded messages from the demo stream: a fresh group starts at the earliest offset.
     client

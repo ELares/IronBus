@@ -776,6 +776,31 @@ fn build_vectors() -> Vec<Vector> {
         body,
         format!("{{\"stream_id_hex\":\"{}\"}}", hex(b"orders")),
     );
+    for (name, partition_count, priority) in [
+        ("stream_declare_partitions", 8, false),
+        ("stream_declare_priorities", 3, true),
+    ] {
+        let mut body = Vec::new();
+        encode_stream_declare(
+            &StreamDeclareBody {
+                stream_id: b"orders",
+                partition_count,
+                priority,
+            },
+            &mut body,
+        )
+        .expect("stream declare encodes");
+        push!(
+            name,
+            "stream_declare",
+            FrameType::StreamDeclare,
+            body,
+            format!(
+                "{{\"stream_id_hex\":\"{}\",\"partitions\":{partition_count},\"has_priorities\":{priority}}}",
+                hex(b"orders")
+            ),
+        );
+    }
 
     let mut body = Vec::new();
     encode_stream_info(
@@ -798,6 +823,9 @@ fn build_vectors() -> Vec<Vector> {
         &StreamInfoResponseBody {
             exists: true,
             head: 17,
+            earliest: 5,
+            partitions: 1,
+            has_priorities: false,
         },
         &mut body,
     );
@@ -806,7 +834,11 @@ fn build_vectors() -> Vec<Vector> {
         "stream_info_response",
         FrameType::StreamInfo,
         body,
-        format!("{{\"exists\":true,\"head\":{}}}", u64s(17)),
+        format!(
+            "{{\"exists\":true,\"head\":{},\"earliest\":{},\"partitions\":1,\"has_priorities\":false}}",
+            u64s(17),
+            u64s(5)
+        ),
     );
 
     let pub_body = sample_pub_body();
@@ -831,6 +863,27 @@ fn build_vectors() -> Vec<Vector> {
             hex(&pub_body)
         ),
     );
+    let mut body = Vec::new();
+    encode_pub_to(
+        &PubToBody {
+            stream_id: b"orders",
+            priority: 200,
+            pub_body: &pub_body,
+        },
+        &mut body,
+    )
+    .expect("pub-to encodes");
+    push!(
+        "pub_to_with_priority",
+        "pub_to",
+        FrameType::PubTo,
+        body,
+        format!(
+            "{{\"stream_id_hex\":\"{}\",\"priority\":200,\"pub_body_hex\":\"{}\"}}",
+            hex(b"orders"),
+            hex(&pub_body)
+        ),
+    );
 
     let mut body = Vec::new();
     encode_sub_to(
@@ -850,6 +903,28 @@ fn build_vectors() -> Vec<Vector> {
         body,
         format!(
             "{{\"stream_id_hex\":\"{}\",\"group_hex\":\"{}\"}}",
+            hex(b"orders"),
+            hex(b"pickers")
+        ),
+    );
+    let mut body = Vec::new();
+    encode_sub_to(
+        &SubToBody {
+            ephemeral: false,
+            stream_id: b"orders",
+            group: b"pickers",
+            partition: Some(7),
+        },
+        &mut body,
+    )
+    .expect("sub-to encodes");
+    push!(
+        "sub_to_partition",
+        "sub_to",
+        FrameType::SubTo,
+        body,
+        format!(
+            "{{\"stream_id_hex\":\"{}\",\"group_hex\":\"{}\",\"partition\":7}}",
             hex(b"orders"),
             hex(b"pickers")
         ),

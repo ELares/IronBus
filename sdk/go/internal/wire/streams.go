@@ -23,191 +23,29 @@ func readCapped(r *reader) ([]byte, error) {
 	return r.take(int(n))
 }
 
-// appendNamePrefixed encodes the shared version + field_len + one
-// u16-length-prefixed name block used by StreamDeclare and StreamInfo.
-func appendNamePrefixed(dst []byte, name []byte) ([]byte, error) {
-	if len(name) > 0xFFFF-2 {
+// appendBlock encodes what all bodies here begin with: the version, a length,
+// and as many bytes. These are the fields, each with its length before it, and
+// then tail, which only newer clients and brokers know.
+func appendBlock(dst, tail []byte, fields ...[]byte) ([]byte, error) {
+	length := len(tail)
+	for _, field := range fields {
+		length += 2 + len(field)
+	}
+	if length > 0xFFFF {
 		return dst, ErrFieldTooLarge
 	}
 	dst = append(dst, StreamWireBodyVersion)
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(2+len(name)))
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(name)))
-	return append(dst, name...), nil
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(length))
+	for _, field := range fields {
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(field)))
+		dst = append(dst, field...)
+	}
+	return append(dst, tail...), nil
 }
 
-// decodeNamePrefixed decodes the shared one-name block layout.
-func decodeNamePrefixed(body []byte) ([]byte, error) {
-	r := &reader{buf: body}
-	version, err := r.u8()
-	if err != nil {
-		return nil, err
-	}
-	if version != StreamWireBodyVersion {
-		return nil, &BadVersionError{Version: version}
-	}
-	fieldLen, err := r.u16()
-	if err != nil {
-		return nil, err
-	}
-	block, err := r.take(int(fieldLen))
-	if err != nil {
-		return nil, err
-	}
-	fr := &reader{buf: block}
-	return readCapped(fr)
-}
-
-// AppendStreamDeclare encodes a StreamDeclare body (tag 28) onto dst.
-func AppendStreamDeclare(dst []byte, streamID []byte) ([]byte, error) {
-	return appendNamePrefixed(dst, streamID)
-}
-
-// DecodeStreamDeclare decodes a StreamDeclare body into its stream id.
-func DecodeStreamDeclare(body []byte) ([]byte, error) {
-	return decodeNamePrefixed(body)
-}
-
-// AppendStreamInfoRequest encodes a StreamInfo REQUEST body (tag 29) onto dst.
-func AppendStreamInfoRequest(dst []byte, streamID []byte) ([]byte, error) {
-	return appendNamePrefixed(dst, streamID)
-}
-
-// DecodeStreamInfoRequest decodes a StreamInfo REQUEST body.
-func DecodeStreamInfoRequest(body []byte) ([]byte, error) {
-	return decodeNamePrefixed(body)
-}
-
-// streamInfoRespV1FieldLen is the StreamInfo RESPONSE v1 block length:
-// exists(u8) + head(u64).
-const streamInfoRespV1FieldLen = 1 + 8
-
-// StreamInfoResponse is the server's reply to a StreamInfo query: whether the
-// stream exists and, if so, its durable head offset.
-type StreamInfoResponse struct {
-	Exists bool
-	Head   uint64
-}
-
-// AppendStreamInfoResponse encodes a StreamInfo RESPONSE body onto dst.
-func AppendStreamInfoResponse(dst []byte, resp *StreamInfoResponse) []byte {
-	dst = append(dst, StreamWireBodyVersion)
-	dst = binary.LittleEndian.AppendUint16(dst, streamInfoRespV1FieldLen)
-	var exists byte
-	if resp.Exists {
-		exists = 1
-	}
-	dst = append(dst, exists)
-	return binary.LittleEndian.AppendUint64(dst, resp.Head)
-}
-
-// DecodeStreamInfoResponse decodes a StreamInfo RESPONSE body. A non-0/1
-// exists byte folds to false (forward-compatible, never an error).
-func DecodeStreamInfoResponse(body []byte) (*StreamInfoResponse, error) {
-	r := &reader{buf: body}
-	version, err := r.u8()
-	if err != nil {
-		return nil, err
-	}
-	if version != StreamWireBodyVersion {
-		return nil, &BadVersionError{Version: version}
-	}
-	fieldLen, err := r.u16()
-	if err != nil {
-		return nil, err
-	}
-	block, err := r.take(int(fieldLen))
-	if err != nil {
-		return nil, err
-	}
-	fr := &reader{buf: block}
-	exists, _ := fr.u8()
-	head, _ := fr.u64()
-	return &StreamInfoResponse{Exists: exists == 1, Head: head}, nil
-}
-
-// PubToBody is a publish to a named stream (tag 30): the stream id prefix then
-// the verbatim PubBody bytes as the remainder after the declared block.
-type PubToBody struct {
-	StreamID []byte
-	// PubBodyBytes is the verbatim PUB body tail, encoded/decoded with
-	// AppendPub / DecodePub (the publish body codec is shared unchanged).
-	PubBodyBytes []byte
-}
-
-// AppendPubTo encodes a PubTo body onto dst.
-func AppendPubTo(dst []byte, b *PubToBody) ([]byte, error) {
-	dst, err := appendNamePrefixed(dst, b.StreamID)
-	if err != nil {
-		return dst, err
-	}
-	return append(dst, b.PubBodyBytes...), nil
-}
-
-// DecodePubTo decodes a PubTo body into its stream id and verbatim PUB tail.
-func DecodePubTo(body []byte) (*PubToBody, error) {
-	r := &reader{buf: body}
-	version, err := r.u8()
-	if err != nil {
-		return nil, err
-	}
-	if version != StreamWireBodyVersion {
-		return nil, &BadVersionError{Version: version}
-	}
-	fieldLen, err := r.u16()
-	if err != nil {
-		return nil, err
-	}
-	block, err := r.take(int(fieldLen))
-	if err != nil {
-		return nil, err
-	}
-	tail := r.rest()
-	fr := &reader{buf: block}
-	streamID, err := readCapped(fr)
-	if err != nil {
-		return nil, err
-	}
-	return &PubToBody{StreamID: streamID, PubBodyBytes: tail}, nil
-}
-
-// SubToBody is a subscribe to a named stream's work-group (tag 31).
-type SubToBody struct {
-	StreamID []byte
-	Group    []byte
-}
-
-// AppendSubTo encodes a SubTo body onto dst.
-func AppendSubTo(dst []byte, b *SubToBody) ([]byte, error) {
-	return appendTwoFieldBlock(dst, b.StreamID, b.Group)
-}
-
-// DecodeSubTo decodes a SubTo body.
-func DecodeSubTo(body []byte) (*SubToBody, error) {
-	first, second, err := decodeTwoFieldBlock(body)
-	if err != nil {
-		return nil, err
-	}
-	return &SubToBody{StreamID: first, Group: second}, nil
-}
-
-// appendTwoFieldBlock encodes the shared version + field_len block carrying
-// two u16-length-prefixed fields (SubTo, BindSubject, SubSubject).
-func appendTwoFieldBlock(dst []byte, first, second []byte) ([]byte, error) {
-	fieldLen := 2 + len(first) + 2 + len(second)
-	if len(first) > 0xFFFF || len(second) > 0xFFFF || fieldLen > 0xFFFF {
-		return dst, ErrFieldTooLarge
-	}
-	dst = append(dst, StreamWireBodyVersion)
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(fieldLen))
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(first)))
-	dst = append(dst, first...)
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(second)))
-	return append(dst, second...), nil
-}
-
-// decodeTwoFieldBlock decodes the shared two-field block layout. The first
-// field is capped at MaxStreamIDLen; the second is a plain u16 var field.
-func decodeTwoFieldBlock(body []byte) (first, second []byte, err error) {
+// readBlock returns what is in the block that a body begins with, and what
+// comes after the block.
+func readBlock(body []byte) (block *reader, rest []byte, err error) {
 	r := &reader{buf: body}
 	version, err := r.u8()
 	if err != nil {
@@ -216,24 +54,196 @@ func decodeTwoFieldBlock(body []byte) (first, second []byte, err error) {
 	if version != StreamWireBodyVersion {
 		return nil, nil, &BadVersionError{Version: version}
 	}
-	fieldLen, err := r.u16()
+	length, err := r.u16()
 	if err != nil {
 		return nil, nil, err
 	}
-	block, err := r.take(int(fieldLen))
+	fields, err := r.take(int(length))
 	if err != nil {
 		return nil, nil, err
 	}
-	fr := &reader{buf: block}
-	first, err = readCapped(fr)
-	if err != nil {
-		return nil, nil, err
+	return &reader{buf: fields}, r.rest(), nil
+}
+
+// StreamDeclareBody creates a stream (tag 28), with partitions or priority
+// levels if there are more than one.
+type StreamDeclareBody struct {
+	StreamID []byte
+	// Partitions is how many partitions it has, or priority levels if
+	// HasPriorities is set. 0 and 1 mean a stream without them.
+	Partitions    uint32
+	HasPriorities bool
+}
+
+// AppendStreamDeclare encodes a StreamDeclare body onto dst.
+func AppendStreamDeclare(dst []byte, b *StreamDeclareBody) ([]byte, error) {
+	var tail []byte
+	if b.Partitions > 1 || b.HasPriorities {
+		tail = binary.LittleEndian.AppendUint32(tail, b.Partitions)
 	}
-	second, err = fr.varField()
-	if err != nil {
-		return nil, nil, err
+	if b.HasPriorities {
+		tail = append(tail, 1)
 	}
-	return first, second, nil
+	return appendBlock(dst, tail, b.StreamID)
+}
+
+// DecodeStreamDeclare decodes a StreamDeclare body.
+func DecodeStreamDeclare(body []byte) (*StreamDeclareBody, error) {
+	fr, _, err := readBlock(body)
+	if err != nil {
+		return nil, err
+	}
+	streamID, err := readCapped(fr)
+	if err != nil {
+		return nil, err
+	}
+	partitions, _ := fr.u32()
+	priority, _ := fr.u8()
+	return &StreamDeclareBody{
+		StreamID:      streamID,
+		Partitions:    max(partitions, 1),
+		HasPriorities: priority != 0,
+	}, nil
+}
+
+// AppendStreamInfoRequest encodes a StreamInfo REQUEST body (tag 29) onto dst.
+func AppendStreamInfoRequest(dst []byte, streamID []byte) ([]byte, error) {
+	return appendBlock(dst, nil, streamID)
+}
+
+// DecodeStreamInfoRequest decodes a StreamInfo REQUEST body.
+func DecodeStreamInfoRequest(body []byte) ([]byte, error) {
+	fr, _, err := readBlock(body)
+	if err != nil {
+		return nil, err
+	}
+	return readCapped(fr)
+}
+
+// StreamInfoResponse is the broker's reply to a StreamInfo query. A broker of
+// version 0.1.0 sends only Exists and Head, and then the others are 0.
+type StreamInfoResponse struct {
+	Exists        bool
+	Head          uint64
+	Earliest      uint64
+	Partitions    uint32
+	HasPriorities bool
+}
+
+// AppendStreamInfoResponse encodes a StreamInfo RESPONSE body onto dst.
+func AppendStreamInfoResponse(dst []byte, resp *StreamInfoResponse) []byte {
+	dst = append(dst, StreamWireBodyVersion)
+	dst = binary.LittleEndian.AppendUint16(dst, 1+8+8+4+1)
+	dst = append(dst, boolByte(resp.Exists))
+	dst = binary.LittleEndian.AppendUint64(dst, resp.Head)
+	dst = binary.LittleEndian.AppendUint64(dst, resp.Earliest)
+	dst = binary.LittleEndian.AppendUint32(dst, resp.Partitions)
+	return append(dst, boolByte(resp.HasPriorities))
+}
+
+func boolByte(b bool) byte {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// DecodeStreamInfoResponse decodes a StreamInfo RESPONSE body. What the broker
+// did not send is 0.
+func DecodeStreamInfoResponse(body []byte) (*StreamInfoResponse, error) {
+	fr, _, err := readBlock(body)
+	if err != nil {
+		return nil, err
+	}
+	exists, _ := fr.u8()
+	head, _ := fr.u64()
+	earliest, _ := fr.u64()
+	partitions, _ := fr.u32()
+	priorities, _ := fr.u8()
+	return &StreamInfoResponse{
+		Exists:        exists == 1,
+		Head:          head,
+		Earliest:      earliest,
+		Partitions:    partitions,
+		HasPriorities: priorities == 1,
+	}, nil
+}
+
+// PubToBody is a publish to a named stream (tag 30): the stream id prefix then
+// the verbatim PubBody bytes as the remainder after the declared block.
+type PubToBody struct {
+	StreamID []byte
+	// Priority says which level of a stream with priority levels the message
+	// goes to. 0 is the lowest one. Other streams ignore it.
+	Priority uint8
+	// PubBodyBytes is the verbatim PUB body tail, encoded/decoded with
+	// AppendPub / DecodePub (the publish body codec is shared unchanged).
+	PubBodyBytes []byte
+}
+
+// AppendPubTo encodes a PubTo body onto dst.
+func AppendPubTo(dst []byte, b *PubToBody) ([]byte, error) {
+	var tail []byte
+	if b.Priority != 0 {
+		tail = append(tail, b.Priority)
+	}
+	dst, err := appendBlock(dst, tail, b.StreamID)
+	if err != nil {
+		return dst, err
+	}
+	return append(dst, b.PubBodyBytes...), nil
+}
+
+// DecodePubTo decodes a PubTo body into its stream id and verbatim PUB tail.
+func DecodePubTo(body []byte) (*PubToBody, error) {
+	fr, rest, err := readBlock(body)
+	if err != nil {
+		return nil, err
+	}
+	streamID, err := readCapped(fr)
+	if err != nil {
+		return nil, err
+	}
+	priority, _ := fr.u8()
+	return &PubToBody{StreamID: streamID, Priority: priority, PubBodyBytes: rest}, nil
+}
+
+// SubToBody is a subscribe to a named stream's work-group (tag 31).
+type SubToBody struct {
+	StreamID []byte
+	Group    []byte
+	// Partition says which partition to read, nil in a stream without any.
+	Partition *uint32
+}
+
+// AppendSubTo encodes a SubTo body onto dst.
+func AppendSubTo(dst []byte, b *SubToBody) ([]byte, error) {
+	var tail []byte
+	if b.Partition != nil {
+		tail = binary.LittleEndian.AppendUint32(tail, *b.Partition)
+	}
+	return appendBlock(dst, tail, b.StreamID, b.Group)
+}
+
+// DecodeSubTo decodes a SubTo body.
+func DecodeSubTo(body []byte) (*SubToBody, error) {
+	fr, _, err := readBlock(body)
+	if err != nil {
+		return nil, err
+	}
+	streamID, err := readCapped(fr)
+	if err != nil {
+		return nil, err
+	}
+	group, err := fr.varField()
+	if err != nil {
+		return nil, err
+	}
+	b := &SubToBody{StreamID: streamID, Group: group}
+	if partition, err := fr.u32(); err == nil {
+		b.Partition = &partition
+	}
+	return b, nil
 }
 
 // BindSubjectBody binds a subject PATTERN to a stream (tag 34).
@@ -244,29 +254,16 @@ type BindSubjectBody struct {
 
 // AppendBindSubject encodes a BindSubject body onto dst.
 func AppendBindSubject(dst []byte, b *BindSubjectBody) ([]byte, error) {
-	return appendTwoFieldBlock(dst, b.StreamID, b.Pattern)
+	return appendBlock(dst, nil, b.StreamID, b.Pattern)
 }
 
 // DecodeBindSubject decodes a BindSubject body. Both fields are capped at
 // MaxStreamIDLen, matching the Rust decoder.
 func DecodeBindSubject(body []byte) (*BindSubjectBody, error) {
-	r := &reader{buf: body}
-	version, err := r.u8()
+	fr, _, err := readBlock(body)
 	if err != nil {
 		return nil, err
 	}
-	if version != StreamWireBodyVersion {
-		return nil, &BadVersionError{Version: version}
-	}
-	fieldLen, err := r.u16()
-	if err != nil {
-		return nil, err
-	}
-	block, err := r.take(int(fieldLen))
-	if err != nil {
-		return nil, err
-	}
-	fr := &reader{buf: block}
 	streamID, err := readCapped(fr)
 	if err != nil {
 		return nil, err
@@ -287,7 +284,7 @@ type PubSubjectBody struct {
 
 // AppendPubSubject encodes a PubSubject body onto dst.
 func AppendPubSubject(dst []byte, b *PubSubjectBody) ([]byte, error) {
-	dst, err := appendNamePrefixed(dst, b.Subject)
+	dst, err := appendBlock(dst, nil, b.Subject)
 	if err != nil {
 		return dst, err
 	}
@@ -312,14 +309,22 @@ type SubSubjectBody struct {
 
 // AppendSubSubject encodes a SubSubject body onto dst.
 func AppendSubSubject(dst []byte, b *SubSubjectBody) ([]byte, error) {
-	return appendTwoFieldBlock(dst, b.Subject, b.Group)
+	return appendBlock(dst, nil, b.Subject, b.Group)
 }
 
 // DecodeSubSubject decodes a SubSubject body.
 func DecodeSubSubject(body []byte) (*SubSubjectBody, error) {
-	first, second, err := decodeTwoFieldBlock(body)
+	fr, _, err := readBlock(body)
 	if err != nil {
 		return nil, err
 	}
-	return &SubSubjectBody{Subject: first, Group: second}, nil
+	subject, err := readCapped(fr)
+	if err != nil {
+		return nil, err
+	}
+	group, err := fr.varField()
+	if err != nil {
+		return nil, err
+	}
+	return &SubSubjectBody{Subject: subject, Group: group}, nil
 }

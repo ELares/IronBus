@@ -124,7 +124,8 @@ impl ErrorCode {
     pub const ERR_INVALID_GROUP_NAME: ErrorCode = ErrorCode("ERR_INVALID_GROUP_NAME");
 
     /// A NAMED stream name was empty, too long, or non-graphic ASCII (#676), or it belongs to a stream with
-    /// other partitions. Maps [`EngineError::InvalidStreamName`] and [`EngineError::StreamExists`].
+    /// other partitions, or no stream can have so many priority levels. Maps [`EngineError::InvalidStreamName`],
+    /// [`EngineError::StreamExists`], and [`EngineError::WrongLevelCount`].
     pub const ERR_INVALID_STREAM_NAME: ErrorCode = ErrorCode("ERR_INVALID_STREAM_NAME");
 
     /// A consume/ack/commit targeted a NAMED stream that was never declared (#676). Maps
@@ -282,9 +283,9 @@ impl ErrorCode {
                 Self::ERR_TOO_MANY_STREAMS
             }
             EngineError::InvalidGroupName => Self::ERR_INVALID_GROUP_NAME,
-            EngineError::InvalidStreamName { .. } | EngineError::StreamExists { .. } => {
-                Self::ERR_INVALID_STREAM_NAME
-            }
+            EngineError::InvalidStreamName { .. }
+            | EngineError::StreamExists { .. }
+            | EngineError::WrongLevelCount { .. } => Self::ERR_INVALID_STREAM_NAME,
             EngineError::MirrorReadOnly { .. } => Self::ERR_MIRROR_READ_ONLY,
             EngineError::UnknownStream { .. } => Self::ERR_UNKNOWN_STREAM,
             EngineError::UnsupportedSubscription { .. } => Self::ERR_UNSUPPORTED_SUBSCRIPTION,
@@ -510,6 +511,10 @@ mod tests {
                 EngineError::InvalidStreamName {
                     name: "bad name".to_string(),
                 },
+                ErrorCode::ERR_INVALID_STREAM_NAME,
+            ),
+            (
+                EngineError::WrongLevelCount { levels: 1 },
                 ErrorCode::ERR_INVALID_STREAM_NAME,
             ),
             (

@@ -221,16 +221,9 @@ pub enum FrameType {
     /// tag allocation: tags 22-27 were ALREADY taken before this PR, so the streams verbs start at 28,
     /// NOT the "tags 22+" the originating issue text predates.)
     StreamDeclare,
-    /// Client query for a named stream's existence and durable head (#588, V2-M2-I10): the
-    /// explicit-stream-id "info" verb. The broker replies a [`FrameType::StreamInfo`] response frame
-    /// (reusing this same tag) carrying whether the stream EXISTS and, if so, its durable head offset,
-    /// or [`FrameType::Err`] on a malformed name. A request and its response share this tag, framed and
-    /// distinguished by their bodies (request = [`crate::message::StreamInfoBody`]; response =
-    /// [`crate::message::StreamInfoResponseBody`]), exactly as `Connect`/`Info` pair across two tags —
-    /// here a single verb round-trips request/response. The default stream `""` always reports
-    /// `exists = true`. A NEW append-only tag; old clients never send it. Body (request): a
-    /// `StreamInfoBody` (`stream_id` as a u16-length name); body (response): a
-    /// `StreamInfoResponseBody` (`exists: u8`, `head: u64 LE`).
+    /// A client asks what the broker knows about a stream (#588, #693), with a [`crate::message::StreamInfoBody`]: whether it
+    /// exists, its first and last offset, and how many partitions or priority levels it has. The answer has the same tag and
+    /// a [`crate::message::StreamInfoResponseBody`], or it is a [`FrameType::Err`] if the name cannot be one of a stream.
     StreamInfo,
     /// Producer publish to a NAMED stream (#588, V2-M2-I10): the stream-addressed twin of
     /// [`FrameType::Pub`] (tag 5). It carries an explicit target `stream_id` followed by a body that is

@@ -409,7 +409,7 @@ func TestLiveStreams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
-	if !info.Exists || info.Head != 0 {
+	if info != (StreamInfo{Exists: true, Partitions: 1}) {
 		t.Fatalf("fresh stream info = %+v, want exists with head 0", info)
 	}
 	if info, err := c.QueryStream(ctx, "never-declared"); err != nil || info.Exists {
@@ -480,6 +480,107 @@ func TestLiveStreams(t *testing.T) {
 	var serverErr *ServerError
 	if !errors.As(err, &serverErr) {
 		t.Fatalf("subscribe to unknown stream = %v, want *ServerError", err)
+	}
+}
+
+// TestLivePartitions reads a stream with three partitions, one after the other.
+// All messages of a key are in the same one, in their order.
+func TestLivePartitions(t *testing.T) {
+	addr := startBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	c := liveConnect(t, ctx, addr)
+	if err := c.DeclarePartitionedStream(ctx, "orders", 3); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	info, err := c.QueryStream(ctx, "orders")
+	if err != nil || info != (StreamInfo{Exists: true, Partitions: 3}) {
+		t.Fatalf("stream info = (%+v, %v)", info, err)
+	}
+	const keys, each = 5, 4
+	for i := range keys * each {
+		m := &Message{Key: []byte{byte('a' + i%keys)}, Payload: []byte{byte(i)}}
+		if _, err := c.ProduceTo(ctx, "orders", m); err != nil {
+			t.Fatalf("produce %d: %v", i, err)
+		}
+	}
+
+	came := map[byte]int{}
+	partitionOf := map[byte]uint32{}
+	for partition := range uint32(3) {
+		consumer := liveConnect(t, ctx, addr)
+		if err := consumer.SubscribeToPartition(ctx, "orders", partition, "pickers"); err != nil {
+			t.Fatalf("subscribe to partition %d: %v", partition, err)
+		}
+		for {
+			res, err := consumer.Fetch(ctx, FetchOptions{MaxRecords: 4})
+			if err != nil {
+				t.Fatalf("fetch from partition %d: %v", partition, err)
+			}
+			if len(res.Messages) == 0 {
+				break
+			}
+			for _, m := range res.Messages {
+				key := m.Key[0]
+				if want := int(key-'a') + came[key]*keys; int(m.Payload[0]) != want {
+					t.Fatalf("key %c: message %d came in place of %d", key, m.Payload[0], want)
+				}
+				if came[key] > 0 && partitionOf[key] != partition {
+					t.Fatalf("key %c is in the partitions %d and %d", key, partitionOf[key], partition)
+				}
+				partitionOf[key] = partition
+				came[key]++
+				if ok, err := consumer.Ack(ctx, m.Offset, m.Generation); err != nil || !ok {
+					t.Fatalf("ack = (%v, %v)", ok, err)
+				}
+			}
+		}
+	}
+	for key := range byte(keys) {
+		if came['a'+key] != each {
+			t.Fatalf("%d messages of key %c, want %d", came['a'+key], 'a'+key, each)
+		}
+	}
+
+	var refused *ServerError
+	if err := c.SubscribeToPartition(ctx, "orders", 3, "pickers"); !errors.As(err, &refused) {
+		t.Fatalf("subscribe to a partition that is not there = %v", err)
+	}
+	if err := c.SubscribeTo(ctx, "orders", "pickers"); !errors.As(err, &refused) {
+		t.Fatalf("subscribe without a partition = %v", err)
+	}
+}
+
+// TestLivePriorities checks that messages of a higher level come first.
+func TestLivePriorities(t *testing.T) {
+	addr := startBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	c := liveConnect(t, ctx, addr)
+	if err := c.DeclarePriorityStream(ctx, "alarms", 3); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	info, err := c.QueryStream(ctx, "alarms")
+	if err != nil || info != (StreamInfo{Exists: true, Partitions: 3, HasPriorities: true}) {
+		t.Fatalf("stream info = (%+v, %v)", info, err)
+	}
+	// The levels are 0 to 2, so 9 means 2.
+	for _, priority := range []uint8{0, 2, 1, 9} {
+		if _, err := c.ProduceToWithPriority(ctx, "alarms", priority, &Message{Payload: []byte{priority}}); err != nil {
+			t.Fatalf("produce with priority %d: %v", priority, err)
+		}
+	}
+	if err := c.SubscribeTo(ctx, "alarms", "desk"); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	var got []byte
+	for _, m := range fetchAll(t, ctx, c, 4) {
+		got = append(got, m.Payload...)
+	}
+	if !bytes.Equal(got, []byte{2, 9, 1, 0}) {
+		t.Fatalf("the messages came in the order %v", got)
 	}
 }
 
