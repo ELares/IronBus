@@ -171,6 +171,22 @@ then it comes again, and is dead-lettered after `max_deliver` attempts. For a Go
 decompresses the messages. It leaves out one for which it cannot do that, which is dead-lettered in
 the end, too.
 
+#### Groups that only live as long as their consumers
+
+The broker keeps the position of a group for good, so that its consumers can go on after a
+restart. That is wrong for a dashboard, or for anything else that makes a new group with a new
+name at each start: the old ones stay, and hold back messages that could be deleted. An
+**ephemeral** group goes with its last consumer, and the broker saves nothing about it. It starts
+with the first message that the stream still has.
+
+```rust
+client.subscribe_ephemeral("orders", "dashboard-1")?; // Rust; "" is the default stream
+```
+
+```go
+err := client.SubscribeEphemeral(ctx, "orders", "dashboard-1") // Go
+```
+
 ### Streaming (Tier-S, ordered replay — Rust)
 
 A single ordered reader that pulls the log in **windows** by offset and commits
@@ -392,6 +408,7 @@ superset; the async twin and the Go MVP are subsets with tracked follow-ups.
 | Pipelined / windowed produce | ✅ | `produce_window` | ✅ (`ProduceWindow`) |
 | Work-group consume (ack/nack/term) | ✅ | ✅ | ✅ |
 | Cumulative ack (broadcast) | ✅ | ✅ | ✅ |
+| Ephemeral groups | ✅ | ✅ | ✅ |
 | Batched ack (`ack_many`) | ✅ | ✅ | ⏳ |
 | Streaming consume (Tier-S) | ✅ | ✅ | ⏳ |
 | Named streams | ✅ | ✅ | ✅ |

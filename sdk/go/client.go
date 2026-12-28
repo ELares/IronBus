@@ -62,6 +62,9 @@ type Info struct {
 	// Streams reports whether the server CONFIRMED the named-stream and
 	// subject addressing verbs for this connection.
 	Streams bool
+	// EphemeralGroups reports whether the server knows them
+	// (Client.SubscribeEphemeral).
+	EphemeralGroups bool
 	// DefaultAckLevel is the connection-wide default produce ack level the
 	// server echoed, if any.
 	DefaultAckLevel *uint8
@@ -79,12 +82,6 @@ type Client struct {
 	wbuf    []byte
 	info    Info
 	broken  error
-	// namedBinding tracks whether the connection's consume path is bound to a
-	// NAMED stream (via SubscribeTo / SubscribeSubject). A named binding is
-	// consumed with the per-record Flow verb, because a broker of version 0.1.0
-	// answers the batch Fetch verb with messages of the default stream. Fetch
-	// routes on this transparently.
-	namedBinding bool
 }
 
 // Connect dials the broker, completes the Connect/Info handshake, and adopts
@@ -122,6 +119,7 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		// clear the server never sends a DeliverBatch frame.
 		UnderstandsStreaming:    false,
 		UnderstandsDeliverBatch: false,
+		WantsEphemeralGroups:    true,
 	})
 	if cfg.Credential.isSet() {
 		body, err = wire.AppendConnectAuth(body, cfg.Credential.mechanism, cfg.Credential.material)
@@ -156,6 +154,7 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		}
 		c.info.GapMarker = info.GapMarker
 		c.info.Streams = info.Streams
+		c.info.EphemeralGroups = info.EphemeralGroups
 		c.info.DefaultAckLevel = info.DefaultAckLevel
 		return c, nil
 	case wire.TagErr:

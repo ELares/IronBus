@@ -669,3 +669,111 @@ func TestLiveSubjectsWildcard(t *testing.T) {
 		t.Fatalf("publish after unbind = %v, want %s", err, ErrCodeNoStreamForSubject)
 	}
 }
+
+// TestLiveFetchLimits makes sure that the limits of a Fetch count for each kind
+// of subscription.
+func TestLiveFetchLimits(t *testing.T) {
+	// Only the client's own limits can end a wait before the test gives up.
+	addr := startBroker(t, "--consume-longpoll-ms", "60000")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c := liveConnect(t, ctx, addr)
+	if err := c.BindSubject(ctx, "bound", "orders.>"); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if err := c.DeclareStream(ctx, "named"); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		stream    string
+		subscribe func() error
+	}{
+		"default": {"", func() error { return c.Subscribe(ctx, "workers") }},
+		"named":   {"named", func() error { return c.SubscribeTo(ctx, "named", "workers") }},
+		"subject": {"bound", func() error { return c.SubscribeSubject(ctx, "orders.eu", "workers") }},
+	} {
+		if err := tc.subscribe(); err != nil {
+			t.Fatalf("%s: subscribe: %v", name, err)
+		}
+		for i := 0; i < 3; i++ {
+			if _, err := c.ProduceTo(ctx, tc.stream, &Message{Payload: []byte("message")}); err != nil {
+				t.Fatalf("%s: produce: %v", name, err)
+			}
+		}
+		for i, limits := range []struct {
+			options FetchOptions
+			count   int
+		}{
+			{FetchOptions{MaxRecords: 10, MaxBytes: 1}, 1},
+			{FetchOptions{MaxRecords: 10}, 2},
+			{FetchOptions{MaxRecords: 10, NoWait: true}, 0},
+			{FetchOptions{MaxRecords: 10, Expires: 10 * time.Millisecond}, 0},
+		} {
+			got, err := c.Fetch(ctx, limits.options)
+			if err != nil {
+				t.Fatalf("%s: fetch %d: %v", name, i, err)
+			}
+			if len(got.Messages) != limits.count {
+				t.Fatalf("%s: fetch %d has %d messages, want %d", name, i, len(got.Messages), limits.count)
+			}
+		}
+	}
+}
+
+// TestLiveEphemeralGroup makes sure that nothing is left of an ephemeral group
+// when its consumer has gone.
+func TestLiveEphemeralGroup(t *testing.T) {
+	addr := startBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	producer := liveConnect(t, ctx, addr)
+	if !producer.Info().EphemeralGroups {
+		t.Fatal("the broker does not say that it knows ephemeral groups")
+	}
+	for _, stream := range []string{"", "orders"} {
+		if _, err := producer.ProduceTo(ctx, stream, &Message{Payload: []byte("message")}); err != nil {
+			t.Fatalf("produce: %v", err)
+		}
+		// Each of them gets the message, although the one before has confirmed it.
+		for i := 0; i < 2; i++ {
+			c := liveConnect(t, ctx, addr)
+			if err := c.SubscribeEphemeral(ctx, stream, "dashboard"); err != nil {
+				t.Fatalf("subscribe to %q: %v", stream, err)
+			}
+			for _, message := range fetchAll(t, ctx, c, 1) {
+				if ok, err := c.Ack(ctx, message.Offset, message.Generation); err != nil || !ok {
+					t.Fatalf("ack: %v %v", ok, err)
+				}
+			}
+			if err := c.Unsubscribe(ctx); err != nil {
+				t.Fatalf("unsubscribe: %v", err)
+			}
+		}
+		// A group that is there to stay cannot become one.
+		if err := producer.SubscribeTo(ctx, stream, "workers"); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		fetchAll(t, ctx, producer, 1)
+		err := producer.SubscribeEphemeral(ctx, stream, "workers")
+		var refused *ServerError
+		if !errors.As(err, &refused) || refused.Code != ErrCodeEphemeralGroupConflict {
+			t.Fatalf("an existing group as an ephemeral one: %v", err)
+		}
+	}
+}
+
+// TestSubscribeEphemeralNeedsTheBroker makes sure that the client does not
+// create a group that stays, which is what a broker without ephemeral groups
+// would do.
+func TestSubscribeEphemeralNeedsTheBroker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := Connect(ctx, Config{Addr: startStalledBroker(t)})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer c.Close()
+	if err := c.SubscribeEphemeral(ctx, "orders", "dashboard"); !errors.Is(err, ErrNoEphemeralGroups) {
+		t.Fatalf("subscribe: %v", err)
+	}
+}

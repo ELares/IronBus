@@ -137,10 +137,29 @@ func (c *Client) ProduceToDedup(ctx context.Context, stream string, m *Message, 
 
 // SubscribeTo joins a NAMED stream's own work-group: the connection's
 // subsequent Fetch/Ack are bound to that stream (the same group name in two
-// streams is two unrelated cursors). The stream must already exist. A
-// named-stream binding is drained with the per-record Flow verb (see Fetch).
+// streams is two unrelated cursors). The stream must already exist.
 func (c *Client) SubscribeTo(ctx context.Context, stream, group string) error {
-	return c.subscribeTo(ctx, stream, group, nil)
+	return c.subscribeTo(ctx, &wire.SubToBody{StreamID: []byte(stream), Group: []byte(group)})
+}
+
+// SubscribeEphemeral joins a group that goes with its last consumer: the broker
+// saves nothing about it, so it is right for a consumer that makes a new group
+// each time it starts. It begins with the first message that the stream still
+// has. The empty stream name is the default stream.
+//
+// The group needs a name. Consumers that join with the same one share the
+// messages. The broker refuses the name of a group that is there to stay, with
+// ErrCodeEphemeralGroupConflict.
+func (c *Client) SubscribeEphemeral(ctx context.Context, stream, group string) error {
+	// A broker that does not know ephemeral groups would keep this one.
+	if !c.info.EphemeralGroups {
+		return ErrNoEphemeralGroups
+	}
+	return c.subscribeTo(ctx, &wire.SubToBody{
+		StreamID:  []byte(stream),
+		Group:     []byte(group),
+		Ephemeral: true,
+	})
 }
 
 // SubscribeToPartition reads one partition of a stream from now on, as a member
@@ -152,26 +171,22 @@ func (c *Client) SubscribeTo(ctx context.Context, stream, group string) error {
 // does not share them out: the consumers have to agree on who reads which. If
 // two of a group read the same one, each message goes to one of the two.
 func (c *Client) SubscribeToPartition(ctx context.Context, stream string, partition uint32, group string) error {
-	return c.subscribeTo(ctx, stream, group, &partition)
-}
-
-func (c *Client) subscribeTo(ctx context.Context, stream, group string, partition *uint32) error {
-	body, err := wire.AppendSubTo(nil, &wire.SubToBody{
+	return c.subscribeTo(ctx, &wire.SubToBody{
 		StreamID:  []byte(stream),
 		Group:     []byte(group),
-		Partition: partition,
+		Partition: &partition,
 	})
+}
+
+func (c *Client) subscribeTo(ctx context.Context, to *wire.SubToBody) error {
+	body, err := wire.AppendSubTo(nil, to)
 	if err != nil {
 		return err
 	}
 	if err := c.send(ctx, wire.TagSubTo, body); err != nil {
 		return err
 	}
-	if err := c.expectTag(ctx, wire.TagOk); err != nil {
-		return err
-	}
-	c.namedBinding = stream != ""
-	return nil
+	return c.expectTag(ctx, wire.TagOk)
 }
 
 // streamPrefix encodes the version + field_len + stream-id prefix a PubTo body
