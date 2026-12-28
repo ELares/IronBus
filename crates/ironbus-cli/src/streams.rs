@@ -299,10 +299,13 @@ fn bind(flags: &Flags, subject: &str, stream: &str, out: &mut impl Write) -> Res
     let _lock = lock_stopped_broker(data_dir, "bind a subject in")?;
     let data = open_data_dir(data_dir)?;
     let (mut bindings, are_lost) = open_bindings(&data, data_dir)?;
+    let id = id_of(stream)?;
+    let refused = |error| map_bind_err(data_dir, &error);
+    // Nobody should get a new stream for a binding that is refused.
+    bindings.check(subject, &id).map_err(refused)?;
     // The default stream always exists.
     let created = !stream.is_empty() && create_if_absent(&data, data_dir, stream)?;
-    let bound = bindings.bind(&data, subject, id_of(stream)?);
-    let is_new = bound.map_err(|error| map_bind_err(data_dir, &error))?;
+    let is_new = bindings.bind(&data, subject, id).map_err(refused)?;
     // It can be read by now, so nobody else would say it.
     let result = if are_lost {
         Err(lost_bindings())

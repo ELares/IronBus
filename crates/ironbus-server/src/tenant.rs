@@ -208,6 +208,10 @@ pub struct TenantQuotas {
     /// deleted, with its header of 44 bytes. Dead letters and the messages of transactions count, too, from
     /// the start of the broker on.
     pub max_storage_bytes: Option<u64>,
+    /// How many subjects can be bound to the tenant's streams.
+    pub max_bindings: Option<u64>,
+    /// How many transactions the tenant can have open at the same time.
+    pub max_transactions: Option<u64>,
     /// The maximum number of concurrent connections the tenant may hold across the whole fleet. If another one is
     /// refused, a client of the tenant makes room that does nothing ([`ConnGuard::is_needed`]).
     pub max_connections: Option<u64>,

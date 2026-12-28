@@ -184,6 +184,8 @@ pub(crate) fn parse(text: &str, path: &str) -> Result<AuthFile, String> {
             "name",
             "max_streams",
             "max_storage_bytes",
+            "max_bindings",
+            "max_transactions",
             "max_connections",
             "export",
             "import",
@@ -192,6 +194,8 @@ pub(crate) fn parse(text: &str, path: &str) -> Result<AuthFile, String> {
         let limits = TenantQuotas {
             max_streams: table.number("max_streams")?,
             max_storage_bytes: table.number("max_storage_bytes")?,
+            max_bindings: table.number("max_bindings")?,
+            max_transactions: table.number("max_transactions")?,
             max_connections: table.number("max_connections")?,
         };
         if quotas.insert(id.clone(), limits).is_some() {
@@ -862,6 +866,8 @@ mod tests {
             name = "acme"
             max_streams = 2
             max_storage_bytes = 1000
+            max_bindings = 3
+            max_transactions = 4
             max_connections = 1
             [[tenant.export]]
             stream = "orders"
@@ -927,6 +933,8 @@ mod tests {
         let expected = TenantQuotas {
             max_streams: Some(2),
             max_storage_bytes: Some(1000),
+            max_bindings: Some(3),
+            max_transactions: Some(4),
             max_connections: Some(1),
         };
         assert_eq!(limits.quotas().get(&acme), Some(&expected));

@@ -417,6 +417,8 @@ mtls_san = ["spiffe://example.com/ops"]
 name = "acme"
 max_streams = 20
 max_storage_bytes = 1_000_000_000
+max_bindings = 100
+max_transactions = 1000
 max_connections = 50
 
 # `acme` lets `globex` read its stream `orders` ...
@@ -452,6 +454,8 @@ have the same token, username or certificate name.
 | `name` | Required. Letters, digits, `_` and `-`, at most 64. |
 | `max_streams` | How many streams it can have. Its default stream is one of them, and each partition or priority level of a stream counts as one. |
 | `max_storage_bytes` | How many bytes the messages in its streams can take up. See [Limits](#limits). |
+| `max_bindings` | How many subject patterns can be bound to its streams. See [Limits](#limits). |
+| `max_transactions` | How many transactions it can have open at the same time. |
 | `max_connections` | How many connections it can have at the same time. If another one was refused, a client makes room that does nothing ([CONTRACTS.md](CONTRACTS.md#how-long-a-client-can-be-silent)). |
 | `[[tenant.export]]` | What others can use: a `stream`, or a `subject` that can have the wildcards `*` and `>`. `to` is a list of tenants, or `"public"` for all of them. `access` is a list with `subscribe`, `publish` or both. |
 | `[[tenant.import]]` | What it uses of another tenant: `from` is that tenant, `stream` or `subject` the name there, and `as` the name here. Without a matching export, a request with this name is refused. |
@@ -505,8 +509,8 @@ belongs to no tenant.
 
 ### Limits
 
-`max_streams` and `max_storage_bytes` count what there is in the streams of the tenant, no
-matter who has created or published it, and also after a restart.
+`max_streams`, `max_storage_bytes` and `max_bindings` count what there is in the streams of the
+tenant, no matter who has created, published or bound it, and also after a restart.
 
 - **A message counts until it is deleted**, and that needs one of the
   [retention options](CONFIG.md#retention-retention). Without any, nothing is ever deleted, and
@@ -534,6 +538,14 @@ matter who has created or published it, and also after a restart.
   consumers of others.
 - A tenant that cannot have its default stream cannot connect. If an operator creates streams for
   it before that, `max_streams` needs to leave room for one more.
+- The bindings of all tenants are in one file with space for 60 KiB of patterns and names of
+  streams. So with `max_bindings` for each of them, none can take the space of the others.
+- `max_transactions` counts the transactions that the tenant has prepared and that have not ended,
+  also those with a message for the stream of another tenant. All tenants together can have as many
+  as `--max-prepared` says. The broker also remembers what became of the last transactions, by
+  default 65,536 for all tenants together.
+- Tenants that read the stream of another one can together have at most half of the groups that
+  `--max-groups` allows there. The other half is for the tenant whose stream it is.
 
 ---
 

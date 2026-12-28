@@ -18953,6 +18953,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_tenant_hears_which_limit_it_has_reached() {
+        const TOKEN: &[u8] = b"tok-s-666666666666666666666666666";
+        let quotas = crate::tenant::TenantQuotas {
+            max_bindings: Some(1),
+            max_transactions: Some(1),
+            ..Default::default()
+        };
+        let scopes = &[Scope::Admin, Scope::Publish];
+        let auth = mt_auth(&[(TOKEN, scopes, "acme")], &[("acme", quotas)]);
+        let e = mt_engine(&auth);
+        let mut session = mt_session(&e, &auth, 1, TOKEN, true);
+        let mut ask = |request: &[u8]| {
+            let mut out = Vec::new();
+            session.process(&e, request, &mut out).unwrap();
+            let (reply, body) = one_response(&out);
+            let error =
+                (reply == FrameType::Err).then(|| ironbus_proto::err::decode_err_body(&body));
+            error.and_then(|error| error.code)
+        };
+        let rollback = |id| txn_resolve_frame(FrameType::TxnRollback, id);
+        for (first, second, undo, code) in [
+            (
+                bind_frame(b"orders", b"a"),
+                bind_frame(b"bills", b"b"),
+                unbind_frame(b"orders", b"a"),
+                ironbus_proto::err::ServerErrorCode::TenantMaxBindings,
+            ),
+            (
+                txn_prepare_frame(b"1", b"x"),
+                txn_prepare_frame(b"2", b"x"),
+                rollback(b"1"),
+                ironbus_proto::err::ServerErrorCode::TenantMaxTransactions,
+            ),
+        ] {
+            assert_eq!(ask(&first), None);
+            assert_eq!(ask(&second), Some(code));
+            assert_eq!(ask(&first), None);
+            assert_eq!(ask(&undo), None);
+            assert_eq!(ask(&second), None);
+        }
+    }
+
+    #[test]
     fn a_tenant_cannot_commit_or_rollback_another_tenants_txn() {
         // The transaction keyspace is scoped per tenant (review upgrade of non-blocking #1): tenant b
         // cannot commit/rollback tenant a's prepared txn even with the identical opaque txn_id.

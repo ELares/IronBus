@@ -1666,7 +1666,7 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_CUMULATIVE_ACK_OUT_OF_RANGE` | a broadcast cumulative ack whose `up_to` is past the durable head or below earliest-retained | `EngineError::CumulativeAckOutOfRange` |
 | `ERR_BROADCAST_GROUP_BUSY`        | a second subscriber, or an unsafe flip to broadcast on a group with competing in-flight state | `EngineError::BroadcastGroupBusy` |
 | `ERR_BROADCAST_GROUP_NOT_NAMED`   | a flip to broadcast named the default/empty group, which can never be broadcast | `EngineError::BroadcastGroupNotNamed` |
-| `ERR_TOO_MANY_GROUPS`             | a new named group exceeded the per-engine group cap | `EngineError::TooManyGroups` |
+| `ERR_TOO_MANY_GROUPS`             | the stream has as many groups as it may have (`--max-groups`), or the group is for a tenant that reads the stream of another one, and such tenants have half of them (#1163) | `EngineError::TooManyGroups`, `EngineError::TooManyGuestGroups` |
 | `ERR_EPHEMERAL_GROUP_CONFLICT`    | an ephemeral/durable mode conflict on a work-group name (#771): an ephemeral subscribe named a group that is live as durable or carries durable state (a checkpoint on disk, or a ghost retention-floor entry), or a durable subscribe named a group that is live as ephemeral | `EngineError::EphemeralGroupConflict` |
 | `ERR_INVALID_GROUP_NAME`          | a group name was empty, too long, or non-graphic ASCII | `EngineError::InvalidGroupName` |
 | `ERR_TOO_MANY_STREAMS`            | a request needs a new stream, but the broker has as many as it may have (`max_streams`), or a new stream has more partitions than there is room for. Each partition or priority level counts as one | `EngineError::TooManyStreams` and `EngineError::TooManyPartitions` |
@@ -1695,6 +1695,8 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_TENANT_MAX_CONNECTIONS`      | the tenant of the user has as many connections as it may have (#765); the broker closes this one | the login of the session |
 | `ERR_TENANT_MAX_STREAMS`          | a request needs a new stream, but the tenant has as many as it may have (#765). At the login this is the default stream of the tenant, and the broker closes the connection | `EngineError::TooManyTenantStreams` |
 | `ERR_TENANT_MAX_STORAGE_BYTES`    | the tenant may not store more bytes (#765); nothing was stored | `EngineError::TenantStorageFull` |
+| `ERR_TENANT_MAX_BINDINGS`         | no more subjects may be bound to the streams of the tenant (#765); the bindings stay as they are | `EngineError::TooManyTenantBindings` |
+| `ERR_TENANT_MAX_TRANSACTIONS`     | the tenant has as many open transactions as it may have (#765); it can prepare another one as soon as one of them has ended | `EngineError::TooManyTenantTransactions` |
 | `ERR_IMPORT_NOT_GRANTED`          | the tenant imports a stream or subject that the other tenant does not export to it, or not for this use (#1163) | the session |
 
 ## Semantics conformance vectors (the executable spec)

@@ -2,6 +2,7 @@
 //! How a consumer gets its next message. This is the same for every kind of stream.
 
 use super::logs::{LogId, Source};
+use super::tenant_limits::GroupLimit;
 use super::{
     compose_priority_offset, Backpressure, Counters, DamageGap, Delivery, Engine, EngineError,
     NamedStream, Poll, WorkGroup,
@@ -635,12 +636,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 name: stream.name().to_string(),
             });
         }
+        let limit = GroupLimit {
+            max: self.max_groups,
+            shared: self.cross_tenant_sharing_active.then_some(stream.name()),
+        };
         let (stream, part) = (stream.clone(), Some(part));
         let consumers = self
             .partition_consumers
             .entry(LogId { stream, part })
             .or_insert_with(NamedStream::new);
-        consumers.group(name, self.max_groups, self.lease_config, now)
+        consumers.group(name, limit, self.lease_config, now)
     }
 }
 

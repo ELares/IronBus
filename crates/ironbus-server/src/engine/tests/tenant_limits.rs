@@ -654,6 +654,159 @@ fn an_importer_does_not_hold_the_messages_of_the_exporter() {
     }
 }
 
+/// Whoever reads the stream of another tenant leaves at least half of the groups to that one.
+#[test]
+fn guests_have_at_most_half_of_the_groups() {
+    for kind in tenant_kinds() {
+        let start = |max_groups, sharing| {
+            let config = EngineConfig {
+                max_groups,
+                ..config_of(&kind)
+            };
+            let (mut e, _) = start(&Fs::new(), &config, TenantQuotas::default());
+            e.set_cross_tenant_sharing_active(sharing);
+            (kind.declare)(&mut e).unwrap();
+            e
+        };
+        let mut e = start(5, true);
+        let mut read = |group: &str| (kind.poll)(&mut e, group, 0).map(drop);
+        for guest in ["t/a", "u/a"] {
+            read(guest).unwrap();
+        }
+        for guest in ["t/b", "u/b", "v/"] {
+            let refused = read(guest);
+            assert!(
+                matches!(refused, Err(EngineError::TooManyGuestGroups { max: 2 })),
+                "{} {guest}: {refused:?}",
+                kind.name
+            );
+        }
+        for group in ["s/", "a", "b", "t/a", "u/a"] {
+            read(group).unwrap();
+        }
+        for group in ["c", "t/b"] {
+            let refused = read(group);
+            assert!(matches!(
+                refused,
+                Err(EngineError::TooManyGroups { max: 5 })
+            ));
+        }
+
+        // The guests can have as many if they come last.
+        let mut e = start(5, true);
+        for group in ["s/", "a", "b", "t/a", "u/a"] {
+            (kind.poll)(&mut e, group, 0).unwrap();
+        }
+
+        // Without tenants that share something, these are names like any others. The same goes for a broker without a limit.
+        for (max, sharing) in [(3, false), (0, true)] {
+            let mut e = start(max, sharing);
+            for group in ["t/a", "t/b", "t/c"] {
+                (kind.poll)(&mut e, group, 0).unwrap();
+            }
+        }
+        // A guest can have the only one, if nobody else has it.
+        let mut e = start(1, true);
+        (kind.poll)(&mut e, "t/a", 0).unwrap();
+    }
+}
+
+fn max_bindings(max: u64) -> TenantQuotas {
+    TenantQuotas {
+        max_bindings: Some(max),
+        ..TenantQuotas::default()
+    }
+}
+
+#[test]
+fn a_tenant_has_as_many_bindings_as_it_may() {
+    let fs = Fs::new();
+    let (mut e, _) = start(&fs, &config(100, 5), max_bindings(3));
+    // What others have does not count.
+    for (stream, pattern) in [("", "x"), ("t", "t.a"), ("st/a", "st.a"), ("t/s", "t.s")] {
+        e.bind_subject(stream, pattern).unwrap();
+    }
+    let own = [("s", "s.a"), ("s/b", "s.b"), ("s", "s.b")];
+    for (stream, pattern) in own {
+        e.bind_subject(stream, pattern).unwrap();
+    }
+    for _ in 0..2 {
+        for (stream, pattern) in [("s/new", "s.c"), ("s", "s.c"), ("s/b", "s.a")] {
+            let refused = e.bind_subject(stream, pattern);
+            assert!(matches!(refused, Err(EngineError::TooManyTenantBindings)));
+        }
+        assert!(!e.stream_exists("s/new"));
+        assert_eq!(e.binding_count(), 7);
+        // These are there already.
+        for (stream, pattern) in own {
+            e.bind_subject(stream, pattern).unwrap();
+        }
+        drop(e);
+        e = start(&fs, &config(100, 5), max_bindings(3)).0;
+    }
+    e.bind_subject("t/new", "t.new").unwrap();
+    e.unbind_subject("s", "s.a").unwrap();
+    e.bind_subject("s/new", "s.c").unwrap();
+    assert!(e.stream_exists("s/new"));
+    assert!(e.bind_subject("s", "s.a").is_err());
+}
+
+/// A transaction counts for the tenant that has prepared it, wherever its message goes, until it has ended.
+#[test]
+fn a_tenant_has_as_many_open_transactions_as_it_may() {
+    let quotas = TenantQuotas {
+        max_transactions: Some(3),
+        ..TenantQuotas::default()
+    };
+    let half = txn_half(b"x");
+    let fs = Fs::new();
+    let (mut e, _) = start(&fs, &config(100, 5), quotas);
+    let others = ["1", "s", "t/1", "t/s/2", "st/1"];
+    for id in others {
+        e.txn_prepare(id.as_bytes(), "s", &half, b"g").unwrap();
+    }
+    // Prepares as many as it can, and returns their ids. What the client has chosen can contain a `/`, too.
+    let mut last = 0;
+    let mut fill = |e: &mut TestEngine<Fs>| -> Vec<String> {
+        let ids = (last..last + 5).map(|number| format!("s/{number}/t"));
+        last += 5;
+        let prepared = ids.filter(
+            |id| match e.txn_prepare(id.as_bytes(), "t/x", &half, b"g") {
+                Ok(()) => true,
+                Err(EngineError::TooManyTenantTransactions) => false,
+                Err(error) => panic!("{id}: {error}"),
+            },
+        );
+        prepared.collect()
+    };
+    let mut open = fill(&mut e);
+    assert_eq!(open.len(), 3);
+    // A producer that has got no answer can do the same again.
+    e.txn_prepare(open[0].as_bytes(), "t/x", &half, b"g")
+        .unwrap();
+    assert!(fill(&mut e).is_empty());
+
+    e.txn_commit(open[0].as_bytes()).unwrap();
+    e.txn_commit(open[0].as_bytes()).unwrap();
+    open.extend(fill(&mut e));
+    assert_eq!(open.len(), 4);
+    for id in &open[1..3] {
+        e.txn_rollback(id.as_bytes()).unwrap();
+        e.txn_rollback(id.as_bytes()).unwrap();
+    }
+    // Those of others change nothing.
+    e.txn_commit(b"t/1").unwrap();
+    open.extend(fill(&mut e));
+    assert_eq!(open.len(), 6);
+
+    drop(e);
+    let (mut e, clock) = start(&fs, &config(100, 5), quotas);
+    assert!(fill(&mut e).is_empty());
+    clock.advance_millis(e.txn_config.timeout_ms);
+    assert_eq!(fill(&mut e).len(), 3);
+    assert_eq!(e.open_transactions(), 3);
+}
+
 #[test]
 fn a_tenant_at_its_limit_is_in_the_log() {
     let events = logged(|| {

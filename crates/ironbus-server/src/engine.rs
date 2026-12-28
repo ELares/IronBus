@@ -97,6 +97,7 @@ pub(crate) use numbered::{
     is_reserved_producer, producer_of_importer, ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN,
 };
 use recent::RecentMessages;
+use tenant_limits::GroupLimit;
 pub(crate) use waiting::Waiter;
 use waiting::Waiting;
 
@@ -841,6 +842,17 @@ pub enum EngineError {
     /// The messages of the tenant that a stream belongs to take up as much as they may
     /// ([`TenantQuotas::max_storage_bytes`]). There is room again when some of them are deleted.
     TenantStorageFull,
+    /// As many subjects are bound to the streams of a tenant as it may have ([`TenantQuotas::max_bindings`]).
+    TooManyTenantBindings,
+    /// A tenant has as many open transactions as it may ([`TenantQuotas::max_transactions`]). It can prepare another one when
+    /// one of them has ended.
+    TooManyTenantTransactions,
+    /// The tenants that read the stream of another one already have as many groups there as they may together. The others are
+    /// for the tenant whose stream it is.
+    TooManyGuestGroups {
+        /// How many they may have.
+        max: usize,
+    },
     /// A work-group name was empty, too long, or held a non-graphic-ASCII byte (#240).
     InvalidGroupName,
     /// A cumulative ack (ack-all-up-to-offset) was requested on a competing work-group (#63).
@@ -1110,6 +1122,25 @@ impl core::fmt::Display for EngineError {
                 write!(
                     f,
                     "the messages of the tenant may not take up more space (max_storage_bytes)"
+                )
+            }
+            EngineError::TooManyTenantBindings => {
+                write!(
+                    f,
+                    "no more subjects may be bound to the streams of the tenant (max_bindings)"
+                )
+            }
+            EngineError::TooManyTenantTransactions => {
+                write!(
+                    f,
+                    "the tenant may not have more open transactions (max_transactions)"
+                )
+            }
+            EngineError::TooManyGuestGroups { max } => {
+                write!(
+                    f,
+                    "the tenants that import this stream have {max} consumer groups in it, and may not have more (half of \
+                     --max-groups)"
                 )
             }
             EngineError::InvalidGroupName => {
@@ -3904,22 +3935,20 @@ impl NamedStream {
         }
     }
 
-    /// The group `name`. It is created if there is none, but there can be only `max` of them, unless that is 0.
+    /// The group `name`. It is created if there is none, unless there are too many already.
     ///
     /// # Errors
-    /// [`EngineError::InvalidGroupName`] or [`EngineError::TooManyGroups`].
+    /// [`EngineError::InvalidGroupName`], [`EngineError::TooManyGroups`] or [`EngineError::TooManyGuestGroups`].
     fn group(
         &mut self,
         name: &str,
-        max: usize,
+        limit: GroupLimit<'_>,
         config: LeaseConfig,
         now: u64,
     ) -> Result<&mut WorkGroup, EngineError> {
         validate_group_name(name)?;
         if !self.groups.contains_key(name) {
-            if max != 0 && self.groups.len() >= max {
-                return Err(EngineError::TooManyGroups { max });
-            }
+            limit.check(&self.groups, name)?;
             let new = WorkGroup::new(config, now);
             self.groups.insert(name.to_string(), new);
         }
@@ -6923,8 +6952,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// # Errors
     /// [`EngineError::UnknownStream`] if there is no such stream, [`EngineError::InvalidGroupName`],
-    /// [`EngineError::TooManyGroups`] if the stream already has as many groups as it may have, or a storage error from
-    /// opening the stream.
+    /// [`EngineError::TooManyGroups`] or [`EngineError::TooManyGuestGroups`] if the stream already has as many groups as it
+    /// may have, or a storage error from opening the stream.
     fn named_group(
         &mut self,
         id: &StreamId,
@@ -6936,11 +6965,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 name: id.name().to_string(),
             });
         }
+        let limit = GroupLimit {
+            max: self.max_groups,
+            shared: self.cross_tenant_sharing_active.then_some(id.name()),
+        };
         let stream = self
             .named_streams
             .entry(id.clone())
             .or_insert_with(NamedStream::new);
-        stream.group(group, self.max_groups, self.lease_config, now)
+        stream.group(group, limit, self.lease_config, now)
     }
 
     /// Acks `token` in work-group `group` of the stream named `stream` (#676): the default stream
@@ -7388,8 +7421,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// # Errors
     /// [`EngineError::InvalidSubject`] or [`EngineError::InvalidStreamName`], [`EngineError::BindRejected`] if there would be
-    /// too many wildcards in all patterns together, [`EngineError::BindingTableFull`] if there are too many bindings, or
-    /// what [`Engine::declare_stream`] and writing the file return. The bindings have not changed then.
+    /// too many wildcards in all patterns together, [`EngineError::BindingTableFull`] or
+    /// [`EngineError::TooManyTenantBindings`] if there are too many bindings, or what [`Engine::declare_stream`] and writing
+    /// the file return. The bindings have not changed then.
     pub fn bind_subject(&mut self, stream: &str, pattern: &str) -> Result<u64, EngineError>
     where
         F: Clone,
@@ -7400,6 +7434,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             StreamId::default_stream()
         } else {
             let id = StreamId::named(stream)?;
+            self.check_tenant_bindings(&id, pattern)?;
+            if !self.stream_exists(stream) {
+                self.bindings.check(pattern, &id)?;
+            }
             self.declare_stream(stream)?;
             id
         };
@@ -26701,6 +26739,7 @@ mod tests {
                 "over-cap bind is the typed fail-closed reject, got: {rejected:?}"
             );
             assert_eq!(e.binding_count(), 1, "the staged entry was rolled back");
+            assert!(!e.stream_exists("audit"), "there is a stream for nothing");
             assert_eq!(
                 e.binding_generation(),
                 g,
