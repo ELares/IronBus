@@ -102,7 +102,7 @@ pub(crate) use numbered::{
     is_reserved_producer, producer_of_importer, ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN,
 };
 use recent::RecentMessages;
-pub(crate) use steps::{Abilities, Step, StepEnd};
+pub(crate) use steps::{Abilities, Step, StepEnd, STEP_MESSAGES};
 use tenant_limits::GroupLimit;
 pub(crate) use waiting::Waiter;
 use waiting::Waiting;

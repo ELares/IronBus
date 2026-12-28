@@ -25,7 +25,7 @@ use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
     is_reserved_producer, producer_of_importer, Abilities, AppendOutcome, DamageGap, Delivery,
     Destination, Engine, EngineError, GroupRef, Poll, Settled, Size, Step, StepEnd, StreamBatch,
-    StreamGap, StreamPart, StreamRawBatch, Streaming, Subscription, Waiter, Window,
+    StreamGap, StreamPart, StreamRawBatch, Streaming, Subscription, Waiter, Window, STEP_MESSAGES,
 };
 // The Linux `sendfile(2)` zero-copy Tier-S types (#1034 / #658). Gated on `target_os = "linux"` — the
 // only target the splice path compiles on; every other target takes the userspace copy path and never
@@ -43,7 +43,6 @@ use ironbus_core::compress::{
 use ironbus_core::confirm::{ConfirmStatus, ReadyConfirm};
 use ironbus_core::dedup::{MAX_MSG_ID_LEN, MAX_PRODUCER_ID_LEN};
 use ironbus_core::keyshared::MemberId;
-use ironbus_core::lease::LeaseToken;
 use ironbus_core::producer_mark;
 use ironbus_core::request_reply;
 use ironbus_core::resolve_cache::ResolveCache;
@@ -60,10 +59,10 @@ use ironbus_proto::message::{
     decode_txn_resolve, encode_dead_letter, encode_deliver_batch_frame_with, encode_deliver_frame,
     encode_flow_end, encode_gap_marker, encode_info, encode_not_leader, encode_produce_confirm,
     encode_pub_ack, encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
-    parse_connect_auth, produce_confirm_status, pub_ack_level, AckLevel, AckOp, ConsumeTier,
-    CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, FlowEndBody, GapMarkerBody,
-    InfoBody, NotLeaderBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup, TruncatedBody,
-    TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
+    parse_connect_auth, produce_confirm_status, pub_ack_level, AckBody, AckLevel, AckOp,
+    ConsumeTier, CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, FlowEndBody,
+    GapMarkerBody, InfoBody, NotLeaderBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup,
+    TruncatedBody, TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
 };
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
@@ -483,6 +482,24 @@ impl StreamAnswer {
             }
         }
     }
+}
+
+/// Takes the next frame from `input` if it is an ack that can be read.
+fn next_ack(input: &mut &[u8]) -> Option<AckBody> {
+    let FrameDecode::Frame {
+        type_tag,
+        body,
+        consumed,
+    } = decode_frame(input).ok()?
+    else {
+        return None;
+    };
+    if FrameType::from_u8(type_tag) != Some(FrameType::Ack) {
+        return None;
+    }
+    let ack = decode_ack(body).ok()?;
+    *input = &input[consumed..];
+    Some(ack)
 }
 
 /// A stored message for a client that can read it as it is.
@@ -1463,10 +1480,13 @@ impl Session {
                         if let Err(e) = drain_parked(engine, member_id, &mut parked, out) {
                             break Err(e);
                         }
-                        match self.dispatch(engine, type_tag, body, out) {
+                        let mut rest = &input[consumed + n..];
+                        match self.dispatch(engine, type_tag, body, &mut rest, out) {
                             Ok(c) => committed_progress |= c,
                             Err(e) => break Err(e),
                         }
+                        consumed = input.len() - rest.len();
+                        continue;
                     }
                     consumed += n;
                 }
@@ -1663,6 +1683,8 @@ impl Session {
     /// stalled produce fsync cannot block it, #177); a produce advances the durable head but not a
     /// COMMITTED cursor. An `Ack`/`Flow`/`Unsub` returns `true` (an ack commits, a flow can commit
     /// past a dead-letter, an unsub may evict a caught-up group).
+    ///
+    /// `rest` is what comes after the frame. The frames that are done together with it are taken from there.
     #[allow(clippy::too_many_lines)] // one match arm per wire verb; splitting it would obscure the dispatch
     fn dispatch<
         F: Filesystem + Clone + 'static,
@@ -1673,6 +1695,7 @@ impl Session {
         engine: &E,
         type_tag: u8,
         body: &[u8],
+        rest: &mut &[u8],
         out: &mut Vec<u8>,
     ) -> Result<bool, SessionError> {
         match FrameType::from_u8(type_tag) {
@@ -1710,7 +1733,7 @@ impl Session {
             // runs, with no implication from any other scope it might hold (admin does NOT grant it).
             Some(FrameType::Ack) => {
                 self.require_scope(crate::auth::Scope::Subscribe, "Ack", out)?;
-                self.handle_ack(engine, body, out).map(|()| true)
+                self.handle_acks(engine, body, rest, out).map(|()| true)
             }
             // A cumulative ack commits the broadcast cursor (when accepted), so it returns `true` to
             // run the interval checkpoint, exactly like a per-message Ack (#288).
@@ -2450,11 +2473,15 @@ impl Session {
     /// Handles what a consumer does with a message that it got: an ack, a nack, a term, or progress. It
     /// works in the same way for every kind of stream.
     ///
+    /// Consumers often send many of these at once, for all messages of an answer. So this also takes those that come next in
+    /// `rest`, up to [`STEP_MESSAGES`] with the first one. They go to the engine together, because the trip there takes
+    /// longer than what it has to do. But it does them one after the other, and each one gets its own answer.
+    ///
     /// Acks are connection-scoped (#175): the engine knows which connection got which message, and an
     /// op whose `(offset, generation)` was not delivered to THIS session is fenced (status 0), so a
     /// second connection cannot commit or requeue a message destined for another consumer. The
     /// generation token still fences a stale op on an own-but-already-redelivered lease.
-    fn handle_ack<
+    fn handle_acks<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
         E: EngineAccess<F, C>,
@@ -2462,24 +2489,43 @@ impl Session {
         &mut self,
         engine: &E,
         body: &[u8],
+        rest: &mut &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
         if !self.connected {
             reply_err(out, "not connected");
             return Ok(());
         }
-        let Ok(ack) = decode_ack(body) else {
+        let Ok(first) = decode_ack(body) else {
             reply_err(out, "malformed ack body");
             return Ok(());
         };
-        let token = LeaseToken {
-            offset: Offset::new(ack.offset),
-            generation: ack.generation,
-        };
+        let next = std::iter::from_fn(|| next_ack(rest));
+        let mut acks: Vec<AckBody> = std::iter::once(first)
+            .chain(next)
+            .take(STEP_MESSAGES)
+            .collect();
         let member = self.member_id.0;
-        let settled = self.with_group(engine, move |e, group| {
-            e.settle(group, member, &token, ack.op, ack.delay_ms)
-        })?;
+        while !acks.is_empty() {
+            let (settled, all) = self.with_group(engine, move |e, group| {
+                (e.settle_step(group, member, &acks), acks)
+            })?;
+            acks = all;
+            let done = acks.drain(..settled.len());
+            for (ack, settled) in done.zip(settled) {
+                self.answer_ack(&ack, settled, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells a consumer what became of its `ack`.
+    fn answer_ack(
+        &mut self,
+        ack: &AckBody,
+        settled: Result<Settled, EngineError>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SessionError> {
         let settled = match settled {
             Ok(settled) => settled,
             // Generation exhaustion is fatal: it wedges every future claim and nack, so
@@ -6090,11 +6136,11 @@ pub(crate) mod tests {
     use ironbus_core::clock::ManualClock;
     use ironbus_core::delivery::DeliveryConfig;
     use ironbus_core::keyshared::KeyOrdering;
-    use ironbus_core::lease::{Held, LeaseConfig};
+    use ironbus_core::lease::{Held, LeaseConfig, LeaseToken};
     use ironbus_core::types::RecordFlags;
     use ironbus_proto::message::{
         decode_deliver, decode_pub_ack, encode_ack, encode_pub, encode_txn_prepare,
-        encode_txn_resolve, AckBody, PubBody, PubDedup, TxnPrepareBody, TxnResolveBody,
+        encode_txn_resolve, PubBody, PubDedup, TxnPrepareBody, TxnResolveBody,
         PUB_FLAG_ACK_LEVEL_SHIFT, PUB_FLAG_FIRE_AND_FORGET,
     };
     use ironbus_storage::fs::InMemoryFs;
@@ -6135,6 +6181,7 @@ pub(crate) mod tests {
         "patience_with",
         "poll_group",
         "poll_step",
+        "settle_step",
         "poll_in_stream",
         "poll_in_stream_member",
         "committed_offset_in_stream",
@@ -15739,7 +15786,7 @@ pub(crate) mod tests {
         produce(&e, b"x");
         e.engine_mut().ack_in(
             "",
-            &ironbus_core::lease::LeaseToken {
+            &LeaseToken {
                 offset: Offset::new(offset),
                 generation: 0,
             },

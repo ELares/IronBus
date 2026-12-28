@@ -597,6 +597,44 @@ fn a_consumer_gets_many_messages_with_few_trips_to_the_engine() {
     }
 }
 
+/// The same goes for what a consumer does with its messages. It does not matter whether it sends that one by one or at once,
+/// with or without other requests in between.
+#[test]
+fn a_consumer_settles_many_messages_with_few_trips_to_the_engine() {
+    for kind in KINDS {
+        let [one_by_one, at_once] = [false, true].map(|is_at_once| {
+            let config = EngineConfig {
+                consumer_credit: 60,
+                max_in_flight: 60,
+                ..test_config()
+            };
+            let broker = Broker::open(kind, InMemoryFs::new(), config, 50);
+            let mut consumer = broker.consumer();
+            let tokens = consumer.get(60);
+            assert_eq!(tokens.len(), 50, "{kind}");
+            let ops = OPS.into_iter().cycle();
+            let acks = ops.zip(&tokens).map(|(op, token)| ack_frame(op, *token));
+            let mut requests: Vec<Vec<u8>> = acks.collect();
+            requests.push(ack_frame(AckOp::Ack, tokens[0]));
+            requests.insert(40, ack_frame(AckOp::Ack, (999, 1)));
+            requests.insert(30, frame(FrameType::Ping, b""));
+            requests.insert(20, frame(FrameType::Ack, b"no ack"));
+            if is_at_once {
+                requests = vec![requests.concat()];
+            }
+            let before = broker.e.trips();
+            let sent = requests.iter().map(|request| consumer.send(request));
+            let answers = sent.collect::<Vec<_>>().concat();
+            let trips = broker.e.trips() - before;
+            assert_eq!(trips, if is_at_once { 3 } else { 52 }, "{kind}");
+            broker.wait(test_config().lease.visibility_nanos);
+            (answers, consumer.window(), consumer.get(60))
+        });
+        assert_eq!(one_by_one, at_once, "{kind}");
+        assert_eq!(decode_all(&at_once.0).len(), 54, "{kind}");
+    }
+}
+
 /// A consumer gets a message with its first request, although there are many before it that nobody gets any more. An
 /// empty answer would mean that there is none.
 #[test]
