@@ -75,6 +75,7 @@ use std::sync::Arc;
 
 mod consumer;
 mod dead_letters;
+mod expiry;
 mod idle;
 mod logs;
 mod members;
@@ -1066,7 +1067,11 @@ impl core::fmt::Display for EngineError {
                 write!(f, "no record at deliverable offset {offset}")
             }
             EngineError::TooManyGroups { max } => {
-                write!(f, "work-group limit {max} reached")
+                write!(
+                    f,
+                    "there are {max} consumer groups, and --max-groups allows no more; with --group-expiry-ms, the \
+                     broker removes those that nobody uses any more"
+                )
             }
             EngineError::TooManyStreams { max } => {
                 write!(f, "named-stream limit {max} reached")
@@ -1945,7 +1950,8 @@ pub struct HousekeepingFailures {
     pub retention: u64,
     /// Compacting segments.
     pub compaction: u64,
-    /// Removing idle consumer groups from memory, for which their positions have to be written.
+    /// Removing idle consumer groups from memory, for which their positions have to be written, or removing expired ones from
+    /// the disk.
     pub idle_groups: u64,
     /// Saving the position of a consumer group. If the broker crashes, the group gets some messages again.
     pub positions: u64,
@@ -2335,6 +2341,8 @@ pub struct EngineConfigSnapshot {
     pub max_open_streams: usize,
     /// The idle-eviction window for a named group in NANOSECONDS (`0` = disabled).
     pub group_idle_evict_nanos: u64,
+    /// How long a group stays that nobody uses, in nanoseconds (`0` = for good).
+    pub group_expiry_nanos: u64,
     /// The lease visibility timeout in nanoseconds.
     pub visibility_nanos: u64,
     /// The lease hard cap (the longest a single attempt's lease may be extended) in nanoseconds.
@@ -3592,7 +3600,8 @@ struct WorkGroup {
     subscribers: std::collections::BTreeSet<MemberId>,
     /// The engine-clock-seam (monotonic, nanoseconds) timestamp of this group's LAST ACTIVITY
     /// (#277): updated whenever a poll, ack, nack, progress, or term touches the group. The idle
-    /// eviction sweep ([`Engine::sweep_idle_groups`]) measures the idle window against it. Seeded
+    /// eviction sweep ([`Engine::sweep_idle_groups`]) measures the idle window against it, and so does
+    /// [`Engine::expire_a_group`]. Seeded
     /// at the group's creation time so a freshly-created group is not instantly evictable. A
     /// purely monotonic timestamp is enough because the sweep only ever subtracts it from a later
     /// `now`, never compares it across wall-clock boundaries.
@@ -3789,7 +3798,14 @@ impl WorkGroup {
         self.backlog
             .shift_deadlines(p.until.saturating_sub(p.paused_at));
         self.paused = None;
+        self.last_activity = self.last_activity.max(p.until);
         false
+    }
+
+    /// Somebody looks for messages in the group. From now on, retention keeps those that it has not confirmed (#424).
+    fn note_use(&mut self, now: u64) {
+        self.touched = true;
+        self.last_activity = now;
     }
 
     /// The instant at which lease EXPIRY should be observed for this group at wall instant `now`
@@ -4230,7 +4246,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     housekeeping_failures: HousekeepingFailures,
     /// When [`Engine::sweep_idle_groups`] goes on after a failure, on the monotonic clock.
     idle_sweep_resumes_at: u64,
-    /// The round through all logs that looks for messages to delete.
+    expiry: expiry::Expiry,
+    /// The round through all logs that looks for messages and groups to delete.
     round: idle::Round,
     compacting: idle::Compacting,
     /// Which messages have come from the producers that give them ids or numbers, as far as the logs do not say it.
@@ -4992,6 +5009,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             owed_space: None,
             housekeeping_failures: HousekeepingFailures::default(),
             idle_sweep_resumes_at: 0,
+            expiry: expiry::Expiry::default(),
             round: idle::Round::default(),
             compacting: idle::Compacting::default(),
             recent: RecentMessages::new(config.dedup),
@@ -9627,8 +9645,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         // A cumulative ack IS activity: refresh the stamp so the idle sweep does not reclaim the
         // group out from under a consumer that is committing via cumulative ack rather than poll.
-        g.last_activity = now;
-        g.touched = true;
+        g.note_use(now);
         // An `up_to` at or below the committed offset is a no-op success (the re-ack case).
         // This also reclaims the in-flight lease slots this commit covers. Otherwise, the leases of a
         // BROADCAST consumer that drains by fetch + cumulative ack would pile up faster than they expire,
@@ -9767,9 +9784,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         let now = self.log.now_monotonic();
         if let Some(g) = self.group_at_mut(&log, group) {
-            // From now on the group's committed offset holds back retention (#424).
-            g.last_activity = now;
-            g.touched = true;
+            g.note_use(now);
             if g.pause_active(now) {
                 return Ok(None);
             }
@@ -10155,8 +10170,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         // A commit IS activity: refresh the stamp so the idle sweep does not reclaim a group that
         // commits via streaming rather than poll.
-        g.last_activity = now;
-        g.touched = true;
+        g.note_use(now);
         // An `up_to` at or below the committed offset is a no-op success, so a re-commit after a redeliver
         // cannot move the group back.
         let advanced = g.backlog.move_up_to(up_to);
@@ -10257,8 +10271,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         else {
             return Err(EngineError::CumulativeAckOnWorkGroup);
         };
-        g.last_activity = now;
-        g.touched = true;
+        g.note_use(now);
         let advanced = g.backlog.move_up_to(up_to);
         // Count each newly-committed offset as an ack on the SAME counter the named per-message ack drives
         // (`ack_in_stream`), so the resilience taxonomy is unchanged (no new counter).
@@ -10737,6 +10750,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             max_streams: self.max_streams,
             max_open_streams: self.max_open_streams,
             group_idle_evict_nanos: self.group_idle_evict_nanos,
+            group_expiry_nanos: self.group_expiry_nanos(),
             visibility_nanos: self.lease_config.visibility_nanos,
             hard_cap_nanos: self.lease_config.hard_cap_nanos,
             disk_full_policy: self.disk_full_policy,
@@ -10769,6 +10783,7 @@ mod tests {
 
     mod confirmations;
     mod consumer;
+    mod expiry;
     mod idle;
     mod members;
     mod memory;

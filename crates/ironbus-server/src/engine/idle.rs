@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What the broker does on its own, without a request.
 //!
-//! Some things are due at a certain time: messages get too old, somebody has to end a transaction, and with the level
-//! `interval`, messages must be synced soon after they were confirmed. The broker looks after them whenever it has answered
+//! Some things are due at a certain time: messages get too old, nobody uses a group any more, somebody has to end a
+//! transaction, and with the level `interval`, messages must be synced soon after they were confirmed. The broker looks after
+//! them whenever it has answered
 //! requests ([`Engine::do_what_is_due`]). If there are none, it waits for the next one only until something is due
 //! ([`Engine::rest_time`]).
 
@@ -15,9 +16,10 @@ use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::RetentionBounds;
 use ironbus_storage::streamset::StreamId;
 use ironbus_storage::txn::TxnStore;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// The broker goes through all logs at least so often, to look for messages to delete.
+/// The broker goes through all logs at least so often, to look for messages and groups to delete.
 const ROUND_MILLIS: u64 = 10_000;
 
 /// If messages are not kept for long, it does that more often, but not more often than this.
@@ -75,7 +77,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
         }
         while let Some(log) = self.round.left.pop() {
-            self.clean_log(&log);
+            if self.expire_a_group(&log) {
+                // There can be more.
+                self.round.left.push(log);
+            } else {
+                self.clean_log(&log);
+            }
             if self.log.now_monotonic().saturating_sub(now) >= AT_ONCE_NANOS {
                 break;
             }
@@ -116,20 +123,22 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         millis * 1_000_000
     }
 
-    /// The logs that can have something to delete or to compact. The first one stands for the shared one, too.
+    /// The logs that can have something to delete or to compact. That of the default stream stands for the shared one, too.
     fn logs_to_clean(&self) -> Vec<LogId> {
-        let mut logs = vec![LogId::root()];
-        if self.retention == RetentionBounds::default() && !self.compaction.enabled {
-            return logs;
+        let mut logs = BTreeSet::from([LogId::root()]);
+        if self.group_expiry_nanos() != 0 {
+            logs.extend(self.logs_with_groups());
         }
-        logs.extend(self.streams.stream_ids().into_iter().map(LogId::of));
-        for (id, stream) in &self.partitioned {
-            logs.extend((0..stream.count().get()).map(|part| LogId {
-                stream: id.clone(),
-                part: Some(part),
-            }));
+        if self.retention != RetentionBounds::default() || self.compaction.enabled {
+            logs.extend(self.streams.stream_ids().into_iter().map(LogId::of));
+            for (id, stream) in &self.partitioned {
+                logs.extend((0..stream.count().get()).map(|part| LogId {
+                    stream: id.clone(),
+                    part: Some(part),
+                }));
+            }
         }
-        logs
+        logs.into_iter().collect()
     }
 
     /// Remembers whether a log is being compacted in the background: that of `stream`, or of one of its parts.

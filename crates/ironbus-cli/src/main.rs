@@ -314,6 +314,10 @@ const DEFAULT_MAX_OPEN_STREAMS: usize = ironbus_server::engine::DEFAULT_MAX_OPEN
 /// idle named groups. Eviction never deletes a durable checkpoint, so a re-subscribe still resumes.
 const DEFAULT_GROUP_IDLE_EVICT_MS: u64 = ironbus_server::engine::DEFAULT_GROUP_IDLE_EVICT_MS;
 
+/// How long a group stays that nobody uses, in milliseconds. 0 means for good: the broker cannot know whether somebody comes
+/// back.
+const DEFAULT_GROUP_EXPIRY_MS: u64 = 0;
+
 /// The default disk-full overflow policy for `serve` (`drop-new`, matching the engine default):
 /// a message for which there is no room is refused, and the older ones are kept. `drop-oldest`
 /// opts in to deleting the oldest messages to make room.
@@ -980,9 +984,7 @@ const DEFAULT_ACTOR_WATCHDOG_BOUND_MS: u64 = 30_000;
 const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 30_000;
 
 /// The default lease hard cap for `serve` (5 minutes). The effective cap is the larger of
-/// this and the visibility timeout, so it is never below one redelivery window. Used only by
-/// the Unix on-disk broker, so it is cfg-gated to keep the non-Unix build free of a dead const.
-#[cfg(unix)]
+/// this and the visibility timeout, so it is never below one redelivery window.
 const DEFAULT_HARD_CAP_MS: u64 = 300_000;
 
 /// The default max delivery attempts before a poison message is dead-lettered.
@@ -1036,7 +1038,7 @@ USAGE:
                   [--max-segment-bytes <n>] [--max-total-bytes <bytes>] [--min-free-bytes <bytes>]
                   [--max-retained-bytes <bytes>] [--max-age-ms <ms>] [--max-messages <n>] [--compact]
                   [--max-groups <n>] [--max-streams <n>] [--max-open-streams <n>]
-                  [--group-idle-evict-ms <ms>]
+                  [--group-idle-evict-ms <ms>] [--group-expiry-ms <ms>]
                   [--disk-full-policy <drop-new|drop-oldest>]
                   [--storage-mode <per-stream|shared-wal>] [--append-shards <auto|N>]
                   [--key-shared-group <name>]... [--broadcast-group <name>]...
@@ -1211,6 +1213,13 @@ Notes:
     (which bounds how many streams may EXIST): an evicted stream still exists and still counts against
     --max-streams. Never evicts the default stream. The broker lowers this, and says so at the start, if
     it cannot open enough files (see Open files in docs/CONFIG.md).
+    --group-expiry-ms (default 0 = never) removes a consumer group that nobody has used for so many
+    milliseconds, also from the disk. Otherwise, retention keeps the messages that it has not confirmed
+    for good, because its consumers may come back. If they do so later than this, they start with the
+    first message that is still there. A group is in use as long as it has consumers, is paused, or
+    somebody asks for its messages, and a broadcast group always is. The time begins anew when the
+    broker starts. It must be at least 300000 (5 minutes), and not less than --visibility-timeout-ms or
+    --consume-longpoll-ms.
     --group-idle-evict-ms (default 0 = disabled) evicts an idle NAMED work-group from memory after
     it has been idle this many milliseconds, reclaiming its slot against --max-groups. Only a
     fully-caught-up (committed at the head, no acked-ahead set), lease-free named group without
@@ -2599,6 +2608,8 @@ struct ServeFlags {
     /// closing + reopening logs on demand; orthogonal to `max_streams` (which bounds EXISTENCE).
     max_open_streams: Option<usize>,
     group_idle_evict_ms: Option<u64>,
+    /// How long a group stays that nobody uses, in milliseconds. 0 means for good.
+    group_expiry_ms: Option<u64>,
     /// The refuse-to-boot RAM ceiling in bytes (#115); `None` falls back to the profile preset (`0`
     /// = off for `balanced`/`throughput`, 64 MiB for `edge-tiny`). When set, the broker refuses to
     /// start if the worst-case bounded-buffer footprint provably exceeds it.
@@ -2979,6 +2990,9 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             }
             "--group-idle-evict-ms" => {
                 f.group_idle_evict_ms = Some(take_number("--group-idle-evict-ms", args, &mut i)?);
+            }
+            "--group-expiry-ms" => {
+                f.group_expiry_ms = Some(take_number("--group-expiry-ms", args, &mut i)?);
             }
             "--ram-ceiling-bytes" => {
                 f.ram_ceiling_bytes = Some(take_number("--ram-ceiling-bytes", args, &mut i)?);
@@ -3795,6 +3809,12 @@ fn parse_serve_flags_with_env_and_reader(
                 f.group_idle_evict_ms,
                 env,
                 DEFAULT_GROUP_IDLE_EVICT_MS,
+            )?,
+            group_expiry_ms: resolve_number(
+                "--group-expiry-ms",
+                f.group_expiry_ms,
+                env,
+                DEFAULT_GROUP_EXPIRY_MS,
             )?,
             // The refuse-to-boot RAM ceiling (#115): the profile preset supplies the default (0 = off
             // for balanced/throughput, 64 MiB for edge-tiny), still overridable by env/flag, so an
@@ -5381,6 +5401,7 @@ fn validate_serve_config(config: &ServeConfig) -> Result<(), CliError> {
             "`--visibility-timeout-ms` must be at least 1".to_string(),
         ));
     }
+    validate_group_expiry(config)?;
     validate_durability(config)?;
     validate_storage(config)?;
     validate_ram_ceiling(config)?;
@@ -5406,6 +5427,19 @@ fn validate_serve_config(config: &ServeConfig) -> Result<(), CliError> {
              letters would not be encrypted. Disable one of them."
                 .to_string(),
         ));
+    }
+    Ok(())
+}
+
+/// A group may not expire while a consumer still works on one of its messages, or waits for one.
+fn validate_group_expiry(config: &ServeConfig) -> Result<(), CliError> {
+    let longest_lease = config.visibility_ms.max(DEFAULT_HARD_CAP_MS);
+    let least = longest_lease.max(config.consume_longpoll_ms);
+    if (1..least).contains(&config.group_expiry_ms) {
+        return Err(CliError::Usage(format!(
+            "`--group-expiry-ms` must be 0 (a group never expires) or at least {least}, because a consumer can work on \
+             a message or wait for one that long"
+        )));
     }
     Ok(())
 }
@@ -5771,6 +5805,8 @@ struct ServeConfig {
     /// durable per-group checkpoint is never deleted, so a re-subscribe resumes; only fully-caught-up
     /// groups are evicted, so a consumer's committed position is never lost.
     group_idle_evict_ms: u64,
+    /// How long a group stays that nobody uses, in milliseconds. 0 means for good.
+    group_expiry_ms: u64,
     /// The refuse-to-boot RAM ceiling in BYTES (#115, #19, #10), wired into
     /// [`EngineConfig::ram_ceiling_bytes`]. `0` = UNSET (the default for `balanced`/`throughput`):
     /// the guard is off and `ironbus_ram_headroom_bytes` reports the `-1` sentinel. When set
@@ -6119,6 +6155,7 @@ impl ServeConfig {
             max_streams: DEFAULT_MAX_STREAMS,
             max_open_streams: DEFAULT_MAX_OPEN_STREAMS,
             group_idle_evict_ms: DEFAULT_GROUP_IDLE_EVICT_MS,
+            group_expiry_ms: DEFAULT_GROUP_EXPIRY_MS,
             ram_ceiling_bytes: DEFAULT_RAM_CEILING_BYTES,
             disk_full_policy: DiskFullPolicyArg::DropNew,
             storage_mode: StorageModeArg::PerStream,
@@ -7152,7 +7189,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
          data_dir={data_dir} max_connections={} max_segment_bytes={} max_total_bytes={} \
          consumer_credit={} consumer_credit_bytes={} max_in_flight={} max_groups={} \
          max_streams={} max_open_streams={} \
-         group_idle_evict_ms={} checkpoint_interval={} max_deliver={} \
+         group_idle_evict_ms={} group_expiry_ms={} checkpoint_interval={} max_deliver={} \
          allow_unlimited_deliver={} disk_full_policy={policy} visibility_timeout_ms={} \
          max_retained_bytes={} max_age_ms={} max_messages={} health_liveness_window_ms={} \
          actor_watchdog_bound_ms={} \
@@ -7177,6 +7214,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
         config.max_streams,
         config.max_open_streams,
         config.group_idle_evict_ms,
+        config.group_expiry_ms,
         config.checkpoint_interval,
         config.max_deliver,
         config.allow_unlimited_deliver,
@@ -10143,6 +10181,7 @@ fn cmd_serve(
         config.max_streams,
         config.max_open_streams,
         config.group_idle_evict_ms,
+        config.group_expiry_ms,
         // The #115 refuse-to-boot RAM ceiling is read only on the Unix serve path (it wires the
         // engine's ram_ceiling_bytes and drives the boot guard), so the non-Unix stub must consume it
         // too or the Windows `-D warnings` build trips field-never-read, invisible to a macOS reviewer
@@ -10673,6 +10712,7 @@ fn open_engine_with<F: Filesystem + Clone>(
         timeout_ms: config.txn_timeout_ms,
     });
     engine.set_compaction_config(compaction_config(config));
+    engine.set_group_expiry(config.group_expiry_ms);
     // Declare the key_shared groups (#64) server-side: a configured group enters key_shared mode
     // when a consumer first subscribes. An empty slice is a no-op, so every group stays competing.
     engine.set_configured_key_shared_groups(key_shared_groups.iter().cloned());
@@ -13667,6 +13707,7 @@ mod tests {
             max_streams: DEFAULT_MAX_STREAMS,
             max_open_streams: DEFAULT_MAX_OPEN_STREAMS,
             group_idle_evict_ms: DEFAULT_GROUP_IDLE_EVICT_MS,
+            group_expiry_ms: DEFAULT_GROUP_EXPIRY_MS,
             ram_ceiling_bytes: DEFAULT_RAM_CEILING_BYTES,
             disk_full_policy: DiskFullPolicyArg::DropNew,
             storage_mode: StorageModeArg::PerStream,
@@ -18046,6 +18087,7 @@ mod tests {
             max_streams: DEFAULT_MAX_STREAMS,
             max_open_streams: DEFAULT_MAX_OPEN_STREAMS,
             group_idle_evict_ms: DEFAULT_GROUP_IDLE_EVICT_MS,
+            group_expiry_ms: DEFAULT_GROUP_EXPIRY_MS,
             ram_ceiling_bytes: DEFAULT_RAM_CEILING_BYTES,
             disk_full_policy: DiskFullPolicyArg::DropNew,
             storage_mode: StorageModeArg::PerStream,
@@ -20118,6 +20160,40 @@ mod tests {
             USAGE.contains("--group-idle-evict-ms"),
             "USAGE must document --group-idle-evict-ms"
         );
+    }
+
+    /// A mistake such as seconds instead of milliseconds must not take away the groups of consumers that work on a message.
+    #[test]
+    fn a_group_cannot_expire_while_a_consumer_works_on_a_message() {
+        let config = |flags: &[&str]| parse_serve_flags(&serve_args(flags)).unwrap().config;
+        for (flags, least) in [
+            (&[][..], 300_000),
+            (&["--visibility-timeout-ms", "400000"][..], 400_000),
+            (&["--consume-longpoll-ms", "500000"][..], 500_000),
+        ] {
+            let mut config = config(flags);
+            assert_eq!(config.group_expiry_ms, 0);
+            for (millis, is_valid) in [(0, true), (1, false), (least - 1, false), (least, true)] {
+                config.group_expiry_ms = millis;
+                let checked = validate_serve_config(&config);
+                assert_eq!(checked.is_ok(), is_valid, "{millis}: {checked:?}");
+                if let Err(CliError::Usage(refused)) = checked {
+                    assert!(refused.contains(&least.to_string()), "{refused}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_engine_knows_when_groups_expire() {
+        let config = parse_serve_flags(&serve_args(&["--group-expiry-ms", "300000"]));
+        let config = config.unwrap().config;
+        let engine = open_engine_with(EphemeralFs::new(), &config, &[], &[], "in a test").unwrap();
+        let nanos = 300_000 * 1_000_000;
+        assert_eq!(engine.config_snapshot().group_expiry_nanos, nanos);
+        let shown = materialized_config_line(&config, "127.0.0.1:1", None);
+        assert!(shown.contains(" group_expiry_ms=300000 "), "{shown}");
     }
 
     // ----- Per-consumer BYTE budget flag (#275) -----

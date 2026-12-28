@@ -2011,10 +2011,15 @@ pub(crate) mod tests {
         let mut model = std::collections::BTreeMap::new();
         r.record_appended(10_000);
         let mut largest = 0;
-        for step in 0..6_000 {
+        for step in 0..12_000 {
             // There are more and more consumers at first, and then fewer and fewer.
-            let is_leaving = random.next_u64() % 10 < if step < 3_000 { 2 } else { 8 };
-            let name = format!("c{}", random.next_u64() % 1_900);
+            let is_leaving = random.next_u64() % 10 < if step < 6_000 { 2 } else { 8 };
+            // It is often the turn of the one in the last place, which may have got it just now.
+            let last = r.series[..r.len].last().map(ConsumerSeries::label_str);
+            let name = match last {
+                Some(last) if random.next_u64() % 4 == 0 => last.to_string(),
+                _ => format!("c{}", random.next_u64() % 1_900),
+            };
             if is_leaving {
                 r.forget(name.as_bytes());
                 model.remove(&name);

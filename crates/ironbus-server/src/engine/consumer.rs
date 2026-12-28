@@ -282,6 +282,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Some(g) = self.group_at_mut(&log, group.name) else {
             return Ok(NackResult::Fenced);
         };
+        g.last_activity = now;
         match g.backlog.nack(&token, now, delay_nanos) {
             NackOutcome::Requeued { .. } => {
                 self.wake(&log, group.name);
@@ -297,6 +298,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Some((g, token)) = self.group_with_mut(group, token) else {
             return ProgressResult::Fenced;
         };
+        g.last_activity = now;
         match g.backlog.extend(&token, now) {
             ExtendOutcome::Extended(_) => ProgressResult::Extended,
             ExtendOutcome::CapReached => ProgressResult::CapReached,

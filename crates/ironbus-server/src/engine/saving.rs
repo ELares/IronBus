@@ -144,27 +144,63 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(is_saved.unwrap_or(false))
     }
 
-    /// Removes the group `name` of `log` from memory and from the disk. Nobody uses it any more (#771).
+    /// Removes the ephemeral group `name` of `log`, whose last consumer has left (#771).
     ///
     /// There should be no files, because nothing about such a group is ever saved. So it is no error if one cannot be
     /// removed.
     pub(super) fn drop_ephemeral_group(&mut self, log: &LogId, name: &str) {
-        if let Some((groups, _)) = self.groups_of_mut(log) {
-            groups.remove(name);
+        let _ = self.remove_files_of(log, name);
+        self.forget_for_good(log, name);
+    }
+
+    /// Removes the group `name` of `log`, from the disk first. If that fails, it stays as it is.
+    ///
+    /// # Errors
+    /// A storage error.
+    pub(super) fn remove_group(&mut self, log: &LogId, name: &str) -> Result<(), EngineError> {
+        if let Some(group) = self.group_at_mut(log, name) {
+            // If only a part of it can be removed, whoever saves it next has to write all of it again.
+            group.must_save = true;
         }
-        self.dead_letters.forget_group(log, name);
-        self.wake(log, name);
-        self.forget_in_metrics(log, name);
-        let _ = self.in_dir_of(log, |dir| {
-            let mut is_removed = false;
-            for file in [group_checkpoint_name(name), group_attempts_name(name)] {
-                is_removed |= dir.exists(&file)? && dir.remove(&file).is_ok();
-            }
-            if is_removed {
-                dir.sync_dir()?;
+        if name != DEFAULT_GROUP || !log.stream.is_default() {
+            self.remove_files_of(log, name)?;
+            self.forget_for_good(log, name);
+            return Ok(());
+        }
+        // This one is always there, and so are its files. So a new one takes its place.
+        self.attempts_checkpoint.clear()?;
+        self.checkpoint.clear()?;
+        (self.last_checkpointed, self.last_attempts_checkpointed) = (0, 0);
+        self.forget_for_good(log, name);
+        let new = WorkGroup::new(self.lease_config, self.log.now_monotonic());
+        self.groups.insert(name.to_string(), new);
+        Ok(())
+    }
+
+    /// Removes the files of the group `name` of `log`.
+    ///
+    /// The position goes last. With delivery counts alone, a start takes a group for one that has not confirmed anything
+    /// yet, and retention keeps all messages for it.
+    fn remove_files_of(&self, log: &LogId, name: &str) -> Result<(), EngineError> {
+        self.in_dir_of(log, |dir| {
+            for file in [group_attempts_name(name), group_checkpoint_name(name)] {
+                if dir.exists(&file)? {
+                    dir.remove(&file)?;
+                    dir.sync_dir()?;
+                }
             }
             Ok(())
-        });
+        })?;
+        Ok(())
+    }
+
+    /// The group `name` of `log` is not on the disk any more. Now the rest of the broker forgets it, too.
+    fn forget_for_good(&mut self, log: &LogId, name: &str) {
+        if let Some((_, saved)) = self.groups_of_mut(log) {
+            saved.remove(name);
+        }
+        self.forget_group(log, name);
+        self.forget_in_metrics(log, name);
     }
 
     /// The group `name` of `log` is gone, and does not come back. Otherwise, its lag would grow for good, and its name would

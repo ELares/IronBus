@@ -339,6 +339,10 @@ pub const KEY_TABLE: &[KeySpec] = &[
         kind: KeyKind::Duration,
     },
     KeySpec {
+        key: "backpressure.group_expiry_ms",
+        kind: KeyKind::Duration,
+    },
+    KeySpec {
         key: "backpressure.ram_ceiling_bytes",
         kind: KeyKind::ByteSize,
     },

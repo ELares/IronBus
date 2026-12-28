@@ -94,6 +94,8 @@ the defending mechanism and a test cited to the source.
   `serve --group-idle-evict-ms`) reclaims a slot from a fully-caught-up,
   lease-free, idle named group, durably checkpointing it at the head before
   dropping it so re-subscribe resumes and redelivers nothing acked (#277).
+  `serve --group-expiry-ms` (`0` = off) removes every group that nobody has used for so
+  long, also from the disk.
 - **Residual risk:** #240 itself is still OPEN as a META task (the cap shipped;
   the broader lifecycle bookkeeping it tracks is iterative). Eviction is off by
   default (`0`), so the steady-state defense against group accumulation is the cap,

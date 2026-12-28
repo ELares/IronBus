@@ -191,6 +191,33 @@ The relevant metrics on `/metrics` are `ironbus_produce_rejected_total` (produce
 `ironbus_segments_reaped_total` (segments reclaimed by retention) and
 `ironbus_segments_force_reaped_total` (segments that drop-oldest has deleted).
 
+### Groups that nobody uses any more
+
+Retention keeps the messages that a consumer group has not confirmed, because its consumers may
+come back. If they never do, nothing is deleted any more, and the group takes up one of the places
+that `--max-groups` allows. An application that makes a new group each time it starts leaves one
+behind every time.
+
+- Such an application should use ephemeral groups
+  ([CONTRACTS.md](CONTRACTS.md#ephemeral-consumer-groups-771-v2-m1)). They go with their last consumer.
+- For all others, the broker cannot know whether somebody comes back. `--group-expiry-ms <ms>` says
+  how long it waits: it removes a group that nobody has used for so long, also from the disk. By
+  default (`0`), it never does.
+- `ironbus group rm` removes a single group while the broker is stopped ([CLI.md](CLI.md)).
+
+A group is in use as long as it has consumers, even if they do nothing, as long as it is paused, and
+whenever somebody asks for its messages or settles one. The broker does not know the consumers of
+partitions and priority levels, so there a group has to be paused, or read. The groups of
+`--broadcast-group` never expire.
+
+If a consumer comes back too late, its group begins anew with the first message that is still there. So
+it gets some messages again that it has confirmed, and others may be gone. The time should therefore be
+longer than the longest break that a consumer makes, for example a job that runs once a month. The
+disk does not say when a group was used last. So the time begins anew when the broker starts, and when
+a stream is opened again that was closed because of `--max-open-streams`.
+
+The broker logs each group that it removes, and how far it was ([METRICS.md](METRICS.md)).
+
 ### Memory mode (`--storage memory`)
 
 The opt-in ephemeral backend (#443) runs the SAME engine entirely in RAM:

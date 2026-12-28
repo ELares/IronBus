@@ -245,8 +245,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Takes the group `name` of `log` out of memory. What the disk says about it stays.
     pub(super) fn forget_group(&mut self, log: &LogId, name: &str) {
-        if let Some((groups, _)) = self.groups_of_mut(log) {
-            groups.remove(name);
+        let group = match self.groups_of_mut(log) {
+            Some((groups, _)) => groups.remove(name),
+            None => None,
+        };
+        if let Some(group) = group.filter(|_| log.stream.is_default()) {
+            self.note_only_on_disk(name, group.last_activity);
         }
         self.dead_letters.forget_group(log, name);
         self.wake(log, name);
