@@ -2,11 +2,12 @@
 //! The dead letters: copies of messages that a group could not deal with, has rejected, or did not get in time. This is
 //! the same for every kind of stream.
 
-use super::{Engine, EngineError, LogId};
+use super::{Engine, EngineError, LogId, RecoveryArtifact};
 use ironbus_core::clock::Clock;
 use ironbus_storage::dlq::{DeadLetterExchange, DeadLetterReason, DlqSink, DLQ_SUBDIR};
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::LogConfig;
+use ironbus_storage::loss::LossReport;
 use ironbus_storage::segment::OwnedRecord;
 use ironbus_storage::streamset::StreamId;
 use std::collections::BTreeMap;
@@ -97,6 +98,12 @@ impl<F: Filesystem, C: Clock + Clone> DeadLetters<F, C> {
         sinks.map(DlqSink::records).fold(0, u64::saturating_add)
     }
 
+    /// What was lost in those that are open.
+    pub(super) fn loss_reports(&self) -> impl Iterator<Item = &LossReport> + '_ {
+        let sinks = self.sinks.values().flat_map(BTreeMap::values);
+        sinks.map(|sink| sink.log().loss_report())
+    }
+
     /// The dead letters of `log` in the subdirectory `target`, if they are open.
     #[cfg(test)]
     pub(super) fn get(&self, log: &LogId, target: &str) -> Option<&DlqSink<F, C>> {
@@ -162,6 +169,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let (clock, config) = (self.log.clock_clone(), self.dead_letters.config);
             self.in_dir_of(log, |dir| Ok(DlqSink::open_at(dir, target, clock, config)?))?
         };
+        if let Some(sink) = &new {
+            self.count_loss(RecoveryArtifact::Dlq, sink.log().loss_report());
+        }
         let sinks = self.dead_letters.sinks.entry(log.clone()).or_default();
         if let Some(sink) = new {
             sinks.insert(target.to_string(), sink);

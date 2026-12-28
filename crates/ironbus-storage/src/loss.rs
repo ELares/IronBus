@@ -277,6 +277,24 @@ pub struct LossAggregate {
     pub data_loss_bytes: u64,
 }
 
+impl LossAggregate {
+    /// Adds the totals of `report`, for the sum over several logs.
+    pub fn add(&mut self, report: &LossReport) {
+        for e in &report.events {
+            let i = e.reason_code.all_index();
+            self.bytes_skipped[i] = self.bytes_skipped[i].saturating_add(e.bytes_skipped);
+            self.records_lost[i] = self.records_lost[i].saturating_add(e.records_lost_estimate);
+            self.total_bytes_skipped = self.total_bytes_skipped.saturating_add(e.bytes_skipped);
+            self.total_records_lost_estimate = self
+                .total_records_lost_estimate
+                .saturating_add(e.records_lost_estimate);
+            if e.reason_code.is_data_loss() {
+                self.data_loss_bytes = self.data_loss_bytes.saturating_add(e.bytes_skipped);
+            }
+        }
+    }
+}
+
 impl LossReport {
     /// The current loss-report schema version. Bumped only on an incompatible change to the
     /// fields or their meaning; new [`ReasonCode`] variants do not bump it (readers ignore an
@@ -391,18 +409,7 @@ impl LossReport {
     #[must_use]
     pub fn aggregate(&self) -> LossAggregate {
         let mut agg = LossAggregate::default();
-        for e in &self.events {
-            let i = e.reason_code.all_index();
-            agg.bytes_skipped[i] = agg.bytes_skipped[i].saturating_add(e.bytes_skipped);
-            agg.records_lost[i] = agg.records_lost[i].saturating_add(e.records_lost_estimate);
-            agg.total_bytes_skipped = agg.total_bytes_skipped.saturating_add(e.bytes_skipped);
-            agg.total_records_lost_estimate = agg
-                .total_records_lost_estimate
-                .saturating_add(e.records_lost_estimate);
-            if e.reason_code.is_data_loss() {
-                agg.data_loss_bytes = agg.data_loss_bytes.saturating_add(e.bytes_skipped);
-            }
-        }
+        agg.add(self);
         agg
     }
 

@@ -17,7 +17,7 @@
 //! the frozen `flag > current-context > default` precedence, exactly like `top`/`admin`.
 
 use crate::metrics_fetch::{self, HttpError};
-use crate::prom::Metrics;
+use crate::prom::{Metrics, Sample};
 use crate::{context, fuzzy, CliError, DEFAULT_ADDR};
 use std::fmt::Write as _;
 use std::io::Write;
@@ -298,10 +298,11 @@ fn render_recovery(addr: &str, m: &Metrics) -> String {
     let _ = writeln!(s, "report recovery (broker /metrics at {addr})");
     let healthy = m.u64_or_zero("ironbus_writer_healthy") == 1;
     let _ = writeln!(s, "  writer healthy:        {healthy}");
+    let runs = m.family("ironbus_recovery_runs_total").iter();
     let _ = writeln!(
         s,
         "  recovery runs:         {}",
-        m.u64_or_zero("ironbus_recovery_runs_total")
+        runs.filter_map(Sample::as_u64).sum::<u64>()
     );
     let _ = writeln!(
         s,
@@ -491,7 +492,8 @@ ironbus_ram_headroom_bytes 1048576
 ironbus_logical_bytes_written 5000
 ironbus_physical_bytes_written 6000
 ironbus_write_amp_ratio 1.2
-ironbus_recovery_runs_total 2
+ironbus_recovery_runs_total{outcome=\"clean\"} 1
+ironbus_recovery_runs_total{outcome=\"torn_tail_truncated\"} 1
 ironbus_recovery_truncated_bytes 48
 ironbus_records_skipped 3
 ironbus_bytes_skipped 48

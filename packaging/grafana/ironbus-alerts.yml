@@ -62,8 +62,8 @@ groups:
         for: 0m
         labels: {severity: critical}
         annotations:
-          summary: "IronBus lost {{ $value | humanize1024 }}B at the last recovery on {{ $labels.instance }}"
-          description: "ironbus_recovery_data_loss_bytes > 0: the last crash recovery dropped previously-durable data (torn tails excluded). Check ironbus_recovery_loss_records{reason} for the cause (corruption vs sequence gap vs scrubber-suspect)."
+          summary: "IronBus has found that {{ $value | humanize1024 }}B are lost on {{ $labels.instance }}"
+          description: "ironbus_recovery_data_loss_bytes > 0: since the broker was started, it has opened logs that had lost previously-durable data (torn tails excluded). Check ironbus_recovery_loss_records{reason} for the cause (corruption vs sequence gap vs scrubber-suspect). The broker's log names the log and the segment. Fires until the broker is restarted."
 
       - alert: IronbusStreamsUnavailable
         expr: ironbus_streams_unavailable > 0
@@ -218,8 +218,8 @@ groups:
         for: 0m
         labels: {severity: info}
         annotations:
-          summary: "IronBus reconciled recovery-loss counters after a hard crash on {{ $labels.instance }}"
-          description: "ironbus_counter_checkpoint_repair_total increased: a hard crash (kill -9 / power loss) lost post-snapshot recovery-loss increments and checkpoint-plus-replay reconciliation restored the lower bound on open. Expected after an unclean stop; not itself loss."
+          summary: "IronBus has found losses at its start on {{ $labels.instance }}"
+          description: "ironbus_counter_checkpoint_repair_total increased: the broker has found that something is missing in its logs. After a power loss or a kill -9 this is usually an unfinished write at the end of a log, which nobody was told is stored. IronbusRecoveryDataLoss fires if it is more than that."
 
       - alert: IronbusRestarted
         expr: changes(ironbus_start_time_seconds[10m]) > 0

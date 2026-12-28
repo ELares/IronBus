@@ -807,17 +807,15 @@ where
     E: EngineAccess<F, C>,
 {
     let mut snapshot = engine.with(move |g| {
-        // Fold the loss report ONCE into its per-reason and grand totals (#504). The standalone
-        // accessors each rescan the whole event list, so reading every per-reason series the old
-        // way was O(reasons · events); `aggregate` makes the scrape O(events). The per-reason
-        // arrays are already in `ReasonCode::ALL` order, the order these metric series render in.
-        let loss = g.loss_report().aggregate();
+        // The per-reason arrays are already in `ReasonCode::ALL` order, the order these metric series
+        // render in (#504).
+        let loss = *g.recovery_loss();
         MetricsSnapshot {
             committed: g.committed_offset().get(),
             flushed: g.flushed_offset().get(),
             in_flight: g.in_flight(),
             healthy: g.is_healthy(),
-            recovered_truncated: g.recovered_truncated_bytes(),
+            recovered_truncated: loss.total_bytes_skipped,
             shared_wal_undecodable: g.shared_wal_undecodable_records(),
             quarantined: g.quarantined_bytes(),
             recovery_loss: loss.bytes_skipped,
@@ -924,7 +922,7 @@ where
         durable_record_bytes: g.durable_record_bytes(),
         durable_record_count: g.durable_record_count(),
         segment_count: g.segment_count(),
-        recovered_truncated_bytes: g.recovered_truncated_bytes(),
+        recovered_truncated_bytes: g.recovery_loss().total_bytes_skipped,
         // -1 is the unambiguous "none yet" sentinel (offsets are never negative), the same one
         // `/metrics` uses.
         last_dead_lettered: g
@@ -1120,7 +1118,7 @@ fn broker_core_lines(
          # HELP ironbus_writer_healthy 1 if the durable log writer is live, 0 if frozen.\n\
          # TYPE ironbus_writer_healthy gauge\n\
          ironbus_writer_healthy {healthy_value}\n\
-         # HELP ironbus_recovery_truncated_bytes Bytes dropped from a torn or unsynced tail at the last recovery (startup).\n\
+         # HELP ironbus_recovery_truncated_bytes All bytes lost in any log since the broker was started, as found when the log was opened. This includes unfinished writes at the end of a log.\n\
          # TYPE ironbus_recovery_truncated_bytes gauge\n\
          ironbus_recovery_truncated_bytes {recovered_truncated}\n\
          # HELP ironbus_shared_wal_undecodable_records Durable shared-WAL records whose stored stream tag was absent or invalid at the last open's demux scan: each is delivered to NO stream (never mis-delivered) — real, quarantine-uncaptured cross-stream loss, which classifies that open as a data_loss recovery run. Always 0 in the default per-stream mode.\n\
@@ -1671,25 +1669,22 @@ fn write_amp_ratio_milli(physical: u64, logical: u64) -> (u64, u64) {
     (int_part, milli_part)
 }
 
-/// Renders the recovery-loss reconciliation surface (#307): the new `_total` repair counter
-/// `ironbus_counter_checkpoint_repair_total` (incremented when a reconciliation on open raised a
-/// recovery-loss value above its durable snapshot) plus the three reconciled gauges
-/// `ironbus_records_skipped`, `ironbus_bytes_skipped`, and `ironbus_last_skip_offset`, each
-/// reconciled across a restart to `max(snapshot, replay)` so it never resumes lower than before a
-/// crash. Held in its own block (out of the main format above) so the repair counter's TYPE/HELP stay
-/// contiguous and the renderer stays under the line cap.
+/// Renders what all starts so far have found to be lost (#307): the `_total` counter
+/// `ironbus_counter_checkpoint_repair_total` of the starts that have found something, and the gauges
+/// `ironbus_records_skipped`, `ironbus_bytes_skipped`, and `ironbus_last_skip_offset`. Held in its own
+/// block (out of the main format above) so the renderer stays under the line cap.
 fn skip_loss_reconciliation_lines(counters: &Counters) -> String {
     format!(
-        "# HELP ironbus_counter_checkpoint_repair_total Reconciliations on open where checkpoint-plus-replay raised a recovery-loss counter above its durable snapshot (#307).\n\
+        "# HELP ironbus_counter_checkpoint_repair_total Starts of the broker that have found losses in a log, which includes unfinished writes (#307).\n\
          # TYPE ironbus_counter_checkpoint_repair_total counter\n\
          ironbus_counter_checkpoint_repair_total {repairs}\n\
-         # HELP ironbus_records_skipped Records lost to recovery loss (the durable loss report total), reconciled across restart to max(snapshot, durable loss report) so it never resumes lower than before a crash (#307).\n\
+         # HELP ironbus_records_skipped Records lost in all logs, as found when they were opened, since the data directory was created. An unfinished write counts as one (#307).\n\
          # TYPE ironbus_records_skipped gauge\n\
          ironbus_records_skipped {records_skipped}\n\
-         # HELP ironbus_bytes_skipped Bytes lost to recovery loss, reconciled across restart to max(snapshot, durable loss report) so it never resumes lower than before a crash (#307).\n\
+         # HELP ironbus_bytes_skipped The bytes of the records in ironbus_records_skipped (#307).\n\
          # TYPE ironbus_bytes_skipped gauge\n\
          ironbus_bytes_skipped {bytes_skipped}\n\
-         # HELP ironbus_last_skip_offset The highest log offset any skip/loss event reached, reconciled across restart to max(checkpoint, replay) (#307).\n\
+         # HELP ironbus_last_skip_offset The highest offset that a loss in the default stream, or a consumer that was moved past lost messages, has reached (#307).\n\
          # TYPE ironbus_last_skip_offset gauge\n\
          ironbus_last_skip_offset {last_skip_offset}\n",
         repairs = counters.counter_checkpoint_repairs,
@@ -2146,11 +2141,11 @@ fn group_consumer_lines(groups: &[GroupConsumerStat], flushed: u64) -> String {
 }
 
 /// Renders the per-reason recovery-loss gauge `ironbus_recovery_loss_bytes{reason=...}` from the
-/// last recovery's loss report: one line per reason in code order, zero where a reason did not
+/// losses in all logs since the start: one line per reason in code order, zero where a reason did not
 /// occur. The grand total equals `ironbus_recovery_truncated_bytes`.
 fn recovery_loss_lines(by_reason: &[u64; ReasonCode::ALL.len()]) -> String {
     let mut s = String::from(
-        "# HELP ironbus_recovery_loss_bytes Bytes dropped at the last recovery, by reason.\n\
+        "# HELP ironbus_recovery_loss_bytes Bytes lost in any log since the broker was started, as found when the log was opened, by reason.\n\
          # TYPE ironbus_recovery_loss_bytes gauge\n",
     );
     for (reason, bytes) in ReasonCode::ALL.iter().zip(by_reason.iter()) {
@@ -2163,15 +2158,15 @@ fn recovery_loss_lines(by_reason: &[u64; ReasonCode::ALL.len()]) -> String {
     s
 }
 
-/// Renders the recovery DATA-LOSS gauge `ironbus_recovery_data_loss_bytes` (#59): the bytes the
-/// last recovery dropped that are REAL data loss, i.e. the loss report's total with
+/// Renders the recovery DATA-LOSS gauge `ironbus_recovery_data_loss_bytes` (#59): the bytes that all logs
+/// have lost since the start and that are REAL data loss, i.e. the total with
 /// [`ReasonCode::TornTail`] excluded. A torn or unsynced tail is a reported skip
 /// (`ironbus_recovery_truncated_bytes` and the `torn_tail` per-reason series still carry it) but
 /// not lost data, so this headline figure does not inflate on a brownout restart. It is a GAUGE
 /// (no `_total`), so it stays out of the frozen resilience-counter taxonomy by construction.
 fn recovery_data_loss_lines(data_loss_bytes: u64) -> String {
     format!(
-        "# HELP ironbus_recovery_data_loss_bytes Bytes of real data loss at the last recovery (the loss report total with torn-tail truncation excluded, since a torn tail is bytes never fully written, not lost data).\n\
+        "# HELP ironbus_recovery_data_loss_bytes Bytes of real data loss in any log since the broker was started, as found when the log was opened (without unfinished writes at the end of a log).\n\
          # TYPE ironbus_recovery_data_loss_bytes gauge\n\
          ironbus_recovery_data_loss_bytes {data_loss_bytes}\n"
     )
@@ -2200,12 +2195,12 @@ fn transaction_lines(open: usize, timed_out: u64) -> String {
 }
 
 /// Renders the per-reason recovery-loss gauge `ironbus_recovery_loss_records{reason=...}`
-/// from the last recovery's loss report: the record-count complement of
+/// from the losses in all logs since the start: the record-count complement of
 /// `ironbus_recovery_loss_bytes`, so an operator sees not just how many bytes recovery
 /// dropped but how many records, by reason. Zero where a reason did not occur.
 fn recovery_loss_records_lines(by_reason: &[u64; ReasonCode::ALL.len()]) -> String {
     let mut s = String::from(
-        "# HELP ironbus_recovery_loss_records Records dropped at the last recovery, by reason.\n\
+        "# HELP ironbus_recovery_loss_records Records lost in any log since the broker was started, as found when the log was opened, by reason.\n\
          # TYPE ironbus_recovery_loss_records gauge\n",
     );
     for (reason, records) in ReasonCode::ALL.iter().zip(by_reason.iter()) {
@@ -2219,9 +2214,8 @@ fn recovery_loss_records_lines(by_reason: &[u64; ReasonCode::ALL.len()]) -> Stri
 }
 
 /// Renders the recovery-EVENT counter family (#575): the FLAGSHIP corruption-recovery metrics NATS
-/// has no analogue for (its truncate-and-drop recovery is silent, #7549/#7556). Each is bumped once
-/// per `Engine::open` recovery run from the durable loss report, so they are monotonic `_total`
-/// counters an operator can alert on. Three series:
+/// has no analogue for (its truncate-and-drop recovery is silent, #7549/#7556). They are monotonic `_total`
+/// counters an operator can alert on, raised by what each log reports when it is opened. Three series:
 ///
 /// - `ironbus_recovery_runs_total{outcome=clean|torn_tail_truncated|quarantined|data_loss}`: a
 ///   LABELED `_total`, one increment per open into the outcome bucket the run classified into. Like
@@ -2618,7 +2612,7 @@ fn admin_segments_section(s: &mut String, snapshot: &AdminSnapshot) {
 /// bounded loss is never silent in the introspection view either. `frozen` is the RocksDB-style
 /// integrity freeze (the inverse of `healthy`); `last_skip_offset` is the highest offset any
 /// skip/loss event reached; `records_skipped`/`bytes_skipped` are the durable recovery-loss totals;
-/// `counter_checkpoint_repairs` is the reconcile-raised-the-lower-bound signal. All are read from the
+/// `counter_checkpoint_repairs` is how many starts have found losses. All are read from the
 /// same accessors `/metrics` exposes, so the two surfaces agree by construction.
 fn admin_resilience_section(s: &mut String, snapshot: &AdminSnapshot) {
     let counters = &snapshot.counters;

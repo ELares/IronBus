@@ -47,41 +47,22 @@ all-zeros and never blocks startup or touches the durable log, cursors, or DLQ
 (recovery-loss gauges are independently repopulated from the last recovery's
 loss report).
 
-For the **recovery-loss family** the snapshot lower bound is strengthened to a
-strict cross-restart **monotonic non-decreasing** guarantee by
-**checkpoint-plus-replay reconciliation** (#307). These are the values that are
-genuinely **replay-reconstructable** from a durable artifact (the `LossReport`
-the last recovery rebuilds): the reconciled gauges `ironbus_records_skipped`
-and `ironbus_bytes_skipped` (the loss report's total records and bytes skipped),
-and the recovery-head component of `ironbus_last_skip_offset`. On open the broker
-takes, for each, `max(snapshot, replay)` where the *replay* value is what the
-durable log / loss report implies. Because it is a pure `max`, reconciliation can
-only **raise** a value, never lower it (so #306's lower bound is preserved). It is
-best-effort on the read side and **never blocks recovery**: an absent or malformed
-loss report degrades to an empty report (replay all-zeros) and the snapshot value
-stands, exactly like #306's corrupt-never-blocks-recovery on the write side.
+The **recovery-loss family** is more exact: `ironbus_records_skipped`,
+`ironbus_bytes_skipped`, and what recovery contributes to `ironbus_last_skip_offset`
+(#307). A log reports a loss only once, when it is opened: then an unfinished write is cut
+off, and a finished segment notes how many of its records are damaged. So the broker adds
+the losses of all logs to these values, and saves them before it takes any requests. Only a
+crash during the start itself can still lose them. If that save fails, the next one
+on the usual cadence has them. Each start that raises one of these values increments
+`ironbus_counter_checkpoint_repair_total` once.
 
-The reconciled values are **checkpoint-plus-replay reconciled** (true cross-restart
-monotonic, even across a `kill -9`): `ironbus_records_skipped`,
-`ironbus_bytes_skipped`, and the recovery-head contribution to
-`ironbus_last_skip_offset`. Everything else retains the **snapshot-only lower
-bound** from #306: the operational counters (produced, delivered, acks,
-dead-lettered, reaped, …) cannot be replay-derived from the log, and so cannot the
+Everything else retains the **snapshot-only lower bound** from #306: the operational
+counters (produced, delivered, acks, dead-lettered, reaped, ...), the
 **consumer-truncation** counters `ironbus_truncations_total` /
-`ironbus_truncated_records_total` (a force-reap-driven, transient, consumer-cursor
-quantity that is not in the durable loss report), the **damage** counters
-`ironbus_damage_skips_total` / `ironbus_damage_skipped_records_total`, nor what
-truncations and damage contribute to `ironbus_last_skip_offset`. For all of those a `kill -9` can still
-lose the increments since the last cadence snapshot; that is the only viable design
-for a non-replay-derivable quantity. (`ironbus_truncated_records_total` is
-deliberately **not** reconciled against the recovery loss report: they are
-different quantities, and maxing them would conflate consumer truncation with
-recovery loss.)
-
-Each reconciliation that actually raises a recovery-loss value above its snapshot
-increments `ironbus_counter_checkpoint_repair_total` once, so an operator can see
-the lower-bound recovery firing after a hard crash (a clean shutdown whose
-snapshot already dominates the replay increments nothing).
+`ironbus_truncated_records_total`, the **damage** counters
+`ironbus_damage_skips_total` / `ironbus_damage_skipped_records_total`, and what
+truncations and damage contribute to `ironbus_last_skip_offset`. For all of those a
+`kill -9` can still lose the increments since the last cadence snapshot.
 
 | Counter | Event that increments it | Resilience meaning |
 |---------|--------------------------|--------------------|
@@ -97,10 +78,10 @@ snapshot already dominates the replay increments nothing).
 | `ironbus_segments_reaped_total` | A whole old **sealed** segment is reclaimed by **consumer-safe** retention (the size, age, or count bound). | **Reclaim, loss-free**: only fully-consumed segments are freed. Space reclamation, never consumer-visible loss. |
 | `ironbus_segments_force_reaped_total` | A whole old sealed segment is **force-reaped** by the disk-full **drop-oldest** policy to make room for a `produce` to any stream at its byte cap or on a full disk, ignoring consumer safety. | **Drop-oldest**: the data-loss-bearing reclamation. May delete records a slow consumer has not consumed; that consumer then sees a one-time truncation. |
 | `ironbus_truncations_total` | A consumer's cursor had fallen **below the oldest retained record** (its data was force-reaped out from under it) and `poll` surfaces a one-time `Poll::Truncated`, resetting the cursor up to `earliest_retained`. One event per surfaced truncation (the same gap never re-counts). | **Skip**: a live consumer loses the span `[old_cursor, earliest_retained)`. Counted the moment it is surfaced so the skip is never silent. The consumer-side complement of `segments_force_reaped`. |
-| `ironbus_truncated_records_total` | The sum of the skipped record span over every `Poll::Truncated`. | The **record count** lost to truncations (the span of `ironbus_truncations_total`). A **consumer-truncation** quantity, not in the durable loss report, so it keeps #306's snapshot-only lower bound and is **not** replay-reconciled (#307). |
+| `ironbus_truncated_records_total` | The sum of the skipped record span over every `Poll::Truncated`. | The **record count** lost to truncations (the span of `ironbus_truncations_total`). A **consumer-truncation** quantity, so it keeps #306's snapshot-only lower bound (#307). |
 | `ironbus_damage_skips_total` | The next messages for a consumer group are **damaged on disk** (their records fail their checksums), so the group is moved past them and its consumer is told. A streaming consumer that reads the same place again is told, and counted, again. | **Skip**: these messages are lost. The broker's log says where (see [Logs](#logs)). |
 | `ironbus_damage_skipped_records_total` | The sum of the skipped record span over every such skip. | The **record count** behind `ironbus_damage_skips_total`. Several groups that pass the same damage each count it. |
-| `ironbus_counter_checkpoint_repair_total` | A reconciliation on open raised a **recovery-loss** value (`ironbus_records_skipped`, `ironbus_bytes_skipped`, or the recovery-head component of `ironbus_last_skip_offset`) above its durable snapshot, because the **checkpoint-plus-replay** lower bound (`max(snapshot, durable log / loss report)`) implied a higher value than the cadence snapshot alone (#307). Zero when the snapshot already dominated the replay (the clean-shutdown case). | **Lower-bound recovery**: the signal that a hard crash (`kill -9`) lost post-snapshot recovery-loss increments and reconciliation restored them from the durable log, so the counter never silently resumes lower than before the crash. |
+| `ironbus_counter_checkpoint_repair_total` | A start of the broker has found losses in a log, and has added them to `ironbus_records_skipped` and `ironbus_bytes_skipped` or raised `ironbus_last_skip_offset` (#307). | **Recovery after a crash**: how many starts have found that something was lost, which includes an unfinished write that a crash has cut off. Zero after clean stops. |
 | `ironbus_consumer_labels_dropped_total` | A new consumer is refused a distinct `ironbus_consumer_lag_records{consumer}` series because the **1024-series cardinality cap** was reached; its lag is folded into `{consumer="__overflow__"}` instead (#97). | **Cardinality shed**: the registry refuses an unbounded number of distinct consumer labels (which would OOM the very node metrics protect), but the dropped label and its lag are never silent. An operator's cardinality-pressure signal. |
 | `ironbus_dedup_hits_total` | An opt-in dedup `produce` carried a `msg_id` already seen within the producer's bounded window, so the broker returned the **original** offset (`PubAckDuplicate`, `duplicate = true`, `rc = 0`) and appended **no** second copy (#33). | **Dedup hit (benign)**: the effectively-once window absorbed a producer's retry rather than double-storing it. A non-zero rate means idempotent retries are being deduplicated, never an error. |
 | `ironbus_dedup_out_of_window_total` | A `msg_id` aged out of a producer's window by the **time** bound (its dedup protection lapsed), so a later republish of that id would create a new offset rather than dedup (#33). | **Out-of-window**: the "is the dedup window too small for the retry interval" signal an operator watches to size `--dedup-max-ids` / `--dedup-window-ms`. |
@@ -122,16 +103,15 @@ The recovery-EVENT counters (#575) count corruption recovery as it happens, so a
 operator can **alert on recovery actually firing**. They are the flagship
 "IronBus can, NATS can't" differentiator: NATS has **no corruption-recovery metric
 at all** — its truncate-and-drop recovery is silent and unbounded (#7549/#7556), so
-its only signal is a missing message an operator discovers downstream. Each
-counter is bumped **once per `Engine::open` recovery run**, derived from the
-durable loss reports of **every recovery path that open ran** (#1130: the root
-log, each named per-stream recovery, the shared WAL's recovery, and every
-partition sub-log recovery — one aggregate family, not a per-stream label, to
-keep the cardinality fixed), so they are monotonic `_total` counters that survive
-a `kill -9` (the durable loss reports re-derive them on the next open without
-double-counting: each report reflects only this recovery, so a clean re-open adds
-a `clean` run and zero repairs). The run's `outcome` bucket is the **worst** loss
-observed across all the paths.
+its only signal is a missing message an operator discovers downstream.
+
+Each start of the broker counts as one run. Its `outcome` is the **worst** loss in any of
+the logs that it has opened (#1130): those of the default stream, of each named stream, of
+the shared WAL, of the partitions, of the dead letters, and of the transactions. They are
+one aggregate family, not a per-stream label, to keep the cardinality fixed. A log reports
+only what is new, so nothing is counted twice. A start that has found something saves the
+counters at once. A named stream that is opened again while the broker runs, because it was
+closed to stay within `--max-open-streams`, adds its losses too, but no run.
 
 | Counter | Event that increments it | Resilience meaning |
 |---------|--------------------------|--------------------|
@@ -139,9 +119,9 @@ observed across all the paths.
 | `ironbus_recovery_runs_total{outcome="torn_tail_truncated"}` | A recovery run's only loss was a **torn/unsynced tail** truncated to the longest valid prefix (no data loss). | **Power-loss repair**: the common brownout case. A non-zero rate is expected on an edge fleet, never alarming. |
 | `ironbus_recovery_runs_total{outcome="quarantined"}` | A recovery run dropped at least one **data-loss corruption span**, copied to the `quarantine/` forensic store first. | **Corruption recovered, bounded + reported**: the I3-capped, quarantine-preserving recovery NATS cannot do. The alert signal that real bytes were lost (and forensically preserved). |
 | `ironbus_recovery_runs_total{outcome="data_loss"}` | A recovery observed real data loss with **no quarantine capture** — today, the shared WAL's demux scan found **undecodable-tag records** (#1130): durable records whose stream tag was absent/invalid, delivered to NO stream, with nothing quarantined (the record stays on disk; see `ironbus_shared_wal_undecodable_records`). Also fires for a future capture failure (e.g. the quarantine store over its cap). | **Uncaptured loss, the worst bucket**: the alert signal that loss happened AND forensics were not preserved. The loss is still bounded + reported (the gauge carries the count). |
-| `ironbus_corruption_repairs_total{artifact="segment"}` | A **corruption span in a log** — the root log, a named per-stream log, the shared WAL, or a partition sub-log (#1130) — was quarantined-and-dropped at recovery (or by the offline `ironbus repair`). | **Segment corruption repaired**: the headline corruption signal. NATS has **no** corruption-repair metric. |
-| `ironbus_corruption_repairs_total{artifact="cursor"}` | A **consumer cursor** corruption was repaired (reserved: a torn cursor reverts via its dual-slot checkpoint, so recovery does not emit one today; driven by the offline `ironbus repair` cursor path). | Reserved + offline-`repair`-driven, frozen up front. |
-| `ironbus_corruption_repairs_total{artifact="dlq"}` | A **DLQ** corruption was repaired (reserved, same shape as `cursor`). | Reserved + offline-`repair`-driven, frozen up front. |
+| `ironbus_corruption_repairs_total{artifact="segment"}` | A **damaged span in a log** was given up when the broker opened the log (#1130): that of the default stream, of a named stream, of the shared WAL, of a partition, or of the transactions. Its bytes were copied to `quarantine/` first. What the offline `ironbus repair` gives up is not counted here, only in its own output. | **Segment corruption repaired**: the headline corruption signal. NATS has **no** corruption-repair metric. |
+| `ironbus_corruption_repairs_total{artifact="cursor"}` | Reserved, always `0`: a damaged position of a consumer group counts in `ironbus_checkpoint_damaged_total{artifact="cursor"}`. | Reserved, frozen up front. |
+| `ironbus_corruption_repairs_total{artifact="dlq"}` | The same in a log of dead letters. | **Dead letters lost**: copies of messages that nobody could process. |
 | `ironbus_checkpoint_damaged_total{artifact}` | A dual-slot checkpoint opened with **both** slots carrying a nonzero sequence yet **both** failing their CRC, which is impossible from any crash (each write touches one slot, so a crash tears at most one), so provable **external** damage (bit rot / a lost extent), NOT the never-written `None` the pre-#1142 open collapsed it into (#1142). For `cursor`, a payload that is intact but that this version cannot read counts too. `producer_seq` is about `producers-0.ckpt` and `producers-1.ckpt`, which have one save each instead of two slots: it counts if both are damaged, or were written by a later version. One increment per damaged open, by on-disk `artifact` (`cursor`, `attempts`, `counters`, `producer_seq`, `metadata_snapshot`, `shared_wal_reap`, `bindings`, `geo_cursor`, `cold_manifest`). The broker warns and recovers as **empty**. The load-bearing checkpoints (`bindings`, `shared_wal_reap`, `cold_manifest`) keep their own downstream fail-closed guards (a loud NoStream; the physical-earliest cross-check; the manifest fail-closes an undecodable payload), so empty-recovery is never a silent correctness loss. | **External-damage detection, observable + non-fatal**: turns a formerly SILENT empty-recovery into a LOUD, alertable data-availability event without making it a broker-won't-start regression. NATS has no analogue. |
 | `ironbus_cold_offload_errors_total{reason}` | A best-effort tiered-storage (#643) offload FAILED on the retention tick, by `reason` (`cold_store` = a `put`/`get` transport error or no backend configured; `other` = the manifest at its slot cap, a local IO error, etc.). Offload runs AFTER a produce's commit, so a cold-store outage must never fail the produce: the broker `warn!`s, increments this counter, and CONTINUES — the segment stays local and the next tick retries. | **Degraded-tiering detection, non-fatal**: a non-zero value means cold data is not being tiered out (a backend outage or a full manifest), without ever taking writes down. NATS has no tiered-storage analogue. |
 | `ironbus_housekeeping_failures_total{step}` | One of the steps that follow a commit or a confirmation FAILED, by `step`: `retention` (deleting old segments), `compaction`, `idle_groups` (dropping idle consumer groups from memory, for which their positions are written to disk, or removing expired ones from the disk), `positions` (writing the position of a consumer group), or `transactions` (deleting what nobody needs any more from `txn/`, #640). The messages are already durable by then, so the broker logs a warning and goes on. It tries again after 10 seconds, in the log that is affected, and a position with the next confirmation. If compaction fails again, it waits twice as long each time, up to about ten minutes. Counted since the broker started. | **Clean-up that lags behind**: a single failure is harmless. If it goes on, old messages keep their disk space, or groups get messages again after a crash, and `error` in the log says what is wrong. |
@@ -162,30 +142,25 @@ group, message-id, or subject is ever a label, so the cardinality is bounded. Se
 
 ### Recovery-loss series (startup, per reason)
 
-Distinct from the runtime resilience counters above, these gauges report the
-**last recovery's** loss (set at startup from the crash-recovery loss report),
-broken down by `ReasonCode`. They are gauges, not `_total` counters, so they are
-excluded from the frozen counter set by construction, but they are part of the
-same "no silent loss" contract: a torn or corrupt tail dropped at recovery is
-always reported, never silently accepted.
+Distinct from the runtime resilience counters above, these gauges report what was lost
+**since the broker was started**, in all of its logs together, broken down by
+`ReasonCode`: what the start has found, and what a named stream has lost that was opened
+again since. They are gauges, not `_total` counters, so they are excluded from the frozen
+counter set by construction, but they are part of the same "no silent loss" contract: a
+torn or corrupt tail dropped at recovery is always reported, never silently accepted. The
+broker's log says which log it was, with one line for each segment. The logs that only a
+cluster has, for its own state and for copies of another node's messages, are not in these
+figures.
 
 ```
-ironbus_recovery_truncated_bytes              total bytes dropped at the last recovery (the grand total, includes torn tails)
-ironbus_recovery_data_loss_bytes              bytes of REAL data loss at the last recovery (the total with torn_tail excluded)
+ironbus_recovery_truncated_bytes              total bytes dropped (the grand total, includes torn tails)
+ironbus_recovery_data_loss_bytes              bytes of REAL data loss (the total with torn_tail excluded)
 ironbus_streams_unavailable                   named streams that are not available, or that take no messages after a failed disk operation
-ironbus_recovery_loss_bytes{reason=...}       bytes dropped at the last recovery, by reason
-ironbus_recovery_loss_records{reason=...}     records dropped at the last recovery, by reason
+ironbus_recovery_loss_bytes{reason=...}       bytes dropped, by reason
+ironbus_recovery_loss_records{reason=...}     records dropped, by reason
 ironbus_quarantine_bytes                      persisted on-disk bytes of the forensic quarantine store (surviving restart)
 ironbus_shared_wal_undecodable_records        durable shared-WAL records with an absent/invalid stream tag at the last open (#1130)
 ```
-
-**Byte-granularity scope (honest):** the `ironbus_recovery_truncated_bytes` /
-`ironbus_recovery_loss_*` gauges report the **root log's** recovery loss (the
-report the offline `ironbus verify` equality is pinned against). A named
-stream's, the shared WAL's, or a partition sub-log's recovery loss reaches the
-metrics surface through the **recovery-EVENT counters** above (#1130: every
-recovery path's loss events count toward the runs/torn-tail/corruption family),
-with per-path byte totals in the recovery log lines and the durable loss reports.
 
 `ironbus_shared_wal_undecodable_records` (#1130) is the shared WAL's cross-stream
 twin of `ironbus_recovery_truncated_bytes`: durable records whose stored stream
@@ -250,31 +225,25 @@ ironbus_in_flight                    leased but not yet acked
 ironbus_writer_healthy               1 live, 0 frozen (the integrity-freeze gauge)
 ironbus_transactions_open            transactions that nobody has committed or rolled back yet (#640)
 ironbus_last_dead_lettered_offset    offset of the most recent dead-letter (-1 if none)
-ironbus_records_skipped              records lost to recovery loss (the durable loss report total), reconciled to max(snapshot, durable loss report) so it never resumes lower than before a crash (#307)
-ironbus_bytes_skipped                bytes lost to recovery loss, reconciled to max(snapshot, durable loss report) so it never resumes lower than before a crash (#307)
-ironbus_last_skip_offset             highest log offset any skip/loss event reached, reconciled to max(checkpoint, replay) (#307)
+ironbus_records_skipped              records lost at all starts so far, in all logs (#307)
+ironbus_bytes_skipped                the bytes of these records (#307)
+ironbus_last_skip_offset             highest offset any skip/loss event reached in the default stream or for a consumer (#307)
 ironbus_group_committed_offset{group=...}   per-work-group committed offset
 ironbus_group_consumer_lag{group=...}       per-work-group lag
 ironbus_group_in_flight{group=...}          per-work-group in-flight depth
 ```
 
 `ironbus_records_skipped` and `ironbus_bytes_skipped` are the **recovery-loss**
-record-count and byte-span gauges (the durable loss report totals). They are
-gauges (not `_total`), so they are outside the frozen counter set, but they are
-fully **checkpoint-plus-replay reconciled**: on open each is raised to
-`max(snapshot, replay-from-the-durable-loss-report)`, so neither resumes lower
-than before a crash, and a raise increments
-`ironbus_counter_checkpoint_repair_total`.
+totals since the data directory was created. They are gauges (not `_total`), so they
+are outside the frozen counter set. Each start adds what it has found, and so does a
+named stream that is opened again. An unfinished write at the end of a log counts as one
+record, although nobody was told that it was stored.
 
-`ironbus_last_skip_offset` is the highest log offset any skip/loss event reached
-(a high-water mark). Its **replay** value is the offset at which the log goes on
-behind the last loss: the recovered head if recovery dropped the end of the active
-segment, else the offset behind the last damaged message in a finished segment that
-was given up. On open it is raised to `max(checkpoint, replay)`, so its
-recovery-derived contribution is reconciled across a restart; its runtime
-contributions (raised to `earliest_retained` on a below-earliest truncation, and to
-the end of the damage when a group is moved past damaged messages) are not
-replay-derivable and keep only the #306 snapshot lower bound.
+`ironbus_last_skip_offset` is a high-water mark. A start raises it to the offset at which
+the log of the default stream goes on after its last loss: the recovered head if recovery
+dropped the end of the active segment, else the offset after the last damaged message in
+a finished segment that was given up. While the broker runs, a consumer raises it that is
+moved past messages: to `earliest_retained` if they are gone, or to the end of the damage.
 
 The fsync latency histogram is `ironbus_fsync_seconds` (cumulative `le` buckets,
 plus `_sum` and `_count`): the produce-time durability-barrier latency. A latency
