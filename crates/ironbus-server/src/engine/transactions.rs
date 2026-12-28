@@ -62,6 +62,30 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         store.ok_or(EngineError::Txn(TxnError::UnknownTxn))
     }
 
+    /// Why the log of the transactions has stopped, that is, takes nothing until the next start ([`Log::freeze_reason`]).
+    pub(super) fn why_transactions_stopped(&self) -> Option<&str> {
+        self.txn.as_ref()?.log().freeze_reason()
+    }
+
+    /// Refuses what has to be written down if the log of the transactions has stopped.
+    ///
+    /// # Errors
+    /// [`EngineError::TransactionsStopped`]. Unlike the error of the log, it does not end the connection of the producer, because
+    /// everything else goes on.
+    fn check_transactions_go_on(&self) -> Result<(), EngineError> {
+        let Some(reason) = self.why_transactions_stopped() else {
+            return Ok(());
+        };
+        let reason = reason.to_string();
+        Err(EngineError::TransactionsStopped { reason })
+    }
+
+    /// What a producer hears if something about a transaction could not be written down because of `error`. If that has stopped
+    /// the log of the transactions, it hears the same as all others after it.
+    fn transactions_failed(&self, error: EngineError) -> EngineError {
+        self.check_transactions_go_on().err().unwrap_or(error)
+    }
+
     /// How far a transaction is.
     fn txn_state(&self, txn_id: &[u8]) -> Result<TxnState, EngineError> {
         let store = self.txn.as_ref();
@@ -119,6 +143,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
             return Ok(());
         }
+        self.check_transactions_go_on()?;
         self.check_tenant_transactions(txn_id)?;
         if !self.stream_exists(stream) {
             self.check_stream_cap(&id)?;
@@ -126,7 +151,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.reserve_tenant_bytes(&id, self.committed_len(txn_id, stream, message))?;
         let message = &self.with_a_time(message);
         let stored = self.store_prepared(txn_id, &id, message, group);
-        stored.map_err(|error| self.append_failed(&LogId::of(id), error))?;
+        stored.map_err(|error| {
+            let error = self.append_failed(&LogId::of(id), error);
+            self.transactions_failed(error)
+        })?;
         self.count_tenant_transaction(txn_id, true);
         self.refused_for_space_at = None;
         Ok(())
@@ -200,12 +228,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     where
         F: Clone,
     {
-        let store = self.txn_store()?;
-        if !store.log().is_writable() {
-            // A sync has failed there. So the next start could find that the transaction is rolled back.
-            return Err(EngineError::Storage(StorageError::WriterFrozen));
-        }
-        let half = store.message(txn_id).cloned();
+        // If a sync has failed there, the next start could find that the transaction is rolled back.
+        self.check_transactions_go_on()?;
+        let half = self.txn_store()?.message(txn_id).cloned();
         let half = half.ok_or(EngineError::Txn(TxnError::UnknownTxn))?;
         let producer_id = numbered::producer_of_txn(txn_id);
         let number = DedupRequest {
@@ -391,6 +416,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         txn_ids: &[Vec<u8>],
         outcome: TxnOutcome,
     ) -> Result<(), EngineError> {
+        self.check_transactions_go_on()?;
         let store = self.txn_store()?;
         let message = txn_ids.iter().map(|txn_id| store.message(txn_id));
         let streams = message.map(|message| message.map(|message| message.stream.clone()));
@@ -403,7 +429,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // If it is rolled back, there is room for another message.
             self.end_tenant_pause(&stream);
         }
-        Ok(result?)
+        result.map_err(|error| self.transactions_failed(error.into()))
     }
 
     fn log_unfinished(&mut self, transactions: usize, error: &EngineError) {

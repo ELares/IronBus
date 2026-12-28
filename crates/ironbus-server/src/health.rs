@@ -358,6 +358,7 @@ where
     // The health-shed counters (#953), health-owned on this loop's stack (like `in_flight`): the
     // accept loop increments them on a shed and the `/metrics` handler reads them under the scope.
     let shed = HealthShedCounters::default();
+    let mut throttle = crate::obs::Throttle::default();
     // A THREAD SCOPE, so each handler may borrow the loop's `engine`/`clock`/beacons by reference
     // (no `'static`/clone required) while the scope GUARANTEES every outstanding handler is joined
     // before `serve_health_connz_draining` returns — preserving graceful shutdown: when `shutdown`
@@ -426,8 +427,13 @@ where
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(ACCEPT_POLL);
                 }
-                // A transient accept failure must not tear the listener down.
-                Err(_) => std::thread::sleep(ACCEPT_POLL),
+                // A failure must not end the loop. Most likely too many files are open, and some are closed soon.
+                Err(error) => {
+                    if let Some(held_back) = throttle.admit(clock.now_monotonic_nanos()) {
+                        tracing::warn!(%error, held_back, "cannot accept a connection on the health port");
+                    }
+                    std::thread::sleep(ACCEPT_POLL);
+                }
             }
         }
     });
@@ -2176,7 +2182,7 @@ fn recovery_data_loss_lines(data_loss_bytes: u64) -> String {
 /// streams can be used, so this and the log are what tells an operator.
 fn unavailable_streams_lines(unavailable: usize) -> String {
     format!(
-        "# HELP ironbus_streams_unavailable Named streams that are not available, for example because their files are damaged, or that take no messages because the disk has failed. The log says why.\n\
+        "# HELP ironbus_streams_unavailable Named streams that are not available, for example because their files are damaged, or that take no messages because the disk has failed. The log of the transactions counts, too. The broker's log says why.\n\
          # TYPE ironbus_streams_unavailable gauge\n\
          ironbus_streams_unavailable {unavailable}\n"
     )

@@ -165,6 +165,13 @@ fn a_connection_waits_for_a_file() {
     let told = std::iter::from_fn(|| broker.log.recv_timeout(PATIENCE).ok());
     let told = told.take(100).find(|line| is_told(line)).unwrap();
     assert!(told.contains("open files"), "{told}");
+    // Whoever looks after the broker cannot get through now either, and has to find out why.
+    let probe = TcpStream::connect(&health).unwrap();
+    let told = std::iter::from_fn(|| broker.log.recv_timeout(PATIENCE).ok());
+    let on_health_port = "cannot accept a connection on the health port";
+    let told = told.take(100).find(|line| line.contains(on_health_port));
+    assert!(told.unwrap().contains("open files"));
+    let connections = (connections, probe);
 
     let publish = move || {
         let config = ClientConfig {

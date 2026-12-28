@@ -186,7 +186,8 @@ closed to stay within `--max-open-streams`. It also counts a partitioned stream 
 it exists: a crash interrupted its creation, and the start had no space for the rest; or creating it
 failed, and the part could not be removed. And it counts a stream that has refused a message because a disk
 operation on its log has failed, such as a sync: it takes no more messages until the broker is restarted
-([RECOVERY.md section 8.6](RECOVERY.md)). `/readyz` stays at
+([RECOVERY.md section 8.6](RECOVERY.md)). The log of the transactions counts like a stream if that happens to
+it: then nobody can begin or end a transaction until a restart. `/readyz` stays at
 200, because all other streams are served, but its text has the number too. The broker's log
 names each of these streams once, with the reason, and [RECOVERY.md section 3.6](RECOVERY.md)
 says what to do. It is `0` again once the damage is repaired or accepted, or there is space,
@@ -867,7 +868,7 @@ These events go with the metrics above and say where and why. The names are the 
 | `compacted the log` | info | `log`, `segments`, `messages_kept`, `messages_dropped`, `needs_space` | A pass of the compaction is over ([COMPACTION.md](COMPACTION.md)). It has written `segments` again. `needs_space` says that it left some out because the disk does not have enough space for them. Not logged if it has changed nothing. |
 | `transactions are rolled back because nobody has ended them in time` | warn | `transactions`, `stream`, `timeout_ms`, `held_back` | After `--txn-timeout-ms`. Nobody gets their messages. `stream` is that of one of them ([RECOVERY.md](RECOVERY.md) section 9.4). |
 | `transactions stay open for now, because the broker cannot find out or write down what became of them` | warn | `transactions`, `error`, `held_back` | Found at the start, or when their time is over. For example, the disk is full, or a stream is not available. The broker tries it again later. |
-| `cannot accept a connection` | warn | `error`, `held_back` | If too many files are open, the connection waits until there is a free one, but macOS closes it ([CONFIG.md](CONFIG.md#open-files)). |
+| `cannot accept a connection` | warn | `error`, `held_back` | If too many files are open, the connection waits until there is a free one, but macOS closes it ([CONFIG.md](CONFIG.md#open-files)). The same can happen `on the health port`. |
 | `refused a connection, because there are too many` | warn | `max_connections`, `held_back` | There are as many as `--max-connections` allows. Clients that do nothing make room for new ones ([CONTRACTS.md](CONTRACTS.md#how-long-a-client-can-be-silent)). |
 | `refusing a link from another cluster: too many are open` | warn | `limit`, `held_back` | The port for links between clusters has as many connections as `--max-connections` allows ([TRANSPORT.md](TRANSPORT.md#26-the-port-for-links-between-clusters)). |
 | `a replica cannot store what its leader has sent; trying again` | warn | `partition`, `error`, `held_back` | A cluster node cannot keep up with the leader of the partition, for example because its disk is full. It tries again every second. Until it succeeds, messages that need its confirmation (quorum) wait. |

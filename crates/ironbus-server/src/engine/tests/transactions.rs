@@ -640,7 +640,8 @@ fn a_transaction_whose_message_is_stored_is_not_rolled_back() {
 }
 
 /// After a failed sync, nobody knows what the disk has. So the start after that could find that the transaction is rolled back,
-/// or not find it at all.
+/// or not find it at all. The producers keep their connections, because everything else goes on, and the broker says that
+/// something is wrong.
 #[test]
 fn a_commit_needs_to_know_what_is_on_the_disk() {
     type Request = fn(&mut TestEngine<FaultFs<Fs>>) -> Result<(), EngineError>;
@@ -651,18 +652,34 @@ fn a_commit_needs_to_know_what_is_on_the_disk() {
         let mut e = start(&fs, &config(10, 5));
         prepare(&mut e, b"id", "", 0).unwrap();
         control.set_fail_sync(true);
-        assert!(request(&mut e).is_err());
+        assert_eq!(e.unavailable_streams(), 0);
+        assert!(request(&mut e).is_err_and(|error| !error.is_fatal()));
         control.set_fail_sync(false);
         for _ in 0..2 {
-            assert!(e.txn_commit(b"id").is_err_and(|e| e.is_fatal()));
-            assert!(e.txn_rollback(b"id").is_err_and(|e| e.is_fatal()));
+            for refused in [
+                e.txn_commit(b"id").map(|_| ()),
+                e.txn_rollback(b"id"),
+                e.txn_answer(b"id", Commit, GROUP),
+                prepare(&mut e, b"new", "", 2),
+            ] {
+                let error = refused.unwrap_err();
+                assert!(!error.is_fatal(), "{error}");
+                assert_eq!(error.code().as_str(), "ERR_STORAGE");
+                let text = error.to_string();
+                let is_clear = text
+                    .starts_with("transactions are not available until the broker is restarted (");
+                assert!(is_clear, "{text}");
+            }
         }
+        assert_eq!(e.unavailable_streams(), 1);
+        assert!(e.is_healthy());
         assert_eq!(e.flushed_offset(), Offset::ZERO);
+        publish_to(&mut e, "orders", b"");
         drop(e);
 
         disk.simulate_power_loss();
         let mut e = start(&disk, &config(10, 5));
-        assert_eq!(e.open_transactions(), 1);
+        assert_eq!((e.open_transactions(), e.unavailable_streams()), (1, 0));
         assert_eq!(e.txn_commit(b"id").unwrap(), Offset::ZERO);
     }
 }
