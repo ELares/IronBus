@@ -1056,6 +1056,19 @@ impl Session {
         }
     }
 
+    /// The group that a client means by `group` on `stream`. If another tenant shares the stream with it (`is_import`), the
+    /// group gets the name of the tenant that reads, so it is not a group of the other one. Of its own streams, only the
+    /// default one has a group for whoever names none.
+    fn group_on(&self, stream: &str, is_import: bool, group: &str) -> String {
+        if is_import {
+            self.scope_group_under_self(group)
+        } else if stream == self.default_stream() {
+            self.own_group(group)
+        } else {
+            group.to_string()
+        }
+    }
+
     /// The group that a client means by `group` on the stream that this connection reads. In a stream of another tenant
     /// it is scoped, so that it is not a group of that tenant. An empty name stands for the [`Session::default_group`].
     fn group_here(&self, group: &str) -> String {
@@ -4770,20 +4783,20 @@ impl Session {
         if !self.can_ask_for_group(group.as_bytes(), decoded.ephemeral, out) {
             return Ok(());
         }
-        // #765/#1163: a tenant can only name its own streams and those that another tenant shares with it. In one of those,
-        // the group gets the name of the tenant that reads, so it is not a group of the other one.
-        let (stream, group) = if stream.is_empty() {
-            (self.default_stream(), self.own_group(group))
+        // #765/#1163: a tenant can only name its own streams and those that another tenant shares with it.
+        let (stream, is_import) = if stream.is_empty() {
+            (self.default_stream(), false)
         } else {
             match self.resolve_stream_for(stream, crate::tenant::Access::Subscribe) {
                 Resolved::Denied => {
                     reply_import_not_granted(out);
                     return Ok(());
                 }
-                Resolved::Cross { name, .. } => (name, self.scope_group_under_self(group)),
-                Resolved::Local(name) => (name, group.to_string()),
+                Resolved::Cross { name, .. } => (name, true),
+                Resolved::Local(name) => (name, false),
             }
         };
+        let group = self.group_on(&stream, is_import, group);
         let to = Subscription {
             partition: decoded.partition,
             is_ephemeral: decoded.ephemeral,
@@ -5083,17 +5096,15 @@ impl Session {
             // later binding can change that, but not for a consumer that has subscribed before.
             //
             // #765/#1163: a tenant only gets its own subjects and those that another tenant shares with it. For those, it is
-            // about the streams of that tenant, and the group gets the name of the tenant that reads.
-            let (pattern, owner, group) =
+            // about the streams of that tenant.
+            let (pattern, owner, is_import) =
                 match self.resolve_subject_for(subject, crate::tenant::Access::Subscribe) {
                     Resolved::Denied => {
                         reply_import_not_granted(out);
                         return Ok(());
                     }
-                    Resolved::Cross { owner, name } => {
-                        (name, Some(owner), self.scope_group_under_self(group))
-                    }
-                    Resolved::Local(name) => (name, self.tenant.clone(), group.to_string()),
+                    Resolved::Cross { owner, name } => (name, Some(owner), true),
+                    Resolved::Local(name) => (name, self.tenant.clone(), false),
                 };
             let default_stream = match &owner {
                 Some(tenant) => tenant.scope_stream(""),
@@ -5104,6 +5115,7 @@ impl Session {
                 let stream = e.covering_named_stream_for_filter(&its_pattern, owner.as_ref());
                 stream.map_or(default_stream, |id| id.name().to_string())
             })?;
+            let group = self.group_on(&stream, is_import, group);
             let to = Subscription {
                 filter: Some(&pattern),
                 ..Subscription::to(&stream, &group)
@@ -5123,17 +5135,14 @@ impl Session {
         // subject is EXPORTER-scoped so the single-home resolve binds the EXPORTER's covering stream,
         // with the group scoped under the IMPORTER for cursor isolation. An unbound-within-tenant
         // subject is the standard NoStreamForSubject reject; an alias with no export → typed reject.
-        let (subject, owner, group, is_import) =
+        let (subject, owner, is_import) =
             match self.resolve_subject_for(subject, crate::tenant::Access::Subscribe) {
                 Resolved::Denied => {
                     reply_import_not_granted(out);
                     return Ok(());
                 }
-                Resolved::Cross { owner, name } => {
-                    let group = self.scope_group_under_self(group);
-                    (name, Some(owner), group, true)
-                }
-                Resolved::Local(name) => (name, self.tenant.clone(), group.to_string(), false),
+                Resolved::Cross { owner, name } => (name, Some(owner), true),
+                Resolved::Local(name) => (name, self.tenant.clone(), false),
             };
         // #811 C3: resolve the subject OFF the actor (parity with `PubSubject`), on this connection
         // thread, through the generation-guarded cache against the engine's SHARED wait-free snapshot.
@@ -5151,6 +5160,7 @@ impl Session {
                 return Ok(());
             }
         };
+        let group = self.group_on(stream.name(), is_import, group);
         let to = Subscription {
             // The other tenant shares the messages with this subject, not the stream that they are in.
             filter: is_import.then_some(subject.as_str()),
@@ -20684,6 +20694,44 @@ pub(crate) mod tests {
                     let (offset, generation) = delivered_tokens(&got)[0];
                     let status = send(&mut s, &e, &ack(AckOp::Ack, offset, generation)).unwrap();
                     assert_eq!(one_response(&status), (FrameType::AckStatus, vec![1]));
+                }
+            }
+        }
+
+        /// That is so, too, if it subscribes by subject. On another stream, it has to name a group.
+        #[test]
+        fn a_subject_of_the_default_stream_needs_no_group() {
+            let tier = wire::ConsumeTier::Work;
+            for (token, stream, group) in [(ACME, "acme", "acme/"), (OPERATOR, "", "")] {
+                for (mode, subjects) in [["news.a", "orders.a"], ["news.*", "orders.*"]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let e = DirectEngine::new(engine());
+                    let mut s = session(&e, token, tier, 1);
+                    let mut answer = |request: &[u8]| {
+                        let reply = send(&mut s, &e, request).unwrap();
+                        one_response(&reply).0
+                    };
+                    for (stream, pattern) in [("", "news.*"), ("orders", "orders.*")] {
+                        let bind = bind_frame(stream.as_bytes(), pattern.as_bytes());
+                        assert_eq!(answer(&bind), FrameType::Ok);
+                    }
+                    let published = answer(&pubsub_frame(b"news.a", b"message"));
+                    assert_eq!(published, FrameType::PubAck);
+                    let [of_default, of_orders] = subjects.map(|subject| {
+                        let mode = u8::try_from(mode).unwrap();
+                        answer(&subsub_frame(subject.as_bytes(), b"", mode))
+                    });
+                    assert_eq!(of_default, FrameType::Ok, "{stream:?}, {mode}");
+                    assert_eq!(of_orders, FrameType::Err, "{stream:?}, {mode}");
+
+                    let got = flow(&mut s, &e, 10);
+                    assert_eq!(delivered_payloads(&got), [b"message"]);
+                    let (offset, generation) = delivered_tokens(&got)[0];
+                    send(&mut s, &e, &ack(AckOp::Ack, offset, generation)).unwrap();
+                    let position = e.engine_mut().committed_offset_in_stream(stream, group);
+                    assert_eq!(position.get(), 1, "{stream:?}, {mode}");
                 }
             }
         }
