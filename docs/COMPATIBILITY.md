@@ -392,15 +392,11 @@ enforcement, and the registry is the allocation document on top of them.
 These compatibility features are specified by #132 / #126 (or the README/diagrams) but are
 verifiably ABSENT from the code today. They MUST NOT be assumed present.
 
-- **Capability and version negotiation in Connect/Info (PARTIAL).** The handshake bodies now
-  carry the #292 per-consumer CREDIT negotiation (`session.rs` `handle_connect`,
-  `client/lib.rs` `connect_with` sends a `ConnectBody` and parses the `InfoBody`), so the
-  handshake is no longer empty and the per-consumer credit is negotiated `min(client request,
-  server cap)`. What is STILL absent: a `wire_protocol_version` integer, `max_frame_size`,
-  `auth_method`/`auth_blob`, `stream_id`, and a capability bitset. The body is designed to carry
-  them as appended fields (its `body_version` byte and `field_len`-delimited block tolerate
-  unknown trailing bytes), so the `min(client, server)` version pick, the capability list, and
-  capability-gated behavior remain future work that slots into this body without a re-break.
+- **Version negotiation in Connect/Info.** The two bodies carry the credential, the consumer's credit
+  (`min(client request, server cap)`, #292) and flags for abilities: a client only uses what the broker
+  says it knows, and the other way round. What is STILL absent: a `wire_protocol_version` integer and
+  `max_frame_size`. The bodies are designed to carry them as appended fields (the `body_version` byte and
+  the `field_len`-delimited block tolerate unknown trailing bytes), so they slot in without a re-break.
 - **A negotiated per-connection `max_frame_size`.** The decoder supports a tightening cap
   (`decode_frame_with_cap`), but no value is negotiated; every connection uses the absolute
   `MAX_FRAME_LEN`. (It would be a future field of the #292 handshake body.)
@@ -415,10 +411,6 @@ verifiably ABSENT from the code today. They MUST NOT be assumed present.
   registry table above), but there is still no code that REWRITES v1 bytes into a future layout: a v1
   reader refuses any other version outright, and a real cross-major migrator is future work. `migrate`
   makes the bump explicit and fail-closed; it does not yet perform an in-place conversion.
-- **At-rest encryption (the consumer of the never-recycle id rule).** ADR 0002 exists because
-  of the at-rest AEAD nonce (#18), but at-rest encryption itself is not implemented (see
-  [THREAT_MODEL.md](THREAT_MODEL.md)); the never-recycle rule is enforced today regardless, as
-  forward-protection.
 
 ## Discrepancies with the #132 intent
 

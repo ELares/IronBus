@@ -105,9 +105,8 @@ and it does not imply that surface changes shape. The byte coordinates it adds
 sit inside fields the on-disk format already reserves, so the #4 record framing,
 the #5 checksum scope, the #6 publish path, and the segment-rolling contract are
 all preserved. This document is the authority for the at-rest encryption
-contract; the README "encryption at rest" bullet and the THREAT_MODEL
-"specified controls not yet implemented" row are summaries that point here. Where
-they differ, this document is canonical.
+contract; the README "encryption at rest" bullet and the THREAT_MODEL rows are
+summaries that point here. Where they differ, this document is canonical.
 
 ---
 
