@@ -89,6 +89,7 @@ mod numbered;
 mod poll;
 mod recent;
 mod saving;
+mod steps;
 mod tenant_limits;
 mod transactions;
 mod waiting;
@@ -101,6 +102,7 @@ pub(crate) use numbered::{
     is_reserved_producer, producer_of_importer, ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN,
 };
 use recent::RecentMessages;
+pub(crate) use steps::{Abilities, Step, StepEnd};
 use tenant_limits::GroupLimit;
 pub(crate) use waiting::Waiter;
 use waiting::Waiting;
@@ -10500,6 +10502,7 @@ mod tests {
     mod numbered;
     mod pause;
     mod poll;
+    mod steps;
     mod tenant_limits;
     mod transactions;
     mod waiting;

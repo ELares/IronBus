@@ -574,6 +574,29 @@ fn a_consumer_is_free_again_when_others_have_got_its_messages() {
     }
 }
 
+/// For a short message, the trip to the thread of the engine takes longer than all the rest. So one trip is for many messages.
+#[test]
+fn a_consumer_gets_many_messages_with_few_trips_to_the_engine() {
+    for kind in KINDS {
+        for verb in [FrameType::Flow, FrameType::Fetch] {
+            let [for_one, for_many] = [1, 60].map(|messages| {
+                let config = EngineConfig {
+                    consumer_credit: 60,
+                    max_in_flight: 60,
+                    ..test_config()
+                };
+                let broker = Broker::open(kind, InMemoryFs::new(), config, messages);
+                let mut consumer = broker.consumer();
+                let before = broker.e.trips();
+                let count = consumer.get_by(verb, messages.into()).len();
+                assert_eq!(count, usize::from(messages), "{kind}, {verb:?}");
+                broker.e.trips() - before
+            });
+            assert!(for_many <= for_one + 2, "{kind}, {verb:?}: {for_many}");
+        }
+    }
+}
+
 /// A consumer gets a message with its first request, although there are many before it that nobody gets any more. An
 /// empty answer would mean that there is none.
 #[test]

@@ -23,23 +23,22 @@ use crate::actor::{
 use crate::cluster::dataplane::FollowerReadOutcome;
 use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
-    is_reserved_producer, producer_of_importer, AppendOutcome, DamageGap, Destination, Engine,
-    EngineError, GroupRef, Poll, Settled, Size, StreamBatch, StreamGap, StreamPart, StreamRawBatch,
-    Streaming, Subscription, Waiter, Window,
+    is_reserved_producer, producer_of_importer, Abilities, AppendOutcome, DamageGap, Delivery,
+    Destination, Engine, EngineError, GroupRef, Poll, Settled, Size, Step, StepEnd, StreamBatch,
+    StreamGap, StreamPart, StreamRawBatch, Streaming, Subscription, Waiter, Window,
 };
 // The Linux `sendfile(2)` zero-copy Tier-S types (#1034 / #658). Gated on `target_os = "linux"` — the
 // only target the splice path compiles on; every other target takes the userspace copy path and never
 // references these (so the import would be unused there under `-D warnings`).
 #[cfg(target_os = "linux")]
 use crate::engine::{SpliceSource, StreamFdBatch};
-use crate::obs::{Severity, SpanRecord};
+use crate::obs::{Severity, SpanRecord, SpanSink};
 use bytes::Bytes;
 use ironbus_core::binding::{single_home, Resolution};
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::BodyChecksums;
 use ironbus_core::compress::{
-    decompress_payload, read_descriptor, validate_descriptor_shape, NoDictionaries,
-    DEFAULT_MAX_DECOMPRESSED_BYTES,
+    decompress_payload, validate_descriptor_shape, NoDictionaries, DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
 use ironbus_core::confirm::{ConfirmStatus, ReadyConfirm};
 use ironbus_core::dedup::{MAX_MSG_ID_LEN, MAX_PRODUCER_ID_LEN};
@@ -221,7 +220,7 @@ pub(crate) enum Silence {
 
 /// A CONTIGUOUS run of leased Tier-W records staged for ONE zero-copy `DeliverBatch` (#546, M1-I8).
 ///
-/// The batched Tier-W delivery path drains records through the SAME per-record [`Session::poll_next`]
+/// The batched Tier-W delivery path drains records through the SAME per-record [`Engine::poll_group`]
 /// the unbatched path uses. So every lease, ack/nack, visibility timeout, redelivery, `MaxDeliver`/DLQ,
 /// and `key_shared` routing stays as it is. It
 /// stages each `Poll::Message` here instead of framing a `Deliver` immediately. A run only ever holds
@@ -285,13 +284,8 @@ impl StagedRun {
     /// extends in LOCKSTEP with the records, so `generations[i]` always names the claim generation of
     /// the record at `first_offset + i` (#1168).
     fn push(&mut self, record: OwnedRecord, generation: u64) {
-        let len = record.encoded_len();
-        self.bytes = self.bytes.saturating_add(len);
-        // Each message comes from a read of its own. There can be thousands in a batch, so the short ones must not keep what
-        // was read together with them.
-        let is_short = len < 4096;
-        self.records
-            .push(if is_short { record.detached() } else { record });
+        self.bytes = self.bytes.saturating_add(record.encoded_len());
+        self.records.push(record);
         self.generations.push(generation);
     }
 
@@ -363,6 +357,18 @@ impl Portions {
         let quarter = usize::try_from(budget / 4).unwrap_or(usize::MAX);
         quarter.clamp(least, self.part)
     }
+}
+
+/// How a client gets the messages of its group.
+struct Way {
+    /// A client that knows batches gets messages that follow each other in one frame (#546), if they have at most this many
+    /// bytes together. They wait in [`GroupAnswer::run`] until something else comes, or the next one would be too much. A
+    /// batch has the messages as they are stored, so there is a compressed one in it only if the client can read it (#1066).
+    /// `None` for all other clients.
+    batch_bytes: Option<usize>,
+    spans: Option<SpanSink>,
+    stream: Option<Arc<str>>,
+    group: Option<Arc<str>>,
 }
 
 /// Why a search for messages has ended.
@@ -2536,56 +2542,12 @@ impl Session {
         })
     }
 
-    /// Gets the next message for this consumer from what it reads, or what it has to know instead.
-    ///
-    /// Each poll is one round-trip to the actor, so others get their turn in between. It flushes any pending
-    /// produce batch first, so it sees a consistent durable head. Usually, one is enough. But a poll can move the
-    /// group past messages without anything to tell this consumer. Then the next one follows at once, because the
-    /// consumer would take an empty answer to mean that there are no messages.
-    ///
-    /// This does not go on after `quiet_until`, so that no answer takes too long. Then the result is
-    /// [`Poll::Passed`], and the consumer's next request goes on there. `None` stands for [`MAX_QUIET_NANOS`] from
-    /// the first of these polls on.
-    ///
-    /// From `end` on, there is nothing. If there is nothing before that and the consumer `can_wait`, it also learns how
-    /// ([`Engine::wait_for`]).
-    ///
-    /// # Errors
-    /// Returns [`SessionError::ActorGone`] if the actor exited before the poll.
-    fn poll_next<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
-        &self,
-        engine: &E,
-        end: Option<u64>,
-        quiet_until: &mut Option<u64>,
-        can_wait: bool,
-    ) -> Result<(Result<Poll, EngineError>, Option<Waiter>), SessionError> {
-        let member = self.member_id.0;
-        loop {
-            let (poll, waiter, now) = self.with_group(engine, move |e, group| {
-                let now = e.now_monotonic();
-                if end.is_some_and(|end| now >= end) {
-                    return (Ok(Poll::Idle), None, now);
-                }
-                let poll = e.poll_group(group, member);
-                // In the same step, so that nothing can change in between.
-                let waiter = match poll {
-                    Ok(Poll::Idle) if can_wait => e.wait_for(group, member),
-                    _ => None,
-                };
-                (poll, waiter, now)
-            })?;
-            let is_quiet = match &poll {
-                Ok(Poll::Passed) => true,
-                Ok(Poll::Compacted { .. }) => !self.gap_marker_enabled,
-                Ok(Poll::Filtered { .. }) => !self.is_told_about_filtered(),
-                _ => false,
-            };
-            if !is_quiet {
-                return Ok((poll, waiter));
-            }
-            if now >= *quiet_until.get_or_insert(now.saturating_add(MAX_QUIET_NANOS)) {
-                return Ok((Ok(Poll::Passed), None));
-            }
+    /// What the client of this connection understands.
+    fn abilities(&self) -> Abilities {
+        Abilities {
+            reads_compressed: self.compressed_delivery_enabled,
+            knows_compacted: self.gap_marker_enabled,
+            knows_filtered: self.is_told_about_filtered(),
         }
     }
 
@@ -2850,18 +2812,6 @@ impl Session {
         self.deliver_batch_enabled && self.stream.is_empty() && self.part == StreamPart::Whole
     }
 
-    /// How long the payload of this message is for this client. The broker decompresses a compressed one for a client that
-    /// cannot read it (#1066).
-    fn payload_len_for_client(&self, message: &DeliverBody<'_>) -> usize {
-        let is_compressed = RecordFlags::from_bits(message.flags).contains(RecordFlags::COMPRESSED);
-        match read_descriptor(message.payload) {
-            Ok((_, _, len, _)) if is_compressed && !self.compressed_delivery_enabled => {
-                usize::try_from(len).unwrap_or(usize::MAX)
-            }
-            _ => message.payload.len(),
-        }
-    }
-
     /// Sends one message in a `Deliver` frame of its own. A client that cannot read compressed messages gets them
     /// decompressed (#1066). If the message cannot be sent, `out` stays as it was.
     fn send_message(&self, message: &DeliverBody<'_>, out: &mut Vec<u8>) -> Result<(), NotSent> {
@@ -2901,7 +2851,9 @@ impl Session {
                 return;
             }
             let without_payload = stored_len.saturating_sub(message.payload.len());
-            let bytes = without_payload.saturating_add(self.payload_len_for_client(&message));
+            let flags = RecordFlags::from_bits(message.flags);
+            let payload_len = self.abilities().payload_len(flags, message.payload);
+            let bytes = without_payload.saturating_add(payload_len);
             if !answer.has_room_for(bytes) {
                 answer.rest = None;
                 return;
@@ -3308,113 +3260,134 @@ impl Session {
         out: &mut Vec<u8>,
     ) -> Result<Drained, SessionError> {
         let began = out.len();
-        let name = |name: &GroupName| (!name.is_empty()).then(|| Arc::clone(&name.0));
-        let (stream, group) = (name(&self.stream), name(&self.subscription));
-        let spans = engine.span_sink();
-        // A client that knows batches gets messages that follow each other in one frame (#546). They wait in `run` until
-        // something else comes, or the next one would be too much for a batch. A batch has the messages as they are
-        // stored, so there is a compressed one in it only if the client can read it (#1066).
-        let is_batched = self.tierw_batchable();
-        let reads_compressed = self.compressed_delivery_enabled;
-        let batch_bytes = self
-            .portions
-            .part_within(self.credit_ceiling_bytes(engine)?);
-        let fits_a_batch = |record: &OwnedRecord| {
-            let can_be_read = reads_compressed || !record.flags.contains(RecordFlags::COMPRESSED);
-            is_batched && can_be_read && record.encoded_len() <= batch_bytes
-        };
+        let way = self.way(engine)?;
         let end = answer.wanted.deadline.into_iter().chain(answer.until).min();
         let mut scratch = Vec::new();
         let mut quiet_until = answer.wanted.deadline;
-        while answer.found < answer.grant.messages {
+        'answer: while answer.found < answer.grant.messages && answer.bytes < answer.grant.bytes {
             if self.has_enough_to_send(began, out) {
                 return Ok(Drained::Paused);
             }
-            // The size of a message is only known when it is already leased. So the last message can go over the limit,
-            // and a client that holds nothing gets a message of any size.
-            if answer.bytes >= answer.grant.bytes {
-                break;
-            }
-            let run = &mut answer.run;
-            let can_wait = can_wait && out.is_empty() && run.is_empty();
-            let (found, waiter) = self.poll_next(engine, end, &mut quiet_until, can_wait)?;
-            let found = match found {
-                Ok(found) => found,
-                Err(e) if e.is_fatal() => {
-                    reply_err(out, "fatal storage error");
-                    return Err(SessionError::EngineFatal(e));
-                }
-                Err(e) => {
-                    self.log_failed_fetch(engine, &e)?;
-                    if answer.found > 0 {
-                        break;
-                    }
-                    reply_err(out, "fetch failed");
-                    return Ok(Drained::Failed);
-                }
+            // The time for a message begins when it is leased. So the consumer leases no more than what fits into the next part
+            // of the answer, except for the last one.
+            let left_in_batch = way.batch_bytes.unwrap_or(usize::MAX);
+            let left_in_batch = left_in_batch.saturating_sub(answer.run.bytes);
+            let left_in_pass = self.portions.pass.saturating_sub(out.len() - began);
+            let step = Step {
+                abilities: self.abilities(),
+                messages: answer.grant.messages - answer.found,
+                bytes: answer.grant.bytes - answer.bytes,
+                to_send: left_in_pass.min(left_in_batch),
+                end,
+                quiet_until,
+                can_wait: can_wait && out.is_empty() && answer.run.is_empty(),
             };
-            let extends_run = match &found {
-                Poll::Message(d) => {
-                    let bytes = run.bytes.saturating_add(d.record.encoded_len());
-                    let follows = d.offset.get() == run.next_offset();
-                    follows && fits_a_batch(&d.record) && bytes <= batch_bytes
+            let member = self.member_id.0;
+            let found =
+                self.with_group(engine, move |e, group| e.poll_step(group, member, step))?;
+            quiet_until = found.quiet_until;
+            for poll in found.polls {
+                match poll {
+                    Ok(Poll::Message(message)) => {
+                        self.add_message(engine, answer, message, &way, out)?;
+                    }
+                    Ok(notice) => {
+                        // The client gets everything in the order in which it was found.
+                        let sent = self.flush_run(engine, &mut answer.run, out)?;
+                        answer.delivered = answer.delivered.saturating_add(sent);
+                        answer.found += 1;
+                        self.send_notice(&notice, &mut scratch, out);
+                    }
+                    Err(e) if e.is_fatal() => {
+                        reply_err(out, "fatal storage error");
+                        return Err(SessionError::EngineFatal(e));
+                    }
+                    Err(e) => {
+                        self.log_failed_fetch(engine, &e)?;
+                        if answer.found > 0 {
+                            break 'answer;
+                        }
+                        reply_err(out, "fetch failed");
+                        return Ok(Drained::Failed);
+                    }
                 }
-                _ => false,
-            };
-            if !extends_run {
-                // The client gets everything in the order in which it was found.
-                let sent = self.flush_run(engine, run, out)?;
-                answer.delivered = answer.delivered.saturating_add(sent);
             }
-            match found {
-                Poll::Message(d) => {
-                    answer.found += 1;
-                    let (record, token) = (d.record, d.token);
-                    let (offset, generation) = (d.offset.get(), token.generation);
-                    let message = deliver_body(&record, offset, generation);
-                    let size = self
-                        .payload_len_for_client(&message)
-                        .saturating_add(message.key.len())
-                        .saturating_add(message.headers.len());
-                    let is_staged = fits_a_batch(&record);
-                    if !is_staged {
-                        if self.send_message(&message, out).is_err() {
-                            // It comes again when its time is over. Another client of the group may be able to read it.
-                            self.with_group(engine, move |e, group| {
-                                e.mark_undelivered(group, &token);
-                            })?;
-                            continue;
-                        }
-                        answer.delivered = answer.delivered.saturating_add(1);
-                    }
-                    if let Some(sink) = &spans {
-                        let span = consume_span(&record.headers);
-                        sink.emit(span.with_names(stream.clone(), group.clone()));
-                    }
-                    let size = u64::try_from(size).unwrap_or(u64::MAX);
-                    answer.bytes = answer.bytes.saturating_add(size);
-                    if is_staged {
-                        if run.is_empty() {
-                            run.begin(offset, generation);
-                        }
-                        run.push(record, generation);
-                    }
-                }
-                Poll::Idle => match waiter {
-                    Some(waiter) => return Ok(Drained::Nothing(waiter)),
-                    None => break,
-                },
-                // There is more to look at, but the client should not wait any longer for its answer.
-                Poll::Passed => break,
-                notice => {
-                    answer.found += 1;
-                    self.send_notice(&notice, &mut scratch, out);
-                }
+            match found.end {
+                StepEnd::Full => {}
+                StepEnd::Nothing(Some(waiter)) => return Ok(Drained::Nothing(waiter)),
+                StepEnd::Nothing(None) | StepEnd::Late => break,
             }
         }
         let sent = self.flush_run(engine, &mut answer.run, out)?;
         answer.delivered = answer.delivered.saturating_add(sent);
         Ok(Drained::Enough)
+    }
+
+    /// How this client gets the messages of its group.
+    fn way<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+        &mut self,
+        engine: &E,
+    ) -> Result<Way, SessionError> {
+        let name = |name: &GroupName| (!name.is_empty()).then(|| Arc::clone(&name.0));
+        let batch_bytes = self
+            .portions
+            .part_within(self.credit_ceiling_bytes(engine)?);
+        Ok(Way {
+            batch_bytes: self.tierw_batchable().then_some(batch_bytes),
+            spans: engine.span_sink(),
+            stream: name(&self.stream),
+            group: name(&self.subscription),
+        })
+    }
+
+    /// Adds a message to the answer.
+    fn add_message<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+        &mut self,
+        engine: &E,
+        answer: &mut GroupAnswer,
+        message: Delivery,
+        way: &Way,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SessionError> {
+        let (record, token) = (message.record, message.token);
+        let (offset, generation) = (message.offset.get(), token.generation);
+        let (client, stored) = (self.abilities(), record.encoded_len());
+        let can_be_read =
+            client.reads_compressed || !record.flags.contains(RecordFlags::COMPRESSED);
+        let batch_bytes = way
+            .batch_bytes
+            .filter(|most| can_be_read && stored <= *most);
+        let run = &mut answer.run;
+        let extends_run = batch_bytes.is_some_and(|most| {
+            offset == run.next_offset() && run.bytes.saturating_add(stored) <= most
+        });
+        if !extends_run {
+            let sent = self.flush_run(engine, run, out)?;
+            answer.delivered = answer.delivered.saturating_add(sent);
+        }
+        answer.found += 1;
+        if batch_bytes.is_none() {
+            let message = deliver_body(&record, offset, generation);
+            if self.send_message(&message, out).is_err() {
+                // It comes again when its time is over. Another client of the group may be able to read it.
+                self.with_group(engine, move |e, group| e.mark_undelivered(group, &token))?;
+                return Ok(());
+            }
+            answer.delivered = answer.delivered.saturating_add(1);
+        }
+        if let Some(sink) = &way.spans {
+            let span = consume_span(&record.headers);
+            sink.emit(span.with_names(way.stream.clone(), way.group.clone()));
+        }
+        let size = u64::try_from(client.size_of(&record)).unwrap_or(u64::MAX);
+        answer.bytes = answer.bytes.saturating_add(size);
+        if batch_bytes.is_some() {
+            if run.is_empty() {
+                run.begin(offset, generation);
+            }
+            run.push(record, generation);
+        }
+        Ok(())
     }
 
     /// Tells the client about messages that it does not get, and that its group does not wait for any more.
@@ -5581,10 +5554,6 @@ fn scope_to_bind(body: &[u8]) -> crate::auth::Scope {
     }
 }
 
-/// How long an answer to a consumer can be held up by messages that it does not get and is not told about, unless
-/// its request says how long the answer may take. See [`Session::poll_next`].
-const MAX_QUIET_NANOS: u64 = 1_000_000_000;
-
 /// How long a Fetch can wait for messages, whatever its client says. If the client is gone, the broker only notices when it
 /// answers. An operator who wants longer waits says so (`--consume-longpoll-ms`).
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
@@ -6144,6 +6113,72 @@ pub(crate) mod tests {
     mod transactions;
     mod waiting;
 
+    /// What `every_named_stream_verb_routes_through_with_on_shard` looks for.
+    const PER_STREAM_VERBS: &[&str] = &[
+        // Synchronous id-routed produce into a named stream's OWN log.
+        "publish",
+        "produce_in_stream",
+        "produce_in_stream_with_subject",
+        "produce_in_stream_prioritized",
+        // Durable work-group cursor checkpoints (the #1177 blocking miss lived here).
+        "save_group",
+        "save_group_if_due",
+        // Making a stream: its own log, or the logs of its partitions or priority levels.
+        "declare_stream",
+        "declare_partitioned_stream",
+        "declare_priority_stream",
+        // Whole-stream consume + ack + committed-cursor read on the stream's own work-group.
+        "ack_in_stream",
+        "settle",
+        "held_by",
+        "mark_undelivered",
+        "patience_with",
+        "poll_group",
+        "poll_step",
+        "poll_in_stream",
+        "poll_in_stream_member",
+        "committed_offset_in_stream",
+        // Durable head / existence / residency reads of the stream's own log.
+        "stream_info",
+        "stream_head",
+        "stream_exists",
+        "is_named_stream_resident",
+        // The same for a partition, whose records live on its stream's shard.
+        "partition_count_of",
+        "poll_partition",
+        "ack_partition",
+        "committed_offset_in_partition",
+        // The same for priority levels, whose records live on their stream's shard.
+        "is_priority_stream",
+        "poll_priority",
+        "ack_priority",
+        "committed_offset_in_priority_lane",
+        // Named-stream fetch / resolve-time / stream-commit (Tier-S + replay).
+        "stream_fetch_in_stream",
+        "stream_fetch_raw_in_stream",
+        "stream_fetch_fd_in_stream",
+        "stream_resolve_time_in_stream",
+        "stream_position_in_stream",
+        "stream_commit_in_stream",
+        // Per-stream subscription + membership.
+        "subscribe",
+        "unsubscribe",
+        "is_ephemeral_in_stream",
+        "subscriber_count_in_stream",
+        "join_member_in_stream",
+        "leave_member_in_stream",
+        "pause_group_in_stream",
+        // Per-stream work-group configuration + routing reads.
+        "set_key_ordering_in_stream",
+        "key_ordering_in_stream",
+        "set_streaming_in_stream",
+        "is_streaming_in_stream",
+        "busy_keys_in_stream",
+        "route_decision_in_stream",
+        "subject_filter_in_stream",
+        "set_subject_filter_in_stream",
+    ];
+
     /// #811 C2 ROUTE-COMPLETENESS LINT — the safety net for the future owner-gated K > 1 append-shard flip.
     ///
     /// Proves that EVERY per-NAMED-stream engine verb dispatched in the PRODUCTION (non-test) code of
@@ -6176,69 +6211,6 @@ pub(crate) mod tests {
     /// (`is_mirror_read_only`). Those are owner-gated C5/C6 subsystems, out of scope for this inert-at-K=1 phase.
     #[test]
     fn every_named_stream_verb_routes_through_with_on_shard() {
-        const PER_STREAM_VERBS: &[&str] = &[
-            // Synchronous id-routed produce into a named stream's OWN log.
-            "publish",
-            "produce_in_stream",
-            "produce_in_stream_with_subject",
-            "produce_in_stream_prioritized",
-            // Durable work-group cursor checkpoints (the #1177 blocking miss lived here).
-            "save_group",
-            "save_group_if_due",
-            // Stream lifecycle — materializes the stream's own log / partition sub-logs / priority lanes.
-            "declare_stream",
-            "declare_partitioned_stream",
-            "declare_priority_stream",
-            // Whole-stream consume + ack + committed-cursor read on the stream's own work-group.
-            "ack_in_stream",
-            "settle",
-            "held_by",
-            "mark_undelivered",
-            "patience_with",
-            "poll_group",
-            "poll_in_stream",
-            "poll_in_stream_member",
-            "committed_offset_in_stream",
-            // Durable head / existence / residency reads of the stream's own log.
-            "stream_info",
-            "stream_head",
-            "stream_exists",
-            "is_named_stream_resident",
-            // Partition twins — a partition's records live on its stream's shard.
-            "partition_count_of",
-            "poll_partition",
-            "ack_partition",
-            "committed_offset_in_partition",
-            // Priority twins — a priority stream's lanes live on its stream's shard.
-            "is_priority_stream",
-            "poll_priority",
-            "ack_priority",
-            "committed_offset_in_priority_lane",
-            // Named-stream fetch / resolve-time / stream-commit (Tier-S + replay).
-            "stream_fetch_in_stream",
-            "stream_fetch_raw_in_stream",
-            "stream_fetch_fd_in_stream",
-            "stream_resolve_time_in_stream",
-            "stream_position_in_stream",
-            "stream_commit_in_stream",
-            // Per-stream subscription + membership.
-            "subscribe",
-            "unsubscribe",
-            "is_ephemeral_in_stream",
-            "subscriber_count_in_stream",
-            "join_member_in_stream",
-            "leave_member_in_stream",
-            "pause_group_in_stream",
-            // Per-stream work-group configuration + routing reads.
-            "set_key_ordering_in_stream",
-            "key_ordering_in_stream",
-            "set_streaming_in_stream",
-            "is_streaming_in_stream",
-            "busy_keys_in_stream",
-            "route_decision_in_stream",
-            "subject_filter_in_stream",
-            "set_subject_filter_in_stream",
-        ];
         // Scan EVERY production file that dispatches engine verbs. The ORIGINAL lint scanned `session.rs`
         // ALONE, so the two mis-routed `server.rs` checkpoint verbs slipped through green (#1177).
         const FILES: &[(&str, &str)] = &[
