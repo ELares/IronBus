@@ -32,6 +32,11 @@ type Delivery struct {
 	Key         []byte
 	Headers     []byte
 	Payload     []byte
+	// DueAtMS is when the Delay of the message is over, in milliseconds since
+	// the Unix epoch, or 0 if it has none.
+	DueAtMS uint64
+	// ExpiresAtMS is when the TTL of the message is over, or 0 if it has none.
+	ExpiresAtMS uint64
 }
 
 // DeadLetter is the in-band advisory that an offset was dead-lettered (poison)
@@ -274,14 +279,17 @@ func decodeDelivery(d *wire.DeliverBody) (Delivery, int, error) {
 	} else {
 		payload = append([]byte(nil), d.Payload...)
 	}
+	headers, dueAt, expiresAt := wire.SplitTimes(d.Headers, d.TimestampMS)
 	return Delivery{
 		Offset:      d.Offset,
 		Generation:  d.Generation,
 		Flags:       flags,
 		TimestampMS: d.TimestampMS,
 		Key:         append([]byte(nil), d.Key...),
-		Headers:     append([]byte(nil), d.Headers...),
+		Headers:     append([]byte(nil), headers...),
 		Payload:     payload,
+		DueAtMS:     dueAt,
+		ExpiresAtMS: expiresAt,
 	}, len(payload), nil
 }
 

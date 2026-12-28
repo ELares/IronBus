@@ -119,7 +119,7 @@ mod server_check;
 /// The commands for streams: `stream` (#586).
 mod streams;
 
-use ironbus_client::{Client, ClientError};
+use ironbus_client::{Client, ClientError, DeliveryTimes};
 use ironbus_core::clock::Clock;
 use ironbus_proto::message::PubBody;
 use ironbus_server::clock::SystemClock;
@@ -1277,6 +1277,7 @@ fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut addr_flag: Option<String> = None;
     let mut login = LoginFlags::default();
     let mut key = String::new();
+    let mut times = DeliveryTimes::default();
     let mut payload_arg: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1284,6 +1285,15 @@ fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
             "--addr" => addr_flag = Some(take_value("--addr", args, &mut i)?),
             "--token-file" | "--user" | "--password-file" => login.take(args, &mut i)?,
             "--key" => key = take_value("--key", args, &mut i)?,
+            flag @ ("--delay-ms" | "--ttl-ms") => {
+                let millis = take_number(flag, args, &mut i)?;
+                let time = (millis > 0).then(|| std::time::Duration::from_millis(millis));
+                if flag == "--delay-ms" {
+                    times.delay = time;
+                } else {
+                    times.ttl = time;
+                }
+            }
             "--" => {
                 // End of options: every remaining token is the payload (at most one), so a
                 // payload that begins with `--` can still be published from the argument form.
@@ -1328,13 +1338,15 @@ fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     // Resolve the broker address with the frozen precedence flag > current-context > default (#581).
     // With no context configured this is byte-identical to the historical `DEFAULT_ADDR` behavior.
     let addr = context::resolve_addr(addr_flag.as_deref(), DEFAULT_ADDR)?;
-    cmd_pub(&addr, &login, key.as_bytes(), &payload, out)
+    let headers = times.with_headers(b"");
+    cmd_pub(&addr, &login, key.as_bytes(), &headers, &payload, out)
 }
 
 fn cmd_pub(
     addr: &str,
     login: &LoginFlags,
     key: &[u8],
+    headers: &[u8],
     payload: &[u8],
     out: &mut impl Write,
 ) -> Result<(), CliError> {
@@ -1345,7 +1357,7 @@ fn cmd_pub(
             flags: 0,
             timestamp_ms,
             key,
-            headers: b"",
+            headers,
             dedup: None,
             fire_and_forget: false,
             payload,
@@ -16576,6 +16588,7 @@ mod tests {
             &a,
             &LoginFlags::default(),
             b"the-key",
+            b"",
             b"hello-cli",
             &mut published,
         )
@@ -16689,7 +16702,7 @@ mod tests {
         // Produce four records so up_to == 3 is within the durable head.
         for _ in 0..4 {
             let mut published = Vec::new();
-            cmd_pub(&a, &LoginFlags::default(), b"", b"x", &mut published).unwrap();
+            cmd_pub(&a, &LoginFlags::default(), b"", b"", b"x", &mut published).unwrap();
         }
         // Cumulative ack the broadcast group up to 3: succeeds and prints the committed line.
         let mut out = Vec::new();
@@ -16743,7 +16756,15 @@ mod tests {
         let (addr, shutdown, handle) = start_inmem_server();
         let a = addr.to_string();
         let mut published = Vec::new();
-        cmd_pub(&a, &LoginFlags::default(), b"", b"grouped", &mut published).unwrap();
+        cmd_pub(
+            &a,
+            &LoginFlags::default(),
+            b"",
+            b"",
+            b"grouped",
+            &mut published,
+        )
+        .unwrap();
         // A named group fetches and acks the message.
         let mut consumed = Vec::new();
         cmd_sub(
@@ -21197,7 +21218,15 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
 
         // Nack: the message is requeued and redelivers on the next fetch (the default 30s
         // visibility means the redelivery is the nack's doing, not a timeout).
-        cmd_pub(&a, &LoginFlags::default(), b"", b"retry", &mut Vec::new()).unwrap();
+        cmd_pub(
+            &a,
+            &LoginFlags::default(),
+            b"",
+            b"",
+            b"retry",
+            &mut Vec::new(),
+        )
+        .unwrap();
         let mut nout = Vec::new();
         cmd_sub(
             &a,
@@ -21224,7 +21253,15 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         assert!(atext.contains("ack committed"), "acked: {atext}");
 
         // Term: the message is dropped (committed past) and a re-fetch is empty.
-        cmd_pub(&a, &LoginFlags::default(), b"", b"drop", &mut Vec::new()).unwrap();
+        cmd_pub(
+            &a,
+            &LoginFlags::default(),
+            b"",
+            b"",
+            b"drop",
+            &mut Vec::new(),
+        )
+        .unwrap();
         let mut tout = Vec::new();
         cmd_sub(
             &a,
@@ -21313,7 +21350,15 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         let (addr, shutdown, handle, actor) = serve_engine(engine, 16);
         let a = addr.to_string();
 
-        cmd_pub(&a, &LoginFlags::default(), b"", b"poison", &mut Vec::new()).unwrap();
+        cmd_pub(
+            &a,
+            &LoginFlags::default(),
+            b"",
+            b"",
+            b"poison",
+            &mut Vec::new(),
+        )
+        .unwrap();
 
         // Delivery 1: peeked (leased), not acked.
         let mut first = Vec::new();
@@ -21423,7 +21468,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
 
         for (i, payload) in [&b"a"[..], b"b", b"c", b"d"].into_iter().enumerate() {
             let mut out = Vec::new();
-            cmd_pub(&a, &LoginFlags::default(), b"", payload, &mut out).unwrap();
+            cmd_pub(&a, &LoginFlags::default(), b"", b"", payload, &mut out).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), format!("{i}\n"));
         }
 
@@ -21480,7 +21525,15 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
 
         let a = addr.to_string();
         let mut published = Vec::new();
-        cmd_pub(&a, &LoginFlags::default(), b"k", b"on-disk", &mut published).unwrap();
+        cmd_pub(
+            &a,
+            &LoginFlags::default(),
+            b"k",
+            b"",
+            b"on-disk",
+            &mut published,
+        )
+        .unwrap();
         assert_eq!(String::from_utf8(published).unwrap(), "0\n");
 
         let mut consumed = Vec::new();
@@ -21533,6 +21586,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             &a2,
             &LoginFlags::default(),
             b"k",
+            b"",
             b"after-restart",
             &mut next,
         )
@@ -21564,7 +21618,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         let a = addr.to_string();
         for (i, payload) in [&b"m0"[..], b"m1", b"m2"].into_iter().enumerate() {
             let mut out = Vec::new();
-            cmd_pub(&a, &LoginFlags::default(), b"", payload, &mut out).unwrap();
+            cmd_pub(&a, &LoginFlags::default(), b"", b"", payload, &mut out).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), format!("{i}\n"));
         }
         // A credit of 1 leases and acks exactly the first message (offset 0); the cursor is

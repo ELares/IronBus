@@ -68,6 +68,8 @@ fn request_message() -> RequestMessage {
         key: Vec::new(),
         headers: request_reply::encode_request_headers(b"reply.to", &[7; 16], b""),
         payload: b"work".to_vec(),
+        due_at_ms: None,
+        expires_at_ms: None,
     };
     RequestMessage::read(message).unwrap()
 }

@@ -317,6 +317,8 @@ fn the_next_offset_is_behind_everything_the_window_covers() {
                 key: Vec::new(),
                 headers: Vec::new(),
                 payload: Vec::new(),
+                due_at_ms: None,
+                expires_at_ms: None,
             })
             .collect(),
         gaps: gap_to

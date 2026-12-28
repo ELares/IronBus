@@ -35,6 +35,18 @@ type Message struct {
 	// TimestampMS is the producer timestamp (milliseconds since the Unix
 	// epoch). Zero means "now".
 	TimestampMS uint64
+	// Delay is how long no consumer group gets the message. It begins when the
+	// broker stores the message. The broker refuses more than its
+	// --max-delay-ms, which is 3 days by default (ErrCodeDelayTooLong).
+	//
+	// A group gets the messages of a stream in their order, so those after
+	// this one wait as long as it does. If some have to wait and others not,
+	// use a stream of their own for them.
+	Delay time.Duration
+	// TTL is how long consumer groups can get the message, from its timestamp
+	// on. Zero means no limit. A shorter --default-message-ttl-ms of the broker
+	// comes first.
+	TTL time.Duration
 }
 
 // Dedup is the opt-in effectively-once produce metadata (#33): the broker
@@ -63,6 +75,22 @@ func (m *Message) timestamp() uint64 {
 		return m.TimestampMS
 	}
 	return uint64(time.Now().UnixMilli())
+}
+
+// headers returns the headers with the times in front of them.
+func (m *Message) headers() ([]byte, error) {
+	if m.Delay < 0 || m.TTL < 0 {
+		return nil, errors.New("ironbus: the Delay and the TTL of a message cannot be negative")
+	}
+	// Rather a bit later than too early.
+	millis := func(d time.Duration) uint64 {
+		ms := d / time.Millisecond
+		if d%time.Millisecond != 0 {
+			ms++
+		}
+		return uint64(ms)
+	}
+	return wire.WithTimes(m.Headers, millis(m.Delay), millis(m.TTL)), nil
 }
 
 // Produce publishes a message at-least-once (ack level 1) and returns the
@@ -212,11 +240,15 @@ func (c *Client) encodePub(m *Message, d *Dedup, level uint8, fireAndForget bool
 			Seq:        d.Seq,
 		}
 	}
+	headers, err := m.headers()
+	if err != nil {
+		return nil, err
+	}
 	return wire.AppendPub(nil, &wire.PubBody{
 		Flags:         wire.WithAckLevelBits(0, level),
 		TimestampMS:   m.timestamp(),
 		Key:           m.Key,
-		Headers:       m.Headers,
+		Headers:       headers,
 		Dedup:         dedup,
 		FireAndForget: fireAndForget,
 		Payload:       m.Payload,

@@ -118,6 +118,43 @@ batch := []*ironbus.Message{{Payload: []byte("a")}, {Payload: []byte("b")}, {Pay
 acks, err := client.ProduceWindow(ctx, batch) // acks[i] is durable; acks[i].Offset is FIFO
 ```
 
+### Later, or not for good
+
+A message can have a **delay**: no consumer group gets it before that is over. It can also have a **TTL**:
+no group gets it any more after that. This works with every function above, for every kind of stream.
+
+```rust
+// Rust: in ten minutes, but not after an hour.
+use ironbus_client::DeliveryTimes;
+let times = DeliveryTimes {
+    delay: Some(Duration::from_secs(600)),
+    ttl: Some(Duration::from_secs(3_600)),
+};
+client.publish_to("reminders", &PubBody {
+    flags: 0, timestamp_ms: 0, key: b"", headers: &times.with_headers(b""),
+    dedup: None, fire_and_forget: false, payload: b"the meeting begins",
+})?;
+```
+
+```go
+// Go
+_, err = client.ProduceTo(ctx, "reminders", &ironbus.Message{
+    Payload: []byte("the meeting begins"), Delay: 10 * time.Minute, TTL: time.Hour,
+})
+```
+
+A message that a consumer has got says when its times are over: `due_at_ms` and `expires_at_ms` in Rust,
+`DueAtMS` and `ExpiresAtMS` in Go. On the command line, it is `ironbus pub --delay-ms --ttl-ms`.
+
+- A group gets the messages of a stream in their order. So those after a delayed one wait as long as it
+  does, also for other groups. If some have to wait and others not, use a stream of their own for them.
+- The delay begins when the broker stores the message, and the TTL with its timestamp. A broker refuses a
+  delay above its `--max-delay-ms`, which is 3 days by default (`ERR_DELAY_TOO_LONG`).
+- An expired message is gone for the group. The broker only keeps it as a dead letter if it has
+  `--dead-letter-exchange` and `--dead-letter-expired`.
+- Streaming consumers read the stream as it is, so they get such messages at once, and also when they
+  have expired. A delay does not keep anything secret.
+
 ## Consume
 
 Two consume models over the same log:

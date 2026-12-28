@@ -7,10 +7,10 @@
 //! for its own subject. So it does not have to read what others get, or have got before.
 
 use crate::{
-    deadline_after, random_id, ClientError, Fetch, Message, SubjectOptions, SubscribeOptions,
+    deadline_after, random_id, ClientError, DeliveryTimes, Fetch, Message, SubjectOptions,
+    SubscribeOptions,
 };
 use ironbus_core::request_reply::{self, CorrelationId};
-use ironbus_core::ttl::{decode_ttl_headers, encode_ttl_headers, Ttl};
 use ironbus_proto::err::ServerErrorCode;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -55,7 +55,7 @@ pub struct Reply {
 pub struct RequestMessage {
     /// What the requester has sent.
     pub payload: Vec<u8>,
-    /// All headers of the request, without its time limit.
+    /// All headers of the request.
     pub headers: Vec<u8>,
     /// The subject for the reply.
     pub reply_to: String,
@@ -69,20 +69,14 @@ pub struct RequestMessage {
 }
 
 impl RequestMessage {
-    /// Takes `message` for a request, or gives it back if it is none: nobody waits for an answer.
-    ///
-    /// # Errors
-    /// The message.
+    /// Takes `message` for a request, unless it is none: nobody waits for an answer.
     #[doc(hidden)]
-    pub fn read(message: Message) -> Result<RequestMessage, Message> {
-        let (_, headers) = decode_ttl_headers(&message.headers);
-        let Some(request) = request_reply::request_headers_from(headers) else {
-            return Err(message);
-        };
-        let Ok(reply_to) = std::str::from_utf8(request.reply_to) else {
-            return Err(message);
-        };
-        Ok(RequestMessage {
+    #[must_use]
+    pub fn read(message: Message) -> Option<RequestMessage> {
+        let headers = &message.headers;
+        let request = request_reply::request_headers_from(headers)?;
+        let reply_to = std::str::from_utf8(request.reply_to).ok()?;
+        Some(RequestMessage {
             reply_to: reply_to.to_string(),
             correlation_id: request.correlation_id,
             headers: headers.strip_prefix(b"\n").unwrap_or(headers).to_vec(),
@@ -135,10 +129,11 @@ impl Request {
         // Clients before this one look for whole lines, so the time limit is not on one of them.
         let headers = request_reply::encode_request_headers(self.inbox().as_bytes(), &self.id, b"");
         let headers = [&b"\n"[..], &headers].concat();
-        let left = self.time_left().as_millis();
-        // 0 would be no limit.
-        let left = u64::try_from(left).unwrap_or(u64::MAX).max(1);
-        encode_ttl_headers(Ttl::from_millis(left), &headers)
+        let times = DeliveryTimes {
+            ttl: Some(self.time_left()),
+            ..DeliveryTimes::default()
+        };
+        times.with_headers(&headers)
     }
 
     fn time_left(&self) -> Duration {
@@ -287,6 +282,7 @@ mod tests {
     use super::*;
     use crate::Unreadable;
     use ironbus_core::compress::DecompressError;
+    use ironbus_proto::message::DeliverBody;
     use std::collections::BTreeSet;
 
     /// Two subjects never share a stream, and no group reads the requests to two subjects.
@@ -341,22 +337,26 @@ mod tests {
         );
     }
 
-    fn message(offset: u64, headers: Vec<u8>) -> Message {
-        Message {
+    /// A message that was published with these headers.
+    fn message(offset: u64, headers: &[u8]) -> Message {
+        let sent = DeliverBody {
             offset,
             generation: 7,
             flags: 0,
             timestamp_ms: 0,
-            key: Vec::new(),
+            key: b"",
             headers,
-            payload: vec![1],
-        }
+            payload: &[1],
+        };
+        let mut answer = Fetch::default();
+        assert!(answer.add(&sent, &mut Fetch::room(None)));
+        answer.messages.remove(0)
     }
 
     #[test]
     fn a_responder_reads_the_request_and_nothing_else() {
         let request = Request::new(1, Duration::from_secs(9));
-        let read = RequestMessage::read(message(3, request.headers())).unwrap();
+        let read = RequestMessage::read(message(3, &request.headers())).unwrap();
         assert_eq!((read.offset, read.generation), (3, 7));
         assert_eq!((read.payload, read.correlation_id), (vec![1], request.id));
         assert_eq!(read.reply_to, request.inbox());
@@ -367,8 +367,8 @@ mod tests {
             read.headers
         );
         for other in [Vec::new(), b"a: b".to_vec(), headers] {
-            let other = message(4, other);
-            assert_eq!(RequestMessage::read(other.clone()), Err(other));
+            let other = message(4, &other);
+            assert_eq!(RequestMessage::read(other), None);
         }
     }
 
@@ -377,7 +377,7 @@ mod tests {
     fn a_request_expires_when_nobody_waits_any_more() {
         let limit = |timeout| {
             let request = Request::new(1, timeout);
-            decode_ttl_headers(&request.headers()).0.as_millis()
+            message(0, &request.headers()).expires_at_ms.unwrap()
         };
         assert_eq!(limit(Duration::ZERO), 1);
         assert!((20_000..=30_000).contains(&limit(Duration::from_secs(30))));
@@ -390,11 +390,11 @@ mod tests {
         let mut answer = Fetch::default();
         for &offset in readable {
             let headers = if offset < 100 { &headers } else { &of_others };
-            answer.messages.push(message(offset, headers.clone()));
+            answer.messages.push(message(offset, headers));
         }
         for &offset in unreadable {
             let headers = if offset < 100 { &headers } else { &of_others };
-            let message = message(offset, headers.clone());
+            let message = message(offset, headers);
             answer.unreadable.push(Unreadable {
                 message,
                 reason: DecompressError::CorruptStream,
