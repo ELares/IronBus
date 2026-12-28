@@ -891,6 +891,7 @@ fn compacted_logs_are_checked_and_repaired() {
         ("repair", "is clean"),
         ("repair --apply --force", "is clean"),
         ("dump", "offset=11 ts_ms=11 "),
+        ("peek --from-offset 10 --limit 1", "offset=11 ts_ms=11 "),
         ("group ls", "workers"),
         (
             "stream ls",

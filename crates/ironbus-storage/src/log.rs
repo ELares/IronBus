@@ -6177,6 +6177,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             })
             .collect();
         let source_ids = crate::compaction::next_run(config, self.active_id, &sealed);
+        // If there is something in front of them, it can have an older message of a deleted key. As long as it does, the
+        // deletion must stay, because whoever reads the log would take the older message for the current one.
+        let mut config = *config;
+        if source_ids.first() != self.segments.first().map(|slot| &slot.id) {
+            config.tombstone_ttl_ms = u64::MAX;
+        }
+        let config = &config;
         // Reading the segments again would give the same result, except that tombstones expire.
         let search = CompactionSearch {
             config: *config,

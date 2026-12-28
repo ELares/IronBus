@@ -75,7 +75,9 @@ Over the N source segments, scanned in offset order:
   Retaining it that long lets an OFFLINE consumer that was down come back and observe the
   delete rather than silently never seeing the key vanish. Once a tombstone has aged past
   `tombstone_ttl` AND it is still the latest record for its key, the cleaner may drop it on a
-  later pass, finally reclaiming the key. A tombstone is encoded as the empty payload, NOT a
+  later pass, finally reclaiming the key. It does so only if the pass begins at the start of the
+  log. Otherwise a segment in front could still have an older value of the key, which would then
+  look like the current one. A tombstone is encoded as the empty payload, NOT a
   new flag bit, so the #5 record header is untouched (the existing `payload_len == 0` carries
   it; an explicit tombstone flag bit is a possible future refinement, called out under
   [Open questions](#open-questions)).

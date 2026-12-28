@@ -322,7 +322,7 @@ fn a_failing_disk_does_not_make_a_header_irreparable() {
 fn a_header_next_to_a_compacted_segment_is_restored() {
     let fs = InMemoryFs::new();
     let mut log = open(&fs, DamagedSegments::Refuse).unwrap();
-    let publish = |log: &mut Log<InMemoryFs, ManualClock>, numbers: std::ops::Range<u64>| {
+    let publish = |log: &mut Log<_, _>, numbers: std::ops::Range<u64>| {
         for number in numbers {
             let message = Append {
                 timestamp_ms: number,
@@ -338,6 +338,17 @@ fn a_header_next_to_a_compacted_segment_is_restored() {
     publish(&mut log, 0..RECORDS);
     let outcome = log.maybe_compact(&CompactionConfig::enabled()).unwrap();
     let compacted = outcome.compacted_segment_id.unwrap();
+    drop(log);
+
+    // A write to the newest one was interrupted. It is still the newest one if the header of the compacted one is damaged.
+    let newest = segment(&fs, NEWEST);
+    newest
+        .write_all_at(&[7; 30], newest.len().unwrap())
+        .unwrap();
+    wipe(&fs, compacted, 0);
+    log = open(&fs, DamagedSegments::Refuse).unwrap();
+    assert_eq!(log.next_offset(), Offset::new(RECORDS));
+
     publish(&mut log, RECORDS..RECORDS + PER_SEGMENT);
     drop(log);
     assert_eq!(

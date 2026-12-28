@@ -77,6 +77,7 @@ negotiated wire envelope are the stability anchors called out per entry.
 
 ### Fixed
 
+- **With `--compact`, a deleted key no longer comes back.** A message without content deletes its key. A day later, the compaction dropped that message as well, even if an earlier segment still had an older message of the key. So whoever read the log after that got the older one, and nothing that said it was deleted. Now the deletion stays if there is anything in front of the segments that are compacted (refs #337).
 - **Damage in a compacted segment no longer costs all messages in it.** With `--compact`, one damaged bit in a segment that a compaction had written made the broker delete the whole file at the next start. If the damage was in the last 76 bytes of the file, it did so without a word. And if there was another segment before that one, the log could not be opened any more after that. Now this is like damage in any other finished segment: the broker refuses to start, or does without the stream if it has a name, and `--damaged-segments accept` only gives up the damaged messages. If only the header or the end of the file is damaged, nothing is lost, and it is written again (refs #836, #337).
 - `verify`, `scrub`, `repair`, `backup`, `dump`, `peek`, `group ls`, `stream ls` and `stream info` work with compacted logs. Before, they failed or left them out (refs #90, #337).
 - A start no longer reads whole compacted segments into memory, several of them at a time (refs #337).
