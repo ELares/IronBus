@@ -279,9 +279,9 @@ error: refusing to listen on `0.0.0.0:7777` without encryption: other hosts can 
 
 ```
 error: refusing to listen on `0.0.0.0:7777` without a login: other hosts can reach this
-  address, and encryption does not say who may connect. Set --auth-config <file>, or
-  --tls-client-ca to let in only clients with a certificate, or listen on a loopback
-  address (the default is 127.0.0.1:7777).
+  address, and encryption does not say who may connect. Set --auth-config <file>
+  (`ironbus passwd` creates it), or --tls-client-ca to let in only clients with a
+  certificate, or listen on a loopback address (the default is 127.0.0.1:7777).
 ```
 
 ### 2.4 No override into network-anonymous; the only plaintext opt-in is explicit, authenticated, and loud

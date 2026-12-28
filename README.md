@@ -6,11 +6,11 @@
 
 **A single durable, crash-safe message queue for the edge, in one static Rust binary.**
 
-> Status: active development, with most of the mission shipped. The single-node broker, multi-stream + subjects + wildcards, a real multi-node cluster (C1–C7), idempotent + transactional produce, three-mechanism auth, and the observability + recovery tooling are all built, wired, and CI-gated. The remaining gaps are tracked per item: partitions through the engine ([#693](https://github.com/ELares/IronBus/issues/693)), the TLS transport ([#766](https://github.com/ELares/IronBus/issues/766)), and routing richness ([#553](https://github.com/ELares/IronBus/issues/553), [#555](https://github.com/ELares/IronBus/issues/555), [#764](https://github.com/ELares/IronBus/issues/764)). Code lands one small, reviewed, CI-gated PR at a time. Start at the [vision EPIC (#1)](https://github.com/ELares/IronBus/issues/1).
+> Status: active development, with most of the mission shipped. The single-node broker, multi-stream + subjects + wildcards, a real multi-node cluster (C1 to C7), idempotent + transactional produce, three-mechanism auth, and the observability + recovery tooling are all built, wired, and CI-gated. The remaining gaps are tracked per item: partitions through the engine ([#693](https://github.com/ELares/IronBus/issues/693)), TLS in the released binaries ([#766](https://github.com/ELares/IronBus/issues/766)), and routing richness ([#553](https://github.com/ELares/IronBus/issues/553), [#555](https://github.com/ELares/IronBus/issues/555), [#764](https://github.com/ELares/IronBus/issues/764)). Code lands one small, reviewed, CI-gated PR at a time. Start at the [vision EPIC (#1)](https://github.com/ELares/IronBus/issues/1).
 >
 > **Where this is going:** the v2 mission is for IronBus to be feature-rich and decisively better than NATS on every front, **single node or clustered**, with clustering a first-class goal (not post-1.0) — and most of it has shipped. Read **[docs/MISSION.md](docs/MISSION.md)** — it is scrupulously explicit, in three tiers, about what is measured today, what is shipped and wired (with scope edges), and what is still target.
 
-IronBus is one durable, ordered queue (think a single AWS SQS queue) that lives on the device, survives power loss and corrupt files on its own, and fans out to many consumers. It ships as a single static binary you can drop onto a Raspberry Pi. It takes the best small, composable ideas from MQTT, NATS, Kafka, Pulsar, Redpanda, RocksDB, Redis Streams, and SQS, and leaves behind the operational weight and the silent durability footguns that do not survive a battery-less edge node. The single-node durable broker, multi-stream + subjects + wildcards, and a real multi-node cluster all run today; the remaining v2 items (partitions, TLS, routing richness) are tracked with a per-capability status in [docs/MISSION.md](docs/MISSION.md). A KV store and an object store are non-goals: IronBus stays a pure message bus.
+IronBus is one durable, ordered queue (think a single AWS SQS queue) that lives on the device, survives power loss and corrupt files on its own, and fans out to many consumers. It ships as a single static binary you can drop onto a Raspberry Pi. It takes the best small, composable ideas from MQTT, NATS, Kafka, Pulsar, Redpanda, RocksDB, Redis Streams, and SQS, and leaves behind the operational weight and the silent durability footguns that do not survive a battery-less edge node. The single-node durable broker, multi-stream + subjects + wildcards, and a real multi-node cluster all run today; the remaining v2 items (partitions, TLS in the released binaries, routing richness) are tracked with a per-capability status in [docs/MISSION.md](docs/MISSION.md). A KV store and an object store are non-goals: IronBus stays a pure message bus.
 
 ---
 
@@ -137,7 +137,7 @@ The measured table above does not retire the SLO discipline: the provisional mar
 
 IronBus is one static binary that is **both the broker and the CLI**. Below is the whole loop: install it, start the broker on your edge device, then point producers and consumers at it. The local examples use the default address `127.0.0.1:7777`, so you can drop `--addr` when everything runs on the same box.
 
-> Security heads-up: the wire protocol is **not yet encrypted** — TLS is designed but not implemented ([#766](https://github.com/ELares/IronBus/issues/766)), so the wire is plaintext. Authentication **is** implemented (bearer token or Argon2id password, with publish / subscribe / admin scopes), but until TLS lands keep the broker bound to loopback or a trusted LAN behind a firewall or an SSH / WireGuard tunnel. Do not expose it to the open internet.
+> Security heads-up: the released binaries do not encrypt connections. TLS 1.3 needs a build with the `tls` feature (`cargo build --release -p ironbus-cli --features tls`). So keep the broker on its loopback address, which is the default, or behind a firewall or an SSH / WireGuard tunnel. On any other address, clients need a login (a bearer token, a password or a certificate), and the broker does not start without one. Do not expose an unencrypted port to the open internet.
 
 ### 1. Install
 
@@ -157,13 +157,21 @@ Prefer to grab the binary yourself? Download the static `musl` binary for your C
 
 Every push to main publishes a fresh `YYMM.1DD.1{Build}` build (calendar-versioned, the three static binaries plus a consolidated `SHA256SUMS` and a Sigstore provenance attestation), so `releases/latest` and the installer always resolve to the newest build. See [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md) for every channel.
 
-**Prefer a container?** Every build also publishes a multi-arch (amd64 / arm64 / armv7) distroless image to `ghcr.io/elares/ironbus`, so you can pull and run without installing anything (mind the loopback / security note above):
+**Prefer a container?** Every build also publishes a multi-arch (amd64 / arm64 / armv7) distroless image to `ghcr.io/elares/ironbus`. A broker in a container wants a login, because other containers can reach it, too. So create a user first, and then start it (here for programs on the same computer only):
 
 ```sh
-docker pull ghcr.io/elares/ironbus:latest
-docker run --rm -v ironbus-data:/var/lib/ironbus -p 127.0.0.1:7777:7777 \
-  ghcr.io/elares/ironbus:latest serve --data-dir /var/lib/ironbus
+printf %s 'choose a password' | docker run --rm -i -v ironbus-config:/etc/ironbus \
+  ghcr.io/elares/ironbus passwd --auth-config /etc/ironbus/users.toml --user app --scopes publish,subscribe
+
+docker run -d --name ironbus -p 127.0.0.1:7777:7777 \
+  -v ironbus-data:/var/lib/ironbus -v ironbus-config:/etc/ironbus \
+  ghcr.io/elares/ironbus serve --auth-config /etc/ironbus/users.toml --insecure-plaintext-wire
+
+printf %s 'choose a password' | docker run --rm -i --network container:ironbus \
+  ghcr.io/elares/ironbus pub --user app --password-file - 'hello'
 ```
+
+[docs/DISTRIBUTION.md](docs/DISTRIBUTION.md#starting-it) explains these commands.
 
 **Build from source** (the developer / alternative path, on any host with a Rust toolchain):
 
@@ -217,10 +225,13 @@ ironbus serve --data-dir /var/lib/ironbus --profile edge-tiny
 ```
 
 - `--profile edge-tiny` selects the small-RAM preset (8 MiB segments, tiny credits, 32 connections) plus a **64 MiB RAM ceiling that refuses to boot if the configured caps cannot fit**, so the broker can never surprise you by growing past its budget. `balanced` (the default) and `throughput` are the other two presets; any env var or flag still overrides an individual knob, and `--config <file>` slots a strictly-validated TOML file into the precedence chain (see the [config feature](#config-file-profiles-and-hot-reload) and [docs/CONFIG.md](docs/CONFIG.md)).
-- By default the broker binds **loopback only** (`127.0.0.1:7777`) and acknowledges a write **only after `fdatasync`**, so a power cut loses zero acknowledged messages. To let producers and consumers on **other machines** reach it, bind the device's address (mind the security note above):
+- By default the broker binds **loopback only** (`127.0.0.1:7777`) and acknowledges a write **only after `fdatasync`**, so a power cut loses zero acknowledged messages. To let producers and consumers on **other machines** reach it, create a user and bind the device's address (mind the security note above):
 
   ```sh
-  ironbus serve --data-dir /var/lib/ironbus --profile edge-tiny --addr 0.0.0.0:7777
+  ironbus passwd --auth-config /etc/ironbus/users.toml --user app --scopes publish,subscribe
+  ironbus serve --data-dir /var/lib/ironbus --profile edge-tiny --addr 0.0.0.0:7777 \
+    --auth-config /etc/ironbus/users.toml --insecure-plaintext-wire
+  ironbus pub --addr <device>:7777 --user app --password-file <file> 'hello'   # on another machine
   ```
 
 - Optional health and metrics: add `--health-addr 127.0.0.1:9090` to expose `GET /healthz`, `/readyz`, and `/metrics`.
@@ -650,7 +661,7 @@ Scope edges, stated plainly: replication covers the single default log today (mu
 
 Security ([#18](https://github.com/ELares/IronBus/issues/18)) is shaped for devices on untrusted networks. What ships today, and what does not:
 
-- **Authentication ships and is enforced**: three mechanisms (bearer token, username + Argon2id password, and mTLS — the latter wired but **inert/fails-closed** until the TLS transport lands) × three independent scopes (**publish, subscribe, admin**), configured via `--auth-config` and managed with `ironbus passwd`:
+- **Authentication ships and is enforced**: three mechanisms (a bearer token, a username with an Argon2id password and, in builds with TLS, a client certificate) and three independent scopes (**publish, subscribe, admin**), configured via `--auth-config`. `ironbus passwd` manages users with a password, and `ironbus pub`, `sub` and `bench` [can log in](docs/CLI.md#logging-in):
 
   ```sh
   ironbus passwd --auth-config /etc/ironbus/auth.toml --user alice --scopes publish,subscribe
@@ -658,7 +669,7 @@ Security ([#18](https://github.com/ELares/IronBus/issues/18)) is shaped for devi
     --addr 0.0.0.0:7777 --insecure-plaintext-wire
   ```
 
-- **TLS 1.3 is the designed transport, but it is NOT yet implemented ([#766](https://github.com/ELares/IronBus/issues/766)): the wire is plaintext today.** No TLS stack is linked, and any `--tls-*` material is reserved and refused at startup (the broker will not boot with it set). A **non-loopback bind is therefore an explicit decision**: `--insecure-plaintext-wire` is the loud opt-in for running auth-on-plaintext beyond loopback — for TLS-terminated-upstream, service-mesh, or VPN/WireGuard patterns. Without it, keep the broker on loopback or behind a tunnel.
+- **TLS 1.3 needs a build with the `tls` feature** ([#766](https://github.com/ELares/IronBus/issues/766)). There, `--tls-cert` and `--tls-key` encrypt the port for clients, and `--tls-client-ca` only lets in clients with a certificate. The released binaries leave it out, because it brings C code (aws-lc): their wire is plaintext, and they refuse to start with any `--tls-*` setting. So a **non-loopback bind is an explicit decision** with them: `--insecure-plaintext-wire` accepts connections that are not encrypted, for setups in which a proxy, a service mesh or a VPN does that. Without it, keep the broker on loopback or behind a tunnel.
 - **Encryption at rest — phase 1 shipped, OFF by default** ([#780](https://github.com/ELares/IronBus/issues/780)) — the pure-Rust AEAD core landed behind the opt-in `encryption` feature: AES-256-GCM / ChaCha20-Poly1305 (chosen by CPU feature detection and recorded in the segment header), a deterministic `segment_id || record_counter` nonce (reuse is structurally impossible), the ciphertext-plus-tag record frame with the checksum over the ciphertext, a per-segment key-id, and distinct `UnknownKeyId` / `AeadTagMismatch` recovery reason codes. Encrypt/decrypt is proven end-to-end at the segment layer. With no key configured it stays **byte-for-byte the plaintext format** (default deployments are unchanged). Still follow-on: wiring the key source through the live broker config and every read path, plus the Argon2id-passphrase / TEE-sealed key sources.
 - **Tenants** share a broker without seeing each other: an identity can belong to a tenant, which has its own streams, subjects, groups and limits, and shares with others only what it exports ([AUTHENTICATION.md](docs/AUTHENTICATION.md#tenants)).
 - **Fail-closed secret handling**: IronBus refuses to start (and `passwd`/`context` refuse to read) if a secret-bearing file is group- or world-readable — `chmod 0600` your token and password files.
@@ -775,7 +786,7 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 | Not built yet | Tracking | Note |
 | --- | --- | --- |
 | Partitions through the engine | [#693](https://github.com/ELares/IronBus/issues/693) | Partition math exists in storage only; not wired through engine/wire/CLI. Cluster replication covers the single default log until this lands. |
-| TLS 1.3 / mTLS transport | [#766](https://github.com/ELares/IronBus/issues/766) | The wire is plaintext today; `--tls-*` material is refused at startup; the mTLS auth mechanism is inert (fails closed) until this lands. |
+| TLS in the released binaries | [#766](https://github.com/ELares/IronBus/issues/766) | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build. |
 | Encryption at rest | [#780](https://github.com/ELares/IronBus/issues/780) | Phase 1 shipped (opt-in `encryption` feature): pure-Rust AEAD core + on-disk format + segment encrypt/decrypt + reason codes, OFF/byte-identical by default. Follow-on: live-broker config wiring across all read paths, Argon2id/TEE key sources. |
 | Priorities / delayed messages / request-reply RPC | [#553](https://github.com/ELares/IronBus/issues/553) / [#555](https://github.com/ELares/IronBus/issues/555) / [#764](https://github.com/ELares/IronBus/issues/764) | The V2-M4 routing-richness set. (Per-message TTL enforcement exists in the engine; its operator surface is open, [#710](https://github.com/ELares/IronBus/issues/710).) |
 | OpenTelemetry tracing | [#770](https://github.com/ELares/IronBus/issues/770) | The one observability gap — metrics, health, histograms, and recovery counters did ship. |

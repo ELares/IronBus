@@ -235,6 +235,22 @@ jobs:
           sh scripts/ci/small-disk.sh ${{ matrix.fs }} "$IRONBUS_SMALL_DISK"
           cargo test --workspace --all-features --locked --no-fail-fast --test full_disk -- --ignored ${{ matrix.skip }}
 
+  image:
+    # CI tries the image that is made from a finished binary. This one is made from the source, as in the README.
+    name: container image from the source (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: build it and try it
+        run: |
+          docker build -t ironbus:dev .
+          sh scripts/ci/image-smoke.sh ironbus:dev
+
   coverage:
     # Measures the line coverage of the workspace with cargo-llvm-cov, keeps lcov.info for 90 days
     # (#21), and fails if the coverage fell too far below that of the last release (#385, #1068), which
@@ -317,7 +333,7 @@ jobs:
   report:
     # Nobody looks at a scheduled run by itself, so a job that does not pass opens an issue.
     name: report failed jobs
-    needs: [deep-sweep, fuzz, miri, loom, full-disk, coverage]
+    needs: [deep-sweep, fuzz, miri, loom, full-disk, image, coverage]
     if: ${{ always() && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -498,6 +498,16 @@ jobs:
           empty_dir="$(mktemp -d)"
           $qemu "$bin" dump --data-dir "$empty_dir"
           echo "ok: $bin runs on ${{ matrix.target }} (--version, --help, offline dump all exit 0)"
+      # The published container image has this binary (rolling-release.yml, release.yml), so it is tried before a
+      # change reaches main.
+      - name: smoke-test the container image
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/ironbus" dist/ironbus
+          docker build -f Dockerfile.release --build-arg IRONBUS_BIN=dist/ironbus -t ironbus:smoke .
+          sh scripts/ci/image-smoke.sh ironbus:smoke
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ironbus-${{ matrix.target }}

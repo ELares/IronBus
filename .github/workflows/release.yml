@@ -281,8 +281,7 @@ jobs:
           docker build -f Dockerfile.release \
             --build-arg IRONBUS_BIN=dist/ironbus-linux-amd64 \
             -t "ironbus:${{ github.event.inputs.tag || github.ref_name }}" .
-          # Smoke: the non-root entrypoint runs (--version is a pure stdout-and-exit, no data dir).
-          docker run --rm "ironbus:${{ github.event.inputs.tag || github.ref_name }}" --version
+          sh scripts/ci/image-smoke.sh "ironbus:${{ github.event.inputs.tag || github.ref_name }}"
       - name: stage the three verified binaries per target platform
         run: |
           set -euo pipefail

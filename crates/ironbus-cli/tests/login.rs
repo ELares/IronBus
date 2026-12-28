@@ -183,6 +183,12 @@ fn every_client_of_bench_logs_in() {
     run("bench --count 5 --mode subscribe --consume-tier streaming");
     run("bench --count 5 --mode publish --subjects 2");
     run("bench --count 6 --mode subscribe --subjects 2 --filter bench.s0");
+    let output = rig.run(&[], &["bench", "--count", "5", "--token-file", &token], "");
+    assert_eq!(output.code, Some(1), "{output:?}");
+    assert!(
+        output.err.contains("a login is only for `--addr`"),
+        "{output:?}"
+    );
 }
 
 #[test]

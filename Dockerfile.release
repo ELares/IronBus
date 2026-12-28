@@ -27,18 +27,21 @@
 #          --platform linux/amd64,linux/arm64,linux/arm/v7 \
 #          -t ghcr.io/elares/ironbus:latest --push .
 #
-# The runtime stage and its non-root user, CA certs, tzdata, required writable volume, and reserved
+# The runtime stage and its non-root user, CA certs, tzdata, directories for volumes, and reserved
 # `FROM scratch` note are identical to Dockerfile; see that file and docs/DISTRIBUTION.md.
+# scripts/ci/image-smoke.sh tries the image.
 
 # IRONBUS_BIN is the single-platform override (shape 1). Defaulted empty so shape 2 (per-platform
 # selection from dist/<TARGETPLATFORM>/ironbus) is the fallback when it is not passed.
 ARG IRONBUS_BIN=""
 
 # A throwaway shell-bearing stage that resolves the binary to copy. It runs on the BUILD platform
-# (busybox:musl, --platform=$BUILDPLATFORM), never the target platform, so a cross-arch build does
+# (--platform=$BUILDPLATFORM), never the target platform, so a cross-arch build does
 # NOT need QEMU. It only moves a file; no foreign code runs. TARGETPLATFORM is the platform of the
 # image layer BuildKit is currently assembling (linux/amd64, linux/arm64, or linux/arm/v7).
-FROM --platform=$BUILDPLATFORM busybox:1.37.0-musl AS stage
+# The `debug` variant of the runtime image has a shell, so that no second registry has to answer.
+FROM --platform=$BUILDPLATFORM gcr.io/distroless/static:debug AS stage
+SHELL ["/busybox/sh", "-c"]
 ARG IRONBUS_BIN
 ARG TARGETPLATFORM
 WORKDIR /stage
@@ -58,7 +61,8 @@ RUN set -eu; \
       exit 1; \
     fi; \
     cp "${src}" /stage/ironbus; \
-    chmod 0755 /stage/ironbus
+    chmod 0755 /stage/ironbus; \
+    mkdir /empty
 
 FROM gcr.io/distroless/static:nonroot AS runtime
 LABEL org.opencontainers.image.source="https://github.com/ELares/IronBus" \
@@ -72,6 +76,12 @@ LABEL org.opencontainers.image.source="https://github.com/ELares/IronBus" \
 # permission-denied; distroless/static has no shell, so a `RUN chmod` is not an option here.
 COPY --chmod=0755 --from=stage /stage/ironbus /usr/local/bin/ironbus
 
+# A new volume takes over the owner of the directory that it is mounted on.
+COPY --chown=65532:65532 --from=stage /empty /var/lib/ironbus
+COPY --chown=65532:65532 --from=stage /empty /etc/ironbus
+
+# Only the published port of a container can be reached from outside, so the broker listens on all addresses
+# in there. It wants a login then, and consent if nothing encrypts the connections.
 ENV IRONBUS_DATA_DIR=/var/lib/ironbus \
     IRONBUS_ADDR=0.0.0.0:7777
 VOLUME ["/var/lib/ironbus"]
