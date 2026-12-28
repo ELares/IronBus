@@ -76,7 +76,7 @@ fn connect_fields(req: &ConnectBody, auth: Option<&AuthCredential>) -> String {
             "{{\"requested_credit\":{},\"requested_credit_bytes\":{},\"wants_gap_marker\":{},",
             "\"default_ack_level\":{},\"understands_streaming\":{},\"default_tier\":{},",
             "\"understands_deliver_batch\":{},\"understands_streams\":{},",
-            "\"understands_compressed_delivery\":{},",
+            "\"understands_compressed_delivery\":{},\"wants_ephemeral_groups\":{},",
             "\"auth_mechanism\":{},\"auth_material_hex\":{}}}"
         ),
         opt_u32(req.requested_credit),
@@ -88,6 +88,7 @@ fn connect_fields(req: &ConnectBody, auth: Option<&AuthCredential>) -> String {
         req.understands_deliver_batch,
         req.understands_streams,
         req.understands_compressed_delivery,
+        req.wants_ephemeral_groups,
         mechanism,
         material,
     )
@@ -111,7 +112,8 @@ fn info_fields(info: &InfoBody) -> String {
     format!(
         concat!(
             "{{\"credit\":{},\"credit_bytes\":{},\"gap_marker\":{},\"default_ack_level\":{},",
-            "\"streaming\":{},\"default_tier\":{},\"deliver_batch\":{},\"streams\":{}}}"
+            "\"streaming\":{},\"default_tier\":{},\"deliver_batch\":{},\"streams\":{},",
+            "\"ephemeral_groups\":{}}}"
         ),
         credit,
         credit_bytes,
@@ -121,6 +123,7 @@ fn info_fields(info: &InfoBody) -> String {
         opt_u8(info.default_tier),
         info.deliver_batch,
         info.streams,
+        info.ephemeral_groups,
     )
 }
 
@@ -262,7 +265,7 @@ fn build_vectors() -> Vec<Vector> {
     );
 
     let full = ConnectBody {
-        wants_ephemeral_groups: false,
+        wants_ephemeral_groups: true,
         requested_credit: Some(4096),
         requested_credit_bytes: Some(1 << 20),
         wants_gap_marker: true,
@@ -284,9 +287,11 @@ fn build_vectors() -> Vec<Vector> {
         connect_fields(&full, None),
     );
 
+    // What the Go client says.
     let mvp = ConnectBody {
         wants_gap_marker: true,
         understands_streams: true,
+        wants_ephemeral_groups: true,
         ..ConnectBody::default()
     };
     let bearer = AuthCredential {
@@ -322,7 +327,7 @@ fn build_vectors() -> Vec<Vector> {
 
     // ---- Info (an advertising server, and the historical empty body) ----
     let info = InfoBody {
-        ephemeral_groups: false,
+        ephemeral_groups: true,
         credit: Some(CreditAdvert {
             negotiated: 2048,
             cap: 8192,
@@ -878,52 +883,34 @@ fn build_vectors() -> Vec<Vector> {
         ),
     );
 
-    let mut body = Vec::new();
-    encode_sub_to(
-        &SubToBody {
-            streaming: false,
-            ephemeral: false,
+    for (name, partition, ephemeral) in [
+        ("sub_to", None, false),
+        ("sub_to_partition", Some(7), false),
+        ("sub_to_ephemeral", None, true),
+        ("sub_to_partition_ephemeral", Some(7), true),
+    ] {
+        let to = SubToBody {
             stream_id: b"orders",
             group: b"pickers",
-            partition: None,
-        },
-        &mut body,
-    )
-    .expect("sub-to encodes");
-    push!(
-        "sub_to",
-        "sub_to",
-        FrameType::SubTo,
-        body,
-        format!(
-            "{{\"stream_id_hex\":\"{}\",\"group_hex\":\"{}\"}}",
-            hex(b"orders"),
-            hex(b"pickers")
-        ),
-    );
-    let mut body = Vec::new();
-    encode_sub_to(
-        &SubToBody {
-            streaming: false,
-            ephemeral: false,
-            stream_id: b"orders",
-            group: b"pickers",
-            partition: Some(7),
-        },
-        &mut body,
-    )
-    .expect("sub-to encodes");
-    push!(
-        "sub_to_partition",
-        "sub_to",
-        FrameType::SubTo,
-        body,
-        format!(
-            "{{\"stream_id_hex\":\"{}\",\"group_hex\":\"{}\",\"partition\":7}}",
-            hex(b"orders"),
-            hex(b"pickers")
-        ),
-    );
+            partition,
+            ephemeral,
+            ..SubToBody::default()
+        };
+        let mut body = Vec::new();
+        encode_sub_to(&to, &mut body).expect("sub-to encodes");
+        push!(
+            name,
+            "sub_to",
+            FrameType::SubTo,
+            body,
+            format!(
+                "{{\"stream_id_hex\":\"{}\",\"group_hex\":\"{}\",\"partition\":{},\"ephemeral\":{ephemeral}}}",
+                hex(to.stream_id),
+                hex(to.group),
+                opt_u32(partition),
+            ),
+        );
+    }
 
     // ---- Subject verbs (bind / pub-subject / sub-subject) ----
     let mut body = Vec::new();

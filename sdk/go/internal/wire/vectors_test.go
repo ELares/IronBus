@@ -391,6 +391,7 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 			SubjectHex  string  `json:"subject_hex"`
 			GroupHex    string  `json:"group_hex"`
 			Partition   *uint32 `json:"partition"`
+			Ephemeral   bool    `json:"ephemeral"`
 		}
 		mustJSON(t, v.Fields, &f)
 		nameHex := f.StreamIDHex
@@ -406,6 +407,9 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 		}
 		if (st.Partition == nil) != (f.Partition == nil) || (f.Partition != nil && *st.Partition != *f.Partition) {
 			t.Fatalf("%s reads another partition than %s says", v.Kind, v.Fields)
+		}
+		if st.Ephemeral != f.Ephemeral {
+			t.Fatalf("%s: ephemeral = %v, but %s", v.Name, st.Ephemeral, v.Fields)
 		}
 		out, err := AppendSubTo(nil, st)
 		if err != nil {
@@ -479,6 +483,7 @@ type connectFields struct {
 	UnderstandsDeliverBatch bool    `json:"understands_deliver_batch"`
 	UnderstandsStreams      bool    `json:"understands_streams"`
 	UnderstandsCompressed   bool    `json:"understands_compressed_delivery"`
+	WantsEphemeralGroups    bool    `json:"wants_ephemeral_groups"`
 	AuthMechanism           *uint8  `json:"auth_mechanism"`
 	AuthMaterialHex         *string `json:"auth_material_hex"`
 }
@@ -501,6 +506,7 @@ func checkConnect(t *testing.T, v vector, body []byte) []byte {
 		UnderstandsDeliverBatch: f.UnderstandsDeliverBatch,
 		UnderstandsStreams:      f.UnderstandsStreams,
 		UnderstandsCompressed:   f.UnderstandsCompressed,
+		WantsEphemeralGroups:    f.WantsEphemeralGroups,
 	}
 	assertOptU32(t, "requested_credit", c.RequestedCredit, want.RequestedCredit)
 	assertOptU64(t, "requested_credit_bytes", c.RequestedCreditBytes, want.RequestedCreditBytes)
@@ -510,7 +516,8 @@ func checkConnect(t *testing.T, v vector, body []byte) []byte {
 		c.UnderstandsStreaming != want.UnderstandsStreaming ||
 		c.UnderstandsDeliverBatch != want.UnderstandsDeliverBatch ||
 		c.UnderstandsStreams != want.UnderstandsStreams ||
-		c.UnderstandsCompressed != want.UnderstandsCompressed {
+		c.UnderstandsCompressed != want.UnderstandsCompressed ||
+		c.WantsEphemeralGroups != want.WantsEphemeralGroups {
 		t.Fatalf("connect capability bits = %+v, want %+v", c, want)
 	}
 
@@ -556,6 +563,7 @@ type infoFields struct {
 	DefaultTier     *uint8 `json:"default_tier"`
 	DeliverBatch    bool   `json:"deliver_batch"`
 	Streams         bool   `json:"streams"`
+	EphemeralGroups bool   `json:"ephemeral_groups"`
 }
 
 func checkInfo(t *testing.T, v vector, body []byte) []byte {
@@ -583,7 +591,8 @@ func checkInfo(t *testing.T, v vector, body []byte) []byte {
 	assertOptU8(t, "default_ack_level", info.DefaultAckLevel, f.DefaultAckLevel)
 	assertOptU8(t, "default_tier", info.DefaultTier, f.DefaultTier)
 	if info.GapMarker != f.GapMarker || info.Streaming != f.Streaming ||
-		info.DeliverBatch != f.DeliverBatch || info.Streams != f.Streams {
+		info.DeliverBatch != f.DeliverBatch || info.Streams != f.Streams ||
+		info.EphemeralGroups != f.EphemeralGroups {
 		t.Fatalf("info capability bits = %+v, want %+v", info, f)
 	}
 	return AppendInfo(nil, info)

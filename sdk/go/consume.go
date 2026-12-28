@@ -88,17 +88,12 @@ type FetchOptions struct {
 }
 
 // Subscribe joins a work-group on the default stream (an empty group selects
-// the default group). It clears any prior named-stream binding, exactly like
-// the broker does.
+// the default group). It takes the place of any earlier subscription.
 func (c *Client) Subscribe(ctx context.Context, group string) error {
 	if err := c.send(ctx, wire.TagSub, []byte(group)); err != nil {
 		return err
 	}
-	if err := c.expectTag(ctx, wire.TagOk); err != nil {
-		return err
-	}
-	c.namedBinding = false
-	return nil
+	return c.expectTag(ctx, wire.TagOk)
 }
 
 // Unsubscribe cancels the connection's subscription (reverting any
@@ -107,34 +102,17 @@ func (c *Client) Unsubscribe(ctx context.Context) error {
 	if err := c.send(ctx, wire.TagUnsub, nil); err != nil {
 		return err
 	}
-	if err := c.expectTag(ctx, wire.TagOk); err != nil {
-		return err
-	}
-	c.namedBinding = false
-	return nil
+	return c.expectTag(ctx, wire.TagOk)
 }
 
 // Fetch drains up to opts.MaxRecords / opts.MaxBytes of deliverable records in
-// one round-trip. The response is a run of Deliver frames with any interleaved
-// DeadLetter / Truncated / GapMarker advisories, terminated by exactly one
-// FlowEnd.
-//
-// On a default-stream subscription this is the batch-pull Fetch verb (tag 23).
-// A connection bound to a NAMED stream (SubscribeTo / SubscribeSubject) is
-// drained with the per-record Flow verb (tag 10) instead, because a broker of
-// version 0.1.0 answers the batch Fetch with messages of the default stream.
-// So opts.MaxBytes, opts.Expires, and opts.NoWait do not apply there (a Flow
-// drain is a single immediate pass).
+// one round-trip, from whatever the client is subscribed to. The response is a
+// run of Deliver frames with any interleaved DeadLetter / Truncated / GapMarker
+// advisories, terminated by exactly one FlowEnd.
 func (c *Client) Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, error) {
 	maxRecords := opts.MaxRecords
 	if c.info.NegotiatedCredit != nil && maxRecords > *c.info.NegotiatedCredit {
 		maxRecords = *c.info.NegotiatedCredit
-	}
-	if c.namedBinding {
-		if err := c.send(ctx, wire.TagFlow, wire.AppendFlow(nil, maxRecords)); err != nil {
-			return nil, err
-		}
-		return c.readFetchResponse(ctx, int(maxRecords))
 	}
 	expiresMS := uint64(0)
 	if opts.Expires > 0 {

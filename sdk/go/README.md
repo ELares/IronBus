@@ -28,7 +28,7 @@ for _, m := range res.Messages {
   `ProduceWindow` (one coalesced write of N `Pub` frames + FIFO ack drain, so a
   single connection shares one group-commit `fdatasync` across the window — the
   durable-throughput lever the awaited path can't reach).
-- Tier-W consume: `Subscribe` + batch `Fetch` (tag 23) on the default stream,
+- Tier-W consume: `Subscribe` + batch `Fetch` (tag 23),
   `Ack`/`Nack`/`Term`/`Progress` with offset+generation fencing,
   `CumulativeAck` for broadcast groups, DeadLetter / Truncated / GapMarker
   advisory decode, transparent broker-side lz4 BLOCK decompression (per-record
@@ -40,10 +40,9 @@ for _, m := range res.Messages {
   `BindSubject` / `ProduceSubject` / `SubscribeSubject`, and `UnbindSubject`
   takes a pattern back. `ProduceToDedup` and
   `ProduceSubjectDedup` do the same for messages with a number, which the
-  broker stores only once. A named-stream or
-  subject binding is drained with the per-record Flow verb (tag 10)
-  transparently, because a broker of version 0.1.0 answers the batch Fetch verb
-  with messages of the default stream.
+  broker stores only once. Reading from a named stream needs a broker that is
+  newer than 0.1.0, which answers a `Fetch` from the default stream.
+- Ephemeral groups (`SubscribeEphemeral`), which go with their last consumer.
 - Cluster `NotLeader` (tag 42) decoded into the typed
   `NotLeaderError{LeaderHint}`.
 

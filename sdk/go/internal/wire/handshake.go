@@ -22,11 +22,15 @@ const (
 	ConnectFlagUnderstandsStreams      = 0b1000_0000
 )
 
-// ConnectFlag2CompressedDelivery is a bit of the second flags byte, which
-// follows the other fields and is only there if one of its bits is set: the
-// client can decompress messages. Without it, the broker does that before it
-// sends them.
-const ConnectFlag2CompressedDelivery = 0b0000_0001
+// Bits of the second flags byte, which follows the other fields and is only
+// there if one of them is set.
+const (
+	// ConnectFlag2CompressedDelivery: the client can decompress messages.
+	// Without it, the broker does that before it sends them.
+	ConnectFlag2CompressedDelivery = 0b0000_0001
+	// ConnectFlag2EphemeralGroups: the client may subscribe to ephemeral groups.
+	ConnectFlag2EphemeralGroups = 0b0000_0100
+)
 
 // Info flags byte bits (the server's presence flags and capability echoes).
 const (
@@ -39,6 +43,10 @@ const (
 	InfoFlagDeliverBatch       = 0b0100_0000
 	InfoFlagStreams            = 0b1000_0000
 )
+
+// InfoFlag2EphemeralGroups is a bit of the second flags byte of an Info, which
+// is only there if it is set: the broker knows ephemeral groups.
+const InfoFlag2EphemeralGroups = 0b0000_0001
 
 // connectV1FieldLen is the Connect v1 known-field block length with NO appended
 // bytes: flags(u8) + requested_credit(u32) + requested_credit_bytes(u64).
@@ -64,6 +72,7 @@ type ConnectBody struct {
 	// UnderstandsCompressed is not set by this client: it cannot read all kinds
 	// of compression that a broker can have (zstd).
 	UnderstandsCompressed bool
+	WantsEphemeralGroups  bool
 }
 
 // AppendConnect encodes a Connect body onto dst: the version byte, the u16
@@ -82,6 +91,9 @@ func AppendConnect(dst []byte, b *ConnectBody) []byte {
 	var flags2 byte
 	if b.UnderstandsCompressed {
 		flags2 |= ConnectFlag2CompressedDelivery
+	}
+	if b.WantsEphemeralGroups {
+		flags2 |= ConnectFlag2EphemeralGroups
 	}
 	if flags2 != 0 {
 		fieldLen++
@@ -179,6 +191,7 @@ func DecodeConnect(body []byte) (*ConnectBody, error) {
 	}
 	flags2, _ := fr.u8()
 	out.UnderstandsCompressed = flags2&ConnectFlag2CompressedDelivery != 0
+	out.WantsEphemeralGroups = flags2&ConnectFlag2EphemeralGroups != 0
 	if flags&ConnectFlagHasCredit != 0 {
 		out.RequestedCredit = &credit
 	}
@@ -296,6 +309,7 @@ type InfoBody struct {
 	DefaultTier     *uint8
 	DeliverBatch    bool
 	Streams         bool
+	EphemeralGroups bool
 }
 
 // AppendInfo encodes an Info body onto dst (used by the conformance re-encode
@@ -307,6 +321,9 @@ func AppendInfo(dst []byte, b *InfoBody) []byte {
 		fieldLen++
 	}
 	if b.DefaultTier != nil {
+		fieldLen++
+	}
+	if b.EphemeralGroups {
 		fieldLen++
 	}
 	dst = binary.LittleEndian.AppendUint16(dst, fieldLen)
@@ -354,6 +371,9 @@ func AppendInfo(dst []byte, b *InfoBody) []byte {
 	if b.DefaultTier != nil {
 		dst = append(dst, *b.DefaultTier)
 	}
+	if b.EphemeralGroups {
+		dst = append(dst, InfoFlag2EphemeralGroups)
+	}
 	return dst
 }
 
@@ -400,6 +420,8 @@ func DecodeInfo(body []byte) (*InfoBody, error) {
 		tier, _ := fr.u8()
 		out.DefaultTier = &tier
 	}
+	flags2, _ := fr.u8()
+	out.EphemeralGroups = flags2&InfoFlag2EphemeralGroups != 0
 	if flags&InfoFlagHasCredit != 0 {
 		out.Credit = &CreditAdvert32{Negotiated: creditNegotiated, Cap: creditCap}
 	}

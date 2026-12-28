@@ -71,8 +71,7 @@ func (c *Client) ProduceSubjectDedup(ctx context.Context, subject string, m *Mes
 // connection's subsequent Fetch/Ack to that stream's work-group. A wildcard
 // SUBJECT is a typed ErrCodeInvalidSubject reject (wildcards belong in the
 // BIND pattern; fanning a wildcard subscribe over streams is a flagged broker
-// follow-up). The resolved binding is drained with the per-record Flow verb
-// (see Fetch).
+// follow-up).
 func (c *Client) SubscribeSubject(ctx context.Context, subject, group string) error {
 	body, err := wire.AppendSubSubject(nil, &wire.SubSubjectBody{
 		Subject: []byte(subject),
@@ -84,14 +83,7 @@ func (c *Client) SubscribeSubject(ctx context.Context, subject, group string) er
 	if err := c.send(ctx, wire.TagSubSubject, body); err != nil {
 		return err
 	}
-	if err := c.expectTag(ctx, wire.TagOk); err != nil {
-		return err
-	}
-	// The broker binds the RESOLVED stream, which may be the default stream;
-	// the Flow verb routes correctly for both, so a subject binding always
-	// drains via Flow.
-	c.namedBinding = true
-	return nil
+	return c.expectTag(ctx, wire.TagOk)
 }
 
 // subjectPrefix encodes the version + field_len + subject prefix a PubSubject
