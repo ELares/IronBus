@@ -12,7 +12,7 @@ import (
 
 // vector mirrors one record of testdata/golden_vectors.json, the golden-frame
 // corpus exported by the Rust reference encoders
-// (crates/ironbus-proto/tests/export_go_vectors.rs). Every u64 field travels
+// (crates/ironbus-proto/tests/go_vectors.rs). Every u64 field travels
 // as a JSON STRING so values above 2^53 survive exactly.
 type vector struct {
 	Name     string          `json:"name"`
@@ -478,6 +478,7 @@ type connectFields struct {
 	DefaultTier             *uint8  `json:"default_tier"`
 	UnderstandsDeliverBatch bool    `json:"understands_deliver_batch"`
 	UnderstandsStreams      bool    `json:"understands_streams"`
+	UnderstandsCompressed   bool    `json:"understands_compressed_delivery"`
 	AuthMechanism           *uint8  `json:"auth_mechanism"`
 	AuthMaterialHex         *string `json:"auth_material_hex"`
 }
@@ -499,6 +500,7 @@ func checkConnect(t *testing.T, v vector, body []byte) []byte {
 		DefaultTier:             f.DefaultTier,
 		UnderstandsDeliverBatch: f.UnderstandsDeliverBatch,
 		UnderstandsStreams:      f.UnderstandsStreams,
+		UnderstandsCompressed:   f.UnderstandsCompressed,
 	}
 	assertOptU32(t, "requested_credit", c.RequestedCredit, want.RequestedCredit)
 	assertOptU64(t, "requested_credit_bytes", c.RequestedCreditBytes, want.RequestedCreditBytes)
@@ -507,7 +509,8 @@ func checkConnect(t *testing.T, v vector, body []byte) []byte {
 	if c.WantsGapMarker != want.WantsGapMarker ||
 		c.UnderstandsStreaming != want.UnderstandsStreaming ||
 		c.UnderstandsDeliverBatch != want.UnderstandsDeliverBatch ||
-		c.UnderstandsStreams != want.UnderstandsStreams {
+		c.UnderstandsStreams != want.UnderstandsStreams ||
+		c.UnderstandsCompressed != want.UnderstandsCompressed {
 		t.Fatalf("connect capability bits = %+v, want %+v", c, want)
 	}
 

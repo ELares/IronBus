@@ -1,11 +1,8 @@
 # Go SDK gate (#1021): gofmt / vet / build / test for the standalone module at
-# sdk/go. The tests here are the golden-frame vector conformance suite (the
-# committed corpus under sdk/go/internal/wire/testdata, exported by the Rust
-# reference encoders) — deliberately NOT the live-broker integration tests,
-# which are env-gated OFF (IRONBUS_LIVE) because CI has no release binary;
-# building one per PR would roughly double this job's cost for coverage the
-# Rust acceptance gate already provides. Run them locally with:
-#   cargo build --release && cd sdk/go && IRONBUS_LIVE=1 go test ./...
+# sdk/go. The tests here are those that need no broker, which are mainly the
+# golden frames under sdk/go/internal/wire/testdata, exported by the Rust
+# reference encoders. The tests with a broker are in the job `real-broker` of
+# ci.yml, because a change of the broker can break them, too.
 name: Go SDK
 
 on:

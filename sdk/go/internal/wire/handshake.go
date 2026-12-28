@@ -22,6 +22,12 @@ const (
 	ConnectFlagUnderstandsStreams      = 0b1000_0000
 )
 
+// ConnectFlag2CompressedDelivery is a bit of the second flags byte, which
+// follows the other fields and is only there if one of its bits is set: the
+// client can decompress messages. Without it, the broker does that before it
+// sends them.
+const ConnectFlag2CompressedDelivery = 0b0000_0001
+
 // Info flags byte bits (the server's presence flags and capability echoes).
 const (
 	InfoFlagHasCredit          = 0b0000_0001
@@ -55,12 +61,15 @@ type ConnectBody struct {
 	DefaultTier             *uint8
 	UnderstandsDeliverBatch bool
 	UnderstandsStreams      bool
+	// UnderstandsCompressed is not set by this client: it cannot read all kinds
+	// of compression that a broker can have (zstd).
+	UnderstandsCompressed bool
 }
 
 // AppendConnect encodes a Connect body onto dst: the version byte, the u16
-// field-block length, then the v1 block. The default_ack_level and
-// default_tier bytes are each APPENDED to the block only when present, in that
-// fixed order, and field_len grows by exactly the present bytes.
+// field-block length, then the v1 block. The default_ack_level, default_tier
+// and second flags bytes are each APPENDED to the block only when present, in
+// that fixed order, and field_len grows by exactly the present bytes.
 func AppendConnect(dst []byte, b *ConnectBody) []byte {
 	dst = append(dst, HandshakeBodyVersion)
 	fieldLen := uint16(connectV1FieldLen)
@@ -68,6 +77,13 @@ func AppendConnect(dst []byte, b *ConnectBody) []byte {
 		fieldLen++
 	}
 	if b.DefaultTier != nil {
+		fieldLen++
+	}
+	var flags2 byte
+	if b.UnderstandsCompressed {
+		flags2 |= ConnectFlag2CompressedDelivery
+	}
+	if flags2 != 0 {
 		fieldLen++
 	}
 	dst = binary.LittleEndian.AppendUint16(dst, fieldLen)
@@ -112,6 +128,9 @@ func AppendConnect(dst []byte, b *ConnectBody) []byte {
 	}
 	if b.DefaultTier != nil {
 		dst = append(dst, *b.DefaultTier)
+	}
+	if flags2 != 0 {
+		dst = append(dst, flags2)
 	}
 	return dst
 }
@@ -158,6 +177,8 @@ func DecodeConnect(body []byte) (*ConnectBody, error) {
 		tier, _ := fr.u8()
 		out.DefaultTier = &tier
 	}
+	flags2, _ := fr.u8()
+	out.UnderstandsCompressed = flags2&ConnectFlag2CompressedDelivery != 0
 	if flags&ConnectFlagHasCredit != 0 {
 		out.RequestedCredit = &credit
 	}

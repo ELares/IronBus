@@ -84,11 +84,11 @@ jobs:
           sh scripts/ci/small-disk.sh ext4 "$IRONBUS_SMALL_DISK"
           cargo test --workspace --all-features --locked --test full_disk -- --ignored
 
-  iceberg-sink:
-    # The Iceberg sink is a workspace of its own, because its Arrow and Parquet dependencies must stay
-    # out of the broker's lock file. The `test` job therefore does not see it, although it is built on
-    # ironbus-client from this tree and can break with it.
-    name: iceberg sink (build + test against a real broker)
+  real-broker:
+    # Two things that the `test` job does not see, although a change of the broker or its protocol can break
+    # them. The Go client is not in the workspace. The Iceberg sink is a workspace of its own, because its Arrow
+    # and Parquet dependencies must stay out of the broker's lock file.
+    name: Go client and iceberg sink (tests against a real broker)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -98,12 +98,23 @@ jobs:
           toolchain: ${{ env.RUST_STABLE }}
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          key: iceberg-sink
+          key: real-broker
           workspaces: |
             .
             tools/iceberg-sink
       - name: build the broker
         run: cargo build --locked -p ironbus-cli
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: sdk/go/go.sum
+      - name: test the Go client
+        working-directory: sdk/go
+        env:
+          # Without this the tests that need a broker skip themselves.
+          IRONBUS_LIVE: "1"
+          IRONBUS_BIN: ${{ github.workspace }}/target/debug/ironbus
+        run: go test -count=1 ./...
       - name: test the sink
         env:
           # Without this the end-to-end tests skip themselves.

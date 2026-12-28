@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! TEST-ONLY golden-frame vector exporter for the official Go SDK (#1021).
+//! The test vectors of the Go client (#1021): one frame for each request and answer that a client has to know, written by
+//! the encoders of this crate, with the fields that are in it.
 //!
-//! Gated by the `IRONBUS_EXPORT_GO_VECTORS` environment variable: when it names a directory, this
-//! test encodes one exemplar frame per client-relevant verb with the NORMATIVE ironbus-proto
-//! encoders and writes `golden_vectors.json` — an array of `{name, kind, tag, reencode, frame_hex,
-//! fields}` records — into that directory. The committed copy lives at
-//! `sdk/go/internal/wire/testdata/golden_vectors.json`, where the Go conformance tests decode every
-//! vector, compare the decoded fields, and re-encode it byte-identically. Without the environment
-//! variable the test is a no-op success, so per-PR CI cost is zero.
-//!
-//! The vectors are the language-neutral wire contract: they are produced ONLY by these Rust
-//! encoders (never hand-written hex), so a Go/Rust disagreement is always a Go bug or a deliberate,
-//! reviewed wire change that regenerates the corpus.
+//! They are in `sdk/go/internal/wire/testdata/golden_vectors.json`. The Go tests decode each of them, compare the fields, and
+//! encode them again to the same bytes. The test here compares the file with what the encoders write today, so whoever changes
+//! the protocol has to look at the Go client, too. It says how to write the file anew.
 
 use std::fmt::Write as _;
 
@@ -1071,16 +1064,8 @@ fn build_vectors() -> Vec<Vector> {
     vectors
 }
 
-#[test]
-fn export_go_vectors() {
-    // No-op unless the exporter is explicitly requested, so per-PR CI cost is zero.
-    let Some(dir) = std::env::var_os("IRONBUS_EXPORT_GO_VECTORS") else {
-        return;
-    };
-    let dir = std::path::PathBuf::from(dir);
-    std::fs::create_dir_all(&dir).expect("vector output directory is creatable");
-
-    let vectors = build_vectors();
+/// All vectors as they are in the file: one in each line.
+fn as_json(vectors: &[Vector]) -> String {
     let mut json = String::from("[\n");
     for (i, v) in vectors.iter().enumerate() {
         let mut frame = Vec::new();
@@ -1101,12 +1086,28 @@ fn export_go_vectors() {
         json.push_str(if i + 1 == vectors.len() { "\n" } else { ",\n" });
     }
     json.push_str("]\n");
+    json
+}
 
-    let path = dir.join("golden_vectors.json");
-    std::fs::write(&path, json).expect("vector corpus is writable");
-    println!(
-        "exported {} golden vectors to {}",
-        vectors.len(),
-        path.display()
+#[test]
+fn the_go_client_is_tested_with_todays_frames() {
+    let json = as_json(&build_vectors());
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sdk/go/internal/wire/testdata/golden_vectors.json");
+    if std::env::var_os("IRONBUS_WRITE_GO_VECTORS").is_some() {
+        std::fs::write(&file, &json).unwrap();
+    }
+    let kept = std::fs::read_to_string(&file).unwrap();
+    // By lines, because git may have changed their ends.
+    let other: Vec<_> = json
+        .lines()
+        .zip(kept.lines())
+        .filter(|(now, kept)| now != kept)
+        .collect();
+    assert!(
+        other.is_empty() && json.lines().count() == kept.lines().count(),
+        "The Go client is tested with other frames than today's. If the protocol was meant to change, write them anew with \
+         `IRONBUS_WRITE_GO_VECTORS=1 cargo test -p ironbus-proto --test go_vectors`, and then run the tests in sdk/go.\n\
+         (today's line, the line in the file): {other:#?}"
     );
 }
