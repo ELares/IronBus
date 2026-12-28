@@ -2,11 +2,13 @@
 //! What consumers ask for: the next message, or what is to become of one that they hold. They can confirm it, give it
 //! back, reject it, or ask for more time. All of this is the same for every kind of stream.
 
+use super::poll::only;
 use super::{
     decompose_priority_offset, AckResult, Engine, EngineError, LogId, NackResult, Poll,
     ProgressResult, WorkGroup,
 };
 use ironbus_core::clock::Clock;
+use ironbus_core::confirm::ConfirmStatus;
 use ironbus_core::cursor::BoundedAck;
 use ironbus_core::keyshared::MemberId;
 use ironbus_core::lease::{ExtendOutcome, Held, LeaseToken, NackOutcome};
@@ -198,6 +200,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Confirms the message that a consumer of `group` holds with `token`. This writes nothing to the disk
     /// ([`Engine::save_group_if_due`]).
     pub(super) fn confirm(&mut self, group: &GroupRef<'_>, token: &LeaseToken) -> AckResult {
+        self.finish(group, token, ConfirmStatus::Consumed)
+    }
+
+    /// Moves `group` past the message that a consumer holds with `token`. A producer that waits for this group hears `status`.
+    fn finish(
+        &mut self,
+        group: &GroupRef<'_>,
+        token: &LeaseToken,
+        status: ConfirmStatus,
+    ) -> AckResult {
         let now = self.log.now_monotonic();
         let max_runs = self.max_acked_ahead_runs;
         let is_awaited = !self.waiting.is_empty();
@@ -239,7 +251,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.registry.record_group_consumed(group.name.as_bytes());
         if log.stream.is_default() {
             self.sync_consumer_lag(group.name, committed);
-            self.confirm_designated_commit(group.name, committed);
+            self.tell_producers(group.name, only(token.offset), status);
         } else {
             let stream = log.stream.name().as_bytes();
             self.registry.record_stream_acked(stream);
@@ -298,7 +310,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         token: &LeaseToken,
     ) -> Result<AckResult, EngineError> {
         if !self.dead_letters.has_exchange() {
-            return Ok(self.confirm(group, token));
+            return Ok(self.finish(group, token, ConfirmStatus::DeadLettered));
         }
         // Without a valid token, nothing may be copied.
         let held = self.group_with(group, token);
@@ -316,7 +328,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 self.registry.record_stream_dead_lettered(stream);
             }
         }
-        let result = self.confirm(group, token);
+        let result = self.finish(group, token, ConfirmStatus::DeadLettered);
         if let Some(g) = self.group_at(&log, group.name) {
             let committed = g.backlog.committed().get();
             self.dead_letters.prune(&log, group.name, committed);

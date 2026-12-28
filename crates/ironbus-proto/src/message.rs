@@ -1181,8 +1181,8 @@ pub mod produce_confirm_status {
     /// The Level-2 confirmation TIMED OUT: no consumer acked the record within the broker's confirm
     /// window, so the producer is told the confirmation will never arrive (a non-success terminal).
     pub const TIMED_OUT: u8 = 1;
-    /// The record was DEAD-LETTERED (poison / force-reaped) before any consumer acked it, so the
-    /// Level-2 confirmation can never be satisfied (a non-success terminal).
+    /// No consumer will ever ack the record (a non-success terminal): it was rejected, delivered too often, too old, not
+    /// wanted by the group, deleted, compacted or damaged, or too many producers waited for a consumer.
     pub const DEAD_LETTERED: u8 = 2;
 }
 
@@ -1193,9 +1193,7 @@ pub mod produce_confirm_status {
 /// returned) so the producer can match it to the publish it is awaiting.
 ///
 /// Layout: `offset: u64` (the record's durable offset, little-endian), then a one-byte `status` (a
-/// [`produce_confirm_status`] value; a fixed 9-byte layout). PROTO/CODEC ONLY in this phase: the codec
-/// is defined and round-trips here, but NO path emits or consumes the frame yet (the server emit path
-/// is phase #497, the client wait path is phase #496).
+/// [`produce_confirm_status`] value; a fixed 9-byte layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProduceConfirmBody {
     /// The durable log offset of the record the Level-2 produce was confirmed (or failed) for, matching

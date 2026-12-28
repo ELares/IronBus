@@ -8,7 +8,7 @@ use super::{
 };
 use crate::registry::MetricRegistry;
 use ironbus_core::clock::Clock;
-use ironbus_core::confirm::ConfirmStatus;
+use ironbus_core::confirm::{ConfirmRegistry, ConfirmStatus};
 use ironbus_core::delay::decode_due_headers;
 use ironbus_core::delivery::{DeliveryConfig, Disposition};
 use ironbus_core::keyshared::MemberId;
@@ -22,6 +22,7 @@ use ironbus_storage::dlq::DeadLetterReason;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::segment::OwnedRecord;
 use ironbus_storage::streamset::StreamId;
+use std::ops::Range;
 
 /// What there is at an offset, for one consumer.
 enum Seen {
@@ -74,6 +75,8 @@ struct Scan<'a, F: Filesystem, C: Clock + Clone> {
     stream: &'a StreamId,
     source: Source<'a, F, C>,
     group: &'a mut WorkGroup,
+    /// The producers that wait until this group has confirmed their messages (#497). `None` if they wait for another one.
+    producers: Option<&'a mut ConfirmRegistry>,
     counters: &'a mut Counters,
     registry: &'a mut MetricRegistry,
     backpressure: &'a mut Backpressure,
@@ -96,6 +99,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         let from = self.group.backlog.committed();
         let to = self.source.earliest();
         if from < to {
+            // The producers heard of it when these were deleted.
             self.group.backlog.move_up_to(to);
             let cause = Cause::Deleted;
             return Ok(Found::Gap { from, to, cause });
@@ -199,7 +203,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
     }
 
     fn pass_unwanted(&mut self, offset: Offset) {
-        self.group.backlog.pass(offset);
+        self.pass(offset);
         self.counters.filtered = self.counters.filtered.saturating_add(1);
         if !self.stream.is_default() {
             let name = self.stream.name().as_bytes();
@@ -210,7 +214,21 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
     /// Moves the group past messages that nobody can get.
     fn skip(&mut self, from: Offset, to: Offset, cause: Cause) -> Found {
         let to = self.group.backlog.skip(from, to, self.now);
+        self.give_up(from..to);
         Found::Gap { from, to, cause }
+    }
+
+    /// Moves the group past a message that it does not get, or not any more.
+    fn pass(&mut self, offset: Offset) {
+        self.group.backlog.pass(offset);
+        self.give_up(only(offset));
+    }
+
+    /// The producers of these messages hear that nobody will confirm them.
+    fn give_up(&mut self, messages: Range<Offset>) {
+        if let Some(producers) = &mut self.producers {
+            producers.end(messages, ConfirmStatus::DeadLettered);
+        }
     }
 
     /// Deals with a message whose time is over.
@@ -220,7 +238,7 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         record: OwnedRecord,
     ) -> Result<Option<Found>, EngineError> {
         if !self.buries_expired {
-            self.group.backlog.pass(offset);
+            self.pass(offset);
             self.counters.expired = self.counters.expired.saturating_add(1);
             return Ok(None);
         }
@@ -542,10 +560,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(Found::Nothing);
         };
         let before = group.backlog.committed();
+        let is_awaited = log.stream.is_default() && name == self.confirm_group;
         let mut scan = Scan {
             stream: &log.stream,
             source,
             group,
+            producers: is_awaited.then_some(&mut self.confirm_registry),
             counters: &mut self.counters,
             registry: &mut self.registry,
             backpressure: &mut self.backpressure,
@@ -589,11 +609,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.last_dead_lettered = Some(offset);
         if log.stream.is_default() {
             self.sync_consumer_lag(name, committed);
-            // A producer can wait for this group to confirm the message (#497). It never will.
-            if name == self.confirm_group {
-                self.confirm_registry
-                    .terminate(offset, ConfirmStatus::DeadLettered);
-            }
+            self.tell_producers(name, only(offset), ConfirmStatus::DeadLettered);
         } else {
             let stream = log.stream.name().as_bytes();
             self.registry.record_stream_dead_lettered(stream);
@@ -625,6 +641,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .or_insert_with(NamedStream::new);
         consumers.group(name, self.max_groups, self.lease_config, now)
     }
+}
+
+/// The range with this message and no other one.
+pub(super) fn only(offset: Offset) -> Range<Offset> {
+    offset..Offset::new(offset.get().saturating_add(1))
 }
 
 /// `poll`, with offsets that say which priority level they mean (#553).

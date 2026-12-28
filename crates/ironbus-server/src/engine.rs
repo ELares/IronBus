@@ -70,6 +70,7 @@ use ironbus_storage::shared_wal::{SharedWal, SharedWalRecovery, StorageMode};
 use ironbus_storage::streamset::{CommitOutcome, StreamError, StreamId, StreamRecovery, StreamSet};
 use ironbus_storage::txn::TxnStore;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 mod consumer;
@@ -9346,13 +9347,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.waiting.clear();
         }
         if matches!(target, Target::Default) {
-            // The Level-2 force-reap terminal (#497): a record below the NEW earliest-retained offset can
-            // never be consumed (acked) by the designated group. Fire a `DeadLettered` `ProduceConfirm` for
-            // every pending L2 confirm now below that floor, so the producer is not left awaiting a confirm
-            // the broker has made impossible. A no-op unless an L2 confirm was pending in the reaped span.
-            // Same threat class as the dead-letter terminal.
-            let earliest = self.log.earliest_offset().get();
-            self.terminate_confirms_below(earliest, ConfirmStatus::DeadLettered);
+            self.give_up_deleted();
         }
         Ok(Some(dropped.bytes_reaped))
     }
@@ -9383,6 +9378,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .log
             .housekeep(self.retention, protect_below, &self.compaction);
         let deleted = self.record_housekeeping("", done);
+        if deleted > 0 {
+            self.give_up_deleted();
+        }
         // The OPT-IN tiered-storage offload (#643): after compaction, tier the cold sealed prefix out
         // to the object store. A no-op (cheap early return) unless a backend is attached AND offload
         // is enabled, so a non-tiered broker pays nothing. Runs here on the retention tick, serialized
@@ -9874,13 +9872,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.confirm_group = group.to_string();
     }
 
-    /// Registers a Level-2 (server+client-ack) produce's DURABLE offset against the producer
-    /// connection awaiting its `ProduceConfirm` (#497). The caller (the session) invokes this AFTER
-    /// the record's Level-1 `PubAck` is determined, so the record is durable first (I2) and the
-    /// confirm wait is layered ON TOP of, never instead of, the durability ack. BOUNDED: a register at
-    /// the registry cap drop-oldests the eldest pending confirm (queued as a `Dropped` terminal for
-    /// its producer), so a slow or absent consumer can never grow the registry. `member` is the
-    /// producer connection's stable id (its `MemberId`).
+    /// The connection `member` waits until a consumer has confirmed the message at `offset`, which it has just published to
+    /// the default stream (#497). This has to be known before any consumer can get the message, so it comes before the commit.
+    /// If the commit fails, the log does not take messages any more, and the connection ends.
     pub fn register_l2_confirm(&mut self, offset: Offset, member: MemberId) {
         let now = self.log.now_monotonic();
         self.confirm_registry.register(offset, member.get(), now);
@@ -9902,17 +9896,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.confirm_registry.drop_member(member.get());
     }
 
-    /// Fires a `Consumed` `ProduceConfirm` for every pending Level-2 confirm below `committed`, but
-    /// ONLY when `group` is the designated confirm group (#497). This is the cursor-commit hook: every
-    /// site that advances a group's `AckCursor` (an ack, a cumulative ack) calls it AFTER the advance,
-    /// passing the group's fresh committed watermark, so a confirm fires exactly when the record it
-    /// keys becomes consumed by the designated group. An ack in any OTHER group is ignored here (its
-    /// own delivery/acking is unaffected), keeping "consumed" well-defined and the hook a pure,
-    /// additive overlay on the unchanged consume/ack path.
-    fn confirm_designated_commit(&mut self, group: &str, committed: u64) {
+    /// This has become of messages of the default stream, for `group`. The producers that wait for one of them hear it if this
+    /// is the group whose consumers count (#497).
+    fn tell_producers(&mut self, group: &str, messages: Range<Offset>, status: ConfirmStatus) {
         if group == self.confirm_group {
-            self.confirm_registry.confirm_up_to(Offset::new(committed));
+            self.confirm_registry.end(messages, status);
         }
+    }
+
+    /// The producers of messages that the default stream has deleted hear that no consumer will confirm these any more.
+    fn give_up_deleted(&mut self) {
+        let deleted = Offset::ZERO..self.log.earliest_offset();
+        self.confirm_registry
+            .end(deleted, ConfirmStatus::DeadLettered);
     }
 
     /// Records that `group` of the default stream has confirmed `count` messages with one commit, so that its
@@ -9921,18 +9917,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     fn committed_in_bulk(&mut self, group: &str, count: u64, committed: u64) {
         self.counters.acks = self.counters.acks.saturating_add(count);
         self.sync_consumer_lag(group, committed);
-        self.confirm_designated_commit(group, committed);
+        let confirmed = Offset::ZERO..Offset::new(committed);
+        self.tell_producers(group, confirmed, ConfirmStatus::Consumed);
         self.wake(&LogId::root(), group);
-    }
-
-    /// Terminates every pending Level-2 confirm below `floor` with `status` (#497): the disk-full
-    /// force-reap path uses it to surface a `DeadLettered` terminal for every confirm whose record was
-    /// force-reaped out from under every consumer. Group-agnostic on purpose: a force-reap deletes the
-    /// record for ALL groups, so a confirm keyed to the designated group below the new floor is
-    /// unsatisfiable regardless. A no-op unless a confirm is pending in the reaped span.
-    fn terminate_confirms_below(&mut self, floor: u64, status: ConfirmStatus) {
-        self.confirm_registry
-            .terminate_below(Offset::new(floor), status);
     }
 
     /// Sweeps every pending Level-2 confirm older than the registry TTL to a `TimedOut` terminal
@@ -10198,7 +10185,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let gap = damaged.map(|range| {
             // What lies between the start of the window and the damage was removed by compaction.
             let from = Offset::new(window.start.get().max(range.from));
-            self.damage_gap(stream, group, from, Offset::new(range.to), &range)
+            let gap = self.damage_gap(stream, group, from, Offset::new(range.to), &range);
+            if stream.is_empty() {
+                self.tell_producers(group, gap.from..gap.to, ConfirmStatus::DeadLettered);
+            }
+            gap
         });
         size.notices = usize::from(gap.is_some());
         let rest = window.after(size, batch.next_offset());
@@ -11154,6 +11145,7 @@ mod tests {
     use ironbus_storage::io::Reservation::{Kept, Nothing, Unsure};
     use ironbus_storage::limited::{Disk, LimitedFs};
 
+    mod confirmations;
     mod consumer;
     mod idle;
     mod members;
