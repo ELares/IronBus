@@ -93,8 +93,10 @@ pub struct ConfirmRegistry {
     config: ConfirmConfig,
     /// By offset. The producer of an earlier message waits for longer.
     pending: BTreeMap<u64, Pending>,
-    /// The oldest first.
-    ready: VecDeque<ReadyConfirm>,
+    /// The answers for each connection, the oldest first.
+    ready: BTreeMap<u64, VecDeque<ReadyConfirm>>,
+    /// How many answers these are.
+    ready_len: usize,
 }
 
 impl ConfirmRegistry {
@@ -107,7 +109,8 @@ impl ConfirmRegistry {
                 ttl_nanos: config.ttl_nanos,
             },
             pending: BTreeMap::new(),
-            ready: VecDeque::new(),
+            ready: BTreeMap::new(),
+            ready_len: 0,
         }
     }
 
@@ -120,7 +123,7 @@ impl ConfirmRegistry {
     /// How many answers have not been fetched yet.
     #[must_use]
     pub fn ready_len(&self) -> usize {
-        self.ready.len()
+        self.ready_len
     }
 
     /// The connection `member` waits for the message at `offset`, which it has just published, from `now` on. This has to come
@@ -171,33 +174,36 @@ impl ConfirmRegistry {
     /// The connection `member` is gone, so it waits for nothing any more. Returns for how many messages it did, and how many
     /// answers it has not fetched.
     pub fn drop_member(&mut self, member: u64) -> usize {
-        let before = self.pending.len() + self.ready.len();
+        let before = self.pending.len();
         self.pending.retain(|_, p| p.member != member);
-        self.ready.retain(|r| r.member != member);
-        before - (self.pending.len() + self.ready.len())
+        before - self.pending.len() + self.drain_ready_for(member).len()
     }
 
     /// Takes out the answers for the connection `member`, the oldest first.
     pub fn drain_ready_for(&mut self, member: u64) -> Vec<ReadyConfirm> {
-        let is_mine = |answer: &ReadyConfirm| answer.member == member;
-        if !self.ready.iter().any(is_mine) {
-            return Vec::new();
-        }
-        let (mine, others) = self.ready.drain(..).partition(is_mine);
-        self.ready = others;
+        let mine = self.ready.remove(&member).unwrap_or_default();
+        self.ready_len -= mine.len();
         Vec::from(mine)
     }
 
-    /// Keeps an answer for its producer. One that does not fetch its answers cannot take more and more memory.
+    /// Keeps an answer for its producer. If there are too many, the producer that has not fetched the most of them loses its
+    /// oldest one. So one that never fetches any takes neither more and more memory nor the answers of the others.
     fn answer(&mut self, offset: u64, pending: Pending, status: ConfirmStatus) {
-        while self.ready.len() >= self.config.max_pending {
-            self.ready.pop_front();
+        if self.ready_len >= self.config.max_pending {
+            let most = self.ready.values_mut().max_by_key(|answers| answers.len());
+            let lost = most.and_then(VecDeque::pop_front);
+            self.ready_len -= usize::from(lost.is_some());
         }
-        self.ready.push_back(ReadyConfirm {
-            offset,
-            member: pending.member,
-            status,
-        });
+        let member = pending.member;
+        self.ready
+            .entry(member)
+            .or_default()
+            .push_back(ReadyConfirm {
+                offset,
+                member,
+                status,
+            });
+        self.ready_len += 1;
     }
 }
 
@@ -307,7 +313,29 @@ mod tests {
             registry.register(Offset::new(offset), 1, 0);
             registry.end(at(offset..offset + 1), DeadLettered);
         }
+        assert_eq!(registry.ready_len(), 2);
         let expected = [(3, DeadLettered), (4, DeadLettered)];
         assert_eq!(told(&mut registry, 1), expected);
+        assert_eq!(registry.ready_len(), 0);
+    }
+
+    #[test]
+    fn a_producer_that_fetches_no_answers_costs_the_others_none() {
+        let mut registry = waiting(limits(4, 0), &[]);
+        let mut answer = |offset: u64, member| {
+            registry.register(Offset::new(offset), member, 0);
+            registry.end(at(offset..offset + 1), Consumed);
+        };
+        answer(0, 2);
+        for offset in 1..9 {
+            answer(offset, 1);
+        }
+        answer(9, 3);
+        assert_eq!(registry.ready_len(), 4);
+        assert_eq!(told(&mut registry, 2), [(0, Consumed)]);
+        assert_eq!(told(&mut registry, 3), [(9, Consumed)]);
+        assert_eq!(told(&mut registry, 1), [(7, Consumed), (8, Consumed)]);
+        assert_eq!(registry.drop_member(1), 0);
+        assert_eq!(registry.ready_len(), 0);
     }
 }
