@@ -339,13 +339,10 @@ func DecodeFlow(body []byte) (uint32, error) {
 }
 
 // DecodeFlowEnd decodes a FlowEnd body: the batch's delivered count as a
-// fixed 4-byte LE u32.
+// 4-byte LE u32. What a broker appends to it is ignored.
 func DecodeFlowEnd(body []byte) (uint32, error) {
-	if len(body) != 4 {
-		if len(body) < 4 {
-			return 0, ErrTruncated
-		}
-		return 0, ErrTrailingBytes
+	if len(body) < 4 {
+		return 0, ErrTruncated
 	}
 	return binary.LittleEndian.Uint32(body), nil
 }

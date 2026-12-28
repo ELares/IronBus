@@ -92,7 +92,7 @@ mod waiting;
 pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
 use logs::{LogId, StoredLog};
-pub use members::Subscription;
+pub use members::{Streaming, Subscription};
 pub(crate) use numbered::{
     is_reserved_producer, producer_of_importer, ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN,
 };
@@ -941,6 +941,17 @@ pub enum EngineError {
         /// inclusive, since committing exactly up to the head commits every existing record).
         durable_head: u64,
     },
+    /// A streaming fetch or commit in a group that hands out messages one by one (#544).
+    NotStreaming,
+    /// A streaming consumer wants to go on after the end of the stream. It would not hear of the messages that come before
+    /// that. Its position is from another stream, or the stream has lost its last messages: with a relaxed durability
+    /// level, a power loss can do that.
+    OffsetAfterEnd {
+        /// Where the consumer wants to go on.
+        offset: u64,
+        /// The offset of the next message.
+        end: u64,
+    },
     /// A stream name handed to the id-routed produce/consume path (#676, M2-I2b) was empty, too
     /// long, or held a non-graphic-ASCII byte. The default stream is addressed by the EMPTY name
     /// (which routes to today's root log byte-for-byte) via [`StreamId::default_stream`], never by
@@ -1208,6 +1219,16 @@ impl core::fmt::Display for EngineError {
                 f,
                 "cumulative ack up_to {up_to} is outside the retained window \
                  [{earliest_retained}, {durable_head}]"
+            ),
+            EngineError::NotStreaming => write!(
+                f,
+                "this group hands out messages one by one: a consumer has to subscribe to it as a streaming one first, and \
+                 that is not possible if it has a filter, if its stream has partitions or priority levels, or if the streams \
+                 share a log"
+            ),
+            EngineError::OffsetAfterEnd { offset, end } => write!(
+                f,
+                "cannot start at offset {offset}: the next message of this stream gets offset {end}"
             ),
             EngineError::InvalidStreamName { name } => write!(
                 f,
@@ -1506,6 +1527,20 @@ pub struct DamageGap {
     pub bytes: u64,
 }
 
+/// Messages that a streaming consumer asks for and will never receive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamGap {
+    /// Their records in the log fail their checksums.
+    Damaged(DamageGap),
+    /// They have been deleted.
+    Deleted {
+        /// The first of them.
+        from: Offset,
+        /// The offset of the first message that is still there.
+        to: Offset,
+    },
+}
+
 /// The result of an [`Engine::ack`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AckResult {
@@ -1538,8 +1573,8 @@ pub struct StreamBatch {
     /// the SAME materialized, CRC-validated records the Tier-W poll path returns — only the
     /// lease/cursor bookkeeping is skipped.
     pub records: Vec<OwnedRecord>,
-    /// Damaged messages at `start_offset`, which nobody will ever receive. The records follow them.
-    pub gap: Option<DamageGap>,
+    /// Messages at `start_offset` that the consumer will never receive. The records follow them.
+    pub gap: Option<StreamGap>,
     /// The offset the consumer should resume from on its NEXT fetch: one past the last record served
     /// (or `start_offset` itself when the batch is empty). It never exceeds the flushed head. A
     /// reconnecting consumer that has not committed simply re-passes its last committed offset, not
@@ -1574,8 +1609,8 @@ pub struct StreamRawBatch {
     /// BOTH `raw` and `tail` (or `start_offset` when the whole batch is empty). Never exceeds the
     /// flushed head.
     pub next_offset: Offset,
-    /// Damaged messages at `start_offset`, which nobody will ever receive. The records follow them.
-    pub gap: Option<DamageGap>,
+    /// Messages at `start_offset` that the consumer will never receive. The records follow them.
+    pub gap: Option<StreamGap>,
     /// What the consumer can still get with the same answer. `None` if the answer is complete.
     pub rest: Option<Window>,
 }
@@ -1647,8 +1682,8 @@ pub enum StreamFdBatch {
         tail: Vec<OwnedRecord>,
         /// The consumer's resume offset: one past the last record across BOTH the splice and the tail.
         next_offset: Offset,
-        /// Damaged messages in front of the run, which nobody will ever receive.
-        gap: Option<DamageGap>,
+        /// Messages in front of the run that the consumer will never receive.
+        gap: Option<StreamGap>,
         /// What the consumer can still get with the same answer. `None` if the answer is complete.
         rest: Option<Window>,
     },
@@ -3374,7 +3409,7 @@ trait Batch: Sized {
     fn empty(at: Offset) -> Self;
     fn size(&self) -> Size;
     fn next_offset(&self) -> Offset;
-    fn set(&mut self, gap: Option<DamageGap>, rest: Option<Window>);
+    fn set(&mut self, gap: Option<StreamGap>, rest: Option<Window>);
 }
 
 impl Batch for StreamBatch {
@@ -3393,7 +3428,7 @@ impl Batch for StreamBatch {
         self.next_offset
     }
 
-    fn set(&mut self, gap: Option<DamageGap>, rest: Option<Window>) {
+    fn set(&mut self, gap: Option<StreamGap>, rest: Option<Window>) {
         (self.gap, self.rest) = (gap, rest);
     }
 }
@@ -3415,7 +3450,7 @@ impl Batch for StreamRawBatch {
         self.next_offset
     }
 
-    fn set(&mut self, gap: Option<DamageGap>, rest: Option<Window>) {
+    fn set(&mut self, gap: Option<StreamGap>, rest: Option<Window>) {
         (self.gap, self.rest) = (gap, rest);
     }
 }
@@ -3445,7 +3480,7 @@ impl Batch for StreamFdBatch {
         }
     }
 
-    fn set(&mut self, new_gap: Option<DamageGap>, new_rest: Option<Window>) {
+    fn set(&mut self, new_gap: Option<StreamGap>, new_rest: Option<Window>) {
         match self {
             StreamFdBatch::Fd { gap, rest, .. } => (*gap, *rest) = (new_gap, new_rest),
             StreamFdBatch::Copy(batch) => batch.set(new_gap, new_rest),
@@ -3472,14 +3507,22 @@ fn size_of_run(messages: u64, bytes: usize, tail: &[OwnedRecord]) -> Size {
     }
 }
 
-/// Reads the next part of a window with `read`. Damaged messages at the start of an answer are stepped over and returned
-/// with the messages behind them. Damage further on is an error like any other. It ends the answer, so the next fetch
-/// starts with it.
+/// Why the first messages of a window are missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Missing {
+    Damaged(DamagedRange),
+    /// They have been deleted, up to this offset.
+    Deleted(u64),
+}
+
+/// Reads the next part of a window with `read`. Damaged or deleted messages at the start of an answer are stepped over and
+/// returned with the messages that follow them. Damage further on is an error like any other. It ends the answer, so the
+/// next fetch starts with it.
 fn read_part<F: Filesystem, C: Clock, B: Batch>(
     log: &Log<F, C>,
     window: Window,
     read: impl Fn(&Log<F, C>, Window) -> Result<B, StorageError>,
-) -> Result<(Option<DamagedRange>, B), StorageError> {
+) -> Result<(Option<Missing>, B), StorageError> {
     if window.is_rest {
         let nothing = B::empty(window.start);
         // A long message is not read for nothing.
@@ -3491,20 +3534,20 @@ fn read_part<F: Filesystem, C: Clock, B: Batch>(
         let fits = window.has_room_for(batch.size().bytes);
         return Ok((None, if fits { batch } else { nothing }));
     }
-    match read(log, window) {
-        Ok(batch) => Ok((None, batch)),
-        Err(StorageError::Damaged(range)) => {
-            let behind = Window {
-                start: Offset::new(range.to),
-                max_records: window.max_records.saturating_sub(1),
-                ..window
-            };
-            // If the messages behind cannot be read either, the next fetch will find out why.
-            let batch = read(log, behind).unwrap_or_else(|_| B::empty(behind.start));
-            Ok((Some(range), batch))
-        }
-        Err(e) => Err(e),
-    }
+    let (missing, next) = match read(log, window) {
+        Ok(batch) => return Ok((None, batch)),
+        Err(StorageError::Damaged(range)) => (Missing::Damaged(range), range.to),
+        Err(StorageError::OffsetOutOfRange { oldest, .. }) => (Missing::Deleted(oldest), oldest),
+        Err(e) => return Err(e),
+    };
+    let after = Window {
+        start: Offset::new(next),
+        max_records: window.max_records.saturating_sub(1),
+        ..window
+    };
+    // If the messages after them cannot be read either, the next fetch will find out why.
+    let batch = read(log, after).unwrap_or_else(|_| B::empty(after.start));
+    Ok((Some(missing), batch))
 }
 
 /// The offset after the last of `records`, or `start` if there are none.
@@ -8068,6 +8111,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// tells its consumer (#84). The caller has moved the group up to `earliest`, so this happens once
     /// per gap.
     fn truncated(&mut self, stream: &str, group: &str, committed: u64, earliest: u64) -> Poll {
+        Poll::Truncated {
+            earliest_retained: Offset::new(earliest),
+            skipped: self.count_deleted(stream, group, committed, earliest),
+        }
+    }
+
+    /// Accounts for the messages from `committed` up to `earliest`, which were deleted before `group` read them. Returns how
+    /// many they are.
+    fn count_deleted(&mut self, stream: &str, group: &str, committed: u64, earliest: u64) -> u64 {
         let skipped = earliest.saturating_sub(committed);
         self.counters.truncations = self.counters.truncations.saturating_add(1);
         self.counters.truncated_records = self.counters.truncated_records.saturating_add(skipped);
@@ -8087,10 +8139,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 );
             }
         }
-        Poll::Truncated {
-            earliest_retained: Offset::new(earliest),
-            skipped,
-        }
+        skipped
     }
 
     /// Accounts for damaged messages that `group` is moved past, and describes them for its consumer. The
@@ -9681,6 +9730,40 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
+    /// Checks that `group` is a streaming one, and returns the log that it reads.
+    fn check_is_streaming(&mut self, stream: &str, group: &str) -> Result<LogId, EngineError> {
+        let log = LogId::whole(stream)?;
+        let id = &log.stream;
+        // This opens a stream again that was closed to stay within the limit of open ones (#565), but never
+        // creates one.
+        let has_one_log = id.is_default() || self.ensure_named_stream_resident(id)?;
+        if !has_one_log && !self.stream_exists(stream) {
+            return Err(EngineError::UnknownStream {
+                name: stream.to_string(),
+            });
+        }
+        // Any other group hands out messages one by one, each under a lease. A fetch would bypass that.
+        if !has_one_log || !self.is_streaming_in_stream(stream, group) {
+            return Err(EngineError::NotStreaming);
+        }
+        Ok(log)
+    }
+
+    /// How far the streaming group `group` of `stream` has got with its commits. A consumer that does not know this itself
+    /// can go on there.
+    ///
+    /// # Errors
+    /// As [`Engine::stream_fetch_in_stream`].
+    pub fn stream_position_in_stream(
+        &mut self,
+        stream: &str,
+        group: &str,
+    ) -> Result<Offset, EngineError> {
+        let log = self.check_is_streaming(stream, group)?;
+        let position = self.group_at(&log, group).map(|g| g.backlog.committed());
+        Ok(position.unwrap_or_default())
+    }
+
     /// Starts a streaming fetch: checks that the group is a streaming one, marks it active, and returns the
     /// log to read. While the group is paused (#771) there is none, and the fetch is an empty batch.
     fn begin_stream_fetch(
@@ -9688,20 +9771,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         stream: &str,
         group: &str,
     ) -> Result<Option<&Log<F, C>>, EngineError> {
-        let unknown = || EngineError::UnknownStream {
-            name: stream.to_string(),
-        };
-        let log = LogId::whole(stream)?;
-        let id = &log.stream;
-        // This opens a stream again that was closed to stay within the limit of open ones (#565), but never
-        // creates one.
-        if !id.is_default() && !self.ensure_named_stream_resident(id)? {
-            return Err(unknown());
-        }
-        // Any other group hands out messages one by one, each under a lease. A fetch would bypass that.
-        if !self.is_streaming_in_stream(stream, group) {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
+        let log = self.check_is_streaming(stream, group)?;
         let now = self.log.now_monotonic();
         if let Some(g) = self.group_at_mut(&log, group) {
             g.note_use(now);
@@ -9709,12 +9779,19 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 return Ok(None);
             }
         }
-        let log = if log.stream.is_default() {
+        self.open_log(&log.stream).map(Some)
+    }
+
+    /// The log of the stream `id`, which has to be open.
+    fn open_log(&self, id: &StreamId) -> Result<&Log<F, C>, EngineError> {
+        let log = if id.is_default() {
             Some(&self.log)
         } else {
-            self.streams.get(&log.stream)
+            self.streams.get(id)
         };
-        log.map(Some).ok_or_else(unknown)
+        log.ok_or_else(|| EngineError::UnknownStream {
+            name: id.name().to_string(),
+        })
     }
 
     /// Reads the next part of an answer to a streaming consumer with `read`, and accounts for it.
@@ -9728,19 +9805,34 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Some(log) = self.begin_stream_fetch(stream, group)? else {
             return Ok(B::empty(window.start));
         };
-        let (damaged, mut batch) = read_part(log, window, read)?;
         let end = log.flushed_offset();
+        if window.start > end {
+            return Err(EngineError::OffsetAfterEnd {
+                offset: window.start.get(),
+                end: end.get(),
+            });
+        }
+        let (missing, mut batch) = read_part(log, window, read)?;
         let mut size = batch.size();
         let messages = u64::try_from(size.messages).unwrap_or(u64::MAX);
         self.counters.delivered = self.counters.delivered.saturating_add(messages);
-        let gap = damaged.map(|range| {
-            // What lies between the start of the window and the damage was removed by compaction.
-            let from = Offset::new(window.start.get().max(range.from));
-            let gap = self.damage_gap(stream, group, from, Offset::new(range.to), &range);
-            if stream.is_empty() {
-                self.tell_producers(group, gap.from..gap.to, ConfirmStatus::DeadLettered);
+        let gap = missing.map(|missing| match missing {
+            Missing::Damaged(range) => {
+                // What lies between the start of the window and the damage was removed by compaction.
+                let from = Offset::new(window.start.get().max(range.from));
+                let gap = self.damage_gap(stream, group, from, Offset::new(range.to), &range);
+                if stream.is_empty() {
+                    self.tell_producers(group, gap.from..gap.to, ConfirmStatus::DeadLettered);
+                }
+                StreamGap::Damaged(gap)
             }
-            gap
+            Missing::Deleted(first) => {
+                self.count_deleted(stream, group, window.start.get(), first);
+                StreamGap::Deleted {
+                    from: window.start,
+                    to: Offset::new(first),
+                }
+            }
         });
         size.notices = usize::from(gap.is_some());
         let rest = window.after(size, batch.next_offset());
@@ -9764,7 +9856,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// [`OwnedRecord`]s the Tier-W path delivers (via the shared `Log::read_range`); only the
     /// bookkeeping differs.
     ///
-    /// The group must be in streaming mode ([`Subscription::is_streaming`]); a fetch on a
+    /// The group must be in streaming mode ([`Subscription::streaming`]); a fetch on a
     /// non-streaming group is rejected so a client cannot bypass the Tier-W lease path by accident.
     /// `member` is accepted for symmetry with the Tier-W member-aware poll and future per-member
     /// streaming policy, but a streaming fetch is not member-routed (the consumer manages its own
@@ -9776,7 +9868,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// consumer-managed contract.
     ///
     /// # Errors
-    /// [`EngineError::CumulativeAckOnWorkGroup`] if `group` is not a streaming group (reusing the
+    /// [`EngineError::NotStreaming`] if `group` is not a streaming group (reusing the
     /// wrong-mode error; the verb belongs to a streaming consumer only), or a storage error reading the
     /// durable prefix.
     pub fn stream_fetch_in(
@@ -9813,7 +9905,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// lease-free contract the default stream's `stream_fetch_in` provides. It REUSES the SAME shared read
     /// primitive ([`Log::read_range`]) on the per-stream log, so a named streaming fetch and a default one
     /// differ only in WHICH log they read; the bookkeeping is byte-for-byte identical. `group` must be a
-    /// STREAMING group of `stream` ([`Subscription::is_streaming`]); a fetch on a
+    /// STREAMING group of `stream` ([`Subscription::streaming`]); a fetch on a
     /// non-streaming named group is rejected with the same wrong-mode error `stream_fetch_in` uses, so a
     /// client cannot bypass the named Tier-W lease path by accident.
     ///
@@ -9826,7 +9918,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// # Errors
     /// [`EngineError::InvalidStreamName`] for a malformed name, [`EngineError::UnknownStream`] for a
-    /// never-declared stream, [`EngineError::CumulativeAckOnWorkGroup`] if `group` is not a streaming
+    /// never-declared stream, [`EngineError::NotStreaming`] if `group` is not a streaming
     /// group of `stream`, or a storage error reading the durable prefix.
     pub fn stream_fetch_in_stream(
         &mut self,
@@ -9849,7 +9941,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// the exclusive end to bound the window.
     ///
     /// # Errors
-    /// Returns [`EngineError::CumulativeAckOnWorkGroup`] if the group is not streaming, or a storage
+    /// Returns [`EngineError::NotStreaming`] if the group is not streaming, or a storage
     /// error from reading a segment during resolution.
     pub fn stream_resolve_time_in(
         &mut self,
@@ -9857,27 +9949,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         start_time_ms: Option<u64>,
         end_time_ms: Option<u64>,
     ) -> Result<(Option<Offset>, Option<Offset>), EngineError> {
-        if !self.is_streaming_in_stream("", group) {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
-        let start = start_time_ms
-            .map(|t| self.log.resolve_time_offset(t, true))
-            .transpose()?;
-        let end = end_time_ms
-            .map(|t| self.log.resolve_time_offset(t, false))
-            .transpose()?;
-        Ok((start, end))
+        self.stream_resolve_time_in_stream("", group, start_time_ms, end_time_ms)
     }
 
-    /// The named-stream twin of [`Engine::stream_resolve_time_in`] (#772): resolves the seek-by-time
-    /// bounds against a NAMED stream's own durable log, reopening an LRU-evicted known stream and
-    /// rejecting a never-declared one exactly as [`Engine::stream_fetch_in_stream`] does, and applying
-    /// the same streaming-group wrong-mode guard. The default stream (`""`) delegates to
-    /// [`Engine::stream_resolve_time_in`].
+    /// [`Engine::stream_resolve_time_in`] for the group `group` of any stream (#772). The default one is `""`.
     ///
     /// # Errors
     /// Returns [`EngineError::UnknownStream`] for a never-declared stream,
-    /// [`EngineError::CumulativeAckOnWorkGroup`] if the group is not streaming, or a storage error.
+    /// [`EngineError::NotStreaming`] if the group is not streaming, or a storage error.
     pub fn stream_resolve_time_in_stream(
         &mut self,
         stream: &str,
@@ -9885,23 +9964,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         start_time_ms: Option<u64>,
         end_time_ms: Option<u64>,
     ) -> Result<(Option<Offset>, Option<Offset>), EngineError> {
-        if stream.is_empty() {
-            return self.stream_resolve_time_in(group, start_time_ms, end_time_ms);
-        }
-        let id = StreamId::named(stream)?;
-        if !self.ensure_named_stream_resident(&id)? {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        }
-        if !self.is_streaming_in_stream(stream, group) {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
-        let Some(log) = self.streams.get(&id) else {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        };
+        let id = self.check_is_streaming(stream, group)?.stream;
+        let log = self.open_log(&id)?;
         let start = start_time_ms
             .map(|t| log.resolve_time_offset(t, true))
             .transpose()?;
@@ -9926,7 +9990,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// granted, NO generation is fenced, NO cursor is written, exactly like `stream_fetch_in`.
     ///
     /// # Errors
-    /// [`EngineError::CumulativeAckOnWorkGroup`] if `group` is not a streaming group (the same wrong-mode
+    /// [`EngineError::NotStreaming`] if `group` is not a streaming group (the same wrong-mode
     /// guard as `stream_fetch_in`), or a storage error reading the durable prefix.
     pub fn stream_fetch_raw_in(
         &mut self,
@@ -9966,7 +10030,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// # Errors
     /// [`EngineError::InvalidStreamName`] for a malformed name, [`EngineError::UnknownStream`] for a
-    /// never-declared stream, [`EngineError::CumulativeAckOnWorkGroup`] if `group` is not a streaming
+    /// never-declared stream, [`EngineError::NotStreaming`] if `group` is not a streaming
     /// group of `stream`, or a storage error reading the durable prefix.
     pub fn stream_fetch_raw_in_stream(
         &mut self,
@@ -9997,7 +10061,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// `Box<dyn SpliceSource>` holder) so a concurrent compaction retire cannot close the fd mid-splice.
     ///
     /// # Errors
-    /// [`EngineError::CumulativeAckOnWorkGroup`] if `group` is not a streaming group (the same wrong-mode
+    /// [`EngineError::NotStreaming`] if `group` is not a streaming group (the same wrong-mode
     /// guard as `stream_fetch_raw_in`), or a storage error reading the durable prefix.
     #[cfg(target_os = "linux")]
     pub fn stream_fetch_fd_in(
@@ -10024,7 +10088,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// # Errors
     /// [`EngineError::InvalidStreamName`] for a malformed name, [`EngineError::UnknownStream`] for a
-    /// never-declared stream, [`EngineError::CumulativeAckOnWorkGroup`] if `group` is not a streaming group
+    /// never-declared stream, [`EngineError::NotStreaming`] if `group` is not a streaming group
     /// of `stream`, or a storage error reading the durable prefix.
     #[cfg(target_os = "linux")]
     pub fn stream_fetch_fd_in_stream(
@@ -10056,47 +10120,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// what they still hold below `up_to`, because it is done. An `up_to` at or below the committed offset
     /// is a no-op success.
     ///
-    /// `up_to` is validated against the durable, retained window `[earliest_retained, durable_head]`
-    /// BEFORE the cursor is touched, so a bad offset leaves the committed position unchanged.
+    /// The messages before `up_to` can have been deleted while the consumer was at work. That does no harm: it has read them.
+    /// If it has not read all that are deleted, its next fetch says so.
     ///
     /// # Errors
-    /// [`EngineError::CumulativeAckOnWorkGroup`] if `group` is not a streaming group, or
-    /// [`EngineError::CumulativeAckOutOfRange`] if `up_to` is past the durable head or below the
-    /// earliest retained offset.
+    /// [`EngineError::NotStreaming`] if `group` is not a streaming group, or
+    /// [`EngineError::CumulativeAckOutOfRange`] if `up_to` is past the durable head. The position stays as it is then.
     pub fn stream_commit_in(&mut self, group: &str, up_to: Offset) -> Result<(), EngineError> {
-        // Streaming groups only: the verb belongs to a consumer-managed-offset group. A Tier-W or
-        // broadcast group is rejected (a broadcast group uses `cumulative_ack_in` instead), so the two
-        // commit verbs never cross modes.
-        if !self.is_streaming_in_stream("", group) {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
-        // Validate `up_to` against the durable, retained window BEFORE touching the cursor — identical
-        // to `cumulative_ack_in`. Committing past the head names records that do not exist; committing
-        // below the earliest retained offset names reaped (or replayed-stale) records. Either leaves the
-        // committed position exactly as it was.
-        let durable_head = self.log.flushed_offset().get();
-        let earliest_retained = self.log.earliest_offset().get();
-        let up_to_raw = up_to.get();
-        if up_to_raw > durable_head || up_to_raw < earliest_retained {
-            return Err(EngineError::CumulativeAckOutOfRange {
-                up_to: up_to_raw,
-                earliest_retained,
-                durable_head,
-            });
-        }
-        let now = self.log.now_monotonic();
-        let Some(g) = self.groups.get_mut(group) else {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        };
-        // A commit IS activity: refresh the stamp so the idle sweep does not reclaim a group that
-        // commits via streaming rather than poll.
-        g.note_use(now);
-        // An `up_to` at or below the committed offset is a no-op success, so a re-commit after a redeliver
-        // cannot move the group back.
-        let advanced = g.backlog.move_up_to(up_to);
-        let committed = g.backlog.committed().get();
-        self.committed_in_bulk(group, advanced, committed);
-        Ok(())
+        self.stream_commit_in_stream("", group, up_to)
     }
 
     /// Commits a Tier-S streaming cursor in the default work-group (#544): delegates to
@@ -10108,95 +10139,43 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.stream_commit_in(DEFAULT_GROUP, up_to)
     }
 
-    /// The NAMED-stream twin of [`Engine::stream_commit_in`] (#681 follow-up): advances the streaming
-    /// `group` OF the named `stream`'s per-stream cursor up to the EXCLUSIVE offset `up_to` — the named
-    /// streaming consumer's periodic cumulative durability checkpoint. It REUSES the SAME
-    /// [`AckCursor::commit_up_to`] primitive the default streaming commit and the named per-message ack
-    /// ([`Engine::ack_in_stream`]) drive, on that stream's OWN cursor, so a committed named streaming
-    /// consumer frees its per-stream retention exactly like a named ack. Like `ack_in_stream` (and unlike
-    /// the default `stream_commit_in`) it does NOT fire the designated-confirm hook: that L2-produce
-    /// confirm path is a default-stream concern, and the named ack path already omits it. It takes
-    /// away what the consumers of the group still hold below `up_to`, because it is done, and
-    /// is idempotent and monotonic. `up_to` is validated against THIS stream's durable, retained window
-    /// BEFORE the cursor is touched. The per-stream cursor is durably checkpointed by the SAME periodic
-    /// #681 named-cursor checkpoint (no new durability path, no on-disk format change). The default stream
-    /// (`""`) routes to [`Engine::stream_commit_in`] BYTE-FOR-BYTE.
+    /// [`Engine::stream_commit_in`] for the group `group` of any stream (#681). The default one is `""`. Only there, producers
+    /// can wait for the group (#497).
     ///
     /// # Errors
-    /// [`EngineError::InvalidStreamName`] for a malformed name, [`EngineError::UnknownStream`] for a
-    /// never-declared stream, [`EngineError::CumulativeAckOnWorkGroup`] if `group` is not a streaming
-    /// group of `stream`, or [`EngineError::CumulativeAckOutOfRange`] if `up_to` is past that stream's
-    /// durable head or below its earliest retained offset.
+    /// [`EngineError::InvalidStreamName`] for a malformed name, [`EngineError::UnknownStream`] for a stream that does not
+    /// exist, and those of [`Engine::stream_commit_in`].
     pub fn stream_commit_in_stream(
         &mut self,
         stream: &str,
         group: &str,
         up_to: Offset,
     ) -> Result<(), EngineError> {
-        if stream.is_empty() {
-            return self.stream_commit_in(group, up_to);
-        }
-        let id = StreamId::named(stream)?;
-        // Reopen a KNOWN stream the hot-set LRU evicted (resuming its durable cursor from disk), else
-        // reject a never-declared one (#565): a streaming commit is a consumer-managed-offset access, so
-        // it resumes an evicted stream but never creates a new one.
-        if !self.ensure_named_stream_resident(&id)? {
-            return Err(EngineError::UnknownStream {
-                name: stream.to_string(),
-            });
-        }
-        // SHARED-WAL mode (#597): a named streaming group cannot exist (Tier-S is fail-closed
-        // rejected at `set_streaming_in_stream`), so a shared streaming commit is always the same
-        // wrong-mode reject — surfaced BEFORE the per-stream-log window read below, which has no
-        // shared equivalent to consult.
-        if self.shared_wal.is_some() {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
-        // Read THIS stream's durable window + monotonic clock in one scoped borrow, copying the values
-        // out so the borrow of `self.streams` ends before the group cursor mutation below.
-        let (durable_head, earliest_retained, now) = match self.streams.get(&id) {
-            Some(log) => (
-                log.flushed_offset().get(),
-                log.earliest_offset().get(),
-                log.now_monotonic(),
-            ),
-            None => {
-                return Err(EngineError::UnknownStream {
-                    name: stream.to_string(),
-                })
-            }
-        };
-        // Streaming named groups only: the verb belongs to a consumer-managed-offset group (the same
-        // wrong-mode guard as `stream_commit_in`).
-        if !self.is_streaming_in_stream(stream, group) {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
-        }
-        // Validate `up_to` against the durable, retained window BEFORE touching the cursor — identical to
-        // `stream_commit_in`. Either bound leaves the committed position exactly as it was.
-        let up_to_raw = up_to.get();
-        if up_to_raw > durable_head || up_to_raw < earliest_retained {
+        let id = self.check_is_streaming(stream, group)?;
+        let log = self.open_log(&id.stream)?;
+        let (earliest_retained, end) = (log.earliest_offset(), log.flushed_offset());
+        let now = log.now_monotonic();
+        // There are no messages after the end that somebody could have read.
+        if up_to > end {
             return Err(EngineError::CumulativeAckOutOfRange {
-                up_to: up_to_raw,
-                earliest_retained,
-                durable_head,
+                up_to: up_to.get(),
+                earliest_retained: earliest_retained.get(),
+                durable_head: end.get(),
             });
         }
-        // Resolve the per-stream group via direct field access (not `group_at_mut`, whose `&mut self`
-        // borrow would block the `self.counters` update below): the group is present because the
-        // streaming-mode guard above passed.
-        let Some(g) = self
-            .named_streams
-            .get_mut(&id)
-            .and_then(|s| s.groups.get_mut(group))
-        else {
-            return Err(EngineError::CumulativeAckOnWorkGroup);
+        let Some(g) = self.group_at_mut(&id, group) else {
+            return Err(EngineError::NotStreaming);
         };
+        // A group that only commits is in use, too.
         g.note_use(now);
         let advanced = g.backlog.move_up_to(up_to);
-        // Count each newly-committed offset as an ack on the SAME counter the named per-message ack drives
-        // (`ack_in_stream`), so the resilience taxonomy is unchanged (no new counter).
-        self.counters.acks = self.counters.acks.saturating_add(advanced);
-        self.wake(&LogId::of(id), group);
+        let committed = g.backlog.committed().get();
+        if stream.is_empty() {
+            self.committed_in_bulk(group, advanced, committed);
+        } else {
+            self.counters.acks = self.counters.acks.saturating_add(advanced);
+            self.wake(&id, group);
+        }
         Ok(())
     }
 
@@ -10722,7 +10701,7 @@ mod tests {
         };
         let e = open(config(1, 5));
         let (found, batch): (_, StreamBatch) = read_part(&e.log, window, read).unwrap();
-        assert_eq!(found, Some(damaged));
+        assert_eq!(found, Some(Missing::Damaged(damaged)));
         assert!(batch.records.is_empty());
         // The next fetch starts behind the damage and returns the error.
         assert_eq!(batch.next_offset, Offset::new(6));
@@ -10898,7 +10877,7 @@ mod tests {
         let window = Window::new(Offset::ZERO, 100, None);
         assert!(matches!(
             e.stream_fetch_in_stream("orders", "g", MemberId::default(), window),
-            Err(EngineError::CumulativeAckOnWorkGroup)
+            Err(EngineError::NotStreaming)
         ));
         e.set_streaming_in_stream("orders", "g", true).unwrap();
         assert!(e.is_streaming_in_stream("orders", "g"));
@@ -10977,7 +10956,7 @@ mod tests {
         // A commit on a non-streaming named group is wrong-mode (the pull path uses acks).
         assert!(matches!(
             e.stream_commit_in_stream("orders", "pull", Offset::new(2)),
-            Err(EngineError::CumulativeAckOnWorkGroup)
+            Err(EngineError::NotStreaming)
         ));
         // `up_to` past this stream's durable head is out-of-range (cursor untouched).
         assert!(matches!(
@@ -23516,7 +23495,7 @@ mod tests {
         e.set_streaming_in_stream("", "s", false).unwrap();
         assert!(matches!(
             e.stream_resolve_time_in("s", Some(1), None),
-            Err(EngineError::CumulativeAckOnWorkGroup)
+            Err(EngineError::NotStreaming)
         ));
     }
 
@@ -23592,11 +23571,11 @@ mod tests {
         produce(&mut e, b"a");
         assert!(matches!(
             e.stream_fetch_raw_in("w", member(1), Offset::ZERO, 4, None),
-            Err(EngineError::CumulativeAckOnWorkGroup)
+            Err(EngineError::NotStreaming)
         ));
         assert!(matches!(
             e.stream_fetch_raw(member(1), Offset::ZERO, 4, None),
-            Err(EngineError::CumulativeAckOnWorkGroup)
+            Err(EngineError::NotStreaming)
         ));
     }
 
@@ -23609,12 +23588,12 @@ mod tests {
         // The default Tier-W group (never marked streaming) rejects it.
         assert!(matches!(
             e.stream_fetch_in("w", member(1), Offset::ZERO, 4, None),
-            Err(EngineError::CumulativeAckOnWorkGroup)
+            Err(EngineError::NotStreaming)
         ));
         // The default group likewise.
         assert!(matches!(
             e.stream_fetch(member(1), Offset::ZERO, 4, None),
-            Err(EngineError::CumulativeAckOnWorkGroup)
+            Err(EngineError::NotStreaming)
         ));
     }
 
@@ -23654,7 +23633,7 @@ mod tests {
         // A non-streaming group rejects the commit (a broadcast group uses cumulative_ack_in instead).
         assert!(matches!(
             e.stream_commit_in("w", Offset::new(2)),
-            Err(EngineError::CumulativeAckOnWorkGroup)
+            Err(EngineError::NotStreaming)
         ));
         e.set_streaming_in_stream("", "s", true).unwrap();
         // Past the durable head: rejected, watermark unchanged.
@@ -23727,7 +23706,7 @@ mod tests {
         let mut e = open(config_with_retention(2 * one));
 
         let consumer = Subscription {
-            is_streaming: true,
+            streaming: Streaming::Only,
             ..Subscription::to("", "s")
         };
         e.subscribe(&consumer, member(1)).unwrap();
@@ -23786,11 +23765,11 @@ mod tests {
         // The streaming verbs are rejected on this Tier-W group (it was never marked streaming).
         assert!(matches!(
             e.stream_fetch(member(1), Offset::ZERO, 4, None),
-            Err(EngineError::CumulativeAckOnWorkGroup)
+            Err(EngineError::NotStreaming)
         ));
         assert!(matches!(
             e.stream_commit(Offset::new(1)),
-            Err(EngineError::CumulativeAckOnWorkGroup)
+            Err(EngineError::NotStreaming)
         ));
     }
 

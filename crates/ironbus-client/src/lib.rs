@@ -2984,6 +2984,7 @@ impl Client {
             max_bytes,
             start_time_ms,
             end_time_ms,
+            ..StreamFetchBody::default()
         };
         let mut body = Vec::new();
         encode_stream_fetch(&req, &mut body);
@@ -3947,6 +3948,7 @@ impl Client {
                 group: group.as_bytes(),
                 partition,
                 ephemeral,
+                ..SubToBody::default()
             },
             &mut body,
         )

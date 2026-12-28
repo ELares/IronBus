@@ -55,6 +55,8 @@ pub enum ServerErrorCode {
     CumulativeAckNotAllowed,
     /// `ERR_CUMULATIVE_ACK_OUT_OF_RANGE`: a broadcast cumulative ack outside the retained window.
     CumulativeAckOutOfRange,
+    /// `ERR_OFFSET_OUT_OF_RANGE`: a streaming consumer wants to go on after the end of the stream.
+    OffsetOutOfRange,
     /// `ERR_BROADCAST_GROUP_BUSY`: a second subscriber (or an unsafe flip) broke group-of-one.
     BroadcastGroupBusy,
     /// `ERR_BROADCAST_GROUP_NOT_NAMED`: a flip to broadcast named the default/empty group.
@@ -142,6 +144,7 @@ impl ServerErrorCode {
             "ERR_OUT_OF_ORDER_SEQUENCE" => Self::OutOfOrderSequence,
             "ERR_CUMULATIVE_ACK_NOT_ALLOWED" => Self::CumulativeAckNotAllowed,
             "ERR_CUMULATIVE_ACK_OUT_OF_RANGE" => Self::CumulativeAckOutOfRange,
+            "ERR_OFFSET_OUT_OF_RANGE" => Self::OffsetOutOfRange,
             "ERR_BROADCAST_GROUP_BUSY" => Self::BroadcastGroupBusy,
             "ERR_BROADCAST_GROUP_NOT_NAMED" => Self::BroadcastGroupNotNamed,
             "ERR_EPHEMERAL_GROUP_CONFLICT" => Self::EphemeralGroupConflict,
@@ -187,6 +190,7 @@ impl ServerErrorCode {
             Self::OutOfOrderSequence => "ERR_OUT_OF_ORDER_SEQUENCE",
             Self::CumulativeAckNotAllowed => "ERR_CUMULATIVE_ACK_NOT_ALLOWED",
             Self::CumulativeAckOutOfRange => "ERR_CUMULATIVE_ACK_OUT_OF_RANGE",
+            Self::OffsetOutOfRange => "ERR_OFFSET_OUT_OF_RANGE",
             Self::BroadcastGroupBusy => "ERR_BROADCAST_GROUP_BUSY",
             Self::BroadcastGroupNotNamed => "ERR_BROADCAST_GROUP_NOT_NAMED",
             Self::EphemeralGroupConflict => "ERR_EPHEMERAL_GROUP_CONFLICT",
@@ -340,6 +344,7 @@ mod tests {
             ServerErrorCode::OutOfOrderSequence,
             ServerErrorCode::CumulativeAckNotAllowed,
             ServerErrorCode::CumulativeAckOutOfRange,
+            ServerErrorCode::OffsetOutOfRange,
             ServerErrorCode::BroadcastGroupBusy,
             ServerErrorCode::BroadcastGroupNotNamed,
             ServerErrorCode::EphemeralGroupConflict,

@@ -2954,6 +2954,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
             ask(FrameType::Connect, &body, &[FrameType::Info]);
             if !stream.is_empty() {
                 let sub = SubToBody {
+                    streaming: false,
                     stream_id: stream.as_bytes(),
                     group: b"workers",
                     partition,

@@ -24,8 +24,8 @@ use crate::cluster::dataplane::FollowerReadOutcome;
 use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
     is_reserved_producer, producer_of_importer, AppendOutcome, DamageGap, Destination, Engine,
-    EngineError, GroupRef, Poll, Settled, Size, StreamBatch, StreamPart, StreamRawBatch,
-    Subscription, Waiter, Window,
+    EngineError, GroupRef, Poll, Settled, Size, StreamBatch, StreamGap, StreamPart, StreamRawBatch,
+    Streaming, Subscription, Waiter, Window,
 };
 // The Linux `sendfile(2)` zero-copy Tier-S types (#1034 / #658). Gated on `target_os = "linux"` — the
 // only target the splice path compiles on; every other target takes the userspace copy path and never
@@ -56,16 +56,16 @@ use ironbus_proto::message::{
     decode_stream_declare, decode_stream_fetch, decode_stream_info, decode_sub, decode_sub_subject,
     decode_sub_to, decode_txn_check_result, decode_txn_listen, decode_txn_prepare,
     decode_txn_resolve, encode_dead_letter, encode_deliver_batch_frame_with, encode_deliver_frame,
-    encode_gap_marker, encode_info, encode_not_leader, encode_produce_confirm, encode_pub_ack,
-    encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
+    encode_flow_end, encode_gap_marker, encode_info, encode_not_leader, encode_produce_confirm,
+    encode_pub_ack, encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
     parse_connect_auth, produce_confirm_status, pub_ack_level, AckLevel, AckOp, ConsumeTier,
-    CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, GapMarkerBody, InfoBody,
-    NotLeaderBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup, TruncatedBody,
+    CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, FlowEndBody, GapMarkerBody,
+    InfoBody, NotLeaderBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup, TruncatedBody,
     TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
 };
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
-use ironbus_storage::segment::{frame_len, OwnedRecord, RawByteRun, StorageError};
+use ironbus_storage::segment::{frame_len, OwnedRecord, RawByteRun};
 use ironbus_storage::streamset::StreamId;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -425,6 +425,8 @@ struct StreamAnswer {
     bytes: usize,
     /// The answer ends before the message with this offset, because it cannot be sent to this client.
     unsent: Option<(u64, NotSent)>,
+    /// Where the answer starts, if the client has not said that itself. Then its end tells the client.
+    found_start: Option<Offset>,
 }
 
 /// Why a message cannot be sent to a client.
@@ -461,7 +463,15 @@ impl StreamAnswer {
                 };
                 reply_err(out, &format!("message {offset} {why}"));
             }
-            _ => reply(out, FrameType::FlowEnd, &self.delivered.to_le_bytes()),
+            _ => {
+                let end = FlowEndBody {
+                    delivered: self.delivered,
+                    start: self.found_start.map(Offset::get),
+                };
+                let mut body = Vec::new();
+                encode_flow_end(&end, &mut body);
+                reply(out, FrameType::FlowEnd, &body);
+            }
         }
     }
 }
@@ -3501,16 +3511,24 @@ impl Session {
         // (not the follower read plane), and when an end bound is present it is served per-record so
         // the end offset is enforced exactly (the raw batch path stays byte-identical for offset-only
         // fetches). An offset-only fetch skips all of this and is unchanged on the wire.
+        //
+        // A client that does not know how far its group is can also leave the start to the broker.
         let has_time = req.start_time_ms.is_some() || req.end_time_ms.is_some();
+        let from_position = req.from_position && req.start_time_ms.is_none();
         let mut end_offset: Option<Offset> = None;
-        if has_time {
+        if has_time || from_position {
             let (st, et) = (req.start_time_ms, req.end_time_ms);
             let (stream, group) = (self.stream.clone(), self.subscription.clone());
             // #811 C2: resolve the seek-by-time bounds on the target stream's OWN shard.
             let shard = crate::actor::shard_of(&stream, engine.shard_count());
-            match engine.with_on_shard(shard, move |e| {
-                e.stream_resolve_time_in_stream(&stream, &group, st, et)
-            })? {
+            let find = move |e: &mut Engine<F, C>| -> Result<_, EngineError> {
+                let mut found = e.stream_resolve_time_in_stream(&stream, &group, st, et)?;
+                if from_position {
+                    found.0 = Some(e.stream_position_in_stream(&stream, &group)?);
+                }
+                Ok(found)
+            };
+            match engine.with_on_shard(shard, find)? {
                 Ok((resolved_start, resolved_end)) => {
                     if let Some(rs) = resolved_start {
                         start = rs;
@@ -3551,6 +3569,7 @@ impl Session {
             delivered: 0,
             bytes: 0,
             unsent: None,
+            found_start: (from_position || req.start_time_ms.is_some()).then_some(start),
         };
         self.answer_stream(engine, answer, out)
     }
@@ -3751,11 +3770,16 @@ impl Session {
         self.send_streamed(answer, window, size, wanted.iter().map(streamed), out);
     }
 
-    /// Tells the client about the damaged messages that its answer begins after, and returns how much of the answer's window
-    /// this takes up.
-    fn send_gap(&self, gap: Option<&DamageGap>, out: &mut Vec<u8>) -> Size {
-        if let Some(gap) = gap {
-            self.emit_damage(out, &mut Vec::new(), gap);
+    /// Tells the client which messages it will never get before the first one of its answer, and returns how much of the
+    /// answer's window this takes up.
+    fn send_gap(&self, gap: Option<&StreamGap>, out: &mut Vec<u8>) -> Size {
+        match gap {
+            Some(StreamGap::Damaged(gap)) => self.emit_damage(out, &mut Vec::new(), gap),
+            Some(StreamGap::Deleted { from, to }) => {
+                let deleted = to.get().saturating_sub(from.get());
+                self.emit_truncation(out, &mut Vec::new(), to.get(), deleted);
+            }
+            None => {}
         }
         Size {
             notices: usize::from(gap.is_some()),
@@ -3929,9 +3953,6 @@ impl Session {
         }
         let group = self.group_here(group);
         let up_to = Offset::new(commit.up_to);
-        // Route by stream (#681 follow-up): a NAMED-stream streaming consumer commits its OWN per-stream
-        // cursor via `stream_commit_in_stream`; the DEFAULT stream (`self.stream` empty) routes to
-        // `stream_commit_in` BYTE-FOR-BYTE (the engine method dispatches on the empty name).
         let stream = self.stream.clone();
         // #811 C2: advance the named stream's streaming cursor on its OWN shard (default → shard 0).
         let shard = crate::actor::shard_of(&stream, engine.shard_count());
@@ -4087,12 +4108,10 @@ impl Session {
         engine: &E,
         error: &EngineError,
     ) -> Result<(), SessionError> {
-        let reason = match error {
-            // The client asked for an offset that is gone.
-            EngineError::Storage(StorageError::OffsetOutOfRange { .. }) => return Ok(()),
-            EngineError::Storage(e) => e.to_string(),
-            _ => return Ok(()),
+        let EngineError::Storage(reason) = error else {
+            return Ok(());
         };
+        let reason = reason.to_string();
         let (stream, group) = (self.stream.clone(), self.subscription.clone());
         let shard = crate::actor::shard_of(&stream, engine.shard_count());
         engine.with_on_shard(shard, move |e| e.log_failed_fetch(&stream, &group, &reason))?;
@@ -4118,8 +4137,11 @@ impl Session {
         let (partition, is_ephemeral) = (to.partition, to.is_ephemeral);
         let filter = to.filter.map(str::to_string);
         let member = self.member_id.0;
-        // This is what the client has asked for when it connected (#543).
-        let is_streaming = self.default_tier == ConsumeTier::Streaming;
+        let streaming = match to.streaming {
+            // The client can also ask for this once and for all when it connects (#543).
+            Streaming::No if self.default_tier == ConsumeTier::Streaming => Streaming::IfPossible,
+            asked => asked,
+        };
         // The job goes to the actor, so it needs its own copies of the names. They are cheap.
         let (its_stream, its_group) = (stream.clone(), group.clone());
         // #811 C2: the groups of a stream are on its shard.
@@ -4130,7 +4152,7 @@ impl Session {
                 partition,
                 group: &its_group,
                 is_ephemeral,
-                is_streaming,
+                streaming,
                 filter: filter.as_deref(),
             };
             e.subscribe(&to, member)
@@ -4784,9 +4806,15 @@ impl Session {
             }
         };
         let group = self.group_on(&stream, is_import, group);
+        let streaming = if decoded.streaming {
+            Streaming::Only
+        } else {
+            Streaming::No
+        };
         let to = Subscription {
             partition: decoded.partition,
             is_ephemeral: decoded.ephemeral,
+            streaming,
             ..Subscription::to(&stream, &group)
         };
         self.subscribe_to(engine, &to, out)
@@ -6167,6 +6195,7 @@ pub(crate) mod tests {
             "stream_fetch_raw_in_stream",
             "stream_fetch_fd_in_stream",
             "stream_resolve_time_in_stream",
+            "stream_position_in_stream",
             "stream_commit_in_stream",
             // Per-stream subscription + membership.
             "subscribe",
@@ -15897,6 +15926,7 @@ pub(crate) mod tests {
         let mut sub = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
+                streaming: false,
                 ephemeral: false,
                 stream_id: b"orders",
                 group: b"w",
@@ -15998,6 +16028,7 @@ pub(crate) mod tests {
         let mut lane_sub = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
+                streaming: false,
                 ephemeral: false,
                 stream_id: b"jobs",
                 group: b"w",
@@ -16048,6 +16079,7 @@ pub(crate) mod tests {
         let mut sub = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
+                streaming: false,
                 ephemeral: false,
                 stream_id: b"jobs",
                 group: b"w",
@@ -17807,6 +17839,7 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
+                streaming: false,
                 ephemeral: false,
                 stream_id: stream,
                 group,
@@ -17848,6 +17881,7 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
+                streaming: false,
                 stream_id: stream.as_bytes(),
                 group: group.as_bytes(),
                 partition: None,
@@ -17967,6 +18001,7 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
+                streaming: false,
                 stream_id: b"orders",
                 group: b"g",
                 partition: Some(0),
@@ -18155,6 +18190,7 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_sub_to(
             &ironbus_proto::message::SubToBody {
+                streaming: false,
                 stream_id: b"orders",
                 group: b"g",
                 partition: None,
@@ -20830,6 +20866,7 @@ pub(crate) mod tests {
         fn the_default_stream_needs_no_subscription() {
             let tier = wire::ConsumeTier::Work;
             let partition = wire::SubToBody {
+                streaming: false,
                 stream_id: b"parts",
                 group: b"g",
                 partition: Some(1),

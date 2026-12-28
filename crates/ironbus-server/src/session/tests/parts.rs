@@ -385,7 +385,8 @@ impl<F: Filesystem + Clone + 'static> Rig<F> {
         for (frame_type, body) in decode_all(answers) {
             match frame_type {
                 FrameType::FlowEnd => {
-                    assert!(is_cut || body == count.to_le_bytes(), "{count}: {body:?}");
+                    let end = ironbus_proto::message::decode_flow_end(&body).unwrap();
+                    assert!(is_cut || end.delivered == count, "{count}: {end:?}");
                     (count, is_cut) = (0, false);
                     taken.push(Got::End);
                 }

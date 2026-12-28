@@ -31,6 +31,18 @@ use ironbus_storage::fs::Filesystem;
 use ironbus_storage::partitioned::PartitionedStream;
 use ironbus_storage::streamset::StreamId;
 
+/// Whether a consumer wants to read many messages at once, without leases (#544).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Streaming {
+    /// It does not.
+    No,
+    /// It does where that is possible, because its client has said so for the whole connection (#543). If its group cannot do
+    /// it, it hears that when it reads.
+    IfPossible,
+    /// It does, and has no use for a group that cannot do it (#550).
+    Only,
+}
+
 /// What a consumer wants to read, and how.
 #[derive(Clone, Copy, Debug)]
 pub struct Subscription<'a> {
@@ -42,8 +54,8 @@ pub struct Subscription<'a> {
     pub group: &'a str,
     /// Whether the group is only there as long as it has consumers, and leaves nothing on the disk.
     pub is_ephemeral: bool,
-    /// Whether the consumer wants to read many messages at once. If the group cannot do this, it hears that when it reads.
-    pub is_streaming: bool,
+    /// Whether the consumer wants to read many messages at once.
+    pub streaming: Streaming,
     /// The group only gets messages with a subject that this pattern matches.
     pub filter: Option<&'a str>,
 }
@@ -57,9 +69,19 @@ impl<'a> Subscription<'a> {
             partition: None,
             group,
             is_ephemeral: false,
-            is_streaming: false,
+            streaming: Streaming::No,
             filter: None,
         }
+    }
+}
+
+const NO_STREAMING_WITH_A_FILTER: &str = "groups cannot stream if they have a filter";
+
+/// The answer to a consumer that wants to read a stream in a way that does not work there.
+fn unsupported(to: &Subscription<'_>, reason: &'static str) -> EngineError {
+    EngineError::UnsupportedSubscription {
+        stream: to.stream.to_string(),
+        reason,
     }
 }
 
@@ -137,8 +159,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // This can make room for one more.
             self.sweep_idle_groups(now);
         }
-        // In a log that all named streams share, the messages of one of them are not next to each other.
-        let can_stream = log.stream.is_default() || self.shared_wal.is_none();
+        let can_stream = self.has_log_of_its_own(&log.stream);
         let shares_keys = self.key_shared_groups.contains(to.group);
         let g = self.group_in(&log, to.group, now)?;
         let has_others = g.subscribers.iter().any(|other| *other != member);
@@ -150,10 +171,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 group: to.group.to_string(),
             });
         }
+        if to.streaming == Streaming::Only && has_others && g.filter.is_some() {
+            return Err(unsupported(to, NO_STREAMING_WITH_A_FILTER));
+        }
         g.subscribers.insert(member);
         g.last_activity = now;
         g.ephemeral = to.is_ephemeral;
-        g.streaming |= to.is_streaming && can_stream;
+        g.streaming |= to.streaming != Streaming::No && can_stream;
         if to.filter.is_some() || !has_others {
             g.set_filter(to.filter);
         }
@@ -163,6 +187,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         self.wake(&log, to.group);
         Ok(part)
+    }
+
+    /// Whether the messages of `stream` are next to each other on the disk, so that a consumer can read many at once. In a log
+    /// that all named streams share, they are not.
+    fn has_log_of_its_own(&self, stream: &StreamId) -> bool {
+        stream.is_default() || self.shared_wal.is_none()
     }
 
     /// What a group reads of `stream` if a consumer subscribes like this.
@@ -177,13 +207,23 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 name: to.stream.to_string(),
             });
         }
-        let unsupported = |reason| {
-            Err(EngineError::UnsupportedSubscription {
-                stream: to.stream.to_string(),
-                reason,
-            })
-        };
+        let unsupported = |reason| Err(unsupported(to, reason));
         let count = self.partitioned.get(stream).map(PartitionedStream::count);
+        if to.streaming == Streaming::Only {
+            if count.is_some() {
+                return unsupported(
+                    "groups cannot stream if there are partitions or priority levels",
+                );
+            }
+            if !self.has_log_of_its_own(stream) {
+                return unsupported(
+                    "groups cannot stream if the streams of the broker share a log",
+                );
+            }
+            if to.filter.is_some() {
+                return unsupported(NO_STREAMING_WITH_A_FILTER);
+            }
+        }
         let has_levels = self.priority_streams.contains(stream);
         let part = match (count, to.partition) {
             (None, None) => return Ok(StreamPart::Whole),

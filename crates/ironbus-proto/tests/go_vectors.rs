@@ -881,6 +881,7 @@ fn build_vectors() -> Vec<Vector> {
     let mut body = Vec::new();
     encode_sub_to(
         &SubToBody {
+            streaming: false,
             ephemeral: false,
             stream_id: b"orders",
             group: b"pickers",
@@ -903,6 +904,7 @@ fn build_vectors() -> Vec<Vector> {
     let mut body = Vec::new();
     encode_sub_to(
         &SubToBody {
+            streaming: false,
             ephemeral: false,
             stream_id: b"orders",
             group: b"pickers",
