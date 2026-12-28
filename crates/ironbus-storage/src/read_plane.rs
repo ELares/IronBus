@@ -455,7 +455,7 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
             let visible_end = slot.covered_end().min(flushed);
             let below_visible =
                 usize::try_from(visible_end.saturating_sub(anchor_offset)).unwrap_or(usize::MAX);
-            let want = remaining.saturating_add(gap).min(below_visible);
+            let want = remaining.min(below_visible.saturating_sub(gap));
             let Some(reader) = self.reader_or_retired(slot_index, slot)? else {
                 // #803: this segment was concurrently retired by compaction (unlinked before the
                 // read plane was republished). The data still exists in the republished compacted
@@ -464,13 +464,9 @@ impl<F: crate::fs::Filesystem> SealedSnapshot<F> {
                 fallback_from = Some(start.max(slot.base_offset));
                 break;
             };
-            let records = reader.scan_from(byte_pos, Offset::new(anchor_offset), read_end, want)?;
+            let records = reader.scan_after_gap(from, gap, read_end, want)?;
             let read = records.len();
             for record in records {
-                // Skip the bounded run the anchor preceded `seg_start` by.
-                if record.offset.get() < seg_start {
-                    continue;
-                }
                 if push_record(
                     record,
                     flushed,

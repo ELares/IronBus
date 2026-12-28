@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! How many finished segments the logs of this process keep open after they have been read.
+//! How many segments the logs of this process keep open after they have been read.
 //!
 //! It would take time to open a segment again for each read, so every log keeps some of them open. Each one takes a
 //! file that this process can have open, though, and it needs those for connections, streams and new segments as well.
@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static MAX: AtomicUsize = AtomicUsize::new(usize::MAX);
 static KEPT: AtomicUsize = AtomicUsize::new(0);
 
-/// Sets how many finished segments all logs of this process together keep open. A log that finds no room keeps only
-/// the one that it has read last. Without this, there is only a limit for each log.
+/// Sets how many segments all logs of this process together keep open for reads. A log that finds no room keeps only
+/// the finished one that it has read last. Without this, there is only a limit for each log.
 pub fn set_max_kept_open(segments: usize) {
     MAX.store(segments, Ordering::Relaxed);
 }

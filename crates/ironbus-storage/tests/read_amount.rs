@@ -21,7 +21,7 @@ use std::ops::Range;
 /// A seek index knows where a message starts for each 4 KiB of messages, and for each message that has as many.
 const STRIDE: usize = 4096;
 
-/// The unfinished segment is opened for each read. That takes its header, and the last bytes, which could be a footer.
+/// The first read of a segment opens it. That takes its header, and the last bytes, which could be a footer.
 const OPENING: usize = 64 + 32;
 
 /// How much is read at a time if many messages have to be looked at.
@@ -398,6 +398,27 @@ fn a_detached_message_has_buffers_of_its_own() {
         assert!(parts.iter().all(|part| !part.is_empty()));
         assert!((0..parts.len()).all(is_copied));
     }
+}
+
+/// A read has to step over the messages between the wanted one and the last one in the index. It does not look into them. So
+/// if one of them is damaged, it takes no second read, and the damage is not reported before somebody wants that message.
+#[test]
+fn a_damaged_message_does_not_disturb_the_next_reads() {
+    let rig = Rig::new(InMemoryFs::new(), &[vec![100; 20], Vec::new()]);
+    let damaged = 4;
+    let at = 64 + rig.sizes[..damaged].iter().sum::<usize>() + 50;
+    let file = rig.log.filesystem().open("seg-0000000000000000.log");
+    file.unwrap().write_all_at(&[0], at as u64).unwrap();
+    let once = rig.sizes.iter().sum::<usize>() + OPENING;
+    for start in damaged + 1..20 {
+        for way in [Way::Records, Way::Raw] {
+            let (count, read) = rig.read(way, start, 1, None);
+            assert_eq!(count, 1, "{way:?}, {start}");
+            assert!(read <= once, "{way:?}, {start}: {read}");
+        }
+    }
+    let read = rig.log.read_range(Offset::new(damaged as u64), 1, None);
+    assert!(matches!(read, Err(StorageError::Damaged(_))), "{read:?}");
 }
 
 /// Once a damaged message is known, a read ends before it and takes nothing of it from the disk. The index still knows where
