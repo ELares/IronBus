@@ -1514,6 +1514,25 @@ fn cmd_sub(
                 }
             }
         }
+        // Nobody has read these, so they are not acknowledged. They come again when their time is over, and become dead
+        // letters after a few attempts.
+        for u in &fetched.unreadable {
+            let m = &u.message;
+            writeln!(
+                out,
+                "unreadable: #{} gen={} key={}: {}",
+                m.offset,
+                m.generation,
+                String::from_utf8_lossy(&m.key),
+                u.reason
+            )?;
+            if matches!(disposition, Disposition::Term) {
+                let ok = client
+                    .term(m.offset, m.generation)
+                    .map_err(|e| classify(addr, "terminating on", &e))?;
+                writeln!(out, "  term {}", if ok { "dropped" } else { "fenced" })?;
+            }
+        }
         // Surface any in-band dead-letter advisories: offsets the broker dropped as poison
         // (over MaxDeliver) and skipped from delivery (#63), so a consumer is not left silently
         // never seeing them.
@@ -1536,7 +1555,12 @@ fn cmd_sub(
             )?;
         }
         total = total.saturating_add(got);
-        if got == 0 || !drains {
+        // Notices take places in an answer, too, so there can be messages after an answer that has only notices.
+        let is_empty = got == 0
+            && fetched.unreadable.is_empty()
+            && fetched.dead_letters.is_empty()
+            && fetched.truncations.is_empty();
+        if is_empty || (got > 0 && !drains) {
             break;
         }
     }

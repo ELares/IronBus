@@ -190,8 +190,8 @@ fn end_to_end_materialize_and_resume() {
     assert_eq!(all.len(), 17);
 }
 
-/// A message that goes bad on the broker's disk is reported and left out. Every other one gets into the
-/// table, even if the broker's report fills a whole window.
+/// A message that goes bad on the broker's disk is reported and left out, and so is one that a producer has badly compressed.
+/// Every other one gets into the table, even if the broker's report fills a whole window.
 #[test]
 fn a_damaged_message_is_all_the_table_lacks() {
     let Ok(bin) = std::env::var("IRONBUS_BIN") else {
@@ -199,7 +199,21 @@ fn a_damaged_message_is_all_the_table_lacks() {
         return;
     };
     let broker = boot_broker(&bin);
-    produce(&broker.addr, 0, 10);
+    produce(&broker.addr, 0, 7);
+    // The producer says that this is compressed with lz4 (1), without a dictionary (0), and has 100 bytes then.
+    let unreadable = [&[1, 0, 0, 0, 0, 100, 0, 0, 0][..], b"garbled"].concat();
+    let message = PubBody {
+        flags: 1,
+        timestamp_ms: now_ms(),
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload: &unreadable,
+    };
+    let mut client = Client::connect(&broker.addr).expect("connect producer");
+    assert_eq!(client.produce(&message).expect("produce"), 7);
+    produce(&broker.addr, 8, 2);
     let segment = broker.data.path().join("seg-0000000000000000.log");
     let content = std::fs::read(&segment).unwrap();
     let at = content
@@ -219,8 +233,8 @@ fn a_damaged_message_is_all_the_table_lacks() {
             ..sink_config(&broker.addr, output)
         };
         let stats = run(&config).expect("sink run");
-        assert_eq!((stats.records_written, stats.records_lost), (9, 1));
-        assert_eq!(sorted_offsets(output), [0, 1, 2, 3, 5, 6, 7, 8, 9]);
+        assert_eq!((stats.records_written, stats.records_lost), (8, 2));
+        assert_eq!(sorted_offsets(output), [0, 1, 2, 3, 5, 6, 8, 9]);
     }
 }
 

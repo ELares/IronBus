@@ -17,9 +17,8 @@
 //! pub/sub payload contract is byte-identical whether the broker ran `--compression none` or
 //! `lz4`. The decode is bounded by the per-record decompressed-size cap (a bomb guard) and
 //! resolves NO trained dictionaries: a record referencing a missing dictionary (a `zstd`-build
-//! broker concern; the `lz4` path never references one) surfaces as the typed
-//! [`ClientError::Decompress`] with `PoisonUnresolvedDict`, never a panic, as does an unknown
-//! codec or a corrupt stream.
+//! broker concern; the `lz4` path never references one) is in [`Fetch::unreadable`], and so is one with an
+//! unknown codec or a corrupt stream. A streaming fetch fails with [`ClientError::Decompress`] there.
 //!
 //! # Example
 //!
@@ -621,9 +620,8 @@ pub struct Message {
     pub generation: u64,
     /// Record flags for the payload AS HANDED TO THE CALLER: the stored flags, except that the
     /// `COMPRESSED` bit is CLEARED after the client's transparent decompression (#430), because
-    /// the payload below is the decompressed original, not the stored object. A delivery this
-    /// client cannot decompress never reaches here (it is the typed
-    /// [`ClientError::Decompress`]), so the bit is never set on a returned message.
+    /// the payload below is the decompressed original, not the stored object. The bit is only set in
+    /// [`Fetch::unreadable`].
     pub flags: u8,
     /// Producer timestamp, milliseconds since the Unix epoch.
     pub timestamp_ms: u64,
@@ -634,6 +632,26 @@ pub struct Message {
     /// The message payload: the ORIGINAL produced bytes, after any transparent decompression
     /// (#430).
     pub payload: Vec<u8>,
+}
+
+/// A message that this client cannot decompress (#430): its payload is damaged, or it is compressed in a way that this client
+/// does not know.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    /// The message. Its payload is as the broker has stored it, and [`Message::flags`] says that it is compressed.
+    pub message: Message,
+    /// Why the client cannot decompress it.
+    pub reason: DecompressError,
+}
+
+impl From<&Unreadable> for ClientError {
+    fn from(it: &Unreadable) -> Self {
+        ClientError::Decompress {
+            source: it.reason,
+            offset: it.message.offset,
+            generation: it.message.generation,
+        }
+    }
 }
 
 /// A dead-letter advisory: the broker dropped a message from delivery because it exceeded
@@ -691,6 +709,12 @@ pub struct Gap {
 pub struct Fetch {
     /// The messages delivered, in log order.
     pub messages: Vec<Message>,
+    /// Messages that this client cannot decompress (usually empty). The consumer holds them like the others, and can settle
+    /// them. If it does nothing, they come again when their time is over, and become dead letters after a few attempts.
+    ///
+    /// A streaming consumer does not get them here, because it would commit them with those after them. Its answer ends in
+    /// front of the first one, and the next fetch, which starts with it, fails with [`ClientError::Decompress`].
+    pub unreadable: Vec<Unreadable>,
     /// Dead-letter advisories for offsets dropped as poison during this fetch (usually empty).
     pub dead_letters: Vec<DeadLetter>,
     /// Truncation advisories for a cursor reset below the oldest retained record during this fetch
@@ -720,6 +744,85 @@ impl Fetch {
         last.chain(absent)
             .chain(trimmed)
             .fold(start_offset, u64::max)
+    }
+
+    /// Adds a message that the broker has sent, decompressed if it is compressed (#430). `room` is how many bytes the payloads
+    /// can still have. If that is not enough for this one, it is not added, and this returns `false`.
+    #[doc(hidden)]
+    pub fn add(&mut self, message: &DeliverBody<'_>, room: &mut usize) -> bool {
+        let flags = RecordFlags::from_bits(message.flags);
+        let is_compressed = flags.contains(RecordFlags::COMPRESSED);
+        let decompressed = is_compressed.then(|| {
+            let most = DEFAULT_MAX_DECOMPRESSED_BYTES;
+            decompress_payload(flags, message.payload, &NoDictionaries, most)
+        });
+        let as_stored = || message.payload.to_vec();
+        let (flags, payload, reason) = match decompressed {
+            None => (message.flags, as_stored(), None),
+            Some(Ok(payload)) => {
+                let flags = message.flags & !RecordFlags::COMPRESSED.bits();
+                (flags, payload, None)
+            }
+            Some(Err(reason)) => (message.flags, as_stored(), Some(reason)),
+        };
+        let Some(left) = room.checked_sub(payload.len()) else {
+            return false;
+        };
+        *room = left;
+        let message = Message {
+            offset: message.offset,
+            generation: message.generation,
+            flags,
+            timestamp_ms: message.timestamp_ms,
+            key: message.key.to_vec(),
+            headers: message.headers.to_vec(),
+            payload,
+        };
+        match reason {
+            Some(reason) => self.unreadable.push(Unreadable { message, reason }),
+            None => self.messages.push(message),
+        }
+        true
+    }
+
+    /// How many messages the broker has sent, whether they can be read or not.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn message_count(&self) -> u32 {
+        let count = self.messages.len() + self.unreadable.len();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// So many bytes the payloads of one fetch can have together (#879). They are compressed on the way, so a short answer could
+    /// otherwise take more memory than there is. If the client has `negotiated` more, the broker may send that much (#938).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn room(negotiated: Option<u64>) -> usize {
+        const USUALLY: usize = 256 * 1024 * 1024;
+        negotiated.map_or(USUALLY, |bytes| {
+            usize::try_from(bytes).unwrap_or(usize::MAX).max(USUALLY)
+        })
+    }
+
+    /// This answer for a streaming consumer. It ends in front of the first message that cannot be read.
+    ///
+    /// # Errors
+    /// [`ClientError::Decompress`] if there is nothing in front of that.
+    #[doc(hidden)]
+    pub fn up_to_unreadable(mut self) -> Result<Fetch, ClientError> {
+        let Some(first) = self.unreadable.first() else {
+            return Ok(self);
+        };
+        let offset = first.message.offset;
+        self.messages.retain(|message| message.offset < offset);
+        self.gaps.retain(|gap| gap.to <= offset);
+        self.truncations
+            .retain(|lost| lost.earliest_retained <= offset);
+        if self.messages.is_empty() && self.gaps.is_empty() && self.truncations.is_empty() {
+            return Err(first.into());
+        }
+        self.unreadable.clear();
+        Ok(self)
     }
 }
 
@@ -1085,87 +1188,6 @@ fn with_ack_level_bits(flags: u8, level: AckLevel) -> u8 {
     };
     let bits = (field << PUB_FLAG_ACK_LEVEL_SHIFT) & PUB_FLAG_ACK_LEVEL_MASK;
     (flags & !PUB_FLAG_ACK_LEVEL_MASK) | bits
-}
-
-/// The AGGREGATE materialized-payload-bytes ceiling for ONE fetch window (#879): the running sum of
-/// decompressed/raw payload bytes a single `fetch`/`fetch_batch` may push into its `messages` Vec before
-/// it fails closed with [`ClientError::BadResponse`]. The per-record decompression cap
-/// (`DEFAULT_MAX_DECOMPRESSED_BYTES`, 8 MiB) bounds ONE record; this bounds the WHOLE window, so a
-/// credit-bounded fetch of many tiny high-ratio frames cannot materialize `credit x 8 MiB` resident.
-/// 256 MiB = 32 max-size records, generous for a legitimate batch yet far below a multi-GiB OOM.
-const MAX_FETCH_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
-
-/// Ingests one decoded delivery (`d`) into the fetch result, applying the SAME transparent broker-side
-/// decompression (#430) the per-record path does and pushing the resulting [`Message`] onto `messages`
-/// — UNLESS a prior decompression failure already poisoned the batch (`poison.is_some()`), in which case
-/// the delivery is consumed and dropped un-acked (the broker redelivers it). Shared by the per-record
-/// `Deliver` arm and the `DeliverBatch` arm (#541) so a batched delivery yields byte-for-byte the same
-/// `Message` an equivalent per-record `Deliver` would. The FIRST decompression failure is recorded in
-/// `poison` (carrying the record's offset/generation so the caller can ack/nack-skip it); the rest of
-/// the batch is still drained before the error surfaces.
-///
-/// `decompressed_bytes` is the running total of materialized payload bytes for the whole fetch window;
-/// once it would exceed `max_aggregate` ([`MAX_FETCH_DECOMPRESSED_BYTES`]) the batch is poisoned with a
-/// [`ClientError::BadResponse`] (#879), so a credit-bounded fetch of a tiny wire response can never
-/// expand to credit x the per-record cap of resident RAM.
-fn ingest_delivery(
-    d: &DeliverBody<'_>,
-    messages: &mut Vec<Message>,
-    poison: &mut Option<ClientError>,
-    decompressed_bytes: &mut usize,
-    max_aggregate: usize,
-) {
-    // Draining after a decompression failure: the frame is consumed (keeping the connection framed) but
-    // the delivery is dropped un-acked, so the broker redelivers it after its visibility timeout.
-    if poison.is_some() {
-        return;
-    }
-    let flags = RecordFlags::from_bits(d.flags);
-    let (flags, payload) = if flags.contains(RecordFlags::COMPRESSED) {
-        match decompress_payload(
-            flags,
-            d.payload,
-            &NoDictionaries,
-            DEFAULT_MAX_DECOMPRESSED_BYTES,
-        ) {
-            Ok(payload) => (d.flags & !RecordFlags::COMPRESSED.bits(), payload),
-            // The poison record's offset and lease generation travel with the error, so the caller can
-            // ack/nack-skip it; the rest of the batch is drained before the error is returned.
-            Err(source) => {
-                *poison = Some(ClientError::Decompress {
-                    source,
-                    offset: d.offset,
-                    generation: d.generation,
-                });
-                return;
-            }
-        }
-    } else {
-        (d.flags, d.payload.to_vec())
-    };
-    // #879: bound the AGGREGATE materialized payload bytes for this fetch window, not just the
-    // per-record 8 MiB decompression cap. A producer can pre-store many high-ratio records that each
-    // claim ~the per-record cap but are a few wire bytes, so a credit-bounded fetch of a tiny wire
-    // response could otherwise materialize credit x 8 MiB resident in `messages` (an OOM the per-record
-    // cap does not prevent). Charge the just-decoded payload and fail closed once the running total
-    // crosses the ceiling; like a per-record decompression failure, the remaining frames are drained
-    // (poison set) so the connection stays framed, then the error is returned.
-    *decompressed_bytes = decompressed_bytes.saturating_add(payload.len());
-    if *decompressed_bytes > max_aggregate {
-        *poison = Some(ClientError::BadResponse(
-            "fetch response exceeded the aggregate decompressed-bytes cap",
-        ));
-        return;
-    }
-    messages.push(Message {
-        offset: d.offset,
-        generation: d.generation,
-        flags,
-        timestamp_ms: d.timestamp_ms,
-        key: d.key.to_vec(),
-        headers: d.headers.to_vec(),
-        payload,
-    });
 }
 
 /// Maps a wire `ProduceConfirm` status byte (#497) to a client [`ConfirmOutcome`]. An unknown future
@@ -1679,6 +1701,11 @@ pub struct Client {
     /// [`Client::fetch`] caps its requested batch at this value, so the negotiated credit GOVERNS the
     /// consumer pull on the client side too (the server enforces it independently).
     negotiated_credit: Option<u32>,
+    /// So many bytes the payloads of one fetch can have: [`Fetch::room`].
+    room: usize,
+    /// So many messages there was room for in an answer that was too large. The client asks for no more from then on, because
+    /// the broker counts an attempt each time for those that are left out.
+    has_room_for: u32,
     /// The per-consumer BYTE budget negotiated for this connection (#292), the byte-side companion to
     /// `negotiated_credit`. `None` if the server did not advertise.
     negotiated_credit_bytes: Option<u64>,
@@ -1763,6 +1790,8 @@ impl Client {
             owed: Owed::Nothing,
             notices: Notices::default(),
             negotiated_credit: None,
+            room: Fetch::room(None),
+            has_room_for: u32::MAX,
             negotiated_credit_bytes: None,
             gap_marker_enabled: false,
             streaming_enabled: false,
@@ -1849,6 +1878,7 @@ impl Client {
         })?;
         client.negotiated_credit = info.credit.map(|c| c.negotiated);
         client.negotiated_credit_bytes = info.credit_bytes.map(|c| c.negotiated);
+        client.room = Fetch::room(client.negotiated_credit_bytes);
         // The gap-marker capability is active only when the server CONFIRMED it (it does so only when the
         // client advertised it), so an old server's empty Info leaves it off.
         client.gap_marker_enabled = info.gap_marker;
@@ -2593,8 +2623,17 @@ impl Client {
         }
     }
 
+    /// So many messages the client asks for if the caller wants `max`: no more than the broker grants (#292), and no more than
+    /// there was room for in an answer that was too large.
+    fn within_credit(&self, max: u32) -> u32 {
+        let credit = self.negotiated_credit.unwrap_or(u32::MAX);
+        max.min(credit).min(self.has_room_for)
+    }
+
     /// Fetches up to `max` messages. Returns the delivered messages (possibly fewer, or
     /// none if the queue is empty within the consumer window).
+    ///
+    /// A message that this client cannot decompress is in [`Fetch::unreadable`].
     ///
     /// The requested batch is capped at the NEGOTIATED per-consumer credit (#292) when the server
     /// advertised one: a `max` above the negotiated credit is reduced to it, so the negotiated value
@@ -2607,32 +2646,13 @@ impl Client {
     /// Returns a [`ClientError`] on an IO error, a server error, or a server that delivers
     /// more messages than the requested credit.
     pub fn fetch(&mut self, max: u32) -> Result<Fetch, ClientError> {
-        // Cap the request at the negotiated credit (when known): the negotiated value governs the pull.
-        let max = match self.negotiated_credit {
-            Some(credit) => max.min(credit),
-            None => max,
-        };
+        let max = self.within_credit(max);
         self.send(FrameType::Flow, &max.to_le_bytes())?;
         // The credit caps the TOTAL frames the server may stream back before FlowEnd: each granted
         // slot yields at most one delivery OR one dead-letter advisory OR one truncation advisory,
         // so a buggy or hostile server cannot stream any of them without bound.
         let limit = usize::try_from(max).unwrap_or(usize::MAX);
         self.read_fetch_response(limit)
-    }
-
-    /// Derives the AGGREGATE materialized-payload-bytes ceiling for one fetch window (#938). The default
-    /// [`MAX_FETCH_DECOMPRESSED_BYTES`] (256 MiB) is a generous FLOOR, not an absolute cap: when this
-    /// consumer negotiated a LARGER per-consumer byte budget (`negotiated_credit_bytes`, itself
-    /// `min(client-request, server-cap)`), the server may legitimately stream a window that big, so
-    /// bounding it at the floor would falsely trip [`ClientError::BadResponse`]. The ceiling is thus
-    /// `max(negotiated_credit_bytes, MAX_FETCH_DECOMPRESSED_BYTES)`: a consumer that negotiated a bigger
-    /// window is honored, while an un-negotiated (`None`) or hostile fetch stays fail-closed at 256 MiB.
-    fn fetch_decompressed_cap(&self) -> usize {
-        self.negotiated_credit_bytes
-            .and_then(|b| usize::try_from(b).ok())
-            .map_or(MAX_FETCH_DECOMPRESSED_BYTES, |b| {
-                b.max(MAX_FETCH_DECOMPRESSED_BYTES)
-            })
     }
 
     /// Reads and decodes a batch delivery response (the shared tail of [`Client::fetch`] and
@@ -2646,31 +2666,16 @@ impl Client {
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, a decode failure, or a server that
     /// streams more frames than `limit`.
-    #[allow(clippy::too_many_lines)] // one cohesive frame-dispatch loop (deliver / batch / advisory / poison-drain)
+    #[allow(clippy::too_many_lines)] // one cohesive frame-dispatch loop (deliver / batch / advisory)
     fn read_fetch_response(&mut self, limit: usize) -> Result<Fetch, ClientError> {
-        let mut messages = Vec::new();
-        let mut dead_letters = Vec::new();
-        let mut truncations = Vec::new();
-        let mut gaps = Vec::new();
-        // The FIRST in-batch decompression failure (#430), held until the batch's terminating
-        // FlowEnd has been read: the remaining frames are DRAINED first so the connection stays
-        // framed and usable for the next request, then the error is returned. Aborting
-        // mid-window instead would leave the unread batch tail (and the FlowEnd) in the buffer,
-        // desynchronizing every later request on this connection.
-        let mut poison: Option<ClientError> = None;
-        // The total advisory + delivery frames seen so far, the quantity the credit bounds. A
-        // GapMarker, like a delivery / dead-letter / truncation, consumes one credit slot
-        // server-side, so it counts here too, as does every frame drained after a decompression
-        // failure (a buggy or hostile server cannot stream any of them without bound).
+        let mut fetch = Fetch::default();
+        // Each message and each notice takes one of the places that the client has asked for, so a buggy or hostile server cannot
+        // send more of them.
         let mut frames = 0usize;
-        // #879/#938: the running total of materialized payload bytes across this fetch window, capped at
-        // the negotiated byte budget (floored at [`MAX_FETCH_DECOMPRESSED_BYTES`]) so a credit-bounded
-        // fetch of a tiny wire response cannot expand to credit x the per-record 8 MiB cap of resident
-        // RAM, while a consumer that negotiated a larger byte window is not falsely rejected.
-        let max_aggregate = self.fetch_decompressed_cap();
-        let mut decompressed_bytes = 0usize;
-        // Whether the messages of this fetch end at a damaged record. What follows it is left for the next
-        // fetch, which starts with it, so that the broker can report the damage.
+        let mut room = self.room;
+        // Whether the messages of this fetch end before the answer does: at a damaged record, or because there is no room for
+        // more. The rest is left for a later fetch. That of a streaming consumer starts with it, so that the broker can report
+        // the damage.
         let mut cut_short = false;
         loop {
             // Buffer one complete frame, then decode its body by BORROWING it out of `self.buf`
@@ -2697,8 +2702,8 @@ impl Client {
                 self.buf.drain(..consumed);
                 continue;
             }
-            // The credit check binds every batch frame uniformly (deliveries, advisories, and
-            // the post-poison drain); FlowEnd and Err terminate the batch and are exempt.
+            // The credit check binds every batch frame uniformly (deliveries and advisories);
+            // FlowEnd and Err terminate the batch and are exempt.
             if !matches!(frame_type, FrameType::FlowEnd | FrameType::Err) {
                 if frames >= limit {
                     return Err(ClientError::BadResponse(
@@ -2711,13 +2716,10 @@ impl Client {
                 FrameType::Deliver | FrameType::DeliverBatch if cut_short => {}
                 FrameType::Deliver => {
                     let d = decode_deliver(body).map_err(ClientError::Body)?;
-                    ingest_delivery(
-                        &d,
-                        &mut messages,
-                        &mut poison,
-                        &mut decompressed_bytes,
-                        max_aggregate,
-                    );
+                    if !fetch.add(&d, &mut room) {
+                        cut_short = true;
+                        self.has_room_for = fetch.message_count();
+                    }
                 }
                 // A raw-framed batch (#541): ONE frame carrying a contiguous run of records as their
                 // ON-DISK frame bytes. Decode the header (the run's first_offset / generation /
@@ -2767,13 +2769,11 @@ impl Client {
                             headers: view.headers,
                             payload: view.payload,
                         };
-                        ingest_delivery(
-                            &d,
-                            &mut messages,
-                            &mut poison,
-                            &mut decompressed_bytes,
-                            max_aggregate,
-                        );
+                        if !fetch.add(&d, &mut room) {
+                            cut_short = true;
+                            self.has_room_for = fetch.message_count();
+                            break;
+                        }
                         offset = offset.saturating_add(1);
                         decoded = decoded.saturating_add(1);
                         cursor += consumed;
@@ -2782,7 +2782,7 @@ impl Client {
                     // exactly: a mismatch means a malformed batch (a wrong count), which is a typed error
                     // rather than a silently short batch.
                     if cut_short {
-                        if messages.is_empty() {
+                        if fetch.message_count() == 0 {
                             return Err(ClientError::BadResponse(
                                 "DeliverBatch starts with a malformed record",
                             ));
@@ -2797,7 +2797,7 @@ impl Client {
                 // not a delivery, so it carries its own offset and does not ack.
                 FrameType::DeadLetter => {
                     let dl = decode_dead_letter(body).map_err(ClientError::Body)?;
-                    dead_letters.push(DeadLetter {
+                    fetch.dead_letters.push(DeadLetter {
                         offset: dl.offset,
                         reason: dl.reason,
                     });
@@ -2808,7 +2808,7 @@ impl Client {
                 // resumed and how many records were skipped.
                 FrameType::Truncated => {
                     let t = decode_truncated(body).map_err(ClientError::Body)?;
-                    truncations.push(Truncation {
+                    fetch.truncations.push(Truncation {
                         earliest_retained: t.earliest_retained,
                         skipped: t.skipped,
                     });
@@ -2819,33 +2819,22 @@ impl Client {
                 // loss. Only seen on a gap-marker-capable connection; an old server never sends it.
                 FrameType::GapMarker => {
                     let g = decode_gap_marker(body).map_err(ClientError::Body)?;
-                    gaps.push(Gap {
+                    fetch.gaps.push(Gap {
                         from: g.from,
                         to: g.to,
                         bytes_skipped: g.bytes_skipped,
                         reason: g.reason,
                     });
                 }
-                // The FlowEnd frame terminates the batch. A
-                // pending decompression failure is surfaced HERE, after the whole batch
-                // (including this FlowEnd) has been consumed, so the connection is left exactly
-                // where a successful fetch would leave it.
+                // The FlowEnd frame terminates the batch.
                 FrameType::FlowEnd => {
                     let end = decode_flow_end(body).map_err(ClientError::Body)?;
                     // Drain the terminating FlowEnd before returning so the connection is left framed
                     // for the next request, exactly as the old `read_frame` (drain-then-return) did.
                     self.buf.drain(..consumed);
                     self.owed = Owed::Nothing;
-                    return match poison {
-                        Some(e) => Err(e),
-                        None => Ok(Fetch {
-                            messages,
-                            dead_letters,
-                            truncations,
-                            gaps,
-                            start_offset: end.start,
-                        }),
-                    };
+                    fetch.start_offset = end.start;
+                    return Ok(fetch);
                 }
                 FrameType::Err => {
                     // Err is a connection-preserving per-Flow terminator (the server keeps the
@@ -2899,12 +2888,7 @@ impl Client {
         expires: Duration,
         no_wait: bool,
     ) -> Result<Fetch, ClientError> {
-        // Cap the record request at the negotiated credit (when known): the negotiated value governs the
-        // pull, exactly as `fetch` does, so the client never over-requests past what it agreed to.
-        let max_records = match self.negotiated_credit {
-            Some(credit) => max_records.min(credit),
-            None => max_records,
-        };
+        let max_records = self.within_credit(max_records);
         // The deadline budget in milliseconds, saturated to u64 so an absurd Duration cannot overflow.
         let expires_ms = u64::try_from(expires.as_millis()).unwrap_or(u64::MAX);
         let req = FetchBody {
@@ -2933,8 +2917,7 @@ impl Client {
     /// the per-record and batch-pull fetches cap. The negotiated value governs the pull, so the client
     /// never over-requests past what it agreed to.
     fn send_stream_fetch(&mut self, mut fetch: StreamFetchBody) -> Result<usize, ClientError> {
-        let credit = self.negotiated_credit.unwrap_or(u32::MAX);
-        fetch.max_records = fetch.max_records.min(credit);
+        fetch.max_records = self.within_credit(fetch.max_records);
         let mut body = Vec::new();
         encode_stream_fetch(&fetch, &mut body);
         self.send(FrameType::StreamFetch, &body)?;
@@ -2956,7 +2939,7 @@ impl Client {
     fn read_stream_fetch_response(&mut self, limit: usize) -> Result<Fetch, ClientError> {
         // From here on, a read-ahead's response can be interrupted like any other reply.
         self.owed = Owed::Reply;
-        self.read_fetch_response(limit)
+        self.read_fetch_response(limit)?.up_to_unreadable()
     }
 
     /// STREAMING (Tier-S, #544 / #550) consumer-managed-offset fetch: serves a CONTIGUOUS batch of
@@ -4230,7 +4213,8 @@ impl Client {
     ///
     /// # Errors
     /// [`ClientError::NoResponders`] (no responder registered), [`ClientError::RequestTimeout`] (no
-    /// reply in time), [`ClientError::CapabilityNotNegotiated`] (a required capability was not
+    /// reply in time), [`ClientError::Decompress`] (this client cannot decompress the reply),
+    /// [`ClientError::CapabilityNotNegotiated`] (a required capability was not
     /// negotiated), [`ClientError::Server`] on a broker reject, or a frame/connection error.
     pub fn request(
         &mut self,
@@ -4258,7 +4242,8 @@ impl Client {
     /// # Errors
     /// [`ClientError::NoResponders`], [`ClientError::CapabilityNotNegotiated`],
     /// [`ClientError::Server`] on a broker reject, or a frame/connection error. Note a timeout with a
-    /// partial (or empty) fan-in is `Ok`, NOT an error.
+    /// partial (or empty) fan-in is `Ok`, NOT an error. A reply that this client cannot decompress is
+    /// left out. If there is no other one, it is an error ([`ClientError::Decompress`]).
     pub fn request_many(
         &mut self,
         subject: &str,
@@ -4328,7 +4313,9 @@ impl Client {
         // Gather replies whose echoed correlation id matches, up to `want` or until the deadline.
         let deadline = deadline_after(timeout);
         let mut replies: Vec<Reply> = Vec::new();
-        'gather: while replies.len() < want {
+        // A reply that this client cannot decompress counts, too: nobody sends another one in its place.
+        let mut unreadable: Vec<ClientError> = Vec::new();
+        'gather: while replies.len() + unreadable.len() < want {
             if Instant::now() >= deadline {
                 break;
             }
@@ -4339,12 +4326,22 @@ impl Client {
                     return Err(e);
                 }
             };
-            if batch.messages.is_empty() {
+            if batch.messages.is_empty() && batch.unreadable.is_empty() {
                 // Idle poll: brief sleep so the wait is not a busy loop, then re-check the deadline.
                 std::thread::sleep(REQUEST_REPLY_POLL_INTERVAL);
                 continue;
             }
+            let is_reply =
+                |m: &Message| request_reply::correlation_id_from_headers(&m.headers) == Some(corr);
             let mut failed_ack = None;
+            for u in &batch.unreadable {
+                if failed_ack.is_none() {
+                    failed_ack = self.ack_if_possible(&u.message).err();
+                }
+                if is_reply(&u.message) {
+                    unreadable.push(u.into());
+                }
+            }
             for m in &batch.messages {
                 // Ack every delivered inbox record to advance this ephemeral group's cursor; the ack
                 // is per-group, so it never affects another requester's independent inbox group. The
@@ -4352,12 +4349,12 @@ impl Client {
                 if failed_ack.is_none() {
                     failed_ack = self.ack_if_possible(m).err();
                 }
-                if request_reply::correlation_id_from_headers(&m.headers) == Some(corr) {
+                if is_reply(m) {
                     replies.push(Reply {
                         payload: m.payload.clone(),
                         headers: m.headers.clone(),
                     });
-                    if replies.len() >= want {
+                    if replies.len() + unreadable.len() >= want {
                         break 'gather;
                     }
                 }
@@ -4373,7 +4370,10 @@ impl Client {
         // group in full (no cursor/attempts checkpoint, no stray files) — the inbox is gone after the
         // request completes.
         let _ = self.unsubscribe();
-        Ok(replies)
+        match unreadable.into_iter().next() {
+            Some(e) if replies.is_empty() => Err(e),
+            _ => Ok(replies),
+        }
     }
 
     /// Registers this connection as a RESPONDER for `subject` under the queue `group` (#764, V2-M4-I5):
@@ -4924,6 +4924,9 @@ impl StreamingConsumer<'_> {
     /// Returns a [`ClientError`] on an IO error, a server error (the group is not streaming, Tier-S was
     /// not negotiated, or a commit was refused), or a malformed/over-cap response. An interrupted request
     /// closes the [`Client`].
+    ///
+    /// [`ClientError::Decompress`] means that this client cannot read the next message. Each further call says so again, until
+    /// [`StreamingConsumer::seek`] goes on after it.
     pub fn next_batch(&mut self) -> Result<StreamBatch, ClientError> {
         let commit_due = self.batches_since_commit >= self.commit_cadence();
         let mut window = Fetch::default();
@@ -5031,8 +5034,8 @@ impl StreamingConsumer<'_> {
         // losing the records: the next `next_batch` returns the stash. The prefetched window is NOT part
         // of `[committed, next_offset)` (the caller has not been handed it), so committing up to
         // `next_offset` after draining stays correct.
-        if let Some(limit) = self.prefetch.take() {
-            self.stashed = Some(self.client.read_stream_fetch_response(limit)?);
+        if let Some(read) = self.take_read_ahead()? {
+            self.stashed = Some(read);
         }
         if self.next_offset <= self.committed {
             return Ok(());
@@ -5043,14 +5046,39 @@ impl StreamingConsumer<'_> {
         Ok(())
     }
 
+    /// Reads the answer that is on its way, if there is one, because the connection is needed for something else. An error that
+    /// leaves the connection open does not matter now: the next batch asks again, and returns it.
+    fn take_read_ahead(&mut self) -> Result<Option<Fetch>, ClientError> {
+        let Some(limit) = self.prefetch.take() else {
+            return Ok(None);
+        };
+        match self.client.read_stream_fetch_response(limit) {
+            Ok(read) => Ok(Some(read)),
+            Err(e) if self.client.is_closed() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Goes on at `offset` with the next batch, for example after a message that this client cannot read
+    /// ([`ClientError::Decompress`]). The next commit covers all messages before the offset at which the consumer is then, also
+    /// those that it has passed over like this. The position of the group never moves back.
+    ///
+    /// # Errors
+    /// Returns a [`ClientError`] if the connection fails.
+    pub fn seek(&mut self, offset: u64) -> Result<(), ClientError> {
+        self.take_read_ahead()?;
+        self.stashed = None;
+        self.next_offset = offset;
+        Ok(())
+    }
+
     /// Drains any outstanding read-ahead response and COMMITS the consumer's cursor (every record handed
     /// to the caller, INCLUDING the last batch), returning the final committed offset (exclusive). Call
     /// this instead of dropping the handle once the last batch has been processed, so that a pending
     /// periodic commit is not lost. If processing failed, drop the handle: the batch is then redelivered.
     ///
     /// # Errors
-    /// Returns a [`ClientError`] on an IO error, a server error, or a malformed response while draining
-    /// the prefetch or committing.
+    /// Returns a [`ClientError`] on an IO error, or if the server refuses the commit.
     pub fn finish(mut self) -> Result<u64, ClientError> {
         // `commit_now` drains any outstanding read-ahead response into the stash (leaving the wire
         // framed) and commits up to the consumer's cursor. The stashed window's records are NOT
@@ -5394,51 +5422,6 @@ mod tests {
         );
         let closed = ClientError::Closed;
         assert!(closed.source().is_none(), "a unit variant has no source");
-    }
-
-    #[test]
-    fn ingest_delivery_caps_the_aggregate_decompressed_bytes() {
-        // #879: the running aggregate of materialized payload bytes is bounded across a fetch window,
-        // not just per-record. Once the running total would exceed the ceiling, the batch is poisoned
-        // (BadResponse) and the over-cap record (and every later one) is NOT materialized — so a
-        // credit-bounded fetch of many tiny high-ratio frames can never OOM the client.
-        let cap = 1000usize;
-        let big = vec![0u8; 400]; // an uncompressed payload; the COMPRESSED path uses the same accounting
-        let rec = |off: u64| DeliverBody {
-            offset: off,
-            generation: 0,
-            flags: 0,
-            timestamp_ms: 0,
-            key: b"",
-            headers: b"",
-            payload: &big,
-        };
-        let mut messages = Vec::new();
-        let mut poison: Option<ClientError> = None;
-        let mut total = 0usize;
-
-        // Two records (800 bytes) fit under the 1000-byte cap.
-        ingest_delivery(&rec(0), &mut messages, &mut poison, &mut total, cap);
-        ingest_delivery(&rec(1), &mut messages, &mut poison, &mut total, cap);
-        assert!(poison.is_none(), "under the cap nothing is poisoned");
-        assert_eq!(messages.len(), 2);
-        assert_eq!(total, 800);
-
-        // The third record (1200 total) crosses the cap: the batch is poisoned and it is NOT pushed.
-        ingest_delivery(&rec(2), &mut messages, &mut poison, &mut total, cap);
-        assert!(
-            matches!(poison, Some(ClientError::BadResponse(_))),
-            "crossing the cap poisons the batch"
-        );
-        assert_eq!(messages.len(), 2, "the over-cap record is not materialized");
-
-        // A subsequent record is drained un-materialized (the poison short-circuits ingest).
-        ingest_delivery(&rec(3), &mut messages, &mut poison, &mut total, cap);
-        assert_eq!(
-            messages.len(),
-            2,
-            "later records are dropped while poisoned"
-        );
     }
 
     use ironbus_core::clock::{Clock, ManualClock};
@@ -7556,45 +7539,20 @@ toYtkjmdU2eQ2pK/3gM=
     }
 
     #[test]
-    fn the_fetch_decompressed_cap_is_derived_from_the_negotiated_byte_budget() {
-        // #938: the AGGREGATE materialized-payload ceiling for a fetch window is the LARGER of the
-        // negotiated per-consumer byte budget and the 256 MiB floor, so a consumer that negotiated a
-        // window bigger than 256 MiB is not falsely tripped with BadResponse, while an un-negotiated or
-        // smaller budget stays fail-closed at the 256 MiB default.
-        let floor = MAX_FETCH_DECOMPRESSED_BYTES;
-
-        // A budget ABOVE the floor raises the ceiling to the negotiated value.
-        let big = u64::try_from(floor).unwrap() + 4096;
-        let (addr, handle) = raw_server(info_with_credit_bytes(big));
-        let c = Client::connect(addr).unwrap();
-        assert_eq!(c.negotiated_credit_bytes(), Some(big));
-        assert_eq!(
-            c.fetch_decompressed_cap(),
-            usize::try_from(big).unwrap(),
-            "a negotiated budget above the floor raises the aggregate ceiling"
-        );
-        drop(c);
-        handle.join().unwrap();
-
-        // A budget BELOW the floor keeps the 256 MiB default (fail-closed).
-        let (addr, handle) = raw_server(info_with_credit_bytes(4096));
-        let c = Client::connect(addr).unwrap();
-        assert_eq!(c.negotiated_credit_bytes(), Some(4096));
-        assert_eq!(
-            c.fetch_decompressed_cap(),
-            floor,
-            "a negotiated budget below the floor keeps the 256 MiB default"
-        );
-        drop(c);
-        handle.join().unwrap();
-
-        // No advertisement (an old/empty Info) -> the 256 MiB default.
-        let (addr, handle) = raw_server(frame(FrameType::Info, b""));
-        let c = Client::connect(addr).unwrap();
-        assert_eq!(c.negotiated_credit_bytes(), None);
-        assert_eq!(c.fetch_decompressed_cap(), floor);
-        drop(c);
-        handle.join().unwrap();
+    fn a_fetch_has_as_much_room_as_the_client_has_negotiated() {
+        // But never less than usually (#938).
+        let usually = 256 * 1024 * 1024;
+        for (info, room) in [
+            (frame(FrameType::Info, b""), usually),
+            (info_with_credit_bytes(4096), usually),
+            (info_with_credit_bytes(usually as u64 + 1), usually + 1),
+        ] {
+            let (addr, handle) = raw_server(info);
+            let c = Client::connect(addr).unwrap();
+            assert_eq!(c.room, room);
+            drop(c);
+            handle.join().unwrap();
+        }
     }
 
     #[test]
@@ -8677,133 +8635,221 @@ toYtkjmdU2eQ2pK/3gM=
         handle.join().unwrap();
     }
 
+    /// Says that it is compressed with lz4, but is not.
+    const GARBLED: &[u8] = b"\x01\0\0\0\0\x10\0\0\0no lz4 stream";
+
     #[test]
-    fn a_hostile_compressed_deliver_is_a_typed_error_never_a_panic() {
-        // A hostile or mismatched-build deliver (#430): bit 0 set over a descriptor naming a
-        // codec id this build does not implement. The fetch fails with the typed Decompress
-        // error (unknown codec), never a panic and never garbage handed to the caller.
-        use ironbus_core::compress::DecompressError;
-        let mut stored = vec![7u8]; // codec id 7: unallocated
-        stored.extend_from_slice(&0u32.to_le_bytes()); // dict_id 0
-        stored.extend_from_slice(&16u32.to_le_bytes()); // claimed uncompressed_len
-        stored.extend_from_slice(b"not a real stream");
-        let mut body = Vec::new();
-        encode_deliver(
-            &DeliverBody {
-                offset: 0,
-                generation: 1,
-                flags: RecordFlags::COMPRESSED.bits(),
+    fn a_message_that_cannot_be_decompressed_does_not_take_the_others_with_it() {
+        // #430: the broker does not check what a producer has compressed, and a later one can know codecs that this client does
+        // not know.
+        let unknown = b"\x07\0\0\0\0\x10\0\0\0anything";
+        let compressed = RecordFlags::COMPRESSED.bits();
+        let deliver = |offset, flags, payload| {
+            let message = DeliverBody {
+                offset,
+                generation: 9,
+                flags,
                 timestamp_ms: 0,
-                key: b"",
-                headers: b"",
-                payload: &stored,
-            },
-            &mut body,
-        )
-        .unwrap();
-        let mut script = frame(FrameType::Info, b"");
-        script.extend(frame(FrameType::Deliver, &body));
-        script.extend(frame(FrameType::FlowEnd, &1u32.to_le_bytes()));
+                key: b"k",
+                headers: b"h",
+                payload,
+            };
+            let mut body = Vec::new();
+            encode_deliver(&message, &mut body).unwrap();
+            frame(FrameType::Deliver, &body)
+        };
+        let script = [
+            empty_info_frame(),
+            deliver(5, compressed, GARBLED),
+            deliver(6, 0, b"six"),
+            deliver(7, compressed, unknown),
+            deliver(8, 0, b"eight"),
+            frame(FrameType::FlowEnd, &4u32.to_le_bytes()),
+            deliver(9, 0, b"nine"),
+            frame(FrameType::FlowEnd, &1u32.to_le_bytes()),
+        ]
+        .concat();
         let (addr, handle) = raw_server(script);
         let mut c = Client::connect(addr).unwrap();
-        match c.fetch(10).unwrap_err() {
-            ClientError::Decompress {
-                source: DecompressError::PoisonUnknownCodec(7),
-                offset: 0,
-                generation: 1,
-            } => {}
-            other => panic!("expected Decompress with PoisonUnknownCodec(7), got {other:?}"),
-        }
+        let fetched = c.fetch(10).unwrap();
+        let payloads: Vec<_> = fetched.messages.iter().map(|m| &m.payload[..]).collect();
+        assert_eq!(payloads, [&b"six"[..], b"eight"]);
+        // The others are there as they came.
+        let unreadable = |offset, payload: &[u8], reason| Unreadable {
+            message: Message {
+                offset,
+                generation: 9,
+                flags: compressed,
+                timestamp_ms: 0,
+                key: b"k".to_vec(),
+                headers: b"h".to_vec(),
+                payload: payload.to_vec(),
+            },
+            reason,
+        };
+        let expected = [
+            unreadable(5, GARBLED, DecompressError::CorruptStream),
+            unreadable(7, unknown, DecompressError::PoisonUnknownCodec(7)),
+        ];
+        assert_eq!(fetched.unreadable, expected);
+        // Nothing of this answer is left for the next fetch.
+        let fetched = c.fetch(10).unwrap();
+        assert_eq!(fetched.messages[0].payload, b"nine");
+        assert_eq!((fetched.messages.len(), fetched.unreadable.len()), (1, 0));
         drop(c);
         handle.join().unwrap();
     }
 
     #[test]
-    fn a_decompress_error_drains_the_batch_so_the_same_client_can_fetch_again() {
-        // The #430 desync fix: a mid-batch decompression failure must not abort mid-window
-        // (that would leave the batch tail and the FlowEnd unread, so every later request on
-        // the connection reads stale frames). The client drains the batch-mates and the FlowEnd
-        // first, carries the poison record's offset + lease generation in the error (so the
-        // caller can ack/nack-skip it), and the SAME client's next fetch reads the next batch
-        // cleanly.
-        use ironbus_core::compress::DecompressError;
-        let mut stored = vec![7u8]; // codec id 7: unallocated
-        stored.extend_from_slice(&0u32.to_le_bytes()); // dict_id 0
-        stored.extend_from_slice(&16u32.to_le_bytes()); // claimed uncompressed_len
-        stored.extend_from_slice(b"not a real stream");
-        let mut poison_body = Vec::new();
-        encode_deliver(
-            &DeliverBody {
-                offset: 5,
-                generation: 9,
-                flags: RecordFlags::COMPRESSED.bits(),
-                timestamp_ms: 0,
-                key: b"",
-                headers: b"",
-                payload: &stored,
-            },
-            &mut poison_body,
-        )
-        .unwrap();
-        let mut mate_body = Vec::new();
-        encode_deliver(
-            &DeliverBody {
-                offset: 6,
+    fn a_fetch_takes_what_there_is_room_for() {
+        // #879: compressed payloads can take far more memory than the answer has bytes.
+        use ironbus_core::compress::{compress_payload, CompressConfig};
+        let flags = RecordFlags::COMPRESSED.bits();
+        let zeros = compress_payload(&[0; 400], &CompressConfig::default()).unwrap();
+        assert!(zeros.compressed);
+        // The last one would have room again, but cannot overtake the one in front of it.
+        let messages: [(u8, &[u8]); 5] = [
+            (flags, &zeros.stored),
+            (flags, GARBLED),
+            (flags, &zeros.stored),
+            (flags, &zeros.stored),
+            (0, b"x"),
+        ];
+        let mut one_by_one = Vec::new();
+        for (offset, (flags, payload)) in (0..).zip(messages) {
+            let message = DeliverBody {
+                offset,
                 generation: 1,
-                flags: 0,
+                flags,
                 timestamp_ms: 0,
                 key: b"",
                 headers: b"",
-                payload: b"batch-mate",
-            },
-            &mut mate_body,
-        )
-        .unwrap();
-        let mut next_body = Vec::new();
-        encode_deliver(
-            &DeliverBody {
-                offset: 7,
-                generation: 1,
-                flags: 0,
-                timestamp_ms: 0,
-                key: b"",
-                headers: b"",
-                payload: b"next-batch",
-            },
-            &mut next_body,
-        )
-        .unwrap();
-        let mut script = frame(FrameType::Info, b"");
-        // Batch one: the poison delivery, then a healthy batch-mate, then the FlowEnd.
-        script.extend(frame(FrameType::Deliver, &poison_body));
-        script.extend(frame(FrameType::Deliver, &mate_body));
-        script.extend(frame(FrameType::FlowEnd, &2u32.to_le_bytes()));
-        // Batch two: one healthy delivery. Were the read desynced, the first batch's unread
-        // tail (the batch-mate or its FlowEnd) would surface here instead.
-        script.extend(frame(FrameType::Deliver, &next_body));
-        script.extend(frame(FrameType::FlowEnd, &1u32.to_le_bytes()));
-        let (addr, handle) = raw_server(script);
-        let mut c = Client::connect(addr).unwrap();
-        match c.fetch(10).unwrap_err() {
-            ClientError::Decompress {
-                source: DecompressError::PoisonUnknownCodec(7),
-                offset: 5,
-                generation: 9,
-            } => {}
-            other => panic!("expected the offset-carrying Decompress error, got {other:?}"),
+                payload,
+            };
+            let mut body = Vec::new();
+            encode_deliver(&message, &mut body).unwrap();
+            one_by_one.extend(frame(FrameType::Deliver, &body));
         }
-        // The same client, no reconnect: the poison batch was fully drained (its batch-mates
-        // dropped un-acked, for redelivery), so this fetch reads batch two cleanly.
-        let fetched = c.fetch(10).unwrap();
-        assert_eq!(
-            fetched.messages.len(),
-            1,
-            "no stale frames bleed over from the poisoned batch"
-        );
-        assert_eq!(fetched.messages[0].offset, 7);
-        assert_eq!(fetched.messages[0].payload, b"next-batch");
-        drop(c);
-        handle.join().unwrap();
+        let stored = messages.map(|(flags, payload)| (flags, &b""[..], &b""[..], payload));
+        let header = ironbus_proto::message::DeliverBatchHeader {
+            first_offset: 0,
+            generation: 1,
+            record_count: 5,
+        };
+        let mut body = Vec::new();
+        let stored = on_disk_record_bytes(0, &stored);
+        ironbus_proto::message::encode_deliver_batch(&header, &stored, &mut body);
+        let batch = frame(FrameType::DeliverBatch, &body);
+        let end = frame(FrameType::FlowEnd, &5u32.to_le_bytes());
+        for messages in [one_by_one, batch] {
+            let ends = end.repeat(5);
+            let script = [empty_info_frame(), messages, ends].concat();
+            let (addr, handle) = capturing_server(script);
+            let mut c = Client::connect(addr).unwrap();
+            c.room = 1000;
+            let fetched = c.fetch(10).unwrap();
+            let offsets: Vec<_> = fetched.messages.iter().map(|m| m.offset).collect();
+            assert_eq!(offsets, [0, 2]);
+            assert_eq!(fetched.unreadable[0].message.offset, 1);
+            // The broker counts an attempt for each message that it sends. So the client asks for no more than that from now on.
+            c.fetch(10).unwrap();
+            c.fetch(1).unwrap();
+            c.fetch_batch(10, 0, Duration::ZERO, true).unwrap();
+            c.stream_fetch(0, 10, 0).unwrap();
+            drop(c);
+            let requests = decode_all_frames(&handle.join().unwrap());
+            let asked: Vec<_> = requests
+                .iter()
+                .filter_map(|(ty, body)| match ty {
+                    FrameType::Flow => Some(u32::from_le_bytes(body[..].try_into().unwrap())),
+                    FrameType::Fetch => Some(
+                        ironbus_proto::message::decode_fetch(body)
+                            .unwrap()
+                            .max_records,
+                    ),
+                    FrameType::StreamFetch => {
+                        let fetch = ironbus_proto::message::decode_stream_fetch(body);
+                        Some(fetch.unwrap().max_records)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(asked, [10, 3, 1, 3, 3]);
+        }
+    }
+
+    /// The readable messages of an answer, the others, the messages that a notice is about, and what is left of it: messages, or
+    /// an error about this one.
+    type Case<'a> = (
+        &'a [u64],
+        &'a [u64],
+        Option<(u64, u64)>,
+        Result<&'a [u64], u64>,
+    );
+
+    #[test]
+    fn an_answer_for_a_streaming_consumer_ends_in_front_of_what_it_cannot_read() {
+        let message = |offset: &u64| Message {
+            offset: *offset,
+            generation: 0,
+            flags: 0,
+            timestamp_ms: 0,
+            key: Vec::new(),
+            headers: Vec::new(),
+            payload: Vec::new(),
+        };
+        let cases: [Case<'_>; 7] = [
+            (&[], &[], None, Ok(&[])),
+            (&[0, 1], &[], None, Ok(&[0, 1])),
+            (&[0, 1, 3], &[2, 4], None, Ok(&[0, 1])),
+            (&[1], &[0], None, Err(0)),
+            // Lost messages are reported first.
+            (&[4], &[3], Some((0, 3)), Ok(&[])),
+            (&[], &[3], Some((4, 6)), Err(3)),
+            (&[2], &[3], Some((4, 6)), Ok(&[2])),
+        ];
+        for (readable, unreadable, lost, expected) in cases {
+            for as_gap in [true, false] {
+                let mut answer = Fetch {
+                    messages: readable.iter().map(message).collect(),
+                    ..Fetch::default()
+                };
+                answer
+                    .unreadable
+                    .extend(unreadable.iter().map(|offset| Unreadable {
+                        message: message(offset),
+                        reason: DecompressError::CorruptStream,
+                    }));
+                match lost {
+                    Some((from, to)) if as_gap => answer.gaps.push(Gap {
+                        from,
+                        to,
+                        bytes_skipped: 0,
+                        reason: 0,
+                    }),
+                    Some((from, to)) => answer.truncations.push(Truncation {
+                        earliest_retained: to,
+                        skipped: to - from,
+                    }),
+                    None => {}
+                }
+                let case = format!("{answer:?}");
+                match (answer.up_to_unreadable(), expected) {
+                    (Ok(answer), Ok(offsets)) => {
+                        assert!(answer.unreadable.is_empty(), "{case}");
+                        let found: Vec<_> = answer.messages.iter().map(|m| m.offset).collect();
+                        assert_eq!(found, offsets, "{case}");
+                        // The next fetch starts with it.
+                        let first = unreadable.first().unwrap_or(&u64::MAX);
+                        assert!(answer.next_offset(0) <= *first, "{case}");
+                    }
+                    (Err(ClientError::Decompress { offset, .. }), Err(first)) => {
+                        assert_eq!(offset, first, "{case}");
+                    }
+                    (found, _) => panic!("{case}: {found:?}"),
+                }
+            }
+        }
     }
 
     // --- Tier-S batched-default streaming consumer (#550) -------------------------------------
@@ -10963,6 +11009,68 @@ toYtkjmdU2eQ2pK/3gM=
 
         good.join().unwrap();
         bad.join().unwrap();
+        shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_reply_that_cannot_be_decompressed_does_not_keep_the_requester_waiting() {
+        let (addr, shutdown, handle) = start_server();
+        let (registered, is_registered) = std::sync::mpsc::channel();
+        let responder = std::thread::spawn(move || {
+            let mut r = Client::connect(addr).unwrap();
+            r.register_responder("rpc.garbled", "workers").unwrap();
+            registered.send(()).unwrap();
+            let start = Instant::now();
+            for is_followed in [false, true] {
+                let request = loop {
+                    if let Some(request) = r.fetch(1).unwrap().messages.pop() {
+                        break request;
+                    }
+                    assert!(start.elapsed().as_secs() < 30, "there is no request");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                r.ack(request.offset, request.generation).unwrap();
+                let asked = request_reply::request_headers_from(&request.headers).unwrap();
+                let reply_to = std::str::from_utf8(asked.reply_to).unwrap();
+                let somebody_else = [0xAA; request_reply::CORRELATION_ID_LEN];
+                let compressed = RecordFlags::COMPRESSED.bits();
+                let mut replies = vec![
+                    (somebody_else, compressed, GARBLED),
+                    (asked.correlation_id, compressed, GARBLED),
+                ];
+                if is_followed {
+                    replies.push((asked.correlation_id, 0, b"fine"));
+                }
+                for (id, flags, payload) in replies {
+                    let reply = PubBody {
+                        flags,
+                        timestamp_ms: 0,
+                        key: b"",
+                        headers: &request_reply::encode_reply_headers(&id, b""),
+                        dedup: None,
+                        fire_and_forget: false,
+                        payload,
+                    };
+                    r.publish_subject(reply_to, &reply).unwrap();
+                }
+            }
+        });
+        is_registered.recv().unwrap();
+        let mut req = Client::connect(addr).unwrap();
+        let start = Instant::now();
+        let patience = Duration::from_secs(60);
+        let reply = req.request("rpc.garbled", b"q", patience);
+        assert!(
+            matches!(reply, Err(ClientError::Decompress { offset: 1, .. })),
+            "{reply:?}"
+        );
+        // The other replies are still there.
+        let replies = req.request_many("rpc.garbled", b"q", 2, patience).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].payload, b"fine");
+        assert!(start.elapsed() < patience);
+        responder.join().unwrap();
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
     }

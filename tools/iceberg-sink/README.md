@@ -91,7 +91,8 @@ themselves.
   already advanced the watermark, so the broker cursor (committed last) redelivering that batch is
   dropped by the dedup filter. Either way, no duplicate and no dropped row.
 * Messages that are damaged on the broker's disk are lost. The broker reports them, and the sink says how
-  many are missing, goes on behind them, and counts them in its summary.
+  many are missing, goes on after them, and counts them in its summary. It does the same with a message that
+  its producer has compressed badly, so that nobody can decompress it.
 * The broker consumer-group cursor is advanced after each commit so retention can progress, but it is
   only advisory — the table watermark is authoritative.
 

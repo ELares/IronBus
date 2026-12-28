@@ -414,6 +414,16 @@ The advisory is emitted alongside the deliveries in the same batch (the credit c
 total of deliveries plus advisories), so a consumer that polls a queue learns exactly
 which offsets were dropped past `MaxDeliver`.
 
+A producer can send messages that are compressed already. One that nobody can decompress has a line
+of its own, too, and does not count for `--max`:
+
+```
+unreadable: #8 gen=0 key=sensor-12: compressed stream is corrupt
+```
+
+`--ack` does not commit it, because nobody has read it. It comes again, and is parked in the end.
+`--term` drops it.
+
 ## Restart and resume
 
 Everything in this section describes the default disk backend. A `--storage memory`

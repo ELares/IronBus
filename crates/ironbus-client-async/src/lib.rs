@@ -61,8 +61,6 @@
 //! # }
 //! ```
 
-use ironbus_core::compress::{decompress_payload, NoDictionaries, DEFAULT_MAX_DECOMPRESSED_BYTES};
-use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
 use ironbus_proto::message::{
     decode_dead_letter, decode_deliver, decode_deliver_batch, decode_flow_end, decode_gap_marker,
@@ -113,7 +111,7 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 pub use ironbus_client::{
     pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError, DeadLetter,
     Fetch, Gap, Message, ProduceAck, ProgressOutcome, ServerError, ServerErrorCode, StreamBatch,
-    StreamConsumerConfig, StreamInfo, StreamStart, Truncation, TxnId,
+    StreamConsumerConfig, StreamInfo, StreamStart, Truncation, TxnId, Unreadable,
     DEFAULT_STREAM_COMMIT_EVERY_BATCHES, DEFAULT_STREAM_FETCH_RECORDS,
 };
 
@@ -198,77 +196,6 @@ fn classify_pub_reply(ty: FrameType, body: &[u8]) -> Result<PubReply, ClientErro
         }
         other => Err(ClientError::Unexpected(other)),
     }
-}
-
-/// The AGGREGATE materialized-payload-bytes ceiling for ONE fetch window (#879), the async port of the
-/// sync client's `MAX_FETCH_DECOMPRESSED_BYTES`: the running sum of decompressed/raw payload bytes a
-/// single fetch may push into its `messages` Vec before it fails closed with
-/// [`ClientError::BadResponse`]. The per-record decompression cap (`DEFAULT_MAX_DECOMPRESSED_BYTES`,
-/// 8 MiB) bounds ONE record; this bounds the WHOLE window, so a credit-bounded fetch of many tiny
-/// high-ratio frames cannot materialize `credit x 8 MiB` resident. 256 MiB = 32 max-size records.
-const MAX_FETCH_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
-
-/// Ingests one decoded delivery into the fetch result, applying the SAME transparent broker-side
-/// decompression the sync client's `ingest_delivery` does and pushing the resulting [`Message`] onto
-/// `messages` — UNLESS a prior decompression failure already poisoned the batch (`poison.is_some()`),
-/// in which case the delivery is consumed and dropped un-acked (the broker redelivers it). The FIRST
-/// failure is recorded in `poison` (carrying the record's offset/generation for an ack/nack-skip); the
-/// rest of the batch is still drained before the error surfaces. This is a verbatim port of the sync
-/// helper — the decode/decompress logic is IO-free and identical.
-///
-/// `decompressed_bytes`/`max_aggregate` bound the WHOLE fetch window's materialized bytes (#879):
-/// crossing the ceiling poisons the batch with [`ClientError::BadResponse`], exactly like the sync port.
-fn ingest_delivery(
-    d: &DeliverBody<'_>,
-    messages: &mut Vec<Message>,
-    poison: &mut Option<ClientError>,
-    decompressed_bytes: &mut usize,
-    max_aggregate: usize,
-) {
-    if poison.is_some() {
-        return;
-    }
-    let flags = RecordFlags::from_bits(d.flags);
-    let (flags, payload) = if flags.contains(RecordFlags::COMPRESSED) {
-        match decompress_payload(
-            flags,
-            d.payload,
-            &NoDictionaries,
-            DEFAULT_MAX_DECOMPRESSED_BYTES,
-        ) {
-            Ok(payload) => (d.flags & !RecordFlags::COMPRESSED.bits(), payload),
-            Err(source) => {
-                *poison = Some(ClientError::Decompress {
-                    source,
-                    offset: d.offset,
-                    generation: d.generation,
-                });
-                return;
-            }
-        }
-    } else {
-        (d.flags, d.payload.to_vec())
-    };
-    // #879: bound the AGGREGATE materialized payload bytes for the fetch window, not just the per-record
-    // 8 MiB cap, so a credit-bounded fetch of many tiny high-ratio frames cannot OOM the client. Fail
-    // closed once the running total crosses the ceiling; the over-cap record (and every later one) is
-    // not materialized and the remaining frames are drained before the error returns.
-    *decompressed_bytes = decompressed_bytes.saturating_add(payload.len());
-    if *decompressed_bytes > max_aggregate {
-        *poison = Some(ClientError::BadResponse(
-            "fetch response exceeded the aggregate decompressed-bytes cap",
-        ));
-        return;
-    }
-    messages.push(Message {
-        offset: d.offset,
-        generation: d.generation,
-        flags,
-        timestamp_ms: d.timestamp_ms,
-        key: d.key.to_vec(),
-        headers: d.headers.to_vec(),
-        payload,
-    });
 }
 
 /// Whether the broker sent this frame on its own initiative: a Level-2 `ProduceConfirm` (#497), which it
@@ -514,6 +441,11 @@ pub struct AsyncClient {
     /// The per-consumer MESSAGE credit NEGOTIATED for this connection, learned from the server's
     /// `Info` at handshake. `None` if the server did not advertise (an old/empty `Info`).
     negotiated_credit: Option<u32>,
+    /// So many bytes the payloads of one fetch can have: [`Fetch::room`].
+    room: usize,
+    /// So many messages there was room for in an answer that was too large. The client asks for no more from then on, because
+    /// the broker counts an attempt each time for those that are left out.
+    has_room_for: u32,
     /// The per-consumer BYTE budget negotiated for this connection. `None` if not advertised.
     negotiated_credit_bytes: Option<u64>,
     /// Whether the gap-marker capability is ACTIVE on this connection (a skipped span arrives in
@@ -590,6 +522,8 @@ impl AsyncClient {
             buf: Vec::new(),
             owed: Owed::Nothing,
             negotiated_credit: None,
+            room: Fetch::room(None),
+            has_room_for: u32::MAX,
             negotiated_credit_bytes: None,
             gap_marker_enabled: false,
             streaming_enabled: false,
@@ -656,6 +590,7 @@ impl AsyncClient {
             .await?;
         client.negotiated_credit = info.credit.map(|c| c.negotiated);
         client.negotiated_credit_bytes = info.credit_bytes.map(|c| c.negotiated);
+        client.room = Fetch::room(client.negotiated_credit_bytes);
         client.gap_marker_enabled = info.gap_marker;
         client.streaming_enabled = info.streaming;
         client.negotiated_default_tier = info.default_tier.map(ConsumeTier::from_u8);
@@ -874,7 +809,15 @@ impl AsyncClient {
         }
     }
 
+    /// As in the blocking client: so many messages the client asks for if the caller wants `max`.
+    fn within_credit(&self, max: u32) -> u32 {
+        let credit = self.negotiated_credit.unwrap_or(u32::MAX);
+        max.min(credit).min(self.has_room_for)
+    }
+
     /// Fetches up to `max` messages. Returns the delivered messages (possibly fewer, or none).
+    ///
+    /// A message that this client cannot decompress is in [`Fetch::unreadable`].
     ///
     /// The async port of [`ironbus_client::Client::fetch`]: the requested batch is capped at the
     /// negotiated per-consumer credit when the server advertised one, and the deliver path applies the
@@ -884,29 +827,10 @@ impl AsyncClient {
     /// Returns a [`ClientError`] on an IO error, a server error, a decode failure, or a server that
     /// streams more frames than the requested credit.
     pub async fn fetch(&mut self, max: u32) -> Result<Fetch, ClientError> {
-        let max = match self.negotiated_credit {
-            Some(credit) => max.min(credit),
-            None => max,
-        };
+        let max = self.within_credit(max);
         self.send(FrameType::Flow, &max.to_le_bytes()).await?;
         let limit = usize::try_from(max).unwrap_or(usize::MAX);
         self.read_fetch_response(limit).await
-    }
-
-    /// Derives the AGGREGATE materialized-payload-bytes ceiling for one fetch window (#938). A verbatim
-    /// port of the sync client's `fetch_decompressed_cap`: the default [`MAX_FETCH_DECOMPRESSED_BYTES`]
-    /// (256 MiB) is a generous FLOOR, not an absolute cap; when this consumer negotiated a LARGER
-    /// per-consumer byte budget (`negotiated_credit_bytes`, itself `min(client-request, server-cap)`),
-    /// the server may legitimately stream a window that big, so bounding it at the floor would falsely
-    /// trip [`ClientError::BadResponse`]. The ceiling is thus
-    /// `max(negotiated_credit_bytes, MAX_FETCH_DECOMPRESSED_BYTES)`: a consumer that negotiated a bigger
-    /// window is honored, while an un-negotiated (`None`) or hostile fetch stays fail-closed at 256 MiB.
-    fn fetch_decompressed_cap(&self) -> usize {
-        self.negotiated_credit_bytes
-            .and_then(|b| usize::try_from(b).ok())
-            .map_or(MAX_FETCH_DECOMPRESSED_BYTES, |b| {
-                b.max(MAX_FETCH_DECOMPRESSED_BYTES)
-            })
     }
 
     /// Reads and decodes a batch delivery response (the shared tail of [`AsyncClient::fetch`]): a run of
@@ -914,24 +838,16 @@ impl AsyncClient {
     /// `DeadLetter` / `Truncated` / `GapMarker` advisories, terminated by exactly one `FlowEnd` (or an
     /// `Err`). `limit` bounds the TOTAL frames so a buggy or hostile server cannot stream without bound.
     /// A verbatim port of the sync client's `read_fetch_response` with the reads awaited.
-    #[allow(clippy::too_many_lines)] // one cohesive frame-dispatch loop (deliver / batch / advisory / poison-drain)
+    #[allow(clippy::too_many_lines)] // one cohesive frame-dispatch loop (deliver / batch / advisory)
     async fn read_fetch_response(&mut self, limit: usize) -> Result<Fetch, ClientError> {
-        let mut messages = Vec::new();
-        let mut dead_letters = Vec::new();
-        let mut truncations = Vec::new();
-        let mut gaps = Vec::new();
-        // The FIRST in-batch decompression failure, held until the terminating FlowEnd has been read so
-        // the connection stays framed for the next request.
-        let mut poison: Option<ClientError> = None;
+        let mut fetch = Fetch::default();
+        // Each message and each notice takes one of the places that the client has asked for, so a buggy or hostile server cannot
+        // send more of them.
         let mut frames = 0usize;
-        // #879/#938: the running total of materialized payload bytes, capped at the negotiated byte budget
-        // (floored at [`MAX_FETCH_DECOMPRESSED_BYTES`]) so a credit-bounded fetch of a tiny wire response
-        // cannot expand to credit x 8 MiB of resident RAM, while a consumer that negotiated a larger byte
-        // window is not falsely rejected.
-        let max_aggregate = self.fetch_decompressed_cap();
-        let mut decompressed_bytes = 0usize;
-        // Whether the messages of this fetch end at a damaged record. What follows it is left for the next
-        // fetch, which starts with it, so that the broker can report the damage.
+        let mut room = self.room;
+        // Whether the messages of this fetch end before the answer does: at a damaged record, or because there is no room for
+        // more. The rest is left for a later fetch. That of a streaming consumer starts with it, so that the broker can report
+        // the damage.
         let mut cut_short = false;
         loop {
             // Buffer one complete frame, then decode its body by BORROWING it out of `self.buf`
@@ -968,13 +884,10 @@ impl AsyncClient {
                 FrameType::Deliver | FrameType::DeliverBatch if cut_short => {}
                 FrameType::Deliver => {
                     let d = decode_deliver(body).map_err(ClientError::Body)?;
-                    ingest_delivery(
-                        &d,
-                        &mut messages,
-                        &mut poison,
-                        &mut decompressed_bytes,
-                        max_aggregate,
-                    );
+                    if !fetch.add(&d, &mut room) {
+                        cut_short = true;
+                        self.has_room_for = fetch.message_count();
+                    }
                 }
                 // A raw-framed batch: ONE frame carrying a contiguous run of records as their ON-DISK
                 // frame bytes. Decode the header, then each on-disk frame, reconstructing each offset
@@ -1011,19 +924,17 @@ impl AsyncClient {
                             headers: view.headers,
                             payload: view.payload,
                         };
-                        ingest_delivery(
-                            &d,
-                            &mut messages,
-                            &mut poison,
-                            &mut decompressed_bytes,
-                            max_aggregate,
-                        );
+                        if !fetch.add(&d, &mut room) {
+                            cut_short = true;
+                            self.has_room_for = fetch.message_count();
+                            break;
+                        }
                         offset = offset.saturating_add(1);
                         decoded = decoded.saturating_add(1);
                         cursor += consumed;
                     }
                     if cut_short {
-                        if messages.is_empty() {
+                        if fetch.message_count() == 0 {
                             return Err(ClientError::BadResponse(
                                 "DeliverBatch starts with a malformed record",
                             ));
@@ -1036,18 +947,18 @@ impl AsyncClient {
                 }
                 FrameType::DeadLetter => {
                     let dl = decode_dead_letter(body).map_err(ClientError::Body)?;
-                    dead_letters.push(DeadLetter {
+                    fetch.dead_letters.push(DeadLetter {
                         offset: dl.offset,
                         reason: dl.reason,
                     });
                 }
                 FrameType::Truncated => {
                     let t = decode_truncated(body)?;
-                    truncations.push(t);
+                    fetch.truncations.push(t);
                 }
                 FrameType::GapMarker => {
                     let g = decode_gap_marker(body).map_err(ClientError::Body)?;
-                    gaps.push(Gap {
+                    fetch.gaps.push(Gap {
                         from: g.from,
                         to: g.to,
                         bytes_skipped: g.bytes_skipped,
@@ -1060,16 +971,8 @@ impl AsyncClient {
                     // for the next request, exactly as the old `read_frame` (drain-then-return) did.
                     self.buf.drain(..consumed);
                     self.owed = Owed::Nothing;
-                    return match poison {
-                        Some(e) => Err(e),
-                        None => Ok(Fetch {
-                            messages,
-                            dead_letters,
-                            truncations,
-                            gaps,
-                            start_offset: end.start,
-                        }),
-                    };
+                    fetch.start_offset = end.start;
+                    return Ok(fetch);
                 }
                 FrameType::Err => {
                     // Err is a connection-preserving per-Flow terminator (the server keeps the
@@ -1313,10 +1216,7 @@ impl AsyncClient {
         expires: u64,
         no_wait: bool,
     ) -> Result<Fetch, ClientError> {
-        let max_records = match self.negotiated_credit {
-            Some(credit) => max_records.min(credit),
-            None => max_records,
-        };
+        let max_records = self.within_credit(max_records);
         let mut body = Vec::new();
         encode_fetch(
             &FetchBody {
@@ -1654,8 +1554,7 @@ impl AsyncClient {
         &mut self,
         mut fetch: StreamFetchBody,
     ) -> Result<usize, ClientError> {
-        let credit = self.negotiated_credit.unwrap_or(u32::MAX);
-        fetch.max_records = fetch.max_records.min(credit);
+        fetch.max_records = self.within_credit(fetch.max_records);
         let mut body = Vec::new();
         encode_stream_fetch(&fetch, &mut body);
         self.send(FrameType::StreamFetch, &body).await?;
@@ -1677,7 +1576,7 @@ impl AsyncClient {
     async fn read_stream_fetch_response(&mut self, limit: usize) -> Result<Fetch, ClientError> {
         // From here on, a read-ahead's response can be interrupted like any other reply.
         self.owed = Owed::Reply;
-        self.read_fetch_response(limit).await
+        self.read_fetch_response(limit).await?.up_to_unreadable()
     }
 
     /// STREAMING (Tier-S, #544 / #550) consumer-managed-offset fetch: serves a CONTIGUOUS batch of
@@ -2303,6 +2202,9 @@ impl AsyncStreamingConsumer<'_> {
     /// Returns a [`ClientError`] on an IO error, a server error (the group is not streaming, Tier-S was
     /// not negotiated, or a commit was refused), or a malformed/over-cap response. An interrupted or
     /// cancelled call closes the [`AsyncClient`].
+    ///
+    /// [`ClientError::Decompress`] means that this client cannot read the next message. Each further call says so again, until
+    /// [`AsyncStreamingConsumer::seek`] goes on after it.
     pub async fn next_batch(&mut self) -> Result<StreamBatch, ClientError> {
         let commit_due = self.batches_since_commit >= self.commit_cadence();
         let mut window = Fetch::default();
@@ -2411,8 +2313,8 @@ impl AsyncStreamingConsumer<'_> {
         // the records: the next `next_batch` returns the stash. The prefetched window is NOT part of
         // `[committed, next_offset)` (the caller has not been handed it), so committing up to `next_offset`
         // after draining stays correct.
-        if let Some(limit) = self.prefetch.take() {
-            self.stashed = Some(self.client.read_stream_fetch_response(limit).await?);
+        if let Some(read) = self.take_read_ahead().await? {
+            self.stashed = Some(read);
         }
         if self.next_offset <= self.committed {
             return Ok(());
@@ -2425,6 +2327,32 @@ impl AsyncStreamingConsumer<'_> {
         Ok(())
     }
 
+    /// Reads the answer that is on its way, if there is one, because the connection is needed for something else. An error that
+    /// leaves the connection open does not matter now: the next batch asks again, and returns it.
+    async fn take_read_ahead(&mut self) -> Result<Option<Fetch>, ClientError> {
+        let Some(limit) = self.prefetch.take() else {
+            return Ok(None);
+        };
+        match self.client.read_stream_fetch_response(limit).await {
+            Ok(read) => Ok(Some(read)),
+            Err(e) if self.client.is_closed() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Goes on at `offset` with the next batch, for example after a message that this client cannot read
+    /// ([`ClientError::Decompress`]). The next commit covers all messages before the offset at which the consumer is then, also
+    /// those that it has passed over like this. The position of the group never moves back.
+    ///
+    /// # Errors
+    /// Returns a [`ClientError`] if the connection fails.
+    pub async fn seek(&mut self, offset: u64) -> Result<(), ClientError> {
+        self.take_read_ahead().await?;
+        self.stashed = None;
+        self.next_offset = offset;
+        Ok(())
+    }
+
     /// Drains any outstanding read-ahead response and COMMITS the consumer's cursor (every record handed
     /// to the caller, INCLUDING the last batch), returning the final committed offset (exclusive). Call
     /// this instead of dropping the handle once the last batch has been processed, so that a pending
@@ -2432,8 +2360,7 @@ impl AsyncStreamingConsumer<'_> {
     /// The async port of the sync `StreamingConsumer::finish`.
     ///
     /// # Errors
-    /// Returns a [`ClientError`] on an IO error, a server error, or a malformed response while draining
-    /// the prefetch or committing.
+    /// Returns a [`ClientError`] on an IO error, or if the server refuses the commit.
     pub async fn finish(mut self) -> Result<u64, ClientError> {
         // `commit_now` drains any outstanding read-ahead response into the stash (leaving the wire framed)
         // and commits up to the consumer's cursor. The stashed window's records are NOT committed (the
@@ -2461,6 +2388,7 @@ impl AsyncStreamingConsumer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ironbus_core::types::RecordFlags;
 
     #[test]
     fn the_default_streaming_fetch_window_is_pinned_at_2048() {
@@ -2476,47 +2404,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ingest_delivery_caps_the_aggregate_decompressed_bytes() {
-        // #879 (async port): the running aggregate of materialized payload bytes is bounded across a
-        // fetch window, not just per-record. Once the running total would exceed the ceiling the batch
-        // is poisoned (BadResponse) and the over-cap record (and every later one) is NOT materialized,
-        // so a credit-bounded fetch of many tiny high-ratio frames can never OOM the client.
-        let cap = 1000usize;
-        let big = vec![0u8; 400]; // an uncompressed payload; the COMPRESSED path uses the same accounting
-        let rec = |off: u64| DeliverBody {
-            offset: off,
-            generation: 0,
-            flags: 0,
-            timestamp_ms: 0,
-            key: b"",
-            headers: b"",
-            payload: &big,
-        };
-        let mut messages = Vec::new();
-        let mut poison: Option<ClientError> = None;
-        let mut total = 0usize;
-
-        ingest_delivery(&rec(0), &mut messages, &mut poison, &mut total, cap);
-        ingest_delivery(&rec(1), &mut messages, &mut poison, &mut total, cap);
-        assert!(poison.is_none(), "under the cap nothing is poisoned");
-        assert_eq!(messages.len(), 2);
-
-        ingest_delivery(&rec(2), &mut messages, &mut poison, &mut total, cap);
-        assert!(
-            matches!(poison, Some(ClientError::BadResponse(_))),
-            "crossing the cap poisons the batch"
-        );
-        assert_eq!(messages.len(), 2, "the over-cap record is not materialized");
-
-        ingest_delivery(&rec(3), &mut messages, &mut poison, &mut total, cap);
-        assert_eq!(
-            messages.len(),
-            2,
-            "later records are dropped while poisoned"
-        );
-    }
-
     /// Encodes one frame (`[len][tag][body]`) for the scripted server.
     fn frame(ty: FrameType, body: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -2525,21 +2412,18 @@ mod tests {
     }
 
     /// A one-shot blocking listener that writes `script` up front on the single connection it accepts,
-    /// then drains (discarding) until the async client closes. The async client drives request/response
+    /// then reads until the async client closes, and returns what it has read. The async client drives request/response
     /// purely off its own buffer, so emitting every reply frame up front is read back in order.
-    fn raw_server(script: Vec<u8>) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    fn raw_server(script: Vec<u8>) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             sock.write_all(&script).unwrap();
-            let mut sink = [0u8; 1024];
-            while let Ok(n) = sock.read(&mut sink) {
-                if n == 0 {
-                    break;
-                }
-            }
+            let mut requests = Vec::new();
+            let _ = sock.read_to_end(&mut requests);
+            requests
         });
         (addr, handle)
     }
@@ -2580,45 +2464,113 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_fetch_decompressed_cap_is_derived_from_the_negotiated_byte_budget() {
-        // #938 (async port): the AGGREGATE materialized-payload ceiling for a fetch window is the LARGER
-        // of the negotiated per-consumer byte budget and the 256 MiB floor, so a consumer that negotiated
-        // a window bigger than 256 MiB is not falsely tripped with BadResponse, while an un-negotiated or
-        // smaller budget stays fail-closed at the 256 MiB default.
-        let floor = MAX_FETCH_DECOMPRESSED_BYTES;
+    async fn a_fetch_has_as_much_room_as_the_client_has_negotiated() {
+        // But never less than usually (#938).
+        let usually = 256 * 1024 * 1024;
+        for (info, room) in [
+            (frame(FrameType::Info, b""), usually),
+            (info_with_credit_bytes(4096), usually),
+            (info_with_credit_bytes(usually as u64 + 1), usually + 1),
+        ] {
+            let (addr, handle) = raw_server(info);
+            let c = AsyncClient::connect(addr).await.unwrap();
+            assert_eq!(c.room, room);
+            drop(c);
+            handle.join().unwrap();
+        }
+    }
 
-        // A budget ABOVE the floor raises the ceiling to the negotiated value.
-        let big = u64::try_from(floor).unwrap() + 4096;
-        let (addr, handle) = raw_server(info_with_credit_bytes(big));
-        let c = AsyncClient::connect(addr).await.unwrap();
-        assert_eq!(c.negotiated_credit_bytes(), Some(big));
-        assert_eq!(
-            c.fetch_decompressed_cap(),
-            usize::try_from(big).unwrap(),
-            "a negotiated budget above the floor raises the aggregate ceiling"
-        );
-        drop(c);
-        handle.join().unwrap();
-
-        // A budget BELOW the floor keeps the 256 MiB default (fail-closed).
-        let (addr, handle) = raw_server(info_with_credit_bytes(4096));
-        let c = AsyncClient::connect(addr).await.unwrap();
-        assert_eq!(c.negotiated_credit_bytes(), Some(4096));
-        assert_eq!(
-            c.fetch_decompressed_cap(),
-            floor,
-            "a negotiated budget below the floor keeps the 256 MiB default"
-        );
-        drop(c);
-        handle.join().unwrap();
-
-        // No advertisement (an old/empty Info) -> the 256 MiB default.
-        let (addr, handle) = raw_server(frame(FrameType::Info, b""));
-        let c = AsyncClient::connect(addr).await.unwrap();
-        assert_eq!(c.negotiated_credit_bytes(), None);
-        assert_eq!(c.fetch_decompressed_cap(), floor);
-        drop(c);
-        handle.join().unwrap();
+    #[tokio::test]
+    async fn a_fetch_takes_what_there_is_room_for() {
+        // #879: compressed payloads can take far more memory than the answer has bytes.
+        use ironbus_core::compress::{compress_payload, CompressConfig};
+        let compressed = RecordFlags::COMPRESSED;
+        let zeros = compress_payload(&[0; 400], &CompressConfig::default()).unwrap();
+        assert!(zeros.compressed);
+        // The last one would have room again, but cannot overtake the one in front of it.
+        let messages: [(RecordFlags, &[u8]); 5] = [
+            (compressed, &zeros.stored),
+            (compressed, b"garbled"),
+            (compressed, &zeros.stored),
+            (compressed, &zeros.stored),
+            (RecordFlags::EMPTY, b"x"),
+        ];
+        let mut one_by_one = Vec::new();
+        let mut stored = Vec::new();
+        for (offset, (flags, payload)) in (0..).zip(messages) {
+            let message = DeliverBody {
+                offset,
+                generation: 1,
+                flags: flags.bits(),
+                timestamp_ms: 0,
+                key: b"",
+                headers: b"",
+                payload,
+            };
+            let mut body = Vec::new();
+            ironbus_proto::message::encode_deliver(&message, &mut body).unwrap();
+            one_by_one.extend(frame(FrameType::Deliver, &body));
+            let record = ironbus_core::codec::RecordView {
+                seq: ironbus_core::types::Seq::new(offset),
+                timestamp_ms: 0,
+                flags,
+                key: b"",
+                headers: b"",
+                payload,
+            };
+            ironbus_core::codec::encode(&record, &mut stored).unwrap();
+        }
+        let header = ironbus_proto::message::DeliverBatchHeader {
+            first_offset: 0,
+            generation: 1,
+            record_count: 5,
+        };
+        let mut body = Vec::new();
+        ironbus_proto::message::encode_deliver_batch(&header, &stored, &mut body);
+        let batch = frame(FrameType::DeliverBatch, &body);
+        let end = frame(FrameType::FlowEnd, &5u32.to_le_bytes());
+        for messages in [one_by_one, batch] {
+            let script = [frame(FrameType::Info, b""), messages, end.repeat(5)].concat();
+            let (addr, handle) = raw_server(script);
+            let mut c = AsyncClient::connect(addr).await.unwrap();
+            c.room = 1000;
+            let fetched = c.fetch(10).await.unwrap();
+            let offsets: Vec<_> = fetched.messages.iter().map(|m| m.offset).collect();
+            assert_eq!(offsets, [0, 2]);
+            assert_eq!(fetched.unreadable[0].message.offset, 1);
+            // The broker counts an attempt for each message that it sends. So the client asks for no more than that from now on.
+            c.fetch(10).await.unwrap();
+            c.fetch(1).await.unwrap();
+            c.fetch_batch(10, 0, 0, true).await.unwrap();
+            c.stream_fetch(0, 10, 0).await.unwrap();
+            drop(c);
+            let requests = handle.join().unwrap();
+            let mut asked = Vec::new();
+            let mut at = 0;
+            while let Ok(FrameDecode::Frame {
+                type_tag,
+                body,
+                consumed,
+            }) = decode_frame(&requests[at..])
+            {
+                at += consumed;
+                match FrameType::from_u8(type_tag) {
+                    Some(FrameType::Flow) => {
+                        asked.push(u32::from_le_bytes(body.try_into().unwrap()));
+                    }
+                    Some(FrameType::Fetch) => {
+                        let fetch = ironbus_proto::message::decode_fetch(body);
+                        asked.push(fetch.unwrap().max_records);
+                    }
+                    Some(FrameType::StreamFetch) => {
+                        let fetch = ironbus_proto::message::decode_stream_fetch(body);
+                        asked.push(fetch.unwrap().max_records);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(asked, [10, 3, 1, 3, 3]);
+        }
     }
 
     #[tokio::test]
