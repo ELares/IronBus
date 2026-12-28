@@ -886,18 +886,17 @@ impl OwnedRecord {
         }
     }
 
-    /// The same record with buffers of its own. One that comes from a log keeps everything in memory that was read together
-    /// with it. For a short message, that can be 8 KiB more.
-    #[must_use]
-    pub fn detached(self) -> OwnedRecord {
-        let own = |part: &Bytes| Bytes::copy_from_slice(part);
-        OwnedRecord {
-            key: own(&self.key),
-            headers: own(&self.headers),
-            payload: own(&self.payload),
-            name: own(&self.name),
-            producer: own(&self.producer),
-            ..self
+    /// Gives the record buffers of its own. One that comes from a log keeps everything in memory that was read together with
+    /// it. For a short message, that can be 8 KiB more.
+    pub fn detach(&mut self) {
+        for part in [
+            &mut self.key,
+            &mut self.headers,
+            &mut self.payload,
+            &mut self.name,
+            &mut self.producer,
+        ] {
+            *part = Bytes::copy_from_slice(part);
         }
     }
 

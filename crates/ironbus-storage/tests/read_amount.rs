@@ -390,7 +390,8 @@ fn a_detached_message_has_buffers_of_its_own() {
     log.append_with_stream_tag(&message, b"orders").unwrap();
     log.sync().unwrap();
     for read in log.read_range(Offset::ZERO, 10, None).unwrap() {
-        let detached = read.clone().detached();
+        let mut detached = read.clone();
+        detached.detach();
         assert_eq!(detached, read);
         let [parts, own] = [read, detached]
             .map(|message| [message.key, message.headers, message.payload, message.name]);

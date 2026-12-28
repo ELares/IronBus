@@ -2026,6 +2026,8 @@ pub struct DirectEngine<F: Filesystem, C: Clock> {
     /// The optional distributed-tracing span sink (#770), so a test can drive the produce/deliver/ack
     /// emission sites and assert what landed on the queue. `None` (the default) keeps emission a no-op.
     span_sink: Option<crate::obs::SpanSink>,
+    /// How many jobs it has done.
+    trips: std::cell::Cell<usize>,
 }
 
 #[cfg(test)]
@@ -2035,7 +2037,13 @@ impl<F: Filesystem, C: Clock + Clone> DirectEngine<F, C> {
         DirectEngine {
             engine: std::cell::RefCell::new(engine),
             span_sink: None,
+            trips: std::cell::Cell::new(0),
         }
+    }
+
+    /// How often a session has given it a job so far. In a real broker, each of them is a trip to another thread and back.
+    pub(crate) fn trips(&self) -> usize {
+        self.trips.get()
     }
 
     /// Attaches a span-emission sink (#770) so the produce/deliver/ack sites emit into it, for the
@@ -2063,6 +2071,7 @@ impl<F: Filesystem, C: Clock + Clone> EngineAccess<F, C> for DirectEngine<F, C> 
         R: Send + 'static,
         J: FnOnce(&mut Engine<F, C>) -> R + Send + 'static,
     {
+        self.trips.set(self.trips.get() + 1);
         Ok(job(&mut self.engine.borrow_mut()))
     }
 
