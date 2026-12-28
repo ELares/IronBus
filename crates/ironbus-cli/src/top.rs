@@ -456,7 +456,7 @@ fn quarantine_summary(data_dir: &std::path::Path) -> (usize, u64) {
 fn build_offline_snapshot(data_dir: &std::path::Path) -> Result<OfflineSnapshot, CliError> {
     use ironbus_storage::fs::StdFs;
     use ironbus_storage::offline::OfflineReader;
-    let reader = OfflineReader::open(StdFs::new(data_dir.to_path_buf()))
+    let reader = OfflineReader::open(StdFs::read_only(data_dir.to_path_buf()))
         .map_err(|e| crate::map_offline_err(data_dir, &e))?;
     let loss = reader.loss_report();
     let (quarantine_blobs, quarantine_bytes) = quarantine_summary(data_dir);

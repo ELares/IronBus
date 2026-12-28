@@ -228,7 +228,7 @@ impl Selection {
     /// As [`Selection::logs`]. But if all streams share one log, it is no error if there is no directory. A backup leaves
     /// out empty ones, so after a restore, a stream without groups and dead letters has none.
     pub(crate) fn dirs(&self, data_dir: &Path) -> Result<Vec<StreamLog>, CliError> {
-        let data = open_data_dir(data_dir)?;
+        let data = open_to_read(data_dir)?;
         let mut logs = StreamLog::all(&data)?;
         logs.retain(|log| {
             log.stream() == self.stream()
@@ -253,17 +253,29 @@ pub(crate) fn find_logs(
     stream: Option<&str>,
     partition: Option<u32>,
 ) -> Result<Vec<FoundLog>, CliError> {
-    let logs = StreamLog::with_ranges(&open_data_dir(data_dir)?, stream, partition);
+    let logs = StreamLog::with_ranges(&open_to_read(data_dir)?, stream, partition);
     logs.map_err(|error| match data_dir.join(SHARED_WAL_SUBDIR) {
         shared if error.is_damage() && shared.is_dir() => map_offline_err(&shared, &error),
         _ => map_offline_err(data_dir, &error),
     })
 }
 
+/// The data directory, for a command that changes something there.
 #[cfg(unix)]
 pub(crate) fn open_data_dir(data_dir: &Path) -> Result<StdFs, CliError> {
+    check_data_dir(data_dir).map(|()| StdFs::new(data_dir.to_path_buf()))
+}
+
+/// The data directory, for a command that only looks at it ([`StdFs::read_only`]).
+#[cfg(unix)]
+pub(crate) fn open_to_read(data_dir: &Path) -> Result<StdFs, CliError> {
+    check_data_dir(data_dir).map(|()| StdFs::read_only(data_dir.to_path_buf()))
+}
+
+#[cfg(unix)]
+fn check_data_dir(data_dir: &Path) -> Result<(), CliError> {
     if data_dir.is_dir() {
-        return Ok(StdFs::new(data_dir.to_path_buf()));
+        return Ok(());
     }
     Err(CliError::NotFound(format!(
         "no data directory at {}",

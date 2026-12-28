@@ -550,10 +550,10 @@ const PAGES: &[Page] = &[
     ironbus verify --data-dir <dir> [--json]",
             "
     Checks everything that a broker has stored while it is not running: messages, positions of
-    groups, dead letters, and the version of the format. It changes nothing. It says what is
-    damaged, where, and how much is lost. Exit 0 if all is well, 3 if messages are lost, 4 if a log
-    cannot be read or a newer version has written it. The unfinished end that a power failure leaves
-    behind is not a loss.",
+    groups, bindings of subjects, dead letters, and the version of the format. It changes nothing.
+    It says what is damaged, where, and how much is lost. Exit 0 if all is well, 3 if messages,
+    positions or bindings are lost, 4 if a log cannot be read or a newer version has written it. The
+    unfinished end that a power failure leaves behind is not a loss.",
         ],
     },
     Page {
@@ -584,7 +584,9 @@ const PAGES: &[Page] = &[
             "
     ironbus backup --data-dir <dir> --out <backup-dir> [--json]",
             "
-    Copies the whole data directory into a new folder, with a list of all files and their checksums.",
+    Copies the whole data directory into a new folder, with a list of all files and their checksums.
+    It needs no right to write to the data directory, so that can also be in a snapshot of the disk
+    of a running broker.",
             STOPPED,
         ],
     },

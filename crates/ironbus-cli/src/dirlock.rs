@@ -159,7 +159,6 @@ impl DirLock {
     /// [`DirError::AlreadyLocked`] if another process holds the lock (the fail-fast case);
     /// [`DirError::LockIo`] if the lock file cannot be opened or `flock` fails unexpectedly.
     pub fn acquire(data_dir: &Path) -> Result<DirLock, DirError> {
-        use std::os::unix::io::AsRawFd;
         let lock_path = data_dir.join(LOCK_FILE);
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -167,13 +166,40 @@ impl DirLock {
             .truncate(false)
             .open(&lock_path)
             .map_err(|e| DirError::LockIo(data_dir.to_path_buf(), e))?;
-        // SAFETY: `flock_ex_nb` is a thin wrapper over the libc `flock(2)` syscall. The fd is valid
+        DirLock::lock(data_dir, file, libc::LOCK_EX)
+    }
+
+    /// Locks a directory that will only be read, so that no broker changes it in the meantime. If this user cannot write
+    /// there, or if the disk is mounted read-only, it locks the file that is there. If there is none either, no broker has ever
+    /// used the directory, and this returns `None`.
+    ///
+    /// # Errors
+    /// [`DirError::NotADirectory`], and those of [`DirLock::acquire`].
+    pub fn acquire_to_read(data_dir: &Path) -> Result<Option<DirLock>, DirError> {
+        if !data_dir.is_dir() {
+            return Err(DirError::NotADirectory(data_dir.to_path_buf()));
+        }
+        match DirLock::acquire(data_dir) {
+            Err(DirError::LockIo(_, error)) if may_not_write(&error) => {}
+            result => return result.map(Some),
+        }
+        match std::fs::File::open(data_dir.join(LOCK_FILE)) {
+            // On NFS, an exclusive lock needs a file that is open for writing.
+            Ok(file) => DirLock::lock(data_dir, file, libc::LOCK_SH).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(DirError::LockIo(data_dir.to_path_buf(), error)),
+        }
+    }
+
+    fn lock(data_dir: &Path, file: std::fs::File, kind: i32) -> Result<DirLock, DirError> {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `flock_nb` is a thin wrapper over the libc `flock(2)` syscall. The fd is valid
         // and open for the duration of the call (we hold the owning `File` in `file`), and `flock`
         // has no other safety precondition: it is a kernel advisory-lock operation that only reads
-        // the fd and sets the lock, never touching user memory. We pass `LOCK_EX | LOCK_NB`, so it
+        // the fd and sets the lock, never touching user memory. It passes `LOCK_NB`, so it
         // returns immediately with `EWOULDBLOCK` rather than blocking when the lock is held.
         #[allow(unsafe_code)]
-        let rc = unsafe { flock_ex_nb(file.as_raw_fd()) };
+        let rc = unsafe { flock_nb(file.as_raw_fd(), kind) };
         if rc == 0 {
             return Ok(DirLock { _file: file });
         }
@@ -189,19 +215,28 @@ impl DirLock {
     }
 }
 
-/// Applies `flock(fd, LOCK_EX | LOCK_NB)`: a non-blocking request for an exclusive advisory lock on
-/// the open file description behind `fd`. Returns `0` on success or `-1` (with `errno` set, read by
+/// Whether an error says that this user cannot write to a file, or that nobody can write to the disk.
+#[cfg(unix)]
+fn may_not_write(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EROFS | libc::EACCES | libc::EPERM)
+    )
+}
+
+/// Applies `flock(fd, kind | LOCK_NB)`: a non-blocking request for an advisory lock on
+/// the open file description behind `fd`, exclusive (`LOCK_EX`) or shared (`LOCK_SH`). Returns `0` on success or `-1` (with `errno` set, read by
 /// the caller via [`std::io::Error::last_os_error`]) on failure; `EWOULDBLOCK` means the lock is
 /// already held by another open file description.
 ///
 /// # Safety
-/// `fd` must be a valid, open file descriptor for the duration of the call. The caller (`acquire`)
+/// `fd` must be a valid, open file descriptor for the duration of the call. The caller (`lock`)
 /// guarantees this by holding the owning [`std::fs::File`]. `flock` reads only the descriptor and
 /// the kernel's lock table; it touches no user-supplied memory, so there is no further precondition.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-unsafe fn flock_ex_nb(fd: std::os::unix::io::RawFd) -> i32 {
-    libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB)
+unsafe fn flock_nb(fd: std::os::unix::io::RawFd, kind: i32) -> i32 {
+    libc::flock(fd, kind | libc::LOCK_NB)
 }
 
 #[cfg(test)]

@@ -658,6 +658,8 @@ pub struct StdFs {
     /// and inherited by [`StdFs::subdir`] so a DLQ / stream subtree writes the same way). Defaults
     /// to [`ResolvedIoMode::Buffered`] via [`StdFs::new`], so every existing caller is unchanged.
     io_mode: ResolvedIoMode,
+    /// See [`StdFs::read_only`].
+    is_read_only: bool,
 }
 
 #[cfg(unix)]
@@ -667,9 +669,16 @@ impl StdFs {
     /// buffered [`StdFile`].
     #[must_use]
     pub fn new(root: std::path::PathBuf) -> StdFs {
+        StdFs::with_io_mode(root, ResolvedIoMode::Buffered)
+    }
+
+    /// Roots a filesystem at `root` that only reads, and refuses everything that would change something. So it also works on a
+    /// disk that is mounted read-only, such as a snapshot, and for a user who may not write there.
+    #[must_use]
+    pub fn read_only(root: std::path::PathBuf) -> StdFs {
         StdFs {
-            root,
-            io_mode: ResolvedIoMode::Buffered,
+            is_read_only: true,
+            ..StdFs::new(root)
         }
     }
 
@@ -680,7 +689,11 @@ impl StdFs {
     /// only reaches `Direct` where `substrate::resolve_for_dir` confirmed it is supported.
     #[must_use]
     pub fn with_io_mode(root: std::path::PathBuf, io_mode: ResolvedIoMode) -> StdFs {
-        StdFs { root, io_mode }
+        StdFs {
+            root,
+            io_mode,
+            is_read_only: false,
+        }
     }
 
     /// The io-mode this filesystem writes with.
@@ -704,6 +717,17 @@ impl StdFs {
         }
         Ok(self.root.join(name))
     }
+
+    /// The same, for something that is about to change.
+    fn resolve_to_change(&self, name: &str) -> io::Result<std::path::PathBuf> {
+        if self.is_read_only {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the directory is only open for reading",
+            ));
+        }
+        self.resolve(name)
+    }
 }
 
 #[cfg(unix)]
@@ -717,6 +741,9 @@ impl Filesystem for StdFs {
     #[cfg(unix)]
     fn open(&self, name: &str) -> io::Result<MaybeDirectFile> {
         let path = self.resolve(name)?;
+        if self.is_read_only {
+            return Ok(MaybeDirectFile::Buffered(StdFile::open_to_read(&path)?));
+        }
         match self.io_mode {
             ResolvedIoMode::Buffered => Ok(MaybeDirectFile::Buffered(StdFile::open(&path)?)),
             ResolvedIoMode::Direct => Ok(MaybeDirectFile::Direct(DirectFile::open(&path)?)),
@@ -729,7 +756,7 @@ impl Filesystem for StdFs {
 
     #[cfg(unix)]
     fn create_new(&self, name: &str) -> io::Result<MaybeDirectFile> {
-        let path = self.resolve(name)?;
+        let path = self.resolve_to_change(name)?;
         match self.io_mode {
             ResolvedIoMode::Buffered => Ok(MaybeDirectFile::Buffered(StdFile::create_new(&path)?)),
             ResolvedIoMode::Direct => Ok(MaybeDirectFile::Direct(DirectFile::create_new(&path)?)),
@@ -741,7 +768,7 @@ impl Filesystem for StdFs {
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
-        std::fs::remove_file(self.resolve(name)?)
+        std::fs::remove_file(self.resolve_to_change(name)?)
     }
 
     fn list(&self) -> io::Result<Vec<String>> {
@@ -814,6 +841,12 @@ impl Filesystem for StdFs {
 
     fn subdir(&self, name: &str) -> io::Result<StdFs> {
         let path = self.resolve(name)?;
+        if self.is_read_only {
+            if !self.subdir_exists(name)? {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            return Ok(StdFs::read_only(path));
+        }
         // Create the subdirectory if it does not exist; an existing one is fine (the DLQ sink
         // is opened on demand, and a reopen must reuse it). The parent directory entry for the
         // new subdir is made durable so a power loss right after creation does not lose it.
@@ -824,14 +857,11 @@ impl Filesystem for StdFs {
         }
         // The subtree inherits the parent's io-mode, so a DLQ / stream subdir writes durably the
         // same way the root does.
-        Ok(StdFs {
-            root: path,
-            io_mode: self.io_mode,
-        })
+        Ok(StdFs::with_io_mode(path, self.io_mode))
     }
 
     fn remove_subdir(&self, name: &str) -> io::Result<()> {
-        std::fs::remove_dir(self.resolve(name)?)
+        std::fs::remove_dir(self.resolve_to_change(name)?)
     }
 
     fn subdir_exists(&self, name: &str) -> io::Result<bool> {
@@ -1477,6 +1507,43 @@ mod std_tests {
         assert_eq!(&buf, b"hello");
         fs.remove("seg-000001.log").unwrap();
         assert!(fs.list().unwrap().is_empty());
+    }
+
+    /// A command that only looks must not change anything, whatever it calls by mistake.
+    #[test]
+    fn a_read_only_filesystem_refuses_every_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = StdFs::new(dir.path().to_path_buf());
+        fs.subdir("empty").unwrap();
+        fs.subdir("sub").unwrap().subdir("empty").unwrap();
+        for fs in [&fs, &fs.subdir("sub").unwrap()] {
+            let file = fs.create_new("file").unwrap();
+            file.write_all_at(b"hello", 0).unwrap();
+        }
+        let fs = StdFs::read_only(dir.path().to_path_buf());
+        for fs in [&fs, &fs.subdir("sub").unwrap()] {
+            let file = fs.open("file").unwrap();
+            file.write_all_at(b"x", 0).unwrap_err();
+            file.set_len(0).unwrap_err();
+            file.preallocate(1_000_000).unwrap_err();
+            for refused in [
+                fs.create_new("new").map(|_| ()),
+                fs.remove("file"),
+                fs.remove_subdir("empty"),
+            ] {
+                let kind = refused.unwrap_err().kind();
+                assert_eq!(kind, io::ErrorKind::PermissionDenied);
+            }
+            let missing = fs.subdir("new").unwrap_err();
+            assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+            let mut bytes = [0; 5];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            assert_eq!((&bytes, file.len().unwrap()), (b"hello", 5));
+            assert_eq!(fs.list().unwrap(), ["file"]);
+            assert!(fs.subdir_exists("empty").unwrap());
+            assert!(!fs.subdir_exists("new").unwrap());
+        }
     }
 
     /// Another program can take the space at the same time, or a snapshot keep it.
