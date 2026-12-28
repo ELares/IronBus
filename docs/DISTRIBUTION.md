@@ -183,7 +183,7 @@ never stops the broker, so the `Restart=on-failure` interaction no longer applie
 
 A unit configured for the ephemeral backend (`IRONBUS_STORAGE=memory` plus
 `IRONBUS_EPHEMERAL_LOSS_ACK=true` and a non-zero `IRONBUS_MAX_TOTAL_BYTES` in
-`/etc/ironbus/ironbus.env`, PLUS the `UnsetEnvironment=` drop-in below, or the equivalent
+`/etc/ironbus/ironbus.env`, and an empty `IRONBUS_DATA_DIR=` there, or the equivalent
 flags) keeps NO state across process exits, by
 contract. Under `Restart=on-failure`, a crashed memory broker is revived EMPTY: offset 0, no
 records, no group cursors, every acknowledged message of the previous incarnation gone. The
@@ -197,31 +197,16 @@ needs no `StateDirectory=`, no writable data-dir mount, and leaves nothing for t
 verbs to inspect after it stops (live `/healthz`, `/readyz`, `/metrics`, `/admin`, and
 `ironbus top --addr` are the introspection surface; see `docs/CLI.md`).
 
-The env file alone is NOT a complete memory-mode recipe. The shipped unit hard-codes
-`Environment=IRONBUS_DATA_DIR=/var/lib/ironbus`, and an `EnvironmentFile=` can only override a
-variable, never UNSET it: an empty `IRONBUS_DATA_DIR=` line still reaches the broker as a SET
-(empty) value, which the memory-mode boot refuses exactly like a real path (memory mode requires
-`--data-dir`, and therefore `IRONBUS_DATA_DIR`, to be ABSENT; the usage error echoes the empty
-value). So a memory-mode unit also needs a drop-in that unsets the variable:
-
-```ini
-# /etc/systemd/system/ironbus.service.d/memory.conf
-[Service]
-UnsetEnvironment=IRONBUS_DATA_DIR
-```
-
-`UnsetEnvironment=` exists since systemd 235, the floor this unit already requires for
-`StateDirectory=`. Per `systemd.exec(5)`, its effect "is applied as final step when the
-environment list passed to executed processes is compiled", so "it may undo assignments from any
-configuration source, including assignments made through `Environment=` or `EnvironmentFile=`",
-which is exactly the capability the env file lacks. Omit the drop-in and every start exits 1 on
-the data-dir refusal, which under `Restart=on-failure` with the rate limiter disabled is a
-crashloop where `ExecStopPost` counts each exit as a failed start, so after N=3 the
+The empty `IRONBUS_DATA_DIR=` line is needed because the shipped unit sets
+`Environment=IRONBUS_DATA_DIR=/var/lib/ironbus`, and a broker in memory mode refuses to start with a
+data directory. An `EnvironmentFile=` cannot unset a variable, but the broker takes an empty one for
+none. Without that line every start exits 1, which under `Restart=on-failure` with the rate limiter
+disabled is a crashloop where `ExecStopPost` counts each exit as a failed start, so after N=3 the
 fall-back-after-N machinery performs a SPURIOUS binary rollback for what is only a configuration
 mistake.
 
-The same applies to the container image: a `--storage memory` container needs NO writable
-volume mount (the "Required writable volume" rule below is a disk-backend rule), and an
+The same applies to the container image, which sets the variable as well: a container with
+`--storage memory` needs `-e IRONBUS_DATA_DIR=`, but no volume for messages, and an
 orchestrator restart revives it empty.
 
 ## 3. The distroless container image
@@ -236,19 +221,38 @@ entry, so a binary that does TLS or non-root execution would silently break on i
 distroless to avoid that footgun; scratch is only viable once there is provably no TLS or tz
 dependency.
 
-### Required writable volume
+### Starting it
 
-The broker's WAL/segment directory (`IRONBUS_DATA_DIR`, default `/var/lib/ironbus`) MUST be a
-writable volume mount owned by the nonroot uid (65532). The image itself is read-only; without the
-mount the broker cannot open its data dir.
+In a container, the broker listens on all addresses, because its loopback address cannot be reached from
+outside. So it [wants a login](TRANSPORT.md#22-the-precondition-encryption-and-a-login), also if the port is
+only published on this computer: other containers can reach it, too. These commands create a user, start a
+broker, and publish a message:
 
 ```sh
-docker build -t ironbus:dev .
-docker run --rm \
-  -v ironbus-data:/var/lib/ironbus \
-  -e IRONBUS_ADDR=0.0.0.0:7777 -p 7777:7777 \
-  ironbus:dev
+printf %s 'choose a password' | docker run --rm -i -v ironbus-config:/etc/ironbus \
+  ghcr.io/elares/ironbus passwd --auth-config /etc/ironbus/users.toml --user app --scopes publish,subscribe
+
+docker run -d --name ironbus -p 127.0.0.1:7777:7777 \
+  -v ironbus-data:/var/lib/ironbus -v ironbus-config:/etc/ironbus \
+  ghcr.io/elares/ironbus serve --auth-config /etc/ironbus/users.toml --insecure-plaintext-wire
+
+printf %s 'choose a password' | docker run --rm -i --network container:ironbus \
+  ghcr.io/elares/ironbus pub --user app --password-file - 'hello'
 ```
+
+- `--insecure-plaintext-wire` says that you know that nothing encrypts the connections, neither the messages
+  nor the password. The published binaries have no TLS. So publish the port on the loopback address only, as
+  above, or let a VPN, a mesh or a proxy encrypt what leaves the computer. With a binary that has the `tls`
+  feature, use `--tls-cert` and `--tls-key` instead.
+- On Linux, a broker that only programs on the same computer use needs no login if it shares the network of
+  the computer: `--network host -e IRONBUS_ADDR=127.0.0.1:7777` in place of `-p`.
+- `docker stop` ends it cleanly, and `docker start` goes on with the messages in the volume.
+
+**Volumes.** The messages are in `/var/lib/ironbus` (`IRONBUS_DATA_DIR`), and `/etc/ironbus` is for the file
+with the users. A new Docker volume that is mounted there belongs to the user of the image (uid 65532). A
+directory of the host does not, so give it to that user first (`chown 65532:65532 <dir>`). The broker writes
+nowhere else, so the container can be `--read-only`. Without `-v`, the messages are in a volume without a
+name, which `docker run --rm` deletes with the container.
 
 ### Published image: `ghcr.io/elares/ironbus` (#334)
 
@@ -268,21 +272,9 @@ QEMU is needed (no foreign code runs during the build). The push uses the workfl
 `GITHUB_TOKEN` with `packages: write` (ghcr.io is the repo's own registry), so no external or
 org-level secret is required.
 
-Pull and run (the image is multi-arch, so `docker` selects the layer for your CPU automatically):
-
-```sh
-docker pull ghcr.io/elares/ironbus:latest
-docker run --rm \
-  -v ironbus-data:/var/lib/ironbus \
-  -p 127.0.0.1:7777:7777 \
-  ghcr.io/elares/ironbus:latest serve --data-dir /var/lib/ironbus
-```
-
-The data dir MUST be a writable volume owned by the nonroot uid (65532); the image itself is
-read-only (see [Required writable volume](#required-writable-volume)). The wire protocol is not yet
-encrypted or authenticated, so the example binds the host port to loopback (`127.0.0.1:7777:7777`);
-expose it to other machines only behind a firewall or an SSH / WireGuard tunnel, never to the open
-internet.
+The image is multi-arch, so `docker` selects the layer for your CPU automatically.
+[Starting it](#starting-it) says how to run it. `scripts/ci/image-smoke.sh` runs these commands with a new
+image before it is pushed, and in CI.
 
 **Package visibility (a one-time maintainer action).** The FIRST push CREATES the
 `ghcr.io/elares/ironbus` package, which GitHub defaults to **private** (visible only to the repo).
@@ -291,12 +283,14 @@ toggle the maintainer makes in the GitHub UI (the package's *Package settings ->
 Change visibility*) or via the API. The workflow push itself works with `GITHUB_TOKEN` regardless of
 visibility; only the public anonymous pull depends on this toggle.
 
-To build the image by hand from a verified binary (the single-arch path, e.g. for a local smoke):
+To build the image by hand from a verified binary (the single-arch path, e.g. for a local smoke), or from the
+source:
 
 ```sh
 docker build -f Dockerfile.release \
   --build-arg IRONBUS_BIN=dist/ironbus-linux-amd64 \
   -t ghcr.io/elares/ironbus:local .
+docker build -t ironbus:dev .
 ```
 
 ## 4. Checksummed GitHub Releases

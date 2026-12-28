@@ -3743,7 +3743,9 @@ fn parse_serve_flags_with_env_and_reader(
     )?;
     let mut parsed = ParsedServe {
         addr: resolve_string("--addr", f.addr, env, DEFAULT_ADDR),
-        data_dir: resolve_opt_string("--data-dir", f.data_dir, env),
+        // An empty value means none. A container image or a systemd unit sets the variable, and whoever uses it
+        // cannot unset it there, only set it to something else.
+        data_dir: resolve_opt_string("--data-dir", f.data_dir, env).filter(|dir| !dir.is_empty()),
         config: ServeConfig {
             // The active profile and its schema version are carried into the materialized config so
             // `cmd_serve` can log them; the per-knob values below take the PRESET as their default,
@@ -7141,8 +7143,8 @@ fn wire_without_login_refusal(addr: &str) -> CliError {
     };
     CliError::Usage(format!(
         "refusing to listen on `{addr}` without a login: other hosts can reach this address, and \
-         encryption does not say who may connect. Set --auth-config <file>{certificates} or listen on a \
-         loopback address (the default is 127.0.0.1:7777)."
+         encryption does not say who may connect. Set --auth-config <file> (`ironbus passwd` creates \
+         it){certificates} or listen on a loopback address (the default is 127.0.0.1:7777)."
     ))
 }
 
@@ -19503,6 +19505,29 @@ mod tests {
                 other => panic!("{argv:?} must be a usage error, got {other:?}"),
             }
         }
+    }
+
+    /// A container image and a systemd unit set the variable, so that is the only way to have none.
+    #[test]
+    fn an_empty_data_dir_variable_counts_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[storage]\ndata_dir = \"/from/the/file\"\n").unwrap();
+        let config = config.to_str().unwrap();
+        let data_dir = |variable: &'static str, args: &[&str]| {
+            let args = serve_args(&[&["--config", config], args].concat());
+            let env = fixed_env(&[("IRONBUS_DATA_DIR", variable)]);
+            parse_serve_flags_with_env(&args, &env).unwrap().data_dir
+        };
+        assert_eq!(data_dir("/a", &[]).as_deref(), Some("/a"));
+        assert_eq!(data_dir("", &[]), None);
+        assert_eq!(data_dir("", &["--data-dir", "/b"]).as_deref(), Some("/b"));
+        assert_eq!(data_dir("/a", &["--data-dir", ""]), None);
+        // A broker that keeps its messages on the disk does not start without one.
+        let mut out = Vec::new();
+        let serve = ["serve", "--check-only", "--data-dir", ""];
+        let error = run(&argv(&serve), &mut out).unwrap_err().to_string();
+        assert!(error.contains("requires `--data-dir <dir>`"), "{error}");
     }
 
     #[test]

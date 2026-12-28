@@ -257,7 +257,8 @@ here. Each row below is a pinned decision, not an accident:
 - `--data-dir` / `IRONBUS_DATA_DIR` / `storage.data_dir` (config file): REFUSED (usage error,
   exit 1). The broker keeps no on-disk state, so a given path would only LOOK durable. The
   config-file key flows through the same env mapping and is refused identically (pinned by a
-  test).
+  test). An empty `IRONBUS_DATA_DIR` counts as none, also if the config file names a directory:
+  that is how to take back the one that the container image and the systemd unit set.
 - `--max-total-bytes`: REQUIRED above `0`. On disk an unbounded log fills the SD card; in RAM it
   OOMs the device, so the cap (which meters STORED, post-compression bytes) is the RAM bound and
   `0` = unlimited is refused. On disk it is a limit for each stream. In memory it is one for all

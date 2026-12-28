@@ -11,16 +11,17 @@
 # default to distroless to avoid that footgun (see docs/DISTRIBUTION.md); scratch is only viable once
 # there is provably no TLS or tz dependency.
 #
-# REQUIRED WRITABLE VOLUME: the broker's WAL/segment directory (IRONBUS_DATA_DIR, default
-# /var/lib/ironbus) MUST be a writable volume mount owned by the nonroot uid (65532). The image
-# itself is read-only; without the mount the broker cannot open its data dir. Example:
+# TWO DIRECTORIES FOR VOLUMES: /var/lib/ironbus has the messages, and /etc/ironbus the file with the
+# users. Both belong to the user that the broker runs as (uid 65532), and so does a new volume that is
+# mounted there. How to start it (docs/DISTRIBUTION.md says more):
 #
-#   docker run --rm \
-#     -v ironbus-data:/var/lib/ironbus \
-#     -e IRONBUS_ADDR=0.0.0.0:7777 -p 7777:7777 \
-#     ghcr.io/elares/ironbus:latest
+#   printf %s '<password>' | docker run --rm -i -v ironbus-config:/etc/ironbus ghcr.io/elares/ironbus \
+#     passwd --auth-config /etc/ironbus/users.toml --user app --scopes publish,subscribe
+#   docker run -d --name ironbus -p 127.0.0.1:7777:7777 \
+#     -v ironbus-data:/var/lib/ironbus -v ironbus-config:/etc/ironbus ghcr.io/elares/ironbus \
+#     serve --auth-config /etc/ironbus/users.toml --insecure-plaintext-wire
 #
-# Build (multi-stage, produces the SAME static musl binary the release ships):
+# Build (multi-stage, a static musl binary like the one that the release ships):
 #   docker build -t ironbus:dev .
 #
 # Or build from a release artifact without recompiling (CI path; see .github/workflows/release.yml):
@@ -28,18 +29,20 @@
 #     -f Dockerfile.release .
 
 ARG RUST_VERSION=1.78
-ARG TARGET=x86_64-unknown-linux-musl
 
 # ---- build stage: the static musl binary -------------------------------------------------------
 FROM rust:${RUST_VERSION}-slim AS build
-ARG TARGET
 WORKDIR /src
-RUN rustup target add "${TARGET}"
 COPY . .
 # --locked uses the committed Cargo.lock; the release profile (size-optimized, panic=abort, stripped)
 # comes from the workspace Cargo.toml. The musl target is fully static (no PT_INTERP, no NEEDED libs).
-RUN cargo build --release --locked -p ironbus-cli --target "${TARGET}" \
-    && cp "target/${TARGET}/release/ironbus" /ironbus
+# It is the one for the processor that this stage runs on, which is also the one of the image.
+RUN set -eu; \
+    target="$(rustc -vV | sed -n 's/^host: //p' | sed 's/-gnu/-musl/')"; \
+    rustup target add "${target}"; \
+    cargo build --release --locked -p ironbus-cli --target "${target}"; \
+    cp "target/${target}/release/ironbus" /ironbus; \
+    mkdir /empty
 
 # ---- runtime stage: distroless static, non-root ------------------------------------------------
 FROM gcr.io/distroless/static:nonroot AS runtime
@@ -49,7 +52,12 @@ LABEL org.opencontainers.image.source="https://github.com/ELares/IronBus" \
 
 COPY --from=build /ironbus /usr/local/bin/ironbus
 
-# The WAL/segment dir: a required writable VOLUME, owned by the nonroot uid 65532 at mount time.
+# A new volume takes over the owner of the directory that it is mounted on.
+COPY --chown=65532:65532 --from=build /empty /var/lib/ironbus
+COPY --chown=65532:65532 --from=build /empty /etc/ironbus
+
+# Only the published port of a container can be reached from outside, so the broker listens on all addresses
+# in there. It wants a login then, and consent if nothing encrypts the connections.
 ENV IRONBUS_DATA_DIR=/var/lib/ironbus \
     IRONBUS_ADDR=0.0.0.0:7777
 VOLUME ["/var/lib/ironbus"]

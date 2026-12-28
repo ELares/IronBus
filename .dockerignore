@@ -1,0 +1,3 @@
+# What `docker build` does not need. Without this, it copies the build folder, which can have many gigabytes.
+.git
+**/target
