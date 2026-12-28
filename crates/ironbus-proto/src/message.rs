@@ -353,7 +353,8 @@ pub struct PubBody<'a> {
     /// [`pub_ack_level`]); ALL are masked off ([`PUB_WIRE_ONLY_FLAGS`]) by the server before this
     /// becomes a stored record flag.
     pub flags: u8,
-    /// Producer timestamp, milliseconds since the Unix epoch.
+    /// Producer timestamp, milliseconds since the Unix epoch, or 0 for the time at which the broker gets the message. Its
+    /// TTL counts from it, and so does retention by age.
     pub timestamp_ms: u64,
     /// The routing or ordering key (empty if none).
     pub key: &'a [u8],

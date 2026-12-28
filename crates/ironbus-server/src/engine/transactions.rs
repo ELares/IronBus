@@ -111,6 +111,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.check_stream_cap(&id)?;
         }
         self.reserve_tenant_bytes(&id, self.committed_len(txn_id, stream, message))?;
+        let message = &self.with_a_time(message);
         self.txn_store()?.prepare(txn_id, group, stream, message)?;
         Ok(())
     }
