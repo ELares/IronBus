@@ -438,6 +438,48 @@ mod tests {
         move |_path: &str| Ok(doc.to_string())
     }
 
+    /// The rows of the tables in the document about the configuration.
+    fn rows() -> impl Iterator<Item = &'static str> {
+        let document = include_str!("../../../docs/CONFIG.md");
+        document.lines().filter(|line| line.starts_with("| `"))
+    }
+
+    #[test]
+    fn the_document_has_every_key() {
+        let has_row = |key: &str| {
+            let (_, name) = key.rsplit_once('.').unwrap_or(("", key));
+            let variable = key_to_env_name(key).unwrap();
+            let beginning = format!("| `{name}` | `--");
+            rows().any(|row| {
+                row.starts_with(&beginning) && row.contains(&format!("` / `{variable}` |"))
+            })
+        };
+        let keys = ironbus_core::config::KEY_TABLE.iter().map(|spec| spec.key);
+        let missing: Vec<_> = keys
+            .filter(|key| *key != "profile" && !has_row(key))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "docs/CONFIG.md has no row for {missing:?}"
+        );
+    }
+
+    /// `reload_running_config` changes only these in a running broker.
+    #[test]
+    fn the_document_promises_no_reload_that_does_not_happen() {
+        let hot = rows().filter(|row| row.contains("| HOT"));
+        let mut hot: Vec<_> = hot.filter_map(|row| row.split('`').nth(1)).collect();
+        hot.sort_unstable();
+        let live = [
+            "disk_full_policy",
+            "log_level",
+            "max_age_ms",
+            "max_messages",
+            "max_retained_bytes",
+        ];
+        assert_eq!(hot, live);
+    }
+
     #[test]
     fn a_file_value_is_exposed_under_its_env_name() {
         let doc = "[storage]\nsegment_size = \"32MiB\"\n";

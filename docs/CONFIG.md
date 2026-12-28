@@ -189,8 +189,8 @@ Reload-class legend (the live-reload semantics owned by
   open-time-immutable keys (segment size, data dir) are COLD because changing
   them live could strand segments; this is a Resilient-first choice, stated in
   the #14 second-pass resolution.
-- **HOT**: safe to change at runtime; a reload applies it to the running broker
-  without a restart.
+- **HOT**: a reload applies it to the running broker without a restart. These are the
+  limits for retention, `disk_full_policy` and `log_level`.
 - **COUPLED**: must be validated (and changed) as a SET with its partners; a
   reload that touches one member re-validates the whole set before any member is
   applied (see [section 4](#4-coupled-set-validation-rules)).
@@ -204,15 +204,19 @@ retention bounds, the disk-full policy and the log level) to the running broker,
 keys reported but not applied live ([#380](https://github.com/ELares/IronBus/issues/380)).
 Also still deferred are the MUTATING wire `CONFIG SET`/`SAVE` admin verbs, which need the #106 auth.
 
+A setting of `serve` that has no name in these tables has no key in the file. It can only be a flag or an
+environment variable ([CLI.md](CLI.md#serve-online-unix-only-in-v1)).
+
 ### Storage (`[storage]`)
 
 | Knob (file key) | Flag / env | Type | Default | Units | Valid range | Reload |
 | --- | --- | --- | --- | --- | --- | --- |
 | `segment_size` | `--max-segment-bytes` / `IRONBUS_MAX_SEGMENT_BYTES` | u64 | `67108864` (64 MiB, `DEFAULT_MAX_SEGMENT_BYTES`) | bytes | `>= 4096` (`MIN_MAX_SEGMENT_BYTES`) | COLD (coupled with `segment_roll`) |
 | `data_dir` | `--data-dir` / `IRONBUS_DATA_DIR` | path | required (no default) | path | a writable directory; created 0700 if absent, probe-write verified (#89) | COLD |
-| `max_total_bytes` | `--max-total-bytes` / `IRONBUS_MAX_TOTAL_BYTES` | u64 | `0` = unlimited (`DEFAULT_MAX_TOTAL_BYTES`) | bytes | `0` (off) or any u64 | HOT |
+| `max_total_bytes` | `--max-total-bytes` / `IRONBUS_MAX_TOTAL_BYTES` | u64 | `0` = unlimited (`DEFAULT_MAX_TOTAL_BYTES`) | bytes | `0` (off) or any u64 | COLD |
 | `min_free_bytes` | `--min-free-bytes` / `IRONBUS_MIN_FREE_BYTES` | u64 | a twentieth of the disk, at most 64 MiB ([below](#min_free_bytes-leaves-some-of-the-disk-free)) | bytes | `0` (off) or any u64 | COLD |
-| `tindex_stride_records` | `--tindex-stride-records` / `IRONBUS_TINDEX_STRIDE_RECORDS` | u32 | `1024` (`DEFAULT_TINDEX_STRIDE_RECORDS`) | records | any u32; clamped up to `1` | HOT (applies to segments sealed after the change; a derived, rebuildable accelerator) |
+| `tindex_stride_records` | `--tindex-stride-records` / `IRONBUS_TINDEX_STRIDE_RECORDS` | u32 | `1024` (`DEFAULT_TINDEX_STRIDE_RECORDS`) | records | any u32; clamped up to `1` | COLD |
+| `io_mode` | `--io-mode` / `IRONBUS_IO_MODE` | enum | `buffered` | -- | `buffered \| direct \| auto` | COLD |
 | `damaged_segments` | `--damaged-segments` / `IRONBUS_DAMAGED_SEGMENTS` | enum | `refuse` (`DamagedSegments::default`) | -- | `refuse \| accept` ([RECOVERY.md](RECOVERY.md#36-damage-in-a-finished-segment-when-the-broker-starts-1133)) | COLD |
 | `segment_roll` | SPECIFIED-NOT-YET-A-FIELD | duration | `0` = size-only (specified) | duration (`{ms,s,m,h,d}`) | `0` (off) or a positive duration | COLD (coupled with `segment_size`) |
 | (no file key: flag/env ONLY) | `--storage` / `IRONBUS_STORAGE` | enum | `disk` (`DEFAULT_STORAGE`) | -- | `disk \| memory` (#443) | COLD (the backend is an open-time decision) |
@@ -317,7 +321,7 @@ specific — add them from the table above). Practical sizing:
 
 | Knob (file key) | Flag / env | Type | Default | Units | Valid range | Reload |
 | --- | --- | --- | --- | --- | --- | --- |
-| `durability_level` | `--durability-level` / `IRONBUS_DURABILITY_LEVEL` | enum | `sync` (`DEFAULT_DURABILITY_LEVEL`) | -- | `sync \| interval \| async \| none` | COLD (coupled with the flush knobs and `async_loss_ack`) |
+| `level` | `--durability-level` / `IRONBUS_DURABILITY_LEVEL` | enum | `sync` (`DEFAULT_DURABILITY_LEVEL`) | -- | `sync \| interval \| async \| none` | COLD (coupled with the flush knobs and `async_loss_ack`) |
 | `flush_interval_ms` | `--flush-interval-ms` / `IRONBUS_FLUSH_INTERVAL_MS` | u64 | `1000` (`DEFAULT_FLUSH_INTERVAL_MS`) | ms | `>= 0` (`0` disables the time trigger) | COLD (coupled with `durability_level`) |
 | `flush_max_bytes` | `--flush-max-bytes` / `IRONBUS_FLUSH_MAX_BYTES` | size | `1048576` (1 MiB, `DEFAULT_FLUSH_MAX_BYTES`) | bytes | `>= 0` (`0` disables the byte trigger) | COLD (coupled with `durability_level`) |
 | (no file key: flag/env ONLY) | `--commit-gather-us` / `IRONBUS_COMMIT_GATHER_US` | u64 | `200` (`DEFAULT_COMMIT_GATHER_US`) | us | `0..=1000000` | **DEPRECATED AND IGNORED** (#1040; was #454, #472). The durable sync tier now pipelines its fdatasync with a SELF-CLOCKING group commit (the in-flight barrier is the batching window), which strictly dominates the retired wall-clock gather. Still parsed and validated so existing configs keep booting; a non-default value logs a one-line startup deprecation. Config compatibility only — wire/format untouched. |
@@ -375,7 +379,7 @@ backpressure). They are the load-based complement to the byte cap; see
 | `fire_and_forget_msg_rate` | `--fire-and-forget-msg-rate` / `IRONBUS_FIRE_AND_FORGET_MSG_RATE` | u64 | `0` = off | msg/s | `0` (off) or any u64 | COLD |
 | `fire_and_forget_byte_rate` | `--fire-and-forget-byte-rate` / `IRONBUS_FIRE_AND_FORGET_BYTE_RATE` | u64 | `0` = off | bytes/s | `0` (off) or any u64 | COLD |
 | `fire_and_forget_refill_ms` | `--fire-and-forget-refill-ms` / `IRONBUS_FIRE_AND_FORGET_REFILL_MS` | u64 | `100` | ms | `> 0` | COLD |
-| `egress_limit` | `--egress-limit` / `IRONBUS_EGRESS_LIMIT` | u32 | `16` (`DEFAULT_EGRESS_LIMIT`) | count | AIMD-bounded to `[4, 128]` | COLD |
+| `egress_limit` | `--egress-limit` / `IRONBUS_EGRESS_LIMIT` | u32 | `0` = off (`DEFAULT_EGRESS_LIMIT`) | messages | between 4 and 128 if it is on | COLD |
 | `wal_fsync_headroom_bytes` | `--wal-fsync-headroom-bytes` / `IRONBUS_WAL_FSYNC_HEADROOM_BYTES` | u64 | `0` = OFF (`DEFAULT_WAL_FSYNC_HEADROOM_BYTES`) | bytes | `0` (unbounded) or any byte count | COLD |
 
 A CoDel value outside its clamp is SILENTLY CLAMPED to the nearest bound (never a
@@ -385,8 +389,7 @@ recommended 5 ms / 100 ms when enabled, but CoDel is OFF by default (`target = 0
 so an operator opts in. A CoDel shed rejects a NEW produce with a typed "shed under
 load" signal and NEVER drops an already-accepted record (I2 holds). The retry
 budget and the fire-and-forget bucket are accounting / admission controls that are
-off by default; the egress AIMD limiter is always bounded to `[4, 128]` and starts
-at its floor (16). Each control is observable on `/metrics`
+off by default, and so is the egress limit. Each control is observable on `/metrics`
 (`ironbus_codel_shed_total`, `ironbus_codel_backstop_shed_total`,
 `ironbus_codel_interval_resets_total`, `ironbus_retry_shed_total`,
 `ironbus_fire_and_forget_shed_total`, `ironbus_egress_shed_total`, and the gauges
@@ -423,19 +426,17 @@ bounded only by the free space of the disk. What happens at that limit, or at
 | Knob (file key) | Flag / env | Type | Default | Units | Valid range | Reload |
 | --- | --- | --- | --- | --- | --- | --- |
 | `disk_full_policy` | `--disk-full-policy` / `IRONBUS_DISK_FULL_POLICY` | enum | `drop-new` (`DEFAULT_DISK_FULL_POLICY`) | -- | `drop-new \| drop-oldest` | HOT |
-| `consumer_credit` | `--consumer-credit` / `IRONBUS_CONSUMER_CREDIT` | u32 | `2048` (`DEFAULT_CONSUMER_CREDIT`, the auto-tune CEILING) | messages | `>= 1` (`0` floored to 1 at open; the count window auto-tunes from a 64 floor toward this ceiling, RAM-bounded by `consumer_credit_bytes`; `<= 64` pins the historical fixed window) | HOT |
-| `consumer_credit_bytes` | `--consumer-credit-bytes` / `IRONBUS_CONSUMER_CREDIT_BYTES` | u64 | `8388608` (8 MiB, `DEFAULT_CONSUMER_CREDIT_BYTES`) | bytes | `0` = unlimited or any u64 | HOT |
+| `consumer_credit` | `--consumer-credit` / `IRONBUS_CONSUMER_CREDIT` | u32 | `2048` (`DEFAULT_CONSUMER_CREDIT`, the auto-tune CEILING) | messages | `>= 1` (`0` floored to 1 at open; the count window auto-tunes from a 64 floor toward this ceiling, RAM-bounded by `consumer_credit_bytes`; `<= 64` pins the historical fixed window) | COLD |
+| `consumer_credit_bytes` | `--consumer-credit-bytes` / `IRONBUS_CONSUMER_CREDIT_BYTES` | u64 | `8388608` (8 MiB, `DEFAULT_CONSUMER_CREDIT_BYTES`) | bytes | `0` = unlimited or any u64 | COLD |
 | (no file key: flag/env ONLY) | `--consume-longpoll-ms` / `IRONBUS_CONSUME_LONGPOLL_MS` | u64 | `0` = off (`DEFAULT_CONSUME_LONGPOLL_MS`) | ms | `0` (off) or any u64 | COLD |
 | `max_in_flight` | `--max-in-flight` / `IRONBUS_MAX_IN_FLIGHT` | u32 | `1024` (`DEFAULT_MAX_IN_FLIGHT`) | messages | `>= 1` (`0` rejected: `ZeroMaxInFlight`) | COLD |
 | `max_connections` | `--max-connections` / `IRONBUS_MAX_CONNECTIONS` | usize | `256` (`DEFAULT_MAX_CONNECTIONS`) | count | `>= 1` | COLD |
 | `max_groups` | `--max-groups` / `IRONBUS_MAX_GROUPS` | usize | `1024` (`DEFAULT_MAX_GROUPS`) | count | `0` = unlimited or any usize | COLD |
 | (no file key: flag/env ONLY) | `--max-streams` / `IRONBUS_MAX_STREAMS` | usize | `1024` (`DEFAULT_MAX_STREAMS`) | count | `0` = unlimited or any usize | COLD |
 | (no file key: flag/env ONLY) | `--max-open-streams` / `IRONBUS_MAX_OPEN_STREAMS` | usize | `1024` (`DEFAULT_MAX_OPEN_STREAMS`) | count | `0` = as many as there are files for, or any usize ([Open files](#open-files)) | COLD |
-| `group_idle_evict_ms` | `--group-idle-evict-ms` / `IRONBUS_GROUP_IDLE_EVICT_MS` | u64 | `0` = disabled (`DEFAULT_GROUP_IDLE_EVICT_MS`) | ms | `0` (off) or any u64 | HOT |
+| `group_idle_evict_ms` | `--group-idle-evict-ms` / `IRONBUS_GROUP_IDLE_EVICT_MS` | u64 | `0` = disabled (`DEFAULT_GROUP_IDLE_EVICT_MS`) | ms | `0` (off) or any u64 | COLD |
 | `group_expiry_ms` | `--group-expiry-ms` / `IRONBUS_GROUP_EXPIRY_MS` | u64 | `0` = never | ms | `0` (never), or at least `300000` (5 min), `visibility_timeout_ms` and `--consume-longpoll-ms` | COLD. A group that nobody has used for so long is removed, also from the disk ([USAGE.md](USAGE.md#groups-that-nobody-uses-any-more)) |
 | `ram_ceiling_bytes` | `--ram-ceiling-bytes` / `IRONBUS_RAM_CEILING_BYTES` | u64 | `0` = unset (`DEFAULT_RAM_CEILING_BYTES`; `edge-tiny` sets `67108864` = 64 MiB) | bytes | `0` (off) or `>=` the worst-case bounded-buffer footprint | COLD |
-| `codel_target_ms` | SPECIFIED-NOT-YET-A-FIELD | u64 | `5` (CoDel TARGET) | ms | `[1 ms, 1 s]` (clamped) | HOT |
-| `codel_interval_ms` | SPECIFIED-NOT-YET-A-FIELD | u64 | `100` (CoDel INTERVAL) | ms | `[20 ms, 10 s]` (clamped) | HOT |
 
 `disk_full_policy` says what happens to a message for which there is no room, because
 its stream is at `max_total_bytes` or the disk is full. `drop-new` refuses it.
@@ -480,9 +481,8 @@ need too many files is refused.
 The packaged systemd unit sets the limit to 524288. Elsewhere, set `LimitNOFILE=` in the unit, or
 `ulimit -n` in the shell that starts the broker, or `--ulimit nofile=` for a container.
 
-The shipped overflow control is `disk_full_policy` plus the two per-consumer
-credits; the CoDel sojourn-shedding TARGET/INTERVAL keys are SPECIFIED in
-[BACKPRESSURE.md](BACKPRESSURE.md) but not wired (the #68/#10 residual). The
+Besides `disk_full_policy` and the two credits for each consumer, there are the controls
+in the table above, which are off by default ([BACKPRESSURE.md](BACKPRESSURE.md)). The
 `block` overflow policy from the #14 draft is opt-in-only per the README and is
 deliberately NOT a shipped value; only `drop-new` and `drop-oldest` ship (the
 `DiskFullPolicy` enum is `#[non_exhaustive]` so a later `block` is additive).
@@ -491,15 +491,18 @@ deliberately NOT a shipped value; only `drop-new` and `drop-oldest` ship (the
 
 | Knob (file key) | Flag / env | Type | Default | Units | Valid range | Reload |
 | --- | --- | --- | --- | --- | --- | --- |
-| `max_deliver` | `--max-deliver` / `IRONBUS_MAX_DELIVER` | u32 | `5` (`DEFAULT_MAX_DELIVER`) | attempts | `>= 1` and `< u32::MAX`; `0`/`u32::MAX` (unlimited) only with the opt-in | HOT |
+| `max_deliver` | `--max-deliver` / `IRONBUS_MAX_DELIVER` | u32 | `5` (`DEFAULT_MAX_DELIVER`) | attempts | `>= 1` and `< u32::MAX`; `0`/`u32::MAX` (unlimited) only with the opt-in | COLD |
 | `allow_unlimited_deliver` | `--allow-unlimited-deliver` / `IRONBUS_ALLOW_UNLIMITED_DELIVER` | bool | `false` | -- | `true`/`1` or `false`/`0` | COLD (coupled with `max_deliver`) |
-| `backoff_ms` | `--backoff-ms` / `IRONBUS_BACKOFF_MS` | list[u64] | `100,500,2000,10000,30000` (`DEFAULT_NACK_BACKOFF_NANOS`) | ms list | non-empty list of u64; a single `0` disables backoff | HOT |
-| `visibility_timeout_ms` | `--visibility-timeout-ms` / `IRONBUS_VISIBILITY_TIMEOUT_MS` | u64 | `30000` (30 s, `DEFAULT_VISIBILITY_MS`) | ms | `>= 1` | HOT |
-| `checkpoint_interval` | `--checkpoint-interval` / `IRONBUS_CHECKPOINT_INTERVAL` | u64 | `1024` (`DEFAULT_CHECKPOINT_INTERVAL`) | messages | any u64 (`0` treated as 1) | HOT |
+| `backoff_ms` | `--backoff-ms` / `IRONBUS_BACKOFF_MS` | list[u64] | `100,500,2000,10000,30000` (`DEFAULT_NACK_BACKOFF_NANOS`) | ms list | non-empty list of u64; a single `0` disables backoff | COLD |
+| `visibility_timeout_ms` | `--visibility-timeout-ms` / `IRONBUS_VISIBILITY_TIMEOUT_MS` | u64 | `30000` (30 s, `DEFAULT_VISIBILITY_MS`) | ms | `>= 1` | COLD |
+| `checkpoint_interval` | `--checkpoint-interval` / `IRONBUS_CHECKPOINT_INTERVAL` | u64 | `1024` (`DEFAULT_CHECKPOINT_INTERVAL`) | messages | any u64 (`0` treated as 1) | COLD |
 | `default_message_ttl_ms` | `--default-message-ttl-ms` / `IRONBUS_DEFAULT_MESSAGE_TTL_MS` | duration | `0` = off | ms | `>= 0` (with `0`, only messages that have a TTL of their own expire) | COLD (#549/#710). How long a message can wait, on every kind of stream. Once `producer timestamp + ttl` has passed (wall clock), no work group gets the message any more. Each group is moved past it, and it is deleted with its segment. A message can have a TTL of its own (the `TTL1` prefix of its headers); the shorter one counts. A streaming consumer still gets expired messages. |
 | `max_delay_ms` | `--max-delay-ms` / `IRONBUS_MAX_DELAY_MS` | duration | `259200000` (3 days, `DEFAULT_MAX_DELAY_MS`) | ms | `>= 0` (`0` = unbounded) | COLD (#555). The maximum accepted per-message delivery DELAY: a publish whose `DLY1` headers-prefix delay request exceeds it is rejected fail-closed (`ERR_DELAY_TOO_LONG`), never silently clamped — an un-due record pins its group cursors and thereby the retention reap floor, so an unbounded schedule pins retention. The broker resolves an accepted request against ITS wall clock at append into a stored absolute `DUE1` due-instant (clock-skew-safe); release order among due records is log sequence (FIFO-with-delays). |
 | `dead_letter_exchange` | `--dead-letter-exchange` / `IRONBUS_DEAD_LETTER_EXCHANGE` | string (comma list) | empty = none | subdir names | 1..=16 unique names of `[A-Za-z0-9._-]`, at most 64 characters (not `.`/`..`; not a name that the broker uses itself: `streams`, `pstreams`, `prstreams`, `shared-wal`, `quarantine`, `orphans`, `dicts`, `txn`, `metaraft`, `replicas`, `geo`, `leaf`, `leaf-hub`, `federation`, `LOCK`, `.ironbus-write-probe`, `cold-manifest.damaged`, or one that ends in `.ckpt`, `.log`, `.meta` or `.tindex`; upper and lower case count as the same); `dlq` addresses the classic sink | COLD (#551/#710). The dead-letter EXCHANGE: every dead message (max-deliver, TTL-expired with the flag below, `Term` reject) fans out to EVERY listed target, reason-tagged. Empty keeps the fixed `dlq/` sink byte-identical. Named streams route through the same list under `streams/<hex>/`. |
 | `dead_letter_expired` | `--dead-letter-expired` / `IRONBUS_DEAD_LETTER_EXPIRED` | bool | `false` | -- | `true`/`false` | COLD (#549/#551/#710). Routes a TTL-expired message to the exchange (reason `ttl-expired`) instead of silent reclamation. Inert without `dead_letter_exchange` (draws a coupled-set warning). |
+| `dedup_max_ids` | `--dedup-max-ids` / `IRONBUS_DEDUP_MAX_IDS` | usize | `100000` (`edge-tiny`: `256`) | message ids | any | COLD (#33). How many message ids of a producer the broker remembers. It does not store a message with one of them again. |
+| `dedup_window_ms` | `--dedup-window-ms` / `IRONBUS_DEDUP_WINDOW_MS` | duration | `120000` (2 min) | ms | any | COLD (#33). For how long it remembers them. |
+| `dedup_max_producers` | `--dedup-max-producers` / `IRONBUS_DEDUP_MAX_PRODUCERS` | usize | `4096` (`edge-tiny`: `64`) | producers | any | COLD (#33). How many producers it remembers for each stream, and four times as many for all streams together. |
 | `max_prepared` | `--max-prepared` / `IRONBUS_MAX_PREPARED` | usize | `65536` (`edge-tiny`: `2`) | transactions | any (`0` treated as 1) | COLD (#640). How many transactions can be open at the same time. A `TxnPrepare` beyond that is refused with `ERR_TXN`. The broker also remembers what became of as many others, but of at least 1,024 and at most 65,536. So a producer that repeats a request gets the same answer. |
 | `max_prepared_bytes` | `--max-prepared-bytes` / `IRONBUS_MAX_PREPARED_BYTES` | u64 | `0` = off | bytes | any | COLD (#958). How much memory the messages of open transactions can take. A `TxnPrepare` beyond that is refused with `ERR_TXN`. |
 | `txn_timeout_ms` | `--txn-timeout-ms` / `IRONBUS_TXN_TIMEOUT_MS` | duration | `900000` (15 min, `DEFAULT_TXN_TIMEOUT_MS`) | ms | any (`0` = never) | COLD (#640). A transaction that nobody ends in this time is rolled back ([RECOVERY.md section 9.4](RECOVERY.md)). It must be longer than what the slowest producer needs between `prepare` and `commit`. |
@@ -520,17 +523,12 @@ per-group meaning does not flatten to one scalar env var), as CLI.md states.
 | `health_allow_public` | `--health-allow-public` / `IRONBUS_HEALTH_ALLOW_PUBLIC` | bool | `false` (off) | -- | `true`/`1` or `false`/`0` | COLD |
 | `health_liveness_window_ms` | `--health-liveness-window-ms` / `IRONBUS_HEALTH_LIVENESS_WINDOW_MS` | u64 | `10000` (10 s) | ms | `0` = disabled, else any positive window | COLD |
 | `enable_admin` | `--enable-admin` / `IRONBUS_ENABLE_ADMIN` | bool | `false` (off) | -- | `true`/`1` or `false`/`0` | COLD |
-| `tls.enabled` | SPECIFIED-NOT-YET-A-FIELD | bool | `false` | -- | bool; `cert_path`/`key_path` required when true | COLD |
-| `tls.cert_path` / `tls.key_path` | SPECIFIED-NOT-YET-A-FIELD | path | none | path | a readable file, mode `& 0o077 == 0` | COLD |
 
-TLS and the pre-auth DoS keys are SPECIFIED in [TRANSPORT.md](TRANSPORT.md) (the
-#107 residual), not wired; the broker's WIRE bind today is loopback plaintext by
-default. The fail-closed bind invariant IS enforced for the HEALTH surface (#95):
-a non-loopback `health_addr` refuses to start unless `health_allow_public`
-acknowledges the unauthenticated/unencrypted surface (then it binds with a loud
-warning), since TLS/auth are not yet wired there either. `enable_admin` ships (it
-gates the read-only `/admin` introspection endpoint) but the mutating `CONFIG`
-verbs do not (#88).
+The broker's own certificate, who can log in and the limits for clients that have not logged in yet have no
+key in the file, only flags and variables ([CLI.md](CLI.md#who-can-connect)). An address that others can reach
+needs a login and encryption, or the broker does not start ([TRANSPORT.md](TRANSPORT.md#2-the-bind-invariant)).
+`health_addr` has neither, so for such an address it needs `health_allow_public`. `enable_admin` turns on the
+read-only `/admin` endpoint. There are no requests yet that change the configuration (#88).
 
 ### At-rest encryption (`[encryption]`)
 
@@ -667,21 +665,10 @@ log. Together, they take at most a 32nd of it, or 16 MiB if that is less.
 
 ### Coupled set 3: durability level vs the none-gate
 
-`durability.level` is coupled to an explicit loss-acknowledgement gate. The safe
-`fdatasync` level needs no gate. The relaxed `interval` and `none` levels (which
-trade durability for throughput, contrary to the Edge First safe default) MUST
-NOT be reachable by accident: selecting one requires an explicit
-acknowledgement key (`durability.accept_data_loss = true`), and `interval`
-additionally requires a positive `group_commit_max_delay_ms` linger window
-(`none` with a 0 ms window would be a no-op). The whole `[durability]` set
-(`level` + the linger knobs + the gate) is validated together.
-
-```
-config error: durability.level = "none" requires durability.accept_data_loss = true
-  (the relaxed levels weaken the ack-implies-durable guarantee; opt in explicitly)
-config error: durability.level = "interval" requires group_commit_max_delay_ms > 0
-  (an interval level with a 0 ms flush window degenerates to per-record fdatasync)
-```
+With the levels `async` and `none`, a power loss can cost any number of confirmed messages. So nobody should
+get them by accident: they need `async_loss_ack = true`. The level `interval` has a limit for this loss, and
+needs at least one of `flush_interval_ms` and `flush_max_bytes` above 0, which are that limit. Otherwise, the
+broker does not start, and says so.
 
 ### Coupled set 4: retention policy vs its limits
 
@@ -811,23 +798,11 @@ log_level = "info"                 # off | error | warn | info | debug | trace
 [auth]                             # reserved section (#139): any key here is tolerated (owned by #18)
 ```
 
-The #139 reconciliations encoded above:
-
-- the durability literal is `fdatasync` (not `sync` / `batch` / `fsync-batch`),
-  matching the README and the syscall;
-- the batch knobs are `group_commit_max_delay_ms` / `group_commit_max_bytes`
-  (the #6-frozen names and the 1 MiB byte semantics), NOT the draft's
-  `fsync_interval_ms` / `fsync_max_batch` record-count knobs;
-- the missing co-equal time roll `storage.segment_roll` is added;
-- `[observability]` and `[auth]` are added to the frozen, fatal-on-unknown
-  section list so #16/#18 config does not fail startup.
-
 ### The env-var and flag mapping for the same keys
 
 Every key above is also reachable via its `serve` flag and its `IRONBUS_<FLAG>`
 env var (the env mapping is SHIPPED, #89): the flag name minus its leading `--`,
-uppercased, with each `-` replaced by `_`. The exact mapping table is in
-[CLI.md](CLI.md). Arrays (`backoff_ms`) are comma-separated in env/flag form
+uppercased, with each `-` replaced by `_` ([CLI.md](CLI.md#environment-variable-mapping-and-precedence-89)). Arrays (`backoff_ms`) are comma-separated in env/flag form
 (`IRONBUS_BACKOFF_MS=100,500,2000`); the literal grammar for durations and sizes
 in the FILE is the #86 shared parser (durations `int + {ms,s,m,h,d}`, sizes
 `int + binary {B,KiB,MiB,GiB,TiB}`, unit required, decimal SI rejected,
