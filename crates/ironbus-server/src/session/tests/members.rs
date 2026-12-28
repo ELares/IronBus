@@ -54,7 +54,8 @@ fn sub_to(stream: &str, group: &str, partition: Option<u32>, ephemeral: bool) ->
     frame(FrameType::SubTo, &body)
 }
 
-/// A broker where all groups of [`ways`] share keys. The subjects that begin with `orders.` belong to the stream `orders`.
+/// A broker where all groups of [`ways`] share keys. The subjects that begin with `orders.` belong to the stream `orders`, and
+/// those with `x.` to the default stream.
 fn broker() -> Broker {
     let config = EngineConfig {
         max_groups: 7,
@@ -66,6 +67,7 @@ fn broker() -> Broker {
     let groups = ways().map(|(_, _, _, group)| group.to_string());
     e.engine_mut().set_configured_key_shared_groups(groups);
     e.engine_mut().bind_subject("orders", "orders.>").unwrap();
+    e.engine_mut().bind_subject("", "x.>").unwrap();
     e.engine_mut().declare_stream("other").unwrap();
     e.engine_mut()
         .declare_partitioned_stream("parts", 2)

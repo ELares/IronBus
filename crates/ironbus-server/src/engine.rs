@@ -76,6 +76,7 @@ use std::sync::Arc;
 mod consumer;
 mod dead_letters;
 mod expiry;
+mod filters;
 mod idle;
 mod in_memory;
 mod logs;
@@ -3934,55 +3935,6 @@ impl WorkGroup {
             }
         }
         until
-    }
-}
-
-/// Whether every literal subject matched by `filter` is ALSO matched by `binding` (#594-B): the
-/// pattern-SUBSET test that resolves a filtered subscribe's covering stream. Both are #567 patterns
-/// (`*` = any one token, a final `>` = one-or-more trailing tokens). Token-aligned, mirroring
-/// [`SubjectPattern::matches`] but with a PATTERN on the subject side:
-///   - `binding` `>` covers one-or-more remaining tokens, so it covers the filter iff the filter has
-///     at least one token left (the same one-or-more rule `matches` applies to a literal subject);
-///   - a `filter` `>` matches arbitrarily-long tails, which a `binding` single token (`*` or literal)
-///     cannot cover — only a `binding` `>` does (handled above), so a filter `>` opposite a non-`>`
-///     binding token is NOT covered;
-///   - `binding` `*` covers ANY single filter token (literal or `*`); a `binding` literal covers ONLY
-///     the identical filter literal (a filter `*` there would match tokens the literal does not, so it
-///     is not covered);
-///   - with neither trailing `>`, the token counts must be equal (a shorter filter matches subjects
-///     the longer binding does not, and vice-versa).
-///
-/// So `orders.* ⊆ orders.>` and `orders.* ⊆ orders.*` are covered; `orders.created.* ⊄ orders.*` and
-/// `svc.orders.* ⊄ svc.*.created` are not.
-// The `Some(">")` and `None` filter arms below share a body (`return false`) but are DISTINCT cases —
-// a filter `>` opposite a single binding token vs. a filter that ran out of tokens — and must stay
-// ORDERED (the `Some(">")` guard must precede the `Some(ft)` catch-all, else a filter `>` would be
-// mis-handled as an ordinary token). Kept separate for clarity; merging them would reorder incorrectly.
-#[allow(clippy::match_same_arms)]
-fn filter_covered_by_binding(filter: &SubjectPattern<'_>, binding: &SubjectPattern<'_>) -> bool {
-    let mut f = filter.tokens();
-    let mut b = binding.tokens();
-    loop {
-        match b.next() {
-            // A binding `>` (grammar-guaranteed final) covers one-or-more remaining tokens: covered iff
-            // the filter still has at least one token to be covered.
-            Some(">") => return f.next().is_some(),
-            Some(bt) => match f.next() {
-                // A filter `>` matches longer tails than any single binding token can cover.
-                Some(">") => return false,
-                // Binding `*` covers any single filter token; a binding literal covers only its twin.
-                Some(ft) => {
-                    if bt != "*" && bt != ft {
-                        return false;
-                    }
-                }
-                // Filter exhausted but the binding needs another (non-`>`) token: the filter matches
-                // shorter subjects the binding does not.
-                None => return false,
-            },
-            // Binding exhausted (no trailing `>`): covered iff the filter is also exhausted.
-            None => return f.next().is_none(),
-        }
     }
 }
 
@@ -9685,52 +9637,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(goes_on)
     }
 
-    /// Resolves a filtered subscribe's covering NAMED stream from its subject `pattern` (#594-B): the
-    /// single named stream whose subject bindings COVER the filter (every literal subject the filter
-    /// could match is bound to that one stream), or `None` when the filter is not owned by exactly one
-    /// named stream. `None` keeps the caller on the DEFAULT-stream filtered path (#594-A), so a filter
-    /// bound to `""` (or to no stream, or ambiguously to two), stays byte-for-byte the historical
-    /// default-stream behavior — never a silent divert.
-    ///
-    /// The wire `SubSubject` carries no stream id (its body is unchanged), so the covering stream is
-    /// derived here from the routing bindings. `Subject::parse_literal` rejects a wildcard, so the
-    /// literal-matching routing trie cannot resolve a wildcard filter; instead this reduces the binding
-    /// registry directly: a binding `(bp -> stream)` COVERS the filter iff every subject the filter
-    /// matches also matches `bp` (a pattern-subset test, [`filter_covered_by_binding`]). Distinct
-    /// covering streams are single-home reduced — exactly one NAMED stream routes there, otherwise the
-    /// default path is kept (conservative: zero/ambiguous/default all fall back, never a wrong divert).
-    ///
-    /// For a pattern of the tenant `owner`, only bindings to streams of this tenant count. Another one can cover the
-    /// pattern too, for example `>`, which the operator has bound to a stream of its own.
-    #[must_use]
-    pub fn covering_named_stream_for_filter(
-        &self,
-        pattern: &str,
-        owner: Option<&crate::tenant::TenantId>,
-    ) -> Option<StreamId> {
-        let filter = SubjectPattern::parse(pattern).ok()?;
-        // Collect the DISTINCT streams whose bound pattern covers the filter (a stream may cover it via
-        // several of its own patterns — count it once, so its own overlap is not spuriously ambiguous).
-        let mut covering: Vec<StreamId> = Vec::new();
-        for (bp, stream) in self.bindings.entries() {
-            if owner.is_some_and(|tenant| !tenant.owns_stream(stream.name())) {
-                continue;
-            }
-            let Ok(binding) = SubjectPattern::parse(bp) else {
-                continue;
-            };
-            if filter_covered_by_binding(&filter, &binding) && !covering.contains(stream) {
-                covering.push(stream.clone());
-            }
-        }
-        // Single-home: divert to a NAMED stream ONLY when it is the sole covering stream. Zero, two-or-
-        // more, or a sole DEFAULT (`""`) covering stream all return `None` (keep the #594-A path).
-        match covering.as_slice() {
-            [one] if !one.name().is_empty() => Some(one.clone()),
-            _ => None,
-        }
-    }
-
     /// Checks that `group` is a streaming one, and returns the log that it reads.
     fn check_is_streaming(&mut self, stream: &str, group: &str) -> Result<LogId, EngineError> {
         let log = LogId::whole(stream)?;
@@ -10669,6 +10575,7 @@ mod tests {
     mod confirmations;
     mod consumer;
     mod expiry;
+    mod filters;
     mod idle;
     mod in_memory;
     mod losses;
@@ -13561,60 +13468,6 @@ mod tests {
             let filter = e.subject_filter_in_stream(stream, "g");
             assert_eq!(filter, Some("a.*"), "{stream}: the filter has changed");
         }
-    }
-
-    #[test]
-    fn filter_covered_by_binding_is_the_pattern_subset_relation() {
-        // #594-B: the covering-stream resolver's pattern-subset test — every subject the FILTER matches
-        // is also matched by the BINDING. Drives which named stream a filtered subscribe routes to.
-        fn covered(filter: &str, binding: &str) -> bool {
-            filter_covered_by_binding(
-                &SubjectPattern::parse(filter).unwrap(),
-                &SubjectPattern::parse(binding).unwrap(),
-            )
-        }
-        // A `>` binding covers any filter under its prefix (the common "stream owns a subtree" case).
-        assert!(covered("orders.*", "orders.>"));
-        assert!(covered("orders.created.*", "orders.>"));
-        assert!(covered("orders.created.>", "orders.>"));
-        assert!(covered("orders.a", "orders.>"));
-        // Identical patterns cover; a `*` binding covers a literal or a `*` at that token.
-        assert!(covered("orders.*", "orders.*"));
-        assert!(covered("orders.created", "orders.*"));
-        // NOT covered: the filter reaches subjects the binding does not.
-        assert!(!covered("orders.created.*", "orders.*")); // 3-token filter, 2-token binding
-        assert!(!covered("svc.orders.*", "svc.*.created")); // svc.orders.deleted escapes the binding
-        assert!(!covered("orders.>", "orders.*")); // `>` tails exceed a single `*`
-        assert!(!covered("orders.*", "orders.created")); // `*` matches tokens a literal does not
-        assert!(!covered("billing.*", "orders.>")); // disjoint prefix
-        assert!(!covered("orders", "orders.>")); // `>` needs >=1 trailing token
-    }
-
-    #[test]
-    fn covering_named_stream_for_filter_resolves_single_home_else_default() {
-        // #594-B: the resolver diverts a filtered subscribe to a NAMED stream ONLY when exactly one
-        // named stream's bindings cover the filter; zero / ambiguous / a default-bound cover all keep
-        // the #594-A default-stream path (returns `None`).
-        let mut e = open(config(100, 5));
-        // No bindings yet: unresolvable -> default path.
-        assert_eq!(e.covering_named_stream_for_filter("orders.*", None), None);
-        // Bind `orders.>` to the NAMED stream "orders": `orders.*` is now covered by exactly it.
-        e.bind_subject("orders", "orders.>").unwrap();
-        assert_eq!(
-            e.covering_named_stream_for_filter("orders.*", None)
-                .as_ref()
-                .map(StreamId::name),
-            Some("orders")
-        );
-        // A filter no named binding covers -> default path.
-        assert_eq!(e.covering_named_stream_for_filter("billing.*", None), None);
-        // Bind the SAME subtree to a SECOND named stream: now `orders.*` is ambiguous -> default path.
-        e.bind_subject("orders-mirror", "orders.>").unwrap();
-        assert_eq!(e.covering_named_stream_for_filter("orders.*", None), None);
-        // A filter covered ONLY by a DEFAULT-stream binding stays on the default path (byte-identical to
-        // #594-A): bind `audit.>` to the default stream `""`.
-        e.bind_subject("", "audit.>").unwrap();
-        assert_eq!(e.covering_named_stream_for_filter("audit.*", None), None);
     }
 
     #[test]

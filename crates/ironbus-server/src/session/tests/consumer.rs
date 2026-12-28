@@ -442,6 +442,7 @@ fn a_silent_consumer_has_to_make_room_for_others() {
     // A subscription by subject is like any other.
     let mut guest = connect_streams_and_sub_to(&e, MemberId::new(4), b"orders", b"workers");
     guest.subject_filter_enabled = true;
+    e.engine_mut().bind_subject("", "a.*").unwrap();
     let mut answer = Vec::new();
     let subscribe = subsub_frame(b"a.*", b"single", 1);
     guest.process(&e, &subscribe, &mut answer).unwrap();
