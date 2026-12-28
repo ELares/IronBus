@@ -170,7 +170,8 @@ impl<F: Filesystem, C: Clock + Clone> Scan<'_, F, C> {
         let record = match group.read_ahead.take() {
             Some(record) if record.offset == offset => record,
             _ => match self.source.read(offset)? {
-                Ok(record) => record,
+                Ok(Some(record)) => record,
+                Ok(None) => return Ok(Seen::Compacted(self.source.end())),
                 // Compaction can have removed the messages before the damaged ones.
                 Err(range) if offset.get() < range.from => {
                     return Ok(Seen::Compacted(Offset::new(range.from)));

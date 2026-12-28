@@ -39,6 +39,8 @@ struct Rig<F: Filesystem> {
     published: Vec<Message>,
     /// How many of these are safe.
     synced: usize,
+    /// How [`Rig::act`] compacts the log.
+    compaction: CompactionConfig,
 }
 
 /// Small segments, which take about ten of the messages of these tests.
@@ -74,6 +76,7 @@ impl<F: Filesystem> Rig<F> {
             clock,
             published: Vec::new(),
             synced: 0,
+            compaction: eager(),
         })
     }
 
@@ -83,6 +86,7 @@ impl<F: Filesystem> Rig<F> {
             clock,
             mut published,
             synced,
+            compaction,
         } = self;
         let log = Log::open(log.into_filesystem(), Arc::clone(&clock), config)?;
         let end = usize::try_from(log.next_offset().get()).unwrap();
@@ -93,6 +97,7 @@ impl<F: Filesystem> Rig<F> {
             clock,
             synced: published.len(),
             published,
+            compaction,
         })
     }
 
@@ -129,6 +134,16 @@ impl<F: Filesystem> Rig<F> {
             let payload = format!("content {:04}", self.published.len());
             self.publish(format!("key-{}", i % keys).as_bytes(), payload.as_bytes())
                 .unwrap();
+        }
+        self.sync().unwrap();
+    }
+
+    /// Publishes `count` messages with a key of their own each. A pass that only looks at the keys of these finds nothing that
+    /// can go before them.
+    fn publish_unique(&mut self, count: usize) {
+        for _ in 0..count {
+            let key = format!("unique-{}", self.published.len());
+            self.publish(key.as_bytes(), b"content").unwrap();
         }
         self.sync().unwrap();
     }
@@ -236,6 +251,7 @@ impl<F: Filesystem> Rig<F> {
     /// Does something that a broker could do.
     fn act(&mut self, random: &mut SplitMix64) -> Result<(), StorageError> {
         let mut below = |n: u64| random.next_u64() % n;
+        let compaction = self.compaction;
         match below(16) {
             0..=5 => {
                 for _ in 0..=below(4) {
@@ -262,10 +278,10 @@ impl<F: Filesystem> Rig<F> {
                     max_messages: 20 + below(60),
                     ..RetentionBounds::default()
                 };
-                self.keep_house(bounds, &eager()).map(|_| ())
+                self.keep_house(bounds, &compaction).map(|_| ())
             }
             _ => self
-                .keep_house(RetentionBounds::default(), &eager())
+                .keep_house(RetentionBounds::default(), &compaction)
                 .map(|_| ()),
         }
     }
@@ -284,6 +300,10 @@ fn a_log_is_always_as_good_as_one_without_compaction() {
             ..at_once()
         };
         let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+        rig.compaction = CompactionConfig {
+            mode: CompactionMode::InSteps,
+            ..config
+        };
         for step in 0..400 {
             let context = format!("seed {seed}, step {step}");
             match random.next_u64() % 40 {
@@ -298,7 +318,7 @@ fn a_log_is_always_as_good_as_one_without_compaction() {
         rig.compact_all(&config);
         rig.check_clean(&format!("seed {seed}, end"));
     }
-    assert!(compacted > 1_000, "{compacted}");
+    assert!(compacted > 500, "{compacted}");
 }
 
 /// The same with a disk that is full most of the time. Then a message can be refused, but none that was accepted is lost.
@@ -377,6 +397,7 @@ fn no_crash_costs_a_message() {
                 clock: rig.clock,
                 published: rig.published,
                 synced: rig.synced,
+                compaction: rig.compaction,
             };
             let context = format!("seed {seed}, {changes} changes");
             after.check(&context);
@@ -476,6 +497,80 @@ fn a_pass_waits_until_it_is_worth_it() {
     assert!(rig.log.maybe_compact(&config).unwrap().dropped > 0);
     assert!(!rig.log.is_at_capacity());
     rig.check("");
+
+    // The same goes for a disk without space.
+    let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 100_000);
+    let careful = LogConfig {
+        min_free_bytes: Some(4_000),
+        ..small()
+    };
+    let mut rig = Rig::open(fs, careful).unwrap();
+    rig.publish_many(100, 100);
+    rig.log.maybe_compact(&config).unwrap();
+    rig.publish_many(30, 1);
+    assert_eq!(rig.log.maybe_compact(&config).unwrap().dropped, 0);
+    disk.set_free(3_500);
+    let refused = (0..50).find_map(|_| rig.publish(b"key-0", b"content").err());
+    assert!(matches!(refused, Some(StorageError::DiskFull(_))));
+    assert_eq!(rig.log.maybe_compact(&patient).unwrap().dropped, 0);
+    assert!(rig.log.maybe_compact(&config).unwrap().dropped > 0);
+    rig.sync().unwrap();
+    rig.check("");
+}
+
+/// If the limit for messages of a certain age is on, no message stays much longer because it is in one segment with newer
+/// ones. Still, small segments are put together.
+#[test]
+fn old_messages_can_go_although_they_are_compacted() {
+    let bounds = RetentionBounds {
+        max_age_ms: 80_000,
+        ..RetentionBounds::default()
+    };
+    let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+    for i in 0..100 {
+        rig.publish(b"", b"content").unwrap();
+        // The one before it can go, so its segment is written again each time.
+        rig.publish(b"key", b"content").unwrap();
+        rig.sync().unwrap();
+        rig.log.seal_active_segment().unwrap();
+        rig.clock.advance_millis(5_000);
+        rig.keep_house(bounds, &at_once()).unwrap();
+        let left = rig.check("");
+        let age = rig.log.now_unix_millis() - left[0].timestamp_ms;
+        assert!(age <= 80_000 + 10_000 + 5_000, "{i}: {age}");
+    }
+    let (left, segments) = (rig.read().len(), rig.log.segment_count());
+    assert!(left >= 16 && segments < 12, "{left} in {segments}");
+}
+
+/// Whoever reads without the log hears of it. Otherwise it would keep the old files open, and they would take up space.
+#[test]
+fn readers_without_the_log_do_not_read_the_old_segments() {
+    let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+    rig.publish_many(60, 6);
+    let plane = rig.log.read_plane().unwrap();
+    let before = plane.read_range(Offset::ZERO, 10, None).unwrap();
+    assert_eq!(before.records.len(), 10);
+    assert!(rig.log.maybe_compact(&at_once()).unwrap().dropped > 0);
+    let after = plane.read_range(Offset::ZERO, 10, None).unwrap();
+    assert!(after.records.is_empty());
+    assert_eq!(after.fallback_from, Some(0));
+}
+
+/// Once the log does not take messages any more, a pass that is going on ends. In a broker, it would keep all others waiting.
+#[test]
+fn a_pass_ends_when_the_log_stops() {
+    let disk = InMemoryFs::new();
+    let mut rig = Rig::open(disk.clone(), small()).unwrap();
+    rig.publish_many(60, 6);
+    let bounds = RetentionBounds::default();
+    for _ in 0..4 {
+        assert!(rig.keep_house(bounds, &eager()).unwrap());
+    }
+    rig.log.freeze_after_external_failure("a sync", &"broken");
+    let done = rig.log.housekeep(bounds, u64::MAX, &eager());
+    assert!(!done.is_busy);
+    assert_eq!(rig.check("").len(), 60);
 }
 
 /// If compaction is turned off, the pass that is going on ends, and what it has written so far goes.
@@ -605,6 +700,56 @@ fn the_segments_around_a_damaged_one_are_compacted() {
     assert!(!offsets(&rig).contains(&70));
 }
 
+/// A disk can return wrong bytes for a while. The segment that was left out because of that can still have older messages of
+/// keys that are deleted later, and nobody has compared it with the others.
+#[test]
+fn deletions_stay_after_a_segment_that_was_left_out() {
+    let disk = InMemoryFs::new();
+    let mut rig = Rig::open(disk.clone(), small()).unwrap();
+    rig.publish(b"deleted", b"content").unwrap();
+    rig.publish_many(40, 5);
+    let file = disk.open(&segment_file_name(0)).unwrap();
+    let whole = file.snapshot();
+    file.write_all_at(&[whole[200] ^ 1], 200).unwrap();
+    rig.publish(b"deleted", b"").unwrap();
+    rig.publish_many(40, 5);
+    assert!(rig.log.maybe_compact(&at_once()).unwrap().dropped > 0);
+    assert!(segment_ids(&disk).unwrap().contains(&0));
+
+    file.write_all_at(&whole, 0).unwrap();
+    let mut rig = rig.restart(small()).unwrap();
+    rig.clock.advance_millis(TTL_MS + 1);
+    for round in 0..5 {
+        rig.publish_many(20, 5);
+        rig.log.maybe_compact(&at_once()).unwrap();
+        rig.check(&format!("{round}"));
+    }
+}
+
+/// What is saved about earlier passes only counts for the messages that were there then. An older version, which does not know
+/// this file, can have cut off the end of the log.
+#[test]
+fn what_is_saved_does_not_count_for_other_messages() {
+    let longer = InMemoryFs::new();
+    let mut rig = Rig::open(longer.clone(), small()).unwrap();
+    rig.publish_many(100, 5);
+    rig.compact_all(&at_once());
+
+    let disk = InMemoryFs::new();
+    let mut rig = Rig::open(disk.clone(), small()).unwrap();
+    rig.publish_many(20, 5);
+    let name = "compacted.ckpt";
+    let saved = longer.open(name).unwrap().snapshot();
+    let file = disk.create_new(name).unwrap();
+    file.write_all_at(&saved, 0).unwrap();
+    let mut rig = rig.restart(small()).unwrap();
+    rig.publish_many(79, 5);
+    rig.publish_unique(30);
+    let mut rig = rig.restart(small()).unwrap();
+    rig.compact_all(&at_once());
+    rig.check_clean("");
+}
+
 /// If the new messages have more keys than a pass can remember, the next ones go on.
 #[test]
 fn more_keys_than_fit_into_memory_take_more_passes() {
@@ -628,6 +773,29 @@ fn more_keys_than_fit_into_memory_take_more_passes() {
         assert!(after <= before);
     }
     assert!(passes > 5, "{passes}");
+}
+
+/// Such a pass does not know the keys of the last messages in a segment that it looks at. So it does not know either whether
+/// there is anything left that a deletion among them has to delete.
+#[test]
+fn a_deletion_stays_if_its_key_was_not_read() {
+    let config = CompactionConfig {
+        max_keys: 2,
+        ..at_once()
+    };
+    let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+    for key in [b"a", b"b", b"c"] {
+        rig.publish(key, b"content").unwrap();
+    }
+    rig.publish(b"a", b"").unwrap();
+    rig.publish_many(20, 20);
+    rig.log.seal_active_segment().unwrap();
+    rig.clock.advance_millis(TTL_MS + 1);
+    for pass in 0..20 {
+        rig.log.maybe_compact(&config).unwrap();
+        rig.check(&format!("{pass}"));
+    }
+    rig.check_clean("");
 }
 
 /// While a pass goes on, messages are published, and the oldest ones are deleted.
@@ -703,6 +871,25 @@ fn what_is_cut_off_does_not_come_back() {
         rig.check_clean(&context);
     }
     assert!(cuts > 5, "{cuts}");
+
+    // Now a pass has been over all of what is cut off. The segments before the cut stay as they are, because nothing goes there.
+    let cut = 38;
+    let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+    rig.publish_many(cut, cut);
+    rig.log.seal_active_segment().unwrap();
+    for i in 0..65 {
+        rig.publish(format!("other-{}", i % 5).as_bytes(), b"content")
+            .unwrap();
+    }
+    rig.sync().unwrap();
+    assert!(rig.log.maybe_compact(&at_once()).unwrap().dropped > 0);
+    rig.log.truncate_to(Offset::new(cut as u64)).unwrap();
+    rig.published.truncate(cut);
+    rig.synced = cut;
+    rig.publish_many(50, 10);
+    rig.publish_unique(30);
+    rig.compact_all(&at_once());
+    rig.check_clean("after a pass");
 }
 
 /// If there is no space for a new segment, the pass leaves the old ones as they are, and a later one makes up for it.
@@ -735,6 +922,31 @@ fn without_space_the_segments_stay() {
     rig.compact_all(&at_once());
     rig.check_clean("");
     assert!(used > 6_000 && rig.read().len() == 12);
+}
+
+/// A pass does not begin with something for which there is not enough space, so it never fails because of that. If nothing is
+/// left of some segments, their last message still needs space.
+#[test]
+fn a_pass_knows_how_much_space_it_needs() {
+    let content = [7; 300];
+    let needed = 44 + 1 + 300 + 64 + 76;
+    // It also saves how far it has got.
+    for free in (100..needed + 20).step_by(3).chain([needed - 1, needed]) {
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 100_000);
+        let config = LogConfig {
+            min_free_bytes: Some(0),
+            ..small()
+        };
+        let mut rig = Rig::open(fs, config).unwrap();
+        for _ in 0..20 {
+            rig.publish(b"a", &content).unwrap();
+        }
+        rig.sync().unwrap();
+        disk.set_free(free);
+        let outcome = rig.log.maybe_compact(&at_once()).unwrap();
+        assert_eq!(outcome.dropped > 0, free >= needed, "{free}");
+        rig.check(&format!("{free}"));
+    }
 }
 
 /// With `CompactionMode::InBackground`, messages are published while a thread works on the log.
@@ -784,6 +996,57 @@ fn a_thread_compacts_the_log_while_messages_are_published() {
 fn on_faulty_disk() -> (Rig<FaultFs<InMemoryFs>>, FaultControl) {
     let (fs, control) = FaultFs::new(InMemoryFs::new());
     (Rig::open(fs, small()).unwrap(), control)
+}
+
+/// The longer it has not worked, the later the next try comes. Once it has worked, all of that is forgotten.
+#[test]
+fn the_tries_become_rarer_if_a_pass_keeps_failing() {
+    let (mut rig, control) = on_faulty_disk();
+    let bounds = RetentionBounds::default();
+    for round in 0..2 {
+        rig.publish_many(60, 6);
+        control.set_fail_read(true);
+        let mut tries = Vec::new();
+        for second in 0..3_000 {
+            if rig.keep_house(bounds, &at_once()).is_err() {
+                tries.push(second);
+            }
+            rig.clock.advance_millis(1_000);
+        }
+        let expected = [0, 10, 30, 70, 150, 310, 630, 1_270, 1_910, 2_550];
+        assert_eq!(tries, expected, "{round}");
+        control.set_fail_read(false);
+        let before = rig.check("").len();
+        rig.clock.advance_millis(640_000);
+        rig.keep_house(bounds, &at_once()).unwrap();
+        assert!(rig.check("").len() < before);
+    }
+}
+
+/// The disk can write something else than it was told to. A pass only deletes segments when it has read again what it has
+/// written, and it can do without the rest of the new file.
+#[test]
+fn a_wrong_bit_in_the_new_segment_costs_nothing() {
+    let (mut failed, mut flips) = (0, 0);
+    for at in 0..900 {
+        let (mut rig, control) = on_faulty_disk();
+        rig.publish_many(35, 5);
+        control.arm_checksum_flip(at);
+        let result = rig.log.maybe_compact(&at_once());
+        flips += control.checksum_flip_count();
+        failed += u64::from(result.is_err());
+        let context = format!("byte {at}: {result:?}");
+        rig.check(&context);
+        // Whatever is still to be written is right.
+        control.arm_checksum_flip(u64::MAX);
+        let mut rig = rig.restart(small()).unwrap();
+        rig.check(&context);
+        rig.publish(b"", b"the end").unwrap();
+        rig.sync().unwrap();
+        rig.compact_all(&at_once());
+        rig.check_clean(&context);
+    }
+    assert!(failed > 200 && flips > failed, "{failed} of {flips}");
 }
 
 /// A pass has only a small part of a segment in memory, however long the segments are.

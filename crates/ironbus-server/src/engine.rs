@@ -3204,8 +3204,8 @@ fn read_one(
 ) -> Result<Result<OwnedRecord, DamagedRange>, EngineError> {
     match read {
         Ok(records) => records.into_iter().next().map(Ok).ok_or(
-            // Unreachable: only offsets that hold a message are read. It is reported loudly, because a
-            // consumer would otherwise wait at this offset forever.
+            // Only offsets that hold a message are read, or did so before a compaction. It is reported loudly,
+            // because a consumer would otherwise wait at this offset forever.
             EngineError::MissingRecord {
                 offset: offset.get(),
             },

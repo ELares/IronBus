@@ -170,6 +170,8 @@ pub(crate) struct Rest {
     pub(crate) bytes: u64,
     /// The first one that stays.
     pub(crate) first: Option<u64>,
+    /// The time of that one.
+    pub(crate) first_ms: u64,
     /// The highest time of one that stays.
     pub(crate) newest_ms: u64,
     /// How many messages go.
@@ -209,7 +211,10 @@ pub(crate) fn look<File: RandomAccessFile>(
             if rules.keep(frame) {
                 rest.records += 1;
                 rest.bytes += frame.len;
-                rest.first = rest.first.or(rest.last);
+                if rest.first.is_none() {
+                    rest.first = rest.last;
+                    rest.first_ms = frame.record.timestamp_ms;
+                }
                 rest.newest_ms = rest.newest_ms.max(frame.record.timestamp_ms);
             } else {
                 rest.dropped += 1;
@@ -231,8 +236,9 @@ pub(crate) struct Limits {
     pub(crate) bytes: u64,
     /// From how many segments. Those of which nothing is left do not count.
     pub(crate) segments: usize,
-    /// How far these can be apart in time. The age of a segment is that of its newest message, and an older one has to wait
-    /// for that before it is deleted.
+    /// How much newer than its first message those from other segments can be. The age of a segment is that of its newest
+    /// message, and all others have to wait for that before they are deleted. As a segment can be written again and again,
+    /// together with newer ones each time, they would otherwise wait longer and longer.
     pub(crate) age_ms: u64,
 }
 
@@ -258,13 +264,13 @@ pub(crate) enum Plan {
 /// although a newer one has its key, until the next pass finds more after it.
 pub(crate) fn plan(rests: &[Rest], has_more: bool, limits: &Limits) -> Plan {
     let is_enough = |rest: &Rest| rest.dropped == 0 && rest.bytes >= limits.bytes / 2;
-    let (mut count, mut filled, mut bytes, mut newest_ms) = (0, 0, 0u64, 0u64);
+    let (mut count, mut filled, mut bytes, mut first_ms) = (0, 0, 0u64, 0u64);
     for rest in rests {
         if rest.records > 0 {
-            let is_near = rest.newest_ms <= newest_ms.saturating_add(limits.age_ms);
+            let is_near = rest.newest_ms <= first_ms.saturating_add(limits.age_ms);
             let fits = bytes.saturating_add(rest.bytes) <= limits.bytes;
             if filled == 0 {
-                newest_ms = rest.newest_ms;
+                first_ms = rest.first_ms;
             } else if filled >= limits.segments || !is_near || !fits {
                 break;
             }
@@ -419,13 +425,16 @@ mod tests {
     fn messages_of_different_age_do_not_get_into_the_same_segment() {
         let mut rests = rests(&[(1, 1), (0, 1), (1, 1), (1, 1)]);
         for (times, count) in [
-            ([100, 0, 110, 110], 4),
-            ([100, 0, 110, 111], 3),
-            ([100, 0, 111, 100], 2),
-            ([100, 0, 5, 110], 4),
+            ([(100, 100), (0, 0), (100, 110), (110, 110)], 4),
+            ([(100, 100), (0, 0), (100, 110), (110, 111)], 3),
+            ([(100, 100), (0, 0), (100, 111), (100, 100)], 2),
+            // The first one counts, not the newest one next to it.
+            ([(95, 100), (0, 0), (100, 105), (106, 106)], 3),
+            // Segments are deleted in their order, so this one cannot go before the first one anyway.
+            ([(100, 100), (0, 0), (5, 5), (110, 110)], 4),
         ] {
-            for (rest, time) in rests.iter_mut().zip(times) {
-                rest.newest_ms = time;
+            for (rest, (first, newest)) in rests.iter_mut().zip(times) {
+                (rest.first_ms, rest.newest_ms) = (first, newest);
             }
             assert_eq!(
                 plan(&rests, false, &LIMITS),
