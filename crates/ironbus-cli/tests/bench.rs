@@ -701,27 +701,32 @@ fn a_live_run_counts_its_own_messages_only() {
         }
     };
     let has_ended = AtomicBool::new(false);
+    let bench = |count: &str, arguments: &str, expected: f64| {
+        let mut all = vec!["--count", count, "--json", "--addr", addr];
+        all.push("--i-understand-this-is-live");
+        all.extend(arguments.split(' '));
+        let output = run_bench_in(&tmp, &all);
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        assert_eq!(json_number(&report, "produced"), count.parse().ok());
+        let recorded = json_number(&report, "recorded");
+        assert_eq!(recorded, Some(expected), "{arguments}: {report}");
+    };
     publish(500, &has_ended);
+    bench("5", "--mode round-trip", 5.0);
     std::thread::scope(|scope| {
         let _ended = Ended(&has_ended);
         let others = scope.spawn(|| publish(1_000_000, &has_ended));
-        for (arguments, expected) in [
-            ("--mode round-trip", 20.0),
-            ("--mode subscribe", 20.0),
-            ("--mode subscribe --per-message-ack", 20.0),
-            ("--mode subscribe --consume-tier streaming", 20.0),
-            ("--mode subscribe --subjects 2 --filter bench.s0", 10.0),
-        ] {
-            let mut all = vec!["--count", "20", "--json", "--addr", addr];
-            all.push("--i-understand-this-is-live");
-            all.extend(arguments.split(' '));
-            let output = run_bench_in(&tmp, &all);
-            let report = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{arguments}: {output:?}");
-            assert_eq!(json_number(&report, "produced"), Some(20.0), "{report}");
-            let recorded = json_number(&report, "recorded");
-            assert_eq!(recorded, Some(expected), "{arguments}: {report}");
-        }
+        // Each run has more messages than all runs before it, so it cannot do with theirs.
+        bench("10", "--mode round-trip", 10.0);
+        bench("20", "--mode subscribe", 20.0);
+        bench("40", "--mode subscribe --per-message-ack", 40.0);
+        bench("80", "--mode subscribe --consume-tier streaming", 80.0);
+        bench(
+            "160",
+            "--mode subscribe --subjects 2 --filter bench.s0",
+            80.0,
+        );
         assert!(!others.is_finished(), "the others have stopped publishing");
     });
 }

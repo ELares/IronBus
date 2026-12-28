@@ -91,36 +91,25 @@ fn parse_dev_args(args: &[String]) -> Result<DevArgs, CliError> {
     })
 }
 
-/// Prints the `dev` help. It formats the demo + default-port constants so they are "used" on EVERY
-/// target, keeping the non-Unix `-D warnings` build free of `dead_code` (the #288/#99 footgun: a
-/// const read only on the Unix path trips `never used` on the Windows cross-check).
-///
-/// # Errors
-/// Propagates an [`io::Error`](std::io::Error) writing to `out`.
-fn print_dev_help(out: &mut impl Write) -> Result<(), CliError> {
+/// What `ironbus dev --help` prints.
+pub(crate) fn help() -> String {
     let subjects = DEMO_SUBJECTS.join(", ");
-    writeln!(
-        out,
-        "ironbus dev — one-command local quickstart.\n\
-         \n\
-         USAGE:\n    ironbus dev [--seed <n>] [--addr <host:port>] [--health-addr <host:port>]\n\
-         \n\
-         Starts a normal broker on an EPHEMERAL data dir (a temp dir removed on exit — a clean exit\n\
-         AND Ctrl-C/SIGINT/SIGTERM), pre-declares the `{DEMO_STREAM}` stream (subjects: {subjects}),\n\
-         and prints a copy-paste produce/consume snippet pointed at the live broker.\n\
-         \n\
-         --seed <n>          publish <n> synthetic messages into `{DEMO_STREAM}` so `ironbus top`\n\
-                             and `/admin` show instant activity (default: 0).\n\
-         --addr <host:port>  client-wire bind (default: 127.0.0.1:{DEFAULT_DEV_WIRE_PORT}, or an\n\
-                             OS-assigned free port when that is busy).\n\
-         --health-addr <a>   health/admin bind (default: 127.0.0.1:{DEFAULT_DEV_HEALTH_PORT}, same\n\
-                             fallback).\n\
-         \n\
-         The broker binary and data plane are untouched: `dev` spawns the SAME `ironbus serve` and\n\
-         adds only the ephemeral-dir + friendly-defaults + demo-declare + snippet + optional-seed\n\
-         orchestration. Unix only in v1 (the broker is Unix-only)."
-    )?;
-    Ok(())
+    format!(
+        "USAGE:
+    ironbus dev [--seed <n>] [--addr <host:port>] [--health-addr <host:port>]
+
+    Starts a broker to try things out, and prints commands that you can copy. Its messages are in a
+    new folder, which is deleted at the end, also after Ctrl-C. It has the stream `{DEMO_STREAM}` with the
+    subjects {subjects}. Not on Windows.
+
+    --seed <n>  (default: 0)
+        Publishes so many messages to `{DEMO_STREAM}`, so that there is something to see.
+    --addr <host:port>  (default: 127.0.0.1:{DEFAULT_DEV_WIRE_PORT}, or any free port)
+        Where clients connect.
+    --health-addr <host:port>  (default: 127.0.0.1:{DEFAULT_DEV_HEALTH_PORT}, or any free port)
+        Where `ironbus top` finds it, and /metrics and /admin.
+"
+    )
 }
 
 /// Dispatch entry for `ironbus dev`.
@@ -130,9 +119,6 @@ fn print_dev_help(out: &mut impl Write) -> Result<(), CliError> {
 /// up and [`CliError::Internal`] on an orchestration failure; on non-Unix, always
 /// [`CliError::Internal`] (the broker is Unix-only in v1).
 pub(crate) fn run_dev(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return print_dev_help(out);
-    }
     let parsed = parse_dev_args(args)?;
     run_dev_impl(parsed, out)
 }
