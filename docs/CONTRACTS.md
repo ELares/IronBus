@@ -4,20 +4,15 @@ The normative, language-neutral reference for IronBus's on-disk, wire, config, a
 runtime data models. It is the single byte-level contract a Rust struct, a fuzz corpus,
 a CLI decoder, and a future replication peer must all agree with.
 
-This document is DERIVED FROM and CROSS-CHECKED AGAINST the implementation. Where the
-original design draft in [issue #137](https://github.com/ELares/IronBus/issues/137)
-differs from the shipped code, the code is canonical and the divergence is listed in
-[Discrepancies with the original #137 draft](#discrepancies-with-the-original-137-draft).
-Models the draft names but the code does not yet implement are collected under
-[Specified but not yet implemented](#specified-but-not-yet-implemented), so nothing
-aspirational is presented as current fact.
+The code decides. What is said here describes it. A test checks that every error code is listed here,
+and a script notices each change of the frame tags and of the layout on the disk
+([compat/versions.md](compat/versions.md)).
 
 ## Conventions
 
 - Every multi-byte on-disk and wire field is little-endian. There are no variable-length
   integers (varints) anywhere in the shipped format: every length is a fixed-width
-  little-endian `u8`, `u16`, `u32`, or `u64`. (The draft posited LEB128 varints on the
-  wire; the implementation does not use them. See the discrepancies section.)
+  little-endian `u8`, `u16`, `u32`, or `u64`.
 - Field types are language-neutral: `u8`, `u16`, `u32`, `u64`, `bytes`, `enum` (a
   fixed-width tag), `string` (UTF-8 bytes, no NUL terminator unless stated).
 - `CRC32C` is Castagnoli CRC-32. `xxh3-64` is XXH3 64-bit.
@@ -796,11 +791,8 @@ test in `frame.rs`. They start at 1 and are contiguous.
 | 20  | `PubAckDuplicate` | server to client | the durable `offset` of the message that is there already, as an 8-byte LE u64 (a benign dedup hit, #33), or that of the producer's last message if it numbers them (#638): same body shape as `PubAck`, `duplicate = true` by the frame type alone, `rc = 0` |
 | 21  | `GapMarker` | server to client | `GapMarkerBody` (25 bytes, below): a permanently-absent offset span `[from, to)` + `bytes_skipped` + reason (#346). The consumer-visible, per-consumer OPT-IN twin of `Truncated` (tag 18); sent only to a consumer that advertised the capability, in place of `Truncated`, so an old consumer never receives it |
 
-Tags **22 through 49** were appended after the v1 core set above, under the same append-only
-rule (no existing tag's meaning ever changed). Their authoritative byte-level body layouts
-live in the `ironbus-proto` rustdoc on each variant (the normative encoder/decoder — restating
-all 28 body specs here is the duplication that lets tables rot); this table freezes the tag
-numbers, planes, and purposes:
+The tags from **22** on came later, under the same rule: no tag ever changes its meaning. How their
+bodies look is said at each variant in `ironbus-proto`, and not again here. This is what they are for:
 
 | tag | FrameType | plane / direction | purpose |
 |-----|-----------|-------------------|---------|
@@ -840,9 +832,7 @@ numbers, planes, and purposes:
 `from_u8` returns `None` for tag 0 and for tags 54 and above (unknown, still framed by the
 envelope). The tag map is HASH-PINNED by the registry gate (the `frame-tags-sha256` sentinel
 in [compat/versions.md](compat/versions.md)): a tag addition cannot land without re-pinning
-the registry and updating this table in the same commit. (This paragraph previously froze the
-vocabulary at "22 and above" while the code shipped through 49 — the pin exists so this file
-can never silently contradict `frame.rs` again.)
+the registry and updating this table in the same commit.
 
 The dedup-hit response (#33) deliberately uses the NEW append-only tag 20 rather than mutating the
 frozen `PubAck` (tag 14) body: a fresh produce answers `PubAck` (tag 14) and a dedup hit answers
@@ -1332,8 +1322,7 @@ default. The shared literal grammar (durations `{ms,s,m,h,d}`, binary byte sizes
 reject-unknown-key-with-a-did-you-mean rule, `--allow-unknown-config`, and the coupled-set
 validators live in `ironbus-core::config`. SIGHUP reads the file again
 ([CONFIG.md](CONFIG.md#what-a-reload-does), #380).
-SIGINT/SIGTERM remain the graceful stop (#195). The MUTATING wire `CONFIG SET` admin verbs need the #106 auth and
-are deferred (no unauthenticated remote config mutation). See the discrepancies section.
+SIGINT/SIGTERM remain the graceful stop (#195). No request can change the configuration.
 
 ### EngineConfig (runtime config struct)
 
@@ -1527,150 +1516,6 @@ shipped `LossEvent` IS the canonical per-skip SkipEvent) and the v1-stays decisi
 
 ---
 
-## Discrepancies with the original #137 draft
-
-The #137 issue body contains a draft table. The following entries differ from the shipped
-code; the code is canonical.
-
-### Wire protocol (the largest divergence)
-
-- **Framing.** The draft framed every frame as `body_len varint, verb u8, body`, with
-  header lists as `varint count` then `[u8 key_id][varint val_len][bytes val]`. The
-  implementation uses `len: u32 LE, type: u8, body` and has NO varints and NO header
-  lists anywhere. All lengths are fixed-width little-endian.
-- **Verb tag numbers are completely different.** The draft assigned verb numbers like
-  `PUB 0x01`, `SUB 0x02`, `ACK 0x03`, `NACK 0x04`, `MSG 0x05`, `FLOW 0x06`, `INFO 0x07`,
-  `CONNECT 0x08`, `PING 0x09`, `PONG 0x0A`, `ERR 0x0B`. The frozen implementation tags are
-  `Connect 1`, `Info 2`, `Ping 3`, `Pong 4`, `Pub 5`, `Sub 6`, `Unsub 7`, `Ack 8`,
-  `Nack 9`, `Flow 10`, `Ok 11`, `Err 12`, `Deliver 13`, `PubAck 14`, `AckStatus 15`,
-  `FlowEnd 16`, `DeadLetter 17`, `Truncated 18`, `CumulativeAck 19`, `PubAckDuplicate 20`,
-  `GapMarker 21`. None of the draft's numbers match.
-- **Deliver/MSG.** The draft's `MSG` carried `offset, attempt, header list, key, payload`.
-  The real `DeliverBody` carries `offset, generation, flags, timestamp_ms, key, headers,
-  payload` and has NO `attempt` field on the wire.
-- **Ack.** The draft's `ACK` was `offset, lease_id`. The real `AckBody` is
-  `op, offset, generation, delay_ms` (a fixed 25 bytes), and the op multiplexes
-  ack/nack/term/progress (so `NACK` is not a separate sent frame; it is an `Ack` with op 1).
-- **Pub.** The draft's `PUB` had a `flags` byte plus a header list (msg-id/trace-id/
-  timestamp) and varint key/payload lengths. The real `PubBody` is `flags, timestamp_ms,
-  u16-len key, u16-len headers, payload` with NO header list and NO message-id field.
-- **PubAck.** The draft carried it "on ACK 0x03 server-to-client" with an optional
-  `dedup_hit`. The implementation gives `PubAck` its own frame tag (14), and its body is
-  exactly the 8-byte LE offset (no `dedup_hit`). This resolves the draft's open decision
-  about whether PubAck deserves its own verb: it does (#179).
-- **Connect/Info.** The draft's `CONNECT` carried `queue_name, auth_method, auth_blob,
-  stream_id, max_frame_size` and `INFO` carried a version, negotiated max frame size, and a
-  capabilities header list. The implementation now carries the per-consumer CREDIT negotiation
-  (#292: the client's requested credit in `Connect`, the server's advertised defaults/caps and the
-  negotiated value in `Info`; see `ConnectBody`/`InfoBody` above) plus the first per-consumer
-  CAPABILITY bit (#346: the gap-marker capability, `Connect` bit 2 / `Info` bit 2), in a versioned,
-  length-prefixed, forward-compatible body. The OTHER draft fields (`auth_method`/`auth_blob`, the
-  reserved `stream_id`, a negotiated `max_frame_size`, and the `wire_protocol_version` integer) are
-  still NOT on the wire; the body framing is designed so they can be appended as future fields without
-  a re-break. The empty-body case stays valid in both directions (an old peer).
-- **Sub.** The draft's `SUB` carried `consumer, credit, start_mode, start_offset` and a
-  close flag. The real `SubBody` is just the work-group name (the whole body). There is no
-  start-mode/start-offset selector and no in-frame credit; `Unsub` is its own frame (tag 7).
-- **Flow.** The draft's `FLOW` carried `direction, credit-or-bytes_per_sec, pause`. The real
-  `Flow` body is a single 4-byte LE u32 credit. There is no producer-flow direction, no
-  bytes-per-second, and no pause flag.
-- **Frames present in code but absent from the draft:** `Ok` (11), `AckStatus` (15),
-  `FlowEnd` (16). These are real frozen tags. `DeadLetter` (17) and `Truncated` (18) exist
-  in both but with different tag numbers and bodies than any draft assignment.
-- **Error.** The draft's `ERR` carried a `u16 code` plus a UTF-8 reason. The real `Err`
-  body is just a UTF-8 message (no numeric code field).
-
-### On-disk record and segment
-
-- **`magic`.** The draft and code agree on `0x4942`.
-- **`header_crc` range and trailer.** The draft said `header_crc` covers `[0, 32)` and the
-  8-byte trailer is `body_crc, total_len`; the code agrees.
-- **xxh3-64 placement.** The draft said payloads "above 64 KiB" carry the xxh3-64 "in the
-  header region". In the code the threshold is "at or above 64 KiB" measured on the STORED
-  body, and the field sits IMMEDIATELY BEFORE the trailer (not in the header region), gated
-  by the `HAS_XXH3` flag and counted in `total_len`.
-- **SegmentHeader fields.** The draft listed `magic, version, checksum_algo, flags,
-  segment_id, base_seq, created_unix_ms, generation`, with reserved bytes after, and said
-  the CRC scope was unstated. The code has `magic, version, checksum_algo, flags,
-  segment_id, base_seq, base_offset, created_unix_ms` then reserved `[44, 60)`, with
-  `header_crc` over `[0, 60)`. There is NO `generation` field; there IS a `base_offset`
-  field the draft omitted.
-- **SegmentFooter fields and widths.** The draft listed `record_count: u64, last_seq: u64,
-  footer_crc, reserved` and called `record_count`/`last_seq` the only seek-relevant fields.
-  The code footer is `magic (0x4653), version, checksum_algo, segment_id, last_seq: u64,
-  record_count: u32, reserved [24,28), footer_crc` over `[0, 28)`. `record_count` is a
-  u32 (not u64), and the footer carries a magic, version, checksum_algo, and `segment_id`
-  the draft did not list.
-
-### Consumer-state, lease, and DLQ
-
-- **`ConsumerStateEvent` is not implemented.** The draft's append-only per-consumer event
-  log (`event_type, offset, attempt, lease_id, fence_token, timestamp, crc`) does not exist.
-  Durable consumer state today is the `AckCursor` snapshot in a two-slot checkpoint
-  (committed watermark plus a run-length acked-ahead set), PLUS a separate two-slot
-  per-message attempt-count snapshot (#358), not an event log.
-- **The per-message delivery-attempt count IS durable (#358).** It was formerly in-memory
-  and reset on restart; it is now persisted as a compact `{offset -> attempt}` map of the
-  in-flight entries, in its own two-slot CRC checkpoint (`attempts.ckpt` for the default
-  group, `attempts-<hex>.ckpt` for a named group), written on the cursor-checkpoint cadence.
-  On open the lease table resumes each redelivery near its true attempt number, so `MaxDeliver`
-  routes a poison record to the DLQ after at least `MaxDeliver` attempts TOTAL across an
-  unclean restart (at most `MaxDeliver` plus the redeliveries not yet checkpointed when the
-  crash hit). The count advances on the checkpoint cadence, so a crash replays only the
-  un-checkpointed tail and never regresses below the durable floor, so a poison can no longer
-  redeliver unboundedly across reboots. The map is bounded by `max_in_flight` per group. A torn or missing
-  snapshot degrades to "resume at attempt 1" (the historical behavior) and never blocks open.
-- **`Lease` shape.** The draft's runtime `Lease` had `lease_id, consumer, offset, attempt,
-  granted_unix_ms, visibility_deadline_ms, fence_token`. The implemented fencing token is
-  `LeaseToken { offset, generation }`; the internal lease tracks `generation, attempt_start,
-  deadline, deliveries` in monotonic nanoseconds. There is no separate `lease_id`/`fence_token`
-  pair (the draft's open decision about unifying them is moot: there is one `generation`),
-  and no `consumer` string on the token.
-- **`DlqEntry`/dead-letter move shape.** The draft's `DlqEntry` was `source_offset,
-  original_enqueue_unix_ms, attempts, reason enum, dlq_offset`. The real DLQ record stores
-  its metadata as a `DLQ1`-magic headers prefix (`magic, source_offset: u64, attempt: u32,
-  group_len: u16, orig_headers_len: u16`, then the group name and original headers) and the
-  decoded `DlqEntry` carries `dlq_offset, group, source_offset, attempt, timestamp_ms, key,
-  headers, payload`. The reconciliation key is `(group, source_offset, attempt)`. The
-  original enqueue timestamp IS preserved (as the record's `timestamp_ms`), matching the
-  draft's intent, but there is no separate `reason` enum field in the on-disk DLQ record
-  (the dead-letter reason is a wire-only advisory field).
-
-### Reports
-
-- **`RecoveryReport` and `SkipEvent` are not implemented as drafted.** The draft's
-  `RecoveryReport` (with `shutdown_type, checkpoint_seq, records_validated, bytes_truncated,
-  loss_bound_*`, ...) and `SkipEvent` (with `reason_code, lost_offset_start/end, resync_offset,
-  mode`, ...) do not exist. The shipped artifact is `LossReport { schema_version, events }`
-  with `LossEvent { segment_id, byte_offset_start, byte_offset_end, bytes_skipped,
-  records_lost_estimate, reason_code }`.
-- **`ReasonCode` values differ.** The draft's `SkipEvent.reason_code` enumerated
-  `RecordCrcMismatch, SegmentHeaderBad, InvariantViolation, TornTailTruncated,
-  ScrubberSuspect`. The implemented `ReasonCode` is `TornTail (1), CorruptRecordHeader (2),
-  CorruptRecordBody (3), CorruptSegmentHeader (4), SequenceGap (5), ScrubberSuspect (6)`.
-  The draft names map onto the frozen ones: `TornTailTruncated` -> `TornTail`,
-  `RecordCrcMismatch` -> `CorruptRecordHeader`/`CorruptRecordBody` (split by where the
-  checksum failed), `SegmentHeaderBad` -> `CorruptSegmentHeader`, `InvariantViolation` ->
-  `SequenceGap` (the concrete invariant recovery enforces inline), and `ScrubberSuspect` is
-  appended as code 6 for the at-rest scrubber (#92). The full mapping is in the
-  [loss-report.v1 schema doc](schemas/loss-report.v1.md#skipevent-the-shipped-lossevent-is-the-canonical-per-skip-schema).
-
-### Config
-
-- **TOML config FILE: IMPLEMENTED (#382).** The `Config` TOML (the frozen tables
-  `[durability]`, `[storage]`, `[retention]`, `[backpressure]`, `[delivery]`, `[network]`, the
-  reserved `[observability]`/`[auth]`/`[compression]` sections, of which only
-  `observability.log_level` is wired, the bare `profile`
-  key, the duration/size unit grammar, the hot/cold/coupled tags, and `--allow-unknown-config`)
-  is now wired: `serve --config <path>` slots the file between env and default (precedence
-  `flag > env > FILE > default`). The repository carries the pure-Rust `toml` dependency. The
-  DEFERRED residuals are the MUTATING wire `CONFIG SET`/`SAVE` admin verbs (they change runtime
-  state and need the #106 connection-scoped auth, so there is no unauthenticated remote config
-  mutation surface). The read of the materialized config ships, and so does
-  [a reload](CONFIG.md#what-a-reload-does) with SIGHUP (#380).
-
----
-
 ## Semantics error codes (the conformance taxonomy)
 
 Source: `crates/ironbus-server/src/codes.rs` (issue #35).
@@ -1772,36 +1617,14 @@ this one suite.
 
 ---
 
-## Specified but not yet implemented
+## What there is not
 
-These models appear in the #137 draft (or the README/diagram) but are not present in the
-code today. They are aspirational and MUST NOT be treated as a current byte contract.
-
-- **OffsetIndexEntry / `.index` sidecar.** The draft's derived 8-byte offset index is not
-  persisted; the offset seek index is the resident sparse `SegmentIndex` (#537), rebuilt
-  from the durable frames on reopen rather than written as a `.index` file. (The
-  `.tindex` TIME index sidecar, by contrast, IS now built — see `### .tindex
-  timestamp-index sidecar` above, #772.)
-- **CurrentPointer / `current` file.** The draft's minimal `active_segment_id,
-  active_base_offset, last_flushed_offset, crc` pointer is not implemented; recovery scans
-  the directory and per-segment checksums directly.
-- **ManifestEdit / `manifest-NNNNNN`.** The draft's advisory append-only manifest
-  (`edit_type, segment_id, base_seq, timestamp, crc`) is not implemented; the directory
-  scan plus per-segment checksums is the only source of truth.
-- **ConsumerStateEvent log under `consumers/<name>/`.** Not implemented (see the
-  discrepancies). Durable consumer state is the `AckCursor` checkpoint snapshot plus the
-  per-message attempt-count checkpoint snapshot (#358), not an append-only event log.
-- **RecoveryReport and SkipEvent.** Not implemented as drafted; `LossReport`/`LossEvent`
-  is the shipped artifact (see the discrepancies).
-- **TOML Config document.** IMPLEMENTED (#382): the `--config` file, the literal grammar, the
-  strict typed-key validation, the coupled-set validators, and
-  [a reload](CONFIG.md#what-a-reload-does) with SIGHUP (#380) ship. The deferred half is the
-  authed mutating wire `CONFIG SET`/`SAVE` verbs (#106). See the discrepancies section.
-- **Wire verbs from the draft with no implementation:** the auth handshake fields in
-  `Connect` (`auth_method`, `auth_blob`, `stream_id`, `max_frame_size`), the `Info`
-  capabilities list, the `Sub` start-mode/start-offset selector, and the producer-flow
-  (`PFLOW`)/pause direction of `Flow`. The `Connect`/`Info` bodies now carry the #292 per-consumer
-  CREDIT negotiation (above); the auth fields, `stream_id`, a negotiated `max_frame_size`, the
-  `wire_protocol_version` integer, and the capability bitset are still future work, appendable as
-  future fields of the versioned handshake body. The `Sub` selector and producer flow control remain
-  unimplemented.
+- **No version of the protocol, and no longest frame, that client and broker agree on** (#762). They tell
+  each other what they can do with single flags in `Connect` and `Info`.
+- **No flow control towards producers.** [FLOW_CONTROL.md](FLOW_CONTROL.md), part 2, is a design for it.
+- **No request that changes the settings of the broker.** It reads its file again with SIGHUP
+  ([CONFIG.md](CONFIG.md#what-a-reload-does)).
+- **No history of what consumers have done.** The broker saves what a group has confirmed, and how often
+  it has got a message, but not the single steps.
+- **No other files next to a log** than those above. [WAL.md](WAL.md#what-there-is-not) says what one could
+  look for there.

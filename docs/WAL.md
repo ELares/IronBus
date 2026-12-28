@@ -5,24 +5,16 @@ on-disk files are created, sealed, and retired. It is derived from and cross-che
 against the source (the README and the code are both canonical; where they differ the
 code wins, and those divergences are flagged below).
 
-It is a behavior document, not a byte-layout reference. For the exact on-disk record,
+It describes the behavior, not the bytes. For the exact on-disk record,
 segment, checkpoint, and DLQ byte layouts see [CONTRACTS.md](CONTRACTS.md); for the
 shared invariants (I1 to I8) and the canonical glossary see
 [INVARIANTS.md](INVARIANTS.md). The two frozen storage decisions this builds on are
 [ADR 0001 (the active segment is the WAL)](adr/0001-log-is-wal.md) and
 [ADR 0002 (v1 never recycles a segment id)](adr/0002-segments-never-recycled-in-v1.md).
 
-Two things up front, because the design issue (#135) describes more than ships today:
-
-- A large part of #135 is a *plan*, not the current code. This document marks every
-  claim as IMPLEMENTED or SPECIFIED-BUT-PENDING, and there is a dedicated
-  [Specified but not yet implemented](#specified-but-not-yet-implemented) section and a
-  [Discrepancies with the #135 design intent](#discrepancies-with-the-135-design-intent)
-  section. Each pending item was verified absent in the source, not merely omitted.
-- Source of record: the storage layer is in
-  `crates/ironbus-storage/src/{log,segment,checkpoint,dlq,loss,naming}.rs`, the record
-  framing in `crates/ironbus-core/src/{format,codec}.rs`, and the produce/cursor/reap
-  wiring in `crates/ironbus-server/src/engine.rs`.
+The code is in `crates/ironbus-storage/src/{log,segment,checkpoint,dlq,loss,naming}.rs`, the framing
+of the records in `crates/ironbus-core/src/{format,codec}.rs`, and what the broker does with it in
+`crates/ironbus-server/src/engine.rs`.
 
 ---
 
@@ -41,10 +33,8 @@ segment file (`SegmentWriter::sync` -> `RandomAccessFile::sync_data`). The engin
 `Engine::produce` (`engine.rs`) does exactly this: append, then `log.sync()`, and only
 then return the offset, so a producer's ack is post-fsync (invariant I2,
 ack-implies-durable, in INVARIANTS.md). There is one append path and one durability
-barrier, not two structures to reconcile on recovery. The full durability CONTRACT this
-grounds (the v1 single-`sync`-level guarantee, the crash and ack-ordering tests that
-prove it, and the relaxed `interval` / `async` levels that are SPECIFIED but not shipped)
-is in [DURABILITY.md](DURABILITY.md).
+barrier, not two structures to reconcile on recovery. What exactly the broker promises,
+the tests for it, and the levels that promise less are in [DURABILITY.md](DURABILITY.md).
 
 Why one path: the only durable artifact is the log, so recovery is replay of the log
 itself, not a WAL-versus-store reconciliation. The cost (and benefit) is that the
@@ -119,8 +109,9 @@ directory of self-describing files is the authority, no manifest required").
   at-least-once safe) but never advances to a torn or invented one.
 - Created: `cursor.ckpt` is created (and the directory fsynced) on `Engine::open` if
   absent. A named group's file is created lazily on its first checkpoint write.
-- Reaped: never deleted by IronBus. They are tiny fixed-size files, overwritten in
-  place, not retired.
+- Deleted: only with their group. `ironbus group rm` removes a group, and with
+  `--group-expiry-ms`, which is off by default, the broker removes those that nobody uses
+  any more. The file of the default group always stays.
 - Elsewhere: a named stream, a partition and a priority level have the files of their own
   groups in their own directories.
 
@@ -173,10 +164,9 @@ directory of self-describing files is the authority, no manifest required").
   use (`checkpoint.rs`). Its payload is a 4-byte magic (`IBDD`) plus a little-endian
   `u32` layout version. A torn slot fails its CRC and is ignored, exactly like a torn
   cursor.
-- **Layout version 1** is today's layout, described in items 1–5 above: the root log is
-  the default stream `""`, with `cursor*.ckpt`, `counters.ckpt`, the `quarantine/`
-  forensic subdir, and the `dlq/` subdir. The marker also **reserves** a future
-  `streams/` subtree for per-stream logs (M2-I2); that subtree is NOT created here.
+- **Layout version 1** is today's layout. The log of the default stream `""` is in the
+  data directory itself, with its files from above. All others are in
+  [folders of their own](#the-folders).
 - Created/checked: `Log::open` reads the marker before any recovery. **Absent** (a
   pre-marker data dir from before #562) is treated as layout v1 and the marker is
   written — a safe, idempotent upgrade, because an existing single-log deployment is
@@ -235,11 +225,25 @@ Besides these there are the delivery counts of the groups (`attempts.ckpt`,
 `attempts-<hex>.ckpt`), the subject bindings (`bindings.ckpt`), how far dead letters were put
 back (`<target>-redrive.ckpt`), and a sparse time index for each finished segment
 (`seg-<id>.tindex`), which can be built again from the segment. [CONTRACTS.md](CONTRACTS.md)
-describes them. There is no `current` pointer file; the only manifest is the opt-in
-tiered-storage `cold-manifest.ckpt` above (section 7), and it is absent from any log that
-never offloads.
-The Kafka-style per-record/per-segment INDEX manifest remains absent (see
-[below](#specified-but-not-yet-implemented)).
+describes them.
+
+### The folders
+
+The broker makes a folder when it needs it for the first time. `<hex(name)>` is the name of the
+stream in hexadecimal digits.
+
+| Folder | What is in it |
+| --- | --- |
+| `streams/<hex(name)>/` | The log of a named stream, and what its groups have confirmed. With `--storage-mode shared-wal`, only the latter |
+| `pstreams/<hex(name)>/p-<number>/` | The same for each partition of a stream |
+| `prstreams/<hex(name)>/p-<number>/` | The same for each priority level |
+| `shared-wal/` | The one log for all named streams with `--storage-mode shared-wal` |
+| `dlq/` | Dead letters, next to the log that they come from. With `--dead-letter-exchange`, other names are possible |
+| `txn/` | Transactions that are open, and the results of the last ones |
+| `quarantine/` | Copies of what was damaged ([RECOVERY.md](RECOVERY.md), section 3.2) |
+| `dicts/` | Dictionaries for the compression with zstd |
+| `metaraft/`, `replicas/` | For a cluster |
+| `geo/`, `leaf/`, `leaf-hub/`, `federation/` | Copies of streams from and for other brokers |
 
 ---
 
@@ -414,11 +418,10 @@ three composable bounds
 
 A sealed segment is eligible when *any enabled* bound says it should go, but eligibility
 never overrides consumer safety. The reaper deletes a segment only if every record in it
-is below the protect floor, which the engine passes as the **minimum committed offset
-across every work-group** (`min_committed_offset`), so the slowest group's unconsumed
-records are never reaped. The default group always exists, so the floor is well-defined;
-a fresh group at offset 0 keeps the floor at 0 (reaping nothing) until it consumes
-something.
+is below the protect floor, which is what the slowest group has confirmed
+(`Engine::first_needed`), so messages that a group still needs are never reaped. This also
+counts for a group that has no consumer at the moment. A group that nobody has ever used, such
+as the default one at first, needs nothing.
 
 Crash-safety and accounting (the same for `reap`, `reap_to_size`, and
 `reap_oldest_forced`): a segment file is only unlinked once the removal of the one before
@@ -514,12 +517,6 @@ watermark did not advance. The checkpoint is an optimization: it may lag the tru
 committed cursor (a crash then redelivers a few already-processed messages) but never
 records an offset that was not committed.
 
-Note: in the shipped code the checkpoint records the *consumer* cursor. The #135
-"recovery checkpoint (durable point)" that gates segment deletion is a different,
-not-yet-implemented watermark (see below). Today the segment-deletion gate is retention
-plus the slowest-consumer cursor (the protect floor), with no separate durable-point
-watermark on top.
-
 ---
 
 ## The knobs
@@ -539,128 +536,27 @@ All of these are `ironbus serve` flags (`crates/ironbus-cli/src/main.rs`), mappe
 | `--checkpoint-interval` | `EngineConfig::checkpoint_interval` | 1024 | Checkpoint the cursor after it advances this many offsets. |
 | `--disk-full-policy` | `EngineConfig::disk_full_policy` | `drop-new` | What happens to a produce at the byte cap or on a full disk: `drop-new` (shed) or `drop-oldest` (force-reap the oldest sealed segments, then accept). |
 
-The 8 MiB edge segment size (`EDGE_SEGMENT_BYTES` in `core/src/format.rs`) is now
-selectable via the shipped profile switch (#87): `serve --profile edge-tiny` sets it,
-or pass `--max-segment-bytes 8388608` explicitly (see the discrepancies section).
+The profile `edge-tiny` has segments of 8 MiB (`EDGE_SEGMENT_BYTES` in `core/src/format.rs`).
 
 ---
 
-## Specified but not yet implemented
+## What there is not
 
-Each item below is described in #135 (or the README) but was verified ABSENT in the
-source as of this document. They belong to the seal-then-retire *plan*, not the shipped
-code.
-
-- **The offset `.index` sidecar** is still in-memory only: the offset seek index is the
-  resident sparse `SegmentIndex` (#537), rebuilt from the durable frames on reopen, not a
-  persisted `.index` file.
-- **The `.tindex` time index sidecar is now BUILT (#772).** The seal path finalizes and
-  fsyncs a derived `seg-<id>.tindex` beside each sealed segment: a sparse
-  `(offset, exclusive prefix-max timestamp)` anchor list (one anchor per
-  `LogConfig::tindex_stride_records` records, default 1024) that resolves a wall-clock
-  seek to a starting offset in `O(log n)`. It is a DERIVED, REBUILDABLE accelerator — the
-  segment records are the source of truth, so a missing, torn, or corrupt `.tindex` is
-  rebuilt from a segment scan (`SegmentReader::time_anchors`), never failing a log open
-  and never gating durability, and it is a SEPARATE file so it never perturbs the segment
-  `.log` bytes. The build/seek/format live in `crates/ironbus-storage/src/tindex.rs` and
-  `log.rs`; the wire seek is the additive `start_time_ms`/`end_time_ms` on `StreamFetch`.
-- **A `current` pointer file.** #135's seal "advances the `current` pointer atomically
-  (write-temp, rename, fsync parent dir)." There is no pointer file; the active segment
-  is simply the highest-id `seg-*.log` in the directory.
-- **A manifest / manifest edit log.** #135 has the reaper and append actor mutate a
-  manifest. There is none, by design: `naming.rs` states the directory of
-  self-describing files is the authority.
-- **Generation-stamped recycling.** #135 recycles up to 2 sealed-then-deleted files.
-  Recycling does not exist, by decision: ADR 0002 forbids recycling a segment id in v1,
-  pinned by the test
-  `segment_ids_increase_monotonically_and_are_never_recycled`. There are no generation
-  tags in the segment header; with ids never reused, none is needed. Preallocation, by contrast, is now IMPLEMENTED
-  (#330): the space of the active segment is reserved ahead of its records, in steps up to
-  the roll size, through the `RandomAccessFile::preallocate` seam (Linux `fallocate`,
-  macOS `fcntl(F_PREALLOCATE)`, falling back to grow-on-append), per the design in
-  [PREALLOCATION.md](PREALLOCATION.md).
-- **A dedicated append actor + commit thread, group-commit batching, admission
-  credits.** The single append actor and group-commit batching are now SHIPPED (#177):
-  `actor.rs` owns the `Engine`, drains a batch of queued produces, and issues one
-  `fdatasync` per drained batch (the storage "one write plus one sync per group"). The
-  fsync-headroom admission credits are also now SHIPPED (#378): the opt-in
-  `--wal-fsync-headroom-bytes` (default `0` = off) bounds the un-fsynced write frontier.
-  What is still NOT present from the #135 sketch is the explicit 1 MiB group-commit byte
-  cap (the actor drains whatever is available each pass rather than to a byte target);
-  the bounded `sync_channel` provides backpressure in its place. A separate commit
-  thread distinct from the append thread is not split out.
-- **A separate recovery-checkpoint (durable-point) deletion watermark.** #135 gates
-  deletion on the minimum of three watermarks, one of which is a `(durable_seq,
-  durable_offset)` durable point published by a checkpointer on every roll / 1000 ms
-  debounce / >= 4 MiB advance. The shipped checkpoint records the consumer cursor only;
-  deletion is gated by retention bounds and the slowest-consumer protect floor, with no
-  separate durable-point watermark and no debounce/byte-advance trigger.
-- **A 90% disk high-water-mark forced reaper run and a periodic janitor timer.** #135's
-  reaper is event-driven on every seal plus a 60 s age timer plus a forced run at 90%
-  disk. The shipped reap runs after each successful produce, and before one is rejected at
-  the byte cap or because no more than `min_free_bytes` would stay free. The `DropOldest`
-  reclaim loop follows only then. Without a produce, the thread of the engine goes through
-  all open streams every ten seconds, or every eighth of `max_age_ms` if that is shorter
-  (but at least a second).
-- **`retention.consumer_safe` toggle and a per-consumer max-lag escape hatch.** #135
-  exposes a `consumer_safe` flag (and an open question about a lag escape hatch).
-  Consumer-safe retention (`Log::reap`) is always consumer-safe; the *only* way to delete
-  below a lagging cursor today is the explicit `DropOldest` disk-full policy, which then
-  emits the truncation signal. There is no `consumer_safe` config field.
-- **An archival offload sink.** #135 mentions an archival sink (`WAL_ttl_seconds` analogue,
-  a `state=1 offloaded` enum). It does not exist; there is no offload. (The optional, opt-in,
-  key-based COMPACTOR that #135 mentioned alongside it is now IMPLEMENTED, #337; see the
-  retention-and-compaction note below.) The archival offload sink remains unspecified.
-- **A `quarantined` segment side-state.** The README and the resilience story mention
-  quarantining an unreadable segment. The lifecycle states in code are active / sealed
-  (plus reaped); a corrupt segment surfaces a typed `StorageError` at scan time rather
-  than entering a persisted `quarantined` state.
-
----
-
-## Discrepancies with the #135 design intent
-
-These are places where the implementation and the #135 text diverge in a way worth
-flagging (beyond the simply-not-yet-built items above). The code wins.
-
-- **"Edge profile" is now a real profile switch.** #135 and the README say segments
-  default to 64 MiB "or 8 MiB on the edge profile." Profile selection is now SHIPPED
-  (#87): the default stays 64 MiB (the `balanced` preset), and
-  `serve --profile edge-tiny` selects the 8 MiB `EDGE_SEGMENT_BYTES` segment size (an
-  explicit `--max-segment-bytes` still overrides it).
-- **Segment roll is by size only; the 24 h / age roll is not on the active segment.**
-  #135 and the README say a segment rolls at "64 MiB or 24 h, whichever comes first"
-  (and `DEFAULT_SEGMENT_ROLL_HOURS = 1` exists as a constant). `Log::append` rolls on the
-  size cap only. Time appears only in *age retention* (`max_age_ms`). That also finishes
-  the active segment in time, as described above.
-- **The seal-state machine is two states, not six.** #135 specifies
-  `active -> sealing -> sealed -> eligible -> deleting -> deleted` plus `recycled` and
-  `quarantined`. The code has active and sealed segments and an unlink; the intermediate
-  states, the recycle state, and the quarantine state are not modeled.
-- **Deletion is gated by two watermarks, not three.** #135's "minimum of checkpoint,
-  retention, and slowest-cursor" reduces, in code, to retention bounds AND the
-  slowest-consumer protect floor. There is no separate durable-point checkpoint watermark
-  in the deletion gate.
-- **The `LossReport` reason for a sequence gap differs between the schema and the
-  recovery path.** `loss.rs` defines `ReasonCode::SequenceGap` (code 5) for a
-  checksum-valid record with an out-of-order sequence, and its doc says the segment is
-  "abandoned at that record." But the recovery scan (`scan_body_streaming` in
-  `segment.rs`) treats an out-of-order-but-valid frame as a hard
-  `StorageError::RecoveredSequenceMismatch` (recovery fails) rather than emitting a
-  `SequenceGap` loss event and continuing. So `SequenceGap` is defined in the schema but
-  not produced by the current recovery path; the reasons recovery actually emits are
-  `TornTail`, `CorruptRecordHeader`, and `CorruptRecordBody`. (`ReasonCode::CorruptSegmentHeader`,
-  code 4, never stands for a loss: a bad segment header is restored or fails the open with a typed
-  `StorageError`, see RECOVERY.md section 3.4.)
-- **The README's "spill to disk then shed" is, for a single durable log, just "shed."**
-  There is no second spill buffer to spill *into*; the active segment is already on disk,
-  so "spill then shed" collapses to: keep appending until the byte cap or until the disk is
-  full, then drop-new (or drop-oldest). This is consistent with ADR 0001 (one log, no second structure), but
-  the "spill" wording can mislead.
-- **The DLQ is not retained/reaped.** #135 treats every sealed segment as reapable under
-  the three watermarks. The DLQ sink's log is opened with no byte cap and is not on the
-  produce-path retention loop, so its segments are not auto-retired (intentional: poison
-  records are durable evidence).
+- **No file with an index of the offsets.** The index is in memory (`SegmentIndex`, #537). The broker
+  builds it from the records when it reads a segment for the first time.
+- **No file that says which segments count.** That is what the names and the headers of the files are
+  for. The active segment is the one with the highest id. Only segments in the cold store are in a
+  list ([section 7](#7-the-cold-manifestckpt-tiered-storage-manifest-643-opt-in)).
+- **No id is used twice.** So no segment needs a number for its generation
+  ([ADR 0002](adr/0002-segments-never-recycled-in-v1.md)).
+- **No limit for the age of the active segment**, unless there is a retention by age
+  ([above](#retention-deleting-whole-sealed-segments)). Else only its size ends it.
+- **No setting by which retention deletes what a group still needs.** Only
+  `--disk-full-policy drop-oldest` does that, and the group is told.
+- **No cleaning of the dead letters.** They are there so that somebody looks at them. `ironbus dlq purge`
+  deletes them.
+- **No state for damaged segments.** The broker gives up the damaged messages one by one, and goes on
+  with the others ([RECOVERY.md](RECOVERY.md), section 3).
 
 ---
 
