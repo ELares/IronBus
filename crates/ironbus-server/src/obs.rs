@@ -10,8 +10,7 @@
 //!
 //! OTLP span export is FEATURE-GATED behind the non-default `otlp` Cargo feature and OFF at runtime
 //! by default: the default-shipped binary and the size-optimized `edge-min` build carry ZERO
-//! opentelemetry dependencies. Head-based sampling defaults to 0.0 (no spans exported) while
-//! ERROR/WARN events are always recorded; export goes through a BOUNDED LOSSY queue
+//! opentelemetry dependencies. Export goes through a BOUNDED LOSSY queue
 //! ([`BoundedSpanQueue`]) that DROPS and COUNTS spans rather than blocking the thread-per-core core,
 //! so a slow or unreachable collector can never stall a produce. The bounded-lossy queue and its
 //! drop counter are REAL and dep-free; they exist (and are tested) whether or not the `otlp` feature
@@ -22,19 +21,21 @@
 //! exporter, and the compile-out, so "off = zero cost" is a structural property, not a runtime
 //! promise.
 
+use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
+use ironbus_core::trace_context::TraceParent;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::{reload, Registry};
 
-/// The default head-based trace sampling ratio (#16, #99): `0.0` means no spans are exported on the
-/// edge profile, the leanest default. ERROR and WARN events are recorded regardless (see
-/// [`SpanRecord::force_recorded`]), so a degraded box is never sampled into silence.
-pub const DEFAULT_SAMPLE_RATIO: f64 = 0.0;
+/// The default head-based trace sampling ratio (#16, #99): spans about all messages, if the broker sends any. By default, it
+/// does not.
+pub const DEFAULT_SAMPLE_RATIO: f64 = 1.0;
 
 /// The default bound on the in-memory span-export queue ([`BoundedSpanQueue`]): the most spans that
 /// may be buffered for export before new spans are DROPPED (and counted) rather than blocking the
@@ -130,6 +131,9 @@ pub struct SpanTraceContext {
     pub links: [SpanLink; MAX_SPAN_LINKS],
     /// How many of `links` are populated (`0..=MAX_SPAN_LINKS`).
     pub link_count: usize,
+    /// Whether the producer of the message records its trace, if it says so. Then the broker does the same, so that a trace
+    /// is complete or not there at all.
+    pub is_sampled: Option<bool>,
 }
 
 impl Default for SpanTraceContext {
@@ -140,6 +144,7 @@ impl Default for SpanTraceContext {
             parent_span_id: [0u8; 8],
             links: [SpanLink::default(); MAX_SPAN_LINKS],
             link_count: 0,
+            is_sampled: None,
         }
     }
 }
@@ -167,12 +172,13 @@ impl SpanTraceContext {
     /// the inbound span id this span's PARENT. With no inbound context it is a new root (today's
     /// behavior), still tagged `Producer`.
     #[must_use]
-    pub fn producer(parent: Option<ironbus_core::trace_context::TraceParent>) -> SpanTraceContext {
+    pub fn producer(parent: Option<TraceParent>) -> SpanTraceContext {
         match parent {
             Some(tp) => SpanTraceContext {
                 kind: SpanKindTag::Producer,
                 trace_id: tp.trace_id,
                 parent_span_id: tp.parent_id,
+                is_sampled: Some(tp.is_sampled()),
                 ..SpanTraceContext::default()
             },
             None => SpanTraceContext {
@@ -190,9 +196,10 @@ impl SpanTraceContext {
     /// dropped so the link surface stays bounded. The consume span itself is a root (its own trace is
     /// derived from its span id); a malformed/absent stored `traceparent` simply contributes no link.
     #[must_use]
-    pub fn consumer(producers: &[ironbus_core::trace_context::TraceParent]) -> SpanTraceContext {
+    pub fn consumer(producers: &[TraceParent]) -> SpanTraceContext {
         let mut ctx = SpanTraceContext {
             kind: SpanKindTag::Consumer,
+            is_sampled: producers.iter().map(TraceParent::is_sampled).max(),
             ..SpanTraceContext::default()
         };
         for tp in producers {
@@ -214,20 +221,23 @@ impl SpanTraceContext {
     }
 }
 
-/// One span queued for export. Carries a small opaque id, its severity, and its distributed-trace
-/// context ([`SpanTraceContext`]) — no payload bytes and no secret material, so the export queue never
-/// widens the trust boundary the way `/admin` mutation would. The concrete exporter
-/// (`otlp::record_to_span_data`, behind the `otlp` feature) maps this onto an OTLP span, reading the
-/// context for the exported `span_kind`, parent, and links.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One span queued for export: something that happened to a message. It has no part of the message, and nothing secret. The
+/// exporter (`otlp::record_to_span_data`, behind the `otlp` feature) makes an OTLP span of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpanRecord {
-    /// A monotonic-ish span id, opaque to this module.
+    /// What makes it different from all others ([`next_span_id`]).
     pub id: u64,
     /// The span's severity, which drives the always-record rule.
     pub severity: Severity,
     /// The distributed-trace linkage (kind, trace/parent ids, producer -> consumer links). Defaults to
     /// [`SpanTraceContext::internal`], the pre-#770 behavior.
     pub ctx: SpanTraceContext,
+    /// When it happened. It is exported a moment later.
+    pub at: SystemTime,
+    /// The stream of the message. `None` for the default stream, which has no name.
+    pub stream: Option<Arc<str>>,
+    /// The consumer group that gets the message. `None` for the one without a name, and if it is published.
+    pub group: Option<Arc<str>>,
 }
 
 impl SpanRecord {
@@ -235,62 +245,61 @@ impl SpanRecord {
     /// [`SpanTraceContext::internal`] context. This is the constructor the resilience-event path uses.
     #[must_use]
     pub fn event(id: u64, severity: Severity) -> SpanRecord {
-        SpanRecord {
-            id,
-            severity,
-            ctx: SpanTraceContext::internal(),
-        }
+        SpanRecord::new(id, severity, SpanTraceContext::internal())
     }
 
     /// A connection-handler SERVER span record (#770): `Server` kind.
     #[must_use]
     pub fn server(id: u64, severity: Severity) -> SpanRecord {
-        SpanRecord {
-            id,
-            severity,
-            ctx: SpanTraceContext::server(),
-        }
+        SpanRecord::new(id, severity, SpanTraceContext::server())
     }
 
     /// A PRODUCE span record (#770): `Producer` kind, continuing the client's trace when `parent` (the
     /// inbound W3C `traceparent`) is present, otherwise a new root.
     #[must_use]
-    pub fn produce(
-        id: u64,
-        severity: Severity,
-        parent: Option<ironbus_core::trace_context::TraceParent>,
-    ) -> SpanRecord {
-        SpanRecord {
-            id,
-            severity,
-            ctx: SpanTraceContext::producer(parent),
-        }
+    pub fn produce(id: u64, severity: Severity, parent: Option<TraceParent>) -> SpanRecord {
+        SpanRecord::new(id, severity, SpanTraceContext::producer(parent))
     }
 
     /// A DELIVER/ACK CONSUME span record (#770): `Consumer` kind with producer -> consumer links to the
     /// delivered record(s)' stored producers (deduped and capped at [`MAX_SPAN_LINKS`]).
     #[must_use]
-    pub fn consume(
-        id: u64,
-        severity: Severity,
-        producers: &[ironbus_core::trace_context::TraceParent],
-    ) -> SpanRecord {
+    pub fn consume(id: u64, severity: Severity, producers: &[TraceParent]) -> SpanRecord {
+        SpanRecord::new(id, severity, SpanTraceContext::consumer(producers))
+    }
+
+    /// The same span, with the names of the message's stream and of the group that gets it.
+    #[must_use]
+    pub fn with_names(self, stream: Option<Arc<str>>, group: Option<Arc<str>>) -> SpanRecord {
+        SpanRecord {
+            stream,
+            group,
+            ..self
+        }
+    }
+
+    /// A span about something that happens now.
+    fn new(id: u64, severity: Severity, ctx: SpanTraceContext) -> SpanRecord {
         SpanRecord {
             id,
             severity,
-            ctx: SpanTraceContext::consumer(producers),
+            ctx,
+            at: SystemTime::now(),
+            stream: None,
+            group: None,
         }
     }
 
     /// Whether this span must be recorded regardless of the sampling ratio (ERROR/WARN always are).
     #[must_use]
-    pub fn force_recorded(self) -> bool {
+    pub fn force_recorded(&self) -> bool {
         self.severity.is_always_recorded()
     }
 }
 
 /// The head-based sampling decision (#16, #99). `ratio` is clamped to `[0.0, 1.0]`; a span at an
-/// always-recorded severity (ERROR/WARN) is admitted unconditionally, otherwise `position` (a
+/// always-recorded severity (ERROR/WARN) is admitted unconditionally. If the producer of the message says
+/// whether it records its trace, the same is done with this span. Otherwise `position` (a
 /// uniform value in `[0.0, 1.0)` derived from the span id, NOT a per-call RNG, so the decision is
 /// deterministic and allocation-free) is compared against the ratio. `ratio == 0.0` admits only the
 /// always-recorded severities; `ratio == 1.0` admits everything.
@@ -299,9 +308,12 @@ impl SpanRecord {
 /// floating-point edge case: at ratio `0.0` the comparison `position < 0.0` is false for every
 /// `position >= 0.0`, so only the forced severities pass.
 #[must_use]
-pub fn should_sample(record: SpanRecord, ratio: f64, position: f64) -> bool {
+pub fn should_sample(record: &SpanRecord, ratio: f64, position: f64) -> bool {
     if record.force_recorded() {
         return true;
+    }
+    if let Some(is_sampled) = record.ctx.is_sampled {
+        return is_sampled;
     }
     let ratio = ratio.clamp(0.0, 1.0);
     position < ratio
@@ -435,18 +447,18 @@ impl BoundedSpanQueue {
     }
 }
 
-/// The process-wide monotonic source of span ids (#770). Each emitted produce/deliver/ack span takes a
-/// fresh id here, which drives BOTH its exported span id and the deterministic head-sampling position
-/// ([`sampling_position`]). Starts at 1 (never the all-zero invalid id) and wraps harmlessly. Relaxed:
-/// it is a pure id generator, never a synchronization point.
-static NEXT_SPAN_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Returns a fresh, process-unique span id for an emitted span (#770). Monotonic and allocation-free,
-/// so the emission sites pay only an atomic increment. Wrapping past `u64::MAX` is harmless (the
-/// exporter forces a non-zero span id regardless).
+/// Returns an id for a span that no other one has (#770), also not one of another broker, or of this one before its last start.
+/// It also decides whether the span is recorded ([`sampling_position`]).
 #[must_use]
 pub fn next_span_id() -> u64 {
-    NEXT_SPAN_ID.fetch_add(1, Ordering::Relaxed)
+    static FIRST: OnceLock<u64> = OnceLock::new();
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let first = *FIRST.get_or_init(|| RandomState::new().build_hasher().finish());
+    let number = first.wrapping_add(COUNT.fetch_add(1, Ordering::Relaxed));
+    // Numbers that follow each other get ids that do not (this is the end of SplitMix64, by which each number gets its own).
+    let id = (number ^ (number >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let id = (id ^ (id >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (id ^ (id >> 31)).max(1)
 }
 
 /// The process span-EMISSION sink (#770): the handle the produce/deliver/ack hot-path sites use to
@@ -463,8 +475,8 @@ pub struct SpanSink {
     /// threads and the drain thread reference the one queue.
     queue: std::sync::Arc<BoundedSpanQueue>,
     /// The head-sampling ratio in `[0.0, 1.0]` applied at emission time (the same gate the exporter
-    /// applies at drain), so a non-tracing ratio (`0.0`, the default) admits only ERROR/WARN and drops
-    /// the Info-level produce/deliver spans at the cheapest point.
+    /// applies at drain), so a ratio of `0.0` drops the Info-level produce/deliver spans at the cheapest
+    /// point.
     sample_ratio: f64,
 }
 
@@ -487,7 +499,7 @@ impl SpanSink {
     /// call site). The push outcome is intentionally not surfaced: a full-queue drop is the
     /// bounded-lossy contract, counted on the queue, never the producing thread's concern.
     pub fn emit(&self, record: SpanRecord) {
-        if !should_sample(record, self.sample_ratio, sampling_position(record.id)) {
+        if !should_sample(&record, self.sample_ratio, sampling_position(record.id)) {
             return;
         }
         let _ = self.queue.push(record);
@@ -528,8 +540,7 @@ pub struct TracingConfig {
     /// `otlp_export_enabled` is set; inert otherwise (the default/`edge-min` build never reads it
     /// because the export seam is compiled out).
     pub otlp_endpoint: Option<String>,
-    /// The head-based sampling ratio in `[0.0, 1.0]`. Default [`DEFAULT_SAMPLE_RATIO`] (`0.0`): no
-    /// sampled spans, ERROR/WARN always recorded.
+    /// The head-based sampling ratio in `[0.0, 1.0]` ([`should_sample`]). Default [`DEFAULT_SAMPLE_RATIO`].
     pub sample_ratio: f64,
     /// The bound on the export queue ([`DEFAULT_SPAN_QUEUE_CAPACITY`] by default).
     pub span_queue_capacity: usize,
@@ -1083,11 +1094,10 @@ pub mod otlp {
     /// record's [`super::SpanTraceContext`] when set (a produce that continued a client's
     /// `traceparent`) or derives a root trace id from the span id otherwise (today's behavior). The
     /// span kind, the producer -> consumer LINKS, and the OTLP `messaging.*` attributes come from the
-    /// context, replacing the old `Internal`/`INVALID`/empty defaults. Start and end time are both
-    /// `now` (a point event); the scope is `ironbus`.
+    /// context, replacing the old `Internal`/`INVALID`/empty defaults. Start and end time are the same
+    /// (a point event); the scope is `ironbus`.
     #[must_use]
-    pub fn record_to_span_data(record: SpanRecord, scope: &InstrumentationScope) -> SpanData {
-        let now = std::time::SystemTime::now();
+    pub fn record_to_span_data(record: &SpanRecord, scope: &InstrumentationScope) -> SpanData {
         let id = record.id;
         let ctx = record.ctx;
         // The span's OWN id: the record id forced non-zero (OTLP treats an all-zero id as invalid).
@@ -1130,28 +1140,35 @@ pub mod otlp {
             );
             links.links.push(Link::new(link_ctx, Vec::new(), 0));
         }
-        // Attributes: the severity, plus the OTLP messaging-convention keys for the producer/consumer
-        // kinds (system + operation). The destination/stream name is not carried on the span record,
-        // so it is intentionally omitted (a follow-up can thread it through).
         let mut attributes = vec![KeyValue::new("severity", severity_name(record.severity))];
-        match ctx.kind {
-            SpanKindTag::Producer => {
-                attributes.push(KeyValue::new("messaging.system", "ironbus"));
-                attributes.push(KeyValue::new("messaging.operation", "publish"));
-            }
-            SpanKindTag::Consumer => {
-                attributes.push(KeyValue::new("messaging.system", "ironbus"));
-                attributes.push(KeyValue::new("messaging.operation", "deliver"));
-            }
-            SpanKindTag::Internal | SpanKindTag::Server | SpanKindTag::Client => {}
+        let operation = match ctx.kind {
+            SpanKindTag::Producer => Some("publish"),
+            SpanKindTag::Consumer => Some("deliver"),
+            SpanKindTag::Internal | SpanKindTag::Server | SpanKindTag::Client => None,
+        };
+        let mut name = operation
+            .unwrap_or(severity_name(record.severity))
+            .to_owned();
+        if let Some(operation) = operation {
+            attributes.push(KeyValue::new("messaging.system", "ironbus"));
+            attributes.push(KeyValue::new("messaging.operation", operation));
+        }
+        if let Some(stream) = &record.stream {
+            name = format!("{name} {stream}");
+            let stream = stream.to_string();
+            attributes.push(KeyValue::new("messaging.destination.name", stream));
+        }
+        if let Some(group) = &record.group {
+            let group = group.to_string();
+            attributes.push(KeyValue::new("messaging.consumer.group.name", group));
         }
         SpanData {
             span_context,
             parent_span_id,
             span_kind: map_span_kind(ctx.kind),
-            name: severity_name(record.severity).into(),
-            start_time: now,
-            end_time: now,
+            name: name.into(),
+            start_time: record.at,
+            end_time: record.at,
             attributes,
             dropped_attributes_count: 0,
             events: SpanEvents::default(),
@@ -1177,7 +1194,7 @@ pub mod otlp {
     /// Encodes one span into the export wire FRAME (dep-free): a 1-byte severity tag then the span id
     /// as 8 big-endian bytes. The concrete exporter wraps these frames in an OTLP request; keeping the
     /// framing here (and tested) means the deferred socket step is the only remaining work.
-    pub fn encode_span(span: SpanRecord, out: &mut Vec<u8>) {
+    pub fn encode_span(span: &SpanRecord, out: &mut Vec<u8>) {
         out.push(severity_tag(span.severity));
         out.extend_from_slice(&span.id.to_be_bytes());
     }
@@ -1190,7 +1207,7 @@ pub mod otlp {
     #[must_use]
     pub fn encode_batch(spans: &[SpanRecord], sample_ratio: f64) -> Vec<u8> {
         let mut out = Vec::with_capacity(spans.len() * 9);
-        for &span in spans {
+        for span in spans {
             if should_sample(span, sample_ratio, sampling_position(span.id)) {
                 encode_span(span, &mut out);
             }
@@ -1241,8 +1258,8 @@ pub mod otlp {
         let spans = queue.drain();
         let batch: Vec<SpanData> = spans
             .into_iter()
-            .filter(|&s| should_sample(s, sample_ratio, sampling_position(s.id)))
-            .map(|s| record_to_span_data(s, scope))
+            .filter(|s| should_sample(s, sample_ratio, sampling_position(s.id)))
+            .map(|s| record_to_span_data(&s, scope))
             .collect();
         if batch.is_empty() {
             return 0;
@@ -1339,7 +1356,7 @@ pub mod otlp {
         fn encode_span_frames_tag_then_big_endian_id() {
             let mut out = Vec::new();
             encode_span(
-                SpanRecord::event(0x0102_0304_0506_0708, Severity::Warn),
+                &SpanRecord::event(0x0102_0304_0506_0708, Severity::Warn),
                 &mut out,
             );
             assert_eq!(out, vec![2, 1, 2, 3, 4, 5, 6, 7, 8]);
@@ -1385,7 +1402,7 @@ pub mod otlp {
                 Severity::Trace,
             ] {
                 // id 0 is the boundary: the mapping forces a non-zero span id even for id 0.
-                let span = record_to_span_data(SpanRecord::event(0, severity), &scope);
+                let span = record_to_span_data(&SpanRecord::event(0, severity), &scope);
                 assert_ne!(
                     span.span_context.trace_id(),
                     TraceId::INVALID,
@@ -1539,7 +1556,7 @@ pub mod otlp {
             let tp = sample_traceparent();
             let scope = InstrumentationScope::builder(SCOPE_NAME).build();
             let span =
-                record_to_span_data(SpanRecord::produce(42, Severity::Info, Some(tp)), &scope);
+                record_to_span_data(&SpanRecord::produce(42, Severity::Info, Some(tp)), &scope);
             assert_eq!(span.span_kind, SpanKind::Producer);
             assert_eq!(
                 span.parent_span_id,
@@ -1565,7 +1582,7 @@ pub mod otlp {
             let tp = sample_traceparent();
             let scope = InstrumentationScope::builder(SCOPE_NAME).build();
             let span =
-                record_to_span_data(SpanRecord::consume(1000, Severity::Info, &[tp]), &scope);
+                record_to_span_data(&SpanRecord::consume(1000, Severity::Info, &[tp]), &scope);
             assert_eq!(span.span_kind, SpanKind::Consumer);
             assert_eq!(
                 span.parent_span_id,
@@ -1590,6 +1607,47 @@ pub mod otlp {
         }
 
         #[test]
+        fn a_span_says_what_happened_where_and_when() {
+            let scope = InstrumentationScope::builder(SCOPE_NAME).build();
+            let at = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
+            let published = SpanRecord::produce(1, Severity::Info, None);
+            let delivered = SpanRecord::consume(2, Severity::Info, &[]);
+            let named = |span: &SpanRecord, stream: &str, group: Option<&str>| SpanRecord {
+                at,
+                ..span
+                    .clone()
+                    .with_names(Some(Arc::from(stream)), group.map(Arc::from))
+            };
+            let stream = "messaging.destination.name";
+            let group = "messaging.consumer.group.name";
+            for (span, name, attributes) in [
+                (published.clone(), "publish", vec![]),
+                (delivered.clone(), "deliver", vec![]),
+                (
+                    named(&published, "orders", None),
+                    "publish orders",
+                    vec![(stream, "orders")],
+                ),
+                (
+                    named(&delivered, "orders", Some("billing")),
+                    "deliver orders",
+                    vec![(stream, "orders"), (group, "billing")],
+                ),
+                (SpanRecord::event(3, Severity::Warn), "warn", vec![]),
+            ] {
+                let sent = record_to_span_data(&span, &scope);
+                assert_eq!(sent.name, name);
+                assert_eq!((sent.start_time, sent.end_time), (span.at, span.at));
+                for key in [stream, group] {
+                    let wanted = attributes.iter().find(|(name, _)| *name == key);
+                    let found = sent.attributes.iter().find(|kv| kv.key.as_str() == key);
+                    let found = found.map(|kv| kv.value.as_str().into_owned());
+                    assert_eq!(found.as_deref(), wanted.map(|(_, value)| *value), "{name}");
+                }
+            }
+        }
+
+        #[test]
         fn a_batch_consume_span_exports_capped_links() {
             // A large batch exports at most MAX_SPAN_LINKS links: the export link surface is bounded.
             let mut producers = Vec::new();
@@ -1607,7 +1665,7 @@ pub mod otlp {
             }
             let scope = InstrumentationScope::builder(SCOPE_NAME).build();
             let span =
-                record_to_span_data(SpanRecord::consume(1, Severity::Info, &producers), &scope);
+                record_to_span_data(&SpanRecord::consume(1, Severity::Info, &producers), &scope);
             assert_eq!(span.links.links.len(), crate::obs::MAX_SPAN_LINKS);
         }
 
@@ -1617,7 +1675,7 @@ pub mod otlp {
             // an INVALID parent, no links, a non-zero derived trace id — so the resilience-event path
             // is untouched.
             let scope = InstrumentationScope::builder(SCOPE_NAME).build();
-            let span = record_to_span_data(SpanRecord::event(0, Severity::Error), &scope);
+            let span = record_to_span_data(&SpanRecord::event(0, Severity::Error), &scope);
             assert_eq!(span.span_kind, SpanKind::Internal);
             assert_eq!(span.parent_span_id, SpanId::INVALID);
             assert!(span.links.links.is_empty());
@@ -1883,11 +1941,11 @@ pub(crate) mod tests {
             let rec = SpanRecord::event(7, severity);
             assert!(rec.force_recorded(), "{severity:?} is always recorded");
             assert!(
-                should_sample(rec, 0.0, sampling_position(7)),
+                should_sample(&rec, 0.0, sampling_position(7)),
                 "{severity:?} passes sampling at ratio 0.0"
             );
             assert!(
-                should_sample(rec, 1.0, sampling_position(7)),
+                should_sample(&rec, 1.0, sampling_position(7)),
                 "{severity:?} passes sampling at ratio 1.0"
             );
         }
@@ -1901,7 +1959,7 @@ pub(crate) mod tests {
             for id in 0..10_000u64 {
                 let rec = SpanRecord::event(id, severity);
                 assert!(
-                    !should_sample(rec, 0.0, sampling_position(id)),
+                    !should_sample(&rec, 0.0, sampling_position(id)),
                     "{severity:?} id {id} must be sampled out at ratio 0.0"
                 );
             }
@@ -1915,7 +1973,7 @@ pub(crate) mod tests {
         for id in 0..10_000u64 {
             let rec = SpanRecord::event(id, Severity::Info);
             assert!(
-                should_sample(rec, 1.0, sampling_position(id)),
+                should_sample(&rec, 1.0, sampling_position(id)),
                 "id {id} must pass at ratio 1.0"
             );
         }
@@ -1943,7 +2001,7 @@ pub(crate) mod tests {
             (0..10_000u64)
                 .filter(|&id| {
                     should_sample(
-                        SpanRecord::event(id, Severity::Info),
+                        &SpanRecord::event(id, Severity::Info),
                         ratio,
                         sampling_position(id),
                     )
@@ -1964,8 +2022,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_default_config_has_export_off_and_zero_sampling() {
-        // The default is the lean edge profile: export off, 0.0 sampling, the standard queue bound.
+    fn the_default_config_has_export_off() {
+        // The default is the lean edge profile: export off, the standard queue bound.
         let c = TracingConfig::default();
         assert!(!c.otlp_export_enabled, "export is off by default");
         assert!(
@@ -1973,8 +2031,8 @@ pub(crate) mod tests {
             "no OTLP endpoint set by default (falls back to the standard port only when ON)"
         );
         assert!(
-            (c.sample_ratio - DEFAULT_SAMPLE_RATIO).abs() < f64::EPSILON,
-            "sampling defaults to 0.0"
+            (c.sample_ratio - 1.0).abs() < f64::EPSILON,
+            "whoever turns it on gets spans about all messages"
         );
         assert_eq!(c.span_queue_capacity, DEFAULT_SPAN_QUEUE_CAPACITY);
     }
@@ -2200,11 +2258,40 @@ pub(crate) mod tests {
         assert_eq!(queue.dropped(), 0, "a sampled-out span is not a queue drop");
     }
 
+    /// Others count from 1, too. So if the ids did that, a broker would use the same ones after each start, and so would another
+    /// broker that sends its spans to the same place.
     #[test]
-    fn next_span_id_is_monotonic_and_never_zero() {
-        let a = next_span_id();
-        let b = next_span_id();
-        assert_ne!(a, 0, "a span id is never the all-zero invalid id");
-        assert_ne!(a, b, "successive span ids differ");
+    fn ids_of_spans_do_not_begin_anew() {
+        let ids: std::collections::BTreeSet<u64> = (0..1_000).map(|_| next_span_id()).collect();
+        assert_eq!(ids.len(), 1_000);
+        // By chance, this fails once in millions of runs.
+        assert!(ids.iter().all(|id| *id > 1 << 32), "{ids:?}");
+    }
+
+    #[test]
+    fn a_trace_is_complete_or_not_there_at_all() {
+        for flags in [0, 1, 2, 3] {
+            let producer = TraceParent {
+                flags,
+                ..sample_traceparent()
+            };
+            let is_sampled = flags & 1 == 1;
+            for ratio in [0.0, 1.0] {
+                for span in [
+                    SpanRecord::produce(next_span_id(), Severity::Info, Some(producer)),
+                    SpanRecord::consume(next_span_id(), Severity::Info, &[producer]),
+                ] {
+                    let is_sent = should_sample(&span, ratio, sampling_position(span.id));
+                    assert_eq!(is_sent, is_sampled, "{ratio}: {span:?}");
+                }
+            }
+        }
+        // One of them is enough.
+        let not = TraceParent {
+            flags: 0,
+            ..sample_traceparent()
+        };
+        let span = SpanRecord::consume(1, Severity::Info, &[not, sample_traceparent()]);
+        assert!(should_sample(&span, 0.0, 0.5));
     }
 }

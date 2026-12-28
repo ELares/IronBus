@@ -161,6 +161,18 @@ fn block_millis(headers: &[u8], at: usize, magic: [u8; 4]) -> Option<u64> {
     Some(u64::from_le_bytes(ms))
 }
 
+/// The headers of a message as its producer has written them, without what is in front of them for its TTL and its delay.
+#[must_use]
+pub fn own_headers(headers: &[u8]) -> &[u8] {
+    let (_, rest) = crate::ttl::decode_ttl_headers(headers);
+    let mut magics = [DELAY_HEADER_MAGIC, DUE_HEADER_MAGIC].into_iter();
+    if magics.any(|magic| block_millis(rest, 0, magic).is_some()) {
+        &rest[DELAY_HEADER_LEN..]
+    } else {
+        rest
+    }
+}
+
 /// Prepends a WIRE-REQUEST delay header to `original_headers`, producing the `headers` blob a
 /// producer publishes. The layout (little-endian) is `[DLY1(4)][delay_ms(8)]` followed by the
 /// original headers verbatim. A [`Delay::NONE`] adds NO prefix (returns the original unchanged), so

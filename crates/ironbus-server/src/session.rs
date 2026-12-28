@@ -32,6 +32,7 @@ use crate::engine::{
 // references these (so the import would be unused there under `-D warnings`).
 #[cfg(target_os = "linux")]
 use crate::engine::{SpliceSource, StreamFdBatch};
+use crate::obs::{Severity, SpanRecord};
 use bytes::Bytes;
 use ironbus_core::binding::{single_home, Resolution};
 use ironbus_core::clock::Clock;
@@ -49,6 +50,7 @@ use ironbus_core::request_reply;
 use ironbus_core::resolve_cache::ResolveCache;
 use ironbus_core::subject::{Subject, SubjectPattern};
 use ironbus_core::sublist::SublistSnapshot;
+use ironbus_core::trace_context::TraceParent;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameError, FrameType};
 use ironbus_proto::message::{
@@ -2346,12 +2348,6 @@ impl Session {
             confirm_to,
             ..owned_append(&msg, None, engine.now_monotonic_nanos())
         };
-        // DISTRIBUTED-TRACING PRODUCER span (#770): emitted for an ACCEPTED produce (all pre-submit
-        // rejections/redirects returned above), CONTINUING the client's trace when the produce carried
-        // a W3C `traceparent` in its headers (else a new root); a malformed/absent context is treated
-        // as absent and never rejects the produce. Head-sampled + bounded-lossy; a `None` sink (export
-        // off) is a zero-cost no-op. Emitted BEFORE `append` moves into the submit below.
-        emit_produce_span(engine.span_sink(), msg.headers);
         // #765: a MULTI-TENANT connection's plain `Pub` is produced SYNCHRONOUSLY to the tenant's OWN
         // default stream (`<tenant>`, ensured to exist at Connect), NOT the shared root log — so two
         // tenants' default-stream producers are fully isolated. This is the named-stream
@@ -2359,6 +2355,9 @@ impl Session {
         // SINGLE-TENANT connection (`tenant` is `None`) takes the byte-for-byte historical root path below.
         if self.tenant.is_some() {
             return self.produce_to_tenant_default(engine, append, out);
+        }
+        if let Some(sink) = engine.span_sink() {
+            sink.emit(produce_span("", msg.headers));
         }
         // LEVEL 0 (no-ack fast path, #495): submit the produce with NO reply channel and return
         // immediately — do NOT park. The producer fired and forgot, so there is no PubAck to write, no
@@ -3309,6 +3308,8 @@ impl Session {
         out: &mut Vec<u8>,
     ) -> Result<Drained, SessionError> {
         let began = out.len();
+        let name = |name: &GroupName| (!name.is_empty()).then(|| Arc::clone(&name.0));
+        let (stream, group) = (name(&self.stream), name(&self.subscription));
         let spans = engine.span_sink();
         // A client that knows batches gets messages that follow each other in one frame (#546). They wait in `run` until
         // something else comes, or the next one would be too much for a batch. A batch has the messages as they are
@@ -3387,7 +3388,8 @@ impl Session {
                         answer.delivered = answer.delivered.saturating_add(1);
                     }
                     if let Some(sink) = &spans {
-                        emit_consume_span(sink, &record.headers);
+                        let span = consume_span(&record.headers);
+                        sink.emit(span.with_names(stream.clone(), group.clone()));
                     }
                     let size = u64::try_from(size).unwrap_or(u64::MAX);
                     answer.bytes = answer.bytes.saturating_add(size);
@@ -5225,38 +5227,23 @@ impl Session {
     }
 }
 
-/// Emits a distributed-tracing PRODUCER span (#770) for an accepted produce over the produce's wire
-/// `headers`. When the headers carry a W3C `traceparent`, the span CONTINUES the client's trace
-/// (adopts the trace id, parents on the inbound span id); a malformed or absent context yields a new
-/// ROOT producer span. Head-sampled + bounded-lossy through the `sink`; a `None` sink (a broker
-/// without OTLP export) returns immediately (a zero-cost no-op), so the produce hot path is byte-for-
-/// byte unchanged by default. Takes the resolved `Option<SpanSink>` (not the engine) so it needs no
-/// generic engine bound.
-fn emit_produce_span(sink: Option<crate::obs::SpanSink>, headers: &[u8]) {
-    if let Some(sink) = sink {
-        let parent = ironbus_core::trace_context::TraceParent::from_headers(headers);
-        sink.emit(crate::obs::SpanRecord::produce(
-            crate::obs::next_span_id(),
-            crate::obs::Severity::Info,
-            parent,
-        ));
-    }
+/// A span about a message that is published to a stream (#770). If its headers have a W3C `traceparent`, it goes on with the
+/// trace of the producer. Something malformed counts as none.
+fn produce_span(stream: &str, headers: &[u8]) -> SpanRecord {
+    let parent = TraceParent::from_headers(headers);
+    let span = SpanRecord::produce(crate::obs::next_span_id(), Severity::Info, parent);
+    span.with_names((!stream.is_empty()).then(|| Arc::from(stream)), None)
 }
 
-/// Emits a distributed-tracing CONSUMER span (#770) for a delivered record over its STORED `headers`,
-/// LINKING back to the producing span read off the record's `traceparent` (same trace id, the
-/// producing span id) — the producer -> consumer link. A malformed or absent stored context simply
-/// contributes no link (the consume span is still emitted). Head-sampled + bounded-lossy through the
-/// `sink`. Called only when a sink is present (hoisted once per flow), so the caller owns the
-/// `None` fast-path.
-fn emit_consume_span(sink: &crate::obs::SpanSink, headers: &[u8]) {
-    let producer = ironbus_core::trace_context::TraceParent::from_headers(headers);
-    let producers: Vec<ironbus_core::trace_context::TraceParent> = producer.into_iter().collect();
-    sink.emit(crate::obs::SpanRecord::consume(
+/// A span about a message that a consumer gets (#770). It has a link to the span of the producer, if the stored headers have a
+/// W3C `traceparent`.
+fn consume_span(headers: &[u8]) -> SpanRecord {
+    let producer = TraceParent::from_headers(headers);
+    SpanRecord::consume(
         crate::obs::next_span_id(),
-        crate::obs::Severity::Info,
-        &producers,
-    ));
+        Severity::Info,
+        producer.as_slice(),
+    )
 }
 
 /// Combines two byte budgets into the EFFECTIVE one, where `0` means UNLIMITED on EITHER side (#489,
@@ -5958,6 +5945,9 @@ fn publish_and_answer<
     // Every message goes to the shard of its stream (#811). With one shard, that is always 0.
     let shard = crate::actor::shard_of(stream, engine.shard_count());
     let fire_and_forget = append.fire_and_forget;
+    let span = engine
+        .span_sink()
+        .map(|sink| (sink, produce_span(stream, &append.headers)));
     let (stream, subject) = (stream.to_owned(), subject.to_vec());
     let outcome = engine.with_on_shard(shard, move |e| {
         let to = Destination {
@@ -5972,6 +5962,9 @@ fn publish_and_answer<
         }
         outcome
     })?;
+    if let (Some((sink, span)), Ok(AppendOutcome::Appended(_))) = (span, &outcome) {
+        sink.emit(span);
+    }
     let outcome = match outcome {
         Ok(outcome) => outcome.into(),
         Err(e) if e.is_fatal() => ProduceOutcome::Fatal(e),
@@ -6146,6 +6139,7 @@ pub(crate) mod tests {
     mod numbered;
     mod parts;
     mod passes;
+    mod spans;
     mod streaming;
     mod transactions;
     mod waiting;

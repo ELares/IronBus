@@ -882,50 +882,36 @@ A panic writes one JSON line at every log level, `off` included (#1080).
 
 ## Tracing and the OTLP export feature gate (#99, #352)
 
-The broker instruments with the `tracing` crate. Spans are sampled at the head, with a ratio that
-defaults to `0.0`, so the leanest edge build exports none. Sampling never affects the log.
+The broker can tell an OpenTelemetry collector about messages: it sends a span for each message that it stores, and
+for each one that a consumer group gets. This takes a build with the feature `otlp`, which the released binaries do
+not have (`cargo build --release -p ironbus-cli --features otlp`), and `serve --enable-otlp-export`. Without the
+feature, that flag only prints a warning, and the program has no OpenTelemetry crates in it.
 
-OTLP span export is behind the **non-default** `otlp` Cargo feature on
-`ironbus-server` and is off at runtime by default; the default-shipped binary and
-the size-optimized `edge-min` build link **zero** opentelemetry crates (verify
-with `cargo tree --edges normal | grep opentelemetry`, which returns nothing on
-the default build and the tree only with `--features otlp`). Export goes through
-a bounded, lossy queue that **drops and counts** spans rather than blocking the
-thread-per-core core, so a slow or unreachable collector can never stall a
-produce.
+| | When a message is stored | When a group gets it |
+|---|---|---|
+| Kind | `PRODUCER` | `CONSUMER` |
+| Name | `publish <stream>` | `deliver <stream>` |
+| `messaging.system` | `ironbus` | `ironbus` |
+| `messaging.operation` | `publish` | `deliver` |
+| `messaging.destination.name` | the stream | the stream |
+| `messaging.consumer.group.name` | | the group |
 
-### The concrete exporter (#352)
+The default stream and the group without a name have no name here either.
 
-The concrete opentelemetry-otlp span exporter is wired and tested behind the
-`otlp` feature. The queue, the drop counter, the sampling decision, and the
-feature-gated compile-out are real on every build; the exporter itself is
-compiled in **only** with `otlp`.
-
-- **Transport: plaintext gRPC (tonic, no TLS).** This is the deliberate
-  C-FFI-minimizing choice. OTLP to a co-located collector is plaintext
-  `http://127.0.0.1:4317`, so no TLS stack is linked: the otlp build pulls
-  **no** `rustls` / `ring` / `aws-lc` / `native-tls` / `openssl`, keeping even
-  the feature build pure Rust (so the deny.toml `[bans]` C-FFI denylist, which
-  `cargo deny check` evaluates over all features, stays green). The default graph
-  is untouched either way.
-- **Wiring.** When the broker is **built with** `otlp` and started with
-  `serve --enable-otlp-export`, a dedicated drain thread (owning a small
-  current-thread Tokio runtime, **off** the thread-per-core path) ticks the
-  bounded span queue, maps each drained span onto an OTLP span honoring the
-  head-based sampling decision, and ships the batch to the configured collector.
-  A slow or down collector never blocks a produce: the queue keeps
-  dropping-and-counting, and a failed ship is logged and discarded.
-- **The flag.** `serve --enable-otlp-export` turns export on (off by default);
-  `serve --otlp-endpoint <url>` (or `IRONBUS_OTLP_ENDPOINT`) sets the collector
-  endpoint, defaulting to `http://127.0.0.1:4317`. On the **default build** (no
-  `otlp` feature), `--enable-otlp-export` logs a clear
-  `WARN: ... built WITHOUT the otlp feature` line and export stays off, so the
-  flag is harmless on the shipped binary. The in-process recorder behavior is
-  unchanged whenever export is off.
-- **Building it in.** `cargo build --features otlp` (server) or
-  `cargo build -p ironbus-cli --features otlp` (the broker binary). The MSRV
-  (1.78) holds: the plaintext tonic path avoids the high-MSRV url/idna/icu crate
-  family.
+- **The trace of the producer.** If the headers of a message have a line `traceparent: <value>`
+  ([W3C Trace Context](https://www.w3.org/TR/trace-context/)), its first span belongs to that trace, and the second one
+  has a link to it. Consumers get the headers, too, so they can go on with the trace. A value that is not valid counts
+  as none.
+- **How many.** If a message has such a line, its producer has decided whether the trace is recorded (the flag
+  `sampled`), and the broker does the same. For all other messages, `--otlp-sample-ratio` says for how many of them there
+  are spans, from 0 to 1. The default is 1.
+- **No spans yet** for what streaming consumers read, for confirmations, and for the publish of a message by a
+  transaction ([#1155](https://github.com/ELares/IronBus/issues/1155)). In the default stream, there is also a span
+  for a message that the broker then refuses, or that it has already.
+- **It never holds up a message.** The spans wait in a queue with room for 1,024, and a thread of its own sends them every
+  half second. If the queue is full, because the collector is slow or gone, the broker drops new ones.
+- **The connection is not encrypted** (gRPC without TLS), so that the build stays pure Rust. For a collector on
+  another host, use a proxy that encrypts.
 
 ### Collector setup
 
@@ -937,9 +923,7 @@ ironbus serve --data-dir /var/lib/ironbus \
   --enable-otlp-export --otlp-endpoint http://127.0.0.1:4317
 ```
 
-(the broker must be built `--features otlp`). Plaintext gRPC; terminate TLS at a
-sidecar/proxy if the collector is remote, since the exporter ships no TLS by
-design.
+`http://127.0.0.1:4317` is also the default.
 
 ## See also
 
