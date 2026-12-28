@@ -452,6 +452,13 @@ undelivered half message. An operator who needs more concurrent transactions rai
 BOTH `--max-prepared` and the ceiling (or sizes a byte-budget follow-up); the guard
 proves the two stay consistent at boot.
 
+The broker also remembers what became of the last transactions, so that a producer that
+repeats a request gets the same answer. That is about as many as can be open at the same
+time, but at least 1,024 and at most 65,536 (`TxnConfig::results_for`). Each takes up to
+898 bytes (`TXN_RESULT_BYTES`), with the longest id that is possible. So this is up to 0.9
+MiB with `edge-tiny` and 56 MiB with the default. With ids of 36 bytes, it is about a quarter
+of that.
+
 ## A worked tiny-profile configuration that fits under 64 MiB
 
 Choose edge-safe knob values so the steady-state total provably sums under the
@@ -503,7 +510,8 @@ MiB` (plus a few KiB of producer keys).
 the configured cap regardless of whether a producer runs transactions at runtime (the
 proof is from the config): `max_prepared * MAX_FRAME_LEN = 2 * ~16 MiB ~= 32 MiB`.
 Each slot is a whole maximal frame, so this term dominates the tiny profile; the
-shipped default (65,536) would be ~1 TiB and refuse.
+shipped default (65,536) would be ~1 TiB and refuse. What became of the last 1,024
+transactions takes up to 0.9 MiB more.
 
 **Steady-state total (the bounded-buffer worst case the guard sums):**
 
@@ -513,9 +521,9 @@ term3 (group state)    3 MiB
 term4 (active segment) ~0
 term5 (fixed)         ~6 MiB
 term6 (dedup caps)    ~11 MiB
-term7 (prepared txns) ~32 MiB
+term7 (transactions)  ~33 MiB
 ---------------------------
-total                 ~60 MiB   <  64 MiB ceiling
+total                 ~62 MiB   <  64 MiB ceiling
 ```
 
 (The guard does not know how large the records will be, so it counts the whole
@@ -600,6 +608,8 @@ term6 (the opt-in per-producer dedup windows, #878)
 term7 (the prepared transactional half messages, #909)
      = max_prepared * PREPARED_HALF_MESSAGE_BYTES (MAX_FRAME_LEN, ~16 MiB: one
        prepared half message buffers a whole maximal record verbatim in RAM)
+     + (max_prepared, but at least 1,024 and at most 65,536) * TXN_RESULT_BYTES (898)
+       for what became of the last transactions
   txn_id is wire-supplied, so the prepared COUNT is bounded only by the cap, NOT the
   connection count; at the shipped 65_536 default this is ~1 TiB, so a bounded ceiling
   MUST lower --max-prepared (the edge-tiny preset lowers it to 2). The engine honors

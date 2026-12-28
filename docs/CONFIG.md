@@ -261,7 +261,7 @@ deleting the oldest messages, and refuses new ones only if that does not help.
 Without a setting, a twentieth of the disk stays free, but at most 64 MiB. A larger value, for
 example `"2GiB"`, leaves more to others. With `0`, messages can use the disk up to the end. The
 rest of the broker may use the space that stays free: the positions of consumers, dead letters,
-the log in which a cluster keeps its metadata, and compaction.
+the log in which a cluster keeps its metadata, what became of transactions, and compaction.
 
 The setting has no effect with `--storage memory`, and where the file system does not say how
 large it is.
@@ -441,7 +441,9 @@ bounded only by the free space of the disk. What happens at that limit, or at
 its stream is at `max_total_bytes` or the disk is full. `drop-new` refuses it.
 `drop-oldest` deletes the oldest messages of the same stream or partition, a segment at a time,
 whether or not they have been read. With `--storage-mode shared-wal`, those are the oldest of all
-named streams. A consumer that still needed them is told how many it has missed.
+named streams. A consumer that still needed them is told how many it has missed. When a
+transaction is prepared on a full disk, its message counts like one that is published to its
+stream. If this has partitions, the largest one makes room.
 
 With `--consume-longpoll-ms`, a consumer that asks for messages when there are none has to wait so
 long for its answer. If there is one before that, because somebody has published it, because it is
@@ -498,7 +500,7 @@ deliberately NOT a shipped value; only `drop-new` and `drop-oldest` ship (the
 | `max_delay_ms` | `--max-delay-ms` / `IRONBUS_MAX_DELAY_MS` | duration | `259200000` (3 days, `DEFAULT_MAX_DELAY_MS`) | ms | `>= 0` (`0` = unbounded) | COLD (#555). The maximum accepted per-message delivery DELAY: a publish whose `DLY1` headers-prefix delay request exceeds it is rejected fail-closed (`ERR_DELAY_TOO_LONG`), never silently clamped — an un-due record pins its group cursors and thereby the retention reap floor, so an unbounded schedule pins retention. The broker resolves an accepted request against ITS wall clock at append into a stored absolute `DUE1` due-instant (clock-skew-safe); release order among due records is log sequence (FIFO-with-delays). |
 | `dead_letter_exchange` | `--dead-letter-exchange` / `IRONBUS_DEAD_LETTER_EXCHANGE` | string (comma list) | empty = none | subdir names | 1..=16 unique names of `[A-Za-z0-9._-]`, at most 64 characters (not `.`/`..`; not a name that the broker uses itself: `streams`, `pstreams`, `prstreams`, `shared-wal`, `quarantine`, `orphans`, `dicts`, `txn`, `metaraft`, `replicas`, `geo`, `leaf`, `leaf-hub`, `federation`, `LOCK`, `.ironbus-write-probe`, `cold-manifest.damaged`, or one that ends in `.ckpt`, `.log`, `.meta` or `.tindex`; upper and lower case count as the same); `dlq` addresses the classic sink | COLD (#551/#710). The dead-letter EXCHANGE: every dead message (max-deliver, TTL-expired with the flag below, `Term` reject) fans out to EVERY listed target, reason-tagged. Empty keeps the fixed `dlq/` sink byte-identical. Named streams route through the same list under `streams/<hex>/`. |
 | `dead_letter_expired` | `--dead-letter-expired` / `IRONBUS_DEAD_LETTER_EXPIRED` | bool | `false` | -- | `true`/`false` | COLD (#549/#551/#710). Routes a TTL-expired message to the exchange (reason `ttl-expired`) instead of silent reclamation. Inert without `dead_letter_exchange` (draws a coupled-set warning). |
-| `max_prepared` | `--max-prepared` / `IRONBUS_MAX_PREPARED` | usize | `65536` (`edge-tiny`: `2`) | transactions | any (`0` treated as 1) | COLD (#640). How many transactions can be open at the same time. A `TxnPrepare` beyond that is refused with `ERR_TXN`. |
+| `max_prepared` | `--max-prepared` / `IRONBUS_MAX_PREPARED` | usize | `65536` (`edge-tiny`: `2`) | transactions | any (`0` treated as 1) | COLD (#640). How many transactions can be open at the same time. A `TxnPrepare` beyond that is refused with `ERR_TXN`. The broker also remembers what became of as many others, but of at least 1,024 and at most 65,536. So a producer that repeats a request gets the same answer. |
 | `max_prepared_bytes` | `--max-prepared-bytes` / `IRONBUS_MAX_PREPARED_BYTES` | u64 | `0` = off | bytes | any | COLD (#958). How much memory the messages of open transactions can take. A `TxnPrepare` beyond that is refused with `ERR_TXN`. |
 | `txn_timeout_ms` | `--txn-timeout-ms` / `IRONBUS_TXN_TIMEOUT_MS` | duration | `900000` (15 min, `DEFAULT_TXN_TIMEOUT_MS`) | ms | any (`0` = never) | COLD (#640). A transaction that nobody ends in this time is rolled back ([RECOVERY.md section 9.4](RECOVERY.md)). It must be longer than what the slowest producer needs between `prepare` and `commit`. |
 

@@ -1139,6 +1139,10 @@ pub(crate) struct Reserving {
     pub(crate) others: u64,
     /// See [`LogConfig::min_free_bytes`](crate::log::LogConfig::min_free_bytes).
     pub(crate) min_free_bytes: Option<u64>,
+    /// Whether the next record may also take the space that this keeps free ([`Log::append_urgent`]).
+    ///
+    /// [`Log::append_urgent`]: crate::log::Log::append_urgent
+    pub(crate) is_urgent: bool,
 }
 
 /// The read window the streaming recovery walk ([`SegmentReader::scan_body_streaming`]) fills per
@@ -1341,6 +1345,13 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
     pub(crate) fn reserving(mut self, reserving: Reserving) -> SegmentWriter<F> {
         self.reserving = Some(reserving);
         self
+    }
+
+    /// Changes [`Reserving::is_urgent`].
+    pub(crate) fn set_urgent(&mut self, is_urgent: bool) {
+        if let Some(reserving) = &mut self.reserving {
+            reserving.is_urgent = is_urgent;
+        }
     }
 
     /// Attaches an at-rest encryption context to a RESUMED writer (#780), for continuing to append to
@@ -1858,7 +1869,9 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         if let Some(disk) = self.file.disk_space() {
             let min_free = disk.min_free(reserving.min_free_bytes);
             let usable = disk.free.saturating_sub(min_free);
-            if needed - self.reserved_to > usable {
+            let missing = needed - self.reserved_to;
+            // An urgent record takes only what it needs of the space that is kept free, see below.
+            if missing > usable && !(reserving.is_urgent && missing <= disk.free) {
                 let free = disk.free;
                 return Err(StorageError::DiskFull(match min_free {
                     0 => no_space(),
@@ -3936,6 +3949,7 @@ mod tests {
                 full: 1 << 20,
                 others: 0,
                 min_free_bytes: None,
+                is_urgent: false,
             });
         let created = disk.free();
         w.append(&rec(0, b"first")).unwrap();
@@ -3956,6 +3970,7 @@ mod tests {
             full: 1 << 30,
             others: 0,
             min_free_bytes: None,
+            is_urgent: false,
         };
         let writer = SegmentWriter::create(file, header()).unwrap();
         writer.reserving(reserving)

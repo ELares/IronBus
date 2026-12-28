@@ -25,6 +25,9 @@
 //! make the headroom look maximal exactly when we cannot prove it). See [`ram_headroom_bytes`].
 
 use crate::engine::{ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN};
+use crate::tenant::MAX_TENANT_ID_LEN;
+use ironbus_core::txn::TxnConfig;
+use ironbus_proto::message::MAX_TXN_ID_LEN;
 use ironbus_storage::naming::MAX_STREAM_NAME_LEN;
 
 /// The value the `ironbus_ram_headroom_bytes` gauge reports when RSS cannot be read on this
@@ -246,6 +249,12 @@ const MAX_PRODUCER_KEY_LEN: usize = MAX_STREAM_NAME_LEN + 1 + MAX_KNOWN_PRODUCER
 #[allow(clippy::cast_lossless)]
 pub const PREPARED_HALF_MESSAGE_BYTES: u64 = ironbus_proto::frame::MAX_FRAME_LEN as u64;
 
+/// How much memory it takes to remember what became of a transaction, at most. Its id is there twice: in the map, and in the
+/// tree that says which result is the oldest. That of a tenant begins with the name of the tenant.
+pub const TXN_RESULT_BYTES: u64 = 2 * MAX_KNOWN_TXN_ID_LEN as u64 + 256;
+
+const MAX_KNOWN_TXN_ID_LEN: usize = MAX_TENANT_ID_LEN + 1 + MAX_TXN_ID_LEN;
+
 /// The configuration the refuse-to-boot RAM guard ([`fits_under_ram_ceiling`]) reasons about: the
 /// bounded-buffer knobs from `docs/RAM_BUDGET.md` plus `max_connections` (a server-level cap that
 /// bounds the in-flight set, the read buffers, and the thread stacks). Every field is a CONFIGURED
@@ -370,6 +379,9 @@ pub struct RamFootprintConfig {
 ///   txn sibling of term 1's `consumer_credit_bytes`, letting an operator tune the ceiling precisely
 ///   rather than paying a full maximal frame per slot.
 ///
+///   The broker also remembers what became of the last transactions ([`TxnConfig::results_for`]), with
+///   [`TXN_RESULT_BYTES`] for each.
+///
 /// NOT counted here, and WHY (this is the honest boundary of what the guard can prove):
 ///
 /// - **Term 2, the per-connection read buffer**, is bounded only by `max_connections * MAX_FRAME_LEN`
@@ -484,6 +496,9 @@ pub fn worst_case_buffer_bytes(config: &RamFootprintConfig) -> u64 {
     } else {
         config.max_prepared_bytes
     };
+    let max_prepared = usize::try_from(config.max_prepared).unwrap_or(usize::MAX);
+    let results = TxnConfig::results_for(max_prepared) as u64;
+    let term7_results = results.saturating_mul(TXN_RESULT_BYTES);
 
     term1
         .saturating_add(term3)
@@ -492,6 +507,7 @@ pub fn worst_case_buffer_bytes(config: &RamFootprintConfig) -> u64 {
         .saturating_add(term6_dedup)
         .saturating_add(term6_numbered)
         .saturating_add(term7_prepared)
+        .saturating_add(term7_results)
 }
 
 /// The verdict of the refuse-to-boot RAM guard for a configuration ([`fits_under_ram_ceiling`]).
@@ -559,6 +575,7 @@ mod tests {
     use ironbus_core::keyshared::MemberId;
     use ironbus_core::lease::{Claim, ExtendOutcome, LeaseConfig, LeaseTable};
     use ironbus_core::ttl::Deadline;
+    use ironbus_core::txn::{TxnOutcome, TxnTable};
     use ironbus_core::types::Offset;
 
     /// The edge-tiny preset (`docs/EDGE_CONSTRAINTS.md` / `docs/RAM_BUDGET.md`): 32 connections,
@@ -1037,8 +1054,9 @@ mod tests {
             max_prepared_bytes: 8 * 1024 * 1024,
             ..edge_tiny_footprint()
         };
+        // Up to here, the broker remembers equally many results.
         let high_count = RamFootprintConfig {
-            max_prepared: u64::try_from(ironbus_core::txn::DEFAULT_MAX_PREPARED).unwrap(),
+            max_prepared: 1024,
             ..low_count
         };
         assert_eq!(
@@ -1057,6 +1075,45 @@ mod tests {
             worst_case_buffer_bytes(&low_count) < worst_case_buffer_bytes(&count_charged),
             "the exact byte budget (8 MiB) must charge less than 2 maximal frames of count charge"
         );
+    }
+
+    /// The broker remembers more results if more transactions can be open, but there is a limit.
+    #[test]
+    fn the_results_of_transactions_are_counted() {
+        let count = |max_prepared| {
+            worst_case_buffer_bytes(&RamFootprintConfig {
+                max_prepared,
+                max_prepared_bytes: 8 * 1024 * 1024,
+                ..edge_tiny_footprint()
+            })
+        };
+        assert_eq!(count(5_000) - count(0), (5_000 - 1024) * TXN_RESULT_BYTES);
+        let most = count(65_536);
+        assert_eq!(most - count(0), (65_536 - 1024) * TXN_RESULT_BYTES);
+        assert_eq!(count(u64::MAX), most);
+    }
+
+    #[test]
+    fn a_result_takes_no_more_than_the_budget_counts() {
+        // Just now, the map has got twice as large, so half of it is empty.
+        const RESULTS: usize = (1 << 12) / 8 * 7 + 1;
+        let config = TxnConfig {
+            max_results: RESULTS,
+            ..TxnConfig::default()
+        };
+        let (table, bytes) = bytes_kept(|| {
+            let mut table = TxnTable::new(config);
+            for number in 0..RESULTS {
+                let id = format!("{number:0MAX_KNOWN_TXN_ID_LEN$}");
+                table.prepare(id.as_bytes(), b"", 0);
+                table.end(id.as_bytes(), TxnOutcome::RolledBack, number as u64);
+            }
+            table
+        });
+        assert_eq!(table.result_count(), RESULTS);
+        let (bytes, counted) = (bytes as u64, RESULTS as u64 * TXN_RESULT_BYTES);
+        assert!(bytes <= counted, "{bytes} bytes, counted {counted}");
+        assert!(bytes > counted / 2, "{bytes} bytes, counted {counted}");
     }
 
     #[test]
