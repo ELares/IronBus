@@ -17,10 +17,10 @@ use crate::{
     context, login, materialized_config_line, open_disk_engine, open_memory_engine, CliError,
     DurabilityLevelArg, ServeConfig, StorageArg,
 };
-use ironbus_client::{Client, ClientConfig, ClientError, StreamConsumerConfig};
+use ironbus_client::{Client, ClientConfig, ClientError, StreamConsumerConfig, StreamStart};
 use ironbus_core::clock::Clock; // the monotonic seam the serve loop's liveness beacon (#95) reads
 use ironbus_core::subject::{Subject, SubjectPattern};
-use ironbus_proto::message::{gap_reason, ConsumeTier as ProtoConsumeTier, PubBody};
+use ironbus_proto::message::{gap_reason, PubBody};
 use ironbus_server::actor::{spawn_actor_with_gather, DEFAULT_CHANNEL_BOUND};
 use ironbus_server::server::serve;
 use ironbus_storage::fs::{EphemeralFs, Filesystem, StdFs};
@@ -396,11 +396,12 @@ fn find_place(cfg: &BenchConfig, addr: &str) -> Result<Place, CliError> {
         .map_err(|e| classify(addr, "producing to", &e))?;
     let start = before + 1;
     // Only a streaming consumer can go to any position. It leaves the group before the run uses it in another way.
-    let mut consumer = connect_streaming(cfg, addr)?;
-    subscribe_group(&mut consumer, addr, &cfg.group)?;
-    consumer
-        .stream_commit(&cfg.group, start)
-        .and_then(|()| consumer.unsubscribe())
+    let mut client = connect(cfg, addr)?;
+    client
+        .streaming_consumer("", &cfg.group)
+        .map(drop)
+        .and_then(|()| client.stream_commit(&cfg.group, start))
+        .and_then(|()| client.unsubscribe())
         .map_err(|e| classify(addr, "moving the group on", &e))?;
     Ok(Place {
         start,
@@ -422,42 +423,10 @@ fn connect(cfg: &BenchConfig, addr: &str) -> Result<Client, CliError> {
     login::connect(addr, &cfg.client)
 }
 
-/// Connects a STREAMING (Tier-S) client to `addr` (#554): advertises Tier-S + `DeliverBatch` and a
-/// streaming connection default in the `Connect` handshake, so the server may serve this connection
-/// at Tier-S and a subscription marks its group streaming server-side. The `--consume-tier streaming`
-/// drain rides this connection; if the server does not negotiate Tier-S the streaming fetch path
-/// returns a server error the caller surfaces, so the bench cannot silently fall back to Tier-W.
-fn connect_streaming(cfg: &BenchConfig, addr: &str) -> Result<Client, CliError> {
-    let client_cfg = ClientConfig {
-        understands_streaming: true,
-        default_consume_tier: Some(ProtoConsumeTier::Streaming),
-        understands_deliver_batch: true,
-        ..cfg.client.clone()
-    };
-    login::connect(addr, &client_cfg)
-}
-
-/// Connects a STREAM-ADDRESSING client to `addr` (#1126): advertises `understands_streams` in the
-/// `Connect` handshake so this connection may `BindSubject` / `PubSubject` over the wire — the
-/// producer side of the multi-subject modes. If the server does not confirm the capability the
-/// subject verbs return a typed server error the caller surfaces, so the bench cannot silently
-/// fall back to the subject-less path.
-fn connect_subjects(cfg: &BenchConfig, addr: &str) -> Result<Client, CliError> {
-    let client_cfg = ClientConfig {
-        understands_streams: true,
-        ..cfg.client.clone()
-    };
-    login::connect(addr, &client_cfg)
-}
-
-/// Connects the FILTERED consumer (#594, #1126): advertises stream addressing (the `SubSubject`
-/// verb rides it), the subject-filter capability (`filter_mode = 1` is fail-closed rejected
-/// without it), and gap-marker support (so each skipped run arrives as a typed [`ironbus_client::Gap`]
-/// with reason FILTERED, which the drain counts — the filter's wire-visible overhead).
+/// Connects the FILTERED consumer (#594, #1126) with gap markers, so each skipped run arrives as a typed
+/// [`ironbus_client::Gap`] with reason FILTERED, which the drain counts: the filter's wire-visible overhead.
 fn connect_filtered(cfg: &BenchConfig, addr: &str) -> Result<Client, CliError> {
     let client_cfg = ClientConfig {
-        understands_streams: true,
-        request_subject_filter: true,
         request_gap_marker: true,
         ..cfg.client.clone()
     };
@@ -938,7 +907,7 @@ fn run_publish(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError> {
 /// awaited path and [`publish_attribution`] returns the plain-path honesty flags. Reports the
 /// per-subject tallies alongside the aggregate.
 fn run_publish_subjects(cfg: &BenchConfig, addr: &str, n: u32) -> Result<BenchReport, CliError> {
-    let mut client = connect_subjects(cfg, addr)?;
+    let mut client = connect(cfg, addr)?;
     let subjects = bind_bench_subjects(&mut client, addr, n)?;
     let slots = subjects.len() as u64;
     let mut payload = vec![0u8; cfg.payload_bytes];
@@ -1240,7 +1209,7 @@ fn preload_plain(cfg: &BenchConfig, addr: &str, preload: u64) -> Result<(), CliE
 /// broker's filter applies, so the expectation can never drift from the broker's semantics), or
 /// every non-shed record when unfiltered.
 fn preload_subjects(cfg: &BenchConfig, addr: &str, preload: u64, n: u32) -> Result<u64, CliError> {
-    let mut producer = connect_subjects(cfg, addr)?;
+    let mut producer = connect(cfg, addr)?;
     let subjects = bind_bench_subjects(&mut producer, addr, n)?;
     // Whether each subject slot matches the drain's filter, precomputed once per slot.
     let slot_matches: Vec<bool> = match &cfg.filter {
@@ -1577,8 +1546,7 @@ fn drain_streaming(
     expected: u64,
     produce_started: Instant,
 ) -> Result<(u64, Vec<u64>), CliError> {
-    let mut consumer_conn = connect_streaming(cfg, addr)?;
-    subscribe_group(&mut consumer_conn, addr, &cfg.group)?;
+    let mut consumer_conn = connect(cfg, addr)?;
     // The streaming window mirrors the Tier-W fetch credit (`--fetch-batch`), so the two tiers fetch
     // the same window size and the comparison is the TIER, not the window. Read-ahead ON is the #662
     // ergonomic default (the next window's StreamFetch is hidden behind processing the current one),
@@ -1586,13 +1554,15 @@ fn drain_streaming(
     let stream_cfg = StreamConsumerConfig {
         max_records: cfg.fetch_batch,
         max_bytes: 0,
-        start_offset: cfg.place.start,
+        start: StreamStart::Offset(cfg.place.start),
         read_ahead: true,
         ..StreamConsumerConfig::default()
     };
     let mut latencies: Vec<u64> = Vec::new();
     let mut recorded: u64 = 0;
-    let mut consumer = consumer_conn.streaming_consumer_with(&cfg.group, &stream_cfg);
+    let mut consumer = consumer_conn
+        .streaming_consumer_with("", &cfg.group, &stream_cfg)
+        .map_err(|e| classify(addr, "streaming from", &e))?;
     let drain_started = Instant::now();
     let mut empty_streak: u32 = 0;
     loop {

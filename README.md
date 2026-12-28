@@ -554,15 +554,16 @@ use ironbus_proto::message::PubBody;
 let mut client = Client::connect("127.0.0.1:7777")?;
 
 // Produce: the returned offset means the record is fsync'd durable.
-let offset = client.produce(&PubBody {
+let message = PubBody {
     flags: 0,
-    timestamp_ms: 0,
+    timestamp_ms: 0, // now
     key: b"sensor-12",
     headers: b"",
     dedup: None,
     fire_and_forget: false,
     payload: br#"{"temp":21.4}"#,
-})?;
+};
+let offset = client.produce(&message)?;
 
 // Consume: join a work-group, fetch a batch, ack each message.
 client.subscribe("workers")?;
@@ -571,10 +572,14 @@ for m in &fetched.messages {
     client.ack(m.offset, m.generation)?;
 }
 
-// Named streams + Tier-S streaming consume (consumer-managed offsets).
+// Named streams, and a consumer that reads one in batches, from where its group has got to.
 client.declare_stream("events")?;
-let mut consumer = client.streaming_consumer("replay");
-let batch = consumer.next_batch()?;
+client.publish_to("events", &message)?;
+let mut consumer = client.streaming_consumer("events", "replay")?;
+for m in consumer.next_batch()?.messages {
+    println!("{}: {}", m.offset, String::from_utf8_lossy(&m.payload));
+}
+consumer.finish()?;
 ```
 
 The async twin is the same call surface with `.await`:

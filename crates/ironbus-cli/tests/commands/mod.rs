@@ -3,7 +3,7 @@
 #![allow(dead_code)] // Every test file uses its own part of this.
 
 use crate::broker::Broker;
-use ironbus_client::{Client, ClientConfig};
+use ironbus_client::Client;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,10 +54,6 @@ pub fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     found
 }
 
-/// A client that can use all streams.
 pub fn connect(broker: &Broker) -> Client {
-    broker.connect_with(ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    })
+    broker.connect()
 }

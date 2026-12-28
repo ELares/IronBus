@@ -7,15 +7,16 @@
 mod scripted;
 
 use ironbus_client_async::{
-    AsyncClient, ClientConfig, ClientError, Fetch, Gap, Message, StreamBatch, StreamConsumerConfig,
-    Truncation,
+    AsyncClient, AsyncStreamingConsumer, ClientError, Fetch, Gap, Message, StreamBatch,
+    StreamConsumerConfig, StreamStart, Truncation,
 };
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{
-    decode_stream_commit, decode_stream_fetch, encode_gap_marker, GapMarkerBody,
+    decode_stream_commit, decode_stream_fetch, decode_sub_to, encode_gap_marker, GapMarkerBody,
+    StreamFetchBody,
 };
-use scripted::{broker, deliver, deliver_with, flow_end};
+use scripted::{broker, deliver, deliver_with, flow_end, ok, pong, start_at};
 use std::net::SocketAddr;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -24,7 +25,7 @@ use tokio::time::timeout;
 type Frame = (FrameType, Vec<u8>);
 
 /// Serves what `read` returns for the start of a fetch and its size, refusing the commits that `refuse`
-/// picks. Returns its address and every commit it receives.
+/// picks. The group has not committed anything before. Returns its address and every commit it receives.
 fn serving(
     mut read: impl FnMut(u64, usize) -> Vec<Frame> + Send + 'static,
     mut refuse: impl FnMut(u64) -> bool + Send + 'static,
@@ -32,8 +33,12 @@ fn serving(
     let (seen, commits) = mpsc::channel();
     let addr = broker(move |peer| {
         peer.serve(|ty, body| match ty {
+            FrameType::SubTo => vec![ok()],
             FrameType::StreamFetch => {
                 let req = decode_stream_fetch(body).unwrap();
+                if req.from_position {
+                    return vec![start_at(0)];
+                }
                 let mut frames = read(req.start_offset, req.max_records as usize);
                 frames.push(flow_end());
                 frames
@@ -69,14 +74,6 @@ fn never(_: u64) -> bool {
     false
 }
 
-async fn connect(addr: SocketAddr) -> AsyncClient {
-    let config = ClientConfig {
-        understands_streaming: true,
-        ..ClientConfig::default()
-    };
-    AsyncClient::connect_with(addr, &config).await.unwrap()
-}
-
 /// Windows of two messages, committed one by one.
 fn config(read_ahead: bool) -> StreamConsumerConfig {
     StreamConsumerConfig {
@@ -87,6 +84,16 @@ fn config(read_ahead: bool) -> StreamConsumerConfig {
     }
 }
 
+async fn consumer_of<'a>(
+    client: &'a mut AsyncClient,
+    config: &StreamConsumerConfig,
+) -> AsyncStreamingConsumer<'a> {
+    client
+        .streaming_consumer_with("", "g", config)
+        .await
+        .unwrap()
+}
+
 fn offsets(batch: &StreamBatch) -> Vec<u64> {
     batch.messages.iter().map(|m| m.offset).collect()
 }
@@ -95,8 +102,8 @@ fn offsets(batch: &StreamBatch) -> Vec<u64> {
 async fn a_batch_is_committed_only_once_the_caller_asks_for_the_next() {
     for read_ahead in [false, true] {
         let (addr, commits) = log(&[0, 1, 2, 3], never);
-        let mut client = connect(addr).await;
-        let mut consumer = client.streaming_consumer_with("g", &config(read_ahead));
+        let mut client = AsyncClient::connect(addr).await.unwrap();
+        let mut consumer = consumer_of(&mut client, &config(read_ahead)).await;
 
         // The caller is still processing this batch, so a crash now has to bring it back.
         assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [0, 1]);
@@ -118,8 +125,8 @@ async fn a_batch_is_committed_only_once_the_caller_asks_for_the_next() {
 async fn a_hole_in_the_log_does_not_repeat_messages() {
     for read_ahead in [false, true] {
         let (addr, commits) = log(&[0, 5, 6, 20, 21], never);
-        let mut client = connect(addr).await;
-        let mut consumer = client.streaming_consumer_with("g", &config(read_ahead));
+        let mut client = AsyncClient::connect(addr).await.unwrap();
+        let mut consumer = consumer_of(&mut client, &config(read_ahead)).await;
         for expected in [&[0, 5][..], &[6, 20], &[21], &[]] {
             assert_eq!(offsets(&consumer.next_batch().await.unwrap()), expected);
         }
@@ -153,8 +160,8 @@ async fn a_window_without_messages_is_not_the_end_of_the_stream() {
             _ => Vec::new(),
         };
         let (addr, _commits) = serving(read, never);
-        let mut client = connect(addr).await;
-        let mut consumer = client.streaming_consumer_with("g", &config(read_ahead));
+        let mut client = AsyncClient::connect(addr).await.unwrap();
+        let mut consumer = consumer_of(&mut client, &config(read_ahead)).await;
         assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [0]);
         let batch = consumer.next_batch().await.unwrap();
         assert_eq!(offsets(&batch), [50]);
@@ -170,10 +177,10 @@ async fn a_window_without_messages_is_not_the_end_of_the_stream() {
 #[tokio::test]
 async fn a_refused_commit_is_reported_once_and_loses_no_batch() {
     for read_ahead in [false, true] {
-        // Retention has passed offset 2, so a commit below 3 is refused for good.
+        // The broker refuses a commit below 3 for good.
         let (addr, commits) = log(&[0, 1, 2, 3, 4, 5], |up_to| up_to < 3);
-        let mut client = connect(addr).await;
-        let mut consumer = client.streaming_consumer_with("g", &config(read_ahead));
+        let mut client = AsyncClient::connect(addr).await.unwrap();
+        let mut consumer = consumer_of(&mut client, &config(read_ahead)).await;
         assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [0, 1]);
 
         let refused = consumer.next_batch().await;
@@ -205,8 +212,8 @@ async fn a_refused_commit_at_the_end_does_not_hide_later_messages() {
         }
     };
     let (addr, _commits) = serving(read, |_| true);
-    let mut client = connect(addr).await;
-    let mut consumer = client.streaming_consumer_with("g", &config(false));
+    let mut client = AsyncClient::connect(addr).await.unwrap();
+    let mut consumer = consumer_of(&mut client, &config(false)).await;
     assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [0, 1]);
     assert!(consumer.next_batch().await.is_err());
     assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [2]);
@@ -225,8 +232,8 @@ async fn a_batch_is_committed_even_if_the_next_one_cannot_be_read() {
             )],
         };
         let (addr, commits) = serving(read, never);
-        let mut client = connect(addr).await;
-        let mut consumer = client.streaming_consumer_with("g", &config(read_ahead));
+        let mut client = AsyncClient::connect(addr).await.unwrap();
+        let mut consumer = consumer_of(&mut client, &config(read_ahead)).await;
         assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [0, 1]);
         let unreadable = consumer.next_batch().await;
         assert!(
@@ -242,12 +249,12 @@ async fn a_batch_is_committed_even_if_the_next_one_cannot_be_read() {
 async fn committing_now_covers_the_batch_in_hand_and_keeps_the_next_one() {
     for read_ahead in [false, true] {
         let (addr, commits) = log(&[0, 1, 2, 3], never);
-        let mut client = connect(addr).await;
+        let mut client = AsyncClient::connect(addr).await.unwrap();
         let config = StreamConsumerConfig {
             commit_every_batches: 100,
             ..config(read_ahead)
         };
-        let mut consumer = client.streaming_consumer_with("g", &config);
+        let mut consumer = consumer_of(&mut client, &config).await;
         assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [0, 1]);
         consumer.commit_now().await.unwrap();
         assert_eq!(commits.try_iter().collect::<Vec<_>>(), [2]);
@@ -304,7 +311,8 @@ fn the_next_offset_is_behind_everything_the_window_covers() {
 #[tokio::test]
 async fn a_cancelled_call_does_not_move_the_position() {
     // Answers fetches, but never a commit.
-    let addr = broker(|peer| {
+    let addr = broker(|mut peer| {
+        peer.start_streaming(0);
         peer.serve(|ty, body| match ty {
             FrameType::StreamFetch => {
                 let start = decode_stream_fetch(body).unwrap().start_offset;
@@ -313,8 +321,8 @@ async fn a_cancelled_call_does_not_move_the_position() {
             _ => Vec::new(),
         });
     });
-    let mut client = connect(addr).await;
-    let mut consumer = client.streaming_consumer_with("g", &config(true));
+    let mut client = AsyncClient::connect(addr).await.unwrap();
+    let mut consumer = consumer_of(&mut client, &config(true)).await;
     assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [0, 1]);
     let cancelled = timeout(Duration::from_millis(50), consumer.next_batch()).await;
     assert!(cancelled.is_err(), "the commit was answered: {cancelled:?}");
@@ -326,4 +334,86 @@ async fn a_cancelled_call_does_not_move_the_position() {
         consumer.next_batch().await,
         Err(ClientError::Closed)
     ));
+}
+
+/// What a consumer asks before its first batch, and where it starts then.
+#[tokio::test]
+async fn a_consumer_starts_where_its_settings_say() {
+    let nothing = StreamFetchBody::default();
+    let position = StreamFetchBody {
+        from_position: true,
+        ..nothing
+    };
+    let time = |start_time_ms| StreamFetchBody {
+        start_time_ms: Some(start_time_ms),
+        ..nothing
+    };
+    for (start, asked, expected) in [
+        (StreamStart::GroupPosition, Some(position), 7),
+        (StreamStart::Offset(3), None, 3),
+        (StreamStart::Offset(0), None, 0),
+        (StreamStart::Time(5), Some(time(5)), 7),
+        // On the wire, 0 stands for no time.
+        (StreamStart::Time(0), Some(time(1)), 7),
+    ] {
+        let (tell, heard) = mpsc::channel();
+        let addr = broker(move |mut peer| {
+            let (ty, body) = peer.recv().unwrap();
+            assert_eq!(ty, FrameType::SubTo);
+            let to = decode_sub_to(&body).unwrap();
+            assert_eq!((to.stream_id, to.group), (&b"orders"[..], &b"reports"[..]));
+            assert!(to.streaming && !to.ephemeral && to.partition.is_none());
+            peer.send(&[ok()]);
+            peer.serve(|ty, body| match ty {
+                FrameType::StreamFetch => {
+                    let fetch = decode_stream_fetch(body).unwrap();
+                    let _ = tell.send(fetch);
+                    if fetch.max_records == 0 {
+                        return vec![start_at(7)];
+                    }
+                    vec![deliver(fetch.start_offset), flow_end()]
+                }
+                other => panic!("unexpected request {other:?}"),
+            });
+        });
+        let mut client = AsyncClient::connect(addr).await.unwrap();
+        let config = StreamConsumerConfig {
+            start,
+            ..config(false)
+        };
+        let consumer = client.streaming_consumer_with("orders", "reports", &config);
+        let mut consumer = consumer.await.unwrap();
+        let at = (consumer.committed_offset(), consumer.next_offset());
+        assert_eq!(at, (expected, expected), "{start:?}");
+        assert_eq!(heard.try_iter().next(), asked, "{start:?}");
+        assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [expected]);
+    }
+}
+
+/// A broker of version 0.1.0 does not know that the consumer wants to go on where its group has got to. It must not start
+/// somewhere else without a word.
+#[tokio::test]
+async fn a_broker_that_does_not_say_where_it_starts_gets_no_consumer() {
+    for start in [StreamStart::GroupPosition, StreamStart::Time(5)] {
+        let addr = broker(|peer| {
+            peer.serve(|ty, _| match ty {
+                FrameType::SubTo => vec![ok()],
+                FrameType::StreamFetch => vec![flow_end()],
+                FrameType::Ping => vec![pong()],
+                other => panic!("unexpected request {other:?}"),
+            });
+        });
+        let mut client = AsyncClient::connect(addr).await.unwrap();
+        let config = StreamConsumerConfig {
+            start,
+            ..config(false)
+        };
+        let refused = client.streaming_consumer_with("", "g", &config).await;
+        let refused = refused.err().unwrap();
+        assert!(
+            matches!(refused, ClientError::CapabilityNotNegotiated(_)),
+            "{refused:?}"
+        );
+        client.ping().await.unwrap();
+    }
 }

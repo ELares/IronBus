@@ -10,7 +10,7 @@ mod scripted;
 
 use ironbus_client_async::proto::PubBody;
 use ironbus_client_async::{
-    AsyncClient, ClientConfig, ClientError, ProduceAck, StreamConsumerConfig, TxnId,
+    AsyncClient, ClientError, ProduceAck, StreamConsumerConfig, StreamStart, TxnId,
 };
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
@@ -18,7 +18,7 @@ use ironbus_proto::message::{
     decode_stream_fetch, encode_not_leader, encode_produce_confirm, encode_pub_ack,
     produce_confirm_status, NotLeaderBody, ProduceConfirmBody, PubAckBody,
 };
-use scripted::{broker, deliver, deliver_with, flow_end, pong};
+use scripted::{broker, deliver, deliver_with, flow_end, ok, pong};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -26,15 +26,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 use tokio::time::timeout;
 
-/// Connects with every capability on.
 async fn connect(addr: SocketAddr) -> AsyncClient {
-    let config = ClientConfig {
-        understands_streams: true,
-        understands_streaming: true,
-        request_ephemeral_groups: true,
-        ..ClientConfig::default()
-    };
-    AsyncClient::connect_with(addr, &config).await.unwrap()
+    AsyncClient::connect(addr).await.unwrap()
 }
 
 fn message(payload: &[u8]) -> PubBody<'_> {
@@ -82,7 +75,7 @@ const REQUESTS: &[(&str, Request)] = requests! {
     stream_fetch: |c| c.stream_fetch(0, 8, 0),
     stream_fetch_by_time: |c| c.stream_fetch_by_time(0, None, 8, 0),
     stream_commit: |c| c.stream_commit("g", 1),
-    streaming_consumer: |c| c.streaming_consumer("g").next_batch(),
+    streaming_consumer: |c| c.streaming_consumer("s", "g"),
     ack: |c| c.ack(0, 1),
     ack_many: |c| c.ack_many(&[(0, 1), (1, 1)]),
     nack: |c| c.nack(0, 1, None),
@@ -354,13 +347,14 @@ async fn a_confirmation_is_never_taken_for_a_reply() {
 async fn a_read_ahead_that_cannot_be_discarded_closes_the_client() {
     // Serves the first window, but not the read-ahead that follows it.
     let addr = broker(|mut peer| {
+        peer.start_streaming(0);
         peer.recv().unwrap();
         peer.send(&[deliver(0), flow_end()]);
         while peer.recv().is_some() {}
     });
     let mut client = connect(addr).await;
-    let batch = client.streaming_consumer("g").next_batch().await.unwrap();
-    assert_eq!(batch.messages.len(), 1);
+    let mut consumer = client.streaming_consumer("", "g").await.unwrap();
+    assert_eq!(consumer.next_batch().await.unwrap().messages.len(), 1);
     let next = timeout(Duration::from_millis(50), client.stream_fetch(100, 8, 0)).await;
     assert!(next.is_err(), "{next:?}");
     assert!(client.is_closed());
@@ -371,6 +365,7 @@ async fn dropping_a_streaming_consumer_leaves_the_client_in_step() {
     // Serves two records per window from an endless stream, so there is always a read-ahead in flight.
     let addr = broker(|peer| {
         peer.serve(|ty, body| match ty {
+            FrameType::SubTo => vec![ok()],
             FrameType::StreamFetch => {
                 let start = decode_stream_fetch(body).unwrap().start_offset;
                 vec![deliver(start), deliver(start + 1), flow_end()]
@@ -382,11 +377,13 @@ async fn dropping_a_streaming_consumer_leaves_the_client_in_step() {
     let mut client = connect(addr).await;
     let config = StreamConsumerConfig {
         max_records: 2,
+        start: StreamStart::Offset(0),
         ..StreamConsumerConfig::default()
     };
     for ping_between in [true, false, false] {
         // Each new consumer starts over, and must not be handed the last one's read-ahead.
-        let mut consumer = client.streaming_consumer_with("g", &config);
+        let consumer = client.streaming_consumer_with("", "g", &config);
+        let mut consumer = consumer.await.unwrap();
         let batch = consumer.next_batch().await.unwrap();
         assert_eq!(batch.messages[0].offset, 0);
         if ping_between {

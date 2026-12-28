@@ -6,9 +6,7 @@
 //! work-groups, so `orders` and `payments` never interleave and a slow consumer on one never
 //! stalls the other.
 //!
-//! Stream addressing is a NEGOTIATED capability: set [`ClientConfig::understands_streams`] before
-//! connecting and check [`Client::streams_enabled`] after — an old client that never advertises it
-//! keeps the default-stream-only wire, byte-for-byte. The verbs:
+//! A very old broker may only have the default stream: [`Client::streams_enabled`] says so. The verbs:
 //!
 //! * [`Client::declare_stream`]  — create-or-ensure a named stream (idempotent).
 //! * [`Client::stream_info`]     — does it exist, and what is its durable head offset?
@@ -25,7 +23,7 @@
 //! cargo run -p ironbus-client --example streams -- 127.0.0.1:7777
 //! ```
 
-use ironbus_client::{Client, ClientConfig};
+use ironbus_client::Client;
 use ironbus_proto::message::PubBody;
 
 /// The broker address: the first CLI argument, else `IRONBUS_ADDR`, else the loopback default.
@@ -58,18 +56,8 @@ fn body(payload: &[u8]) -> PubBody<'_> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = broker_addr();
 
-    // Advertise the stream-addressing capability in the connect handshake. The server confirms it
-    // in its Info reply; `streams_enabled()` reports the negotiated AND of the two.
-    let config = ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    };
-    let mut client = Client::connect_with(&addr, &config)?;
-    assert!(
-        client.streams_enabled(),
-        "the broker did not confirm stream addressing"
-    );
-    println!("connected to {addr} with stream addressing negotiated");
+    let mut client = Client::connect(&addr)?;
+    println!("connected to {addr}");
 
     // Create-or-ensure two independent streams. Declaring an existing stream is a no-op success,
     // so services can declare what they use at startup without coordination.
@@ -90,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Bind a consumer connection to the ORDERS stream's own work-group and drain it. Note the
     // isolation: this consumer will NEVER see the payments record, and the group name "workers"
     // on the payments stream would be a completely separate cursor.
-    let mut consumer = Client::connect_with(&addr, &config)?;
+    let mut consumer = Client::connect(&addr)?;
     consumer.subscribe_to("orders", "workers")?;
     let mut drained = 0u32;
     let mut idle_polls = 0u32;

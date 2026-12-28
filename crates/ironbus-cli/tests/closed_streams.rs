@@ -15,8 +15,6 @@ fn start(data: &std::path::Path) -> Broker {
 
 fn connect(broker: &Broker, tier: ConsumeTier) -> Client {
     broker.connect_with(ClientConfig {
-        understands_streams: true,
-        understands_streaming: true,
         default_consume_tier: Some(tier),
         ..ClientConfig::default()
     })

@@ -5,7 +5,9 @@
 #![allow(dead_code)]
 
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
-use ironbus_proto::message::{encode_deliver, encode_info, DeliverBody, InfoBody};
+use ironbus_proto::message::{
+    encode_deliver, encode_flow_end, encode_info, DeliverBody, FlowEndBody, InfoBody,
+};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
@@ -56,6 +58,14 @@ impl Peer {
             .transport
             .write_all(&wire)
             .and_then(|()| self.transport.flush());
+    }
+
+    /// Answers what a streaming consumer asks first: it subscribes, and wants to know where its group has got to.
+    pub fn start_streaming(&mut self, position: u64) {
+        assert_eq!(self.recv().unwrap().0, FrameType::SubTo);
+        self.send(&[ok()]);
+        assert_eq!(self.recv().unwrap().0, FrameType::StreamFetch);
+        self.send(&[start_at(position)]);
     }
 
     /// Answers every request with whatever `answer` returns, until the client hangs up.
@@ -121,6 +131,21 @@ fn accept_one(
 
 pub fn pong() -> (FrameType, Vec<u8>) {
     (FrameType::Pong, Vec::new())
+}
+
+pub fn ok() -> (FrameType, Vec<u8>) {
+    (FrameType::Ok, Vec::new())
+}
+
+/// The answer to a streaming fetch that wants no messages, only its start.
+pub fn start_at(offset: u64) -> (FrameType, Vec<u8>) {
+    let end = FlowEndBody {
+        delivered: 0,
+        start: Some(offset),
+    };
+    let mut body = Vec::new();
+    encode_flow_end(&end, &mut body);
+    (FrameType::FlowEnd, body)
 }
 
 pub fn flow_end() -> (FrameType, Vec<u8>) {

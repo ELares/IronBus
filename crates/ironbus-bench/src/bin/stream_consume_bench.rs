@@ -32,7 +32,7 @@
 #[cfg(unix)]
 use ironbus_bench::inproc::InProcBroker;
 #[cfg(unix)]
-use ironbus_client::{Client, ClientConfig, StreamConsumerConfig};
+use ironbus_client::{Client, ClientConfig, StreamConsumerConfig, StreamStart};
 #[cfg(unix)]
 use ironbus_proto::message::{ConsumeTier, PubBody};
 use std::process::ExitCode;
@@ -40,13 +40,10 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-/// The streaming `ClientConfig`: advertises Tier-S + `DeliverBatch` and a streaming connection default,
-/// so a SUB marks its group streaming server-side (the wiring the batched default rides on).
+/// For the consumer that fetches by itself: all groups of the connection stream.
 fn streaming_config() -> ClientConfig {
     ClientConfig {
-        understands_streaming: true,
         default_consume_tier: Some(ConsumeTier::Streaming),
-        understands_deliver_batch: true,
         ..ClientConfig::default()
     }
 }
@@ -62,20 +59,20 @@ fn drain_streaming_window(
     records: u64,
     client_window: u32,
 ) -> Result<Duration, String> {
-    let mut c = Client::connect_with(addr, &streaming_config())
-        .map_err(|e| format!("window consumer connect: {e}"))?;
-    c.subscribe("s").map_err(|e| format!("window sub: {e}"))?;
+    let mut c = Client::connect(addr).map_err(|e| format!("window consumer connect: {e}"))?;
     let cfg = StreamConsumerConfig {
         // A client window far above 64, so the SERVER credit window is what bounds each fetch: at the
         // old fixed 64 the server caps every fetch at 64; with the auto-tune it grows past 64.
         max_records: client_window,
         max_bytes: 0,
         commit_every_batches: 8,
-        start_offset: 0,
+        start: StreamStart::Offset(0),
         read_ahead: true,
     };
+    let mut consumer = c
+        .streaming_consumer_with("", "s", &cfg)
+        .map_err(|e| format!("window consumer: {e}"))?;
     let start = Instant::now();
-    let mut consumer = c.streaming_consumer_with("s", &cfg);
     let mut drained = 0u64;
     loop {
         let batch = consumer
@@ -159,18 +156,18 @@ fn drain_batched(
     window: u32,
     commit_every: u32,
 ) -> Result<Duration, String> {
-    let mut c = Client::connect_with(addr, &streaming_config())
-        .map_err(|e| format!("batched consumer connect: {e}"))?;
-    c.subscribe("s").map_err(|e| format!("batched sub: {e}"))?;
+    let mut c = Client::connect(addr).map_err(|e| format!("batched consumer connect: {e}"))?;
     let cfg = StreamConsumerConfig {
         max_records: window,
         max_bytes: 0,
         commit_every_batches: commit_every,
-        start_offset: 0,
+        start: StreamStart::Offset(0),
         read_ahead: true,
     };
+    let mut consumer = c
+        .streaming_consumer_with("", "s", &cfg)
+        .map_err(|e| format!("batched consumer: {e}"))?;
     let start = Instant::now();
-    let mut consumer = c.streaming_consumer_with("s", &cfg);
     let mut drained = 0u64;
     loop {
         let batch = consumer

@@ -167,18 +167,10 @@ for _, m := range res.Messages {
 
 A single ordered reader that pulls the log in **windows** by offset and commits
 its cursor **cumulatively** (not per record) — the shape a throughput drain or a
-replay wants. Requires negotiating the streaming tier at connect.
+replay wants.
 
 ```rust
-use ironbus_client::{Client, ClientConfig};
-use ironbus_client::proto::ConsumeTier;
-
-let cfg = ClientConfig { understands_streaming: true,
-    default_consume_tier: Some(ConsumeTier::Streaming), ..ClientConfig::default() };
-let mut client = Client::connect_with("127.0.0.1:7777", &cfg)?;
-client.subscribe("replay")?;                 // marks the group streaming
-
-let mut stream = client.streaming_consumer("replay");
+let mut stream = client.streaming_consumer("events", "replay")?; // "" is the default stream
 loop {
     let batch = stream.next_batch()?;        // periodically commits the batches BEFORE this one
     if batch.is_empty() { break; }
@@ -191,9 +183,14 @@ Asking for the next batch says that the previous ones are processed, so the batc
 hand is not committed yet and a crash does not skip it. If processing a batch fails, drop
 the consumer instead of calling `finish`.
 
-A consumer starts at `StreamConsumerConfig::start_offset`, which is 0 by default. To resume,
-save `committed_offset()` and start there. A refused commit is returned as an error once;
+A consumer goes on where its group has got to with its commits, and a new group starts with
+the first message. `StreamConsumerConfig::start` can also be an offset or a time. If the
+broker has deleted the next messages, or they are damaged, the batch says which ones and
+goes on after them (`gaps` or `truncations`). A refused commit is returned as an error once;
 the next call goes on with the next batch.
+
+Streams with partitions or priority levels cannot be read like this. With
+`--storage-mode shared-wal`, only the default stream can.
 
 The Go SDK's MVP is work-group consume only; Tier-S is a tracked follow-up.
 
@@ -221,7 +218,7 @@ the messages is kept within a partition. So several consumers can read a stream 
 time, one partition each, and still get the messages of a key in their order.
 
 ```rust
-// Rust. This needs a `ClientConfig` with `understands_streams: true`.
+// Rust
 client.declare_partitioned_stream("orders", 8)?;    // once; it never changes
 client.publish_to("orders", &message)?;             // the key picks the partition
 

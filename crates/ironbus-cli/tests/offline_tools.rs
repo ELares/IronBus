@@ -5,7 +5,7 @@
 mod broker;
 
 use broker::{message, refused, Broker};
-use ironbus_client::{Client, ClientConfig};
+use ironbus_client::Client;
 use ironbus_core::clock::ManualClock;
 use ironbus_core::format::SEGMENT_HEADER_CRC_RANGE;
 use ironbus_core::types::RecordFlags;
@@ -204,11 +204,7 @@ fn what_a_broker_leaves_behind_is_clean() {
             &visibility,
         ];
         let broker = Broker::start(&data, &options);
-        let config = ClientConfig {
-            understands_streams: true,
-            ..ClientConfig::default()
-        };
-        let mut client = broker.connect_with(config);
+        let mut client = broker.connect();
         client.declare_stream("orders").unwrap();
         client.declare_priority_stream("alarms", 2).unwrap();
         for n in 0..60 {
@@ -283,11 +279,7 @@ fn what_a_broker_leaves_behind_is_clean() {
 /// messages in the default stream, and as many in `orders`.
 fn save_positions(data: &Path) {
     let broker = Broker::start(data, &["--checkpoint-interval", "1"]);
-    let config = ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    };
-    let mut client = broker.connect_with(config);
+    let mut client = broker.connect();
     client.declare_stream("orders").unwrap();
     for n in 0..4 {
         client.produce(&message(&[n])).unwrap();
@@ -540,14 +532,6 @@ fn server(command: &str, health_addr: &str) -> (i32, String) {
     (output.status.code().unwrap(), text)
 }
 
-/// A client that knows the streams of a broker by their names.
-fn connect(broker: &Broker) -> Client {
-    broker.connect_with(ClientConfig {
-        understands_streams: true,
-        ..ClientConfig::default()
-    })
-}
-
 /// Damage in the files of one stream only concerns that stream, and everybody says so: the offline commands, the
 /// broker, its log, and what a monitoring system gets.
 #[test]
@@ -570,7 +554,7 @@ fn the_broker_starts_without_a_damaged_stream() {
         assert_all_in(&json, &[what]);
     }
     let (broker, health) = Broker::start_with_health(dir, &[]);
-    let mut client = connect(&broker);
+    let mut client = broker.connect();
     for error in [
         client.publish_to("orders", &message(b"new")).err(),
         client.subscribe_to("orders", "workers").err(),
@@ -607,7 +591,7 @@ fn the_broker_starts_without_a_damaged_stream() {
     assert_eq!(code, 3, "{human}");
     // A stream that is closed, because the broker may only keep one open, can also be damaged meanwhile.
     let (broker, health) = Broker::start_with_health(dir, &["--max-open-streams", "1"]);
-    let mut client = connect(&broker);
+    let mut client = broker.connect();
     for stream in ["b", "orders"] {
         client.publish_to(stream, &message(b"new")).unwrap();
     }
@@ -739,7 +723,7 @@ fn a_stream_starts_anew_if_its_creation_was_interrupted() {
         if len > 64 {
             // This could also be a file that was wiped, so somebody has to decide.
             let broker = Broker::start(dir, &[]);
-            let error = connect(&broker).publish_to("orders", &message(b"first"));
+            let error = broker.connect().publish_to("orders", &message(b"first"));
             let error = error.unwrap_err().to_string();
             assert_all_in(&error, &["not available", "nothing but zeros behind it"]);
             broker.stop();
@@ -757,7 +741,7 @@ fn a_stream_starts_anew_if_its_creation_was_interrupted() {
         let (code, human, _) = ironbus("verify", dir);
         assert_eq!(code, 0, "{human}");
         let broker = Broker::start(dir, &[]);
-        let offset = connect(&broker).publish_to("orders", &message(b"first"));
+        let offset = broker.connect().publish_to("orders", &message(b"first"));
         assert_eq!(offset.unwrap(), 0);
     }
 }
@@ -837,7 +821,7 @@ fn the_broker_starts_with_damaged_headers() {
         std::fs::write(&file, bytes).unwrap();
     }
     let broker = Broker::start(dir, &[]);
-    let offset = connect(&broker).publish_to("", &message(b"next"));
+    let offset = broker.connect().publish_to("", &message(b"next"));
     assert_eq!(offset.unwrap(), RECORDS);
     broker.stop();
     assert_eq!(ironbus("verify", dir).0, 0);
@@ -953,7 +937,7 @@ fn compacted_logs_are_checked_and_repaired() {
     assert_all_in(&human, &["note: 2 damaged record(s) were given up earlier"]);
 
     let broker = Broker::start(&data, &["--compact"]);
-    let mut client = connect(&broker);
+    let mut client = broker.connect();
     for stream in ["", "orders"] {
         client.subscribe_to(stream, "others").unwrap();
         let messages = client.fetch(100).unwrap().messages;
