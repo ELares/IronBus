@@ -12,7 +12,7 @@ commit="$(git rev-parse HEAD)"
 run="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push \
 	--commit "$commit" --status success --limit 1 --json url --jq '.[].url')"
 if [ -z "$run" ]; then
-	echo "::error::CI has not passed on main for ${commit}, so it is not released. If CI is still running, run this workflow again when it has passed."
+	echo "::error::CI has not passed on main for ${commit}, so it is not released. If CI is still running, run this workflow again when it has passed. If its run was cancelled because a newer commit was waiting, start that run again first."
 	exit 1
 fi
 echo "ok: CI passed for ${commit}: ${run}"
