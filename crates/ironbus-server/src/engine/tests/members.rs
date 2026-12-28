@@ -109,6 +109,61 @@ fn a_group_that_has_been_read_stays_unless_it_is_ephemeral() {
     }
 }
 
+/// Reads one message in an ephemeral group and confirms it.
+fn confirm_one(e: &mut TestEngine<Fs>, stream: &str) {
+    e.subscribe(&ephemeral(stream, GROUP), CONSUMER).unwrap();
+    let poll = e.poll_in_stream_member(stream, GROUP, CONSUMER, 0);
+    let ack = e.ack_in_stream(stream, GROUP, &message(poll.unwrap()).token);
+    assert_eq!(ack, AckResult::Acked, "{stream:?}");
+}
+
+/// How far [`GROUP`] lags behind, and how many messages it has confirmed, if the metrics have it.
+fn in_metrics(e: &TestEngine<Fs>) -> (Option<u64>, Option<u64>) {
+    let (mut lag, mut confirmed) = (None, None);
+    let lags = e.registry.consumer_lag();
+    lags.for_each_series(|group, messages| {
+        lag = (group == GROUP).then_some(messages).or(lag);
+    });
+    let counts = e.registry.throughput();
+    counts.for_each_series(|group, _, messages| {
+        confirmed = (group == GROUP).then_some(messages).or(confirmed);
+    });
+    (lag, confirmed)
+}
+
+/// Otherwise, its lag would grow for good, and once there have been many such groups, there would be no room for others.
+#[test]
+fn an_ephemeral_group_that_is_gone_is_not_in_the_metrics() {
+    for (name, to, mut e) in brokers_with_one_log() {
+        for round in 1..4 {
+            confirm_one(&mut e, to.stream);
+            publish_to(&mut e, to.stream, b"");
+            // Only the default stream has a metric for the lag of each group.
+            let lag = to.stream.is_empty().then_some(round);
+            assert_eq!(in_metrics(&e), (lag, Some(1)), "{name}");
+            e.unsubscribe(to.stream, GROUP, CONSUMER);
+            assert_eq!(in_metrics(&e), (None, None), "{name}");
+        }
+    }
+}
+
+/// Groups with the same name in different streams count together. They do so until the last one is gone.
+#[test]
+fn the_metrics_know_a_group_as_long_as_a_stream_has_it() {
+    let mut e = start(StorageMode::PerStreamLogs);
+    for stream in ["", "a", "b"] {
+        publish_to(&mut e, stream, b"");
+        confirm_one(&mut e, stream);
+    }
+    assert_eq!(in_metrics(&e), (Some(0), Some(3)));
+    e.unsubscribe("a", GROUP, CONSUMER);
+    assert_eq!(in_metrics(&e), (Some(0), Some(3)));
+    e.unsubscribe("", GROUP, CONSUMER);
+    assert_eq!(in_metrics(&e), (None, Some(3)));
+    e.unsubscribe("b", GROUP, CONSUMER);
+    assert_eq!(in_metrics(&e), (None, None));
+}
+
 /// The group is on the disk only. If a consumer comes and leaves without having read anything, that is so again, and
 /// retention still keeps its messages. An `Unsub` can give them up then.
 #[test]

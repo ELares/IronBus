@@ -154,6 +154,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         self.dead_letters.forget_group(log, name);
         self.wake(log, name);
+        self.forget_in_metrics(log, name);
         let _ = self.in_dir_of(log, |dir| {
             let mut is_removed = false;
             for file in [group_checkpoint_name(name), group_attempts_name(name)] {
@@ -164,5 +165,18 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
             Ok(())
         });
+    }
+
+    /// The group `name` of `log` is gone, and does not come back. Otherwise, its lag would grow for good, and its name would
+    /// take the place of another one: the metrics only have room for so many.
+    fn forget_in_metrics(&mut self, log: &LogId, name: &str) {
+        if log.stream.is_default() {
+            self.registry.forget_consumer_lag(name.as_bytes());
+        }
+        // Groups with the same name count together.
+        let mut others = self.logs_with_groups().into_iter();
+        if !others.any(|log| self.group_at(&log, name).is_some()) {
+            self.registry.forget_group_consumed(name.as_bytes());
+        }
     }
 }
