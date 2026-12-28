@@ -4158,6 +4158,10 @@ impl Client {
     /// ([`ClientConfig::request_gap_marker`]). The filter is a per-GROUP property (shared by every
     /// consumer in the group, so the durable cursor stays coherent).
     ///
+    /// The covering stream is the one that all these subjects are bound to ([`Client::bind_subject`]). If
+    /// there is none, it is the only one that has some of them. A consumer reads one stream only. So if
+    /// there are several, subscribe with a pattern for each of them, over a connection of its own.
+    ///
     /// Requires the stream-addressing capability ([`ClientConfig::understands_streams`]) AND the
     /// subject-filter capability ([`ClientConfig::request_subject_filter`]): a filtered subscribe
     /// without either is FAIL-CLOSED rejected by the server with a typed error, so an old client is
@@ -4165,8 +4169,8 @@ impl Client {
     ///
     /// # Errors
     /// Returns [`ClientError::Server`] if the server rejects the subscription (a capability not
-    /// negotiated, or a malformed pattern), [`ClientError::Body`] on an over-large field, or a
-    /// frame/connection error.
+    /// negotiated, a malformed pattern, or no stream or several streams for these subjects),
+    /// [`ClientError::Body`] on an over-large field, or a frame/connection error.
     pub fn subscribe_subject_filtered(
         &mut self,
         pattern: &str,

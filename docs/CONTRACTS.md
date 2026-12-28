@@ -804,7 +804,7 @@ numbers, planes, and purposes:
 | 33  | `FetchResponse` | peer only | the leader's records + high-watermark reply to `FetchRecords` |
 | 34  | `BindSubject` | client to server | bind a `*`/`>` subject pattern to a named stream; `admin`-scoped under auth (#585); DURABLE since #1106 — the full binding table is fsynced to `bindings.ckpt` BEFORE the `Ok` ack, so an acked bind survives any restart with no re-bind |
 | 35  | `PubSubject` | client to server | publish by literal subject; fail-closed single-home resolution (#585) |
-| 36  | `SubSubject` | client to server | subscribe by subject (#585): a literal one, or a pattern as the group's filter (#594). A byte for the mode can follow, and then a byte of flags with bits 0 and 2 of `SubTo`. A broker of version 0.1.0 ignores them; a later one says that it knows them, as it does for [new groups](#where-a-new-group-starts) |
+| 36  | `SubSubject` | client to server | subscribe by subject (#585): a literal one, or a pattern as the group's filter (#594). With a pattern, the group reads the stream that all these subjects are bound to. If there is none, it reads the only one that has some of them. A byte for the mode can follow, and then a byte of flags with bits 0 and 2 of `SubTo`. A broker of version 0.1.0 ignores them; a later one says that it knows them, as it does for [new groups](#where-a-new-group-starts) |
 | 37  | `AckReplicated` | peer only | quorum-`fdatasync` replication ack (releases the withheld cluster `PubAck`) (#719) |
 | 38  | `OffsetForLeaderEpoch` | peer only | KIP-101-style epoch/offset divergence query on the fetch path (#873) |
 | 39  | `SegmentFingerprints` | peer only | sealed-segment footer/CRC fingerprints for divergence self-heal (#612, #613) |
@@ -1696,8 +1696,8 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_INVALID_SUBJECT`             | a subject or a pattern breaks the grammar | `EngineError::InvalidSubject` |
 | `ERR_BIND_REJECTED`               | with this pattern, looking up a subject could take too long (the fork bound, #568); the bindings stay as they are | `EngineError::BindRejected` |
 | `ERR_BINDING_TABLE_FULL`          | with this pattern, the table of all bindings would no longer fit in its file (#1106); the bindings stay as they are | `EngineError::BindingTableFull` |
-| `ERR_NO_STREAM_FOR_SUBJECT`       | a publish has a subject that no stream is bound to; nothing was stored | `EngineError::NoStreamForSubject` |
-| `ERR_AMBIGUOUS_SUBJECT`           | a publish has a subject that several streams are bound to; nothing was stored | `EngineError::AmbiguousSubject` |
+| `ERR_NO_STREAM_FOR_SUBJECT`       | no stream is bound to the subject of a publish or subscription, or to any subject of a filter; nothing was stored, and the consumer has not joined | `EngineError::NoStreamForSubject` |
+| `ERR_AMBIGUOUS_SUBJECT`           | several streams are bound to the subject of a publish or subscription, or to the subjects of a filter; nothing was stored, and the consumer has not joined | `EngineError::AmbiguousSubject` |
 | `ERR_SUBJECT_NOT_BOUND`           | the pattern that a client wants to unbind is not bound to this stream | `EngineError::SubjectNotBound` |
 | `ERR_PRODUCER_FENCED`             | a produce presented a STALE producer epoch (a zombie session) | `AppendOutcome::Fenced` |
 | `ERR_OUT_OF_ORDER_SEQUENCE`       | a numbered produce skipped a number; nothing was stored, and the text says which number is next | `AppendOutcome::OutOfOrder` |

@@ -5114,8 +5114,7 @@ impl Session {
                 reply_err(out, &format!("invalid subject pattern: {e}"));
                 return Ok(());
             }
-            // The stream is the only one that has all subjects of the pattern. If there is none, it is the default stream. A
-            // later binding can change that, but not for a consumer that has subscribed before.
+            // Which stream has these subjects can change later, but not for a consumer that has subscribed before.
             //
             // #765/#1163: a tenant only gets its own subjects and those that another tenant shares with it. For those, it is
             // about the streams of that tenant.
@@ -5128,21 +5127,21 @@ impl Session {
                     Resolved::Cross { owner, name } => (name, Some(owner), true),
                     Resolved::Local(name) => (name, self.tenant.clone(), false),
                 };
-            let default_stream = match &owner {
-                Some(tenant) => tenant.scope_stream(""),
-                None => String::new(),
-            };
             let its_pattern = pattern.clone();
-            let stream = engine.with(move |e| {
-                let stream = e.covering_named_stream_for_filter(&its_pattern, owner.as_ref());
-                stream.map_or(default_stream, |id| id.name().to_string())
-            })?;
-            let group = self.group_on(&stream, is_import, group);
+            let found = engine.with(move |e| e.stream_of_filter(&its_pattern, owner.as_ref()))?;
+            let stream = match found {
+                Ok(stream) => stream,
+                Err(e) => {
+                    reply_err_coded(out, e.code().as_str(), &e.to_string());
+                    return Ok(());
+                }
+            };
+            let group = self.group_on(stream.name(), is_import, group);
             let to = Subscription {
                 filter: Some(&pattern),
                 is_ephemeral: decoded.ephemeral,
                 only_new: decoded.only_new,
-                ..Subscription::to(&stream, &group)
+                ..Subscription::to(stream.name(), &group)
             };
             return self.subscribe_to(engine, &to, out);
         }
@@ -20560,7 +20559,11 @@ pub(crate) mod tests {
                 vec![sub_to("partner", "g"), unsub()],
                 vec![sub_to("partner", "g"), again()],
                 vec![sub_ephemeral("orders", "e"), again()],
-                vec![subsub_frame(b">", b"g", 1), unsub()],
+                vec![
+                    bind_frame(b"orders", b"a.>"),
+                    subsub_frame(b">", b"g", 1),
+                    unsub(),
+                ],
             ]
         }
 
@@ -20699,16 +20702,12 @@ pub(crate) mod tests {
                     e.engine_mut().bind_subject(stream, pattern).unwrap();
                     let mut s = session(&e, ACME, tier, 1);
                     let publish = pubsub_frame(b"a.b", b"mine");
-                    for request in [&publish, &subsub_frame(b"a.b", b"g", 0)] {
+                    let filtered = subsub_frame(b"a.*", b"g", 1);
+                    for request in [&publish, &subsub_frame(b"a.b", b"g", 0), &filtered] {
                         let reply = send(&mut s, &e, request).unwrap();
                         let unbound = ironbus_proto::err::ServerErrorCode::NoStreamForSubject;
                         assert_eq!(err_code(&reply), Some(unbound), "{after}");
                     }
-                    // A filter that no binding covers is for the default stream.
-                    let filtered = subsub_frame(b"a.*", b"g", 1);
-                    let reply = send(&mut s, &e, &filtered).unwrap();
-                    assert_eq!(one_response(&reply).0, FrameType::Ok, "{after}");
-                    assert!(delivered_payloads(&flow(&mut s, &e, 10)).is_empty());
 
                     let bind = bind_frame(b"orders", b"a.>");
                     for (request, answer) in [(&bind, FrameType::Ok), (&publish, FrameType::PubAck)]
