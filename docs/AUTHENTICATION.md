@@ -589,6 +589,19 @@ ironbus passwd --auth-config <path> --user <name> [--scopes publish,subscribe,ad
 - For the two-deploy rotation above, add the new hash to `password_hashes` by hand:
   `ironbus passwd` with another file as `--auth-config` creates one.
 
+## Logging in with the command line
+
+`ironbus pub`, `sub`, `cumulative-ack`, and `bench --addr` log in with `--user` and `--password-file`, with
+`--token-file`, or with the current `ironbus context`:
+
+```
+ironbus pub --addr broker:7777 --user app --password-file /etc/ironbus/app.password hello
+ironbus context create prod --addr broker:7777 --user app --password-file /etc/ironbus/app.password --use
+ironbus sub --group workers --ack
+```
+
+[CLI.md](CLI.md#logging-in) has the details.
+
 ---
 
 ## Cross-references

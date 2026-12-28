@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Certificates for tests with TLS. They have been made for tests only.
+#![cfg(feature = "tls")]
+#![allow(dead_code)] // Not every test uses all of them.
+
+/// A broker shows this one, for the name `localhost`. It is signed by itself, so it is also what clients trust.
+pub const SERVER: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBVzCB/aADAgECAhMjGIxpQAwb+081fMl2nX2WEMQ8MAoGCCqGSM49BAMCMB4x
+HDAaBgNVBAMME2lyb25idXMtdGVzdC1zZXJ2ZXIwIBcNMjAwMTAxMDAwMDAwWhgP
+MjEwMDAxMDEwMDAwMDBaMB4xHDAaBgNVBAMME2lyb25idXMtdGVzdC1zZXJ2ZXIw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS4ZuCioex4thlFvAdYg6ER4GlPiFK/
+yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+AoxgwFjAU
+BgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwIDSQAwRgIhAJ+smDY9Jybx
+FoJDOjOor9Cb56IyQQ64ts0roLO5NVx9AiEAnB1pAliacK3UDfG6xKEig12h4tzf
+UrjVOalNQ4uwFJg=
+-----END CERTIFICATE-----
+";
+
+/// The key of [`SERVER`].
+pub const SERVER_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgWd4kisc5NnK6Nv0I
+RL0rrbnn9ozoIOti7I4eisF3CHWhRANCAAS4ZuCioex4thlFvAdYg6ER4GlPiFK/
+yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
+-----END PRIVATE KEY-----
+";
+
+/// Who has signed [`CLIENT`].
+pub const CLIENT_CA: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBeDCCAR6gAwIBAgIUD1qVcCqTnuzk5f2PPxzBVwN3GOYwCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWaXJvbmJ1cy10ZXN0LWNsaWVudC1jYTAgFw03NTAxMDEwMDAw
+MDBaGA80MDk2MDEwMTAwMDAwMFowITEfMB0GA1UEAwwWaXJvbmJ1cy10ZXN0LWNs
+aWVudC1jYTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDDYgFVNE0pzmAR9jf/e
+HWGvwuFfXdWUQa9n2nxTYcncGE47i3G4Er2RKnsh6hEfzqliAnoG/DWQxUIJl4C2
+euujMjAwMB0GA1UdDgQWBBQkZqZUZaw1BiRdd6FJjsPbMJq4lTAPBgNVHRMBAf8E
+BTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQCjFMv+V2ep2/pvafj0nCL+OOH1glKT
+eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
+-----END CERTIFICATE-----
+";
+
+/// A client shows this one. Its name is `spiffe://ironbus/client-a`.
+pub const CLIENT: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBazCCARGgAwIBAgIUT0zI7FaMJw1UP1RjaEl5HqkYI38wCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWaXJvbmJ1cy10ZXN0LWNsaWVudC1jYTAgFw03NTAxMDEwMDAw
+MDBaGA80MDk2MDEwMTAwMDAwMFowHjEcMBoGA1UEAwwTaXJvbmJ1cy10ZXN0LWNs
+aWVudDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABLupvaJvcE6GZOK5O+tFZmO8
+LjzvaLvPFMqSRGQbfiRb4Cfgl8zS/dHoenJQoUU0k/ftbV/UCuLsBuPqkjcN/jSj
+KDAmMCQGA1UdEQQdMBuGGXNwaWZmZTovL2lyb25idXMvY2xpZW50LWEwCgYIKoZI
+zj0EAwIDSAAwRQIhANh/YTa9XguQ8VPV3AQijNNqVY4wDvkGWBu5kMsrGvU0AiB1
+kQXnPnAxy3Jc6Zs9blJsL8IrT0lre7UCig1h/UYE0g==
+-----END CERTIFICATE-----
+";
+
+/// The key of [`CLIENT`].
+pub const CLIENT_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgip1PQegOaJTyITUh
+WpS5ThUAVX2c3/+TzWk7kIP1nkyhRANCAAS7qb2ib3BOhmTiuTvrRWZjvC4872i7
+zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
+-----END PRIVATE KEY-----
+";

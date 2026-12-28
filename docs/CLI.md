@@ -56,6 +56,7 @@ flag and code does.
 | `dlq peek` | OFFLINE read-only | Unix only in v1 | Show the dead letters of a stream, one per line, as `dump --dlq` does. No lock. (#595) |
 | `dlq redrive` | OFFLINE MUTATING | Unix only in v1 | Put the dead letters of a stream back into it. Can be repeated: another run only takes those that are new. Under the exclusive lock. (#595) |
 | `dlq purge` | OFFLINE MUTATING | Unix only in v1 | DELETE the dead letters of a stream, also if they cannot be read. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#595) |
+| `context` | neither (a file of the user) | any | Save how to reach a broker under a name: its address, a login, TLS. `context use <name>` chooses one for the online commands. (#581) |
 | `top` | LIVE (polls `/admin`) any; OFFLINE (reads `--data-dir`) Unix only in v1 | Strictly read-only status view. LIVE polls the broker's `/admin` v1 JSON; OFFLINE renders only the file-derived panels behind a mandatory banner. |
 | `help` / `--help` / `-h` | neither | any | Print the usage banner. |
 | `version` / `--version` / `-V` | neither | any | Print a single `ironbus <version>` line. |
@@ -84,6 +85,35 @@ anywhere.
   OFFLINE mode is a pure file-derived reader (Unix only in v1). Which mode runs is chosen by the
   flag (`--addr`/`--health-addr` vs `--data-dir`), and a mandatory banner names the active mode so
   the two are never confused.
+
+### Logging in
+
+`pub`, `sub`, `cumulative-ack`, and `bench --addr` can log in at a broker that has an
+[identity table](AUTHENTICATION.md). A login is either a token, or a user with a password:
+
+| Flag | Environment variable | Meaning |
+|------|----------------------|---------|
+| `--token-file <path>` | `IRONBUS_TOKEN_FILE` | The file that the token is in. |
+| `--user <name>` | `IRONBUS_USER` | The username. |
+| `--password-file <path>` | `IRONBUS_PASSWORD_FILE` | The file that the password is in. |
+
+The first of these that has a login counts, as a whole:
+
+1. The flags.
+2. The environment variables.
+3. The [current context](#context-any-platform). Its secret only goes to the address of that context (to the default
+   one if it has none), so a command with another `--addr` has to bring a login of its own.
+
+The flags and variables only name the file. Other users of the computer can see the command line of a
+program, so the secret itself does not belong there. On Unix, the file must be readable by its owner only
+(`chmod 0600`). A line end at the end of the file is not a part of the secret. The path `-` stands for
+stdin; `pub` then needs its payload as an argument.
+
+If the broker refuses, the command ends with exit 70 and says whether the broker wants a login, does not
+accept this one, or does not let it do what the command asked for.
+
+**Without TLS, everybody who can read the traffic can read the login, too.** See
+[TRANSPORT.md](TRANSPORT.md) for what TLS needs.
 
 ### Memory-mode brokers and the offline verbs (#443, #444)
 
@@ -440,6 +470,7 @@ argument is omitted (an empty input publishes an empty message, a valid record).
 | Flag / argument | Value type | Default | Meaning |
 |-----------------|-----------|---------|---------|
 | `--addr <host:port>` | string | `127.0.0.1:7777` (`DEFAULT_ADDR`) | The broker address to connect to. |
+| `--token-file`, `--user`, `--password-file` | string | none | See [Logging in](#logging-in). |
 | `--key <key>` | string | empty | The record key (its bytes). |
 | `--` | separator | n/a | End of options: the remaining token is the payload, so a payload beginning with `--` can still be published. |
 | `<payload>` | positional (at most one) | from stdin if omitted | The message payload. A second positional argument is a usage error. |
@@ -464,6 +495,7 @@ window-bounded batch and stops (re-fetching would only re-serve the same records
 | Flag | Value type | Default | Unit | Meaning |
 |------|-----------|---------|------|---------|
 | `--addr <host:port>` | string | `127.0.0.1:7777` (`DEFAULT_ADDR`) | host:port | The broker address. |
+| `--token-file`, `--user`, `--password-file` | string | none | n/a | See [Logging in](#logging-in). |
 | `--group <name>` | string | empty (default group) | n/a | Consume as this named work-group; an empty name keeps the default cursor. |
 | `--max <n>` | u32 | `10` (`DEFAULT_FETCH`) | messages | The total number of messages to fetch. |
 | `--ack` | flag (no value) | (peek) | n/a | Disposition: commit each message; it never redelivers. |
@@ -524,6 +556,7 @@ subscriber cap could never bind them.
 | Flag | Type | Default | Notes |
 |------|------|---------|-------|
 | `--addr <host:port>` | string | `127.0.0.1:7777` | The broker to connect to. |
+| `--token-file`, `--user`, `--password-file` | string | none | See [Logging in](#logging-in). |
 | `--group <name>` | string | empty (default group) | The broadcast group to cumulative-ack. |
 | `--up-to <offset>` | u64 | required | The EXCLUSIVE offset to commit the cursor up to (every offset strictly below it is acked). |
 
@@ -537,6 +570,32 @@ cumulative ack committed group `<name>` up to offset <up_to>
 or `--up-to` is outside the retained window) is mapped to an internal error (exit 70) with
 the broker's typed reason; an unreachable broker is exit 5; a missing `--up-to` is a usage
 error (exit 1).
+
+## `context` (any platform)
+
+Saves how to reach a broker under a name. A command that connects to a broker without `--addr` uses the
+current context. Flags count before it.
+
+| Command | What it does |
+|---------|--------------|
+| `context create <name> [flags]` | Saves a context, in place of one with the same name. The first one becomes the current one, and so does any other with `--use`. |
+| `context use <name>` | Makes it the current one. |
+| `context list` / `context show [<name>]` / `context current` | Lists all / shows one (the current one without a name) / prints the name of the current one. No secret is ever printed. |
+| `context rm <name>` | Removes it. |
+
+| Flag of `create` | Meaning |
+|------------------|---------|
+| `--addr <host:port>` | The address of the broker. |
+| `--token-file <path>`, or `--user <name>` with `--password-file <path>` | The login. The secret is read once and saved in the context. The path `-` is stdin. |
+| `--token <t>` | The token itself. Prints a warning, because other users of the computer can see it. |
+| `--tls-ca <path>` | Connect with TLS, and trust the certificates in this file. Needs a build with the `tls` feature. |
+| `--tls-server-name <name>` | The name that the certificate of the broker must have, if it is not the host in the address. |
+| `--tls-client-cert <path>` and `--tls-client-key <path>` | A client certificate. It is also the login if there is no other. |
+| `--data-dir <dir>` | A data directory. No command reads it yet. |
+| `--use` | Make it the current context. |
+
+The contexts are in the file `$IRONBUS_CONFIG`, else `$XDG_CONFIG_HOME/ironbus/contexts.toml`, else
+`$HOME/.config/ironbus/contexts.toml`. On Unix, only its owner can read it.
 
 ## `peek` (offline; Unix only in v1)
 

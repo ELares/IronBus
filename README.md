@@ -490,6 +490,7 @@ Named connection profiles (address + token + data-dir; the token file must be `c
 
 ```sh
 ironbus context create edge --addr 10.0.0.1:7777 --token-file /etc/ironbus/token --use
+ironbus pub hello   # goes to 10.0.0.1:7777 and logs in with the token
 ironbus --json verify --data-dir /var/lib/ironbus
 ironbus completion zsh
 ironbus cheat

@@ -44,7 +44,9 @@
 //! free SLO instrument stays in `ironbus-bench`; this is the operator-facing, safety-guarded tool
 //! the issue asks for.
 
+use crate::login::LoginFlags;
 use crate::{CliError, StorageArg};
+use ironbus_client::ClientConfig;
 use std::io::Write;
 use std::time::Duration;
 
@@ -253,6 +255,12 @@ pub struct BenchConfig {
     /// populated when the operator passed `--i-understand-this-is-live` (the parse-time guard), so
     /// its presence alone means a deliberately-acknowledged live run.
     pub live_addr: Option<String>,
+    /// How to log in there.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) login: LoginFlags,
+    /// What every client of the run connects with: TLS and the login, or nothing special for a broker of its own.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) client: ClientConfig,
     /// Dry-run (#1027): run the spawned isolated broker at `interval` durability (ack on the
     /// page-cache write, bounded-loss forced-fdatasync window — the honest "relaxed" tier a real
     /// `serve --durability-level interval` runs) AND batch its cursor checkpoints instead of one
@@ -474,6 +482,7 @@ pub fn parse_bench(args: &[String], random_suffix: &str) -> Result<BenchConfig, 
     let mut fetch_batch: u32 = DEFAULT_FETCH_BATCH;
     let mut group: Option<String> = None;
     let mut live_addr: Option<String> = None;
+    let mut login = LoginFlags::default();
     let mut live_ack = false;
     let mut no_fsync = false;
     let mut stream = false;
@@ -562,6 +571,7 @@ pub fn parse_bench(args: &[String], random_suffix: &str) -> Result<BenchConfig, 
             }
             "--group" => group = Some(take(args, &mut i, "--group")?),
             "--addr" => live_addr = Some(take(args, &mut i, "--addr")?),
+            "--token-file" | "--user" | "--password-file" => login.take(args, &mut i)?,
             "--i-understand-this-is-live" => {
                 live_ack = true;
                 i += 1;
@@ -736,6 +746,13 @@ pub fn parse_bench(args: &[String], random_suffix: &str) -> Result<BenchConfig, 
             "bench refuses to target an existing broker (`--addr`): that is a LIVE run that can \
              inject load into production. Re-run with `--i-understand-this-is-live` to confirm, or \
              drop `--addr` to use the default isolated synthetic broker."
+                .to_string(),
+        ));
+    }
+
+    if live_addr.is_none() && !login.is_empty() {
+        return Err(CliError::Usage(
+            "bench starts a broker of its own, which needs no login; a login is only for `--addr`"
                 .to_string(),
         ));
     }
@@ -979,6 +996,8 @@ pub fn parse_bench(args: &[String], random_suffix: &str) -> Result<BenchConfig, 
         fetch_batch,
         group,
         live_addr,
+        login,
+        client: ClientConfig::default(),
         no_fsync,
         stream,
         fire_and_forget,
