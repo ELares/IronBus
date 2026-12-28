@@ -9,18 +9,17 @@ mod scripted;
 
 use ironbus_client::proto::{AckLevel, PubBody};
 use ironbus_client::{
-    Client, ClientConfig, ClientError, ConfirmOutcome, ProduceAck, StreamConsumerConfig,
-    StreamStart, SubjectOptions, SubscribeOptions, TxnDecision, TxnId,
+    Client, ClientConfig, ClientError, ConfirmOutcome, Message, ProduceAck, RequestMessage,
+    StreamConsumerConfig, StreamStart, SubjectOptions, SubscribeOptions, TxnDecision, TxnId,
 };
 use ironbus_core::request_reply;
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{
     decode_pub, decode_pub_subject, decode_stream_fetch, decode_txn_check_result,
-    encode_not_leader, encode_produce_confirm, encode_pub_ack, encode_txn_resolve,
-    produce_confirm_status, NotLeaderBody, ProduceConfirmBody, PubAckBody, TxnCheckDecision,
-    TxnResolveBody,
+    encode_not_leader, encode_produce_confirm, encode_txn_resolve, produce_confirm_status,
+    NotLeaderBody, ProduceConfirmBody, TxnCheckDecision, TxnResolveBody,
 };
-use scripted::{broker, deliver, deliver_with, flow_end, ok, pong, Peer};
+use scripted::{broker, deliver, deliver_with, flow_end, ok, pong, pub_ack, Peer};
 use std::net::SocketAddr;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -59,10 +58,18 @@ fn message(payload: &[u8]) -> PubBody<'_> {
     }
 }
 
-fn pub_ack(offset: u64) -> (FrameType, Vec<u8>) {
-    let mut body = Vec::new();
-    encode_pub_ack(&PubAckBody { offset }, &mut body);
-    (FrameType::PubAck, body)
+/// A request that a responder has got.
+fn request_message() -> RequestMessage {
+    let message = Message {
+        offset: 0,
+        generation: 1,
+        flags: 0,
+        timestamp_ms: 0,
+        key: Vec::new(),
+        headers: request_reply::encode_request_headers(b"reply.to", &[7; 16], b""),
+        payload: b"work".to_vec(),
+    };
+    RequestMessage::read(message).unwrap()
 }
 
 fn consumed(offset: u64) -> (FrameType, Vec<u8>) {
@@ -190,10 +197,12 @@ const REQUESTS: &[(&str, Request)] = &[
     ("request", |c| {
         c.request("a.b", b"m", Duration::ZERO).map(drop)
     }),
-    ("serve_requests", |c| {
-        c.serve_requests(1, Duration::ZERO, <[u8]>::to_vec)
-            .map(drop)
+    ("unregister_responder", |c| c.unregister_responder("a.b")),
+    ("next_request", |c| {
+        c.subscribe("g")?;
+        c.next_request(Duration::ZERO).map(drop)
     }),
+    ("reply", |c| c.reply(&request_message(), b"m")),
 ];
 
 /// Runs `check` once for every request in [`REQUESTS`], each on its own connection to a broker that
@@ -396,13 +405,14 @@ fn an_empty_stream_name_is_answered_like_a_produce() {
     client.ping().unwrap();
 }
 
-/// A broker that answers a request with `replies` replies at once, and confirms no ack: it leaves the first
-/// one to `on_ack`.
-fn broker_that_takes_no_ack(replies: u64, on_ack: fn(Peer)) -> SocketAddr {
+/// A broker that answers a request with `replies` replies at once, and nothing of the type `last` any more: it leaves
+/// that to `end`.
+fn broker_that_ends(replies: u64, last: FrameType, end: fn(Peer)) -> SocketAddr {
     broker(move |mut peer| {
         let mut correlation = Vec::new();
         while let Some((ty, body)) = peer.recv() {
             match ty {
+                _ if ty == last => return end(peer),
                 FrameType::PubSubject => {
                     let request = decode_pub_subject(&body).unwrap();
                     let headers = decode_pub(request.pub_body).unwrap().headers;
@@ -410,14 +420,13 @@ fn broker_that_takes_no_ack(replies: u64, on_ack: fn(Peer)) -> SocketAddr {
                     correlation = request_reply::encode_reply_headers(&id, b"");
                     peer.send(&[pub_ack(0)]);
                 }
-                FrameType::Flow => {
+                FrameType::Fetch => {
                     let mut frames: Vec<_> = (0..replies)
                         .map(|offset| deliver_with(offset, 0, &correlation, b"done"))
                         .collect();
                     frames.push(flow_end());
                     peer.send(&frames);
                 }
-                FrameType::Ack => return on_ack(peer),
                 _ => peer.send(&[(FrameType::Ok, Vec::new())]),
             }
         }
@@ -425,22 +434,22 @@ fn broker_that_takes_no_ack(replies: u64, on_ack: fn(Peer)) -> SocketAddr {
 }
 
 #[test]
-fn a_reply_that_has_arrived_counts_even_if_an_ack_fails() {
+fn a_reply_that_has_arrived_counts_even_if_the_connection_ends() {
     let wait = Duration::from_secs(30);
 
-    let mut client = connect(broker_that_takes_no_ack(1, drop));
+    let mut client = connect(broker_that_ends(1, FrameType::Unsub, drop));
     let reply = client.request("a.b", b"m", wait);
     assert_eq!(reply.unwrap().payload, b"done");
     assert!(client.is_closed());
 
-    let mut client = connect(broker_that_takes_no_ack(3, drop));
+    let mut client = connect(broker_that_ends(3, FrameType::Unsub, drop));
     let replies = client.request_many("a.b", b"m", 3, wait).unwrap();
     assert_eq!(replies.len(), 3);
     assert!(client.is_closed());
 
     // Another reply is wanted, and it can no longer arrive. The error is the one that made it so.
     let silent = |mut peer: Peer| while peer.recv().is_some() {};
-    let mut client = connect_impatient(broker_that_takes_no_ack(2, silent));
+    let mut client = connect_impatient(broker_that_ends(2, FrameType::Ack, silent));
     let replies = client.request_many("a.b", b"m", 3, wait);
     assert!(matches!(replies, Err(ClientError::Io(_))), "{replies:?}");
 }
@@ -451,9 +460,9 @@ fn a_responder_answers_no_further_request_once_the_connection_is_lost() {
         let headers = request_reply::encode_request_headers(b"reply.to", &[7; 16], b"");
         while let Some((ty, _)) = peer.recv() {
             match ty {
-                FrameType::Flow => {
-                    let requests = [0, 1].map(|offset| deliver_with(offset, 0, &headers, b"work"));
-                    peer.send(&[&requests[..], &[flow_end()]].concat());
+                FrameType::Sub => peer.send(&[ok()]),
+                FrameType::Fetch => {
+                    peer.send(&[deliver_with(0, 0, &headers, b"work"), flow_end()]);
                 }
                 FrameType::PubSubject => peer.send(&[pub_ack(0)]),
                 // Hangs up instead of confirming that the first request is done.
@@ -462,6 +471,7 @@ fn a_responder_answers_no_further_request_once_the_connection_is_lost() {
         }
     });
     let mut client = connect(addr);
+    client.subscribe("workers").unwrap();
     let mut handled = 0;
     let served = client.serve_requests(2, Duration::from_secs(30), |_| {
         handled += 1;

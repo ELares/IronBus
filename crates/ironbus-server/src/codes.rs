@@ -136,8 +136,8 @@ impl ErrorCode {
     /// [`EngineError::UnknownStream`].
     pub const ERR_UNKNOWN_STREAM: ErrorCode = ErrorCode("ERR_UNKNOWN_STREAM");
 
-    /// A consumer cannot subscribe to this stream like that, because the stream has partitions or priority levels, or has
-    /// none. Maps [`EngineError::UnsupportedSubscription`].
+    /// A consumer cannot subscribe to this stream like that, for example because the stream has partitions, or because it has
+    /// none. Maps [`EngineError::UnsupportedSubscription`] and [`EngineError::EncryptedSubjectFilterUnsupported`].
     pub const ERR_UNSUPPORTED_SUBSCRIPTION: ErrorCode = ErrorCode("ERR_UNSUPPORTED_SUBSCRIPTION");
 
     /// A client PRODUCE targeted a READ-ONLY cross-cluster MIRROR stream (#623): a mirror's only writer
@@ -295,7 +295,8 @@ impl ErrorCode {
             | EngineError::WrongLevelCount { .. } => Self::ERR_INVALID_STREAM_NAME,
             EngineError::MirrorReadOnly { .. } => Self::ERR_MIRROR_READ_ONLY,
             EngineError::UnknownStream { .. } => Self::ERR_UNKNOWN_STREAM,
-            EngineError::UnsupportedSubscription { .. } => Self::ERR_UNSUPPORTED_SUBSCRIPTION,
+            EngineError::UnsupportedSubscription { .. }
+            | EngineError::EncryptedSubjectFilterUnsupported => Self::ERR_UNSUPPORTED_SUBSCRIPTION,
             EngineError::InvalidSubject(_) => Self::ERR_INVALID_SUBJECT,
             EngineError::BindRejected(_) => Self::ERR_BIND_REJECTED,
             EngineError::BindingTableFull { .. } => Self::ERR_BINDING_TABLE_FULL,
@@ -314,7 +315,7 @@ impl ErrorCode {
             | EngineError::StreamUnavailable { .. }
             | EngineError::LogStopped { .. } => Self::ERR_STORAGE,
             // At-rest encryption fail-closed refusals (#780 phase 3) for the deferred paths
-            // (shared-WAL, dead-letter, txn, subject filter). These are storage-layer refusals with their own
+            // (shared-WAL, dead-letter, txn). These are storage-layer refusals with their own
             // human-readable Display text, but they DELIBERATELY reuse the FROZEN generic `ERR_STORAGE`
             // wire code rather than mint new wire tokens (no proto-decoder change): each is a rare,
             // fail-closed "the storage layer refused this under encryption" condition, not a routine
@@ -323,8 +324,7 @@ impl ErrorCode {
             EngineError::EncryptedSharedWalUnsupported
             | EngineError::EncryptedDeadLetterUnsupported
             | EngineError::EncryptedTxnUnsupported
-            | EngineError::EncryptedPartitionedStreamUnsupported
-            | EngineError::EncryptedSubjectFilterUnsupported => Self::ERR_STORAGE,
+            | EngineError::EncryptedPartitionedStreamUnsupported => Self::ERR_STORAGE,
         }
     }
 }

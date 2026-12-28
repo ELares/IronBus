@@ -45,6 +45,7 @@ use ironbus_core::dedup::{MAX_MSG_ID_LEN, MAX_PRODUCER_ID_LEN};
 use ironbus_core::keyshared::MemberId;
 use ironbus_core::lease::LeaseToken;
 use ironbus_core::producer_mark;
+use ironbus_core::request_reply;
 use ironbus_core::resolve_cache::ResolveCache;
 use ironbus_core::subject::{Subject, SubjectPattern};
 use ironbus_core::sublist::SublistSnapshot;
@@ -1778,7 +1779,7 @@ impl Session {
             // (`false`, like Pub/PubTo). BindSubject and UnbindSubject mutate the routing trie -> `admin`; PubSubject
             // produces -> `publish`; SubSubject consumes -> `subscribe`.
             Some(FrameType::BindSubject) => {
-                self.require_scope(crate::auth::Scope::Admin, "BindSubject", out)?;
+                self.require_scope(scope_to_bind(body), "BindSubject", out)?;
                 self.handle_binding(engine, true, body, out).map(|()| false)
             }
             Some(FrameType::UnbindSubject) => {
@@ -5576,6 +5577,20 @@ fn strip_tenant_txn_id<'a>(tenant: Option<&crate::tenant::TenantId>, txn_id: &'a
         &txn_id[tid.len() + 1..]
     } else {
         txn_id
+    }
+}
+
+/// Which scope a client needs for this `BindSubject`. Who sends a request (#764) needs a stream for the replies, and that is
+/// always the same one, so a consumer can make it.
+fn scope_to_bind(body: &[u8]) -> crate::auth::Scope {
+    let is_for_replies = decode_bind_subject(body).is_ok_and(|binding| {
+        binding.stream_id == request_reply::INBOX_STREAM.as_bytes()
+            && binding.pattern == request_reply::INBOX_PATTERN.as_bytes()
+    });
+    if is_for_replies {
+        crate::auth::Scope::Subscribe
+    } else {
+        crate::auth::Scope::Admin
     }
 }
 
@@ -20465,6 +20480,12 @@ pub(crate) mod tests {
                     ),
                 ),
                 ("BindSubject", bind_frame(b"orders", b"a.>")),
+                (
+                    "BindSubject for replies",
+                    bind_frame(b"_INBOX", b"_INBOX.>"),
+                ),
+                ("BindSubject to it", bind_frame(b"_INBOX", b"a.>")),
+                ("BindSubject of it", bind_frame(b"orders", b"_INBOX.>")),
                 ("UnbindSubject", unbind_frame(b"globex/orders", b"a.>")),
                 ("PubSubject", pubsub_frame(b"a.b", b"mine")),
                 ("SubSubject", subsub_frame(b"a.b", b"g", 0)),
@@ -20745,6 +20766,8 @@ pub(crate) mod tests {
                 let request_type = name.strip_prefix("ephemeral ").unwrap_or(name);
                 let needed = match request_type.split(' ').next().unwrap() {
                     "Ping" => None,
+                    // Who sends a request reads the replies there (#764).
+                    _ if name == "BindSubject for replies" => Some(Scope::Subscribe),
                     "Pub" | "PubTo" | "PubSubject" | "TxnPrepare" | "TxnCommit" | "TxnRollback"
                     | "TxnListen" | "TxnCheckResult" => Some(Scope::Publish),
                     "Sub" | "SubTo" | "SubSubject" | "Unsub" | "Flow" | "Fetch" | "StreamFetch"
