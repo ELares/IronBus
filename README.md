@@ -316,7 +316,7 @@ ironbus serve --data-dir /var/lib/ironbus --durability-level sync
 
 ### Multi-stream, subjects, and wildcards
 
-N named independent logs plus subject routing with `*` / `>` wildcards, wired end-to-end (engine → wire frames → CLI). An unbound subject is a typed, fail-closed reject — never a silent drop. Scope edge: named-stream consume parity (DLQ / key-shared / Tier-S / metrics on named streams) is in progress ([#681](https://github.com/ELares/IronBus/issues/681)).
+N named independent logs plus subject routing with `*` / `>` wildcards, wired end-to-end (engine → wire frames → CLI). A message for a subject that belongs to no stream is refused, never dropped silently. Broadcast groups only work on the default stream ([#681](https://github.com/ELares/IronBus/issues/681)).
 
 ```sh
 ironbus stream create events --data-dir /var/lib/ironbus
@@ -357,7 +357,7 @@ ironbus bench --count 100000 --mode subscribe --consume-tier streaming
 
 ### Idempotent producer (effectively-once)
 
-PID + epoch + sequence dedup (`Fresh` / `Duplicate` / `Fenced` / `OutOfOrder`) that survives a broker restart, a crash (`kill -9`, a power loss) and an arbitrarily long offline gap. Off by default; opt-in per producer, on the default stream so far.
+PID + epoch + sequence dedup (`Fresh` / `Duplicate` / `Fenced` / `OutOfOrder`) that survives a broker restart, a crash (`kill -9`, a power loss) and an arbitrarily long offline gap. Off by default; opt-in per producer, on every kind of stream. Those with partitions or priority levels, and those that share a log (`--storage-mode shared-wal`), know the numbers only until the broker stops.
 
 ```rust
 // Rust: every message has the next number, and a repeated one is not stored again (ack.duplicate).
@@ -402,7 +402,7 @@ ironbus report groups --health-addr 127.0.0.1:9090
 ironbus server check --health-addr 127.0.0.1:9090   # Nagios-style one-liner, frozen exit codes
 ```
 
-Scope edge: OpenTelemetry tracing is the one observability piece not built ([#770](https://github.com/ELares/IronBus/issues/770)).
+OpenTelemetry traces need a build with the `otlp` feature, which the released binaries do not have ([METRICS.md](docs/METRICS.md#tracing-and-the-otlp-export-feature-gate-99-352)).
 
 ### Recovery as a feature: verify / repair / backup / restore
 
@@ -445,7 +445,7 @@ ironbus serve --data-dir /var/lib/ironbus --consumer-credit 2048 --consumer-cred
 
 ### Retention: size / age / count
 
-Three composable, consumer-safe bounds (each 0 = off) reap whole old **fully-consumed sealed** segments — never below the slowest consumer's committed offset, never the active segment. (Flag values are raw numbers; the config file additionally accepts `KiB`/`MiB`/`GiB` units.)
+Three limits (each 0 = off) that work together. The broker deletes the oldest messages, in whole segments, but none that a consumer group has not confirmed yet. If a stream has no group, nothing keeps its messages. (Flag values are raw numbers; the config file additionally accepts `KiB`/`MiB`/`GiB` units.)
 
 ```sh
 ironbus serve --data-dir /var/lib/ironbus \
@@ -454,7 +454,7 @@ ironbus serve --data-dir /var/lib/ironbus \
 
 ### Compression: lz4 by default, zstd opt-in
 
-Per-record, self-describing lz4 compression on the default path (pure Rust `lz4_flex`), transparent to every client — deliveries are decompressed before hand-off. zstd + trained dictionaries are an **opt-in build feature** (`--features zstd`) only, never on the default path (ADR-0003).
+Per-record, self-describing lz4 compression on the default path (pure Rust `lz4_flex`). Applications only see the original payload: the Rust clients decompress it, and for clients that do not, the broker does. zstd + trained dictionaries are an **opt-in build feature** (`--features zstd`) only, never on the default path (ADR-0003).
 
 ```sh
 ironbus serve --data-dir /var/lib/ironbus --compression lz4   # the default, shown explicitly
@@ -715,8 +715,8 @@ The same binary that runs the broker is the CLI, in the spirit of the NATS CLI b
 - **Observe**: `top` (live TUI or offline file-derived view), `report groups|streams|storage|recovery|connections`, `server info|healthz|ready|check`, and the read-only `admin` snapshot.
 - **Recover**: `verify`, `repair`, `backup`, `restore`, `scrub` — the [recovery-as-a-feature](#recovery-as-a-feature-verify--repair--backup--restore) set.
 - **Inspect offline**: `peek`, `dump` (`--json`, `--dlq`, `--raw`), straight from the data directory with no broker running.
-- **Manage**: `group ls|info|reset|purge|rm`, `stream ls|info|create|bind|purge|rm`, `dlq ls|peek|redrive|purge`, `admin consumer-reset|dlq-redrive`, `passwd`.
-- **Operate**: `upgrade`, `rollback`, `record-start`, `migrate`.
+- **Manage**: `group ls|info|reset|purge|rm`, `stream ls|info|create|bind|unbind|purge|rm`, `dlq ls|peek|redrive|purge`, `admin consumer-reset|dlq-redrive`, `passwd`.
+- **Operate**: `config validate`, `upgrade`, `rollback`, `record-start`, `migrate`, `dict` (dictionaries for zstd), and `dev` (a broker to try things out).
 - **Ergonomics**: `context` (named connection profiles), `completion`, `cheat`, and the global `--json` flag — one frozen `ironbus.cli.v1` envelope per command, with frozen exit codes, safe to script against forever.
 
 Every command speaks human-readable output by default and `--json` for machines. The full contract is [docs/CLI.md](docs/CLI.md) and [docs/CLI_CONTRACT.md](docs/CLI_CONTRACT.md).
@@ -784,7 +784,7 @@ A fresh-eyes second pass over every issue resolved over one hundred design quest
 | Backpressure | Credit-based pull (auto-tuning window, default ceiling 2048 messages / 8 MiB in-flight per connection). Durable topics spill to disk then shed (drop_new past the spill cap, always reported); telemetry topics drop_oldest. `block` is opt-in only, never a default. CoDel sojourn control plus a hard depth backstop. |
 | Dedup | Off by default. Opt-in per-producer window (100,000 ids or 2 minutes), in memory. A producer that numbers its messages, with a stable producer-id and epoch, is recognised after a restart, a crash and an arbitrarily long offline gap, too. |
 | Bounded loss report | After any skip, report (records_lost, bytes_lost, segments_affected) plus the offset range and a reason enum, via a log line, a recovery report file, and a Prometheus counter. Loss is capped at 64 MiB per event and at 1 percent of durable bytes per recovery, or 64 MiB if that is more; a log that exceeds either is not opened. |
-| Runtime | tokio (multi-threaded), with the durability commit on a dedicated thread. io_uring is a deferred, feature-flagged, Linux 5.10 and newer optimization, never the foundation, to protect the Cross Platform tenet. |
+| Runtime | Plain threads: one appends all messages, one syncs them, and each connection has its own. No async runtime. io_uring is a deferred, feature-flagged, Linux 5.10 and newer optimization, never the foundation, to protect the Cross Platform tenet. |
 | Targets | First-class: aarch64, x86_64, armv7 musl static binaries, kernel floor Linux 4.19. Best-effort, CI-built: macOS. Windows is a non-goal for v1. |
 | Replication | A real multi-node cluster ships today (metadata Raft + leader/follower ISR pull replication, `fsync`'d-on-a-quorum ack default, leader-epoch fencing, divergence self-heal) behind `--cluster-id / --cluster-peer`, preserving the single-node durability/recovery/edge guarantees. Only the default stream is replicated today, and the cluster benchmarks are not yet CI-gated (#636), see [docs/MISSION.md](docs/MISSION.md). |
 | License | Dual `MIT OR Apache-2.0` across the whole workspace. |
@@ -802,11 +802,11 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 | --- | --- | --- |
 | Replication of named streams | [#693](https://github.com/ELares/IronBus/issues/693) | A cluster replicates only the default stream, no named ones, whether they have partitions or not. |
 | TLS in the released binaries | [#766](https://github.com/ELares/IronBus/issues/766) | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build. |
-| Encryption at rest | [#780](https://github.com/ELares/IronBus/issues/780) | Phase 1 shipped (opt-in `encryption` feature): pure-Rust AEAD core + on-disk format + segment encrypt/decrypt + reason codes, OFF/byte-identical by default. Follow-on: live-broker config wiring across all read paths, Argon2id/TEE key sources. |
+| Encryption at rest in the released binaries, and for everything | [#780](https://github.com/ELares/IronBus/issues/780) | A build with the `encryption` feature encrypts the messages of a single broker (`--encryption-key-file`), in the default stream and in named ones ([AT_REST_ENCRYPTION.md](docs/AT_REST_ENCRYPTION.md)). Not there yet: dead letters, transactions, partitions and priority levels, compaction, clusters, and changing the key. |
 | Priorities / delayed messages / request-reply RPC | [#553](https://github.com/ELares/IronBus/issues/553) / [#555](https://github.com/ELares/IronBus/issues/555) / [#764](https://github.com/ELares/IronBus/issues/764) | The V2-M4 routing-richness set. (Per-message TTL enforcement exists in the engine; its operator surface is open, [#710](https://github.com/ELares/IronBus/issues/710).) |
-| OpenTelemetry tracing | [#770](https://github.com/ELares/IronBus/issues/770) | The one observability gap — metrics, health, histograms, and recovery counters did ship. |
-| Named-stream consume parity | [#681](https://github.com/ELares/IronBus/issues/681) | DLQ / key-shared / Tier-S / metrics on **named** streams — in progress; the default log has it all. |
-| Tiered storage (post-1.0) | [#643](https://github.com/ELares/IronBus/issues/643) | Offloading cold sealed segments to object storage — core log infrastructure, distinct from an object store. |
+| OpenTelemetry in the released binaries | [#770](https://github.com/ELares/IronBus/issues/770) | A build with the `otlp` feature sends a span for each message that is published to the default stream or delivered to a consumer group (`--enable-otlp-export`, [METRICS.md](docs/METRICS.md#tracing-and-the-otlp-export-feature-gate-99-352)). The released binaries are built without it. |
+| Broadcast groups on named streams | [#681](https://github.com/ELares/IronBus/issues/681) | Named streams have work groups, key-shared groups, dead letters, streaming consumers and metrics, as the default stream does. Only there: broadcast groups, and producers that wait until a consumer has confirmed their message (level 2). |
+| Tiered storage (post-1.0) | [#643](https://github.com/ELares/IronBus/issues/643) | The storage library can move finished segments to a directory or to S3 (feature `s3`), but `serve` has no setting for it. This is about the log of a stream, and no object store. |
 | Links between clusters | [#1075](https://github.com/ELares/IronBus/issues/1075) | Mirrors and sources, leaf nodes and federation copy messages from broker to broker, but into logs of their own: no client can read the copies, and a leaf node does not forward what clients publish to it. `serve` warns about it when such a link is configured. |
 | CI-gated cluster benchmarks | [#636](https://github.com/ELares/IronBus/issues/636) | The cluster code ships; the head-to-head cluster benches and the 3-node edge-fit run are open. |
 
