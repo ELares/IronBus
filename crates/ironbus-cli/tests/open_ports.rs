@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 mod broker;
+mod certificates;
 
 use broker::{refused, Broker, PATIENCE};
 use std::io::{ErrorKind, Read as _};
@@ -104,27 +105,10 @@ fn a_port_without_a_login_needs_consent() {
 #[cfg(all(target_os = "linux", feature = "tls"))]
 #[test]
 fn an_encrypted_port_has_limits_before_the_login() {
-    const CERT: &str = "-----BEGIN CERTIFICATE-----
-MIIBVzCB/aADAgECAhMjGIxpQAwb+081fMl2nX2WEMQ8MAoGCCqGSM49BAMCMB4x
-HDAaBgNVBAMME2lyb25idXMtdGVzdC1zZXJ2ZXIwIBcNMjAwMTAxMDAwMDAwWhgP
-MjEwMDAxMDEwMDAwMDBaMB4xHDAaBgNVBAMME2lyb25idXMtdGVzdC1zZXJ2ZXIw
-WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS4ZuCioex4thlFvAdYg6ER4GlPiFK/
-yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+AoxgwFjAU
-BgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwIDSQAwRgIhAJ+smDY9Jybx
-FoJDOjOor9Cb56IyQQ64ts0roLO5NVx9AiEAnB1pAliacK3UDfG6xKEig12h4tzf
-UrjVOalNQ4uwFJg=
------END CERTIFICATE-----
-";
-    const KEY: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgWd4kisc5NnK6Nv0I
-RL0rrbnn9ozoIOti7I4eisF3CHWhRANCAAS4ZuCioex4thlFvAdYg6ER4GlPiFK/
-yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
------END PRIVATE KEY-----
-";
     let dir = tempfile::tempdir().unwrap();
     let users = users(dir.path());
-    let cert = write_secret(dir.path().join("cert.pem"), CERT);
-    let key = write_secret(dir.path().join("key.pem"), KEY);
+    let cert = write_secret(dir.path().join("cert.pem"), certificates::SERVER);
+    let key = write_secret(dir.path().join("key.pem"), certificates::SERVER_KEY);
     let encrypted = [
         "--addr",
         "0.0.0.0:0",

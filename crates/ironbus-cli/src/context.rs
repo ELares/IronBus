@@ -2,15 +2,16 @@
 //! Named connection profiles — `kubectl config`-style contexts (V2-M6, #581).
 //!
 //! A *context* bundles the settings a client verb needs to reach a broker: the server `addr`, an
-//! optional auth `token`, optional `tls` settings (CA bundle path + SNI server-name override), and
+//! optional login (a `token`, or a `user` with a `password`), optional `tls` settings (CA bundle path +
+//! SNI server-name override), and
 //! an optional offline `data_dir`. Contexts are PERSISTED to a CLI config file and selected by a
 //! `current` pointer, so an operator switches whole environments with one `context use` instead of
-//! repeating `--addr`/`--token` on every command.
+//! repeating `--addr` and the login on every command.
 //!
 //! # Opt-in + byte-identical default
 //! Contexts are STRICTLY opt-in. With NO config file (the default state) every resolver returns
 //! exactly what it returned before this module existed: `addr` falls back to the caller's compiled
-//! default, `token`/`tls`/`data_dir` resolve to `None`. A command's behavior is therefore
+//! default, the login, `tls`, and `data_dir` resolve to `None`. A command's behavior is therefore
 //! byte-identical until an operator deliberately creates and `use`s a context. Flags ALWAYS override
 //! the context (flag > context > default), per the frozen precedence.
 //!
@@ -23,13 +24,15 @@
 //! `ironbus` application directory under the user's standard config dir.
 //!
 //! # Secret handling
-//! A context's `token` is a secret. It is NEVER printed by `context show`/`list` (only a
-//! `token: <set>`/`<unset>` indicator is shown), and the config file is written `0o600` (owner-only)
-//! on Unix, the same discipline the auth path uses for token files. The plaintext token lives only
-//! in the on-disk config the operator chose to create.
+//! A context's `token` or `password` is a secret. It is NEVER printed by `context show`/`list` (only
+//! `<set>` or `<unset>` is shown), and the config file is written `0o600` (owner-only)
+//! on Unix, the same discipline the auth path uses for token files. The plaintext secret lives only
+//! in the on-disk config the operator chose to create. It is only sent to the `addr` of its context: a
+//! command that connects to another one has to bring a login of its own.
 //!
 //! The on-disk format is TOML, parsed with the `toml` crate already in the tree (no new dependency).
 
+use crate::login::{Login, LoginFlags, CONTEXT};
 use crate::CliError;
 use ironbus_client::ClientConfig;
 use std::collections::BTreeMap;
@@ -42,8 +45,8 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Context {
     /// The broker `host:port` a client verb dials. `None` ⇒ fall back to the caller's default.
     pub addr: Option<String>,
-    /// A bearer/auth token (a SECRET; never printed). `None` ⇒ unauthenticated, as today.
-    pub token: Option<String>,
+    /// How to log in at the broker of this context.
+    pub login: Option<Login>,
     /// A TLS CA-bundle path to trust for the broker's certificate. Setting this makes the client verbs
     /// dial the broker over TLS 1.3 (verifying its certificate); leaving it unset keeps the connection
     /// plaintext, exactly as today.
@@ -58,6 +61,14 @@ pub(crate) struct Context {
     pub tls_client_key: Option<String>,
     /// An offline data directory for the local-inspection verbs.
     pub data_dir: Option<String>,
+}
+
+impl Context {
+    /// The login for the broker at `addr`. No other broker than the one of this context gets to see its secret.
+    fn login_for(&self, addr: &str) -> Option<Login> {
+        let own = self.addr.as_deref().unwrap_or(crate::DEFAULT_ADDR);
+        self.login.clone().filter(|_| own == addr)
+    }
 }
 
 /// The whole persisted config: the named contexts plus the `current` selection pointer.
@@ -123,7 +134,7 @@ pub(crate) fn load(path: &Path) -> Result<Config, CliError> {
 }
 
 /// Parses the TOML config text. The schema is a top-level `current` string plus a `[contexts.<name>]`
-/// table per context, each with optional `addr`/`token`/`tls_ca`/`tls_server_name`/`data_dir` keys.
+/// table per context, each with the optional keys that [`serialize`] writes.
 fn parse(text: &str, path: &Path) -> Result<Config, CliError> {
     let value: toml::Value = text
         .parse()
@@ -147,11 +158,15 @@ fn parse(text: &str, path: &Path) -> Result<Config, CliError> {
                 ))
             })?;
             let get = |k: &str| t.get(k).and_then(|v| v.as_str()).map(str::to_string);
+            let login = Login::new(&CONTEXT, get("token"), get("user"), get("password"));
+            let login = login.map_err(|e| {
+                CliError::Usage(format!("context `{name}` in {}: {e}", path.display()))
+            })?;
             cfg.contexts.insert(
                 name.clone(),
                 Context {
                     addr: get("addr"),
-                    token: get("token"),
+                    login,
                     tls_ca: get("tls_ca"),
                     tls_server_name: get("tls_server_name"),
                     tls_client_cert: get("tls_client_cert"),
@@ -188,7 +203,14 @@ pub(crate) fn serialize(cfg: &Config) -> String {
             }
         };
         put("addr", &ctx.addr);
-        put("token", &ctx.token);
+        match ctx.login.clone() {
+            Some(Login::Token(token)) => put("token", &Some(token)),
+            Some(Login::Password { user, password }) => {
+                put("user", &Some(user));
+                put("password", &Some(password));
+            }
+            None => {}
+        }
         put("tls_ca", &ctx.tls_ca);
         put("tls_server_name", &ctx.tls_server_name);
         put("tls_client_cert", &ctx.tls_client_cert);
@@ -200,6 +222,7 @@ pub(crate) fn serialize(cfg: &Config) -> String {
 
 /// Renders a TOML basic string with the escapes the format requires.
 fn toml_string(v: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(v.len() + 2);
     out.push('"');
     for c in v.chars() {
@@ -209,6 +232,9 @@ fn toml_string(v: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04X}", u32::from(c));
+            }
             c => out.push(c),
         }
     }
@@ -268,7 +294,7 @@ fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
             .map_err(|e| CliError::Internal(format!("writing {}: {e}", path.display())))?;
         f.write_all(bytes)
             .map_err(|e| CliError::Internal(format!("writing {}: {e}", path.display())))?;
-        f.flush()
+        f.sync_all()
             .map_err(|e| CliError::Internal(format!("writing {}: {e}", path.display())))?;
     }
     #[cfg(not(unix))]
@@ -307,7 +333,8 @@ pub(crate) fn run_context(args: &[String], out: &mut impl Write) -> Result<(), C
     }
 }
 
-/// `context create <name> [--addr a] [--token-file p | --token t] [--tls-ca p] [--tls-server-name n] [--data-dir d] [--use]`.
+/// `context create <name> [--addr a] [--token-file p | --user u --password-file p | --token t] [--tls-ca p]
+/// [--tls-server-name n] [--data-dir d] [--use]`.
 ///
 /// The bearer token is a SECRET: prefer `--token-file <path>` (StrictModes-checked owner-only on unix)
 /// or `--token-file -` (stdin) so it never lands on the process argv table; `--token <t>` is kept for
@@ -315,6 +342,7 @@ pub(crate) fn run_context(args: &[String], out: &mut impl Write) -> Result<(), C
 fn context_create(path: &Path, args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut name: Option<String> = None;
     let mut ctx = Context::default();
+    let mut login = LoginFlags::default();
     let mut set_current = false;
     let mut i = 0;
     while i < args.len() {
@@ -329,12 +357,9 @@ fn context_create(path: &Path, args: &[String], out: &mut impl Write) -> Result<
                     "warning: --token exposes the bearer token in the process table and shell history; \
                      prefer `--token-file <path>` (or `--token-file -` to read from stdin)"
                 );
-                ctx.token = Some(token);
+                ctx.login = Some(Login::Token(token));
             }
-            "--token-file" => {
-                let path = crate::take_value("--token-file", args, &mut i)?;
-                ctx.token = Some(read_token_from_file_or_stdin(&path)?);
-            }
+            "--token-file" | "--user" | "--password-file" => login.take(args, &mut i)?,
             "--tls-ca" => ctx.tls_ca = Some(crate::take_value("--tls-ca", args, &mut i)?),
             "--tls-server-name" => {
                 ctx.tls_server_name = Some(crate::take_value("--tls-server-name", args, &mut i)?);
@@ -368,6 +393,14 @@ fn context_create(path: &Path, args: &[String], out: &mut impl Write) -> Result<
     }
     let name =
         name.ok_or_else(|| CliError::Usage("context create requires a <name>".to_string()))?;
+    if let Some(login) = login.read()? {
+        if ctx.login.is_some() {
+            return Err(CliError::Usage(
+                "`--token` cannot be used with another login".to_string(),
+            ));
+        }
+        ctx.login = Some(login);
+    }
     let mut cfg = load(path)?;
     let existed = cfg.contexts.insert(name.clone(), ctx).is_some();
     if set_current || cfg.current.is_none() {
@@ -377,38 +410,6 @@ fn context_create(path: &Path, args: &[String], out: &mut impl Write) -> Result<
     let verb = if existed { "updated" } else { "created" };
     writeln!(out, "{verb} context `{name}`")?;
     Ok(())
-}
-
-/// Read a bearer token from a file (or from stdin when `path` is `-`), so the secret never appears on
-/// the process argv table (#885) — mirroring `passwd`'s `--password-file` discipline. On unix the file
-/// is StrictModes-checked fail-closed (owner-only) BEFORE it is read, exactly like the auth-config /
-/// TLS-key / password file. One trailing newline (and an accompanying CR) is trimmed, the shape a
-/// `printf` / `echo` / heredoc produces, so the stored token is the intended value, not `token\n`. The
-/// token must be valid UTF-8 (it is sent as a UTF-8 wire credential).
-fn read_token_from_file_or_stdin(path: &str) -> Result<String, CliError> {
-    use std::io::Read as _;
-    let mut bytes = if path == "-" {
-        let mut buf = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut buf)
-            .map_err(|e| CliError::Usage(format!("cannot read --token-file from stdin: {e}")))?;
-        buf
-    } else {
-        // The token file is a secret reference: fail-closed owner-only check on unix (no-op elsewhere,
-        // where POSIX mode bits do not apply), then read.
-        #[cfg(unix)]
-        crate::strict_mode_check_secret_file(path)?;
-        std::fs::read(path)
-            .map_err(|e| CliError::Usage(format!("cannot read --token-file `{path}`: {e}")))?
-    };
-    if bytes.last() == Some(&b'\n') {
-        bytes.pop();
-        if bytes.last() == Some(&b'\r') {
-            bytes.pop();
-        }
-    }
-    String::from_utf8(bytes)
-        .map_err(|_| CliError::Usage("the token in --token-file is not valid UTF-8".to_string()))
 }
 
 /// `context use <name>` — point `current` at an existing context.
@@ -442,7 +443,7 @@ fn context_list(path: &Path, out: &mut impl Write) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `context show [name]` — show one context's fields (the current context if no name). The token is
+/// `context show [name]`: shows one context's fields (the current context if no name). A secret is
 /// shown only as a set/unset indicator, never its value.
 fn context_show(path: &Path, args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let cfg = load(path)?;
@@ -460,15 +461,14 @@ fn context_show(path: &Path, args: &[String], out: &mut impl Write) -> Result<()
     writeln!(out, "name: {name}")?;
     writeln!(out, "addr: {}", ctx.addr.as_deref().unwrap_or("<default>"))?;
     // The secret is NEVER printed: only whether one is configured.
-    writeln!(
-        out,
-        "token: {}",
-        if ctx.token.is_some() {
-            "<set>"
-        } else {
-            "<unset>"
-        }
-    )?;
+    let (token, user, password) = match &ctx.login {
+        Some(Login::Token(_)) => ("<set>", "<unset>", "<unset>"),
+        Some(Login::Password { user, .. }) => ("<unset>", user.as_str(), "<set>"),
+        None => ("<unset>", "<unset>", "<unset>"),
+    };
+    writeln!(out, "token: {token}")?;
+    writeln!(out, "user: {user}")?;
+    writeln!(out, "password: {password}")?;
     writeln!(
         out,
         "tls_ca: {}",
@@ -558,7 +558,8 @@ pub(crate) fn resolve_addr(flag: Option<&str>, default: &str) -> Result<String, 
         .unwrap_or_else(|| default.to_string()))
 }
 
-/// Builds the client [`ClientConfig`] a verb dials with, from the ACTIVE context's TLS settings (#957):
+/// Builds the client [`ClientConfig`] a verb dials with: the login (see [`crate::login`]), and the ACTIVE
+/// context's TLS settings (#957):
 /// when the context sets `tls_ca`, the client dials the broker over TLS 1.3 — verifying its certificate
 /// against that CA bundle and checking the server name — and optionally presents a client certificate for
 /// mTLS. With no TLS configured the config is the plaintext default, byte-identical to today. `addr` is
@@ -566,19 +567,30 @@ pub(crate) fn resolve_addr(flag: Option<&str>, default: &str) -> Result<String, 
 ///
 /// # Errors
 /// A usage error if the context configures TLS on a build without the `tls` feature, if only one of the
-/// mTLS cert/key is set (or a client cert is set with no `tls_ca`), or if a configured PEM cannot be read.
-pub(crate) fn resolve_client_config(addr: &str) -> Result<ClientConfig, CliError> {
+/// mTLS cert/key is set (or a client cert is set with no `tls_ca`), if a configured PEM cannot be read, or if
+/// the login is not complete.
+pub(crate) fn resolve_client_config(
+    addr: &str,
+    login: &LoginFlags,
+) -> Result<ClientConfig, CliError> {
     // A config dir that cannot even be LOCATED (a bare environment with none of $IRONBUS_CONFIG /
     // $XDG_CONFIG_HOME / $HOME — e.g. a Windows runner where only $USERPROFILE is set) means NO context
     // is configured, so this resolves to the plaintext default, byte-identical to the historical
     // `Client::connect`. Every client verb must keep working with no config present; only a config that
     // is locatable AND present-but-malformed surfaces an error (via `load`). This mirrors the historical
     // `connect` path, which never touched the config file at all.
-    let Ok(path) = config_path() else {
-        return client_config_for_context(None, addr);
-    };
-    let cfg = load(&path)?;
-    client_config_for_context(cfg.current_context(), addr)
+    let cfg = config_path().map_or_else(|_| Ok(Config::default()), |path| load(&path))?;
+    let context = cfg.current_context();
+    let mut config = client_config_for_context(context, addr)?;
+    let login = login
+        .clone()
+        .or_from(|name| std::env::var(name).ok())
+        .read()?;
+    let login = login.or_else(|| context.and_then(|context| context.login_for(addr)));
+    if let Some(login) = login {
+        config.credential = Some(login.credential()?);
+    }
+    Ok(config)
 }
 
 /// The host portion of a `host:port` (or bare host) broker address, the default TLS server name when the
@@ -622,6 +634,11 @@ fn client_config_for_context(ctx: Option<&Context>, addr: &str) -> Result<Client
     let mut tls = ironbus_client::TlsClientConfig::new(ca, server_name);
     match (&ctx.tls_client_cert, &ctx.tls_client_key) {
         (Some(cert_path), Some(key_path)) => {
+            // The broker only looks at the certificate if the client says that this is its login.
+            config.credential = Some(ironbus_client::AuthCredential {
+                mechanism: ironbus_client::AuthMechanism::Mtls,
+                material: Vec::new(),
+            });
             let cert = std::fs::read(cert_path).map_err(|e| {
                 CliError::Usage(format!("cannot read TLS client cert `{cert_path}`: {e}"))
             })?;
@@ -706,7 +723,7 @@ mod tests {
             "prod".to_string(),
             Context {
                 addr: Some("example.com:7000".to_string()),
-                token: Some("s3cr3t".to_string()),
+                login: Some(Login::Token("s3cr3t".to_string())),
                 tls_ca: Some("/etc/ca.pem".to_string()),
                 tls_server_name: None,
                 tls_client_cert: Some("/etc/client.pem".to_string()),
@@ -773,8 +790,8 @@ mod tests {
         .unwrap();
         let cfg = load(&path).unwrap();
         assert_eq!(
-            cfg.contexts.get("prod").and_then(|c| c.token.as_deref()),
-            Some("s3cr3t-bearer"),
+            cfg.contexts.get("prod").and_then(|c| c.login.clone()),
+            Some(Login::Token("s3cr3t-bearer".to_string())),
             "the token is read from the file with the trailing newline trimmed"
         );
 
@@ -796,6 +813,75 @@ mod tests {
                 "a group/world-readable token file is refused"
             );
         }
+    }
+
+    #[test]
+    fn a_context_keeps_every_kind_of_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contexts.toml");
+        let logins = [
+            None,
+            Some(Login::Token("a \"token\"\\".to_string())),
+            Some(Login::Password {
+                user: "\u{1}\t\r\n\u{7f}\u{85}".to_string(),
+                password: "'\"\"\" # \u{0}\u{1b}[0m \\u0041 \u{e9}\u{1f511}".to_string(),
+            }),
+        ];
+        for login in logins {
+            let mut cfg = Config::default();
+            let context = Context {
+                login,
+                ..Context::default()
+            };
+            cfg.contexts.insert("prod".to_string(), context);
+            save(&path, &cfg).unwrap();
+            assert_eq!(load(&path).unwrap(), cfg);
+        }
+        std::fs::write(&path, "[contexts.prod]\nuser = \"app\"\n").unwrap();
+        let error = load(&path).unwrap_err().to_string();
+        assert!(
+            error.starts_with("context `prod` in ") && error.ends_with("`user` needs `password`"),
+            "{error}"
+        );
+    }
+
+    /// Its address is the one that a command connects to without `--addr`.
+    #[test]
+    fn a_login_is_only_for_the_address_of_its_context() {
+        let login = Some(Login::Token("secret".to_string()));
+        let mut context = Context {
+            login: login.clone(),
+            ..Context::default()
+        };
+        assert_eq!(context.login_for(crate::DEFAULT_ADDR), login);
+        assert_eq!(context.login_for("example.com:7000"), None);
+        context.addr = Some("example.com:7000".to_string());
+        assert_eq!(context.login_for(crate::DEFAULT_ADDR), None);
+        assert_eq!(context.login_for("example.com:7000"), login);
+    }
+
+    #[test]
+    fn a_context_takes_one_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contexts.toml");
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "s3cret").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let arguments = ["prod", "--token", "t", "--token-file"].map(str::to_string);
+        let arguments = [&arguments[..], &[secret.to_str().unwrap().to_string()]].concat();
+        let error = context_create(&path, &arguments, &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`--token` cannot be used with another login"
+        );
+        assert!(!path.exists());
+        context_create(&path, &arguments[..3], &mut Vec::new()).unwrap();
+        let login = load(&path).unwrap().contexts["prod"].login.clone();
+        assert_eq!(login, Some(Login::Token("t".to_string())));
     }
 
     #[test]
@@ -872,7 +958,7 @@ mod tests {
         cfg.contexts.insert(
             "c".to_string(),
             Context {
-                token: Some("secret".to_string()),
+                login: Some(Login::Token("secret".to_string())),
                 ..Context::default()
             },
         );
@@ -973,6 +1059,8 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
             let cfg = client_config_for_context(Some(&ctx), "localhost:7000").unwrap();
             let tls = cfg.tls.expect("tls configured");
             assert!(tls.has_client_cert(), "both cert+key => mTLS");
+            let mechanism = cfg.credential.map(|credential| credential.mechanism);
+            assert_eq!(mechanism, Some(ironbus_client::AuthMechanism::Mtls));
             tls.build().expect("cert+key build an mTLS client config");
         }
 

@@ -110,6 +110,8 @@ mod fuzzy;
 mod groups;
 /// The uniform `--json` envelope + frozen exit-code contract (V2-M6, #579).
 mod json_envelope;
+/// How a command logs in at a broker (#631).
+mod login;
 /// A bounded, dependency-free HTTP GET for the health server's text endpoints (#589, #592).
 mod metrics_fetch;
 /// A tiny Prometheus text-exposition reader for the `report` views (#589).
@@ -128,6 +130,7 @@ use ironbus_core::clock::Clock;
 use ironbus_proto::message::PubBody;
 use ironbus_server::clock::SystemClock;
 use ironbus_server::obs::LogLevel;
+use login::LoginFlags;
 use selection::Selection;
 // The metadata-cluster CLI surface (#684, V2-C1). `ClusterConfig` is constructed by the
 // cross-platform serve flag parser (and named in the platform-independent unit tests), so it is
@@ -1055,10 +1058,12 @@ USAGE:
                   (sets/updates or removes a username+password identity; without --scopes and --tenant,
                    those of an existing one stay; the password is read from --password-file or stdin and
                    stored as an Argon2id hash, never echoed; Unix only)
-    ironbus pub   [--addr <host:port>] [--key <key>] [<payload>]
-    ironbus sub   [--addr <host:port>] [--group <name>] [--max <n>]
+    ironbus pub   [--addr <host:port>] [<login>] [--key <key>] [<payload>]
+    ironbus sub   [--addr <host:port>] [<login>] [--group <name>] [--max <n>]
                   [--ack | --nack [--delay-ms <n>] | --term]
-    ironbus cumulative-ack [--addr <host:port>] [--group <name>] --up-to <offset>
+    ironbus cumulative-ack [--addr <host:port>] [<login>] [--group <name>] --up-to <offset>
+                  (<login> is --token-file <path>, or --user <name> --password-file <path>; the path -
+                   is stdin)
     ironbus admin --health-addr <host:port>
     ironbus admin consumer-reset --data-dir <dir> --group <name> [the same flags as group reset]
     ironbus admin dlq-redrive --data-dir <dir> [the same flags as dlq redrive]
@@ -1094,7 +1099,7 @@ USAGE:
                   [--fetch-batch <n>] [--group <name>] [--no-fsync] [--pubwindow <n>] [--stream] [--json]
                   [--producers <n>] [--storage <disk|memory>] [--per-message-ack]
                   [--subjects <n>] [--filter <pattern>]
-                  [--addr <host:port> --i-understand-this-is-live]
+                  [--addr <host:port> [<login>] --i-understand-this-is-live]
     ironbus upgrade --new-binary <path> --dest <path> [--max-failed-starts <n>]
     ironbus rollback --dest <path>
     ironbus record-start --dest <path> (--failed | --ok | --check)
@@ -1103,10 +1108,10 @@ USAGE:
                   [--min-samples <n>] [--json]            (opt-in: build --features zstd)
     ironbus dict install --data-dir <dir> --dict <path> [--json]   (opt-in: --features zstd)
     ironbus dict ls --data-dir <dir> [--json]                      (opt-in: --features zstd)
-    ironbus context create <name> [--addr <host:port>] [--token-file <path> | --token <t>]
-                  [--tls-ca <path>] [--tls-server-name <name>] [--data-dir <dir>] [--use]
-                  (token is a secret: prefer --token-file <path>, or --token-file - for stdin;
-                   --token <t> is visible in the process table)
+    ironbus context create <name> [--addr <host:port>] [<login> | --token <t>]
+                  [--tls-ca <path>] [--tls-server-name <name>]
+                  [--tls-client-cert <path> --tls-client-key <path>] [--data-dir <dir>] [--use]
+                  (--token <t> is visible in the process table)
     ironbus context (use <name> | list | show [<name>] | rm <name> | current)
     ironbus completion <bash|zsh|fish>
     ironbus cheat
@@ -1120,11 +1125,13 @@ Notes:
     human output. The exit codes are a FROZEN contract: 0 clean, 1 usage, 2 not found,
     3 handled corruption, 4 corrupt data, 5 broker unreachable, 70 internal. Without --json the
     output is byte-identical to before.
-    context stores named connection profiles (server addr + auth token + TLS + data-dir) in a CLI
+    A command logs in with its <login> flags, else with the environment (IRONBUS_TOKEN_FILE, or IRONBUS_USER
+    and IRONBUS_PASSWORD_FILE), else with the current context if it connects to the address of that one.
+    context stores named connection profiles (server addr + login + TLS + data-dir) in a CLI
     config file ($IRONBUS_CONFIG, else $XDG_CONFIG_HOME/ironbus/contexts.toml, else
     $HOME/.config/ironbus/contexts.toml). A client verb resolves its --addr from the current context
     when no --addr flag is given (precedence flag > context > default); with no context configured the
-    behavior is exactly as before. The token is a secret: it is never printed and the file is 0600.
+    behavior is exactly as before. Its token or password is a secret: it is never printed and the file is 0600.
     completion generates a shell-completion script from the live command tree; cheat prints a
     concise cheat-sheet of the common flows.
     The default address is 127.0.0.1:7777 (loopback only).
@@ -1726,29 +1733,32 @@ fn take_number_list(flag: &str, args: &[String], i: &mut usize) -> Result<Vec<u6
 /// at every client call site so "broker down" is exit 5 whether it was down before the dial
 /// or died one request into the exchange.
 fn classify(addr: &str, doing: &str, e: &ClientError) -> CliError {
-    let message = format!("{doing} broker at {addr}: {e}");
+    let mut message = format!("{doing} broker at {addr}: {e}");
+    if login::is_refused(e) {
+        message.push_str(": this login may not do that");
+    }
     match e {
         ClientError::Io(_) | ClientError::Closed => CliError::Unreachable(message),
         _ => CliError::Internal(message),
     }
 }
 
-fn connect(addr: &str) -> Result<Client, CliError> {
-    // Resolve the active context's transport: TLS 1.3 when the context sets `tls_ca` (verify the broker
-    // and, with a client cert, present it for mTLS), else the plaintext default — byte-identical to the
-    // historical `Client::connect` when no context configures TLS.
-    let config = context::resolve_client_config(addr)?;
-    Client::connect_with(addr, &config).map_err(|e| classify(addr, "connecting to", &e))
+fn connect(addr: &str, login: &LoginFlags) -> Result<Client, CliError> {
+    // The login, and TLS 1.3 when the active context sets `tls_ca` (verify the broker and, with a client cert,
+    // present it for mTLS). Without any of that, this is the plaintext default.
+    login::connect(addr, &context::resolve_client_config(addr, login)?)
 }
 
 fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut addr_flag: Option<String> = None;
+    let mut login = LoginFlags::default();
     let mut key = String::new();
     let mut payload_arg: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--addr" => addr_flag = Some(take_value("--addr", args, &mut i)?),
+            "--token-file" | "--user" | "--password-file" => login.take(args, &mut i)?,
             "--key" => key = take_value("--key", args, &mut i)?,
             "--" => {
                 // End of options: every remaining token is the payload (at most one), so a
@@ -1778,9 +1788,14 @@ fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
             }
         }
     }
+    let login = login.or_from(|name| std::env::var(name).ok());
     // Payload from the argument, or from stdin if the argument is omitted.
     let payload = if let Some(p) = payload_arg {
         p.into_bytes()
+    } else if login.takes_stdin() {
+        return Err(CliError::Usage(
+            "the login and the payload cannot both be read from stdin".to_string(),
+        ));
     } else {
         let mut buf = Vec::new();
         io::stdin().read_to_end(&mut buf)?;
@@ -1789,11 +1804,17 @@ fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     // Resolve the broker address with the frozen precedence flag > current-context > default (#581).
     // With no context configured this is byte-identical to the historical `DEFAULT_ADDR` behavior.
     let addr = context::resolve_addr(addr_flag.as_deref(), DEFAULT_ADDR)?;
-    cmd_pub(&addr, key.as_bytes(), &payload, out)
+    cmd_pub(&addr, &login, key.as_bytes(), &payload, out)
 }
 
-fn cmd_pub(addr: &str, key: &[u8], payload: &[u8], out: &mut impl Write) -> Result<(), CliError> {
-    let mut client = connect(addr)?;
+fn cmd_pub(
+    addr: &str,
+    login: &LoginFlags,
+    key: &[u8],
+    payload: &[u8],
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let mut client = connect(addr, login)?;
     let timestamp_ms = SystemClock::new().now_unix_millis();
     let offset = client
         .produce(&PubBody {
@@ -1846,6 +1867,7 @@ fn set_dispose(slot: &mut Option<DispositionKind>, kind: DispositionKind) -> Res
 
 fn run_sub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut addr_flag: Option<String> = None;
+    let mut login = LoginFlags::default();
     let mut group = String::new();
     let mut max = DEFAULT_FETCH;
     let mut dispose: Option<DispositionKind> = None;
@@ -1854,6 +1876,7 @@ fn run_sub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     while i < args.len() {
         match args[i].as_str() {
             "--addr" => addr_flag = Some(take_value("--addr", args, &mut i)?),
+            "--token-file" | "--user" | "--password-file" => login.take(args, &mut i)?,
             "--group" => group = take_value("--group", args, &mut i)?,
             "--max" => {
                 let raw = take_value("--max", args, &mut i)?;
@@ -1901,17 +1924,18 @@ fn run_sub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         None => Disposition::Peek,
     };
     let addr = context::resolve_addr(addr_flag.as_deref(), DEFAULT_ADDR)?;
-    cmd_sub(&addr, &group, max, disposition, out)
+    cmd_sub(&addr, &login, &group, max, disposition, out)
 }
 
 fn cmd_sub(
     addr: &str,
+    login: &LoginFlags,
     group: &str,
     max: u32,
     disposition: Disposition,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let mut client = connect(addr)?;
+    let mut client = connect(addr, login)?;
     // Join the named work-group before fetching (#9); an empty name keeps the default group.
     if !group.is_empty() {
         client
@@ -2005,12 +2029,14 @@ fn cmd_sub(
 /// broadcast consumer, or `--up-to` is outside the retained window).
 fn run_cumulative_ack(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut addr_flag: Option<String> = None;
+    let mut login = LoginFlags::default();
     let mut group = String::new();
     let mut up_to: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--addr" => addr_flag = Some(take_value("--addr", args, &mut i)?),
+            "--token-file" | "--user" | "--password-file" => login.take(args, &mut i)?,
             "--group" => group = take_value("--group", args, &mut i)?,
             "--up-to" => up_to = Some(take_number("--up-to", args, &mut i)?),
             flag if flag.starts_with("--") => {
@@ -2028,16 +2054,17 @@ fn run_cumulative_ack(args: &[String], out: &mut impl Write) -> Result<(), CliEr
     let up_to = up_to
         .ok_or_else(|| CliError::Usage("cumulative-ack requires `--up-to <offset>`".to_string()))?;
     let addr = context::resolve_addr(addr_flag.as_deref(), DEFAULT_ADDR)?;
-    cmd_cumulative_ack(&addr, &group, up_to, out)
+    cmd_cumulative_ack(&addr, &login, &group, up_to, out)
 }
 
 fn cmd_cumulative_ack(
     addr: &str,
+    login: &LoginFlags,
     group: &str,
     up_to: u64,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let mut client = connect(addr)?;
+    let mut client = connect(addr, login)?;
     client
         .cumulative_ack(group, up_to)
         .map_err(|e| classify(addr, "cumulative-acking to", &e))?;
@@ -17592,11 +17619,26 @@ mod tests {
         let a = addr.to_string();
 
         let mut published = Vec::new();
-        cmd_pub(&a, b"the-key", b"hello-cli", &mut published).unwrap();
+        cmd_pub(
+            &a,
+            &LoginFlags::default(),
+            b"the-key",
+            b"hello-cli",
+            &mut published,
+        )
+        .unwrap();
         assert_eq!(String::from_utf8(published).unwrap(), "0\n");
 
         let mut consumed = Vec::new();
-        cmd_sub(&a, "", 10, Disposition::Ack, &mut consumed).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "",
+            10,
+            Disposition::Ack,
+            &mut consumed,
+        )
+        .unwrap();
         let text = String::from_utf8(consumed).unwrap();
         assert!(text.contains("#0 gen="), "missing offset line: {text}");
         assert!(text.contains("key=the-key"), "missing key: {text}");
@@ -17612,7 +17654,15 @@ mod tests {
 
         // Acked: a second sub sees nothing.
         let mut again = Vec::new();
-        cmd_sub(&a, "", 10, Disposition::Peek, &mut again).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "",
+            10,
+            Disposition::Peek,
+            &mut again,
+        )
+        .unwrap();
         assert_eq!(String::from_utf8(again).unwrap(), "fetched 0 message(s)\n");
 
         shutdown.store(true, Ordering::Release);
@@ -17686,7 +17736,7 @@ mod tests {
         // Produce four records so up_to == 3 is within the durable head.
         for _ in 0..4 {
             let mut published = Vec::new();
-            cmd_pub(&a, b"", b"x", &mut published).unwrap();
+            cmd_pub(&a, &LoginFlags::default(), b"", b"x", &mut published).unwrap();
         }
         // Cumulative ack the broadcast group up to 3: succeeds and prints the committed line.
         let mut out = Vec::new();
@@ -17740,16 +17790,32 @@ mod tests {
         let (addr, shutdown, handle) = start_inmem_server();
         let a = addr.to_string();
         let mut published = Vec::new();
-        cmd_pub(&a, b"", b"grouped", &mut published).unwrap();
+        cmd_pub(&a, &LoginFlags::default(), b"", b"grouped", &mut published).unwrap();
         // A named group fetches and acks the message.
         let mut consumed = Vec::new();
-        cmd_sub(&a, "team-a", 10, Disposition::Ack, &mut consumed).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "team-a",
+            10,
+            Disposition::Ack,
+            &mut consumed,
+        )
+        .unwrap();
         let text = String::from_utf8(consumed).unwrap();
         assert!(text.contains("payload=grouped"), "group fetch: {text}");
         assert!(text.contains("ack committed"), "{text}");
         // A different group has an independent cursor, so it still sees the message.
         let mut other = Vec::new();
-        cmd_sub(&a, "team-b", 10, Disposition::Peek, &mut other).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "team-b",
+            10,
+            Disposition::Peek,
+            &mut other,
+        )
+        .unwrap();
         assert!(
             String::from_utf8(other)
                 .unwrap()
@@ -17764,7 +17830,15 @@ mod tests {
     fn sub_on_an_empty_queue_reports_zero() {
         let (addr, shutdown, handle) = start_inmem_server();
         let mut buf = Vec::new();
-        cmd_sub(&addr.to_string(), "", 5, Disposition::Ack, &mut buf).unwrap();
+        cmd_sub(
+            &addr.to_string(),
+            &LoginFlags::default(),
+            "",
+            5,
+            Disposition::Ack,
+            &mut buf,
+        )
+        .unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "fetched 0 message(s)\n");
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
@@ -22300,23 +22374,55 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
 
         // Nack: the message is requeued and redelivers on the next fetch (the default 30s
         // visibility means the redelivery is the nack's doing, not a timeout).
-        cmd_pub(&a, b"", b"retry", &mut Vec::new()).unwrap();
+        cmd_pub(&a, &LoginFlags::default(), b"", b"retry", &mut Vec::new()).unwrap();
         let mut nout = Vec::new();
-        cmd_sub(&a, "", 10, Disposition::Nack { delay_ms: None }, &mut nout).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "",
+            10,
+            Disposition::Nack { delay_ms: None },
+            &mut nout,
+        )
+        .unwrap();
         assert!(String::from_utf8(nout).unwrap().contains("nack requeued"));
         let mut aout = Vec::new();
-        cmd_sub(&a, "", 10, Disposition::Ack, &mut aout).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "",
+            10,
+            Disposition::Ack,
+            &mut aout,
+        )
+        .unwrap();
         let atext = String::from_utf8(aout).unwrap();
         assert!(atext.contains("payload=retry"), "redelivered: {atext}");
         assert!(atext.contains("ack committed"), "acked: {atext}");
 
         // Term: the message is dropped (committed past) and a re-fetch is empty.
-        cmd_pub(&a, b"", b"drop", &mut Vec::new()).unwrap();
+        cmd_pub(&a, &LoginFlags::default(), b"", b"drop", &mut Vec::new()).unwrap();
         let mut tout = Vec::new();
-        cmd_sub(&a, "", 10, Disposition::Term, &mut tout).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "",
+            10,
+            Disposition::Term,
+            &mut tout,
+        )
+        .unwrap();
         assert!(String::from_utf8(tout).unwrap().contains("term dropped"));
         let mut eout = Vec::new();
-        cmd_sub(&a, "", 10, Disposition::Peek, &mut eout).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "",
+            10,
+            Disposition::Peek,
+            &mut eout,
+        )
+        .unwrap();
         assert_eq!(String::from_utf8(eout).unwrap(), "fetched 0 message(s)\n");
 
         shutdown.store(true, Ordering::Release);
@@ -22384,11 +22490,19 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         let (addr, shutdown, handle, actor) = serve_engine(engine, 16);
         let a = addr.to_string();
 
-        cmd_pub(&a, b"", b"poison", &mut Vec::new()).unwrap();
+        cmd_pub(&a, &LoginFlags::default(), b"", b"poison", &mut Vec::new()).unwrap();
 
         // Delivery 1: peeked (leased), not acked.
         let mut first = Vec::new();
-        cmd_sub(&a, "", 10, Disposition::Peek, &mut first).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "",
+            10,
+            Disposition::Peek,
+            &mut first,
+        )
+        .unwrap();
         assert!(
             String::from_utf8(first).unwrap().contains("payload=poison"),
             "the first delivery is served"
@@ -22398,7 +22512,15 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         // the re-fetch is empty.
         std::thread::sleep(std::time::Duration::from_millis(500));
         let mut second = Vec::new();
-        cmd_sub(&a, "", 10, Disposition::Peek, &mut second).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "",
+            10,
+            Disposition::Peek,
+            &mut second,
+        )
+        .unwrap();
         assert_eq!(
             String::from_utf8(second).unwrap(),
             "dead-letter offset=0 reason=max-deliver\nfetched 0 message(s)\n",
@@ -22478,7 +22600,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
 
         for (i, payload) in [&b"a"[..], b"b", b"c", b"d"].into_iter().enumerate() {
             let mut out = Vec::new();
-            cmd_pub(&a, b"", payload, &mut out).unwrap();
+            cmd_pub(&a, &LoginFlags::default(), b"", payload, &mut out).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), format!("{i}\n"));
         }
 
@@ -22535,11 +22657,19 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
 
         let a = addr.to_string();
         let mut published = Vec::new();
-        cmd_pub(&a, b"k", b"on-disk", &mut published).unwrap();
+        cmd_pub(&a, &LoginFlags::default(), b"k", b"on-disk", &mut published).unwrap();
         assert_eq!(String::from_utf8(published).unwrap(), "0\n");
 
         let mut consumed = Vec::new();
-        cmd_sub(&a, "", 10, Disposition::Ack, &mut consumed).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "",
+            10,
+            Disposition::Ack,
+            &mut consumed,
+        )
+        .unwrap();
         let text = String::from_utf8(consumed).unwrap();
         assert!(text.contains("payload=on-disk"), "missing payload: {text}");
         assert!(text.contains("ack committed"), "missing ack: {text}");
@@ -22560,7 +22690,15 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         let a2 = addr2.to_string();
 
         let mut after_restart = Vec::new();
-        cmd_sub(&a2, "", 10, Disposition::Peek, &mut after_restart).unwrap();
+        cmd_sub(
+            &a2,
+            &LoginFlags::default(),
+            "",
+            10,
+            Disposition::Peek,
+            &mut after_restart,
+        )
+        .unwrap();
         assert_eq!(
             String::from_utf8(after_restart).unwrap(),
             "fetched 0 message(s)\n",
@@ -22568,7 +22706,14 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         );
 
         let mut next = Vec::new();
-        cmd_pub(&a2, b"k", b"after-restart", &mut next).unwrap();
+        cmd_pub(
+            &a2,
+            &LoginFlags::default(),
+            b"k",
+            b"after-restart",
+            &mut next,
+        )
+        .unwrap();
         assert_eq!(
             String::from_utf8(next).unwrap(),
             "1\n",
@@ -22596,13 +22741,21 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         let a = addr.to_string();
         for (i, payload) in [&b"m0"[..], b"m1", b"m2"].into_iter().enumerate() {
             let mut out = Vec::new();
-            cmd_pub(&a, b"", payload, &mut out).unwrap();
+            cmd_pub(&a, &LoginFlags::default(), b"", payload, &mut out).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), format!("{i}\n"));
         }
         // A credit of 1 leases and acks exactly the first message (offset 0); the cursor is
         // checkpointed (checkpoint_interval = 1, plus the clean disconnect).
         let mut acked = Vec::new();
-        cmd_sub(&a, "", 1, Disposition::Ack, &mut acked).unwrap();
+        cmd_sub(
+            &a,
+            &LoginFlags::default(),
+            "",
+            1,
+            Disposition::Ack,
+            &mut acked,
+        )
+        .unwrap();
         let acked = String::from_utf8(acked).unwrap();
         assert!(
             acked.contains("payload=m0"),
@@ -22619,7 +22772,15 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         let (addr2, shutdown2, handle2, actor2) = serve_engine(reopened, 16);
         let a2 = addr2.to_string();
         let mut tail = Vec::new();
-        cmd_sub(&a2, "", 10, Disposition::Peek, &mut tail).unwrap();
+        cmd_sub(
+            &a2,
+            &LoginFlags::default(),
+            "",
+            10,
+            Disposition::Peek,
+            &mut tail,
+        )
+        .unwrap();
         let tail = String::from_utf8(tail).unwrap();
         assert!(
             tail.contains("fetched 2 message(s)"),

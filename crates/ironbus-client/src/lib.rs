@@ -540,10 +540,9 @@ pub struct ClientConfig {
     /// material (#882), so a `{:?}` of a `ClientConfig` — directly or transitively through any
     /// embedding type — prints the mechanism and material LENGTH only, never the token/password bytes.
     ///
-    /// NOTE (#884 scope): TLS is a SEPARATE follow-up. The bearer-token mechanism's threat model wants
-    /// the token presented inside an established TLS session on a non-loopback bind; this client is
-    /// still plain TCP, so a bearer/password credential is safe to use over loopback or an already-
-    /// secured transport, and a TLS-wrapped stream (and the `Mtls` mechanism) is deferred.
+    /// Only `ClientConfig::tls` (with the `tls` feature) encrypts it. Without that, everybody who can read
+    /// the traffic can read a token or a password, so use it over loopback or a transport that is secured
+    /// already.
     pub credential: Option<AuthCredential>,
 
     /// The client TLS configuration (ADR-0004 / #957), or `None` for a plaintext connection. When

@@ -38,7 +38,13 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
     Cmd {
         name: "pub",
         about: "Publish a message (payload from arg or stdin)",
-        flags: &["--addr", "--key"],
+        flags: &[
+            "--addr",
+            "--token-file",
+            "--user",
+            "--password-file",
+            "--key",
+        ],
         subs: &[],
     },
     Cmd {
@@ -46,6 +52,9 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
         about: "Consume messages from a group",
         flags: &[
             "--addr",
+            "--token-file",
+            "--user",
+            "--password-file",
             "--group",
             "--max",
             "--ack",
@@ -58,7 +67,14 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
     Cmd {
         name: "cumulative-ack",
         about: "Cumulatively ack a group up to an offset",
-        flags: &["--addr", "--group", "--up-to"],
+        flags: &[
+            "--addr",
+            "--token-file",
+            "--user",
+            "--password-file",
+            "--group",
+            "--up-to",
+        ],
         subs: &[],
     },
     Cmd {
@@ -312,6 +328,9 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
             "--storage",
             "--per-message-ack",
             "--addr",
+            "--token-file",
+            "--user",
+            "--password-file",
             "--i-understand-this-is-live",
         ],
         subs: &[],
@@ -387,9 +406,14 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
                 about: "Create (or update) a context",
                 flags: &[
                     "--addr",
+                    "--token-file",
+                    "--user",
+                    "--password-file",
                     "--token",
                     "--tls-ca",
                     "--tls-server-name",
+                    "--tls-client-cert",
+                    "--tls-client-key",
                     "--data-dir",
                     "--use",
                 ],
@@ -409,7 +433,7 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
             },
             Cmd {
                 name: "show",
-                about: "Show one context (token redacted)",
+                about: "Show one context (secrets redacted)",
                 flags: &[],
                 subs: &[],
             },
@@ -705,14 +729,18 @@ LIVE DASHBOARD
   ironbus top --data-dir ./data --once --no-color
 
 CONNECTION CONTEXTS (named profiles; flags always override)
-  ironbus context create prod --addr example.com:7000 --token <tok> --use
+  ironbus context create prod --addr example.com:7000 --token-file <path> --use
   ironbus context create local --addr localhost:7000
   ironbus context list
   ironbus context use local
   ironbus context current
-  ironbus context show prod                         # token is redacted
-  # any client verb now resolves its --addr from the current context:
+  ironbus context show prod                         # secrets are redacted
+  # any client verb now resolves its --addr and its login from the current context:
   ironbus sub --group workers                       # dials the current context's addr
+
+LOGIN (also from IRONBUS_TOKEN_FILE, or IRONBUS_USER and IRONBUS_PASSWORD_FILE)
+  ironbus pub --user app --password-file <path> 'payload'
+  ironbus sub --token-file <path> --group workers --ack
 
 MACHINE-READABLE OUTPUT (uniform envelope, stable exit codes)
   ironbus --json verify --data-dir ./data          # {\"schema\":\"ironbus.cli.v1\",\"ok\":...}

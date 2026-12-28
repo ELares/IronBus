@@ -14,8 +14,8 @@ use crate::bench::{
     ConsumeTier, Mode, BENCH_NAMESPACE_PREFIX, ROUND_TRIP_TOKEN_LEN,
 };
 use crate::{
-    materialized_config_line, open_disk_engine, open_memory_engine, CliError, DurabilityLevelArg,
-    ServeConfig, StorageArg,
+    context, login, materialized_config_line, open_disk_engine, open_memory_engine, CliError,
+    DurabilityLevelArg, ServeConfig, StorageArg,
 };
 use ironbus_client::{Client, ClientConfig, ClientError, StreamConsumerConfig};
 use ironbus_core::clock::Clock; // the monotonic seam the serve loop's liveness beacon (#95) reads
@@ -46,7 +46,11 @@ pub fn execute(cfg: &BenchConfig) -> Result<BenchReport, CliError> {
     crate::open_files::raise_limit();
     match &cfg.live_addr {
         // LIVE mode: the operator acknowledged it; we never spawn or delete anything.
-        Some(addr) => drive_load(cfg, addr),
+        Some(addr) => {
+            let mut cfg = cfg.clone();
+            cfg.client = context::resolve_client_config(addr, &cfg.login)?;
+            drive_load(&cfg, addr)
+        }
         None => execute_isolated(cfg),
     }
 }
@@ -370,11 +374,9 @@ fn drive_load(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError> {
     }
 }
 
-/// Connects a client to `addr`, mapping a connect failure to the frozen broker-unreachable code.
-fn connect(addr: &str) -> Result<Client, CliError> {
-    let client_cfg = ClientConfig::default();
-    Client::connect_with(addr, &client_cfg)
-        .map_err(|e| CliError::Unreachable(format!("bench: connecting to broker at {addr}: {e}")))
+/// Connects a client to `addr`.
+fn connect(cfg: &BenchConfig, addr: &str) -> Result<Client, CliError> {
+    login::connect(addr, &cfg.client)
 }
 
 /// Connects a STREAMING (Tier-S) client to `addr` (#554): advertises Tier-S + `DeliverBatch` and a
@@ -382,18 +384,14 @@ fn connect(addr: &str) -> Result<Client, CliError> {
 /// at Tier-S and a subscription marks its group streaming server-side. The `--consume-tier streaming`
 /// drain rides this connection; if the server does not negotiate Tier-S the streaming fetch path
 /// returns a server error the caller surfaces, so the bench cannot silently fall back to Tier-W.
-fn connect_streaming(addr: &str) -> Result<Client, CliError> {
+fn connect_streaming(cfg: &BenchConfig, addr: &str) -> Result<Client, CliError> {
     let client_cfg = ClientConfig {
         understands_streaming: true,
         default_consume_tier: Some(ProtoConsumeTier::Streaming),
         understands_deliver_batch: true,
-        ..ClientConfig::default()
+        ..cfg.client.clone()
     };
-    Client::connect_with(addr, &client_cfg).map_err(|e| {
-        CliError::Unreachable(format!(
-            "bench: connecting streaming client to broker at {addr}: {e}"
-        ))
-    })
+    login::connect(addr, &client_cfg)
 }
 
 /// Connects a STREAM-ADDRESSING client to `addr` (#1126): advertises `understands_streams` in the
@@ -401,34 +399,26 @@ fn connect_streaming(addr: &str) -> Result<Client, CliError> {
 /// producer side of the multi-subject modes. If the server does not confirm the capability the
 /// subject verbs return a typed server error the caller surfaces, so the bench cannot silently
 /// fall back to the subject-less path.
-fn connect_subjects(addr: &str) -> Result<Client, CliError> {
+fn connect_subjects(cfg: &BenchConfig, addr: &str) -> Result<Client, CliError> {
     let client_cfg = ClientConfig {
         understands_streams: true,
-        ..ClientConfig::default()
+        ..cfg.client.clone()
     };
-    Client::connect_with(addr, &client_cfg).map_err(|e| {
-        CliError::Unreachable(format!(
-            "bench: connecting subject-addressing client to broker at {addr}: {e}"
-        ))
-    })
+    login::connect(addr, &client_cfg)
 }
 
 /// Connects the FILTERED consumer (#594, #1126): advertises stream addressing (the `SubSubject`
 /// verb rides it), the subject-filter capability (`filter_mode = 1` is fail-closed rejected
 /// without it), and gap-marker support (so each skipped run arrives as a typed [`ironbus_client::Gap`]
 /// with reason FILTERED, which the drain counts — the filter's wire-visible overhead).
-fn connect_filtered(addr: &str) -> Result<Client, CliError> {
+fn connect_filtered(cfg: &BenchConfig, addr: &str) -> Result<Client, CliError> {
     let client_cfg = ClientConfig {
         understands_streams: true,
         request_subject_filter: true,
         request_gap_marker: true,
-        ..ClientConfig::default()
+        ..cfg.client.clone()
     };
-    Client::connect_with(addr, &client_cfg).map_err(|e| {
-        CliError::Unreachable(format!(
-            "bench: connecting filtered consumer to broker at {addr}: {e}"
-        ))
-    })
+    login::connect(addr, &client_cfg)
 }
 
 /// Live-binds the `n` synthetic bench subjects (`bench.s0`..`bench.s{n-1}`) to the DEFAULT stream
@@ -806,7 +796,7 @@ fn run_publish_leg(
     rate_hz: Option<f64>,
     seq_base: u64,
 ) -> Result<PublishLeg, CliError> {
-    let mut client = connect(addr)?;
+    let mut client = connect(cfg, addr)?;
     // The leg's measurement window: from here (connect excluded, exactly the historical clock
     // start) to after the loop's last send/flush.
     let started = Instant::now();
@@ -905,7 +895,7 @@ fn run_publish(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError> {
 /// awaited path and [`publish_attribution`] returns the plain-path honesty flags. Reports the
 /// per-subject tallies alongside the aggregate.
 fn run_publish_subjects(cfg: &BenchConfig, addr: &str, n: u32) -> Result<BenchReport, CliError> {
-    let mut client = connect_subjects(addr)?;
+    let mut client = connect_subjects(cfg, addr)?;
     let subjects = bind_bench_subjects(&mut client, addr, n)?;
     let slots = subjects.len() as u64;
     let mut payload = vec![0u8; cfg.payload_bytes];
@@ -1166,7 +1156,7 @@ fn run_subscribe(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError>
 /// carries its `seq` stamp. Chunked so the in-flight window stays bounded. Extracted verbatim from
 /// `run_subscribe` for the #1126 preload dispatch; the bytes on the wire are unchanged.
 fn preload_plain(cfg: &BenchConfig, addr: &str, preload: u64) -> Result<(), CliError> {
-    let mut producer = connect(addr)?;
+    let mut producer = connect(cfg, addr)?;
     let mut seq: u64 = 0;
     while seq < preload {
         let n = (preload - seq).min(PRELOAD_CHUNK);
@@ -1207,7 +1197,7 @@ fn preload_plain(cfg: &BenchConfig, addr: &str, preload: u64) -> Result<(), CliE
 /// broker's filter applies, so the expectation can never drift from the broker's semantics), or
 /// every non-shed record when unfiltered.
 fn preload_subjects(cfg: &BenchConfig, addr: &str, preload: u64, n: u32) -> Result<u64, CliError> {
-    let mut producer = connect_subjects(addr)?;
+    let mut producer = connect_subjects(cfg, addr)?;
     let subjects = bind_bench_subjects(&mut producer, addr, n)?;
     // Whether each subject slot matches the drain's filter, precomputed once per slot.
     let slot_matches: Vec<bool> = match &cfg.filter {
@@ -1270,18 +1260,16 @@ fn preload_subjects(cfg: &BenchConfig, addr: &str, preload: u64, n: u32) -> Resu
 /// ROUND-TRIP mode: a producer thread appends on the bound/rate while this thread fetches + acks and
 /// records producer-to-consumer latency through the real #6 path, so the fsync cost is honest.
 fn run_round_trip(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError> {
-    let stop = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
 
     // The producer runs on its own thread so the consumer can drain concurrently (the round trip).
     let producer_handle = {
         let cfg = cfg.clone();
         let addr = addr.to_string();
-        let stop = Arc::clone(&stop);
         std::thread::Builder::new()
             .name("ironbus-bench-producer".to_string())
             .spawn(move || -> Result<(u64, Vec<u64>), CliError> {
-                let mut pub_client = connect(&addr)?;
+                let mut pub_client = connect(&cfg, &addr)?;
                 let mut payload = vec![0u8; cfg.payload_bytes];
                 let mut produced: u64 = 0;
                 let mut fsync_samples: Vec<u64> = Vec::new();
@@ -1297,18 +1285,20 @@ fn run_round_trip(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError
                     produced += 1;
                     pace(cfg.target_rate_hz, produced, started);
                 }
-                stop.store(true, Ordering::Release);
                 Ok((produced, fsync_samples))
             })
             .map_err(|e| CliError::Internal(format!("bench: cannot spawn producer thread: {e}")))?
     };
 
     // The consumer drains and records until the producer is done AND the backlog is drained.
-    let mut consumer = connect(addr)?;
+    let mut consumer = connect(cfg, addr)?;
     subscribe_group(&mut consumer, addr, &cfg.group)?;
     let mut latencies: Vec<u64> = Vec::new();
     let mut recorded: u64 = 0;
     loop {
+        // Before the fetch, so that an empty one means that nothing is left. The producer can also have ended with an
+        // error, and then nothing more comes either.
+        let is_produced = producer_handle.is_finished();
         let fetched = fetch_batch(&mut consumer, addr, cfg.fetch_batch)?;
         let now = Instant::now();
         for m in &fetched.messages {
@@ -1320,10 +1310,10 @@ fn run_round_trip(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError
             }
             ack_one(&mut consumer, addr, m.offset, m.generation)?;
         }
-        if fetched.messages.is_empty() && stop.load(Ordering::Acquire) {
-            break;
-        }
         if fetched.messages.is_empty() {
+            if is_produced {
+                break;
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -1408,12 +1398,12 @@ fn drain(
     // matching records and reports each skipped run as one coalesced FILTERED gap marker, which
     // this drain counts. Unfiltered keeps the historical group subscribe, byte-for-byte.
     let mut consumer = if let Some(pattern) = &cfg.filter {
-        let mut c = connect_filtered(addr)?;
+        let mut c = connect_filtered(cfg, addr)?;
         c.subscribe_subject_filtered(pattern, &cfg.group)
             .map_err(|e| classify(addr, "filter-subscribing to", &e))?;
         c
     } else {
-        let mut c = connect(addr)?;
+        let mut c = connect(cfg, addr)?;
         subscribe_group(&mut c, addr, &cfg.group)?;
         c
     };
@@ -1520,7 +1510,7 @@ fn drain_streaming(
     expected: u64,
     produce_started: Instant,
 ) -> Result<(u64, Vec<u64>), CliError> {
-    let mut consumer_conn = connect_streaming(addr)?;
+    let mut consumer_conn = connect_streaming(cfg, addr)?;
     subscribe_group(&mut consumer_conn, addr, &cfg.group)?;
     // The streaming window mirrors the Tier-W fetch credit (`--fetch-batch`), so the two tiers fetch
     // the same window size and the comparison is the TIER, not the window. Read-ahead ON is the #662
@@ -1773,14 +1763,9 @@ fn ack_many(client: &mut Client, addr: &str, acks: &[(u64, u64)]) -> Result<(), 
         .map_err(|e| classify(addr, "batch-acking to", &e))
 }
 
-/// Classifies a client error against the frozen exit-code scheme: a transport-level failure is
-/// broker-unreachable (5); a broker error frame is internal (70). Mirrors `main.rs::classify`.
+/// The same as [`crate::classify`], with the name of this command in front.
 fn classify(addr: &str, doing: &str, e: &ClientError) -> CliError {
-    let message = format!("bench: {doing} broker at {addr}: {e}");
-    match e {
-        ClientError::Io(_) | ClientError::Closed => CliError::Unreachable(message),
-        _ => CliError::Internal(message),
-    }
+    crate::classify(addr, &format!("bench: {doing}"), e)
 }
 
 /// Whether a client error is the deliberate non-fatal #10 capacity shed, which the overload
