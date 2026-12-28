@@ -1236,6 +1236,8 @@ pub struct Log<F: Filesystem, C: Clock> {
     leftovers: Leftovers,
     /// Whether the last record was refused because the disk is full.
     is_disk_full: bool,
+    /// Whether the record that is appended now is an urgent one ([`Log::append_urgent`]).
+    is_urgent: bool,
     /// When [`Log::housekeep`] goes on after a failure, on the monotonic clock.
     housekeeping_resumes_at: u64,
     /// The last search of [`Log::maybe_compact`], if it found nothing.
@@ -1837,6 +1839,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     cold_config: ColdStorageConfig::default(),
                     leftovers: Leftovers::default(),
                     is_disk_full: false,
+                    is_urgent: false,
                     producers: None,
                     housekeeping_resumes_at: 0,
                     fruitless_search: None,
@@ -2499,6 +2502,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_config: ColdStorageConfig::default(),
             leftovers: Leftovers::from_last_run(Vec::new()),
             is_disk_full: false,
+            is_urgent: false,
             producers: None,
             housekeeping_resumes_at: 0,
             fruitless_search: None,
@@ -2545,6 +2549,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             full: self.config.roll_bytes(),
             others: self.sealed_record_bytes,
             min_free_bytes: self.config.min_free_bytes,
+            is_urgent: self.is_urgent,
         })
     }
 
@@ -3121,6 +3126,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             cold_config: ColdStorageConfig::default(),
             leftovers,
             is_disk_full: false,
+            is_urgent: false,
             producers: None,
             housekeeping_resumes_at: 0,
             fruitless_search: None,
@@ -3763,6 +3769,23 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             },
             true,
         )
+    }
+
+    /// As [`Log::append`], but the record also gets the space that others leave free on the disk
+    /// ([`LogConfig::min_free_bytes`]). This is for small ones that free more than they take: if they could not be stored on
+    /// a full disk, it would stay full.
+    pub(crate) fn append_urgent(&mut self, record: &Append<'_>) -> Result<Offset, StorageError> {
+        self.set_urgent(true);
+        let appended = self.append(record);
+        self.set_urgent(false);
+        appended
+    }
+
+    fn set_urgent(&mut self, is_urgent: bool) {
+        self.is_urgent = is_urgent;
+        if let Some(active) = &mut self.active {
+            active.set_urgent(is_urgent);
+        }
     }
 
     /// Appends one record ALSO storing `subject` as the optional subject field (#594), otherwise

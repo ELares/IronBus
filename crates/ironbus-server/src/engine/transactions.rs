@@ -15,13 +15,15 @@
 //! message in its stream, and only does the second step. The message is there once, and the transaction can never be rolled
 //! back. Section 9 of `docs/RECOVERY.md` says for which streams and durability levels this is true.
 
-use super::{numbered, DedupRequest, Destination, Engine, EngineError};
+use super::logs::LogId;
+use super::{is_refused_as_full, numbered, DedupRequest, Destination, Engine, EngineError, Target};
 use ironbus_core::clock::Clock;
+use ironbus_core::partition::PartitionIndex;
 use ironbus_core::txn::{PrepareDecision, TxnConfig, TxnError, TxnOutcome, TxnState};
 use ironbus_core::types::Offset;
 use ironbus_proto::message::TxnCheckDecision;
 use ironbus_storage::fs::Filesystem;
-use ironbus_storage::log::Append;
+use ironbus_storage::log::{Append, Log};
 use ironbus_storage::segment::StorageError;
 use ironbus_storage::streamset::StreamId;
 use ironbus_storage::txn::{TxnStore, TXN_SUBDIR};
@@ -97,9 +99,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let store = TxnStore::open(fs, clock, self.txn_log_config, self.txn_config)?;
             self.txn = Some(store);
         }
-        let store = self.txn_store()?;
-        let decision = store.check_prepare(txn_id, stream, message);
-        if decision.map_err(EngineError::Txn)? == PrepareDecision::Repeated {
+        let decision = self.txn_store()?.check_prepare(txn_id, stream, message);
+        let decision = decision.map_err(|refusal| {
+            if let TxnError::TooManyPrepared { .. } | TxnError::TooManyPreparedBytes { .. } =
+                refusal
+            {
+                self.log_refused(stream, &refusal);
+            }
+            EngineError::Txn(refusal)
+        })?;
+        if decision == PrepareDecision::Repeated {
+            let store = self.txn_store()?;
             store.restart_time(txn_id);
             if !group.is_empty() {
                 // The producer can be in another group now.
@@ -112,8 +122,45 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         self.reserve_tenant_bytes(&id, self.committed_len(txn_id, stream, message))?;
         let message = &self.with_a_time(message);
-        self.txn_store()?.prepare(txn_id, group, stream, message)?;
+        let stored = self.store_prepared(txn_id, &id, message, group);
+        stored.map_err(|error| self.append_failed(&LogId::of(id), error))?;
+        self.refused_for_space_at = None;
         Ok(())
+    }
+
+    /// Stores the message of a new transaction. If there is no space for it, its stream makes some, as for a message that is
+    /// published there ([`Engine::append_making_room`]).
+    fn store_prepared(
+        &mut self,
+        txn_id: &[u8],
+        id: &StreamId,
+        message: &Append<'_>,
+        group: &[u8],
+    ) -> Result<(), StorageError> {
+        let store = |engine: &mut Self| match &mut engine.txn {
+            Some(store) => store.prepare(txn_id, group, id.name(), message),
+            None => Err(StorageError::WriterFrozen),
+        };
+        let stored = store(self);
+        if !is_refused_as_full(&stored) {
+            return stored;
+        }
+        let is_shared = self.shared_wal.is_some();
+        if self.known_named_streams.contains(id) && !is_shared {
+            // Nothing can be deleted from a closed stream. If this fails, the message stays refused.
+            let _ = self.ensure_named_stream_open(id);
+        }
+        let partitions = self.partitioned.get(id).and_then(|stream| {
+            let all = (0..stream.count().get()).map(PartitionIndex::new);
+            all.max_by_key(|idx| stream.partition(*idx).map_or(0, Log::durable_record_bytes))
+        });
+        let target = match partitions {
+            Some(largest) => Target::Partition(id, largest),
+            None if id.is_default() => Target::Default,
+            None if is_shared => Target::Shared,
+            None => Target::Named(id),
+        };
+        self.append_making_room(target, message, store)
     }
 
     /// Commits a transaction: consumers get its message from now on. This returns where the message is in its stream.

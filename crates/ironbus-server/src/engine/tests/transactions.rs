@@ -200,7 +200,11 @@ fn the_limits_of_transactions_count() {
             prepare(&mut e, b"a", "other", 0).unwrap();
             e.set_txn_config(limits);
             assert_eq!(e.txn_config(), limits);
-            assert_eq!(refusal(prepare(&mut e, b"b", "other", 1)), expected);
+            let lines = logged(|| {
+                assert_eq!(refusal(prepare(&mut e, b"b", "other", 1)), expected);
+            });
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains(&expected.to_string()), "{lines:?}");
             assert_eq!(e.open_transactions(), 1);
             // A repeated request needs no room.
             prepare(&mut e, b"a", "other", 0).unwrap();
@@ -275,6 +279,80 @@ fn a_transaction_on_a_full_disk_waits_for_space() {
     named.reads(&mut e, "g", 7..8);
 }
 
+/// If the disk is full, the policy decides as for a message that is published.
+#[test]
+fn a_prepared_message_needs_space_like_any_other() {
+    for (kind, policy) in kinds().iter().flat_map(|kind| {
+        [DiskFullPolicy::DropNew, DiskFullPolicy::DropOldest].map(|policy| (kind, policy))
+    }) {
+        let name = kind.name;
+        let mut config = EngineConfig {
+            storage_mode: kind.storage_mode,
+            disk_full_policy: policy,
+            ..config(1_000, 5)
+        };
+        // Only the results of transactions can take some of this. Each message makes room so that it is free again.
+        config.log.min_free_bytes = Some(2_000);
+        let (disk, open) = limited_disk(Fs::new(), config);
+        let mut e = open();
+        (kind.declare)(&mut e).unwrap();
+        for number in 0..1_000 {
+            kind.publish(&mut e, number).unwrap();
+        }
+        let message = part_keyed(b"key", b"message");
+        let prepare =
+            |e: &mut TestEngine<_>, id: &[u8]| e.txn_prepare(id, kind.stream, &message, GROUP);
+        prepare(&mut e, b"0").unwrap();
+        disk.set_free(3_000);
+        let ids = (1..=50_u8).map(|id| [id]);
+        let refused = ids
+            .clone()
+            .find_map(|id| prepare(&mut e, &id).err().map(|error| (id, error)));
+        let counters = e.counters();
+        if policy == DiskFullPolicy::DropOldest {
+            assert!(refused.is_none(), "{name}: {refused:?}");
+            assert_eq!(counters.produce_rejected, 0, "{name}");
+            assert!(counters.segments_force_reaped > 0, "{name}");
+            for id in ids {
+                e.txn_commit(&id).unwrap();
+            }
+            continue;
+        }
+        let (id, error) = refused.unwrap();
+        assert!(error.is_at_capacity(), "{name}: {error}");
+        assert_eq!(counters.produce_rejected, 1, "{name}");
+        assert_eq!(counters.segments_force_reaped, 0, "{name}");
+        assert!(e.refused_for_space_at().is_some(), "{name}");
+        disk.set_free(PLENTY);
+        prepare(&mut e, &id).unwrap();
+        assert_eq!(e.refused_for_space_at(), None, "{name}");
+    }
+}
+
+/// This also works if the stream is closed, because there are too many others.
+#[test]
+fn a_closed_stream_makes_room_for_a_prepared_message() {
+    let config = EngineConfig {
+        max_open_streams: 1,
+        disk_full_policy: DiskFullPolicy::DropOldest,
+        ..config(10, 5)
+    };
+    let (disk, open) = limited_disk(Fs::new(), config);
+    let mut e = open();
+    for _ in 0..200 {
+        publish_to(&mut e, "a", b"");
+    }
+    prepare(&mut e, b"0", "a", 0).unwrap();
+    publish_to(&mut e, "b", b"");
+    assert!(!e.is_named_stream_resident("a"));
+    disk.set_free(1_000);
+    for id in 1..=50_u8 {
+        prepare(&mut e, &[id], "a", 0).unwrap();
+    }
+    assert!(e.counters().segments_force_reaped > 0);
+    assert_eq!(e.counters().produce_rejected, 0);
+}
+
 /// Its message is stored twice, first with the transactions and then in the stream.
 #[test]
 fn a_transaction_leaves_some_of_the_disk_free() {
@@ -287,10 +365,13 @@ fn a_transaction_leaves_some_of_the_disk_free() {
     assert!(error.is_at_capacity(), "{error}");
     disk.set_free(PLENTY);
     prepare(&mut e, b"a", "s", 0).unwrap();
+    prepare(&mut e, b"b", "s", 0).unwrap();
 
     disk.set_free(200_000);
     let error = e.txn_commit(b"a").unwrap_err();
     assert!(error.is_at_capacity(), "{error}");
+    // This only needs a little space, and gives more back later.
+    e.txn_rollback(b"b").unwrap();
     disk.set_free(PLENTY);
     assert_eq!(e.txn_commit(b"a").unwrap(), Offset::ZERO);
 }

@@ -10640,8 +10640,8 @@ fn open_engine_with<F: Filesystem + Clone>(
     engine.set_txn_config(ironbus_core::txn::TxnConfig {
         max_prepared: config.max_prepared,
         max_prepared_bytes: config.max_prepared_bytes,
+        max_results: ironbus_core::txn::TxnConfig::results_for(config.max_prepared),
         timeout_ms: config.txn_timeout_ms,
-        ..ironbus_core::txn::TxnConfig::default()
     });
     // Enable OPT-IN key compaction (#337) when `--compact` was passed (OFF by default). It runs the
     // off-hot-path compactor after each produce-path reaper run; it never touches the active segment,
@@ -18204,7 +18204,7 @@ mod tests {
             validate_serve_config(&parsed.config).is_ok()
         };
         let group = ["--key-shared-group", "orders"];
-        let ceiling = ["--ram-ceiling-bytes", "64000000"];
+        let ceiling = ["--ram-ceiling-bytes", "65000000"];
         assert!(is_accepted(&group));
         assert!(is_accepted(&ceiling));
         assert!(!is_accepted(&[group, ceiling].concat()));
@@ -18381,8 +18381,9 @@ mod tests {
     fn the_store_fold_charges_one_image_a_two_image_mutant_over_refuses_here() {
         // PINS THE MULTIPLIER at the validate level, where the model test alone cannot: the edge-tiny
         // buffer terms (~17 MiB) PLUS the #878 dedup term (~11 MiB) PLUS the #909 prepared term (~32 MiB,
-        // edge-tiny's 2-slot cap at a maximal frame each) sum to ~60 MiB, leaving ~4 MiB of headroom under
-        // the 64 MiB ceiling. So with a 3 MiB store cap the worst case is ~63 MiB charged at ONE image
+        // edge-tiny's 2-slot cap at a maximal frame each) and the results of 1,024 transactions (~1 MiB)
+        // sum to ~62 MiB, leaving ~2.3 MiB of headroom under
+        // the 64 MiB ceiling. So with a 2 MiB store cap the worst case is ~64 MiB charged at ONE image
         // (fits, BOOTS — the correct post-#492 verdict for the single-image EphemeralFile backend) and
         // ~66 MiB charged at TWO (refuses). The ceiling sits BETWEEN the one-image and two-image floors,
         // so a STALE 2x mutant (the pre-#492 InMemoryFile live+durable charge) OVER-refuses this exact
@@ -18395,12 +18396,12 @@ mod tests {
             consume_longpoll_ms: 0,
             storage: StorageArg::Memory,
             ephemeral_loss_ack: true,
-            max_total_bytes: 3 * 1024 * 1024,
+            max_total_bytes: 2 * 1024 * 1024,
             ..edge_tiny_caps()
         };
         assert!(
             validate_serve_config(&cfg).is_ok(),
-            "3 MiB of store cap is 3 MiB of store image (post-#492 single image); with the ~60 MiB \
+            "2 MiB of store cap is 2 MiB of store image (post-#492 single image); with the ~62 MiB \
              of edge-tiny buffers + dedup + prepared terms that fits the 64 MiB ceiling and must boot \
              — a stale 2x mutant over-refuses"
         );
@@ -18409,15 +18410,15 @@ mod tests {
     #[test]
     fn memory_storage_boots_when_the_ceiling_covers_the_store_and_buffers() {
         // The fold's accepting direction: a memory-mode config whose ceiling covers the buffer
-        // terms PLUS the store image (1 * max-total-bytes, post-#492) validates and boots. 3 MiB
-        // of cap means 3 MiB of store image; with the ~17 MiB edge-tiny buffer worst case plus the
-        // ~11 MiB #878 dedup term plus the ~32 MiB #909 prepared term that sums to ~63 MiB, just
+        // terms PLUS the store image (1 * max-total-bytes, post-#492) validates and boots. 2 MiB
+        // of cap means 2 MiB of store image; with the ~17 MiB edge-tiny buffer worst case plus the
+        // ~11 MiB #878 dedup term plus the ~33 MiB for transactions that sums to ~64 MiB, just
         // under the 64 MiB ceiling.
         let cfg = ServeConfig {
             consume_longpoll_ms: 0,
             storage: StorageArg::Memory,
             ephemeral_loss_ack: true,
-            max_total_bytes: 3 * 1024 * 1024,
+            max_total_bytes: 2 * 1024 * 1024,
             ..edge_tiny_caps()
         };
         assert!(

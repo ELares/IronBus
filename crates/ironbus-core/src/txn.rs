@@ -26,8 +26,11 @@ use std::collections::{BTreeSet, HashMap};
 /// How many transactions can be open at the same time, unless the operator says something else.
 pub const DEFAULT_MAX_PREPARED: usize = 65_536;
 
-/// Of how many transactions the broker remembers the result.
+/// Of how many transactions the broker remembers the result, at most.
 pub const DEFAULT_MAX_RESULTS: usize = 65_536;
+
+/// Of how many it remembers the result at least, even if only few can be open.
+const MIN_RESULTS: usize = 1024;
 
 /// How long a transaction can be open, unless the operator says something else: 15 minutes.
 pub const DEFAULT_TXN_TIMEOUT_MS: u64 = 15 * 60 * 1000;
@@ -63,6 +66,14 @@ impl Default for TxnConfig {
 }
 
 impl TxnConfig {
+    /// Of how many transactions a broker has to remember the result if so many can be open at the same time
+    /// ([`TxnConfig::max_results`]). A producer that has got no answer tries again soon, so as many are enough. There are limits
+    /// for this, because each result takes memory for a long time.
+    #[must_use]
+    pub fn results_for(max_prepared: usize) -> usize {
+        max_prepared.clamp(MIN_RESULTS, DEFAULT_MAX_RESULTS)
+    }
+
     fn timeout_nanos(&self) -> u64 {
         match self.timeout_ms {
             0 => u64::MAX,

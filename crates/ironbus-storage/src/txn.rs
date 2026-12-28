@@ -272,7 +272,7 @@ enum NextStep {
     Begin,
     /// To store again what is known about these transactions. Then nothing before this place is needed any more.
     StoreAgain(Offset, Vec<Vec<u8>>),
-    /// To delete everything before this place.
+    /// To delete the oldest segment, until nothing before this place is left.
     DeleteBefore(Offset),
 }
 
@@ -493,7 +493,8 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         outcome: TxnOutcome,
         at: u64,
     ) -> Result<(), StorageError> {
-        self.log.append(&Append {
+        // Whatever keeps the disk full, the transaction and the old records can go once this is stored.
+        self.log.append_urgent(&Append {
             timestamp_ms: at,
             flags: RecordFlags::EMPTY,
             key: &[],
@@ -588,13 +589,14 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         Ok(())
     }
 
+    /// Deletes the oldest segment if all of its records are before this place.
     fn delete_before(&mut self, before: Offset) -> Result<(), StorageError> {
-        let nothing = RetentionBounds {
-            max_bytes: 1,
+        let without_one = RetentionBounds {
+            max_bytes: self.log.durable_record_bytes().saturating_sub(1),
             ..RetentionBounds::default()
         };
         let off = CompactionConfig::default();
-        let done = self.log.housekeep(nothing, before.get(), &off);
+        let done = self.log.housekeep(without_one, before.get(), &off);
         if self.log.earliest_offset() < before {
             self.next_step = NextStep::DeleteBefore(before);
         }
@@ -1173,7 +1175,10 @@ mod tests {
         let mut store = start();
         let mut stored = 0;
         let mut most = 0;
+        // How many bytes were written for requests, and how many for cleaning.
+        let mut written = [0, 0];
         for _ in 0..4_000 {
+            let start_at = store.log().physical_bytes_written();
             let id = [u8::try_from(below(40)).unwrap()];
             match store.table().state(&id) {
                 // The first ones stay open for long.
@@ -1189,9 +1194,12 @@ mod tests {
                     stored += payload.len();
                 }
             }
+            let requests_at = store.log().physical_bytes_written();
             store.clean().unwrap();
-            // While the needed ones are stored again, some more can come.
-            let limit = 3 * store.needed_bytes() + SPARE_BYTES + 5 * LARGEST as u64;
+            written[0] += requests_at - start_at;
+            written[1] += store.log().physical_bytes_written() - requests_at;
+            // While the needed ones are stored again and the old ones are deleted, some more can come.
+            let limit = 3 * store.needed_bytes() + SPARE_BYTES + 10 * LARGEST as u64;
             let bytes = store.log().durable_record_bytes();
             assert!(bytes <= limit, "{bytes} {limit}");
             most = most.max(bytes);
@@ -1203,6 +1211,8 @@ mod tests {
             }
         }
         assert!(stored as u64 > 10 * most, "{stored} {most}");
+        // It is not worth it to clean more often.
+        assert!(written[1] < written[0], "{written:?}");
     }
 
     /// A store in which there is something to delete, and what a start has to find in it.
@@ -1253,6 +1263,42 @@ mod tests {
         }
     }
 
+    /// Messages leave some of the disk free. A result also gets this space, or a full disk could stay full.
+    #[test]
+    fn a_result_can_take_the_last_space() {
+        const KEPT_FREE: u64 = 1_000_000;
+        let (fs, space) = LimitedFs::new(InMemoryFs::new(), 1 << 30);
+        let log = LogConfig {
+            min_free_bytes: Some(KEPT_FREE),
+            ..LogConfig::default()
+        };
+        let mut store =
+            TxnStore::open(&fs, Arc::new(ManualClock::new()), log, TxnConfig::default()).unwrap();
+        let ids: Vec<Vec<u8>> = (0..4_000_u16).map(|id| id.to_le_bytes().to_vec()).collect();
+        for id in &ids {
+            store.prepare(id, b"group", "s", &message(b"")).unwrap();
+        }
+        let is_refused = |store: &mut Store<_>| {
+            let refused = store.prepare(b"id", b"group", "s", &message(&vec![b'x'; 200_000]));
+            matches!(refused, Err(StorageError::DiskFull(_)))
+        };
+        space.set_free(KEPT_FREE);
+        assert!(is_refused(&mut store));
+        let written = store.log().physical_bytes_written();
+        let (ended, result) = store.end(&ids, TxnOutcome::RolledBack);
+        result.unwrap();
+        assert_eq!(ended.len(), ids.len());
+        // It does not take more of it than it needs.
+        let written = store.log().physical_bytes_written() - written;
+        assert!(space.free() < KEPT_FREE, "{written}");
+        assert!(space.free() >= KEPT_FREE - written, "{written}");
+        assert!(is_refused(&mut store));
+
+        space.set_free(0);
+        let refused = store.log.append_urgent(&message(&vec![b'x'; 200_000]));
+        assert!(matches!(refused, Err(StorageError::DiskFull(_))));
+    }
+
     /// The messages have to be stored again before the old ones can be deleted. If there is no space for them, the broker
     /// tries it again later.
     #[test]
@@ -1282,6 +1328,43 @@ mod tests {
         store.clean().unwrap();
         store.clean().unwrap();
         assert!(store.log().durable_record_bytes() < before / 2);
+        assert_eq!(contents(&start_with(&disk, config).unwrap()), expected);
+    }
+
+    /// Not even the first cleaning after an update holds the broker up, which can find a lot to delete.
+    #[test]
+    fn a_step_deletes_one_segment() {
+        let log = LogConfig {
+            max_segment_bytes: 5_000,
+            ..LogConfig::default()
+        };
+        let disk = InMemoryFs::new();
+        let config = start_with_much_to_delete(&disk, b"");
+        let mut store = TxnStore::open(&disk, Arc::new(ManualClock::new()), log, config).unwrap();
+        store.spare_bytes = 1_000;
+        for id in 100..200_u8 {
+            store
+                .prepare(&[id], b"group", "s", &message(&[b'x'; 1_000]))
+                .unwrap();
+            end(&mut store, &[id], COMMITTED);
+        }
+        for _ in 0..2 {
+            store.clean().unwrap();
+        }
+        assert!(matches!(store.next_step, NextStep::DeleteBefore(..)));
+        let old = store.log().segment_count() - 1;
+        assert!(old > 10, "{old}");
+        for left in (0..old).rev() {
+            store.clean().unwrap();
+            assert_eq!(store.log().segment_count(), left + 1);
+        }
+        // There is nothing more to do.
+        let written = store.log().physical_bytes_written();
+        for _ in 0..3 {
+            store.clean().unwrap();
+        }
+        assert_eq!(store.log().physical_bytes_written(), written);
+        let expected = contents(&store);
         assert_eq!(contents(&start_with(&disk, config).unwrap()), expected);
     }
 

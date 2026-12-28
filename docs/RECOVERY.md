@@ -1173,11 +1173,17 @@ The broker looks at the time whenever it has answered requests. If there are non
 transaction can stay open for longer.
 
 **How much space they take.** `txn/` needs the messages of the open transactions, and what
-became of the last 65,536 others. When it has more than twice of what is needed, and 4 MiB
-more, the broker stores the needed part once more and then deletes everything before that.
-It does this in small steps after it has answered requests. If it ends in between, nothing
-is lost. If a step fails, for example because the disk is full, it tries it again after 10
-seconds, and counts it as `ironbus_housekeeping_failures_total{step="transactions"}`.
+became of the last 65,536 others (fewer with a low `--max-prepared`, see
+[CONFIG.md](CONFIG.md)). When it has more than twice of what is needed, and 4 MiB more, the
+broker stores the needed part once more and then deletes everything before that. It does
+this in small steps after it has answered requests. If it ends in between, nothing is lost.
+If a step fails, it tries it again after 10 seconds, and counts it as
+`ironbus_housekeeping_failures_total{step="transactions"}`.
+
+**On a full disk**, a message that is prepared is treated like one that is published:
+`--disk-full-policy` decides whether it is refused, or gets the space of the oldest messages
+of its stream. What became of a transaction can also be stored in the part of the disk that
+messages leave free (`--min-free-bytes`). So a rollback works, and gives space back.
 
 **Who may answer.** An answer only counts if it comes from a producer that belongs to the
 group. Otherwise it is refused with `ERR_TXN_CHECK_UNAUTHORIZED`, and the transaction stays
