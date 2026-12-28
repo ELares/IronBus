@@ -663,6 +663,16 @@ mod tests {
         }
     }
 
+    /// It keeps its space, so it can still be written when the disk is full.
+    #[test]
+    fn a_cleared_checkpoint_has_its_space() {
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), CHECKPOINT_LEN);
+        let (mut cp, _) = Checkpoint::open(fs.create_new("a").unwrap()).unwrap();
+        cp.write(b"one").unwrap();
+        cp.clear().unwrap();
+        assert_eq!(disk.free(), 0);
+    }
+
     /// If the disk refuses to clear it, it can still be written, and that counts as newer than what may be left.
     #[test]
     fn a_checkpoint_that_cannot_be_cleared_can_still_be_written() {

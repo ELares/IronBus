@@ -94,6 +94,17 @@ impl Broker {
         Broker::start_with_output(Stdio::piped(), Stdio::piped(), data_dir, extra)
     }
 
+    /// Starts a broker that stores everything in memory. `extra` must have `--max-total-bytes`.
+    pub fn start_in_memory(extra: &[&str]) -> Broker {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ironbus"));
+        command
+            .args(["serve", "--addr", "127.0.0.1:0"])
+            .args(["--storage", "memory", "--ephemeral-loss-ack"])
+            .args(extra)
+            .env_remove("IRONBUS_LOG_LEVEL");
+        Broker::launch(Stdio::piped(), Stdio::piped(), command).0
+    }
+
     /// Starts a broker that also answers what a monitoring system asks, and returns the address for that too.
     pub fn start_with_health(data_dir: &Path, extra: &[&str]) -> (Broker, String) {
         let extra = [&["--health-addr", "127.0.0.1:0"], extra].concat();

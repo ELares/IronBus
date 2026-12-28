@@ -4,6 +4,8 @@
 //!
 //! What is on the disk can be older than what the engine knows. So after a crash, a group can get some messages again that
 //! it has confirmed, but it misses none.
+//!
+//! If the broker stores everything in memory, nothing is saved ([`Engine::is_in_memory`]).
 
 use super::{
     attempts_snapshot_payload, group_attempts_name, group_checkpoint_name,
@@ -21,6 +23,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// A storage error from writing a file. If the group reads several logs, the files of the others are still written.
     pub fn save_group(&mut self, group: &GroupRef<'_>) -> Result<(), EngineError> {
         let mut result = Ok(());
+        if self.is_in_memory() {
+            return result;
+        }
         for log in self.logs_of_group(group) {
             let saved = self.save(&log, group.name);
             result = result.and(self.note_failure(group.stream, group.name, saved));
@@ -36,6 +41,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// As [`Engine::save_group`].
     pub fn save_group_if_due(&mut self, group: &GroupRef<'_>) -> Result<bool, EngineError> {
         let mut result = Ok(false);
+        if self.is_in_memory() {
+            return result;
+        }
         for log in self.logs_of_group(group) {
             let saved = self.save_if_due(&log, group.name);
             let saved = self.note_failure(group.stream, group.name, saved);

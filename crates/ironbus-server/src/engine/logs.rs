@@ -2,7 +2,7 @@
 //! The logs that messages are in, and what belongs to each of them: a directory, and the groups that read it. Because of
 //! this, the code for consumers is the same for every kind of stream.
 
-use super::{read_one, Engine, EngineError, GroupRef, StreamPart, WorkGroup};
+use super::{read_one, Engine, EngineError, GroupRef, StreamPart, WorkGroup, SHARED_WAL_SUBDIR};
 use ironbus_core::clock::Clock;
 use ironbus_core::partition::PartitionIndex;
 use ironbus_core::types::Offset;
@@ -43,6 +43,13 @@ impl LogId {
             name => Ok(LogId::of(StreamId::named(name)?)),
         }
     }
+}
+
+/// A log, and how many bytes the messages in it have. The one with the most is the greatest.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct StoredLog {
+    pub(super) bytes: u64,
+    pub(super) log: LogId,
 }
 
 /// Where a group gets its messages from.
@@ -129,6 +136,87 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .chain(named)
             .chain(parts)
             .collect()
+    }
+
+    /// All open logs. The one that all named streams share is there under the name of its directory.
+    pub(super) fn stored_logs(&self) -> Vec<StoredLog> {
+        let mut logs = vec![StoredLog {
+            bytes: self.log.durable_record_bytes(),
+            log: LogId::root(),
+        }];
+        if let (Some(wal), Ok(name)) = (&self.shared_wal, StreamId::named(SHARED_WAL_SUBDIR)) {
+            logs.push(StoredLog {
+                bytes: wal.shared_log().durable_record_bytes(),
+                log: LogId::of(name),
+            });
+        }
+        logs.extend(self.streams.stream_ids().into_iter().map(|id| StoredLog {
+            bytes: self.streams.stored_bytes(&id),
+            log: LogId::of(id),
+        }));
+        for id in self.partitioned.keys() {
+            logs.extend(self.stored_parts(id));
+        }
+        logs
+    }
+
+    /// The logs of a stream with partitions or priority levels.
+    pub(super) fn stored_parts(&self, id: &StreamId) -> impl Iterator<Item = StoredLog> + '_ {
+        let stream = id.clone();
+        self.partitioned.get(id).into_iter().flat_map(move |parts| {
+            let stream = stream.clone();
+            (0..parts.count().get()).map(move |part| StoredLog {
+                bytes: parts
+                    .partition(PartitionIndex::new(part))
+                    .map_or(0, Log::durable_record_bytes),
+                log: LogId {
+                    stream: stream.clone(),
+                    part: Some(part),
+                },
+            })
+        })
+    }
+
+    /// The log itself, for a change. `None` if there is no such log, if it is closed, or if it is in the one that all named
+    /// streams share.
+    pub(super) fn log_mut(&mut self, log: &LogId) -> Option<&mut Log<F, C>> {
+        match log.part {
+            Some(part) => self.partition_log_mut(&log.stream, PartitionIndex::new(part)),
+            None if log.stream.is_default() => Some(&mut self.log),
+            None => self.streams.get_mut(&log.stream),
+        }
+    }
+
+    /// The log that all named streams share, if `log` is in it.
+    pub(super) fn shared_wal_of(&mut self, log: &LogId) -> Option<&mut SharedWal<F, C>> {
+        let wal = self.shared_wal.as_mut();
+        wal.filter(|_| !log.stream.is_default())
+    }
+
+    /// Deletes messages that no consumer needs from a log, also from the segment that it writes to, as far as retention
+    /// allows it. Returns how many bytes they had. If retention has a bound for the size of a log, that is one segment.
+    ///
+    /// This is for logs that share a limit. All together can reach it before one of them has as much as its bound allows.
+    pub(super) fn reap_read(&mut self, stored: &StoredLog) -> u64 {
+        let mut bounds = self.retention;
+        bounds.max_bytes = bounds.max_bytes.min(stored.bytes.saturating_sub(1));
+        let log = &stored.log;
+        let shared_floor = Offset::new(self.shared_reap_floor());
+        let (name, done) = if let Some(wal) = self.shared_wal_of(log) {
+            let done = wal.reap_with_active(bounds, shared_floor);
+            (SHARED_WAL_SUBDIR, done)
+        } else {
+            let head = self.source_of(log).map_or(0, |source| source.end().get());
+            let needed = self.first_needed(log, head);
+            let reaped = self.log_mut(log);
+            let reaped = reaped.map(|log| log.reap_with_active(bounds, needed));
+            (log.stream.name(), reaped.unwrap_or_default())
+        };
+        let deleted = self.record_housekeeping(name, done);
+        if deleted > 0 && log.stream.is_default() {
+            self.give_up_deleted();
+        }
+        deleted
     }
 
     /// What `log` has. `None` if there is no such log, or if it is closed.

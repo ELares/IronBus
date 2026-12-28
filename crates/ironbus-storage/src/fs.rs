@@ -7,7 +7,7 @@
 //! fully controls, including directory-entry durability across a simulated power loss
 //! (a created-but-not-dir-synced segment vanishes; a not-yet-durable removal is undone).
 
-use crate::io::{DiskSpace, EphemeralFile, InMemoryFile, RandomAccessFile};
+use crate::io::{DiskSpace, EphemeralFile, InMemoryFile, RandomAccessFile, SharedMemory};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -141,6 +141,12 @@ pub trait Filesystem: Send + Sync {
     /// actually land.
     fn sync_is_real_barrier(&self) -> bool {
         true
+    }
+
+    /// Whether all files are gone when the process ends, as in [`EphemeralFs`]. Then nothing has to be written that only the
+    /// next start would read.
+    fn is_ephemeral(&self) -> bool {
+        !self.sync_is_real_barrier()
     }
 
     /// Where this directory is, for a person reading a log line. A wrapper should delegate to its
@@ -489,6 +495,8 @@ pub struct EphemeralFs {
     /// is empty; the flat store models a subdirectory as a `"<name>/"` key prefix, exactly as
     /// [`InMemoryFs`] does.
     prefix: String,
+    /// The memory that all files share. Without this, they can take as much as there is.
+    memory: Option<Arc<SharedMemory>>,
 }
 
 impl EphemeralFs {
@@ -496,6 +504,16 @@ impl EphemeralFs {
     #[must_use]
     pub fn new() -> EphemeralFs {
         EphemeralFs::default()
+    }
+
+    /// Creates an empty one that is like a disk with `bytes` bytes: all files together, also those in subdirectories,
+    /// cannot have more. A file that is removed gives its space back as soon as nobody has it open any more.
+    #[must_use]
+    pub fn with_size(bytes: u64) -> EphemeralFs {
+        EphemeralFs {
+            memory: Some(Arc::new(SharedMemory::new(bytes))),
+            ..EphemeralFs::default()
+        }
     }
 
     // As in [`InMemoryFs::lock`]: recovering a poisoned guard keeps the broker process alive, and
@@ -529,7 +547,7 @@ impl Filesystem for EphemeralFs {
                 "file already exists",
             ));
         }
-        let file = Arc::new(EphemeralFile::new());
+        let file = Arc::new(EphemeralFile::sharing(self.memory.clone()));
         g.insert(key, Arc::clone(&file));
         Ok(file)
     }
@@ -578,6 +596,7 @@ impl Filesystem for EphemeralFs {
         Ok(EphemeralFs {
             files: Arc::clone(&self.files),
             prefix: format!("{}{name}/", self.prefix),
+            memory: self.memory.clone(),
         })
     }
 
@@ -622,6 +641,10 @@ impl Filesystem for EphemeralFs {
     // pay latency for nothing (#1026).
     fn sync_is_real_barrier(&self) -> bool {
         false
+    }
+
+    fn disk_space(&self) -> Option<DiskSpace> {
+        self.memory.as_ref().map(|memory| memory.space())
     }
 }
 
@@ -1227,6 +1250,8 @@ mod tests {
 #[cfg(test)]
 mod ephemeral_fs_tests {
     use super::*;
+    use crate::io::is_no_space;
+    use crate::sim::SplitMix64;
 
     fn write_all(f: &Arc<EphemeralFile>, bytes: &[u8]) {
         f.write_all_at(bytes, 0).unwrap();
@@ -1331,6 +1356,88 @@ mod ephemeral_fs_tests {
             .read_exact_at(&mut buf, 0)
             .unwrap();
         assert_eq!(&buf, b"sub");
+    }
+
+    /// All files share the memory. What does not fit is refused as on a full disk, and changes nothing. A file takes up as
+    /// much as it is long, until it is removed and nobody has it open any more.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn all_files_share_the_memory() {
+        /// A file, its content, and where it is as long as it has not been removed.
+        type Stored = (Arc<EphemeralFile>, Vec<u8>, Option<(usize, String)>);
+        const TOTAL: u64 = 10_000;
+        let mut random = SplitMix64::new(3);
+        let root = EphemeralFs::with_size(TOTAL);
+        let dirs = [root.clone(), root.subdir("a").unwrap()];
+        let mut files: Vec<Stored> = Vec::new();
+        let (mut stored, mut refused) = (0, 0);
+        for step in 0..20_000_u32 {
+            let mut below = |n: usize| usize::try_from(random.next_u64() % n as u64).unwrap();
+            let free = TOTAL
+                - files
+                    .iter()
+                    .map(|(_, bytes, _)| bytes.len() as u64)
+                    .sum::<u64>();
+            for space in [root.disk_space(), dirs[1].disk_space()] {
+                assert_eq!(space, Some(DiskSpace { free, total: TOTAL }), "{step}");
+            }
+            if files.len() < 3 || (files.len() < 20 && below(10) == 0) {
+                let (dir, name) = (below(2), step.to_string());
+                let file = dirs[dir].create_new(&name).unwrap();
+                files.push((file, Vec::new(), Some((dir, name))));
+                continue;
+            }
+            let at = below(files.len());
+            let (file, bytes, place) = &mut files[at];
+            assert_eq!(file.snapshot(), *bytes, "{step}");
+            match below(12) {
+                0 => {
+                    if let Some((dir, name)) = place.take() {
+                        dirs[dir].remove(&name).unwrap();
+                    }
+                }
+                1 if place.is_none() => drop(files.swap_remove(at)),
+                2 | 3 => {
+                    let len = below(3_000);
+                    let more = len.saturating_sub(bytes.len()) as u64;
+                    let result = file.set_len(len as u64);
+                    assert_eq!(result.is_ok(), more <= free, "{step}");
+                    if result.is_ok() {
+                        bytes.resize(len, 0);
+                    }
+                }
+                _ => {
+                    let (from, new) = (below(1_500), vec![1; below(1_500)]);
+                    let end = from + new.len();
+                    let more = end.saturating_sub(bytes.len()) as u64;
+                    match file.write_all_at(&new, from as u64) {
+                        Ok(()) => {
+                            assert!(more <= free, "{step}");
+                            bytes.resize(bytes.len().max(end), 0);
+                            bytes[from..end].copy_from_slice(&new);
+                            stored += 1;
+                        }
+                        Err(error) => {
+                            assert!(more > free && is_no_space(&error), "{step}: {error}");
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(stored > 1_000 && refused > 1_000, "{stored} {refused}");
+        let left = files.iter().filter(|(_, _, place)| place.is_some());
+        let left: u64 = left.map(|(_, bytes, _)| bytes.len() as u64).sum();
+        drop(files);
+        assert_eq!(root.disk_space().unwrap().free, TOTAL - left);
+    }
+
+    /// Without a size, there is nothing to run out of.
+    #[test]
+    fn a_store_without_a_size_takes_everything() {
+        let fs = EphemeralFs::new();
+        fs.create_new("a").unwrap().set_len(1 << 20).unwrap();
+        assert_eq!(fs.disk_space(), None);
     }
 
     #[test]

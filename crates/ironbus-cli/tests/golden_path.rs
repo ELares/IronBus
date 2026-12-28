@@ -1899,11 +1899,11 @@ fn memory_mode_refuses_a_ram_ceiling_below_the_store_floor() {
         "the refusal is the boot guard: {stderr}"
     );
     assert!(
-        stderr.contains("in-RAM store") && stderr.contains("--max-total-bytes"),
+        stderr.contains("With `--storage memory`") && stderr.contains("Lower `--max-total-bytes`"),
         "the refusal names the store fold and the knob to lower: {stderr}"
     );
     assert!(
-        stderr.contains("charged ONCE") && stderr.contains("no durable clone"),
-        "the refusal states the 1x single-image charge: {stderr}"
+        stderr.contains("(1073741824) for the messages of all streams together"),
+        "the refusal says that the limit counts once: {stderr}"
     );
 }

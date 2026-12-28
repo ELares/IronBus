@@ -10,7 +10,8 @@
 //! - after some segments,
 //! - before messages are deleted that the last save does not cover.
 //!
-//! If nobody numbers messages, nothing is saved, and a start looks for nothing.
+//! If nobody numbers messages, nothing is saved, and a start looks for nothing. If there will be no restart
+//! ([`Filesystem::is_ephemeral`]), the numbers are only saved when the log is closed, because the broker can open it again.
 //!
 //! # The files
 //!
@@ -218,7 +219,7 @@ impl Producers {
         compaction: Option<&CompactionConfig>,
     ) -> Housekeeping {
         let all = Offset::new(u64::MAX);
-        if self.saves == 0 {
+        if self.saves == 0 || log.filesystem().is_ephemeral() {
             return log.housekeep_messages(bounds, protect_below_offset, compaction, all);
         }
         self.keep_found(log.filesystem());
@@ -244,7 +245,8 @@ impl Producers {
     /// Saves the numbers of the oldest segment if they are not, because it goes now ([`Log::drop_oldest`]).
     pub(crate) fn before_drop<F: Filesystem, C: Clock>(&mut self, log: &mut Log<F, C>) {
         self.keep_found(log.filesystem());
-        if self.saves > 0 && log.second_start() > self.covered {
+        let is_ephemeral = log.filesystem().is_ephemeral();
+        if self.saves > 0 && !is_ephemeral && log.second_start() > self.covered {
             self.try_to_save(log);
         }
     }

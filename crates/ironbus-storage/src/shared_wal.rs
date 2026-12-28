@@ -723,6 +723,21 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         &mut self,
         record: &Append<'_>,
     ) -> Result<Option<ReapOutcome>, StorageError> {
+        self.drop_messages(Some(record))
+    }
+
+    /// Deletes the oldest segment as [`Log::drop_oldest_segment`] does.
+    ///
+    /// # Errors
+    /// As [`SharedWal::drop_oldest`].
+    pub fn drop_oldest_segment(&mut self) -> Result<Option<ReapOutcome>, StorageError> {
+        self.drop_messages(None)
+    }
+
+    fn drop_messages(
+        &mut self,
+        record: Option<&Append<'_>>,
+    ) -> Result<Option<ReapOutcome>, StorageError> {
         let Some(end) = self.log.prepare_drop(record)? else {
             return Ok(None);
         };
@@ -733,11 +748,23 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         }
     }
 
+    /// As [`Log::finish_active_segment`].
+    ///
+    /// # Errors
+    /// The same.
+    pub fn finish_active_segment(&mut self, bytes: u64) -> Result<(), StorageError> {
+        self.log.finish_active_segment(bytes)
+    }
+
     /// Writes (and fsyncs) the demux-floor checkpoint for a reap advancing the logical earliest to
     /// `end`: `end` plus, per stream, its position base AT `end` (current base + survivors below
     /// `end`). Returns `false` WITHOUT writing when the snapshot would exceed the payload cap (the
     /// reap then simply does not advance: safe, bounded, documented), `true` after a durable write.
+    /// If there is no next start that could read it, there is nothing to write either.
     fn write_reap_checkpoint(&mut self, end: u64) -> Result<bool, StorageError> {
+        if self.shared_fs.is_ephemeral() {
+            return Ok(true);
+        }
         let bases: BTreeMap<&str, u64> = self
             .index
             .iter()

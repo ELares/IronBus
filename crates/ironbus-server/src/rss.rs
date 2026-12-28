@@ -280,15 +280,9 @@ pub struct RamFootprintConfig {
     /// Whether there is a `--key-shared-group`. Any stream can have a group with this name, so all groups are counted as
     /// such ones ([`PER_SHARED_KEY_BYTES`]).
     pub shares_keys: bool,
-    /// The STORE's RAM bound (#445): `--max-total-bytes` when the storage backend is the in-memory
-    /// store (`--storage memory`, #443), and `0` when the store is on disk. On disk the store is
-    /// file-backed (the active segment is ~0 in RSS, `docs/RAM_BUDGET.md` term 4), so it is not a
-    /// RAM source and this stays `0`. In memory mode the store IS RAM: every stored byte lives in
-    /// the process, up to the byte cap, and is charged at [`IN_MEMORY_STORE_IMAGES`] (a single
-    /// `live` image after #492; the production `EphemeralFile` backend keeps no durable clone). The
-    /// caller passes the resolved
-    /// `max_total_bytes` here; memory mode refuses an unlimited (`0`) cap upstream, so a `0` always
-    /// means "the store is not in RAM", never "unbounded RAM store".
+    /// The most that everything the broker stores can take with `--storage memory` (#445): the messages of all streams and of
+    /// open transactions, and a little more. 0 if it is stored on a disk, because then it takes no memory
+    /// (`docs/RAM_BUDGET.md`, term 4).
     pub in_memory_store_bytes: u64,
     /// `--dedup-max-producers`: the cap on concurrently-tracked opt-in dedup windows (#33). With
     /// `producer_id` wire-supplied and attacker-chosen, the window COUNT is bounded only by this cap,
@@ -399,22 +393,9 @@ pub struct RamFootprintConfig {
 ///   refuse EVERY edge config, including the worked edge-tiny one the doc proves fits, so the guard
 ///   deliberately excludes it and asserts the firmly-bounded steady-state sum the doc itemizes.
 /// - **Term 4 (the store).** On DISK it is ~0 in RSS (the active segment is written straight to
-///   file) and is not charged. Under `--storage memory` (#443) the store ITSELF is RAM, so the
-///   #445 memory-backend fold charges it: `in_memory_store_bytes` (the resolved
-///   `--max-total-bytes` cap, the most stored bytes the engine ever retains) times
-///   [`IN_MEMORY_STORE_IMAGES`] (after #492, a single `live` image — the production `EphemeralFile`
-///   backend keeps no durable clone). Disk mode passes `0` here, so the disk
-///   verdict is bit-for-bit the historical one.
-/// - **The dead-letter sink (the DLQ), a DELIBERATE memory-mode exclusion.** The DLQ's log is
-///   byte-UNCAPPED by design (its `LogConfig.max_total_bytes` is `0`: a poison record is the
-///   durable evidence of a dropped message and must never itself be shed), and under
-///   `--storage memory` it lives on the SAME in-memory filesystem as the store, so dead-lettered
-///   bytes are RAM this model does not charge. The store term above bounds the MAIN log only, and
-///   the guard's proof holds for ACK-PROGRESSING workloads: a poison-heavy workload (consumers
-///   that never ack, so records dead-letter after `max_deliver` attempts) grows RSS OUTSIDE this
-///   modeled floor. Capping the DLQ would shed poison evidence, a different design decision; the
-///   honest mitigation is operational, so pair memory mode with consumers that make ack progress,
-///   watch `ironbus_dlq_records_total`, and tune `--max-deliver`.
+///   file) and is not charged. Under `--storage memory` (#443) the store ITSELF is RAM, so this counts
+///   `in_memory_store_bytes`, which the file system in memory does not exceed, times
+///   [`IN_MEMORY_STORE_IMAGES`]. Dead letters are not stored there.
 ///
 /// Every multiply and add SATURATES, so an unbounded (`0` = off) cap that would overflow instead
 /// saturates to [`u64::MAX`] and the config is correctly refused under any real ceiling.

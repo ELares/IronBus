@@ -949,6 +949,38 @@ fn a_pass_knows_how_much_space_it_needs() {
     }
 }
 
+/// A setting says how much a pass may use of what the log keeps free. That can also be all or none of it.
+#[test]
+fn a_pass_uses_only_the_space_that_it_may_have() {
+    const KEPT: u64 = 10_000;
+    let content = [7; 300];
+    let needed = 44 + 1 + 300 + 64 + 76;
+    let spares = [(None, KEPT / 2), (Some(0), 0), (Some(700), 700)];
+    for (spare_bytes, spare) in spares.into_iter().chain([(Some(KEPT + 1), KEPT)]) {
+        let enough = KEPT - spare + needed;
+        for free in [enough - 1, enough] {
+            let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 100_000);
+            let config = LogConfig {
+                min_free_bytes: Some(KEPT),
+                ..small()
+            };
+            let mut rig = Rig::open(fs, config).unwrap();
+            for _ in 0..20 {
+                rig.publish(b"a", &content).unwrap();
+            }
+            rig.sync().unwrap();
+            disk.set_free(free);
+            let config = CompactionConfig {
+                spare_bytes,
+                ..at_once()
+            };
+            let outcome = rig.log.maybe_compact(&config).unwrap();
+            assert_eq!(outcome.dropped > 0, free >= enough, "{spare} {free}");
+            rig.check(&format!("{spare} {free}"));
+        }
+    }
+}
+
 /// With `CompactionMode::InBackground`, messages are published while a thread works on the log.
 #[test]
 #[cfg_attr(miri, ignore = "depends on time")]
