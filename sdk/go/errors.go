@@ -8,6 +8,15 @@ import (
 // ErrClosed reports an operation on a closed (or terminally broken) client.
 var ErrClosed = errors.New("ironbus: client is closed")
 
+// ErrUnverified reports a Config whose TLS settings would accept any
+// certificate, and so also that of somebody between the client and the broker.
+// Put the broker's certificate, or the one of its CA, into RootCAs instead.
+var ErrUnverified = errors.New("ironbus: InsecureSkipVerify needs VerifyConnection or VerifyPeerCertificate; to trust a certificate, put it into RootCAs")
+
+// ErrNoClientCertificate reports a Config with the credential ClientCertificate,
+// but without a certificate in its TLS settings.
+var ErrNoClientCertificate = errors.New("ironbus: the credential ClientCertificate needs a certificate in Config.TLS")
+
 // Stable machine-readable server rejection code tokens (the frozen ErrorCode
 // spellings the broker tags an Err reply with). A ServerError's Code is one of
 // these, or empty for an uncoded (legacy-shape) rejection or a token this SDK

@@ -1,5 +1,13 @@
 package ironbus
 
+import (
+	"context"
+	"crypto/tls"
+	"net"
+
+	"github.com/ELares/IronBus/sdk/go/internal/wire"
+)
+
 // DefaultAddr is the broker's default client listen address.
 const DefaultAddr = "127.0.0.1:7777"
 
@@ -37,6 +45,47 @@ type Config struct {
 	NoStreams bool
 
 	// Credential is the optional connection-scoped auth credential (see
-	// Bearer and Password). The zero value sends no auth section.
+	// Bearer, Password and ClientCertificate). The zero value sends no auth
+	// section. Without TLS, everybody who can read the connection can read it.
 	Credential Credential
+
+	// TLS encrypts the connection, or nil for plain text. RootCAs says whose
+	// certificates to trust (nil means those that the system trusts), and
+	// ServerName is the name in the broker's certificate (empty means the host
+	// in Addr). Certificates is for a broker that wants one from its clients,
+	// too.
+	//
+	// The version is always TLS 1.3, because the broker speaks nothing older.
+	// Connect returns ErrUnverified if InsecureSkipVerify is set without a
+	// function that checks the certificate instead.
+	TLS *tls.Config
+}
+
+// checkTLS finds settings that would only seem to be secure, or that the broker
+// would refuse without saying why.
+func (cfg *Config) checkTLS() error {
+	if cfg.Credential.mechanism == wire.AuthMechanismMtls {
+		t := cfg.TLS
+		if t == nil || (len(t.Certificates) == 0 && t.GetClientCertificate == nil) {
+			return ErrNoClientCertificate
+		}
+	}
+	if t := cfg.TLS; t != nil && t.InsecureSkipVerify &&
+		t.VerifyConnection == nil && t.VerifyPeerCertificate == nil {
+		return ErrUnverified
+	}
+	return nil
+}
+
+// dial opens the connection to the broker. With TLS, the broker has shown its
+// certificate when this returns.
+func (cfg *Config) dial(ctx context.Context, addr string) (net.Conn, error) {
+	if cfg.TLS == nil {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", addr)
+	}
+	t := cfg.TLS.Clone()
+	t.MinVersion = max(t.MinVersion, tls.VersionTLS13)
+	d := tls.Dialer{Config: t}
+	return d.DialContext(ctx, "tcp", addr)
 }
