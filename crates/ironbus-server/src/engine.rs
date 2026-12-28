@@ -74,6 +74,7 @@ use std::sync::Arc;
 
 mod consumer;
 mod dead_letters;
+mod idle;
 mod logs;
 mod members;
 mod numbered;
@@ -433,7 +434,8 @@ pub struct EngineConfig {
     /// [`Log::reap_to_size`].
     pub max_retained_bytes: u64,
     /// The consumer-safe AGE-retention bound in MILLISECONDS (refs #13, #80): after a successful
-    /// produce, the engine reclaims disk by deleting whole old SEALED segments whose every record
+    /// produce, and every few seconds without one, the engine reclaims disk by deleting whole old
+    /// SEALED segments whose every record
     /// is older than this many milliseconds (a segment's MAXIMUM record timestamp is below
     /// `now - max_age_ms`, where `now` comes from the engine clock seam), but NEVER a segment any
     /// consumer still needs. `0` means DISABLED, the default, so existing behavior is unchanged.
@@ -4472,6 +4474,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     housekeeping_failures: HousekeepingFailures,
     /// When [`Engine::sweep_idle_groups`] goes on after a failure, on the monotonic clock.
     idle_sweep_resumes_at: u64,
+    /// The round through all logs that looks for messages to delete.
+    round: idle::Round,
     /// Which messages have come from the producers that give them ids or numbers, as far as the logs do not say it.
     recent: RecentMessages,
     /// How many producers that number their messages the broker knows.
@@ -5305,6 +5309,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             owed_space: None,
             housekeeping_failures: HousekeepingFailures::default(),
             idle_sweep_resumes_at: 0,
+            round: idle::Round::default(),
             recent: RecentMessages::new(config.dedup),
             producer_limits: limits,
             // The durable binding-table checkpoint handle (#1106), opened above iff `bindings.ckpt`
@@ -9455,7 +9460,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// bounds the number of live groups, this reclaims the idle ones, so a long-lived broker does
     /// not accumulate per-group `AckCursor` + `LeaseTable` state for groups no consumer touches.
     ///
-    /// It runs from the produce and poll seams (never a background thread), so eviction is fully
+    /// It runs after a group commit, and every few seconds without one, always on the thread of the
+    /// engine (never a background thread), so eviction is fully
     /// clock-driven and deterministic. A no-op when the window is disabled (`group_idle_evict_nanos
     /// == 0`), so an unconfigured broker is byte-for-byte unchanged.
     ///
@@ -9930,8 +9936,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// Sweeps every pending Level-2 confirm older than the registry TTL to a `TimedOut` terminal
-    /// (#497), the "no consumer ever acks" failure mode. Driven from the existing idle/retention tick
-    /// ([`Engine::sweep_idle_groups`]), so it adds no new timer; a no-op when the TTL is disabled or no
+    /// (#497), the "no consumer ever acks" failure mode. Runs whenever [`Engine::sweep_idle_groups`]
+    /// does; a no-op when the TTL is disabled or no
     /// L2 confirm is outstanding. Reads the clock seam for `now`.
     fn sweep_l2_confirm_timeouts(&mut self) {
         let now = self.log.now_monotonic();
@@ -11149,6 +11155,7 @@ mod tests {
     use ironbus_storage::limited::{Disk, LimitedFs};
 
     mod consumer;
+    mod idle;
     mod members;
     mod memory;
     mod numbered;

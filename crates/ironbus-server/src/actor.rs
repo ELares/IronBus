@@ -64,7 +64,9 @@ use ironbus_storage::log::Append;
 use ironbus_storage::streamset::StreamId;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::mpsc::{
+    sync_channel, Receiver, RecvError, RecvTimeoutError, SyncSender, TryRecvError,
+};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -2613,7 +2615,8 @@ where
         // Block for the next command; a disconnect (the last handle dropped) ends the loop after a
         // final drain so no acked-but-not-durable record is lost. While blocked here the actor is IDLE
         // (the watchdog was cleared at the end of the previous pass), so a quiet broker never trips it.
-        let Ok(first) = rx.recv() else {
+        // If none comes, this is a pass without one, for what the engine has to do on its own.
+        let Ok(first) = next_command(rx, &engine) else {
             // Shutdown drain: mark BUSY across it so a wedged final fsync is still detectable, then exit.
             watchdog.mark_busy(clock.now_monotonic_nanos());
             flush_pending(&mut engine, &mut pending);
@@ -2628,7 +2631,7 @@ where
         // logically empty, but a `Shutdown` early-return skips that, so `clear()` is the invariant), then
         // seed it with the command that unblocked the `recv()`.
         commands.clear();
-        commands.push(first);
+        commands.extend(first);
         // Drain everything immediately available so a concurrent burst of produces forms one group.
         while let Ok(cmd) = rx.try_recv() {
             commands.push(cmd);
@@ -2693,7 +2696,7 @@ where
         // fix). It runs once per drained batch (amortized with the fsync), never per message. It also
         // reconciles any fast-rejects performed off the actor into the engine's shed counters (#476).
         refresh_cap_gate(cap_gate, &mut engine);
-        engine.look_after_transactions();
+        engine.do_what_is_due();
         // The admission queue drained to empty: tell CoDel so the controlled-delay window closes and
         // a bursty-but-healthy queue never lingers in the dropping state (#68). A no-op when CoDel is
         // disabled (the default), so the steady-state loop is unchanged for a broker that has not
@@ -2713,6 +2716,26 @@ where
         // store just above it, so a `/readyz` reader that sees the cleared wedge (Acquire) also sees the
         // frozen flag — never a transient stale-healthy 200 on a weakly-ordered arch. Do not reorder.
         watchdog.mark_idle();
+    }
+}
+
+/// Waits for the next command, but only until the engine has something to do on its own ([`Engine::rest_time`]). If there is no
+/// command by then, this returns `None`.
+///
+/// # Errors
+/// [`RecvError`] if the last handle was dropped.
+fn next_command<F, C>(
+    rx: &Receiver<Command<F, C>>,
+    engine: &Engine<F, C>,
+) -> Result<Option<Command<F, C>>, RecvError>
+where
+    F: Filesystem,
+    C: Clock + Clone,
+{
+    match rx.recv_timeout(engine.rest_time()) {
+        Ok(command) => Ok(Some(command)),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(RecvTimeoutError::Disconnected) => Err(RecvError),
     }
 }
 
@@ -2770,13 +2793,13 @@ where
         // E10 (idle wait): while a barrier is IN FLIGHT never block on the command channel — a
         // non-blocking `try_recv` keeps commands flowing, and an EMPTY channel means the one event
         // that can advance the parked acks is the completion, so block on `done_rx` instead. With
-        // no flight outstanding this is the legacy `recv()`, verbatim. A pass-end carryover
+        // no flight outstanding, this waits as the legacy loop does. A pass-end carryover
         // front-runs both: it was already received.
         let first = if let Some(cmd) = carryover.take() {
-            cmd
+            Some(cmd)
         } else if pipeline.in_flight.is_some() {
             match rx.try_recv() {
-                Ok(cmd) => cmd,
+                Ok(cmd) => Some(cmd),
                 Err(TryRecvError::Empty) => {
                     pipeline.wait_one_completion(&mut engine);
                     continue;
@@ -2792,7 +2815,7 @@ where
                 }
             }
         } else {
-            let Ok(cmd) = rx.recv() else {
+            let Ok(cmd) = next_command(rx, &engine) else {
                 // E7, no flight outstanding: the legacy shutdown drain with the inline barrier.
                 watchdog.mark_busy(clock.now_monotonic_nanos());
                 pipeline.quiesce_to_durable(&mut engine);
@@ -2809,7 +2832,7 @@ where
         // returned barrier releases its acks and re-dispatches before any command work runs.
         pipeline.poll_completions(&mut engine);
         commands.clear();
-        commands.push(first);
+        commands.extend(first);
         // Drain everything immediately available so a burst forms one merged window.
         while let Ok(cmd) = rx.try_recv() {
             commands.push(cmd);
@@ -2871,7 +2894,7 @@ where
         carryover = pipeline.finish_pass(&mut engine, rx);
         pipeline.reconcile_writer_freeze(&mut engine, None);
         refresh_cap_gate(cap_gate, &mut engine);
-        engine.look_after_transactions();
+        engine.do_what_is_due();
         engine.codel_queue_empty();
         // The same #862 publish → idle RELEASE-store pairing as the legacy loop (do not reorder);
         // wedge visibility while idle-with-flight comes from the sync-inflight stamp (INV-8), not

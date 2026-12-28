@@ -6143,13 +6143,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.finish_active_segment(0)
     }
 
-    /// Finishes the active segment if the log needs room and this segment is in the way, so that it can be
-    /// deleted, too:
+    /// Finishes the active segment if it is in the way, so that it can be deleted, too:
     ///
     /// - At the size limit, if much of that is in this segment. Without all finished segments, less than a
     ///   quarter of the limit is in use then. The segment can be that large if there was no limit or a higher
     ///   one when it was started, or if a message is.
     /// - On a full disk, if there is no other segment. That only matters if `bounds` can delete one.
+    /// - If messages are only kept for a time, and an eighth of that is over since the segment was started, or a second if
+    ///   that is longer. A segment goes when its newest message is old enough. So one with few messages would stay for long
+    ///   after the first of them could go.
     pub(crate) fn finish_segment_in_the_way(
         &mut self,
         bounds: RetentionBounds,
@@ -6158,9 +6160,20 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             self.finish_active_segment(self.config.max_total_bytes / 4)
         } else if self.is_disk_full && bounds != RetentionBounds::default() {
             self.finish_only_segment()
+        } else if bounds.max_age_ms != 0
+            && self.is_active_older_than((bounds.max_age_ms / 8).max(1_000))
+        {
+            self.finish_active_segment(0)
         } else {
             Ok(())
         }
+    }
+
+    fn is_active_older_than(&self, millis: u64) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            let started = active.header().created_unix_ms;
+            started.saturating_add(millis) <= self.clock.now_unix_millis()
+        })
     }
 
     /// Finishes the active segment if the log has no other one.

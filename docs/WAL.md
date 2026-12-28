@@ -397,7 +397,8 @@ Retention is the cleanup pipeline: it frees disk by deleting whole old sealed se
 never the active one and never part of a segment.
 
 `Log::reap` (driven by `Engine::reap_for_retention` after each successful, durable
-produce) deletes the oldest sealed segments under three composable bounds
+produce, and every few seconds also without one) deletes the oldest sealed segments under
+three composable bounds
 (`RetentionBounds`), each independently disabled with 0 and all 0 by default
 (retention off):
 
@@ -405,6 +406,10 @@ produce) deletes the oldest sealed segments under three composable bounds
 - `max_age_ms`: delete a sealed segment whose *maximum* record timestamp is older than
   `now - max_age_ms`, i.e. every record in it has aged out. `now` comes from the engine
   clock seam, so the deterministic simulation drives it, never the host wall clock.
+  With this bound, the active segment is finished once an eighth of `max_age_ms` (at least
+  a second) has passed since it was started. Otherwise a stream with few messages would keep
+  them until 64 MiB have come together. So a message is deleted at most about an eighth of
+  `max_age_ms` later than it could be.
 - `max_messages`: delete while the total durable record count exceeds this.
 
 A sealed segment is eligible when *any enabled* bound says it should go, but eligibility
@@ -598,9 +603,11 @@ code.
   separate durable-point watermark and no debounce/byte-advance trigger.
 - **A 90% disk high-water-mark forced reaper run and a periodic janitor timer.** #135's
   reaper is event-driven on every seal plus a 60 s age timer plus a forced run at 90%
-  disk. The shipped reap runs only on the produce path: after each successful produce, and
-  before one is rejected at the byte cap or because no more than `min_free_bytes` would stay
-  free. The `DropOldest` reclaim loop follows only then. There is no standalone timer.
+  disk. The shipped reap runs after each successful produce, and before one is rejected at
+  the byte cap or because no more than `min_free_bytes` would stay free. The `DropOldest`
+  reclaim loop follows only then. Without a produce, the thread of the engine goes through
+  all open streams every ten seconds, or every eighth of `max_age_ms` if that is shorter
+  (but at least a second).
 - **`retention.consumer_safe` toggle and a per-consumer max-lag escape hatch.** #135
   exposes a `consumer_safe` flag (and an open question about a lag escape hatch).
   Consumer-safe retention (`Log::reap`) is always consumer-safe; the *only* way to delete
@@ -630,8 +637,8 @@ flagging (beyond the simply-not-yet-built items above). The code wins.
 - **Segment roll is by size only; the 24 h / age roll is not on the active segment.**
   #135 and the README say a segment rolls at "64 MiB or 24 h, whichever comes first"
   (and `DEFAULT_SEGMENT_ROLL_HOURS = 1` exists as a constant). `Log::append` rolls on the
-  size cap only; there is no time-based active-segment roll. Time appears only in *age
-  retention* of already-sealed segments (`max_age_ms`), which is a different mechanism.
+  size cap only. Time appears only in *age retention* (`max_age_ms`). That also finishes
+  the active segment in time, as described above.
 - **The seal-state machine is two states, not six.** #135 specifies
   `active -> sealing -> sealed -> eligible -> deleting -> deleted` plus `recycled` and
   `quarantined`. The code has active and sealed segments and an unlink; the intermediate

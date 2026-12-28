@@ -134,6 +134,9 @@ in. The model is spill, then shed, with retention draining behind it:
   many milliseconds), and `--max-messages <n>` (reclaim while the total durable record
   count exceeds this bound). Each is `0` = off by default; they compose, so a segment is
   reclaimed if ANY enabled bound trips.
+- The broker looks for old messages after each message that is published, and every few
+  seconds also without one. With `--max-age-ms`, it starts a new segment in time, so a
+  message goes at most about an eighth of that time later than it could.
 
 Retention is consumer-safe: it never deletes a record a consumer still needs. The
 reclaim unit is a whole sealed segment, never a partial one and never the active

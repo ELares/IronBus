@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests for what the broker does on its own, without a request.
+
+use super::*;
+use ironbus_core::confirm::ConfirmStatus;
+use ironbus_core::txn::TxnConfig;
+
+type Fs = InMemoryFs;
+
+fn start<F: Filesystem + Clone>(fs: F, config: &EngineConfig) -> TestEngine<F> {
+    Engine::open(fs, Arc::new(ManualClock::new()), config.clone()).unwrap()
+}
+
+/// Lets time pass for a broker that gets no requests, and returns how often it has looked what is due.
+fn wait<F: Filesystem + Clone>(e: &mut TestEngine<F>, millis: u64) -> u64 {
+    let clock = e.log.clock_clone();
+    let mut left = millis;
+    for looks in 1..=millis {
+        e.do_what_is_due();
+        let rest = u64::try_from(e.rest_time().as_millis()).unwrap();
+        if rest >= left {
+            clock.advance_millis(left);
+            e.do_what_is_due();
+            return looks + 1;
+        }
+        clock.advance_millis(rest);
+        left -= rest;
+    }
+    panic!("the broker never rests");
+}
+
+fn first_kept<F: Filesystem + Clone>(e: &TestEngine<F>, kind: &Kind<F>) -> u64 {
+    kind.log(e).earliest_offset().get()
+}
+
+/// Messages that are too old go, although nobody publishes any more, and also those of the newest segment. But what a group has
+/// not confirmed stays.
+#[test]
+fn old_messages_go_without_a_request() {
+    for kind in kinds::<Fs>() {
+        let config = EngineConfig {
+            storage_mode: kind.storage_mode,
+            max_age_ms: 80_000,
+            ..config(10, 5)
+        };
+        let mut e = start(Fs::new(), &config);
+        (kind.declare)(&mut e).unwrap();
+        for number in 0..3 {
+            kind.publish(&mut e, number).unwrap();
+        }
+        assert_eq!(kind.read(&mut e, "g"), Some(0));
+        wait(&mut e, 200_000);
+        assert_eq!(first_kept(&e, &kind), 0, "{}", kind.name);
+        kind.reads(&mut e, "g", 1..3);
+        wait(&mut e, 10_000);
+        assert_eq!(first_kept(&e, &kind), 3, "{}", kind.name);
+        kind.publish(&mut e, 3).unwrap();
+        kind.reads(&mut e, "g", 3..4);
+    }
+}
+
+/// A stream with few messages would have all of them in one segment for very long.
+#[test]
+fn a_message_stays_only_a_little_longer_than_its_time() {
+    const MAX_AGE_MS: u64 = 800_000;
+    for kind in kinds::<Fs>() {
+        let name = kind.name;
+        let config = EngineConfig {
+            storage_mode: kind.storage_mode,
+            max_age_ms: MAX_AGE_MS,
+            ..config(10, 5)
+        };
+        let mut e = start(Fs::new(), &config);
+        (kind.declare)(&mut e).unwrap();
+        for number in 0..300 {
+            // One message every ten seconds.
+            let sent = |number: u64| number * 10_000;
+            let message = Append {
+                timestamp_ms: sent(number),
+                ..part_keyed(b"key", b"message")
+            };
+            e.produce_in_stream(kind.stream, &message).unwrap();
+            wait(&mut e, 10_000);
+            let (now, first) = (sent(number + 1), first_kept(&e, &kind));
+            let latest = MAX_AGE_MS + MAX_AGE_MS / 8 + 20_000;
+            assert!(now - sent(first) <= latest, "{name}: {number}");
+            let is_too_old = |last: u64| now - sent(last) > MAX_AGE_MS;
+            assert!(first.checked_sub(1).map_or(true, is_too_old), "{name}");
+            assert!(kind.log(&e).segment_count() <= 10, "{name}: {number}");
+        }
+    }
+}
+
+/// With the level `interval`, a confirmed message is synced in time, whether another request comes or not.
+#[test]
+fn the_level_interval_syncs_without_a_request() {
+    let start_with = |level, millis, bytes| {
+        let mut e = start(
+            Fs::new(),
+            &EngineConfig {
+                durability_level: level,
+                flush_interval_ms: millis,
+                flush_max_bytes: bytes,
+                ..config(10, 5)
+            },
+        );
+        e.produce(&append_at(b"message")).unwrap();
+        assert!(e.log.has_unsynced_records());
+        e
+    };
+    let mut e = start_with(DurabilityLevel::Interval, 700, 0);
+    wait(&mut e, 699);
+    assert!(e.log.has_unsynced_records());
+    wait(&mut e, 1);
+    assert!(!e.log.has_unsynced_records());
+    assert_eq!(e.fsync.count(), 1);
+    // The broker has nothing more to do, so it only looks after its logs every ten seconds.
+    assert!(wait(&mut e, 100_000) <= 12);
+    assert_eq!(e.fsync.count(), 1);
+
+    // These have promised nothing.
+    for (level, bytes) in [
+        (DurabilityLevel::Interval, 1_000),
+        (DurabilityLevel::Async, 0),
+        (DurabilityLevel::None, 0),
+    ] {
+        let mut e = start_with(level, 0, bytes);
+        assert!(wait(&mut e, 100_000) <= 12);
+        assert!(e.log.has_unsynced_records());
+    }
+}
+
+/// Whatever goes wrong, the broker does not try it again and again without a pause.
+#[test]
+fn the_broker_also_rests_after_a_failure() {
+    let config = EngineConfig {
+        max_age_ms: 80_000,
+        durability_level: DurabilityLevel::Interval,
+        flush_interval_ms: 1_000,
+        ..config(10, 5)
+    };
+    // A segment that cannot be deleted.
+    let (fs, control) = FaultFs::new(Fs::new());
+    let mut e = start(fs, &config);
+    e.produce(&append_at(b"message")).unwrap();
+    control.set_undeletable(Some(&segment_file_name(0)));
+    assert!(wait(&mut e, 200_000) <= 30);
+    let failures = e.housekeeping_failures().retention;
+    assert!((5..=20).contains(&failures), "{failures}");
+    control.set_undeletable(None);
+    wait(&mut e, 20_000);
+    assert_eq!(e.log.earliest_offset().get(), 1);
+
+    // A sync that fails is the end of the log. The first message is synced at once, because the last sync was long ago.
+    for _ in 0..2 {
+        e.produce(&append_at(b"message")).unwrap();
+    }
+    assert!(e.log.has_unsynced_records());
+    control.set_fail_sync(true);
+    assert!(wait(&mut e, 100_000) <= 15);
+    assert!(!e.log.is_writable());
+
+    // A transaction that cannot be ended.
+    let (fs, control) = FaultFs::new(Fs::new());
+    let mut e = start(fs, &config);
+    e.set_txn_config(TxnConfig {
+        timeout_ms: 60_000,
+        ..TxnConfig::default()
+    });
+    e.txn_prepare(b"id", "", &append_at(b"message"), b"")
+        .unwrap();
+    control.set_fail_write(true);
+    let looks = wait(&mut e, 200_000);
+    assert!(looks <= 50, "{looks}");
+    assert_eq!(e.open_transactions(), 1);
+}
+
+/// A group that nobody uses any more goes, and the producer that waits for a consumer hears that none has confirmed.
+#[test]
+fn groups_and_confirmations_end_without_a_request() {
+    let mut e = start(Fs::new(), &config_with_idle_evict_ms(5_000));
+    let offset = e.produce(&append_at(b"message")).unwrap();
+    let producer = MemberId::new(7);
+    e.register_l2_confirm(offset, producer);
+    let Poll::Message(d) = e.poll_in("g", 0).unwrap() else {
+        panic!("there is a message");
+    };
+    assert_eq!(e.ack_in("g", &d.token), AckResult::Acked);
+    assert!(e.groups.contains_key("g"));
+    wait(&mut e, 20_000);
+    assert!(!e.groups.contains_key("g"));
+    assert!(e.drain_l2_confirms(producer).is_empty());
+    wait(&mut e, 300_000);
+    let told = e.drain_l2_confirms(producer);
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].status, ConfirmStatus::TimedOut);
+}
