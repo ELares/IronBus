@@ -360,6 +360,7 @@ fn recovery_rejects_a_synthesized_sequence_gap() {
         base_offset: Offset::ZERO,
         created_unix_ms: 0,
         flags: 0,
+        key: None,
     };
     let mut writer = SegmentWriter::create(file, header).unwrap();
     writer

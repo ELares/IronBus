@@ -137,7 +137,7 @@ impl ErrorCode {
     pub const ERR_UNKNOWN_STREAM: ErrorCode = ErrorCode("ERR_UNKNOWN_STREAM");
 
     /// A consumer cannot subscribe to this stream like that, for example because the stream has partitions, or because it has
-    /// none. Maps [`EngineError::UnsupportedSubscription`] and [`EngineError::EncryptedSubjectFilterUnsupported`].
+    /// none. Maps [`EngineError::UnsupportedSubscription`].
     pub const ERR_UNSUPPORTED_SUBSCRIPTION: ErrorCode = ErrorCode("ERR_UNSUPPORTED_SUBSCRIPTION");
 
     /// A client PRODUCE targeted a READ-ONLY cross-cluster MIRROR stream (#623): a mirror's only writer
@@ -295,8 +295,7 @@ impl ErrorCode {
             | EngineError::WrongLevelCount { .. } => Self::ERR_INVALID_STREAM_NAME,
             EngineError::MirrorReadOnly { .. } => Self::ERR_MIRROR_READ_ONLY,
             EngineError::UnknownStream { .. } => Self::ERR_UNKNOWN_STREAM,
-            EngineError::UnsupportedSubscription { .. }
-            | EngineError::EncryptedSubjectFilterUnsupported => Self::ERR_UNSUPPORTED_SUBSCRIPTION,
+            EngineError::UnsupportedSubscription { .. } => Self::ERR_UNSUPPORTED_SUBSCRIPTION,
             EngineError::InvalidSubject(_) => Self::ERR_INVALID_SUBJECT,
             EngineError::BindRejected(_) => Self::ERR_BIND_REJECTED,
             EngineError::BindingTableFull { .. } => Self::ERR_BINDING_TABLE_FULL,

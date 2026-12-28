@@ -291,11 +291,7 @@ pub struct StreamSet<F: Filesystem, C: Clock> {
     /// budget, daily write budget). Per-stream config overrides are a future concern (per-stream
     /// retention is M2-I5); here one config governs all streams, matching the single-log broker.
     config: LogConfig,
-    /// The at-rest AEAD encryption context (#780 phase 2) applied to EVERY stream's [`Log`] — the
-    /// default stream AND every named stream — so a named stream is encrypted exactly like the default
-    /// one, using the SAME key. [`AtRestCrypto::default`] (no key) is the plaintext default, byte-for-
-    /// byte unchanged. Held so [`StreamSet::declare`] can open a fresh named stream encrypted without
-    /// the caller re-supplying the key.
+    /// The encryption at rest of all of these logs (#780).
     at_rest: AtRestCrypto,
     /// The access-ordered list of OPEN NAMED streams for the `max_open_streams` hot-set LRU (M2-I4,
     /// #565): the FRONT is the least-recently-used named stream (the next eviction victim) and the
@@ -383,35 +379,11 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         Ok((set, recoveries))
     }
 
-    /// Opens (recovering, or creating fresh) the whole stream set with LIVE at-rest AEAD encryption
-    /// (#780 phase 2): a configured `crypto`/`keyring` encrypts (and decrypts on read) EVERY stream's
-    /// log — the default stream and every named stream — with the SAME key. Passing
-    /// `AtRestCrypto::default()` is byte-for-byte [`StreamSet::open`].
+    /// Opens the whole stream set with the encryption `at_rest` (#780), which is the same for all streams. Without a key, this
+    /// is [`StreamSet::open`].
     ///
     /// # Errors
-    /// As [`StreamSet::open`], plus the fail-closed at-rest guards of [`Log::open_encrypted`] on a
-    /// per-stream config mismatch.
-    #[cfg(feature = "encryption")]
-    pub fn open_encrypted(
-        fs: &F,
-        clock: C,
-        config: LogConfig,
-        crypto: Option<std::sync::Arc<crate::crypto::SegmentCrypto>>,
-        keyring: Option<std::sync::Arc<crate::crypto::KeyRing>>,
-    ) -> Result<OpenedStreamSet<F, C>, StorageError> {
-        Self::open_all(fs, clock, config, AtRestCrypto::new(crypto, keyring))
-    }
-
-    /// Opens the whole stream set with a pre-built [`AtRestCrypto`] context (#780 phase 3, the serve
-    /// hookup): the seam the ENGINE uses to open EVERY stream's log with the SAME opaque, always-compiled
-    /// at-rest context it also threads to the root [`Log::open_with_at_rest`], WITHOUT naming the
-    /// feature-gated `SegmentCrypto`/`KeyRing` types. `AtRestCrypto::default()` is byte-for-byte
-    /// [`StreamSet::open`]; a configured context encrypts (and decrypts on read) the default stream and
-    /// every named stream with the same key.
-    ///
-    /// # Errors
-    /// As [`StreamSet::open`], plus the fail-closed at-rest guards of [`Log::open_with_at_rest`] on a
-    /// per-stream config mismatch.
+    /// As [`StreamSet::open`] and [`Log::open_with_at_rest`].
     pub fn open_with_at_rest(
         fs: &F,
         clock: C,
@@ -509,7 +481,6 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
             // map + summaries are byte-for-byte the serial-open result.
             let at_rest_ref = &at_rest;
             let opened = par_recover_open(&named, RECOVERY_OPEN_MAX_WORKERS, |(id, dir)| {
-                // A named stream is opened with the SAME at-rest crypto as the default stream (#780).
                 let log = Log::open_with_at_rest(
                     streams_fs.subdir(dir).map_err(StorageError::Io)?,
                     clock.clone(),
@@ -642,8 +613,7 @@ impl<F: Filesystem, C: Clock + Clone> StreamSet<F, C> {
 
     /// Opens (recovering, or creating) the log of the named stream in `subtree/<dir>/`.
     ///
-    /// It gets the SAME at-rest crypto as the default stream (#780), so a lazily-declared/reopened named stream is
-    /// encrypted exactly like every other stream: no plaintext leak on a fresh or reopened named stream.
+    /// It is encrypted like the other ones (#780).
     fn open_log(&self, subtree: &F, dir: &str) -> Result<Log<F, C>, StorageError> {
         let clock = self.clock.clone();
         Log::open_with_at_rest(
@@ -1034,7 +1004,7 @@ mod tests {
     use crate::io::RandomAccessFile;
     use crate::naming::{segment_file_name, segment_ids, stream_subdir_name};
     use ironbus_core::clock::ManualClock;
-    use ironbus_core::segment::SegmentHeader;
+    use ironbus_core::segment::{KeyInfo, SegmentHeader};
     use ironbus_core::types::{RecordFlags, Seq};
 
     fn cfg() -> LogConfig {
@@ -1339,14 +1309,20 @@ mod tests {
         }
 
         // Nobody knows what is in this one without the key.
+        let key = KeyInfo {
+            suite: 3,
+            key_id: 7,
+            key_check: 9,
+        };
         let header = SegmentHeader {
             segment_id: 0,
             base_seq: Seq::new(0),
             base_offset: Offset::ZERO,
             created_unix_ms: 0,
             flags: 0,
+            key: Some(key),
         };
-        set_header("c", &header.encode_encrypted(1, 7));
+        set_header("c", &header.encode());
         let error = open_shard().err();
         let needs_key = matches!(error, Some(StorageError::EncryptedSegmentNoKey { .. }));
         assert!(needs_key, "{error:?}");
@@ -2274,94 +2250,53 @@ mod tests {
         }
     }
 
-    // At-rest AEAD encryption of a StreamSet (#780 phase 2): the SAME key encrypts the default stream
-    // AND every named stream (single-node). Behind the `encryption` feature.
+    /// The named streams are encrypted like the default one (#780), also one that is created or opened again later.
     #[cfg(feature = "encryption")]
-    mod at_rest {
-        use super::*;
-        use crate::crypto::{AeadKey, AeadSuite, KeyRing, SegmentCrypto};
-        use std::sync::Arc;
-
-        const SUITE: AeadSuite = AeadSuite::ChaCha20Poly1305;
-        const KEY_ID: u64 = 1;
-
-        fn ekey(seed: u8) -> AeadKey {
-            AeadKey::from_bytes([seed; crate::crypto::KEY_LEN])
-        }
-        fn open_enc(fs: &InMemoryFs) -> StreamSet<InMemoryFs, ManualClock> {
-            let crypto = Arc::new(SegmentCrypto::new(SUITE, KEY_ID, ekey(0xA1)));
-            let mut ring = KeyRing::new();
-            ring.insert(KEY_ID, ekey(0xA1));
-            StreamSet::open_encrypted(
-                fs,
-                ManualClock::new(),
-                cfg(),
-                Some(crypto),
-                Some(Arc::new(ring)),
-            )
-            .unwrap()
-            .0
-        }
-        fn contains(hay: &[u8], needle: &[u8]) -> bool {
-            !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
-        }
-
-        #[test]
-        fn default_and_named_streams_are_encrypted_on_disk_and_read_back_plaintext() {
-            const MARK_D: &[u8] = b"DEFAULT-STREAM-SECRET";
-            const MARK_N: &[u8] = b"NAMED-STREAM-SECRET";
-            let fs = InMemoryFs::new();
-            let orders = StreamId::named("orders").unwrap();
-            {
-                let mut set = open_enc(&fs);
-                let def = StreamId::default_stream();
-                set.append_to(&def, &rec(MARK_D)).unwrap();
-                assert!(set.declare(&orders).unwrap());
-                set.append_to(&orders, &rec(MARK_N)).unwrap();
-                set.sync_stream(&def).unwrap();
-                set.sync_stream(&orders).unwrap();
-
-                // Consume: both streams read back DECRYPTED plaintext.
-                assert_eq!(
-                    &set.read_range(&def, Offset::ZERO, 10, None).unwrap()[0].payload[..],
-                    MARK_D
-                );
-                assert_eq!(
-                    &set.read_range(&orders, Offset::ZERO, 10, None).unwrap()[0].payload[..],
-                    MARK_N
-                );
+    #[test]
+    fn every_stream_is_encrypted() {
+        const MESSAGE: &[u8] = b"a secret message";
+        let fs = InMemoryFs::new();
+        let ids = ["", "a", "b"].map(|name| match name {
+            "" => StreamId::default_stream(),
+            name => StreamId::named(name).unwrap(),
+        });
+        let open = || {
+            let key = crate::crypto::AeadKey::from_bytes([1; crate::crypto::KEY_LEN]);
+            let at_rest = AtRestCrypto::with_key(1, key);
+            StreamSet::open_with_at_rest(&fs, ManualClock::new(), cfg(), at_rest)
+        };
+        for round in 1..=2 {
+            let mut set = open().unwrap().0;
+            for id in &ids {
+                if !id.is_default() {
+                    set.declare(id).unwrap();
+                }
+                set.append_to(id, &rec(MESSAGE)).unwrap();
+                set.sync_stream(id).unwrap();
             }
-
-            // On disk: BOTH the default (root) segment AND the named-stream segment are CIPHERTEXT.
-            let root_seg = fs.open(&segment_file_name(0)).unwrap().snapshot();
-            assert!(
-                !contains(&root_seg, MARK_D),
-                "the default stream segment must be ciphertext"
-            );
-            let named_fs = fs
-                .subdir(STREAMS_SUBDIR)
-                .unwrap()
-                .subdir(&stream_subdir_name(orders.name()))
-                .unwrap();
-            let named_seg = named_fs.open(&segment_file_name(0)).unwrap().snapshot();
-            assert!(
-                !contains(&named_seg, MARK_N),
-                "the named stream segment must be ciphertext"
-            );
-
-            // Reopen: recovery of BOTH encrypted streams, then read everything back as plaintext.
-            let set2 = open_enc(&fs);
-            assert_eq!(
-                &set2
-                    .read_range(&StreamId::default_stream(), Offset::ZERO, 10, None)
-                    .unwrap()[0]
-                    .payload[..],
-                MARK_D
-            );
-            assert_eq!(
-                &set2.read_range(&orders, Offset::ZERO, 10, None).unwrap()[0].payload[..],
-                MARK_N
-            );
+            set.close(&ids[1]);
+            set.declare(&ids[1]).unwrap();
+            for id in &ids {
+                let records = set.read_range(id, Offset::ZERO, 10, None).unwrap();
+                assert_eq!(records.len(), round, "{id:?}");
+                assert!(records.iter().all(|record| record.payload == MESSAGE));
+            }
         }
+        for id in &ids {
+            let dir = if id.is_default() {
+                fs.clone()
+            } else {
+                let streams = fs.subdir(STREAMS_SUBDIR).unwrap();
+                streams.subdir(&stream_subdir_name(id.name())).unwrap()
+            };
+            let bytes = dir.open(&segment_file_name(0)).unwrap().snapshot();
+            let header = SegmentHeader::decode(&bytes).unwrap();
+            assert_eq!(header.key.map(|key| key.key_id), Some(1), "{id:?}");
+            let mut parts = bytes.windows(MESSAGE.len());
+            assert!(!parts.any(|part| part == MESSAGE), "{id:?}");
+        }
+        let without = StreamSet::open(&fs, ManualClock::new(), cfg());
+        let needs_key = matches!(without, Err(StorageError::EncryptedSegmentNoKey { .. }));
+        assert!(needs_key);
     }
 }

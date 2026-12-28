@@ -571,11 +571,10 @@ code.
   manifest. There is none, by design: `naming.rs` states the directory of
   self-describing files is the authority.
 - **Generation-stamped recycling.** #135 recycles up to 2 sealed-then-deleted files.
-  Recycling does not exist, by decision: ADR 0002 forbids recycling a segment id in v1
-  (nonce-reuse safety for encryption at rest), pinned by the test
+  Recycling does not exist, by decision: ADR 0002 forbids recycling a segment id in v1,
+  pinned by the test
   `segment_ids_increase_monotonically_and_are_never_recycled`. There are no generation
-  tags in the segment header; with ids never reused, none is needed (recycling becomes
-  a v2 nonce-safety decision, #40). Preallocation, by contrast, is now IMPLEMENTED
+  tags in the segment header; with ids never reused, none is needed. Preallocation, by contrast, is now IMPLEMENTED
   (#330): the space of the active segment is reserved ahead of its records, in steps up to
   the roll size, through the `RandomAccessFile::preallocate` seam (Linux `fallocate`,
   macOS `fcntl(F_PREALLOCATE)`, falling back to grow-on-append), per the design in

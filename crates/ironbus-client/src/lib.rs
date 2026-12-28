@@ -4227,17 +4227,13 @@ impl Client {
 
     fn subscribe_to_replies(&mut self, request: &Request) -> Result<(), ClientError> {
         let (inbox, group) = (request.inbox(), request.group());
-        let mut answer = self.subscribe_subject_with(&inbox, &group, &rpc::REPLIES);
-        if rpc::is_unbound(&answer) {
-            // This is the first request ever.
-            self.bind_subject(request_reply::INBOX_STREAM, request_reply::INBOX_PATTERN)?;
-            answer = self.subscribe_subject_with(&inbox, &group, &rpc::REPLIES);
+        let answer = self.subscribe_subject_with(&inbox, &group, &rpc::REPLIES);
+        if !rpc::is_unbound(&answer) {
+            return answer;
         }
-        if rpc::has_no_filters(&answer) {
-            let options = rpc::without_filter(&rpc::REPLIES);
-            answer = self.subscribe_with(request_reply::INBOX_STREAM, &group, &options);
-        }
-        answer
+        // This is the first request ever.
+        self.bind_subject(request_reply::INBOX_STREAM, request_reply::INBOX_PATTERN)?;
+        self.subscribe_subject_with(&inbox, &group, &rpc::REPLIES)
     }
 
     fn send_request(
@@ -4294,17 +4290,18 @@ impl Client {
     pub fn register_responder(&mut self, subject: &str, group: &str) -> Result<(), ClientError> {
         Subject::parse_literal(subject).map_err(ClientError::InvalidSubject)?;
         let (stream, group) = (rpc::stream_for(subject), rpc::group_for(subject, group));
-        let mut answer = self.subscribe_subject_with(subject, &group, &rpc::REQUESTS);
-        let options = rpc::without_filter(&rpc::REQUESTS);
-        if rpc::is_unbound(&answer) {
-            self.declare_stream(&stream)?;
-            // The group must be there before the first request can come.
-            self.subscribe_with(&stream, &group, &options)?;
-            answer = self.bind_subject(&stream, subject);
-        } else if rpc::has_no_filters(&answer) {
-            answer = self.subscribe_with(&stream, &group, &options);
+        let answer = self.subscribe_subject_with(subject, &group, &rpc::REQUESTS);
+        if !rpc::is_unbound(&answer) {
+            return answer;
         }
-        answer
+        self.declare_stream(&stream)?;
+        // The group must be there before the first request can come. There is nothing to filter yet.
+        let options = SubscribeOptions {
+            only_new: true,
+            ..SubscribeOptions::default()
+        };
+        self.subscribe_with(&stream, &group, &options)?;
+        self.bind_subject(&stream, subject)
     }
 
     /// Takes back [`Client::register_responder`] when nobody answers `subject` any more. From then on, a request to it fails

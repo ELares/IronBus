@@ -13,4 +13,6 @@ fuzz_target!(|data: &[u8]| {
     // optional stored-subject field (length prefix, subject bytes, its own CRC) from the same
     // untrusted bytes, so it must be equally panic-free on any input.
     let _ = ironbus_core::codec::decode_with_subject(data);
+    // The frames of encrypted records.
+    let _ = ironbus_core::codec::decode_sealed(data);
 });

@@ -617,8 +617,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// As [`Engine::set_key_ordering_in_stream`], and
     ///
     /// - [`EngineError::InvalidSubject`] if this is no pattern.
-    /// - [`EngineError::EncryptedSubjectFilterUnsupported`], or a storage error if all named streams share one log. The
-    ///   messages have no subjects then.
+    /// - A storage error if all named streams share one log. The messages have no subjects then.
     pub fn set_subject_filter_in_stream(
         &mut self,
         stream: &str,
@@ -639,9 +638,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(());
         };
         SubjectPattern::parse(pattern).map_err(EngineError::InvalidSubject)?;
-        if self.log.is_at_rest_encrypted() {
-            return Err(EngineError::EncryptedSubjectFilterUnsupported);
-        }
         if self.shared_wal.is_some() && !log.stream.is_default() {
             // A message in the shared log has the name of its stream where others have their subject.
             return Err(shared_mode_unsupported(

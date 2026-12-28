@@ -12,11 +12,10 @@ use super::numbered::max_txn_mark_len;
 use super::{is_foreign_importer_group, Engine, EngineError, LogId, StoredLog, WorkGroup};
 use crate::tenant::{owner_of, TenantId, TenantQuotas};
 use ironbus_core::clock::Clock;
-use ironbus_core::format::AEAD_TAG_LEN;
 use ironbus_core::partition::PartitionIndex;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
-use ironbus_storage::segment::frame_len;
+use ironbus_storage::segment::{frame_len, sealed_frame_len};
 use ironbus_storage::shared_wal::SharedWal;
 use ironbus_storage::streamset::StreamId;
 use ironbus_storage::txn::TxnStore;
@@ -300,7 +299,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     fn stored_len_of(&self, stream: &str, body_len: usize, subject: &[u8]) -> u64 {
         let len = if self.log.is_at_rest_encrypted() {
-            frame_len(body_len + AEAD_TAG_LEN, b"")
+            sealed_frame_len(body_len, subject)
         } else if self.shared_wal.is_some() {
             frame_len(body_len, stream.as_bytes())
         } else {

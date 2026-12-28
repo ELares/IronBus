@@ -666,6 +666,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             base_offset: Offset::new(first),
             created_unix_ms: self.clock.now_unix_millis(),
             flags: SEGMENT_FLAG_COMPACTED,
+            key: None,
         };
         let mut writer = SegmentWriter::create_compacted(self.fs.create_new(&name)?, header)?;
         // Without its header, a start after a power loss could not tell that the file is not finished. This has to be safe

@@ -17,13 +17,13 @@ use crate::loss::{CapViolation, LossEvent, ReasonCode};
 use bytes::{Bytes, BytesMut};
 use ironbus_core::codec::{self, BodyChecksums, DecodeError, RecordView};
 use ironbus_core::format::{
-    AEAD_TAG_LEN, COMPACTION_META_LEN, RECORD_HEADER_LEN, RECORD_STREAM_TAG_CRC_LEN,
-    RECORD_STREAM_TAG_LEN_PREFIX, RECORD_SUBJECT_CRC_LEN, RECORD_SUBJECT_LEN_PREFIX,
-    RECORD_TRAILER_LEN, RECORD_XXH3_LEN, SEGMENT_FLAG_COMPACTED, SEGMENT_FOOTER_LEN,
-    SEGMENT_HEADER_LEN, XXH3_PAYLOAD_THRESHOLD,
+    AEAD_NONCE_LEN, AEAD_TAG_LEN, COMPACTION_META_LEN, RECORD_HEADER_LEN,
+    RECORD_STREAM_TAG_CRC_LEN, RECORD_STREAM_TAG_LEN_PREFIX, RECORD_SUBJECT_CRC_LEN,
+    RECORD_SUBJECT_LEN_PREFIX, RECORD_TRAILER_LEN, RECORD_XXH3_LEN, SEGMENT_FLAG_COMPACTED,
+    SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN, XXH3_PAYLOAD_THRESHOLD,
 };
 use ironbus_core::producer_mark;
-use ironbus_core::segment::{CompactionMeta, SegmentError, SegmentFooter, SegmentHeader};
+use ironbus_core::segment::{CompactionMeta, KeyInfo, SegmentError, SegmentFooter, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use std::cell::Cell;
 use std::io;
@@ -229,52 +229,34 @@ pub enum StorageError {
         /// The offloaded segment id whose fetched bytes failed verification.
         segment_id: u64,
     },
-    /// An at-rest-ENCRYPTED record could not be decrypted (#780): the segment's `key_id` matches no
-    /// loaded key ([`crate::crypto::DecryptError::UnknownKeyId`]), the AEAD tag failed under the named
-    /// key ([`crate::crypto::DecryptError::TagMismatch`]), or the segment names an unsupported AEAD
-    /// suite. A DISTINCT, reported class (mapped to a distinct [`ReasonCode`] via
-    /// [`crate::crypto::DecryptError::reason_code`]) — NEVER a silent skip, a crash, or a read of
-    /// garbage plaintext. Behind the `encryption` feature.
+    /// A segment or one of its records cannot be decrypted (#780). The bytes on the disk are fine, but this is not the key
+    /// that they need, or somebody without the key has changed them.
     #[cfg(feature = "encryption")]
-    Decrypt(crate::crypto::DecryptError),
-    /// The active segment recovered from disk is AEAD-ENCRYPTED, but the log was opened with NO at-rest
-    /// key (#780 phase 2): resuming it would append PLAINTEXT into an encrypted segment (a
-    /// confidentiality leak) and no read could decrypt it. Fail CLOSED rather than silently mix
-    /// plaintext into ciphertext. This is the ALWAYS-COMPILED guard that makes a default
-    /// (no-`encryption`) build refuse to open an encrypted log outright, and a keyless
-    /// `encryption`-build open likewise refuse it.
+    Decrypt {
+        /// The id of the segment.
+        segment_id: u64,
+        /// What is wrong.
+        error: crate::crypto::DecryptError,
+    },
+    /// A segment is encrypted, but the log was opened without a key, or by a build that cannot encrypt. Such a log is
+    /// never opened: nobody could read the segment, and the next messages would be written in plain text.
     EncryptedSegmentNoKey {
-        /// The encrypted active segment's id.
+        /// The id of the segment.
         segment_id: u64,
     },
-    /// The active segment recovered from disk is PLAINTEXT, but an at-rest write key IS configured
-    /// (#780 phase 2): appending encrypted records into a plaintext segment would make it a MIXED
-    /// (part-plaintext, part-ciphertext) segment. Re-encrypting an existing plaintext log is a phase-3
-    /// migration; phase 2 fails CLOSED here so a mixed segment is never produced.
+    /// The log was opened with a key, but a segment is not encrypted. What is in it could come from anybody who can write to
+    /// the disk, so it is not mixed with encrypted ones.
     PlaintextSegmentWithKey {
-        /// The plaintext active segment's id.
+        /// The id of the segment.
         segment_id: u64,
     },
-    /// Verbatim replication of a leader's frame into a follower segment is REFUSED while at-rest
-    /// encryption is enabled (#780 phase 2, the deferred cluster hazard): the leader's ciphertext is
-    /// bound to the leader's `(segment_id, record_ordinal)` nonce, which the follower's independently
-    /// numbered segment does not reproduce, so a verbatim copy would be undecryptable — or, if the ids
-    /// happened to align, a nonce reuse. Clustered/replicated at-rest encryption is deferred to phase 3;
-    /// a single-node encrypted broker never replicates, so this only fires on a misconfiguration.
+    /// An encrypted log cannot take over the stored records of another broker as they are (#780): its key may be another
+    /// one. A cluster with encryption does not work yet.
     EncryptedReplicationUnsupported,
-    /// The off-actor, zero-copy consume READ plane ([`crate::read_plane::ReadPlane`]) is UNAVAILABLE for
-    /// an at-rest-encrypted log (#780 phase 2): that plane hands consumers RAW on-disk frames (which are
-    /// ciphertext) off the append actor, but at-rest decryption is a decrypt-on-read step on the ACTOR
-    /// path ([`crate::log::Log::read_range`]). An encrypted broker serves consumers through the actor's
-    /// decrypt path instead; wiring decrypt into the off-actor plane is phase 3. Fail CLOSED rather than
-    /// publish a snapshot that could hand a consumer ciphertext.
+    /// The [`crate::read_plane::ReadPlane`] is not there for an encrypted log (#780). It hands out records as they are on the
+    /// disk. [`crate::log::Log::read_range`] decrypts them instead.
     EncryptedZeroCopyUnsupported,
-    /// A background MAINTENANCE pass (key-compaction or cold-storage offload) of an at-rest-encrypted
-    /// log is deferred to phase 3 (#780): the compaction cleaner reads survivors and RE-FRAMES them
-    /// (which under encryption means decrypt-then-re-encrypt under fresh nonces), and offload/restore of
-    /// encrypted segments needs its own re-verification path. Fail CLOSED rather than run an untested
-    /// encrypted maintenance pass that could drop or mis-key data. Only fires when the operator has
-    /// ENABLED compaction/offload on an encrypted log; the default (both off) is unaffected.
+    /// An encrypted log cannot be compacted, and its segments cannot be moved to an object store (#780).
     EncryptedMaintenanceUnsupported,
 }
 
@@ -284,7 +266,7 @@ impl StorageError {
     #[must_use]
     pub fn is_damage(&self) -> bool {
         match self {
-            // Here a key is missing, or a newer version has written the segment. Nothing is wrong with it.
+            // Here a key is missing. Nothing is wrong with the record.
             StorageError::Record(DecodeError::Encrypted) => false,
             StorageError::Segment(error) | StorageError::SegmentHeader { error, .. } => {
                 error.is_damage()
@@ -444,31 +426,29 @@ impl core::fmt::Display for StorageError {
                  refusing to deliver"
             ),
             #[cfg(feature = "encryption")]
-            StorageError::Decrypt(e) => write!(f, "at-rest decryption failed: {e}"),
+            StorageError::Decrypt { segment_id, error } => {
+                write!(f, "cannot decrypt segment {segment_id}: {error}")
+            }
             StorageError::EncryptedSegmentNoKey { segment_id } => write!(
                 f,
-                "active segment {segment_id} is at-rest encrypted but no at-rest key is configured; \
-                 refusing to open (resuming would leak plaintext into an encrypted segment)"
+                "segment {segment_id} is encrypted, but there is no key for encryption at rest"
             ),
             StorageError::PlaintextSegmentWithKey { segment_id } => write!(
                 f,
-                "active segment {segment_id} is plaintext but an at-rest key is configured; refusing \
-                 to open (encrypting into it would make a mixed segment; re-encryption is phase 3)"
+                "segment {segment_id} is not encrypted, but there is a key for encryption at rest; that only works for \
+                 a log that was encrypted from its first message on"
             ),
             StorageError::EncryptedReplicationUnsupported => write!(
                 f,
-                "verbatim replication is refused while at-rest encryption is enabled (the leader-nonce \
-                 hazard); clustered at-rest encryption is deferred to phase 3"
+                "a log with encryption at rest cannot be a copy of another broker's log"
             ),
             StorageError::EncryptedZeroCopyUnsupported => write!(
                 f,
-                "the off-actor zero-copy read plane is unavailable for an at-rest-encrypted log; reads \
-                 go through the actor's decrypt path (wiring decrypt into the plane is phase 3)"
+                "a log with encryption at rest cannot hand out its records as they are on the disk"
             ),
             StorageError::EncryptedMaintenanceUnsupported => write!(
                 f,
-                "compaction/offload of an at-rest-encrypted log is deferred to phase 3; disable \
-                 compaction and cold-storage offload on an encrypted broker"
+                "a log with encryption at rest can neither be compacted nor moved to an object store"
             ),
         }
     }
@@ -906,28 +886,6 @@ impl OwnedRecord {
         }
     }
 
-    /// Materializes a record of an encrypted segment. `body` is what was encrypted: key, headers and payload in one piece.
-    /// From here on the record is plaintext, so its flags don't mention the encryption any more.
-    #[cfg(feature = "encryption")]
-    fn from_decrypted(
-        offset: Offset,
-        view: &codec::EncryptedRecordView<'_>,
-        body: Vec<u8>,
-    ) -> OwnedRecord {
-        let body = Bytes::from(body);
-        let (key, rest) = body.split_at(view.key_len as usize);
-        let (headers, payload) = rest.split_at(view.hdr_len as usize);
-        let view = RecordView {
-            seq: view.seq,
-            timestamp_ms: view.timestamp_ms,
-            flags: view.flags.without(RecordFlags::ENCRYPTED),
-            key,
-            headers,
-            payload,
-        };
-        OwnedRecord::from_view(offset, &body, &view, &[], &[])
-    }
-
     /// The same record with buffers of its own. One that comes from a log keeps everything in memory that was read together
     /// with it. For a short message, that can be 8 KiB more.
     #[must_use]
@@ -997,11 +955,13 @@ pub fn frame_len(body_len: usize, name: &[u8]) -> usize {
     RECORD_HEADER_LEN + name_field + body_len + xxh3_field + RECORD_TRAILER_LEN
 }
 
-/// The same for a record before it is stored. This is the most that it takes up, because with at-rest encryption it gets a
-/// tag.
-fn room_for(record: &RecordView<'_>, name: &[u8]) -> usize {
-    let body_len = record.key.len() + record.headers.len() + record.payload.len();
-    frame_len(body_len + AEAD_TAG_LEN, name)
+/// The same for a record in an encrypted segment, where it is the payload of another one, with a nonce and a tag.
+#[must_use]
+pub fn sealed_frame_len(body_len: usize, name: &[u8]) -> usize {
+    frame_len(
+        AEAD_NONCE_LEN + frame_len(body_len, name) + AEAD_TAG_LEN,
+        b"",
+    )
 }
 
 /// Appends records to a segment file. The caller assigns monotonic sequence numbers
@@ -1055,12 +1015,7 @@ pub struct SegmentWriter<F: RandomAccessFile> {
     reservation: Reservation,
     /// How space is reserved in advance, or `None` if it is only taken when records are written.
     reserving: Option<Reserving>,
-    /// The active at-rest encryption context (#780), or `None` for a plaintext writer (the default).
-    /// When `Some`, every record body this writer appends is AEAD-encrypted IN PLACE before framing
-    /// (the frame carries the ciphertext + tag and the `ENCRYPTED` flag), keyed by the deterministic
-    /// nonce `segment_id || record_ordinal`; the segment header records the suite and key-id. Set only
-    /// via [`SegmentWriter::with_crypto`] on a FRESH writer (before any append), so a segment is
-    /// uniformly encrypted or uniformly plaintext. Behind the `encryption` feature.
+    /// What it takes to encrypt the records (#780), if the header names a key. Without it, such a writer refuses them.
     #[cfg(feature = "encryption")]
     crypto: Option<Arc<crate::crypto::SegmentCrypto>>,
 }
@@ -1214,11 +1169,8 @@ pub(crate) fn len_between(anchors: &[Position], offset: u64, end: u64) -> Option
 }
 
 /// Frames one PLAINTEXT record into `pending`, dispatching on the optional subject (#594) / stream-tag
-/// (#597) slots and the off-actor precomputed checksums (#830). This is the historical
-/// [`SegmentWriter::append_encoded`] encode dispatch, lifted to a free function so the encrypted path
-/// can sit beside it as a clean alternative. The emitted bytes are byte-for-byte the pre-encryption
-/// frame. A non-empty subject and a non-empty stream-tag are mutually exclusive (the codec helpers
-/// debug-assert it).
+/// (#597) slots and the off-actor precomputed checksums (#830). A non-empty subject and a non-empty stream-tag are
+/// mutually exclusive (the codec helpers debug-assert it).
 fn encode_plaintext(
     pending: &mut Vec<u8>,
     record: &RecordView<'_>,
@@ -1245,45 +1197,6 @@ fn encode_plaintext(
     }
 }
 
-/// AEAD-encrypts a record body IN PLACE and frames the ciphertext + tag into `pending` (#780). The
-/// nonce is `segment_id || record_counter` (the writer's pre-increment per-segment ordinal), which is
-/// unique for the life of the log under the active key. The `key_len`/`hdr_len`/`payload_len` written
-/// to the header are the PLAINTEXT lengths; the on-disk body is ciphertext (same length) plus the
-/// 16-byte tag, with the CRC over the ciphertext. The transient plaintext COPY assembled here is
-/// zeroized after encryption (defence in depth; the caller's original body bytes are its own).
-#[cfg(feature = "encryption")]
-fn encrypt_and_frame(
-    record: &RecordView<'_>,
-    crypto: &crate::crypto::SegmentCrypto,
-    segment_id: u64,
-    record_counter: u32,
-    pending: &mut Vec<u8>,
-) -> Result<usize, codec::EncodeError> {
-    use zeroize::Zeroize;
-    let key_len = u32::try_from(record.key.len()).map_err(|_| codec::EncodeError::TooLarge)?;
-    let hdr_len = u32::try_from(record.headers.len()).map_err(|_| codec::EncodeError::TooLarge)?;
-    let payload_len =
-        u32::try_from(record.payload.len()).map_err(|_| codec::EncodeError::TooLarge)?;
-    let mut plaintext =
-        Vec::with_capacity(record.key.len() + record.headers.len() + record.payload.len());
-    plaintext.extend_from_slice(record.key);
-    plaintext.extend_from_slice(record.headers);
-    plaintext.extend_from_slice(record.payload);
-    let (ciphertext, tag) = crypto.encrypt(segment_id, record_counter, &plaintext);
-    plaintext.zeroize();
-    codec::encode_encrypted(
-        record.seq,
-        record.timestamp_ms,
-        record.flags,
-        key_len,
-        hdr_len,
-        payload_len,
-        &ciphertext,
-        &tag,
-        pending,
-    )
-}
-
 impl<F: RandomAccessFile> SegmentWriter<F> {
     /// Creates a new segment, writing the header at offset 0. The file should be
     /// freshly created (see [`crate::io::StdFile::create_new`]).
@@ -1301,28 +1214,6 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         SegmentWriter::resume(file, header, write_pos, 0, header.base_seq, 0)
     }
 
-    /// Creates a new AEAD-ENCRYPTED segment (#780): writes the header via
-    /// [`SegmentHeader::encode_encrypted`] (setting the `SEGMENT_FLAG_ENCRYPTED` flag and recording
-    /// `crypto`'s suite and key-id in the reserved header bytes), and attaches the write-side
-    /// encryption context so every appended record body is AEAD-encrypted in place. The frame layout,
-    /// the durability boundary, and the roll trigger are otherwise identical to [`SegmentWriter::create`]
-    /// — only the body bytes are ciphertext plus the 16-byte tag.
-    ///
-    /// # Errors
-    /// Propagates IO errors writing the header.
-    #[cfg(feature = "encryption")]
-    pub fn create_encrypted(
-        file: F,
-        header: SegmentHeader,
-        crypto: Arc<crate::crypto::SegmentCrypto>,
-    ) -> Result<SegmentWriter<F>, StorageError> {
-        file.write_all_at(
-            &header.encode_encrypted(crypto.suite().id(), crypto.key_id()),
-            0,
-        )?;
-        Ok(SegmentWriter::empty(file, header).with_crypto(crypto))
-    }
-
     /// Makes the segment reserve the space for each record before it accepts it.
     #[must_use]
     pub(crate) fn reserving(mut self, reserving: Reserving) -> SegmentWriter<F> {
@@ -1337,15 +1228,15 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         }
     }
 
-    /// Attaches an at-rest encryption context to a RESUMED writer (#780), for continuing to append to
-    /// an already-encrypted segment after recovery. Unlike [`SegmentWriter::create_encrypted`] this
-    /// does NOT rewrite the header (the on-disk header already carries the encryption flag/suite/key-id
-    /// from when the segment was first created); it only lets subsequent appends keep encrypting under
-    /// the same key. The caller MUST pass the SAME suite/key-id the segment header records, so the
-    /// nonce space stays consistent across the restart.
+    /// Makes the writer encrypt with `crypto`. A segment whose header names a key takes no records without this, and any
+    /// other segment must not have it.
     #[cfg(feature = "encryption")]
     #[must_use]
-    pub fn with_crypto(mut self, crypto: Arc<crate::crypto::SegmentCrypto>) -> SegmentWriter<F> {
+    pub(crate) fn with_crypto(
+        mut self,
+        crypto: Arc<crate::crypto::SegmentCrypto>,
+    ) -> SegmentWriter<F> {
+        debug_assert_eq!(self.header.key, Some(crypto.info()));
         self.crypto = Some(crypto);
         self
     }
@@ -1444,19 +1335,8 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         // `seal_compacted` flushes the pending tail before the footer, so the records are durably
         // in the file ahead of the commit (the footer/meta ordering is preserved).
         let before = self.pending.len();
-        // Preserve a survivor's stored subject through compaction (#594): a non-empty subject
-        // re-encodes with the subject-storing codec path so the compacted copy keeps its subject
-        // field; an empty subject is byte-for-byte the historical re-encode.
-        self.make_room(room_for(record, subject));
-        let encoded = if subject.is_empty() {
-            codec::encode(record, &mut self.pending)
-        } else {
-            codec::encode_with_subject(record, subject, &mut self.pending)
-        };
-        if encoded.is_err() {
-            self.drop_frame(before);
-            return Err(StorageError::SegmentFull);
-        }
+        // The survivor keeps its stored subject (#594).
+        self.add_frame(record, subject, b"", None)?;
         self.take_in(before)?;
         self.record_count += 1;
         self.last_seq = record.seq;
@@ -1512,28 +1392,10 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         self.record_count
     }
 
-    /// This writer's segment header (its `segment_id`, base offset/seq, and flags). The
-    /// [`SegmentHeader::is_encrypted`] bit tells the log whether a resumed active segment is at-rest
-    /// encrypted, so it can re-attach the write-side crypto after recovery (#780).
+    /// This writer's segment header.
     #[must_use]
     pub fn header(&self) -> &SegmentHeader {
         &self.header
-    }
-
-    /// Whether an at-rest write-encryption context is attached (#780). `true` means every appended
-    /// record body is AEAD-encrypted in place. Always `false` in a build without the `encryption`
-    /// feature. The log uses this to assert, after a resume, that an encrypted active segment actually
-    /// carries its crypto before it accepts the first post-recovery append.
-    #[must_use]
-    pub fn has_crypto(&self) -> bool {
-        #[cfg(feature = "encryption")]
-        {
-            self.crypto.is_some()
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            false
-        }
     }
 
     /// The maximum producer timestamp (milliseconds since the Unix epoch) across every record
@@ -1671,43 +1533,7 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         // intermediate copy. The bytes reach the file at the next flush point; on encode failure
         // the buffer is truncated back so a rejected record leaves no partial frame behind.
         let before = self.pending.len();
-        // At-rest encryption (#780): when a crypto context is attached, the record body is
-        // AEAD-encrypted IN PLACE and framed with `encode_encrypted`, keyed by the deterministic
-        // nonce `segment_id || record_ordinal` (the ordinal is the pre-increment `record_count`). The
-        // nonce is unique for the life of the log under this key (segment-ids never recycle, the
-        // ordinal is monotonic and u32-bounded). Encryption is uniform per segment and, in v1,
-        // mutually exclusive with the optional subject/stream-tag slots. The plaintext CRC offload
-        // (`precomputed`) does not apply — the CRC is recomputed over the ciphertext.
-        let name = if subject.is_empty() {
-            stream_tag
-        } else {
-            subject
-        };
-        self.make_room(room_for(record, name));
-        #[cfg(feature = "encryption")]
-        let encoded = if let Some(crypto) = self.crypto.clone() {
-            // Such a record is stored without its subject, so the engine refuses to filter by subject. The shared log,
-            // whose records need their stream tag, is never encrypted.
-            debug_assert!(
-                stream_tag.is_empty(),
-                "at-rest encryption carries no stream-tag slot in v1 (#780)"
-            );
-            encrypt_and_frame(
-                record,
-                &crypto,
-                self.header.segment_id,
-                self.record_count,
-                &mut self.pending,
-            )
-        } else {
-            encode_plaintext(&mut self.pending, record, subject, stream_tag, precomputed)
-        };
-        #[cfg(not(feature = "encryption"))]
-        let encoded = encode_plaintext(&mut self.pending, record, subject, stream_tag, precomputed);
-        if encoded.is_err() {
-            self.drop_frame(before);
-            return Err(StorageError::SegmentFull);
-        }
+        self.add_frame(record, subject, stream_tag, precomputed)?;
         self.take_in(before)?;
         self.record_count += 1;
         self.last_seq = record.seq;
@@ -1716,6 +1542,79 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         // has aged out.
         self.max_timestamp_ms = self.max_timestamp_ms.max(record.timestamp_ms);
         Ok(Offset::new(offset))
+    }
+
+    /// Adds the frame of a record to the pending ones. In an encrypted segment, that is the frame of another record, which has
+    /// this one as its encrypted payload. An error leaves nothing of it.
+    fn add_frame(
+        &mut self,
+        record: &RecordView<'_>,
+        subject: &[u8],
+        stream_tag: &[u8],
+        precomputed: Option<BodyChecksums>,
+    ) -> Result<(), StorageError> {
+        let name = if subject.is_empty() {
+            stream_tag
+        } else {
+            subject
+        };
+        let body_len = record.key.len() + record.headers.len() + record.payload.len();
+        let is_encrypted = self.header.key.is_some();
+        self.make_room(if is_encrypted {
+            sealed_frame_len(body_len, name)
+        } else {
+            frame_len(body_len, name)
+        });
+        let before = self.pending.len();
+        let added = if is_encrypted {
+            self.add_sealed(record, subject, stream_tag, precomputed)
+        } else {
+            encode_plaintext(&mut self.pending, record, subject, stream_tag, precomputed)
+                .map(|_| ())
+                .map_err(|_| StorageError::SegmentFull)
+        };
+        if added.is_err() {
+            self.drop_frame(before);
+        }
+        added
+    }
+
+    #[cfg(feature = "encryption")]
+    fn add_sealed(
+        &mut self,
+        record: &RecordView<'_>,
+        subject: &[u8],
+        stream_tag: &[u8],
+        precomputed: Option<BodyChecksums>,
+    ) -> Result<(), StorageError> {
+        let Some(crypto) = &self.crypto else {
+            return Err(self.has_no_key());
+        };
+        let too_long = |_| StorageError::SegmentFull;
+        let mut sealed = vec![0; AEAD_NONCE_LEN];
+        encode_plaintext(&mut sealed, record, subject, stream_tag, precomputed)
+            .map_err(too_long)?;
+        crypto.seal(&mut sealed)?;
+        codec::encode_sealed(record.seq, record.timestamp_ms, &sealed, &mut self.pending)
+            .map_err(too_long)?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "encryption"))]
+    fn add_sealed(
+        &mut self,
+        _: &RecordView<'_>,
+        _: &[u8],
+        _: &[u8],
+        _: Option<BodyChecksums>,
+    ) -> Result<(), StorageError> {
+        Err(self.has_no_key())
+    }
+
+    fn has_no_key(&self) -> StorageError {
+        StorageError::EncryptedSegmentNoKey {
+            segment_id: self.header.segment_id,
+        }
     }
 
     /// Accepts the frame that begins at `before` in the pending buffer: makes sure that it has its space on
@@ -2341,13 +2240,7 @@ pub struct SegmentReader<F: RandomAccessFile> {
     file: F,
     header: SegmentHeader,
     file_len: u64,
-    /// The at-rest AEAD parameters `(aead_suite_id, key_id)` read from the header at open, or `None`
-    /// for a plaintext segment (#780). Behind the `encryption` feature.
-    #[cfg(feature = "encryption")]
-    aead: Option<(u8, u64)>,
-    /// The loaded key ring for decrypting an encrypted segment (#780), or `None` (a plaintext reader,
-    /// or an encrypted segment opened without keys — which then reports `UnknownKeyId`). Behind the
-    /// `encryption` feature.
+    /// The keys to decrypt with, if there are any (#780).
     #[cfg(feature = "encryption")]
     keyring: Option<Arc<crate::crypto::KeyRing>>,
 }
@@ -2367,16 +2260,10 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let mut hbuf = [0u8; SEGMENT_HEADER_LEN];
         file.read_exact_at(&mut hbuf, 0)?;
         let header = SegmentHeader::decode(&hbuf)?;
-        // Read the at-rest AEAD params (suite id + key-id) from the header's reserved region; `None`
-        // for a plaintext segment. The header CRC (validated above) already covers these bytes.
-        #[cfg(feature = "encryption")]
-        let aead = SegmentHeader::aead_params(&hbuf);
         Ok(SegmentReader {
             file,
             header,
             file_len,
-            #[cfg(feature = "encryption")]
-            aead,
             #[cfg(feature = "encryption")]
             keyring: None,
         })
@@ -2395,6 +2282,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             base_offset: Offset::new(start),
             created_unix_ms: 0, // not known any more, and only there to be looked at
             flags: 0,
+            key: None,
         };
         SegmentReader::open_with_header(file, header)
     }
@@ -2408,8 +2296,6 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             file_len: file.len()?,
             file,
             header,
-            #[cfg(feature = "encryption")]
-            aead: None,
             #[cfg(feature = "encryption")]
             keyring: None,
         })
@@ -2443,111 +2329,55 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         &self.header
     }
 
-    /// The ids of the cipher suite and the key that the records are encrypted with, if they are.
+    /// Makes the reader decrypt with `keyring` if the segment is encrypted.
     #[cfg(feature = "encryption")]
-    pub(crate) fn encrypted_with(&self) -> Option<(u8, u64)> {
-        self.aead
+    #[must_use]
+    pub(crate) fn with_keyring(mut self, keyring: Arc<crate::crypto::KeyRing>) -> SegmentReader<F> {
+        self.keyring = Some(keyring);
+        self
     }
 
-    /// Opens a segment WITH a loaded key ring so [`SegmentReader::scan_decrypted`] can decrypt an
-    /// at-rest-encrypted segment (#780). A plaintext segment ignores the ring. Behind the `encryption`
-    /// feature.
-    ///
-    /// # Errors
-    /// Same as [`SegmentReader::open`].
+    /// Reads the encrypted record at the front of `frame`, which has this `offset`. Returns it with the length of its frame, or
+    /// `None` if it is damaged or cut off. `key` is what the header of the segment says.
     #[cfg(feature = "encryption")]
-    pub fn open_with_keyring(
-        file: F,
-        keyring: Arc<crate::crypto::KeyRing>,
-    ) -> Result<SegmentReader<F>, StorageError> {
-        let mut reader = SegmentReader::open(file)?;
-        reader.keyring = Some(keyring);
-        Ok(reader)
-    }
-
-    /// Scans an at-rest-ENCRYPTED segment and returns its records with the bodies DECRYPTED (#780),
-    /// materializing each `OwnedRecord`'s key/headers/payload from the recovered plaintext. Every
-    /// record is validated CRC-first (the codec checks the CRC over the on-disk ciphertext + tag
-    /// BEFORE any decrypt), then AEAD-decrypted under the segment header's suite/key-id and the
-    /// deterministic nonce `segment_id || record_ordinal`.
-    ///
-    /// A decrypt failure is a DISTINCT, reported [`StorageError::Decrypt`] (unknown key-id vs tag
-    /// mismatch), never a silent skip, a crash, or garbage plaintext. A plaintext segment (no
-    /// `SEGMENT_FLAG_ENCRYPTED`) falls back to the ordinary [`SegmentReader::scan`].
-    ///
-    /// This is the focused, self-contained decrypt read for phase 1; threading decryption through
-    /// every zero-copy/replication/compaction read path is the tracked follow-on.
-    ///
-    /// # Errors
-    /// [`StorageError::Decrypt`] on a key/tag failure, [`StorageError::Record`] on a corrupt frame,
-    /// [`StorageError::Segment`] on a bad footer, or an IO error.
-    #[cfg(feature = "encryption")]
-    pub fn scan_decrypted(&self) -> Result<Vec<OwnedRecord>, StorageError> {
-        use ironbus_core::codec;
-        // A plaintext segment: ordinary scan (its bodies are already cleartext).
-        let Some((suite_id, key_id)) = self.aead else {
-            return Ok(self.scan()?.records);
-        };
-        let suite = crate::crypto::AeadSuite::from_id(suite_id).ok_or(StorageError::Decrypt(
-            crate::crypto::DecryptError::UnsupportedSuite(suite_id),
-        ))?;
-        let keyring = self.keyring.as_ref();
-        let header_end = SEGMENT_HEADER_LEN as u64;
-        // Determine the body end: just before a sealed footer if present, else the clamped file end.
-        let footer_len = SEGMENT_FOOTER_LEN as u64;
-        let body_end = if self.file_len >= header_end + footer_len {
-            let mut fbuf = [0u8; SEGMENT_FOOTER_LEN];
-            self.file
-                .read_exact_at(&mut fbuf, self.file_len - footer_len)?;
-            if SegmentFooter::decode(&fbuf).is_ok() {
-                self.file_len - footer_len
-            } else {
-                self.file_len
-            }
-        } else {
-            self.file_len
-        };
-        if body_end <= header_end {
-            return Ok(Vec::new());
-        }
-        let body_len =
-            usize::try_from(body_end - header_end).map_err(|_| StorageError::SegmentFull)?;
-        let mut body = BytesMut::zeroed(body_len);
-        self.file.read_exact_at(&mut body, header_end)?;
-        let body = body.freeze();
-
+    fn decrypt(
+        &self,
+        key: &KeyInfo,
+        frame: &[u8],
+        offset: Offset,
+    ) -> Result<Option<(OwnedRecord, usize)>, StorageError> {
         let segment_id = self.header.segment_id;
-        let base_offset = self.header.base_offset.get();
-        let mut out = Vec::new();
-        let mut pos = 0usize;
-        let mut ordinal = 0u32;
-        while pos < body.len() {
-            let (view, consumed) = codec::decode_encrypted(&body[pos..])?;
-            // Decrypt this record's ciphertext under the segment's suite/key-id and its ordinal nonce.
-            let plaintext = match keyring {
-                Some(ring) => ring
-                    .decrypt_record(
-                        suite,
-                        key_id,
-                        segment_id,
-                        ordinal,
-                        view.ciphertext,
-                        view.tag,
-                    )
-                    .map_err(StorageError::Decrypt)?,
-                None => {
-                    // No keys loaded at all: the same reported UnknownKeyId class, never a silent read.
-                    return Err(StorageError::Decrypt(
-                        crate::crypto::DecryptError::UnknownKeyId(key_id),
-                    ));
-                }
-            };
-            let offset = Offset::new(base_offset + u64::from(ordinal));
-            out.push(OwnedRecord::from_decrypted(offset, &view, plaintext));
-            pos += consumed;
-            ordinal = ordinal.checked_add(1).ok_or(StorageError::SegmentFull)?;
+        let Some(keyring) = &self.keyring else {
+            return Err(StorageError::EncryptedSegmentNoKey { segment_id });
+        };
+        let Ok((outer, len)) = codec::decode_sealed(frame) else {
+            return Ok(None);
+        };
+        let cannot = |error| StorageError::Decrypt { segment_id, error };
+        let frame = Bytes::from(keyring.open(key, outer.payload).map_err(cannot)?);
+        let (record, subject, tag, _) = codec::decode_with_names(&frame)?;
+        // Everybody who can write to the disk can change what is around the encrypted record, or exchange two of them.
+        let index = offset.get().wrapping_sub(self.header.base_offset.get());
+        let expected = self.header.base_seq.get().wrapping_add(index);
+        let is_right = record.seq.get() == expected
+            && (record.seq, record.timestamp_ms) == (outer.seq, outer.timestamp_ms);
+        if !is_right {
+            return Err(cannot(crate::crypto::DecryptError::TagMismatch));
         }
-        Ok(out)
+        let record = OwnedRecord::from_view(offset, &frame, &record, subject, tag);
+        Ok(Some((record, len)))
+    }
+
+    #[cfg(not(feature = "encryption"))]
+    fn decrypt(
+        &self,
+        _: &KeyInfo,
+        _: &[u8],
+        _: Offset,
+    ) -> Result<Option<(OwnedRecord, usize)>, StorageError> {
+        Err(StorageError::EncryptedSegmentNoKey {
+            segment_id: self.header.segment_id,
+        })
     }
 
     /// Where the records of a finished ordinary segment end: at its footer, the last thing in the file.
@@ -2764,33 +2594,16 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let mut records = Vec::new();
         let mut cursor = 0usize;
         let mut clean = true;
-        // At-rest encryption (#780 phase 2): an ENCRYPTED segment DECRYPTS each frame here, so the
-        // buffered scan (and its `read_slot_into` full-scan fallback, e.g. a resumed active segment
-        // whose seek index is not yet seeded) serves PLAINTEXT records. Resolved once — encryption is
-        // uniform per segment.
-        #[cfg(feature = "encryption")]
-        let enc = self.aead_read_params()?;
         while cursor < body.len() {
-            #[cfg(feature = "encryption")]
-            if let Some((suite, key_id)) = enc {
-                let ordinal =
-                    u32::try_from(records.len()).map_err(|_| StorageError::SegmentFull)?;
-                let offset = Offset::new(
-                    self.header
-                        .base_offset
-                        .get()
-                        .saturating_add(records.len() as u64),
-                );
-                let Some((rec, consumed)) =
-                    self.decrypt_frame(&body[cursor..], offset, ordinal, suite, key_id)?
-                else {
-                    // A torn/corrupt frame ends the valid prefix (a key/tag failure already returned an
-                    // error); a decrypt-mismatch is never mistaken for a torn tail.
+            let offset = self.header.base_offset.get();
+            let offset = Offset::new(offset.saturating_add(records.len() as u64));
+            if let Some(key) = &self.header.key {
+                let Some((record, len)) = self.decrypt(key, &body[cursor..], offset)? else {
                     clean = false;
                     break;
                 };
-                records.push(rec);
-                cursor += consumed;
+                records.push(record);
+                cursor += len;
                 continue;
             }
             // A torn or corrupt frame ends the valid prefix; recovery skips the rest.
@@ -2800,12 +2613,6 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                 clean = false;
                 break;
             };
-            let offset = Offset::new(
-                self.header
-                    .base_offset
-                    .get()
-                    .saturating_add(records.len() as u64),
-            );
             // The decode above validated the whole frame's CRC, so the view's slices are over an
             // already-validated frame; `from_view` then refcount-slices them (and the subject, #594)
             // out of `body`.
@@ -2979,16 +2786,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         // not O(records) allocations + O(bytes) copied. The buffer outlives the returned records.
         // Read straight into fresh (unzeroed) capacity: the read fully overwrites it (#813 / #815).
         let body = self.read_into_fresh(len, start_byte)?;
-        // At-rest encryption (#780 phase 2): an ENCRYPTED segment DECRYPTS each frame on read here, so
-        // the WHOLE consume read path (`read_range` -> `read_slot_into` -> seek -> `scan_range`) serves
-        // PLAINTEXT records over an encrypted log transparently, reusing the seek index and the
-        // active-segment `read_end` bound. The plaintext `codec::decode_with_subject` below would REFUSE
-        // an encrypted frame, so the encrypted case takes its own decrypt loop. A missing key / tag
-        // mismatch is the reported `StorageError::Decrypt`, never garbage; a torn/corrupt frame ends the
-        // prefix exactly as the plaintext path.
-        #[cfg(feature = "encryption")]
-        if let Some((suite, key_id)) = self.aead_read_params()? {
-            return self.scan_range_decrypted(&body, start_offset, max, max_bytes, suite, key_id);
+        if let Some(key) = &self.header.key {
+            return self.decrypt_range(key, &body, start_offset, max, max_bytes);
         }
         let mut records = Vec::with_capacity(max.min(64));
         let mut cursor = 0usize;
@@ -3023,116 +2822,32 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         Ok(records)
     }
 
-    /// The at-rest-ENCRYPTED sibling of the [`SegmentReader::scan_range`] decode loop (#780 phase 2):
-    /// walks the same body buffer frame by frame with [`codec::decode_encrypted`] (which validates the
-    /// frame's header/body CRC over the on-disk ciphertext + tag), AEAD-decrypts each record under the
-    /// segment's suite/key-id and the deterministic `segment_id || record_ordinal` nonce, and
-    /// materializes a PLAINTEXT [`OwnedRecord`]. The record's per-segment ordinal is `offset -
-    /// base_offset` (a dense v1 segment), which is exactly the counter the writer encrypted under, so
-    /// the nonce reproduces on read across any restart. Same `max` / `max_bytes` bounds and same
-    /// torn/corrupt-tail stop as the plaintext loop; a missing key / tag failure is the reported
-    /// [`StorageError::Decrypt`], never a silent skip or garbage plaintext.
-    #[cfg(feature = "encryption")]
-    fn scan_range_decrypted(
+    /// Does the same as [`SegmentReader::scan_range`] for an encrypted segment.
+    fn decrypt_range(
         &self,
-        body: &Bytes,
+        key: &KeyInfo,
+        body: &[u8],
         start_offset: Offset,
         max: usize,
         max_bytes: Option<usize>,
-        suite: crate::crypto::AeadSuite,
-        key_id: u64,
     ) -> Result<Vec<OwnedRecord>, StorageError> {
-        let base_offset = self.header.base_offset.get();
         let mut records = Vec::with_capacity(max.min(64));
         let mut cursor = 0usize;
-        let mut byte_total = 0usize;
         let mut next_offset = start_offset.get();
         while cursor < body.len() && records.len() < max {
-            // A dense v1 record's per-segment ordinal (the counter the writer encrypted under) is its
-            // `offset - base_offset`, so the nonce reproduces on read across any restart.
-            let ordinal = u32::try_from(next_offset.saturating_sub(base_offset))
-                .map_err(|_| StorageError::SegmentFull)?;
-            // A torn/corrupt frame ends the prefix (`Ok(None)`, exactly as the plaintext loop breaks); a
-            // key/tag failure is the reported `StorageError::Decrypt`.
-            let Some((rec, consumed)) = self.decrypt_frame(
-                &body[cursor..],
-                Offset::new(next_offset),
-                ordinal,
-                suite,
-                key_id,
-            )?
-            else {
+            let offset = Offset::new(next_offset);
+            let Some((record, len)) = self.decrypt(key, &body[cursor..], offset)? else {
                 break;
             };
-            if let Some(cap) = max_bytes {
-                if !records.is_empty() && byte_total.saturating_add(consumed) > cap {
-                    break;
-                }
+            let is_too_much = max_bytes.is_some_and(|cap| cursor.saturating_add(len) > cap);
+            if is_too_much && !records.is_empty() {
+                break;
             }
-            byte_total = byte_total.saturating_add(consumed);
-            records.push(rec);
+            records.push(record);
             next_offset = next_offset.saturating_add(1);
-            cursor += consumed;
+            cursor += len;
         }
         Ok(records)
-    }
-
-    /// The at-rest suite + key-id for this segment if it is ENCRYPTED (and the suite is supported),
-    /// else `None` for a plaintext segment (#780 phase 2). An UNSUPPORTED (unknown future) suite id is
-    /// the reported [`StorageError::Decrypt`] `UnsupportedSuite`, refused fail-closed like an unknown
-    /// checksum algorithm — never guessed.
-    #[cfg(feature = "encryption")]
-    fn aead_read_params(&self) -> Result<Option<(crate::crypto::AeadSuite, u64)>, StorageError> {
-        match self.aead {
-            None => Ok(None),
-            Some((suite_id, key_id)) => {
-                let suite = crate::crypto::AeadSuite::from_id(suite_id).ok_or(
-                    StorageError::Decrypt(crate::crypto::DecryptError::UnsupportedSuite(suite_id)),
-                )?;
-                Ok(Some((suite, key_id)))
-            }
-        }
-    }
-
-    /// Decrypts ONE at-rest-encrypted frame at the front of `frame` for log `offset` / per-segment
-    /// `ordinal` (#780 phase 2), materializing a PLAINTEXT [`OwnedRecord`] and returning it with the
-    /// frame's byte length. Returns `Ok(None)` when the frame is torn or corrupt (the CRC-gated
-    /// [`codec::decode_encrypted`] refused it) — the "end the valid prefix" signal the plaintext decode
-    /// loops use. A CRC-valid frame that fails to DECRYPT (no keyring, unknown key-id, or tag mismatch)
-    /// is the REPORTED [`StorageError::Decrypt`], never a silent skip or garbage plaintext. The shared
-    /// per-frame decrypt behind [`SegmentReader::scan_range`] and [`SegmentReader::scan_body`].
-    #[cfg(feature = "encryption")]
-    fn decrypt_frame(
-        &self,
-        frame: &[u8],
-        offset: Offset,
-        ordinal: u32,
-        suite: crate::crypto::AeadSuite,
-        key_id: u64,
-    ) -> Result<Option<(OwnedRecord, usize)>, StorageError> {
-        use ironbus_core::codec;
-        let Ok((view, consumed)) = codec::decode_encrypted(frame) else {
-            return Ok(None);
-        };
-        // No keyring at all is the SAME reported UnknownKeyId class as an unloaded key-id — never a
-        // silent read of ciphertext, never a plaintext read of an encrypted frame.
-        let Some(ring) = self.keyring.as_ref() else {
-            return Err(StorageError::Decrypt(
-                crate::crypto::DecryptError::UnknownKeyId(key_id),
-            ));
-        };
-        let plaintext = ring
-            .decrypt_record(
-                suite,
-                key_id,
-                self.header.segment_id,
-                ordinal,
-                view.ciphertext,
-                view.tag,
-            )
-            .map_err(StorageError::Decrypt)?;
-        let record = OwnedRecord::from_decrypted(offset, &view, plaintext);
-        Ok(Some((record, consumed)))
     }
 
     /// Reads a CONTIGUOUS run of up to `max` DENSE (v1) frames starting at the file byte position
@@ -3505,21 +3220,13 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             // validate it out of the window slice.
             self.fill_window(&mut win, &mut win_start, pos, total as u64, remaining)?;
             rel = usize::try_from(pos - win_start).map_err(|_| StorageError::SegmentFull)?;
-            // On an at-rest-ENCRYPTED segment (#780) the plaintext `codec::decode` REFUSES the frame
-            // (`DecodeError::Encrypted`), so recovery validates the frame's header/body CRC (over the
-            // on-disk ciphertext + tag) and reads its `seq`/`timestamp_ms` via `decode_encrypted` —
-            // WITHOUT the key. Recovery needs only the FRAMING to find the durable valid prefix and
-            // resume the writer; the AEAD decrypt (which needs the key) is a read-time concern. Without
-            // this dispatch an encrypted active segment would recover as a CORRUPT TAIL at its FIRST
-            // record and silently truncate every acked record. Both decoders return `(seq, ts, len)`
-            // after the same CRC gate, so the torn/corrupt-tail behavior is identical.
-            let decoded = if self.header.is_encrypted() {
-                codec::decode_encrypted(&win[rel..rel + total])
-                    .map(|(v, consumed)| (v.seq, v.timestamp_ms, consumed))
+            // The checksum of an encrypted record covers the encrypted bytes, so this takes no key.
+            let decoded = if self.header.key.is_some() {
+                codec::decode_sealed(&win[rel..rel + total])
             } else {
                 codec::decode(&win[rel..rel + total])
-                    .map(|(v, consumed)| (v.seq, v.timestamp_ms, consumed))
             };
+            let decoded = decoded.map(|(v, consumed)| (v.seq, v.timestamp_ms, consumed));
             let Ok((seq, timestamp_ms, consumed)) = decoded else {
                 // The header was intact but the body or trailer failed: a corrupt body.
                 tail_reason = Some(ReasonCode::CorruptRecordBody);
@@ -3652,6 +3359,7 @@ mod tests {
             // This version knows both, so a segment that has one of them is not newer.
             StorageError::Segment(SegmentError::UnsupportedVersion(1)),
             StorageError::Segment(SegmentError::UnsupportedVersion(2)),
+            StorageError::Segment(SegmentError::UnsupportedVersion(3)),
             StorageError::SegmentHeader {
                 segment_id: 0,
                 error: SegmentError::BadCrc,
@@ -3695,14 +3403,16 @@ mod tests {
         );
         // These can pass, or have another cause.
         for other in [
-            StorageError::Segment(SegmentError::UnsupportedVersion(3)),
+            StorageError::Segment(SegmentError::UnsupportedVersion(4)),
+            StorageError::Segment(SegmentError::OldEncryption),
             StorageError::Segment(SegmentError::UnsupportedChecksumAlgo(2)),
             StorageError::SegmentHeader {
                 segment_id: 0,
-                error: SegmentError::UnsupportedVersion(3),
+                error: SegmentError::UnsupportedVersion(4),
             },
             StorageError::Record(DecodeError::Encrypted),
             StorageError::EncryptedSegmentNoKey { segment_id: 0 },
+            StorageError::PlaintextSegmentWithKey { segment_id: 0 },
             StorageError::IncompatibleLayoutVersion {
                 found: 2,
                 supported: 1,
@@ -3724,6 +3434,7 @@ mod tests {
             base_offset: Offset::new(0),
             created_unix_ms: 0,
             flags: 0,
+            key: None,
         }
     }
 
@@ -3873,13 +3584,13 @@ mod tests {
     fn a_log_keeps_its_own_buffer() {
         let mut w = patient_writer(InMemoryFile::new());
         let mut seq = 0;
-        // Each takes up 144 bytes, or 160 with at-rest encryption.
+        // Each takes up 144 bytes.
         for (records, capacity) in [
-            (1, 160),
-            (1, 160),
-            (2, 320),
-            (3, 640),
-            (100, 20_480),
+            (1, 144),
+            (1, 144),
+            (2, 288),
+            (3, 576),
+            (100, 18_432),
             (400, 64 << 10),
         ] {
             for _ in 0..records {
@@ -3900,7 +3611,7 @@ mod tests {
         LONG_BUFFER.set(Vec::with_capacity(70_000));
         let mut w = patient_writer(InMemoryFile::new());
         // The largest record that its own buffer has room for, one that is a byte longer, and much longer ones.
-        let largest = (64 << 10) - RECORD_HEADER_LEN - AEAD_TAG_LEN - RECORD_TRAILER_LEN;
+        let largest = (64 << 10) - RECORD_HEADER_LEN - RECORD_TRAILER_LEN;
         w.append(&rec(0, &vec![1; largest])).unwrap();
         w.sync().unwrap();
         let (own, capacity) = (w.pending.as_ptr(), w.pending.capacity());
@@ -5116,6 +4827,7 @@ mod tests {
             base_offset: Offset::new(u64::MAX),
             created_unix_ms: 0,
             flags: 0,
+            key: None,
         };
         let file = Arc::new(InMemoryFile::new());
         let mut w = SegmentWriter::create(Arc::clone(&file), h).unwrap();
@@ -5421,6 +5133,7 @@ mod tests {
             base_offset: Offset::new(base_offset),
             created_unix_ms: 0,
             flags: ironbus_core::format::SEGMENT_FLAG_COMPACTED,
+            key: None,
         };
         let file = Arc::new(InMemoryFile::new());
         let mut w = SegmentWriter::create_compacted(Arc::clone(&file), h).unwrap();
@@ -5618,35 +5331,85 @@ mod tests {
         assert_eq!(scan(), (3, 5));
     }
 
-    // --- At-rest AEAD encryption, end-to-end at the segment level (#780) ---
-    #[cfg(feature = "encryption")]
-    mod at_rest_encryption {
-        use super::*;
-        use crate::crypto::{AeadKey, AeadSuite, DecryptError, KeyRing, SegmentCrypto};
-
-        fn enc_header(segment_id: u64, base: u64) -> SegmentHeader {
-            SegmentHeader {
-                segment_id,
-                base_seq: Seq::new(base),
-                base_offset: Offset::new(base),
-                created_unix_ms: 0,
-                flags: 0,
-            }
+    /// Not even in a build that cannot encrypt.
+    #[test]
+    fn a_segment_that_needs_a_key_takes_no_plain_records() {
+        let key = KeyInfo {
+            suite: 3,
+            key_id: 5,
+            key_check: 7,
+        };
+        let header = SegmentHeader {
+            key: Some(key),
+            ..header()
+        };
+        let file = Arc::new(InMemoryFile::new());
+        let mut writer = SegmentWriter::create(Arc::clone(&file), header).unwrap();
+        let record = rec(0, b"a message");
+        for refused in [
+            writer.append(&record),
+            writer.append_at(Offset::new(0), &record, b""),
+        ] {
+            let refused = refused.unwrap_err();
+            let needs_key = matches!(
+                refused,
+                StorageError::EncryptedSegmentNoKey { segment_id: 1 }
+            );
+            assert!(needs_key, "{refused}");
         }
+        writer.sync().unwrap();
+        assert_eq!(writer.record_count(), 0);
+        assert_eq!(file.snapshot(), header.encode());
+    }
+
+    #[cfg(feature = "encryption")]
+    mod encryption {
+        use super::*;
+        use crate::crypto::{AeadKey, DecryptError, KeyRing, SegmentCrypto};
+
+        const KEY_ID: u64 = 5;
+        /// The offset and sequence of the first record.
+        const FIRST: u64 = 100;
 
         fn key(seed: u8) -> AeadKey {
             AeadKey::from_bytes([seed; 32])
         }
 
-        fn crypto(suite: AeadSuite, key_id: u64, seed: u8) -> Arc<SegmentCrypto> {
-            Arc::new(SegmentCrypto::new(suite, key_id, key(seed)))
+        /// Makes the segment of a writer that has no records yet an encrypted one, with the key 1.
+        fn encrypted<F: RandomAccessFile>(mut writer: SegmentWriter<F>) -> SegmentWriter<F> {
+            let crypto = Arc::new(SegmentCrypto::new(KEY_ID, key(1)));
+            writer.header.key = Some(crypto.info());
+            writer
+                .file
+                .write_all_at(&writer.header.encode(), 0)
+                .unwrap();
+            writer.with_crypto(crypto)
         }
 
-        /// Only with its tag is this record too long for the log's own buffer.
+        fn create(file: &Arc<InMemoryFile>) -> SegmentWriter<Arc<InMemoryFile>> {
+            let header = SegmentHeader {
+                base_seq: Seq::new(FIRST),
+                base_offset: Offset::new(FIRST),
+                ..header()
+            };
+            SegmentWriter::create(Arc::clone(file), header).unwrap()
+        }
+
+        /// Reads the segment with the key that was made of `seed` and has the number `key_id`.
+        fn reader(
+            bytes: Vec<u8>,
+            (key_id, seed): (u64, u8),
+        ) -> SegmentReader<impl RandomAccessFile> {
+            let mut ring = KeyRing::default();
+            ring.insert(key_id, key(seed));
+            let reader = SegmentReader::open(InMemoryFile::from_bytes(bytes)).unwrap();
+            reader.with_keyring(Arc::new(ring))
+        }
+
+        /// Only when it is encrypted is this record too long for the log's own buffer.
         #[test]
-        fn the_tag_counts_for_the_memory_of_a_record() {
-            let writer = patient_writer(InMemoryFile::new());
-            let mut w = writer.with_crypto(crypto(AeadSuite::ChaCha20Poly1305, 5, 1));
+        fn the_encryption_counts_for_the_memory_of_a_record() {
+            let mut w = encrypted(patient_writer(InMemoryFile::new()));
             let shared = Vec::with_capacity(LONG_BUFFER_KEPT_BYTES);
             let buffer = shared.as_ptr();
             LONG_BUFFER.set(shared);
@@ -5656,225 +5419,153 @@ mod tests {
         }
 
         #[test]
-        fn write_seal_reopen_decrypt_round_trips_both_suites() {
-            for suite in [AeadSuite::Aes256Gcm, AeadSuite::ChaCha20Poly1305] {
-                let file = Arc::new(InMemoryFile::new());
-                let mut w = SegmentWriter::create_encrypted(
-                    Arc::clone(&file),
-                    enc_header(3, 0),
-                    crypto(suite, 5, 0xAB),
-                )
-                .unwrap();
-                let bodies: [&[u8]; 3] = [b"alpha", b"a slightly longer bravo body", b"charlie"];
-                for (i, b) in bodies.iter().enumerate() {
-                    w.append(&rec(i as u64, b)).unwrap();
-                }
-                w.seal().unwrap();
-
-                // The header advertises encryption + records the suite and key-id.
-                let raw = file.snapshot();
-                assert_eq!(
-                    SegmentHeader::aead_params(&raw[..SEGMENT_HEADER_LEN]),
-                    Some((suite.id(), 5))
-                );
-                // The record bodies are NOT plaintext on disk (they are ciphertext).
-                for b in &bodies {
-                    assert!(
-                        !contains_subslice(&raw, b),
-                        "plaintext body {b:?} must not appear on disk under {}",
-                        suite.name()
-                    );
-                }
-
-                // Reopen with the key loaded: decrypt round-trips byte-exact.
-                let mut ring = KeyRing::new();
-                ring.insert(5, key(0xAB));
-                let reader =
-                    SegmentReader::open_with_keyring(Arc::clone(&file), Arc::new(ring)).unwrap();
-                assert!(reader.header().is_encrypted());
-                let recs = reader.scan_decrypted().unwrap();
-                assert_eq!(recs.len(), 3, "{}", suite.name());
-                for (i, b) in bodies.iter().enumerate() {
-                    assert_eq!(recs[i].payload.as_ref(), *b, "{}", suite.name());
-                    assert_eq!(recs[i].offset, Offset::new(i as u64));
-                    assert_eq!(recs[i].seq, Seq::new(i as u64));
-                    // The materialized record is plaintext downstream (ENCRYPTED bit cleared).
-                    assert!(!recs[i].flags.contains(RecordFlags::ENCRYPTED));
-                }
+        fn a_record_comes_back_as_it_was() {
+            let long = vec![7; 70_000];
+            let with_all = RecordView {
+                flags: RecordFlags::from_bits(RecordFlags::HAS_KEY.bits() | 1),
+                key: b"the key",
+                headers: b"the headers",
+                ..rec(FIRST + 1, b"the payload")
+            };
+            let records: [(RecordView<'_>, &[u8], &[u8]); 6] = [
+                (rec(FIRST, b"the payload"), b"", b""),
+                (with_all, b"the.subject", b""),
+                (rec(FIRST + 2, b"the payload"), b"", b"the stream"),
+                (rec(FIRST + 3, b""), b"", b""),
+                (rec(FIRST + 4, &long), b"the.subject", b""),
+                (rec(FIRST + 5, b"the payload"), b"", b""),
+            ];
+            let files = [(); 2].map(|()| Arc::new(InMemoryFile::new()));
+            let mut plain = create(&files[0]);
+            let mut sealed = encrypted(create(&files[1]));
+            let start = sealed.write_pos();
+            let mut ends = Vec::new();
+            for (record, subject, tag) in &records {
+                plain.append_encoded(record, subject, tag, None).unwrap();
+                let before = sealed.write_pos();
+                sealed.append_encoded(record, subject, tag, None).unwrap();
+                let name = if tag.is_empty() { subject } else { tag };
+                let len = record.key.len() + record.headers.len() + record.payload.len();
+                let expected = sealed_frame_len(len, name) as u64;
+                assert_eq!(sealed.write_pos() - before, expected);
+                ends.push(sealed.write_pos());
             }
-        }
-
-        #[test]
-        fn a_plaintext_reader_refuses_encrypted_frames() {
-            // The anti-silent-garbage guarantee end-to-end: a reader with NO keyring opening an
-            // encrypted segment reports UnknownKeyId, never reads ciphertext as plaintext.
-            let file = Arc::new(InMemoryFile::new());
-            let mut w = SegmentWriter::create_encrypted(
-                Arc::clone(&file),
-                enc_header(1, 0),
-                crypto(AeadSuite::Aes256Gcm, 9, 0x01),
-            )
-            .unwrap();
-            w.append(&rec(0, b"secret")).unwrap();
-            w.seal().unwrap();
-            let reader = SegmentReader::open(Arc::clone(&file)).unwrap();
-            assert!(matches!(
-                reader.scan_decrypted(),
-                Err(StorageError::Decrypt(DecryptError::UnknownKeyId(9)))
-            ));
-        }
-
-        #[test]
-        fn wrong_key_is_reported_not_silent_and_not_garbage() {
-            let file = Arc::new(InMemoryFile::new());
-            let mut w = SegmentWriter::create_encrypted(
-                Arc::clone(&file),
-                enc_header(2, 0),
-                crypto(AeadSuite::ChaCha20Poly1305, 4, 0xAA),
-            )
-            .unwrap();
-            w.append(&rec(0, b"top secret")).unwrap();
-            w.seal().unwrap();
-
-            // A keyring with the RIGHT key-id but the WRONG key bytes -> a reported tag mismatch.
-            let mut wrong = KeyRing::new();
-            wrong.insert(4, key(0xBB));
-            let reader =
-                SegmentReader::open_with_keyring(Arc::clone(&file), Arc::new(wrong)).unwrap();
-            let err = reader.scan_decrypted().unwrap_err();
-            match err {
-                StorageError::Decrypt(e) => {
-                    assert_eq!(e, DecryptError::TagMismatch);
-                    // Routed to the DISTINCT reason code, never CorruptRecordBody.
-                    assert_eq!(e.reason_code(), ReasonCode::AeadTagMismatch);
-                }
-                other => panic!("expected a reported Decrypt error, got {other:?}"),
+            plain.seal().unwrap();
+            sealed.seal().unwrap();
+            let [plain, sealed] = files.map(|file| file.snapshot());
+            for part in [
+                "the key",
+                "the headers",
+                "the payload",
+                "the.subject",
+                "the stream",
+            ] {
+                let is_in = |bytes: &[u8]| {
+                    let mut parts = bytes.windows(part.len());
+                    parts.any(|found| found == part.as_bytes())
+                };
+                assert!(is_in(&plain) && !is_in(&sealed), "{part}");
             }
 
-            // A keyring missing the key-id entirely -> a reported unknown-key error.
-            let mut missing = KeyRing::new();
-            missing.insert(99, key(0xAA));
-            let reader2 =
-                SegmentReader::open_with_keyring(Arc::clone(&file), Arc::new(missing)).unwrap();
-            match reader2.scan_decrypted().unwrap_err() {
-                StorageError::Decrypt(e) => {
-                    assert_eq!(e, DecryptError::UnknownKeyId(4));
-                    assert_eq!(e.reason_code(), ReasonCode::UnknownKeyId);
-                }
-                other => panic!("expected UnknownKeyId, got {other:?}"),
+            let expected = SegmentReader::open(InMemoryFile::from_bytes(plain)).unwrap();
+            let expected = expected.scan().unwrap().records;
+            assert_eq!(expected.len(), records.len());
+            let reader = reader(sealed, (KEY_ID, 1));
+            let scan = reader.scan().unwrap();
+            assert!(scan.clean && scan.footer.is_some());
+            assert_eq!(scan.records, expected);
+
+            let two = usize::try_from(ends[1] - start).unwrap();
+            for (max, max_bytes, count) in [
+                (0, None, 0),
+                (4, None, 4),
+                (9, None, 6),
+                (9, Some(1), 1),
+                (9, Some(two - 1), 1),
+                (9, Some(two), 2),
+                (1, Some(two), 1),
+            ] {
+                let offset = Offset::new(FIRST);
+                let found = reader.scan_range(start, offset, ends[5], max, max_bytes);
+                assert_eq!(found.unwrap(), expected[..count], "{max} {max_bytes:?}");
             }
+            let last = reader.scan_range(ends[4], Offset::new(FIRST + 5), ends[5], 9, None);
+            assert_eq!(last.unwrap(), expected[5..]);
         }
 
+        /// Even if all checksums are right.
         #[test]
-        fn crc_over_ciphertext_detects_a_torn_tail_without_the_key() {
-            // Corrupt a ciphertext byte in a sealed encrypted segment. Recovery-style validation
-            // (codec::decode_encrypted) catches it as BadBodyCrc using ONLY the CRC over the
-            // ciphertext — NO key needed. This is the key-free torn-tail/bit-rot guarantee.
+        fn a_record_that_somebody_has_changed_or_moved_is_refused() {
             let file = Arc::new(InMemoryFile::new());
-            let mut w = SegmentWriter::create_encrypted(
-                Arc::clone(&file),
-                enc_header(7, 0),
-                crypto(AeadSuite::Aes256Gcm, 1, 0x55),
-            )
-            .unwrap();
-            w.append(&rec(0, b"first")).unwrap();
-            w.append(&rec(1, b"second record body")).unwrap();
-            w.sync().unwrap();
-            let mut raw = file.snapshot();
-            // Size the FIRST frame key-free (recovery-style), then flip a byte inside the SECOND
-            // record's ciphertext body — no key involved anywhere.
-            let (_v0, n0) =
-                ironbus_core::codec::decode_encrypted(&raw[SEGMENT_HEADER_LEN..]).unwrap();
-            let second_start = SEGMENT_HEADER_LEN + n0;
-            // A byte one past the second frame's 36-byte header lands inside its ciphertext.
-            raw[second_start + RECORD_HEADER_LEN + 1] ^= 0xFF;
-            assert_eq!(
-                ironbus_core::codec::decode_encrypted(&raw[second_start..]),
-                Err(ironbus_core::codec::DecodeError::BadBodyCrc),
-                "a corrupt ciphertext byte is caught by the CRC over the ciphertext, no key needed"
-            );
+            let mut writer = encrypted(create(&file));
+            let mut starts = Vec::new();
+            for seq in FIRST..FIRST + 3 {
+                starts.push(usize::try_from(writer.write_pos()).unwrap());
+                writer.append(&rec(seq, b"a message")).unwrap();
+            }
+            writer.sync().unwrap();
+            let bytes = file.snapshot();
+            let sealed = |at: usize| {
+                let (record, _) = codec::decode_sealed(&bytes[starts[at]..]).unwrap();
+                record.payload.to_vec()
+            };
+            // Puts another record in the place of the second one.
+            let read_with = |frame: &[u8]| {
+                let mut bytes = bytes.clone();
+                bytes[starts[1]..][..frame.len()].copy_from_slice(frame);
+                reader(bytes, (KEY_ID, 1)).scan()
+            };
+            let with = |seq: u64, time: u64, sealed: &[u8]| {
+                let mut frame = Vec::new();
+                codec::encode_sealed(Seq::new(seq), time, sealed, &mut frame).unwrap();
+                read_with(&frame)
+            };
+            let (second, third) = (FIRST + 1, FIRST + 2);
+            assert_eq!(with(second, second, &sealed(1)).unwrap().records.len(), 3);
+            let mut changed = sealed(1);
+            changed[AEAD_NONCE_LEN] ^= 1;
+            for scan in [
+                with(second, second, &changed),
+                with(second, 7, &sealed(1)),
+                with(second, second, &sealed(2)),
+                with(third, third, &sealed(2)),
+            ] {
+                let refused = StorageError::Decrypt {
+                    segment_id: 1,
+                    error: DecryptError::TagMismatch,
+                };
+                assert_eq!(scan.unwrap_err().to_string(), refused.to_string());
+            }
+
+            // One that is not encrypted does not count.
+            let mut plain = Vec::new();
+            codec::encode(&rec(second, b"a message"), &mut plain).unwrap();
+            let scan = read_with(&plain).unwrap();
+            assert!(!scan.clean);
+            assert_eq!(scan.records.len(), 1);
         }
 
         #[test]
-        fn rotation_two_segments_two_keys_one_reader_reads_all() {
-            // Rotation is new-segments-only: segment A under key-id 1, segment B under key-id 2 (a
-            // fresh, never-recycled segment id). A reader with BOTH keys loaded reads both, keyed by
-            // each segment's own header key-id. Distinct segment ids also mean the (segment_id, ctr)
-            // nonce space never collides across the rotation.
-            let file_a = Arc::new(InMemoryFile::new());
-            let mut wa = SegmentWriter::create_encrypted(
-                Arc::clone(&file_a),
-                enc_header(10, 0),
-                crypto(AeadSuite::Aes256Gcm, 1, 0x11),
-            )
-            .unwrap();
-            wa.append(&rec(0, b"under-key-one")).unwrap();
-            wa.seal().unwrap();
-
-            let file_b = Arc::new(InMemoryFile::new());
-            let mut wb = SegmentWriter::create_encrypted(
-                Arc::clone(&file_b),
-                enc_header(11, 0),
-                crypto(AeadSuite::ChaCha20Poly1305, 2, 0x22),
-            )
-            .unwrap();
-            wb.append(&rec(0, b"under-key-two")).unwrap();
-            wb.seal().unwrap();
-
-            // The two segments carry DIFFERENT ids and DIFFERENT key-ids and DIFFERENT suites.
-            assert_ne!(
-                SegmentHeader::aead_params(&file_a.snapshot()[..SEGMENT_HEADER_LEN]),
-                SegmentHeader::aead_params(&file_b.snapshot()[..SEGMENT_HEADER_LEN])
+        fn a_segment_is_only_read_with_its_own_key() {
+            let file = Arc::new(InMemoryFile::new());
+            let mut writer = encrypted(create(&file));
+            writer.append(&rec(FIRST, b"a message")).unwrap();
+            writer.seal().unwrap();
+            for (other, expected) in [
+                ((KEY_ID, 2), DecryptError::WrongKey(KEY_ID)),
+                ((KEY_ID + 1, 1), DecryptError::UnknownKeyId(KEY_ID)),
+            ] {
+                let refused = reader(file.snapshot(), other).scan().unwrap_err();
+                let is_expected = matches!(refused, StorageError::Decrypt { segment_id: 1, error } if error == expected);
+                assert!(is_expected, "{refused}");
+            }
+            let without = SegmentReader::open(Arc::clone(&file)).unwrap();
+            let refused = without.scan().unwrap_err();
+            let needs_key = matches!(
+                refused,
+                StorageError::EncryptedSegmentNoKey { segment_id: 1 }
             );
-
-            let mut ring = KeyRing::new();
-            ring.insert(1, key(0x11));
-            ring.insert(2, key(0x22));
-            let ring = Arc::new(ring);
-            let ra =
-                SegmentReader::open_with_keyring(Arc::clone(&file_a), Arc::clone(&ring)).unwrap();
-            let rb =
-                SegmentReader::open_with_keyring(Arc::clone(&file_b), Arc::clone(&ring)).unwrap();
-            assert_eq!(
-                ra.scan_decrypted().unwrap()[0].payload.as_ref(),
-                b"under-key-one"
-            );
-            assert_eq!(
-                rb.scan_decrypted().unwrap()[0].payload.as_ref(),
-                b"under-key-two"
-            );
-        }
-
-        #[test]
-        fn default_off_is_byte_identical_to_a_plaintext_segment() {
-            // DEFAULT-OFF byte identity: a writer with NO crypto produces the EXACT bytes it always
-            // did — the encryption code path is inert unless a key is configured.
-            let plain = Arc::new(InMemoryFile::new());
-            let mut wp = SegmentWriter::create(Arc::clone(&plain), enc_header(1, 0)).unwrap();
-            wp.append(&rec(0, b"one")).unwrap();
-            wp.append(&rec(1, b"two")).unwrap();
-            wp.seal().unwrap();
-
-            // A byte-for-byte reference built the SAME way but through the plaintext codec directly.
-            let reference = Arc::new(InMemoryFile::new());
-            let mut wr = SegmentWriter::create(Arc::clone(&reference), enc_header(1, 0)).unwrap();
-            wr.append(&rec(0, b"one")).unwrap();
-            wr.append(&rec(1, b"two")).unwrap();
-            wr.seal().unwrap();
-
-            assert_eq!(plain.snapshot(), reference.snapshot());
-            // The header's encryption region is all zero, and the segment is not flagged encrypted.
-            let raw = plain.snapshot();
-            assert!(raw[44..60].iter().all(|&b| b == 0));
-            assert_eq!(SegmentHeader::aead_params(&raw[..SEGMENT_HEADER_LEN]), None);
-            assert!(!SegmentReader::open(Arc::clone(&plain))
-                .unwrap()
-                .header()
-                .is_encrypted());
-        }
-
-        fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-            haystack.windows(needle.len()).any(|w| w == needle)
+            assert!(needs_key, "{refused}");
         }
     }
 }

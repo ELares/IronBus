@@ -69,6 +69,8 @@ fn drive_target(target: &str, file: &Path, data: &[u8]) {
         "record_codec" => replay(file, || {
             let _ = codec::decode(data);
             let _ = codec::decoded_len(data);
+            let _ = codec::decode_with_subject(data);
+            let _ = codec::decode_sealed(data);
         }),
         "frame_decode" => replay(file, || {
             let _ = frame::decode_frame(data);
@@ -109,6 +111,7 @@ fn drive_target(target: &str, file: &Path, data: &[u8]) {
                 base_offset: Offset::new(1),
                 created_unix_ms: 0,
                 flags: SEGMENT_FLAG_COMPACTED,
+                key: None,
             };
 
             let f = InMemoryFile::new();

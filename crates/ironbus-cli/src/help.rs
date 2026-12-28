@@ -65,7 +65,6 @@ const PAGES: &[Page] = &[
         without these messages. See docs/RECOVERY.md.
     --encryption-key-file <file>
     --encryption-key-id <n>
-    --encryption-suite <auto|aes-256-gcm|chacha20-poly1305>  (default: auto)
         Encrypts what is on the disk with the 32 bytes in the file. The id is any number above 0
         that stands for this key. Only in builds with the `encryption` feature. See
         docs/AT_REST_ENCRYPTION.md.

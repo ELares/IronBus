@@ -1095,9 +1095,6 @@ pub enum EngineError {
     /// segments would be written PLAINTEXT. REFUSED fail-closed rather than leak a confidential record
     /// body — per-partition `segment_id`/nonce continuity under encryption is a phase-4 crypto feature.
     EncryptedPartitionedStreamUnsupported,
-    /// A subscription asked for the messages of some subjects only (#594) while at-rest encryption is on (#780 phase
-    /// 3). Encrypted messages are stored without their subject, so the consumer would never get one.
-    EncryptedSubjectFilterUnsupported,
 }
 
 impl core::fmt::Display for EngineError {
@@ -1287,32 +1284,22 @@ impl core::fmt::Display for EngineError {
             ),
             EngineError::EncryptedSharedWalUnsupported => write!(
                 f,
-                "at-rest encryption is not supported with the shared-WAL storage mode (#780 phase 3): \
-                 use the default per-stream-logs mode, or run without an [encryption] key"
+                "the shared log does not work with encryption at rest yet: the messages of named streams would not be \
+                 encrypted"
             ),
             EngineError::EncryptedDeadLetterUnsupported => write!(
                 f,
-                "dead-lettering is not supported while at-rest encryption is on (#780 phase 3): the \
-                 DLQ sink is not yet threaded through the at-rest crypto seam, so a dead-letter is \
-                 refused fail-closed rather than written in plaintext"
+                "dead letters do not work with encryption at rest yet: they would not be encrypted"
             ),
             EngineError::EncryptedTxnUnsupported => write!(
                 f,
-                "transactional messaging is not supported while at-rest encryption is on (#780 phase \
-                 3): the half-message store is not yet threaded through the at-rest crypto seam, so a \
-                 prepare is refused fail-closed rather than buffered in plaintext"
+                "transactions do not work with encryption at rest yet: their messages would not be encrypted before \
+                 the commit"
             ),
             EngineError::EncryptedPartitionedStreamUnsupported => write!(
                 f,
-                "partitioned streams (#693) and priority-lane streams (#553) are not supported while \
-                 at-rest encryption is on (#780 phase 3): their PartitionedStream sub-logs are not yet \
-                 threaded through the at-rest crypto seam, so a declare/produce is refused fail-closed \
-                 rather than writing a confidential body in plaintext"
-            ),
-            EngineError::EncryptedSubjectFilterUnsupported => write!(
-                f,
-                "a subscription cannot be filtered by subject while at-rest encryption is on (#780 phase 3): \
-                 encrypted messages are stored without their subject"
+                "streams with partitions or priority levels do not work with encryption at rest yet: their messages \
+                 would not be encrypted"
             ),
         }
     }
@@ -4526,50 +4513,21 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     where
         F: Clone,
     {
-        // The PLAINTEXT default (#780 phase 3): byte-for-byte the historical open, every existing
-        // caller unchanged. Only the opt-in `Engine::open_encrypted` threads a non-default context.
-        Self::open_inner(fs, clock, config, AtRestCrypto::default())
+        Self::open_with_at_rest(fs, clock, config, AtRestCrypto::default())
     }
 
-    /// Opens the engine with LIVE at-rest AEAD encryption (#780 phase 3, the serve hookup): a
-    /// configured write `crypto` means every NEW active segment across the whole engine (the root/default
-    /// stream and every named stream) is created encrypted and every append AEAD-encrypts in place; a
-    /// configured `keyring` decrypts on read and recovery. This threads the SAME opaque context phase 2
-    /// verified through the storage seam (`Log::open_with_at_rest` / `StreamSet::open_with_at_rest`), so
-    /// the resume-reattach fix and every fail-closed guard engage. Passing all-`None` is byte-for-byte
-    /// [`Engine::open`].
+    /// Opens the engine with the encryption `at_rest` (#780), which is the same for all of its streams. Without a key, this
+    /// is [`Engine::open`].
     ///
-    /// The deferred-under-encryption paths fail CLOSED rather than leak: the shared-WAL storage mode is
-    /// refused at open ([`EngineError::EncryptedSharedWalUnsupported`]); transactional prepares are refused
-    /// at their seam ([`EngineError::EncryptedTxnUnsupported`]); the off-actor zero-copy plane and verbatim
-    /// replication stay refused by the always-compiled storage guards. There are no dead letters: a message is
-    /// delivered again until a consumer confirms it, and a copy for a dead-letter exchange is refused
-    /// ([`EngineError::EncryptedDeadLetterUnsupported`]).
+    /// Not everything is encrypted yet. What is not is refused, so that nothing is stored without encryption: streams with
+    /// partitions or priority levels, transactions, and one log for all streams. There are no dead letters either, so a
+    /// message is delivered again until a consumer confirms it.
     ///
     /// # Errors
-    /// As [`Engine::open`], plus [`EngineError::EncryptedSharedWalUnsupported`] on a shared-WAL +
-    /// encryption config, and the storage at-rest guards (a missing key for an encrypted-on-disk log,
-    /// or a plaintext log opened with a key).
-    #[cfg(feature = "encryption")]
-    pub fn open_encrypted(
-        fs: F,
-        clock: C,
-        config: EngineConfig,
-        crypto: Option<std::sync::Arc<ironbus_storage::crypto::SegmentCrypto>>,
-        keyring: Option<std::sync::Arc<ironbus_storage::crypto::KeyRing>>,
-    ) -> Result<Engine<F, C>, EngineError>
-    where
-        F: Clone,
-    {
-        Self::open_inner(fs, clock, config, AtRestCrypto::new(crypto, keyring))
-    }
-
-    /// The shared body behind [`Engine::open`] and [`Engine::open_encrypted`]: opens the engine with the
-    /// given opaque at-rest context (`AtRestCrypto::default()` for the plaintext path). Threading the
-    /// context (always-compiled, `None`-equivalent without the `encryption` feature) through here is what
-    /// lets every existing `Engine::open` call site stay byte-for-byte unchanged.
+    /// As [`Engine::open`] and [`Log::open_with_at_rest`], [`EngineError::EncryptedSharedWalUnsupported`], and
+    /// [`EngineError::EncryptedPartitionedStreamUnsupported`] if there is such a stream already.
     #[allow(clippy::too_many_lines)]
-    fn open_inner(
+    pub fn open_with_at_rest(
         fs: F,
         clock: C,
         config: EngineConfig,
@@ -5119,10 +5077,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         F: Clone,
     {
         let fs_for_streams = fs.clone();
-        // At-rest encryption (#780 phase 3): the root/default stream and the whole stream set are opened
-        // with the SAME opaque at-rest context, so a configured key encrypts EVERY stream through the
-        // phase-2-verified seam (resume-reattach + the fail-closed guards engage), and
-        // `AtRestCrypto::default()` is plaintext.
         let log = Log::open_with_at_rest(fs, clock.clone(), config, at_rest.clone())?;
         // The per-stream recovery summaries are RETURNED (not discarded, #575/#1130) so `open` can
         // fold every named stream's torn-tail / corruption loss events into the recovery-event
@@ -10534,6 +10488,8 @@ mod tests {
 
     mod confirmations;
     mod consumer;
+    #[cfg(feature = "encryption")]
+    mod encryption;
     mod expiry;
     mod filters;
     mod idle;

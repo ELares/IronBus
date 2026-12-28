@@ -8,7 +8,6 @@
 
 use crate::{
     deadline_after, random_id, ClientError, DeliveryTimes, Fetch, Message, SubjectOptions,
-    SubscribeOptions,
 };
 use ironbus_core::request_reply::{self, CorrelationId};
 use ironbus_proto::err::ServerErrorCode;
@@ -185,16 +184,6 @@ impl Request {
     }
 }
 
-/// The same for all messages of a stream. This is for a broker that does not store the subjects of its messages.
-#[must_use]
-pub fn without_filter(options: &SubjectOptions) -> SubscribeOptions {
-    SubscribeOptions {
-        ephemeral: options.ephemeral,
-        only_new: options.only_new,
-        ..SubscribeOptions::default()
-    }
-}
-
 /// The stream that a responder makes for `subject` if there is none yet. Every client comes up with the same name.
 #[must_use]
 pub fn stream_for(subject: &str) -> String {
@@ -248,12 +237,6 @@ fn has_code(answer: &Result<(), ClientError>, codes: &[ServerErrorCode]) -> bool
 #[must_use]
 pub fn is_unbound(answer: &Result<(), ClientError>) -> bool {
     has_code(answer, &[ServerErrorCode::NoStreamForSubject])
-}
-
-/// Whether the broker has refused a subscription because it cannot filter messages by their subjects.
-#[must_use]
-pub fn has_no_filters(answer: &Result<(), ClientError>) -> bool {
-    has_code(answer, &[ServerErrorCode::UnsupportedSubscription])
 }
 
 /// Whether the broker has refused a reply because nobody can ever get it: the subject that the request names is wrong.

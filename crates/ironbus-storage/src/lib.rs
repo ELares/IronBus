@@ -12,13 +12,6 @@ pub mod checkpoint;
 /// the on-disk image of any log that never enables offload (default-OFF, byte-identical).
 pub mod cold;
 pub mod compaction;
-/// Optional at-rest AEAD encryption of segment record payloads (#780, spec
-/// `docs/AT_REST_ENCRYPTION.md`), behind the OPT-IN pure-Rust `encryption` feature. The
-/// cryptographic core: suite selection (AES-256-GCM / ChaCha20-Poly1305 by CPU feature detection),
-/// the deterministic `segment_id || record_counter` nonce, encrypt/decrypt, the key ring, and the
-/// fail-closed raw-key-file loader. Absent from the default build (the on-disk FORMAT support lives in
-/// always-linked `ironbus-core`/`loss`, so a default build still detects and fail-closes on an
-/// encrypted segment).
 #[cfg(feature = "encryption")]
 pub mod crypto;
 /// Finding the damaged records of a segment and the intact ones behind them, so that a read can report the

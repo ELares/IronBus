@@ -465,13 +465,7 @@ pub const KEY_TABLE: &[KeySpec] = &[
         key: "network.enable_admin",
         kind: KeyKind::Bool,
     },
-    // [encryption] — optional at-rest AEAD encryption (#780 phase 3, docs/AT_REST_ENCRYPTION.md). WIRED
-    // keys, feature-gated behind the CLI/server `encryption` cargo feature: a build WITHOUT the feature
-    // refuses these keys fail-closed at resolve (never silently starts plaintext), and a build WITH it
-    // opens the engine's storage encrypted. `key_file` is the raw 32-byte key-file path (the phase-1
-    // fail-closed loader; owner-only perms enforced); `key_id` is its non-zero identifier recorded in
-    // the segment header (never the key); `suite` is `auto` (default: CPU detect) / `aes-256-gcm` /
-    // `chacha20-poly1305`. Encryption is ON iff `key_file` is set.
+    // [encryption] (#780, docs/AT_REST_ENCRYPTION.md). A build without the feature `encryption` refuses to start with them.
     KeySpec {
         key: "encryption.key_file",
         kind: KeyKind::Str,
@@ -479,10 +473,6 @@ pub const KEY_TABLE: &[KeySpec] = &[
     KeySpec {
         key: "encryption.key_id",
         kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "encryption.suite",
-        kind: KeyKind::Str,
     },
     // [observability]: the section is reserved, but this key is wired. `off`, `error`, `warn`, `info`
     // (the default), `debug` or `trace`.
@@ -500,11 +490,6 @@ pub const KEY_TABLE: &[KeySpec] = &[
 /// reject-unknown rule applies only to keys under the WIRED sections in [`KEY_TABLE`].
 #[must_use]
 pub fn is_reserved_section(section: &str) -> bool {
-    // `[encryption]` (#780) is NO LONGER reserved: as of the phase-3 serve hookup its keys
-    // (`encryption.key_file`, `encryption.key_id`, `encryption.suite`) are WIRED into `KEY_TABLE`
-    // above and resolved by the CLI (feature-gated behind `encryption`; a build without the feature
-    // refuses them fail-closed rather than tolerating-and-ignoring them). The remaining reserved
-    // sections' per-key contents are still owned by other issues.
     matches!(section, "observability" | "auth" | "compression")
 }
 

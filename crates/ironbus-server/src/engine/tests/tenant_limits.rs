@@ -89,40 +89,51 @@ fn stored(e: &TestEngine<Fs>) -> u64 {
 
 #[test]
 fn a_message_counts_with_its_size_in_the_log() {
-    let (key, headers) = (b"key", b"headers");
-    let threshold = usize::try_from(XXH3_PAYLOAD_THRESHOLD).unwrap();
-    let just_enough = threshold - key.len() - headers.len();
     for kind in tenant_kinds() {
-        let (mut e, _) = start(&Fs::new(), &config_of(&kind), TenantQuotas::default());
-        (kind.declare)(&mut e).unwrap();
-        for (len, subject) in [
-            (0, ""),
-            (1, ""),
-            (just_enough - 1, ""),
-            (just_enough, ""),
-            (threshold, ""),
-            (5, "s.news"),
-        ] {
-            // The shared log refuses a subject, and a partitioned stream does not store it.
-            let subject = match kind.name {
-                "named" => subject.as_bytes(),
-                _ => b"",
-            };
-            let payload = vec![0xab; len];
-            let message = Append {
-                timestamp_ms: 0,
-                flags: RecordFlags::EMPTY,
-                key,
-                headers,
-                payload: &payload,
-            };
-            let before = kind.log(&e).durable_record_bytes();
-            let expected = e.stored_len(&sid("s"), &message, subject);
-            e.produce_in_stream_with_subject("s", &message, subject)
-                .unwrap();
-            let after = kind.log(&e).durable_record_bytes();
-            assert_eq!(after - before, expected, "{}: {len} {subject:?}", kind.name);
+        let (e, _) = start(&Fs::new(), &config_of(&kind), TenantQuotas::default());
+        check_sizes(e, &kind);
+        #[cfg(feature = "encryption")]
+        if kind.name == "named" {
+            check_sizes(encryption::start(&Fs::new(), &config_of(&kind)), &kind);
         }
+    }
+}
+
+fn check_sizes(mut e: TestEngine<Fs>, kind: &Kind<Fs>) {
+    (kind.declare)(&mut e).unwrap();
+    let (key, headers) = (b"key", b"headers");
+    // From here on, a record has one more checksum. If it is encrypted, there are 84 bytes around it, and it is the body of
+    // another one, for which the same holds.
+    let long = usize::try_from(XXH3_PAYLOAD_THRESHOLD).unwrap() - key.len() - headers.len();
+    for (len, subject) in [
+        (0, ""),
+        (1, ""),
+        (long - 85, ""),
+        (long - 84, ""),
+        (long - 1, ""),
+        (long, ""),
+        (long + 10, ""),
+        (5, "s.news"),
+    ] {
+        // The shared log refuses a subject, and a partitioned stream does not store it.
+        let subject = match kind.name {
+            "named" => subject.as_bytes(),
+            _ => b"",
+        };
+        let payload = vec![0xab; len];
+        let message = Append {
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key,
+            headers,
+            payload: &payload,
+        };
+        let before = kind.log(&e).durable_record_bytes();
+        let expected = e.stored_len(&sid("s"), &message, subject);
+        e.produce_in_stream_with_subject("s", &message, subject)
+            .unwrap();
+        let after = kind.log(&e).durable_record_bytes();
+        assert_eq!(after - before, expected, "{}: {len} {subject:?}", kind.name);
     }
 }
 

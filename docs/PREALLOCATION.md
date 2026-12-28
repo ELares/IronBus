@@ -23,8 +23,7 @@ ZERO-TAIL rule — a provably ALL-ZERO tail is truncated (or, offline, passed ov
 silently as never-written space, and a non-zero tail's REPORTED span (loss event,
 quarantine capture) is bounded at one past its last non-zero byte, never at the extended
 file length. The recycling question is RESOLVED, not deferred: in v1 a segment is never
-recycled, for the at-rest-encryption nonce reason recorded in
-[ADR 0002](adr/0002-segments-never-recycled-in-v1.md).
+recycled, see [ADR 0002](adr/0002-segments-never-recycled-in-v1.md).
 
 It complements [WAL.md](WAL.md) (the file lifecycle and the fsync model) and
 [CONTRACTS.md](CONTRACTS.md) (the frozen 64-byte segment header). The IO seam it builds
@@ -357,25 +356,12 @@ prior life's trailing bytes through the recovery scan (#7). **That proposal is S
 in v1 by [ADR 0002](adr/0002-segments-never-recycled-in-v1.md).** v1 NEVER recycles a
 segment.
 
-### Why recycling is unsafe under at-rest encryption
+### Why an id must not come back
 
-The reason is the at-rest AEAD nonce, not the recovery replay the draft worried about.
-IronBus offers optional encryption at rest (#108,
-[AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md)) with AES-256-GCM or
-ChaCha20-Poly1305, both 96-bit-nonce AEADs. The nonce is DETERMINISTIC:
-
-```
-nonce[96] = segment_id[64] || record_counter[32]
-```
-
-The high 64 bits ARE the `segment_id`. The whole no-reuse argument (AT_REST_ENCRYPTION.md,
-"Deterministic nonce and the no-reuse argument") rests on `segment_id` being unique and
-never recycled: across segments the high 64 bits differ, so no two records under a fixed
-key ever share a nonce. Recycling a `segment_id` under a fixed key would reuse a nonce,
-which is **catastrophic** for both GCM and ChaCha20-Poly1305 (it leaks the keystream XOR
-of two messages and, for GCM, the authentication subkey). A monotonic GENERATION stamp in
-the header does NOT fix this: the nonce is built from `segment_id` alone, so two different
-lives of the same `segment_id` collide on the nonce regardless of any generation field.
+A compacted segment names the highest id that it replaces ([COMPACTION.md](COMPACTION.md)), and the index of a segment
+(`.tindex`) is found by its id. If an id came back, a new segment could be taken for the old one. When this was decided, there
+was one more reason: the nonce of an encrypted record was made of the id. It is random now
+([AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md#the-format)).
 
 ### The v1 resolution
 
@@ -388,11 +374,7 @@ lives of the same `segment_id` collide on the nonce regardless of any generation
 - **No generation stamp is added to the #5 segment header.** The frozen 64-byte
   `SegmentHeader` (CONTRACTS.md) has no `generation` field and gains none: the draft's
   `generation` was the recycle-safety guard, and with recycling forbidden it is
-  unnecessary. The header's reserved bytes `[44, 60)` and one `flags` bit are already
-  spoken for by at-rest encryption (`aead_suite`, `key_id`, the `SEGMENT_ENCRYPTED` bit;
-  AT_REST_ENCRYPTION.md), so NOT spending header space on an unnecessary generation field
-  is also the right framing-stability call. The #5 header offsets and CRC scope stay
-  frozen.
+  unnecessary. The #5 header offsets and CRC scope stay frozen.
 - **The stale-bytes-replay guard the draft wanted from a generation stamp is already
   provided** by per-segment framing: a recycled file's prior-life trailing bytes can never
   be replayed because there is no recycled file. A torn or unwritten tail (including a
@@ -401,30 +383,12 @@ lives of the same `segment_id` collide on the nonce regardless of any generation
   by the never-recycle rule plus the existing torn-tail truncation, with no generation
   field needed.
 
-### Recycling is a v2 concern, gated behind a nonce-safety decision
+### Recycling is a v2 concern
 
 Recycling has no current motivation (the id space is 64 bits; at any realistic edge roll
-rate it never exhausts). If a future v2 ever wants it, ADR 0002 requires it to FIRST solve
-the nonce reuse it would otherwise create, and it would supersede ADR 0002. Two viable v2
-escape hatches exist, and either makes recycling nonce-safe:
-
-- **A per-life random nonce PREFIX in the header.** Store a per-segment random salt in the
-  header and fold it into the nonce derivation, so two lives of the same `segment_id` get
-  different nonces. This needs header space (a new field, hence a format-version bump) and
-  a careful argument that the salt has enough entropy on an edge device whose early-boot
-  RNG may be weak, which is the exact early-boot-entropy risk the current DETERMINISTIC
-  nonce was chosen to avoid (AT_REST_ENCRYPTION.md). So this hatch trades the deterministic
-  no-reuse guarantee for one that depends on RNG quality, a real cost to weigh.
-- **A key rotation on recycle.** Rotation is already new-segments-only
-  (AT_REST_ENCRYPTION.md, "Key-id in the header; rotation is new-segments-only"), so a
-  recycled segment written under a NEW `key_id` reuses the `(segment_id, counter)` nonce
-  space safely, because nonce uniqueness is required only PER KEY. This reuses the shipped
-  rotation machinery and keeps the deterministic nonce, at the cost of forcing a key
-  rotation cadence on the recycle cadence.
-
-This document does not pick between them: per ADR 0002 that is a v2 decision, made only if
-recycling ever earns its keep, and it would be its own ADR superseding 0002. The honest v1
-position is simply: **no recycling, no generation field, fresh monotonic ids forever.**
+rate it never exhausts). A future version that wants it needs an ADR of its own that supersedes ADR 0002, and another way to
+tell the two lives of a segment apart. The honest v1 position is simply: **no recycling, no generation field, fresh monotonic
+ids forever.**
 
 The segment-lifecycle diagram (`docs/diagrams/06-wal-segment-lifecycle.dot`) already marks
 the `RECYCLED` state "deferred, OPEN DECISION / v2 option," consistent with this

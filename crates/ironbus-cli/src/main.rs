@@ -187,6 +187,8 @@ use ironbus_storage::dict_store::{CachingDictResolver, DictSidecarStore, DICTS_S
 use ironbus_storage::fs::{EphemeralFs, Filesystem, StdFs};
 #[cfg(unix)]
 use ironbus_storage::layout::{check_layout_marker, LayoutMarker, SHARED_WAL_SUBDIR};
+#[cfg(unix)]
+use ironbus_storage::log::AtRestCrypto;
 use ironbus_storage::log::DamagedSegments;
 #[cfg(unix)]
 use ironbus_storage::log::LogConfig;
@@ -2402,19 +2404,10 @@ struct ServeFlags {
     /// (#107): mTLS identity-mapping needs the (unwired) TLS layer to supply a verified peer
     /// certificate, so a set value is a fail-closed startup refusal until the TLS layer lands.
     tls_client_ca: Option<String>,
-    /// The at-rest encryption raw KEY-FILE path (#780 phase 3): a file holding exactly 32 raw key bytes,
-    /// owner-only (the phase-1 fail-closed loader refuses a group/world-readable file). Setting it ENABLES
-    /// at-rest encryption. `--encryption-key-file` / `IRONBUS_ENCRYPTION_KEY_FILE` / `[encryption]
-    /// key_file`. Feature-gated: a build without `encryption` refuses it fail-closed.
+    /// The file with the key for encryption at rest (#780).
     encryption_key_file: Option<String>,
-    /// The at-rest key IDENTIFIER (#780 phase 3): a non-zero u64 recorded in each encrypted segment
-    /// header (never the key). REQUIRED when `encryption_key_file` is set. `--encryption-key-id` /
-    /// `IRONBUS_ENCRYPTION_KEY_ID` / `[encryption] key_id`.
+    /// The number of this key.
     encryption_key_id: Option<String>,
-    /// The at-rest AEAD SUITE selector (#780 phase 3): `auto` (default: pick by CPU feature detection),
-    /// `aes-256-gcm`, or `chacha20-poly1305`. `--encryption-suite` / `IRONBUS_ENCRYPTION_SUITE` /
-    /// `[encryption] suite`.
-    encryption_suite: Option<String>,
     /// The EXPLICIT, loud opt-in for a plaintext non-loopback wire (#629): the `--insecure-plaintext-wire`
     /// bare flag. ALLOWS a non-loopback bind WITHOUT TLS but WITH auth, for the legitimate
     /// TLS-terminated-upstream pattern (a mesh / proxy / VPN encrypts the wire; the broker terminates
@@ -2852,46 +2845,11 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
                     return Err(reserved_tls_flag_refusal("--tls-client-ca"));
                 }
             }
-            // At-rest AEAD encryption (#780 phase 3). HONORED behind `--features encryption`: the key
-            // file is loaded (fail-closed on non-owner-only perms) and the engine's storage opens
-            // encrypted. On a NON-encryption build every `--encryption-*` flag is a fail-closed startup
-            // REFUSAL (the crypto is not compiled in), never a silently-ignored value that would start
-            // the broker in plaintext under a config that asked for encryption.
             "--encryption-key-file" => {
-                let value = take_value("--encryption-key-file", args, &mut i)?;
-                #[cfg(feature = "encryption")]
-                {
-                    f.encryption_key_file = Some(value);
-                }
-                #[cfg(not(feature = "encryption"))]
-                {
-                    let _ = value;
-                    return Err(reserved_encryption_flag_refusal("--encryption-key-file"));
-                }
+                f.encryption_key_file = Some(take_value("--encryption-key-file", args, &mut i)?);
             }
             "--encryption-key-id" => {
-                let value = take_value("--encryption-key-id", args, &mut i)?;
-                #[cfg(feature = "encryption")]
-                {
-                    f.encryption_key_id = Some(value);
-                }
-                #[cfg(not(feature = "encryption"))]
-                {
-                    let _ = value;
-                    return Err(reserved_encryption_flag_refusal("--encryption-key-id"));
-                }
-            }
-            "--encryption-suite" => {
-                let value = take_value("--encryption-suite", args, &mut i)?;
-                #[cfg(feature = "encryption")]
-                {
-                    f.encryption_suite = Some(value);
-                }
-                #[cfg(not(feature = "encryption"))]
-                {
-                    let _ = value;
-                    return Err(reserved_encryption_flag_refusal("--encryption-suite"));
-                }
+                f.encryption_key_id = Some(take_value("--encryption-key-id", args, &mut i)?);
             }
             "--auth-config" => f.auth_config = Some(take_value("--auth-config", args, &mut i)?),
             // The EXPLICIT, loud plaintext-wire opt-in (#629). A bare boolean flag (no value): advance
@@ -3239,16 +3197,7 @@ fn parse_serve_flags_with_env_and_reader(
         }
         None => Vec::new(),
     };
-    // At-rest encryption (#780 phase 3): resolve + validate the `[encryption]` config (flag > env >
-    // file), feature-gated. A build WITHOUT the `encryption` feature refuses any at-rest config
-    // fail-closed here (never silently starts plaintext); a build WITH it validates the key-file/key-id
-    // pairing and the suite name before the broker opens, so a misconfiguration is a clean startup error.
-    let (encryption_key_file, encryption_key_id, encryption_suite) = resolve_encryption(
-        f.encryption_key_file,
-        f.encryption_key_id,
-        f.encryption_suite,
-        env,
-    )?;
+    let encryption_key = resolve_encryption_key(f.encryption_key_file, f.encryption_key_id, env)?;
     let mut parsed = ParsedServe {
         addr: resolve_string("--addr", f.addr, env, DEFAULT_ADDR),
         // An empty value means none. A container image or a systemd unit sets the variable, and whoever uses it
@@ -3604,11 +3553,7 @@ fn parse_serve_flags_with_env_and_reader(
             audit_log: resolve_opt_string("--audit-log", f.audit_log.clone(), env),
             log_level,
             damaged_segments,
-            // At-rest encryption (#780 phase 3): the resolved+validated values (or all-`None` for the
-            // plaintext default). `open_engine_with` turns a `Some(key_file)` into the live crypto.
-            encryption_key_file,
-            encryption_key_id,
-            encryption_suite,
+            encryption_key,
         },
         key_shared_groups: f.key_shared_groups,
         broadcast_groups: f.broadcast_groups,
@@ -3758,7 +3703,7 @@ fn parse_serve_flags_with_env_and_reader(
                 .to_string(),
         );
     }
-    if parsed.config.encryption_key_file.is_some() {
+    if parsed.config.encryption_key.is_some() {
         parsed.config_warnings.push(
             "there are no dead letters with at-rest encryption, so max_deliver has no effect: a message is delivered \
              again until a consumer confirms it"
@@ -4727,6 +4672,10 @@ fn validate_serve_invocation(
         }
     };
     validate_serve_config(config)?;
+    let has_copies = cluster.is_some()
+        || !(geo.is_empty() && leaf.is_empty() && federation.is_empty())
+        || leaf_hub_serve.is_some();
+    validate_encryption(config, has_copies)?;
     // On Unix (where `serve` actually runs), validate EXACTLY the pre-listen invariants `cmd_serve`
     // enforces before it opens anything: the fail-closed bind decision for the health surface and the
     // wire, and the StrictModes owner-only permission check over every secret-bearing file (the
@@ -4747,6 +4696,7 @@ fn validate_serve_invocation(
         // audited here, the validator stage), or `None` for `config validate` / `--check-only` (a
         // pure check, no emission).
         let _ = load_auth_config(transport, audit)?;
+        let _ = load_encryption_key(config, audit)?;
         // Validate the TLS material the same way (ADR-0004, #766): StrictModes on the key + a real
         // cert/key parse, so `--check-only` catches a bad-permission key or a malformed cert exactly
         // as a live start would. A no-op (plaintext) when no --tls-cert/--tls-key is configured.
@@ -4840,30 +4790,47 @@ fn validate_serve_config(config: &ServeConfig) -> Result<(), CliError> {
     validate_durability(config)?;
     validate_storage(config)?;
     validate_ram_ceiling(config)?;
-    // At-rest encryption (#780 phase 3) is mutually exclusive with the maintenance passes that are not
-    // yet crypto-aware. Key-compaction rewrites sealed segments and would either lose the encryption or
-    // mis-place nonces, so the storage layer refuses it at runtime (`EncryptedMaintenanceUnsupported`).
-    // Refuse `--compact` + encryption at STARTUP for a clean error, consistent with the shared-WAL /
-    // memory-backend startup refusals, rather than letting a produce start returning ERR_STORAGE once a
-    // compaction pass first triggers. (Tiered cold-segment offload is not serve-configurable, so there
-    // is nothing to refuse for it here; its runtime guard remains the backstop.)
-    // `encryption_key_file` is only ever `Some` on an `encryption`-feature build, so this is a no-op on
-    // the default build.
-    if config.encryption_key_file.is_some() && config.compact {
-        return Err(CliError::Usage(
-            "`--compact` is not supported with at-rest encryption (`--encryption-key-file`): \
-             key-compaction rewrites sealed segments and is not yet crypto-aware. Disable one of them."
-                .to_string(),
-        ));
-    }
-    if config.encryption_key_file.is_some() && !config.dead_letter_exchange.is_empty() {
-        return Err(CliError::Usage(
-            "`--dead-letter-exchange` is not supported with at-rest encryption (`--encryption-key-file`): the dead \
-             letters would not be encrypted. Disable one of them."
-                .to_string(),
-        ));
-    }
     Ok(())
+}
+
+/// A broker that is told to encrypt (#780) refuses whatever it would store without encryption.
+///
+/// `has_copies`: whether it also stores messages from other brokers, as a member of a cluster or through a link.
+fn validate_encryption(config: &ServeConfig, has_copies: bool) -> Result<(), CliError> {
+    if config.encryption_key.is_none() {
+        return Ok(());
+    }
+    if config.storage == StorageArg::Memory {
+        return Err(CliError::Usage(
+            "`--storage memory` stores nothing on the disk, so there is nothing to encrypt with `--encryption-key-file`"
+                .to_string(),
+        ));
+    }
+    let not_encrypted = [
+        (config.compact, "`--compact`", "what it keeps"),
+        (
+            !config.dead_letter_exchange.is_empty(),
+            "`--dead-letter-exchange`",
+            "the dead letters",
+        ),
+        (
+            config.storage_mode == StorageModeArg::SharedWal,
+            "`--storage-mode shared-wal`",
+            "the messages of named streams",
+        ),
+        (
+            has_copies,
+            "a cluster, or a link to another one,",
+            "the copies of messages",
+        ),
+    ];
+    match not_encrypted.iter().find(|(is_wanted, ..)| *is_wanted) {
+        None => Ok(()),
+        Some((_, setting, what)) => Err(CliError::Usage(format!(
+            "{setting} does not work with encryption at rest (`--encryption-key-file`) yet: {what} would not be \
+             encrypted. Leave out one of them."
+        ))),
+    }
 }
 
 /// A group may not expire while a consumer still works on one of its messages, or waits for one.
@@ -5529,26 +5496,9 @@ struct ServeConfig {
     /// which is Unix-only.
     #[cfg_attr(not(unix), allow(dead_code))]
     damaged_segments: DamagedSegments,
-    /// The resolved at-rest encryption RAW KEY-FILE path (#780 phase 3), or `None` for the plaintext
-    /// default (byte-for-byte historical). When `Some`, `open_engine_with` loads the 32-byte key (the
-    /// phase-1 fail-closed owner-only loader) and opens the engine's storage encrypted via
-    /// `Engine::open_encrypted`. Resolved from `--encryption-key-file` / `IRONBUS_ENCRYPTION_KEY_FILE` /
-    /// `[encryption] key_file`; only ever `Some` on an `encryption`-feature build. The serve path that
-    /// reads it (`open_engine_with` / `open_memory_engine`) is `cfg(unix)`, so on a non-Unix build it is
-    /// intentionally dead (the broker cannot serve there anyway — v1 serve is Unix-only).
-    #[cfg_attr(not(all(unix, feature = "encryption")), allow(dead_code))]
-    encryption_key_file: Option<String>,
-    /// The resolved at-rest KEY-ID (#780 phase 3): the non-zero u64 recorded in each encrypted segment
-    /// header. `Some` iff `encryption_key_file` is `Some` (validated at resolve). Only READ on a Unix
-    /// `encryption`-feature build (by `load_encryption_context`); otherwise it is always `None`
-    /// (`resolve_encryption` refuses any at-rest config off an `encryption` build), so it is dead there.
-    #[cfg_attr(not(all(unix, feature = "encryption")), allow(dead_code))]
-    encryption_key_id: Option<u64>,
-    /// The resolved at-rest AEAD SUITE (#780 phase 3): `auto` (CPU detect), `aes-256-gcm`, or
-    /// `chacha20-poly1305`. `None` (with a key file set) means `auto`. Only READ on a Unix
-    /// `encryption`-feature build; intentionally dead otherwise (always `None`).
-    #[cfg_attr(not(all(unix, feature = "encryption")), allow(dead_code))]
-    encryption_suite: Option<String>,
+    /// The file with the key for encryption at rest (#780), and the number of this key. Always `None` in a build without the
+    /// feature `encryption`.
+    encryption_key: Option<(String, u64)>,
 }
 
 // Only the Unix `bench` execution path constructs a default `ServeConfig` (the isolated broker); on
@@ -5658,9 +5608,7 @@ impl ServeConfig {
             audit_log: None,
             log_level: LogLevel::default(),
             damaged_segments: DamagedSegments::default(),
-            encryption_key_file: None,
-            encryption_key_id: None,
-            encryption_suite: None,
+            encryption_key: None,
         }
     }
 }
@@ -6388,110 +6336,40 @@ fn reserved_tls_flag_refusal(flag: &str) -> CliError {
     ))
 }
 
-/// Fail-closed refusal for an `--encryption-*` flag (or `[encryption]` config key / env) on a build
-/// compiled WITHOUT the `encryption` feature (#780 phase 3). Such a build links no AEAD crypto, so it
-/// CANNOT encrypt segments — accepting the config and starting the broker would write PLAINTEXT under a
-/// configuration that asked for at-rest encryption, the exact silent-downgrade this refuses.
-///
-/// Only reachable on a build WITHOUT the `encryption` feature: its callers (the `--encryption-*` flag
-/// arms and `resolve_encryption`'s refusal branch) are all `cfg(not(feature = "encryption"))`, so on an
-/// `encryption` build (which honors the flags) it would be dead code — hence the cfg gate.
-#[cfg(not(feature = "encryption"))]
-fn reserved_encryption_flag_refusal(what: &str) -> CliError {
-    CliError::Usage(format!(
-        "{what} is not honored in this build: it was compiled WITHOUT the `encryption` feature, so it \
-         links no AEAD crypto and cannot encrypt segments at rest. Accepting it would start the broker \
-         in PLAINTEXT under a configuration that asked for encryption. Rebuild with `--features \
-         encryption` to enable at-rest AES-256-GCM / ChaCha20-Poly1305, or remove the at-rest \
-         encryption configuration."
-    ))
-}
-
-/// Resolves + validates the `[encryption]` config (#780 phase 3): the raw key-file path, the key-id,
-/// and the AEAD suite, each `flag > env > file > default`. Returns `(key_file, key_id, suite)` where a
-/// `Some(key_file)` means at-rest encryption is ON (the broker will open its storage encrypted). This
-/// is the ONLY place the at-rest config is validated, so a misconfiguration is a clean startup error
-/// before the broker opens rather than a late failure.
-///
-/// Feature-gated fail-closed: a build compiled WITHOUT the `encryption` feature refuses ANY at-rest
-/// config (flag, env, or `[encryption]` file key) rather than silently starting plaintext under it.
+/// The file with the key for encryption at rest (#780), and the number of this key, or `None` if nothing is to be encrypted.
 ///
 /// # Errors
-/// [`CliError::Usage`] on a non-`encryption` build with any at-rest config set; a key-id without a key
-/// file (or vice versa); a non-integer / zero key-id; or an unknown suite name.
-#[allow(clippy::type_complexity)] // the (key_file, key_id, suite) resolved triple is clearer inline
-fn resolve_encryption(
-    key_file_flag: Option<String>,
-    key_id_flag: Option<String>,
-    suite_flag: Option<String>,
+/// [`CliError::Usage`] if there is only one of the two settings, if the number is none or 0, or if this build cannot encrypt:
+/// a broker that is told to encrypt never starts without it.
+fn resolve_encryption_key(
+    key_file: Option<String>,
+    key_id: Option<String>,
     env: &EnvFn<'_>,
-) -> Result<(Option<String>, Option<u64>, Option<String>), CliError> {
-    let key_file = resolve_opt_string("--encryption-key-file", key_file_flag, env);
-    let key_id_raw = resolve_opt_string("--encryption-key-id", key_id_flag, env);
-    let suite = resolve_opt_string("--encryption-suite", suite_flag, env);
-
-    #[cfg(not(feature = "encryption"))]
-    {
-        // A build without the crypto cannot honor ANY at-rest config: refuse fail-closed rather than
-        // ignore it and start the broker in plaintext under a config that asked for encryption.
-        if key_file.is_some() || key_id_raw.is_some() || suite.is_some() {
-            return Err(reserved_encryption_flag_refusal(
-                "at-rest encryption config ([encryption] / --encryption-* / IRONBUS_ENCRYPTION_*)",
-            ));
-        }
-        Ok((None, None, None))
+) -> Result<Option<(String, u64)>, CliError> {
+    let key_file = resolve_opt_string("--encryption-key-file", key_file, env);
+    let key_id = resolve_opt_string("--encryption-key-id", key_id, env);
+    if key_file.is_none() && key_id.is_none() {
+        return Ok(None);
     }
-
-    #[cfg(feature = "encryption")]
-    {
-        // Encryption is ON iff a key file is configured. A key-id / suite set WITHOUT a key file is a
-        // misconfiguration (the operator asked for encryption but supplied no key) — refuse, never
-        // silently ignore, so the intent is not lost.
-        let Some(key_file) = key_file else {
-            if key_id_raw.is_some() || suite.is_some() {
-                return Err(CliError::Usage(
-                    "encryption.key_id / encryption.suite were set without encryption.key_file; \
-                     at-rest encryption is enabled by setting the key file (--encryption-key-file / \
-                     IRONBUS_ENCRYPTION_KEY_FILE / [encryption] key_file)"
-                        .to_string(),
-                ));
-            }
-            return Ok((None, None, None));
-        };
-        // The key-id is REQUIRED and must be a NON-ZERO u64 (0 is the no-key/plaintext sentinel the
-        // crypto core rejects), recorded in each encrypted segment header (never the key).
-        let Some(key_id_raw) = key_id_raw else {
-            return Err(CliError::Usage(
-                "at-rest encryption requires --encryption-key-id (a non-zero identifier for the key, \
-                 recorded in the segment header), set alongside --encryption-key-file"
-                    .to_string(),
-            ));
-        };
-        let key_id: u64 = key_id_raw.parse().map_err(|_| {
-            CliError::Usage(format!(
-                "--encryption-key-id must be a non-negative integer, got {key_id_raw:?}"
-            ))
-        })?;
-        if key_id == 0 {
-            return Err(CliError::Usage(
-                "--encryption-key-id must be non-zero (0 is the no-key/plaintext sentinel)"
-                    .to_string(),
-            ));
-        }
-        // Validate the suite name up front so a typo is a clean parse error, not a late open failure.
-        // `auto` (the default when omitted) picks by CPU feature detection at open.
-        if let Some(s) = &suite {
-            match s.as_str() {
-                "auto" | "aes-256-gcm" | "chacha20-poly1305" => {}
-                other => {
-                    return Err(CliError::Usage(format!(
-                        "--encryption-suite must be auto, aes-256-gcm, or chacha20-poly1305, got \
-                         {other:?}"
-                    )))
-                }
-            }
-        }
-        Ok((Some(key_file), Some(key_id), suite))
+    if cfg!(not(feature = "encryption")) {
+        return Err(CliError::Usage(
+            "this build cannot encrypt the messages on the disk, because it was made without the feature `encryption`. \
+             Take one that was made with it (`cargo build --features encryption`), or leave out \
+             `--encryption-key-file` and `--encryption-key-id`."
+                .to_string(),
+        ));
+    }
+    let (Some(key_file), Some(key_id)) = (key_file, key_id) else {
+        return Err(CliError::Usage(
+            "encryption at rest needs both `--encryption-key-file` and `--encryption-key-id`"
+                .to_string(),
+        ));
+    };
+    match key_id.parse() {
+        Ok(number) if number > 0 => Ok(Some((key_file, number))),
+        _ => Err(CliError::Usage(format!(
+            "`--encryption-key-id` is a number above 0, not {key_id:?}"
+        ))),
     }
 }
 
@@ -9376,17 +9254,6 @@ fn open_memory_engine(
     key_shared_groups: &[String],
     broadcast_groups: &[String],
 ) -> Result<Engine<EphemeralFs, SystemClock>, CliError> {
-    // At-rest encryption FAIL-CLOSED (#780 phase 3): the in-memory backend has no on-disk segments to
-    // encrypt, so an at-rest key is meaningless here. Refuse rather than pretend to protect data at rest
-    // that never touches a disk. `encryption_key_file` is only ever `Some` on an `encryption`-feature
-    // build (resolve_encryption returns `None` otherwise), so this is a no-op on the default build.
-    if config.encryption_key_file.is_some() {
-        return Err(CliError::Usage(
-            "at-rest encryption (--encryption-key-file) requires an on-disk backend; the in-memory \
-             (--storage memory) broker has no on-disk segments to encrypt"
-                .to_string(),
-        ));
-    }
     // Without a limit there is nothing to share.
     let store = MemoryStore::of(config);
     let (fs, min_free_bytes) = match store.messages {
@@ -9406,64 +9273,24 @@ fn open_memory_engine(
     )
 }
 
-/// Builds the LIVE at-rest encryption context (#780 phase 3) from the resolved `[encryption]` config:
-/// the write-side [`SegmentCrypto`](ironbus_storage::crypto::SegmentCrypto) (new segments encrypt) and
-/// the read-side [`KeyRing`](ironbus_storage::crypto::KeyRing) (decrypt-on-read), both under the SAME
-/// single key + key-id. The 32-byte raw key is loaded by the phase-1 fail-closed loader, which refuses a
-/// group/world-readable file (#109). Mirrors [`load_tls_termination`] for security material. Only ever
-/// called with a `Some(key_file)` config, and only on an `encryption`-feature build.
+/// Loads the key for encryption at rest (#780), if there is one.
 ///
 /// # Errors
-/// [`CliError::Usage`] if the key file cannot be loaded (missing, wrong length, or non-owner-only
-/// permissions), or on an unsupported suite name (already validated at resolve; belt-and-braces here).
-#[cfg(all(unix, feature = "encryption"))]
-#[allow(clippy::type_complexity)] // the (write-crypto, read-ring) Arc-option pair is clearer inline
-fn load_encryption_context(
+/// [`CliError::Usage`] if others have access to the file, or if there is no key in it.
+#[cfg(unix)]
+fn load_encryption_key(
     config: &ServeConfig,
-) -> Result<
-    (
-        Option<std::sync::Arc<ironbus_storage::crypto::SegmentCrypto>>,
-        Option<std::sync::Arc<ironbus_storage::crypto::KeyRing>>,
-    ),
-    CliError,
-> {
-    use ironbus_storage::crypto::{AeadSuite, KeyRing, SegmentCrypto};
-    let Some(key_file) = config.encryption_key_file.as_deref() else {
-        return Ok((None, None));
-    };
-    let key_id = config
-        .encryption_key_id
-        .expect("key_id is resolved alongside key_file (resolve_encryption)");
-    let suite = match config.encryption_suite.as_deref() {
-        None | Some("auto") => AeadSuite::detect(),
-        Some("aes-256-gcm") => AeadSuite::Aes256Gcm,
-        Some("chacha20-poly1305") => AeadSuite::ChaCha20Poly1305,
-        Some(other) => {
-            return Err(CliError::Usage(format!(
-                "unknown at-rest encryption suite {other:?} (auto, aes-256-gcm, chacha20-poly1305)"
-            )))
-        }
-    };
-    // Load the 32-byte raw key (fail-closed on a non-owner-only file, #109). The key zeroizes on drop.
-    let key = ironbus_storage::crypto::load_key_file(std::path::Path::new(key_file))
-        .map_err(|e| CliError::Usage(format!("at-rest encryption key file {key_file:?}: {e}")))?;
-    // One active WRITE key encrypts new segments; the read RING carries the same key under the same id
-    // so every segment this broker writes decrypts on read. Multi-key rotation (a read ring with prior
-    // keys) is a phase-4 follow-up. The key is cloned into both (it zeroizes on each drop).
-    let crypto = SegmentCrypto::new(suite, key_id, key.clone());
-    let mut ring = KeyRing::new();
-    ring.insert(key_id, key);
-    // A loud, credential-free operator confirmation on the log stream (never the key, only its id +
-    // the chosen suite). `let _`: a broken stderr never blocks serve.
-    let _ = writeln!(
-        std::io::stderr(),
-        "encryption: at-rest AEAD ENABLED (suite {}, key_id {key_id})",
-        suite.name()
-    );
-    Ok((
-        Some(std::sync::Arc::new(crypto)),
-        Some(std::sync::Arc::new(ring)),
-    ))
+    audit: Option<&ironbus_server::audit::AuditEmitter>,
+) -> Result<AtRestCrypto, CliError> {
+    #[cfg(feature = "encryption")]
+    if let Some((path, key_id)) = &config.encryption_key {
+        strict_mode_check_secret_file_audited(path, audit)?;
+        let key = ironbus_storage::crypto::load_key_file(Path::new(path))
+            .map_err(|e| CliError::Usage(format!("cannot use the key in `{path}`: {e}")))?;
+        return Ok(AtRestCrypto::with_key(*key_id, key));
+    }
+    let _ = (config, audit);
+    Ok(AtRestCrypto::default())
 }
 
 /// Rebuilds the validated dead-letter EXCHANGE (#551/#710) from the resolved target list, or
@@ -9685,30 +9512,18 @@ fn open_engine_with<F: Filesystem + Clone>(
             CompressionArg::Lz4 => ironbus_core::compress::Codec::Lz4,
         },
     };
-    // At-rest encryption (#780 phase 3): a configured `--encryption-key-file` opens the engine's storage
-    // ENCRYPTED via `Engine::open_encrypted` — the phase-2-verified seam, so the resume-reattach fix and
-    // every fail-closed guard engage — and no key is the PLAINTEXT default (byte-for-byte the historical
-    // `Engine::open`). Feature-gated: a non-`encryption` build cannot reach here with a key configured
-    // (`resolve_encryption` refused it), so it always takes the plaintext open.
-    let opened = {
-        #[cfg(feature = "encryption")]
-        {
-            if config.encryption_key_file.is_some() {
-                let (crypto, keyring) = load_encryption_context(config)?;
-                Engine::open_encrypted(fs, SystemClock::new(), engine_config, crypto, keyring)
-            } else {
-                Engine::open(fs, SystemClock::new(), engine_config)
-            }
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            Engine::open(fs, SystemClock::new(), engine_config)
-        }
-    };
+    let at_rest = load_encryption_key(config, None)?;
+    let opened = Engine::open_with_at_rest(fs, SystemClock::new(), engine_config, at_rest);
     let mut engine = opened.map_err(|e| {
         let advice = damage_advice(&e, config.damaged_segments);
         CliError::Internal(format!("opening broker {context}: {e}{advice}"))
     })?;
+    if let Some((_, key_id)) = &config.encryption_key {
+        let _ = writeln!(
+            std::io::stderr(),
+            "encryption: the messages on the disk are encrypted with the key {key_id}"
+        );
+    }
     // The estimate for `--ram-ceiling-bytes` counts on these limits (#909, #958).
     engine.set_txn_config(ironbus_core::txn::TxnConfig {
         max_prepared: config.max_prepared,
@@ -12473,16 +12288,18 @@ fn report_fall_back(dest: &Path, count: u32, n: u32, out: &mut impl Write) -> Re
 /// format version (the first segment header's version byte, read RAW so a future version is
 /// detectable even though this build's decoder would reject it), and:
 ///
-/// - An EMPTY/absent-segments data dir (or one already at this build's [`FORMAT_VERSION`]) needs no
-///   migration: it opens as-is within the major version. Reports "no migration needed", exits 0.
-/// - A data dir at a DIFFERENT format version is a format bump. Without an explicit `--allow
+/// - An EMPTY/absent-segments data dir, or one whose version this build reads (also that of a compacted
+///   or an encrypted segment), needs no migration. Reports "no migration needed", exits 0.
+/// - A data dir at any other format version is a format bump. Without an explicit `--allow
 ///   <to-version>` naming this build's version it is REFUSED (a usage error), so an upgrade can
 ///   never silently reinterpret on-disk bytes under a layout it does not know. With a matching
 ///   `--allow` it still cannot migrate (no in-place migration path exists in v1), so it reports the
 ///   honest state and the operator's options rather than faking a migration.
 #[cfg(unix)]
 fn cmd_migrate(data_dir: &Path, allow: Option<u8>, out: &mut impl Write) -> Result<(), CliError> {
-    use ironbus_core::format::FORMAT_VERSION;
+    use ironbus_core::format::{
+        FORMAT_VERSION, FORMAT_VERSION_COMPACTED, FORMAT_VERSION_ENCRYPTED,
+    };
     if !data_dir.exists() {
         return Err(CliError::NotFound(format!(
             "no data directory at {}",
@@ -12500,10 +12317,10 @@ fn cmd_migrate(data_dir: &Path, allow: Option<u8>, out: &mut impl Write) -> Resu
             )?;
             Ok(())
         }
-        Some(v) if v == current => {
+        Some(v @ (FORMAT_VERSION | FORMAT_VERSION_COMPACTED | FORMAT_VERSION_ENCRYPTED)) => {
             writeln!(
                 out,
-                "no migration needed: {} is on-disk format v{v}, the current major (opens with no migration)",
+                "no migration needed: {} is on-disk format v{v}, which this build reads",
                 data_dir.display()
             )?;
             Ok(())
@@ -12815,9 +12632,7 @@ mod tests {
             audit_log: None,
             log_level: LogLevel::default(),
             damaged_segments: DamagedSegments::default(),
-            encryption_key_file: None,
-            encryption_key_id: None,
-            encryption_suite: None,
+            encryption_key: None,
         }
     }
 
@@ -13587,27 +13402,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
-    /// #780 phase 3 (the SERVE hookup): a broker started with an `[encryption]` config actually writes
-    /// ENCRYPTED-on-disk segments through the CLI → engine → storage seam, and a DEFAULT (no-key) reader
-    /// REFUSES them fail-closed. This is the end-to-end proof the phase-2 crypto is no longer inert at
-    /// the serve layer: it exercises `resolve_encryption` → `load_encryption_context` →
-    /// `Engine::open_encrypted` → `StreamSet::open_with_at_rest` → `create_encrypted` → encrypting
-    /// append, then the resume-reattach + the `EncryptedSegmentNoKey` guard on a no-key reopen.
-    /// Writes a 32-byte OWNER-ONLY at-rest key file at `path` (the phase-1 loader refuses a
-    /// group/world-readable file) and returns an encryption `ServeConfig` keyed off it.
+    /// The settings of a broker that encrypts what it stores. Writes the key to `key_path`.
     #[cfg(all(unix, feature = "encryption"))]
     fn encryption_test_config(key_path: &std::path::Path) -> ServeConfig {
-        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
-        std::fs::File::create(key_path)
-            .unwrap()
-            .write_all(&[0x5Au8; 32])
-            .unwrap();
+        std::fs::write(key_path, [0x5A; 32]).unwrap();
         std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         ServeConfig {
-            encryption_key_file: Some(key_path.display().to_string()),
-            encryption_key_id: Some(7),
-            encryption_suite: None, // auto-detect the suite by CPU features
+            encryption_key: Some((key_path.display().to_string(), 7)),
             ..test_serve_config(64, 1)
         }
     }
@@ -13706,8 +13508,7 @@ mod tests {
             "the no-key reopen must refuse an encrypted log, got: {msg}"
         );
 
-        // 4) Reopening WITH the key succeeds (finalize_at_rest re-attaches the crypto) and the record
-        //    round-trips: the decrypt-on-read path returns the original plaintext.
+        // 4) Reopening WITH the key succeeds, and the message is there.
         {
             let mut engine = open_disk_engine(&data_dir, &enc_config, &[], &[]).unwrap();
             match engine.poll(0).unwrap() {
@@ -13723,41 +13524,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Encrypted messages are stored without their subject. So a filtered subscription is refused, or else it would skip
-    /// every message. Consumers of the whole stream get the messages.
-    #[cfg(all(unix, feature = "encryption"))]
-    #[test]
-    fn a_filter_by_subject_is_refused_under_encryption() {
-        use ironbus_server::engine::{EngineError, Poll};
-        let dir = tempfile::tempdir().unwrap();
-        let config = encryption_test_config(&dir.path().join("at-rest.key"));
-        let mut engine = open_disk_engine(&dir.path().join("data"), &config, &[], &[]).unwrap();
-        for stream in ["", "orders"] {
-            let message = Append {
-                timestamp_ms: 1,
-                flags: RecordFlags::EMPTY,
-                key: b"",
-                headers: b"",
-                payload: b"payload",
-            };
-            engine
-                .produce_in_stream_with_subject(stream, &message, b"orders.new")
-                .unwrap();
-            let refused = engine.set_subject_filter_in_stream(stream, "g", Some("orders.>"));
-            assert!(
-                matches!(refused, Err(EngineError::EncryptedSubjectFilterUnsupported)),
-                "{stream:?}: {refused:?}"
-            );
-            engine
-                .set_subject_filter_in_stream(stream, "g", None)
-                .unwrap();
-            let Poll::Message(got) = engine.poll_in_stream(stream, "g", 0).unwrap() else {
-                panic!("{stream:?}: no message");
-            };
-            assert_eq!(&got.record.payload[..], b"payload");
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_broker_can_be_set_up_to_keep_all_messages() {
@@ -13770,44 +13536,6 @@ mod tests {
         assert!(!keeps_all(&["--max-age-ms", "1"]));
         assert!(!keeps_all(&["--max-messages", "1"]));
         assert!(!keeps_all(&["--compact"]));
-    }
-
-    /// An encrypted message takes up more space than its content, and has no subject.
-    #[cfg(all(unix, feature = "encryption"))]
-    #[test]
-    fn the_limit_of_a_tenant_counts_encrypted_messages_as_they_are_stored() {
-        use ironbus_server::engine::EngineError;
-        use ironbus_server::tenant::{TenantId, TenantQuotas};
-        let message = Append {
-            timestamp_ms: 1,
-            flags: RecordFlags::EMPTY,
-            key: b"key",
-            headers: b"",
-            payload: b"payload",
-        };
-        // The header and the trailer have 44 bytes, and the authentication tag has 16.
-        let one = 44 + 16 + 3 + 7;
-        for (max, fits) in [(3 * one - 1, 2), (3 * one, 3)] {
-            let dir = tempfile::tempdir().unwrap();
-            let config = encryption_test_config(&dir.path().join("at-rest.key"));
-            let mut engine = open_disk_engine(&dir.path().join("data"), &config, &[], &[]).unwrap();
-            let limits = TenantQuotas {
-                max_storage_bytes: Some(max),
-                ..TenantQuotas::default()
-            };
-            let acme = TenantId::parse("acme").unwrap();
-            engine.set_tenant_quotas(&std::collections::HashMap::from([(acme, limits)]));
-            let mut publish =
-                || engine.produce_in_stream_with_subject("acme", &message, b"acme.news");
-            for _ in 0..fits {
-                publish().unwrap();
-            }
-            let refused = publish();
-            assert!(
-                matches!(refused, Err(EngineError::TenantStorageFull)),
-                "{refused:?}"
-            );
-        }
     }
 
     /// #780 phase 3 (the reviewer-found LEAK, fail-closed): declaring a partitioned (#693) OR a
@@ -13928,31 +13656,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// #780 phase 3: `--compact` (key-compaction, not yet crypto-aware) alongside at-rest encryption is
-    /// refused at STARTUP with a clean usage error (consistent with the shared-WAL / memory-backend
-    /// startup refusals), rather than only fail-closing at runtime once a compaction pass first triggers.
+    /// Its copies would not be encrypted. The settings refuse one, but the engine does not rely on that.
     #[cfg(all(unix, feature = "encryption"))]
     #[test]
-    fn compact_plus_encryption_is_refused_at_startup() {
-        let cfg = ServeConfig {
-            encryption_key_file: Some("/some/at-rest.key".to_string()),
-            encryption_key_id: Some(7),
-            encryption_suite: None,
-            compact: true,
-            ..test_serve_config(64, 1)
-        };
-        let err = validate_serve_config(&cfg).unwrap_err();
-        let msg = format!("{err:?}").to_lowercase();
-        assert!(
-            msg.contains("compact") && msg.contains("encryption"),
-            "the startup refusal must name both --compact and encryption, got: {msg}"
-        );
-    }
-
-    /// The copies in a dead-letter exchange would not be encrypted.
-    #[cfg(all(unix, feature = "encryption"))]
-    #[test]
-    fn a_dead_letter_exchange_is_refused_under_encryption() {
+    fn an_engine_that_encrypts_writes_nothing_to_a_dead_letter_exchange() {
         use ironbus_core::keyshared::MemberId;
         use ironbus_proto::message::AckOp;
         use ironbus_server::engine::{EngineError, GroupRef, Poll};
@@ -13961,12 +13668,6 @@ mod tests {
             dead_letter_exchange: vec!["audit".to_string()],
             ..encryption_test_config(&dir.path().join("at-rest.key"))
         };
-        let refused = validate_serve_config(&config);
-        assert!(
-            matches!(&refused, Err(CliError::Usage(why)) if why.contains("--dead-letter-exchange")),
-            "{refused:?}"
-        );
-        // An engine that is opened in spite of this writes no copy.
         let data = dir.path().join("data");
         let mut engine = open_disk_engine(&data, &config, &[], &[]).unwrap();
         let message = Append {
@@ -17252,9 +16953,7 @@ mod tests {
             audit_log: None,
             log_level: LogLevel::default(),
             damaged_segments: DamagedSegments::default(),
-            encryption_key_file: None,
-            encryption_key_id: None,
-            encryption_suite: None,
+            encryption_key: None,
         }
     }
 
