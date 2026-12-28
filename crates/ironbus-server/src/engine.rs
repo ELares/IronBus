@@ -816,9 +816,12 @@ pub enum EngineError {
         /// Why, as it goes on after "because".
         reason: String,
     },
-    /// The log of the transactions has stopped, because its last records may not be on the disk. So the broker can neither take a
-    /// new transaction nor write down what became of one. Everything else goes on.
-    TransactionsStopped {
+    /// A log that is not one of a stream has stopped, because its last records may not be on the disk. If it is that of the
+    /// transactions, the broker can neither take a new one nor write down what became of one. If it is one of dead letters, no
+    /// more can be stored there. Everything else goes on.
+    LogStopped {
+        /// What the log is for.
+        what: &'static str,
         /// Why ([`Log::freeze_reason`]).
         reason: String,
     },
@@ -1099,10 +1102,10 @@ impl core::fmt::Display for EngineError {
             EngineError::StreamUnavailable { name, reason } => {
                 write!(f, "stream {name:?} is not available, because {reason}")
             }
-            EngineError::TransactionsStopped { reason } => {
+            EngineError::LogStopped { what, reason } => {
                 write!(
                     f,
-                    "transactions are not available until the broker is restarted ({reason})"
+                    "{what} are not available until the broker is restarted ({reason})"
                 )
             }
             EngineError::StreamExists {
@@ -1959,10 +1962,11 @@ struct LogThrottles {
     tenant_storage: Throttle,
     abandoned: Throttle,
     unfinished: Throttle,
+    dead_letters: Throttle,
 }
 
-/// How often one of the steps that follow a commit has failed since the broker started. No message was
-/// affected: those are safe on disk before.
+/// How often the broker has failed at one of the things that it does beside storing and delivering messages, since it started.
+/// No message was lost, and each is tried again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HousekeepingFailures {
     /// Deleting segments that are no longer needed.
@@ -1976,6 +1980,8 @@ pub struct HousekeepingFailures {
     pub positions: u64,
     /// Deleting what is no longer needed of the transactions.
     pub transactions: u64,
+    /// Copying a message to the dead letters. It stays with its group until that is done.
+    pub dead_letters: u64,
 }
 
 /// The durable counters-snapshot format version (#98). A future field addition bumps this only if
@@ -6885,7 +6891,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// The number of streams that are not available, or that take no messages ([`EngineError::StreamUnavailable`]). The log of
-    /// the transactions counts like a stream ([`EngineError::TransactionsStopped`]).
+    /// the transactions counts like a stream ([`EngineError::LogStopped`]).
     #[must_use]
     pub fn unavailable_streams(&self) -> usize {
         let transactions = usize::from(self.why_transactions_stopped().is_some());

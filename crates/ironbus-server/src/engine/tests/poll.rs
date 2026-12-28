@@ -276,9 +276,10 @@ fn a_message_that_cannot_be_kept_holds_up_no_others() {
             rig.settles(&token, AckOp::Nack);
             disk.set_free(0);
             for attempt in 0..3 {
-                let refused = rig.try_poll();
-                let is_full = refused.as_ref().is_err_and(EngineError::is_at_capacity);
-                assert!(is_full, "{name}: {refused:?}");
+                let passed = rig.poll();
+                assert!(matches!(passed, Poll::Passed), "{name}: {passed:?}");
+                let failures = rig.e.housekeeping_failures().dead_letters;
+                assert_eq!(failures, u64::from(3 * round + attempt + 1), "{name}");
                 if attempt == 0 {
                     let other = rig.take(second, 1);
                     rig.settles(&other, AckOp::Ack);

@@ -1223,10 +1223,10 @@ fn a_consumer_that_does_not_keep_up_gets_fewer_messages_at_a_time() {
     }
 }
 
-/// A group gives up on a message once its copy is stored. If nothing can be stored any more, the connection ends, because
-/// the group would never get past the message.
+/// A group gives up on a message once its copy is stored. If nothing can be stored any more, its consumers still get the
+/// other messages.
 #[test]
-fn a_connection_ends_if_its_group_cannot_give_up_on_a_message() {
+fn a_consumer_goes_on_if_its_group_cannot_give_up_on_a_message() {
     for kind in KINDS {
         for verb in [FrameType::Flow, FrameType::Fetch] {
             let config = EngineConfig {
@@ -1234,22 +1234,19 @@ fn a_connection_ends_if_its_group_cannot_give_up_on_a_message() {
                 ..test_config()
             };
             let (fs, control) = FaultFs::new(InMemoryFs::new());
-            let broker = Broker::open(kind, fs, config, 2);
+            let broker = Broker::open(kind, fs, config, 4);
             let mut consumer = broker.consumer();
-            assert_eq!(consumer.get_by(verb, 10).len(), 2, "{kind}, {verb:?}");
+            assert_eq!(consumer.get_by(verb, 2).len(), 2, "{kind}, {verb:?}");
             broker.wait(30);
             let frames = decode_all(&consumer.ask(verb, 1));
             assert_eq!(frames[0].0, FrameType::DeadLetter, "{kind}, {verb:?}");
             control.set_fail_sync(true);
-            let mut out = Vec::new();
-            let ended = consumer
-                .session
-                .process(&broker.e, &request(verb, 1), &mut out);
-            let is_fatal = matches!(ended, Err(SessionError::EngineFatal(_)));
-            assert!(is_fatal, "{kind}, {verb:?}: {ended:?}");
-            let (frame_type, body) = one_response(&out);
-            assert_eq!(frame_type, FrameType::Err, "{kind}, {verb:?}");
-            assert_eq!(body, b"fatal storage error", "{kind}, {verb:?}");
+            // Now the second one cannot be given up.
+            let got: Vec<Token> = (0..4).flat_map(|_| consumer.get_by(verb, 1)).collect();
+            assert_eq!(got.len(), 2, "{kind}, {verb:?}: {got:?}");
+            for token in got {
+                assert_eq!(consumer.settle(AckOp::Ack, token), 1, "{kind}, {verb:?}");
+            }
         }
     }
 }
@@ -1518,9 +1515,10 @@ fn a_message_that_cannot_be_rejected_stays_with_its_consumer() {
     }
 }
 
-/// After a failed sync, the log for rejected messages takes no more of them until a restart. So the connection ends.
+/// After a failed sync, the log for rejected messages takes no more of them until a restart. The consumer hears that, and can do
+/// something else with the message.
 #[test]
-fn a_connection_ends_if_no_message_can_be_rejected_any_more() {
+fn a_consumer_hears_that_no_message_can_be_rejected_any_more() {
     for kind in KINDS {
         let config = EngineConfig {
             dead_letter_exchange: Some(DeadLetterExchange::new(["rejected"]).unwrap()),
@@ -1532,12 +1530,15 @@ fn a_connection_ends_if_no_message_can_be_rejected_any_more() {
         let tokens = consumer.get(10);
         assert_eq!(consumer.settle(AckOp::Term, tokens[0]), 1, "{kind}");
         control.set_fail_sync(true);
-        let mut out = Vec::new();
-        let request = ack_frame(AckOp::Term, tokens[1]);
-        let ended = consumer.session.process(&broker.e, &request, &mut out);
-        assert!(matches!(ended, Err(SessionError::EngineFatal(_))), "{kind}");
-        let (frame_type, body) = one_response(&out);
-        assert_eq!(frame_type, FrameType::Err, "{kind}");
-        assert_eq!(body, b"fatal storage error", "{kind}");
+        for _ in 0..2 {
+            let reply = consumer.send(&ack_frame(AckOp::Term, tokens[1]));
+            let (frame_type, body) = one_response(&reply);
+            assert_eq!(frame_type, FrameType::Err, "{kind}");
+            let refusal = decode_err_body(&body);
+            assert_eq!(refusal.code, Some(ServerErrorCode::Storage), "{kind}");
+            let why = "dead letters are not available until the broker is restarted";
+            assert!(refusal.message.starts_with(why), "{kind}: {refusal:?}");
+        }
+        assert_eq!(consumer.settle(AckOp::Ack, tokens[1]), 1, "{kind}");
     }
 }

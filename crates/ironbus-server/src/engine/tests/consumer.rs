@@ -747,6 +747,70 @@ fn a_message_is_not_rejected_before_each_target_has_it() {
     }
 }
 
+/// After a failed sync, nobody knows which dead letters are on the disk. So they stay closed until the next start, but consumers
+/// keep their connections, and get everything else.
+#[test]
+fn dead_letters_that_have_stopped_do_not_stop_their_group() {
+    for kind in kinds() {
+        let name = kind.name;
+        let (fs, control) = FaultFs::new(Fs::new());
+        let config = || EngineConfig {
+            max_open_streams: 1,
+            ..with_targets(config(10, 1))
+        };
+        let mut rig = Rig::new(kind, fs.clone(), config());
+        for number in 2..4 {
+            rig.kind.publish(&mut rig.e, number).unwrap();
+        }
+        let first = rig.take(0, 1);
+        rig.settles(&first, AckOp::Term);
+        let second = rig.take(1, 1);
+        control.set_fail_sync(true);
+        for step in ["sync", "stopped", "closed"] {
+            let context = format!("{name}, {step}");
+            if step == "closed" {
+                publish_to(&mut rig.e, "other", b"");
+            }
+            let group = group_of(&rig.kind);
+            let refused = rig.e.settle(&group, CONSUMER, &second, AckOp::Term, 0);
+            control.set_fail_sync(false);
+            let error = refused.unwrap_err();
+            assert!(!error.is_fatal(), "{context}: {error}");
+            assert_eq!(error.code().as_str(), "ERR_STORAGE", "{context}");
+            let text = error.to_string();
+            let is_clear =
+                text.starts_with("dead letters are not available until the broker is restarted (");
+            assert!(is_clear, "{context}: {text}");
+            assert_eq!(rig.hold(&second), Hold::InTime, "{context}");
+        }
+        assert_eq!(rig.e.housekeeping_failures().dead_letters, 3, "{name}");
+        let third = rig.take(2, 1);
+        rig.settles(&third, AckOp::Ack);
+        // The time for the second message is over, and it would be given up now.
+        rig.clock.advance_monotonic_nanos(30);
+        let passed = rig.poll();
+        assert!(matches!(passed, Poll::Passed), "{name}: {passed:?}");
+        rig.take(3, 1);
+        assert_eq!(rig.position(), 1, "{name}");
+
+        let Rig { kind, e, .. } = rig;
+        drop(e);
+        let mut rig = Rig::open(kind, fs.clone(), config());
+        // If the stream was closed, its position is saved, and also that the second message was delivered as often as it may.
+        for _ in rig.position()..2 {
+            match rig.poll() {
+                Poll::Message(again) => rig.settles(&again.token, AckOp::Term),
+                other => assert!(matches!(other, Poll::Parked { .. }), "{name}: {other:?}"),
+            }
+        }
+        for target in TARGETS {
+            let kept = rig.dead_letters(&fs, target);
+            let kept: Vec<_> = kept.iter().map(|(number, ..)| *number).collect();
+            assert_eq!(kept, [0, 1], "{name}, {target}");
+        }
+    }
+}
+
 /// Consumers that keep up get more messages at a time, and those that do not get fewer, whatever stream they read.
 #[test]
 fn what_consumers_do_moves_the_egress_limit() {

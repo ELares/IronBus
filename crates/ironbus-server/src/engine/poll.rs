@@ -515,9 +515,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 record,
                 reason,
             } => {
-                self.bury(log, name, token.offset, deliveries, &record, reason)?;
                 let offset = token.offset;
-                Ok(Poll::Parked { offset, record })
+                let buried = self.bury(log, name, offset, deliveries, &record, reason);
+                // If that has failed, nobody has to wait for it: the others can go on with the messages after this one.
+                Ok(buried.map_or(Poll::Passed, |()| Poll::Parked { offset, record }))
             }
             Found::Gap { from, to, cause } => Ok(match cause {
                 Cause::Deleted => self.truncated(stream, name, from.get(), to.get()),
