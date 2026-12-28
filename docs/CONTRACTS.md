@@ -1289,15 +1289,9 @@ crate), and strictly validates a `[durability]`/`[storage]`/`[retention]`/`[back
 default. The shared literal grammar (durations `{ms,s,m,h,d}`, binary byte sizes
 `{B,KiB,MiB,GiB,TiB}`, unit-required, decimal-SI rejected, overflow-checked), the
 reject-unknown-key-with-a-did-you-mean rule, `--allow-unknown-config`, and the coupled-set
-validators live in `ironbus-core::config`; the immutable `Arc<EffectiveConfig>` plus the
-atomic re-read RELOAD (validate the whole config, reject a cold-key change atomically, swap
-only on success) are in `ironbus-cli`. The hot/cold/coupled reload classes are enforced by
-that re-read engine. The engine runs as a startup self-check when `--config` is set, and it
-ALSO has a runtime trigger now: SIGHUP re-reads the `--config` file and applies the
-LIVE-reloadable subset (the consumer-safe retention bounds, the disk-full policy and the log level) to the
-running engine without dropping connections, while a restart-required key change is reported
-on stderr but not applied live (#380, refs #88). A cold-key change (segment size, data dir) is
-rejected. SIGINT/SIGTERM remain the graceful stop (#195). The MUTATING wire `CONFIG SET` admin verbs need the #106 auth and
+validators live in `ironbus-core::config`. SIGHUP reads the file again
+([CONFIG.md](CONFIG.md#what-a-reload-does), #380).
+SIGINT/SIGTERM remain the graceful stop (#195). The MUTATING wire `CONFIG SET` admin verbs need the #106 auth and
 are deferred (no unauthenticated remote config mutation). See the discrepancies section.
 
 ### EngineConfig (runtime config struct)
@@ -1631,11 +1625,8 @@ code; the code is canonical.
   `flag > env > FILE > default`). The repository carries the pure-Rust `toml` dependency. The
   DEFERRED residuals are the MUTATING wire `CONFIG SET`/`SAVE` admin verbs (they change runtime
   state and need the #106 connection-scoped auth, so there is no unauthenticated remote config
-  mutation surface). The read of the
-  materialized config ships, and the validate-whole-then-swap re-read RELOAD engine ships both as a
-  startup self-check and on a runtime trigger: SIGHUP invokes it at runtime (#380, refs #88),
-  re-reading `--config` and applying the live subset (the retention bounds, the disk-full policy and the log level)
-  to the running engine, with restart-required keys reported on stderr but not applied live.
+  mutation surface). The read of the materialized config ships, and so does
+  [a reload](CONFIG.md#what-a-reload-does) with SIGHUP (#380).
 
 ---
 
@@ -1761,9 +1752,8 @@ code today. They are aspirational and MUST NOT be treated as a current byte cont
 - **RecoveryReport and SkipEvent.** Not implemented as drafted; `LossReport`/`LossEvent`
   is the shipped artifact (see the discrepancies).
 - **TOML Config document.** IMPLEMENTED (#382): the `--config` file, the literal grammar, the
-  strict typed-key validation, the coupled-set validators, and the immutable-config atomic reload
-  engine ship (the engine runs as a startup self-check, and SIGHUP now re-reads `--config` at
-  runtime to apply the live subset, #380, refs #88). The deferred half is the
+  strict typed-key validation, the coupled-set validators, and
+  [a reload](CONFIG.md#what-a-reload-does) with SIGHUP (#380) ship. The deferred half is the
   authed mutating wire `CONFIG SET`/`SAVE` verbs (#106). See the discrepancies section.
 - **Wire verbs from the draft with no implementation:** the auth handshake fields in
   `Connect` (`auth_method`, `auth_blob`, `stream_id`, `max_frame_size`), the `Info`

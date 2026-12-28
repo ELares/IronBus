@@ -1363,7 +1363,7 @@ fn sighup_reloads_retention_live_reports_restart_required_and_does_not_stop_the_
 
     // The restart-required max_connections change was reported as NOT applied to the running broker.
     let restart_warn = wait_for_log(&log, Duration::from_secs(5), |l| {
-        l.contains("RESTART-REQUIRED") && l.contains("max_connections")
+        l.contains("`backpressure.max_connections` needs a restart")
     });
     assert!(
         restart_warn.is_some(),

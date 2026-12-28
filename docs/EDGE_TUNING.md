@@ -22,10 +22,8 @@ profile the default stays `balanced` (exactly the compiled-in `DEFAULT_*` set,
 
 The TOML config FILE (`serve --config <path>`) is also SHIPPED (#382), on the
 precedence `flag > env > FILE > default`; the env-var layer (`IRONBUS_<FLAG>`)
-sits between flags and the file as before. The validate-whole-then-swap re-read
-RELOAD engine ships too, running as a startup self-check AND on a runtime trigger:
-SIGHUP re-reads `--config` at runtime and applies the live-reloadable subset (the
-retention bounds + the disk-full policy) to the running broker (#380). The other
+sits between flags and the file as before. SIGHUP
+[reads the file again](CONFIG.md#what-a-reload-does) (#380). The
 residual on that surface is the MUTATING wire `CONFIG SET`/`SAVE` admin verbs,
 which wait on the #106 connection-scoped auth (#380). The refuse-to-boot RAM guard (#115) is wired
 too: with `--ram-ceiling-bytes` set (which `edge-tiny` does, to 64 MiB), a
@@ -194,11 +192,7 @@ default) when acked data must survive a reboot.
 - **#19**: ratifies the write-amplification target against a measured baseline
   on the reference edge device.
 - **#380 / #106**: the MUTATING wire `CONFIG SET` / `SAVE` admin verbs (the
-  runtime config-change surface) wait on connection-scoped auth. The
-  validate-whole-then-swap `--config` re-read engine ships (#382) and runs both
-  as a startup self-check and on a runtime trigger: SIGHUP re-reads `--config` at
-  runtime and applies the live-reloadable subset (the retention bounds + the
-  disk-full policy) to the running broker (#380).
+  runtime config-change surface) wait on connection-scoped auth.
 - **#12 write-path wiring**: DONE (#387 runtime, #430 wiring). `serve
   --compression lz4` (the default) compresses each compressible payload of 64
   bytes or more on the produce path; `dump` shows the real stored codec and

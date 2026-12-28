@@ -12,12 +12,9 @@ IronBus resolves its configuration from `serve` command-line flags, `IRONBUS_*`
 environment variables, and a `--config <path>` TOML FILE, on the precedence
 `flag > env > FILE > default` (the `data_dir` lifecycle and the env mapping are
 specified in [CLI.md](CLI.md)). The TOML config FILE, the named PROFILES, the
-strict typed-key + literal-grammar + coupled-set validation, and the
-immutable-config atomic re-read RELOAD engine are all now IMPLEMENTED (#87,
-#382); the reload engine runs as a validate-whole-then-swap startup self-check
-AND on a runtime trigger: SIGHUP re-reads the `--config` file and applies the
-live-reloadable subset (the retention bounds, the disk-full policy and the log level) to the
-running broker, restart-required keys reported but not applied live (#380). The other remaining residual is the MUTATING wire
+strict typed-key + literal-grammar + coupled-set validation, and a reload of the file
+in a running broker ([SIGHUP](#what-a-reload-does)) are all IMPLEMENTED (#87, #382, #380).
+The remaining residual is the MUTATING wire
 `CONFIG SET`/`SAVE` admin verbs, which need the #106 connection-scoped auth
 (there is no unauthenticated remote config mutation surface). Each layer is tagged with the issue that owns it, and the
 boundary between what ships and what is still specified is drawn explicitly
@@ -68,7 +65,7 @@ Read this first, because it frames every table below.
 | `data_dir` create-if-absent + probe-write + fatal-if-unwritable, single-broker lock | SHIPPED (#89) | [CLI.md](CLI.md) |
 | The TOML config FILE and its parser (`serve --config <path>`) | SHIPPED (#382) | [#85](https://github.com/ELares/IronBus/issues/85), `config_file.rs` |
 | The named PROFILES (`edge-tiny` / `balanced` / `throughput`), the `--profile` flag, and the materialized-config log | SHIPPED (#87) | [#87](https://github.com/ELares/IronBus/issues/87), `main.rs` |
-| The immutable `Arc<EffectiveConfig>` + the atomic validate-whole-then-swap re-read RELOAD engine | SHIPPED ([#382](https://github.com/ELares/IronBus/issues/382)/[#380](https://github.com/ELares/IronBus/issues/380)): startup self-check + SIGHUP runtime re-read applying the live subset (retention + disk-full); mutating wire verbs await #106 | [#88](https://github.com/ELares/IronBus/issues/88), `config_reload.rs` |
+| [A reload](#what-a-reload-does) of the file in a running broker (SIGHUP) | SHIPPED (#380) | [#380](https://github.com/ELares/IronBus/issues/380), `reload.rs` |
 | The MUTATING wire admin `CONFIG SET`/`SAVE` verbs (need auth) | **SPECIFIED here, NOT implemented** | [#380](https://github.com/ELares/IronBus/issues/380) (needs auth) |
 | Secret redaction in config dumps | **SPECIFIED, NOT implemented** (env mapping IS shipped) | [#89](https://github.com/ELares/IronBus/issues/89) |
 | The typed key table, the literal grammar parser, and coupled-set validation | SHIPPED (#382) | [#86](https://github.com/ELares/IronBus/issues/86), `ironbus-core::config` |
@@ -76,10 +73,7 @@ Read this first, because it frames every table below.
 The honest one-line summary: the same knob surface is reachable via flags, env
 vars, AND a `--config` TOML FILE on the SHIPPED `flag > env > FILE > default`
 precedence; the strict typed-key validation, the shared literal grammar, the
-coupled-set validators, and the immutable-config + atomic re-read RELOAD engine are
-wired (#382), the reload engine running as a startup self-check AND on a runtime
-trigger (SIGHUP re-reads `--config` and applies the live subset — the retention bounds
-+ the disk-full policy + the log level; restart-required keys reported but not applied live, #380).
+coupled-set validators, and [a reload](#what-a-reload-does) with SIGHUP are wired (#382, #380).
 The remaining residual is the MUTATING
 wire `CONFIG SET`/`SAVE` admin verbs, which need the #106 connection-scoped auth
 (no unauthenticated remote config mutation). [CONTRACTS.md](CONTRACTS.md) records the same boundary from the
@@ -182,27 +176,21 @@ HOT / COLD / COUPLED reload class. Every SHIPPED knob's name and default is the
 real one, cited to its constant; a knob that is named in the #14 design but is
 not a field yet is **SPECIFIED-NOT-YET-A-FIELD** with its owning issue.
 
-Reload-class legend (the live-reload semantics owned by
-[#88](https://github.com/ELares/IronBus/issues/88)):
+The last column says what a change of the setting in the file needs:
 
-- **COLD**: changing it requires a restart. Layout-affecting or
-  open-time-immutable keys (segment size, data dir) are COLD because changing
-  them live could strand segments; this is a Resilient-first choice, stated in
-  the #14 second-pass resolution.
-- **HOT**: a reload applies it to the running broker without a restart. These are the
-  limits for retention, `disk_full_policy` and `log_level`.
-- **COUPLED**: must be validated (and changed) as a SET with its partners; a
-  reload that touches one member re-validates the whole set before any member is
-  applied (see [section 4](#4-coupled-set-validation-rules)).
+- **COLD**: a restart.
+- **HOT**: a reload. These are the limits for retention, `disk_full_policy` and `log_level`.
+- **COUPLED**: its value has to fit the values of others ([section 4](#4-coupled-set-validation-rules)).
 
-The reload engine ships (#382): the immutable `Arc<EffectiveConfig>` and the atomic
-re-read RELOAD enforce the COLD/HOT distinction in the class column below (a COLD-key
-change across a reload is rejected atomically, leaving the running config unchanged).
-The engine runs as a validate-whole-then-swap startup self-check AND on a runtime
-trigger: SIGHUP re-reads `--config` and applies the live-reloadable subset (the
-retention bounds, the disk-full policy and the log level) to the running broker, with restart-required
-keys reported but not applied live ([#380](https://github.com/ELares/IronBus/issues/380)).
-Also still deferred are the MUTATING wire `CONFIG SET`/`SAVE` admin verbs, which need the #106 auth.
+#### What a reload does
+
+With SIGHUP (`systemctl reload ironbus`), a running broker finds out what its settings would be if it started
+now: with the same flags and environment variables, and with the file as it is. If it would not start with them,
+nothing changes, and it says why. Otherwise the HOT ones count at once. It names each of the others that has
+changed in the file since the start, because that needs a restart, and those that do not count because a flag or
+an environment variable sets the same thing
+([#380](https://github.com/ELares/IronBus/issues/380)). Without `--config`, a reload does nothing. There are no
+requests yet that change settings; they need the #106 auth.
 
 A setting of `serve` that has no name in these tables has no key in the file. It can only be a flag or an
 environment variable ([CLI.md](CLI.md#serve-online-unix-only-in-v1)).
@@ -763,7 +751,7 @@ flush_max_bytes = "1MiB"           # the interval-level unsynced-byte trigger
 async_loss_ack = false             # the explicit data-loss acknowledgement for async/none
 
 [storage]
-segment_size = "64MiB"             # --max-segment-bytes; COLD (a reload may not change it)
+segment_size = "64MiB"             # --max-segment-bytes; COLD (needs a restart)
 data_dir = "/var/lib/ironbus"      # --data-dir; created 0700 if absent (#89); COLD
 max_total_bytes = "0B"             # 0 = unlimited (a plain integer 0 is also accepted)
 
@@ -895,8 +883,7 @@ The implementation status and the issues that own each layer:
   and the TOML config-file parser. SHIPPED (#382).** `serve --config <path>`
   whole-reads, parses (the pure-Rust `toml` crate), flattens, strictly validates,
   and slots the file between env and default (`flag > env > FILE > default`), in
-  `crates/ironbus-cli/src/config_file.rs`. The atomic `Arc<EffectiveConfig>` load
-  and the re-read RELOAD swap ship in `config_reload.rs`. The crash-safe SAVE
+  `crates/ironbus-cli/src/config_file.rs`. The crash-safe SAVE
   (temp + fsync + rename + dir-fsync, comment-preserving) ties to the mutating
   admin surface and is the remaining #380/#106 residual.
 - **[#86](https://github.com/ELares/IronBus/issues/86): the typed key table, the
@@ -913,14 +900,8 @@ The implementation status and the issues that own each layer:
   startup log line are implemented in `main.rs`. A profile content change is a
   documented breaking change (a `PROFILE_SCHEMA_VERSION` bump and a CHANGELOG entry).
 - **[#88](https://github.com/ELares/IronBus/issues/88)/[#380](https://github.com/ELares/IronBus/issues/380):
-  the hot/cold/coupled reload engine and the runtime admin `CONFIG` verbs. PARTLY
-  SHIPPED (#382).** The immutable `Arc<EffectiveConfig>` (read via one atomic
-  pointer load), the cold/hot key classification, and the atomic re-read RELOAD
-  (validate the whole config, reject a cold-key change atomically, swap only on
-  success) ship in `config_reload.rs`; the engine runs as a startup self-check
-  AND on a runtime trigger: SIGHUP re-reads `--config` and applies the live-reloadable
-  subset (the retention bounds + the disk-full policy) to the running broker, restart-required
-  keys reported but not applied live ([#380](https://github.com/ELares/IronBus/issues/380)). The read-only
+  the reload and the runtime admin `CONFIG` verbs. PARTLY SHIPPED.**
+  [The reload](#what-a-reload-does) ships in `reload.rs`, and the read-only
   `/admin` introspection endpoint (`--enable-admin`) ships. The MUTATING
   `CONFIG SET/SAVE` verbs change runtime state and need the
   [#106](https://github.com/ELares/IronBus/issues/106) connection-scoped auth, so

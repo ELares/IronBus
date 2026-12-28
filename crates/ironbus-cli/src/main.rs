@@ -71,15 +71,8 @@ mod top;
 /// grammar and the coupled-set validator live in `ironbus_core::config`; this module is the IO.
 mod config_file;
 
-/// The immutable effective-config + atomic RELOAD engine (#380, #382, the no-auth part): the
-/// `Arc<EffectiveConfig>` behind a single safe swap point, read via one refcount bump on the path
-/// that needs it, and the re-read RELOAD that validates the whole candidate, rejects a cold-key
-/// change atomically, and swaps ONLY on full success (a broken reload keeps the old config). The
-/// MUTATING wire `CONFIG SET` verbs need the #106 auth and are NOT here (no unauthenticated remote
-/// mutation surface); this is the safe local re-read reload path only. SIGHUP invokes it at runtime
-/// (the #380 trigger): the signal thread re-reads `--config` and applies the live-reloadable subset
-/// to the running engine. It also runs once at startup as a validate-whole self-check.
-mod config_reload;
+/// Reading the settings again while the broker runs (SIGHUP, #380).
+mod reload;
 
 /// The OPT-IN `dict` subcommand group (#357, `docs/DICTIONARY_LIFECYCLE.md`): `dict train` (ZDICT
 /// training over a per-type sample corpus, emitting a content-named dictionary and a `--json`
@@ -1748,30 +1741,6 @@ fn resolve_bool(flag: &str, cli_set: bool, env: &EnvFn<'_>) -> Result<bool, CliE
     }
 }
 
-/// Which LIVE-reloadable keys were PINNED by a higher-precedence layer (a CLI `--flag` or an
-/// `IRONBUS_*` env var) at startup (#380). A pinned key MUST NOT be overridden by a re-read config
-/// FILE on a SIGHUP reload: the documented precedence is `flag > env > FILE`, and flags/env are
-/// fixed for the process lifetime, so the file (the lowest of the three) cannot lower a flag/env-set
-/// retention bound out from under the operator. Computed once at resolution time (where the raw flag
-/// `Option`s and the env seam are in scope) and carried to the reload path; an unpinned reloadable
-/// key takes the re-read file value, matching "SIGHUP re-reads the file".
-#[derive(Debug, Clone, Copy, Default)]
-#[allow(clippy::struct_excessive_bools)] // each bool is an INDEPENDENT per-key pin (which startup
-                                         // layer set that key), not a state machine; a flat set of
-                                         // flags is the right shape, mirroring ServeConfig's bools.
-struct ReloadPins {
-    /// `retention.max_retained_bytes` was set by `--max-retained-bytes` or `IRONBUS_MAX_RETAINED_BYTES`.
-    max_retained_bytes: bool,
-    /// `retention.max_age_ms` was set by `--max-age-ms` or `IRONBUS_MAX_AGE_MS`.
-    max_age_ms: bool,
-    /// `retention.max_messages` was set by `--max-messages` or `IRONBUS_MAX_MESSAGES`.
-    max_messages: bool,
-    /// `backpressure.disk_full_policy` was set by `--disk-full-policy` or `IRONBUS_DISK_FULL_POLICY`.
-    disk_full_policy: bool,
-    /// `observability.log_level` was set by `--log-level` or `IRONBUS_LOG_LEVEL`.
-    log_level: bool,
-}
-
 /// The fully-parsed `serve` invocation: the assembled tuning config plus the connection-level
 /// arguments (the bind address, the optional data dir and health address, the declared
 /// `key_shared` groups, and the declared broadcast groups) that are not part of [`ServeConfig`].
@@ -1794,15 +1763,8 @@ struct ParsedServe {
     /// coupled-set "retention requested but every limit is 0" check, which fires only on an explicit
     /// request. False with no `--config`.
     retention_requested: bool,
-    /// The `--config` path (#382), threaded to `cmd_serve` so the immutable-config + reload handle
-    /// can RE-READ the file on a reload (the safe re-read trigger). `None` with no `--config`.
-    config_path: Option<String>,
-    /// The `--allow-unknown-config` flag (#86), threaded to `cmd_serve` so a re-read reload applies
-    /// the SAME unknown-key policy as the startup load. False with no `--config`.
-    allow_unknown_config: bool,
-    /// Which live-reloadable keys were pinned by a flag/env at startup (#380), so a SIGHUP file
-    /// re-read does not override them (the `flag > env > FILE` precedence). All false with no flag/env.
-    reload_pins: ReloadPins,
+    /// What the broker needs to read its settings again, if there is a `--config` file.
+    reload: Option<reload::Origin>,
     /// The validated metadata-cluster config (#684, V2-C1), built from `--cluster-id` +
     /// `--cluster-peer`. `None` (no cluster flags) is the SINGLE-NODE DEFAULT: `cmd_serve` then
     /// never starts a [`ClusterRuntime`], so the on-disk layout, the threads, and the
@@ -1851,6 +1813,26 @@ struct ParsedServe {
     /// bind invariant against it (a non-loopback `--addr` requires TLS material AND an auth identity,
     /// validated pre-listen) and loads the identity table from it.
     transport: TransportSecurityFlags,
+}
+
+impl ParsedServe {
+    /// Checks all that `serve` checks before it does anything, without doing anything.
+    fn validate(&self) -> Result<(), CliError> {
+        validate_serve_invocation(
+            &self.addr,
+            self.data_dir.as_deref(),
+            &self.config,
+            self.health_addr.as_deref(),
+            self.cluster.as_ref(),
+            &self.geo,
+            &self.leaf,
+            &self.federation,
+            self.leaf_hub_serve.as_deref(),
+            &self.transport,
+            None,
+        )?;
+        Ok(())
+    }
 }
 
 /// The raw transport-security flag references (#629/#631/#633), before the bind guard validates them.
@@ -2006,19 +1988,7 @@ fn run_serve(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         // StrictModes checks), then report ok and exit 0 — with NO side effect (no listener, no lock,
         // no engine). An invalid config returns the SAME typed `CliError` (nonzero, frozen usage code)
         // a real serve would, so `--check-only` is a faithful dry-run.
-        validate_serve_invocation(
-            &parsed.addr,
-            parsed.data_dir.as_deref(),
-            &parsed.config,
-            parsed.health_addr.as_deref(),
-            parsed.cluster.as_ref(),
-            &parsed.geo,
-            &parsed.leaf,
-            &parsed.federation,
-            parsed.leaf_hub_serve.as_deref(),
-            &parsed.transport,
-            None,
-        )?;
+        parsed.validate()?;
         writeln!(
             out,
             "ok: serve config is valid (--check-only; broker not started)"
@@ -2040,11 +2010,7 @@ fn run_serve(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         &parsed.cluster_peer_clients,
         parsed.leaf_hub_serve.as_deref(),
         &parsed.transport,
-        ReloadSource {
-            config_path: parsed.config_path.as_deref(),
-            allow_unknown_config: parsed.allow_unknown_config,
-            reload_pins: parsed.reload_pins,
-        },
+        parsed.reload.as_ref(),
         out,
     )
 }
@@ -2074,19 +2040,7 @@ fn run_config(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
                 .collect();
             let env = |name: &str| std::env::var(name).ok();
             let parsed = parse_serve_flags_with_env(&rest, &env)?;
-            validate_serve_invocation(
-                &parsed.addr,
-                parsed.data_dir.as_deref(),
-                &parsed.config,
-                parsed.health_addr.as_deref(),
-                parsed.cluster.as_ref(),
-                &parsed.geo,
-                &parsed.leaf,
-                &parsed.federation,
-                parsed.leaf_hub_serve.as_deref(),
-                &parsed.transport,
-                None,
-            )?;
+            parsed.validate()?;
             writeln!(out, "ok: serve config is valid")?;
             Ok(())
         }
@@ -2094,21 +2048,6 @@ fn run_config(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
             "unknown `config` sub-verb `{other}` (expected `validate`)"
         ))),
     }
-}
-
-/// The inputs a re-read RELOAD needs (#382): the `--config` path to re-read and the unknown-key
-/// policy to re-apply. Bundled into one struct so `finish_serve`/`cmd_serve` carry a single reload
-/// concern rather than two more positional arguments. `config_path = None` means no `--config`, so
-/// no reload source exists and the handle is read-only at startup.
-#[derive(Clone, Copy)]
-struct ReloadSource<'a> {
-    /// The `--config` path to re-read on a reload, or `None` for no config file.
-    config_path: Option<&'a str>,
-    /// The `--allow-unknown-config` policy to re-apply on a reload.
-    allow_unknown_config: bool,
-    /// Which live-reloadable keys a startup flag/env pinned (#380): a SIGHUP file re-read must not
-    /// override these (the `flag > env > FILE` precedence holds at reload too).
-    reload_pins: ReloadPins,
 }
 
 /// Parses the `serve` flag list into a [`ParsedServe`]. Split out of [`run_serve`] so the
@@ -3022,21 +2961,15 @@ fn parse_serve_flags_with_env_and_reader(
         ),
         None => None,
     };
-    // The live-reload PINS (#380), computed NOW while `env` is still the RAW process/injected env,
-    // BEFORE it is shadowed by the file-combined closure below. A live-reloadable key is pinned only
-    // if a FLAG or the RAW env set it — NOT the file: the file is exactly what a SIGHUP reload
-    // re-reads, so a file-set key must remain reloadable (treating it as a pin would wrongly freeze
-    // it). This preserves the `flag > env > FILE` precedence at reload: the file may not override a
-    // flag/env-set retention bound, but it CAN change a key only the file set.
-    let reload_pins = ReloadPins {
-        max_retained_bytes: f.max_retained_bytes.is_some()
-            || env(&env_var_name("--max-retained-bytes")).is_some(),
-        max_age_ms: f.max_age_ms.is_some() || env(&env_var_name("--max-age-ms")).is_some(),
-        max_messages: f.max_messages.is_some() || env(&env_var_name("--max-messages")).is_some(),
-        disk_full_policy: f.disk_full_policy.is_some()
-            || env(&env_var_name("--disk-full-policy")).is_some(),
-        log_level: f.log_level.is_some() || env(&env_var_name("--log-level")).is_some(),
-    };
+    let reload = f
+        .config
+        .as_ref()
+        .zip(file_layer.as_ref())
+        .map(|(path, file)| reload::Origin {
+            path: path.clone(),
+            args: args.to_vec(),
+            file: file.clone(),
+        });
     // The combined env-then-file seam: env BEATS the file (env is the higher layer), so look env up
     // first and fall back to the file value. The existing `resolve_*` helpers consult THIS, so the
     // precedence becomes flag > env > FILE > default with no change to their internal logic.
@@ -3634,12 +3567,7 @@ fn parse_serve_flags_with_env_and_reader(
         // empty/false with no `--config`, so the zero-config path carries nothing new.
         config_warnings: Vec::new(),
         retention_requested: false,
-        config_path: f.config.clone(),
-        allow_unknown_config: f.allow_unknown_config,
-        // The live-reloadable flag/env pins (#380), computed above from the RAW env BEFORE the
-        // file-combined seam shadowed `env`, so a key set ONLY by the file is correctly NOT pinned
-        // (the file remains reloadable; only a flag/env-set key is frozen against the file on reload).
-        reload_pins,
+        reload,
         // The metadata-cluster config (#684): `None` (no `--cluster-id`/`--cluster-peer`) is the
         // single-node default — NO cluster runtime, byte-for-byte today's broker. A present, valid
         // set of cluster flags builds a `ClusterConfig` here; a malformed peer spec or a missing
@@ -3874,114 +3802,6 @@ fn resolved_view(
         // `validate_durability`'s job (it runs first in `validate_serve_config` with the canonical
         // operator messages), so the coupled-set validator does NOT re-run them here.
         enforce_durability_gate: false,
-    }
-}
-
-/// Builds the immutable [`config_reload::EffectiveConfig`] snapshot the [`config_reload::ConfigHandle`]
-/// holds: the resolved cross-key view plus the COLD keys (`docs/CONFIG.md` section 3) whose change a
-/// live reload must reject atomically. The COLD keys are the layout-affecting / open-time-immutable
-/// ones: the segment size and the data dir (both COLD, changing them live could strand segments).
-/// `data_dir` is `None` only under `--storage memory` (#443), where there is no data dir at all;
-/// the cold key then carries the same stable sentinel on the installed config and on every reload
-/// candidate ([`data_dir_cold_value`]), so a memory-mode re-read self-check is still a no-op
-/// `Applied` (nothing panics or misbehaves around the absent path).
-fn build_effective_config(
-    config: &ServeConfig,
-    data_dir: Option<&Path>,
-    retention_requested: bool,
-) -> config_reload::EffectiveConfig {
-    // The COLD-key values, keyed off the classified `config_reload::COLD_KEYS` set so the two
-    // never drift: each cold key's current value, for the reload's cold-key-change comparison.
-    let cold_keys = config_reload::COLD_KEYS
-        .iter()
-        .map(|(key, _class)| {
-            let value = match *key {
-                "storage.segment_size" => config.max_segment_bytes.to_string(),
-                "storage.data_dir" => data_dir_cold_value(data_dir),
-                // The io-mode is COLD (open fds carry it): a live reload that changed it is rejected,
-                // the operator must restart. Echo the REQUESTED knob (what the file sets), matching
-                // how the other cold keys carry their configured value.
-                "storage.io_mode" => config.io_mode.as_str().to_string(),
-                // Unreachable: a new cold key must add its arm.
-                other => {
-                    debug_assert!(false, "unhandled cold key `{other}`");
-                    String::new()
-                }
-            };
-            (*key, value)
-        })
-        .collect();
-    config_reload::EffectiveConfig {
-        cold_keys,
-        resolved: resolved_view(config, retention_requested),
-    }
-}
-
-/// The `storage.data_dir` COLD-key value for the reload comparison: the path's display, or the
-/// stable `none` sentinel under `--storage memory` (#443, no data dir exists). One function so the
-/// installed config and every reload candidate render the SAME value and an unedited re-read stays
-/// a no-op `Applied`.
-fn data_dir_cold_value(data_dir: Option<&Path>) -> String {
-    data_dir.map_or_else(|| "none".to_string(), |d| d.display().to_string())
-}
-
-/// Re-reads the `--config` file and attempts an atomic RELOAD (#380, #382): it builds a candidate
-/// immutable config from the freshly re-read file (the COLD keys and the cross-key view), then asks
-/// the handle to validate it fully, reject a cold-key change atomically, and swap ONLY on success.
-/// A broken or unreadable re-read, or a cold-key change, leaves the running config UNCHANGED; the
-/// outcome is logged to the broker's startup output. Auth-free: it re-reads a LOCAL file and swaps
-/// only the in-process pointer (never an unauthenticated remote mutation).
-///
-/// The candidate's reloadable fields take the re-read FILE value where the file sets them, else the
-/// currently-running value, so re-reading an UNEDITED file is a no-op `Applied` (the candidate
-/// equals current), while an edited COLD key (e.g. `storage.segment_size`) is caught and rejected.
-#[cfg(unix)]
-fn reload_effective_config(
-    handle: &config_reload::ConfigHandle,
-    path: &str,
-    allow_unknown: bool,
-    current: &ServeConfig,
-    data_dir: Option<&Path>,
-    out: &mut impl Write,
-) {
-    let layer = match config_file::load_config_file(path, allow_unknown, &fs_config_reader) {
-        Ok(layer) => layer,
-        Err(e) => {
-            // A broken/unreadable re-read keeps the running config; log and return (no swap).
-            let _ = writeln!(out, "WARN: config reload rejected (re-read failed): {e}");
-            return;
-        }
-    };
-    // The candidate segment size: the re-read file value (parsed by the env-name layer back to a
-    // plain integer) if the file set it, else the currently-running value. The same single source
-    // the startup resolver used, so an unedited file yields the identical value (a no-op reload).
-    let candidate_segment = layer
-        .lookup_env_name("IRONBUS_MAX_SEGMENT_BYTES")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(current.max_segment_bytes);
-    let mut candidate = build_effective_config(current, data_dir, layer.retention_requested());
-    candidate.resolved.segment_bytes = candidate_segment;
-    candidate.cold_keys = vec![
-        ("storage.segment_size", candidate_segment.to_string()),
-        ("storage.data_dir", data_dir_cold_value(data_dir)),
-    ];
-    let outcome = handle.reload_from(candidate);
-    debug_assert!(
-        outcome.applied(),
-        "re-reading the unedited startup config must be a no-op Applied reload",
-    );
-    match outcome {
-        config_reload::ReloadOutcome::Applied { warnings } => {
-            let _ = writeln!(out, "config reload applied (re-read {path})");
-            for w in warnings {
-                let _ = writeln!(out, "WARN: config reload: {w}");
-            }
-        }
-        config_reload::ReloadOutcome::Rejected { reasons } => {
-            for r in reasons {
-                let _ = writeln!(out, "WARN: config reload rejected (config unchanged): {r}");
-            }
-        }
     }
 }
 
@@ -4689,7 +4509,7 @@ fn finish_serve(
     cluster_peer_clients: &std::collections::BTreeMap<u64, std::net::SocketAddr>,
     leaf_hub_serve: Option<&str>,
     transport: &TransportSecurityFlags,
-    reload: ReloadSource<'_>,
+    reload: Option<&reload::Origin>,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     // Build the security AUDIT emitter ONCE (#635), from `--audit-log` (a sink reference, never an
@@ -6901,7 +6721,7 @@ fn cmd_serve(
     // refusal and this serve's events share one sequence) and handed in. With no `--audit-log` it is
     // the `Null` (zero-cost) emitter.
     audit: ironbus_server::audit::AuditEmitter,
-    reload: ReloadSource<'_>,
+    reload: Option<&reload::Origin>,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let out = &mut BestEffort(out);
@@ -8584,9 +8404,8 @@ fn sleep_interruptible_cli(dur: std::time::Duration, shutdown: &std::sync::atomi
     }
 }
 
-/// Runs an ALREADY-OPENED engine as the broker: actor spawn, wire bind, startup logging, the
-/// immutable-config handle + the startup reload self-check, signals, the health server, the accept
-/// loop, and the graceful drain. GENERIC over the engine's `Filesystem` (#443): the `disk` and
+/// Runs an ALREADY-OPENED engine as the broker: actor spawn, wire bind, startup logging, signals,
+/// the health server, the accept loop, and the graceful drain. GENERIC over the engine's `Filesystem` (#443): the `disk` and
 /// `memory` storage backends share this entire body, monomorphized once per backend by
 /// `cmd_serve`'s static two-armed dispatch (no dyn dispatch on the hot path). `data_dir` is `None`
 /// only in memory mode, where no path exists at all; the checkpoint machinery (the per-group
@@ -8627,7 +8446,7 @@ fn run_broker<F: Filesystem + Clone + 'static>(
     // installed on the engine handle below so every connection's produce/deliver/ack sites emit into the
     // exporter's queue. `None` on a non-tracing broker (a zero-cost no-op at every emission site).
     span_sink: Option<ironbus_server::obs::SpanSink>,
-    reload: ReloadSource<'_>,
+    reload: Option<&reload::Origin>,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     // The engine is owned by the append actor (#177); connection handlers and the health server reach
@@ -8744,46 +8563,6 @@ fn run_broker<F: Filesystem + Clone + 'static>(
             config.sync_max_dirty_bytes
         );
     }
-    // The immutable effective-config + atomic reload handle (#380, #382): the resolved config is
-    // installed into ONE immutable `Arc<EffectiveConfig>` behind a single safe swap point, read here
-    // via one refcount bump (the single atomic pointer load on the path that needs it, never a
-    // per-message re-parse). `config_handle` is held for the serve lifetime; a re-read RELOAD
-    // (`reload_from`) validates a whole candidate, rejects a cold-key change atomically, and swaps
-    // ONLY on full success (a broken reload keeps this config). SIGHUP now drives a live re-read of
-    // this handle (the runtime trigger, #380): the signal thread re-reads `--config` and applies the
-    // live-reloadable subset (the consumer-safe retention bounds and the disk-full policy) to the
-    // running engine via the actor, rejecting a cold-key change and reporting any restart-required
-    // change it did NOT apply. The authed mutating wire CONFIG verbs remain the #106 residual (no
-    // unauthenticated remote mutation surface).
-    // `retention_requested` is `false` here: the coupled-set "retention requested but all off" check
-    // already ran (and passed) at parse time, so the installed snapshot needs no re-detection of the
-    // request; a reload re-derives it from the re-read file.
-    let config_handle =
-        config_reload::ConfigHandle::new(build_effective_config(config, data_dir, false));
-    debug_assert_eq!(
-        config_handle.current().resolved.segment_bytes,
-        config.max_segment_bytes,
-        "the installed immutable config reads back the resolved segment size",
-    );
-    // The safe, auth-free RELOAD trigger (#380, #382): re-read the `--config` file, re-resolve and
-    // fully validate the candidate, reject a cold-key change ATOMICALLY, and swap the immutable
-    // `Arc<EffectiveConfig>` in ONE store ONLY on success (a broken reload keeps the running config).
-    // Run once at startup right after the engine opens, as a re-read self-check: it proves the
-    // file still parses identically just after the broker took the data-dir lock (catching a
-    // mid-start operator edit, a TOCTOU window). The SIGHUP reload (`reload_running_config`) calls
-    // the same handle path at runtime, plus the live engine apply.
-    // The reload mutates only the in-process config pointer on a LOCALLY-read file, never on an
-    // unauthenticated remote request (the mutating wire CONFIG verbs are the #106 auth residual).
-    if let Some(path) = reload.config_path {
-        reload_effective_config(
-            &config_handle,
-            path,
-            reload.allow_unknown_config,
-            config,
-            data_dir,
-            out,
-        );
-    }
     if config.durability_level.waives_i2() {
         // The LOUD I2-WAIVED warning (#341, #379): a relaxed durability level is active, so an ack no
         // longer implies the record is durable. State exactly which invariant is waived and the
@@ -8844,10 +8623,7 @@ fn run_broker<F: Filesystem + Clone + 'static>(
         &shutdown,
         &draining,
         shared.clone(),
-        config_handle.clone(),
-        reload,
-        config,
-        data_dir,
+        reload.cloned(),
         audit.clone(),
     )?;
 
@@ -9216,10 +8992,8 @@ impl SignalThread {
 ///   produce/consume/ack are not dropped under a rolling stop. The serve loop's next accept poll then
 ///   observes `shutdown`, stops accepting, and the broker drains every group's committed cursor
 ///   (bounded by `--drain-timeout-ms`) before exiting 0 — the #195 invariant, extended by #637.
-/// - **SIGHUP** (`kill -HUP`, `systemctl reload`): re-read the `--config` file and apply the
-///   LIVE-reloadable subset (the consumer-safe retention bounds and the disk-full policy) to the
-///   running engine — the conventional daemon reload. With no `--config` it is a logged no-op; it
-///   NEVER stops the broker. See [`reload_running_config`].
+/// - **SIGHUP** (`kill -HUP`, `systemctl reload`): read the `--config` file again ([`reload::reload`]).
+///   With no `--config` it is a logged no-op; it NEVER stops the broker.
 ///
 /// `signal-hook` delivers signals to THIS ordinary thread via a self-pipe, so the reload's file IO
 /// and parse run in a normal thread context, not an async-signal handler — none of the
@@ -9235,10 +9009,7 @@ fn spawn_signal_thread<F: Filesystem + 'static>(
     shutdown: &Arc<AtomicBool>,
     draining: &Arc<AtomicBool>,
     engine: ironbus_server::actor::EngineHandle<F, SystemClock>,
-    config_handle: config_reload::ConfigHandle,
-    reload: ReloadSource<'_>,
-    config: &ServeConfig,
-    data_dir: Option<&Path>,
+    reload: Option<reload::Origin>,
     audit: ironbus_server::audit::AuditEmitter,
 ) -> Result<SignalThread, CliError> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -9248,15 +9019,6 @@ fn spawn_signal_thread<F: Filesystem + 'static>(
     // The #637 readiness gate: flipped FIRST on a stop signal so `/readyz` sheds 503 before the wire
     // loop stops accepting (stop-accepting-before-stop-serving).
     let draining = Arc::clone(draining);
-    // Own the reload inputs for the 'static thread: the config path, the unknown-key policy, the
-    // running config (the baseline a reload diffs cold/restart-required keys against), and the data
-    // dir. The handle and engine clones are cheap (an `Arc`/`SyncSender` bump).
-    let reload_path = reload.config_path.map(str::to_string);
-    let allow_unknown = reload.allow_unknown_config;
-    let reload_pins = reload.reload_pins;
-    let base_config = config.clone();
-    let data_dir = data_dir.map(Path::to_path_buf);
-
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])
         .map_err(|e| CliError::Internal(format!("cannot install the signal handler: {e}")))?;
     let handle = signals.handle();
@@ -9279,24 +9041,14 @@ fn spawn_signal_thread<F: Filesystem + 'static>(
                     shutdown.store(true, Ordering::Release);
                     break;
                 }
-                SIGHUP => match reload_path.as_deref() {
-                    Some(path) => {
-                        reload_running_config(
-                            &engine,
-                            &config_handle,
-                            path,
-                            allow_unknown,
-                            &base_config,
-                            data_dir.as_deref(),
-                            reload_pins,
-                            &mut out,
-                        );
-                        // Audit the CONFIG CHANGE (#635): a SIGHUP reload was applied (the
-                        // `ConfigChange` event covers a live reload, not just startup). Secret-free
-                        // summary; `reload_running_config` already logged WHAT changed to stderr.
-                        audit.emit(&ironbus_server::audit::AuditEvent::ConfigChange {
-                            summary: "sighup-reload".to_string(),
-                        });
+                SIGHUP => match &reload {
+                    Some(origin) => {
+                        if reload::reload(origin, &engine, &mut out) {
+                            // For the audit trail (#635). What has changed is in the log.
+                            audit.emit(&ironbus_server::audit::AuditEvent::ConfigChange {
+                                summary: "sighup-reload".to_string(),
+                            });
+                        }
                     }
                     None => {
                         // No config file to re-read (config is the startup flags/env only). A SIGHUP
@@ -9314,345 +9066,6 @@ fn spawn_signal_thread<F: Filesystem + 'static>(
         }
     });
     Ok(SignalThread { handle, join })
-}
-
-/// Resolves ONE live-reloadable `u64` key on a SIGHUP reload, honoring `flag > env > FILE` (#380): a
-/// key a startup flag/env PINNED keeps `current_value` (the file may not override it), and a file
-/// value that differs from a pinned key is reported (the edit did not take); an UNPINNED key takes
-/// the re-read file value if the file sets it, else `current_value`. The config-file layer
-/// canonicalizes a byte-size/duration to a plain integer, so `parse::<u64>` is exact.
-#[cfg(unix)]
-fn reload_value_u64(
-    layer: &config_file::FileLayer,
-    pinned: bool,
-    env_name: &str,
-    label: &str,
-    current_value: u64,
-    out: &mut impl Write,
-) -> u64 {
-    let Some(file_value) = layer
-        .lookup_env_name(env_name)
-        .and_then(|v| v.parse::<u64>().ok())
-    else {
-        return current_value; // the file does not set the key; keep the running value
-    };
-    if pinned {
-        if file_value != current_value {
-            let _ = writeln!(
-                out,
-                "WARN: config reload: `{label}` is pinned by a startup flag or env var (running \
-                 value `{current_value}`); the config file's `{file_value}` is NOT applied on a \
-                 reload (the flag > env > file precedence holds)"
-            );
-        }
-        current_value
-    } else {
-        file_value
-    }
-}
-
-/// Re-reads the `--config` file on a SIGHUP and applies the LIVE-reloadable subset to the running
-/// engine (#380, #382): the consumer-safe retention bounds (size/age/count), the disk-full policy and
-/// the log level, the only knobs safe to change on a running broker.
-///
-/// It first runs the freshly re-read candidate through the immutable-config handle, which validates
-/// the whole config and rejects a COLD-key change (segment size, data dir) ATOMICALLY: on a rejection
-/// nothing is applied and the running config is kept exactly. On success it pushes the live subset
-/// into the engine via the actor ([`EngineHandle::with`], run between batches, so no lock and no
-/// hot-path cost), reports what it changed live, surfaces any coupled-set warnings, and warns about
-/// each RESTART-REQUIRED key the file changed (durability, flush, the per-consumer credits,
-/// max-in-flight, max-connections, max-deliver, the total cap) which the running broker does NOT pick
-/// up until a restart. Output goes to STDERR (the log stream), where the materialized-config line and
-/// the config warnings already land — never the stdout startup-protocol stream.
-///
-/// The live-reloadable values honor the `flag > env > FILE` precedence at reload too (`pins`): a key
-/// a startup flag or env var PINNED keeps its running value (the file may not lower a flag/env-set
-/// retention bound out from under the operator), while an UNPINNED key takes the re-read file value
-/// if the file sets it, else keeps the running value. A pinned key the file tries to change is
-/// reported (the edit did not take). Auth-free: it re-reads a LOCAL file and mutates only in-process
-/// state, never an unauthenticated remote request (the mutating wire CONFIG verbs are the #106 auth
-/// residual).
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-// each input (the engine handle, the config handle, the
-// --config path, the unknown-key policy, the running config,
-// the data dir, the flag/env pins, the output sink) is a
-// distinct reload input; a bundling struct would only move it.
-#[allow(clippy::too_many_lines)] // the reload is ONE linear sequence (re-read, resolve the live
-                                 // subset under the flag>env>file pin precedence, validate +
-                                 // cold-reject via the handle, push to the engine, report); splitting
-                                 // it would scatter a single concern across helpers.
-fn reload_running_config<F: Filesystem + 'static>(
-    engine: &ironbus_server::actor::EngineHandle<F, SystemClock>,
-    handle: &config_reload::ConfigHandle,
-    path: &str,
-    allow_unknown: bool,
-    current: &ServeConfig,
-    data_dir: Option<&Path>,
-    pins: ReloadPins,
-    out: &mut impl Write,
-) {
-    let layer = match config_file::load_config_file(path, allow_unknown, &fs_config_reader) {
-        Ok(layer) => layer,
-        Err(e) => {
-            // A broken/unreadable re-read keeps the running config; log and return (no swap, no apply).
-            let _ = writeln!(out, "WARN: config reload rejected (re-read failed): {e}");
-            return;
-        }
-    };
-    // The candidate's COLD segment value, for the handle's cold-key-change check: the re-read FILE
-    // value where the file sets it (the config-file layer canonicalizes a size/duration to a plain
-    // integer, so `parse::<u64>` is exact), else the running value. Segment is COLD (a change is
-    // rejected by the handle), not part of the live subset, so it needs no pin handling.
-    let file_u64 = |env: &str, current_value: u64| -> u64 {
-        layer
-            .lookup_env_name(env)
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(current_value)
-    };
-    // The LIVE-reloadable retention bounds, honoring `flag > env > FILE`: a pinned key keeps its
-    // running value (the file may not override it), an unpinned key takes the re-read file value.
-    let new_max_retained = reload_value_u64(
-        &layer,
-        pins.max_retained_bytes,
-        "IRONBUS_MAX_RETAINED_BYTES",
-        "retention.max_retained_bytes",
-        current.max_retained_bytes,
-        out,
-    );
-    let new_max_age_ms = reload_value_u64(
-        &layer,
-        pins.max_age_ms,
-        "IRONBUS_MAX_AGE_MS",
-        "retention.max_age_ms",
-        current.max_age_ms,
-        out,
-    );
-    let new_max_messages = reload_value_u64(
-        &layer,
-        pins.max_messages,
-        "IRONBUS_MAX_MESSAGES",
-        "retention.max_messages",
-        current.max_messages,
-        out,
-    );
-    let new_policy = if let Some(s) = layer.lookup_env_name("IRONBUS_DISK_FULL_POLICY") {
-        if let Some(p) = DiskFullPolicyArg::parse(&s) {
-            if pins.disk_full_policy {
-                // Pinned by a startup flag/env: the file may not flip it on a reload.
-                if p.as_str() != current.disk_full_policy.as_str() {
-                    let _ = writeln!(
-                        out,
-                        "WARN: config reload: `backpressure.disk_full_policy` is pinned by a startup \
-                         flag or env var (`{}`); the config file's `{}` is NOT applied on a reload \
-                         (the flag > env > file precedence holds)",
-                        current.disk_full_policy.as_str(),
-                        p.as_str()
-                    );
-                }
-                current.disk_full_policy
-            } else {
-                p
-            }
-        } else {
-            let _ = writeln!(
-                out,
-                "WARN: config reload: ignoring invalid backpressure.disk_full_policy `{s}` \
-                 (expected `drop-new` or `drop-oldest`); keeping the running policy"
-            );
-            current.disk_full_policy
-        }
-    } else {
-        current.disk_full_policy
-    };
-
-    // Validate the WHOLE candidate and reject a cold-key change atomically via the immutable handle.
-    // The candidate's reloadable fields take the re-read file values (so the coupled-set validator
-    // checks the NEW config), its segment is the file-or-current segment (so a changed cold segment is
-    // caught), and its data dir is the fixed runtime value.
-    let candidate_segment = file_u64("IRONBUS_MAX_SEGMENT_BYTES", current.max_segment_bytes);
-    let mut candidate = build_effective_config(current, data_dir, layer.retention_requested());
-    candidate.resolved.segment_bytes = candidate_segment;
-    candidate.resolved.max_retained_bytes = new_max_retained;
-    candidate.resolved.max_age_ms = new_max_age_ms;
-    candidate.resolved.max_messages = new_max_messages;
-    candidate.resolved.disk_full_policy_drop_oldest =
-        matches!(new_policy, DiskFullPolicyArg::DropOldest);
-    candidate.cold_keys = vec![
-        ("storage.segment_size", candidate_segment.to_string()),
-        ("storage.data_dir", data_dir_cold_value(data_dir)),
-    ];
-    let warnings = match handle.reload_from(candidate) {
-        config_reload::ReloadOutcome::Rejected { reasons } => {
-            for r in reasons {
-                let _ = writeln!(out, "WARN: config reload rejected (config unchanged): {r}");
-            }
-            return;
-        }
-        config_reload::ReloadOutcome::Applied { warnings } => warnings,
-    };
-
-    // Before the engine, which does not answer while its disk hangs: that is when more detail helps.
-    reload_log_level(&layer, pins.log_level, current.log_level, out);
-
-    // Push the live subset into the running engine. `with` runs the closure on the actor thread
-    // between batches, so it serializes with produces/acks under the engine's single owner — no lock,
-    // no per-message cost. The new retention bounds take effect on the next reap (the apply runs an
-    // immediate reap, still floored at the consumer protect offset); the policy when a log has no room.
-    let retention = ironbus_storage::log::RetentionBounds {
-        max_bytes: new_max_retained,
-        max_age_ms: new_max_age_ms,
-        max_messages: new_max_messages,
-    };
-    let policy = match new_policy {
-        DiskFullPolicyArg::DropOldest => DiskFullPolicy::DropOldest,
-        DiskFullPolicyArg::DropNew => DiskFullPolicy::DropNew,
-    };
-    match engine.with(move |e| e.apply_reloadable_config(retention, policy)) {
-        Ok(()) => {
-            let _ = writeln!(
-                out,
-                "config reload applied (re-read {path}): live retention/disk-full updated \
-                 (max_retained_bytes={new_max_retained}, max_age_ms={new_max_age_ms}, \
-                 max_messages={new_max_messages}, disk_full_policy={})",
-                new_policy.as_str()
-            );
-        }
-        Err(_) => {
-            // The actor has exited (the broker is shutting down); the reload is moot.
-            let _ = writeln!(
-                out,
-                "WARN: config reload: the engine has stopped (the broker is shutting down); reload \
-                 skipped"
-            );
-        }
-    }
-    for w in warnings {
-        let _ = writeln!(out, "WARN: config reload: {w}");
-    }
-    warn_restart_required_changes(&layer, current, out);
-}
-
-/// Applies `observability.log_level` from a re-read config file. A file that no longer sets it goes
-/// back to `started_with`.
-#[cfg(unix)]
-fn reload_log_level(
-    layer: &config_file::FileLayer,
-    pinned: bool,
-    started_with: LogLevel,
-    out: &mut impl Write,
-) {
-    let Some(name) = layer.lookup_env_name("IRONBUS_LOG_LEVEL") else {
-        if ironbus_server::obs::set_log_level(started_with) {
-            let level = started_with.as_str();
-            let _ = writeln!(
-                out,
-                "config reload applied: log_level={level}, as at startup, because the file no longer \
-                 sets it"
-            );
-        }
-        return;
-    };
-    let complaint = match LogLevel::parse(&name) {
-        Some(level) if pinned && level != started_with => {
-            "a startup flag or environment variable sets it, which wins over the file"
-        }
-        Some(level) => {
-            ironbus_server::obs::set_log_level(level);
-            let _ = writeln!(out, "config reload applied: log_level={name}");
-            return;
-        }
-        None => "it is not `off`, `error`, `warn`, `info`, `debug` or `trace`",
-    };
-    let _ = writeln!(
-        out,
-        "WARN: config reload: `observability.log_level = {name}` is not applied: {complaint}"
-    );
-}
-
-/// Warns for each RESTART-REQUIRED key the re-read config file sets to a value DIFFERENT from the
-/// running one (#380): these knobs are contract- or layout-bound — a per-consumer credit is
-/// negotiated once at connect, `max_in_flight` bounds existing leases, durability/flush change the
-/// commit/fsync path, and the total cap and segment size are storage layout — so a live reload does
-/// NOT apply them; the change takes effect only on a restart. Stating exactly which key changed (and
-/// that it is not live) keeps the reload HONEST: an operator who edits one of these and `kill -HUP`s
-/// sees that it did not take effect, rather than silently believing it did. The comparison is against
-/// the file's NORMALIZED value (the layer canonicalizes a size/duration to a plain decimal integer),
-/// so it matches the running value's `to_string` form exactly.
-#[cfg(unix)]
-fn warn_restart_required_changes(
-    layer: &config_file::FileLayer,
-    current: &ServeConfig,
-    out: &mut impl Write,
-) {
-    let checks = [
-        (
-            "durability.level",
-            "IRONBUS_DURABILITY_LEVEL",
-            current.durability_level.as_str().to_string(),
-        ),
-        (
-            "durability.flush_interval_ms",
-            "IRONBUS_FLUSH_INTERVAL_MS",
-            current.flush_interval_ms.to_string(),
-        ),
-        (
-            "durability.flush_max_bytes",
-            "IRONBUS_FLUSH_MAX_BYTES",
-            current.flush_max_bytes.to_string(),
-        ),
-        (
-            "storage.max_total_bytes",
-            "IRONBUS_MAX_TOTAL_BYTES",
-            current.max_total_bytes.to_string(),
-        ),
-        (
-            "storage.min_free_bytes",
-            "IRONBUS_MIN_FREE_BYTES",
-            shown_min_free(current),
-        ),
-        (
-            "storage.damaged_segments",
-            "IRONBUS_DAMAGED_SEGMENTS",
-            current.damaged_segments.as_str().to_string(),
-        ),
-        (
-            "backpressure.max_connections",
-            "IRONBUS_MAX_CONNECTIONS",
-            current.max_connections.to_string(),
-        ),
-        (
-            "backpressure.consumer_credit",
-            "IRONBUS_CONSUMER_CREDIT",
-            current.consumer_credit.to_string(),
-        ),
-        (
-            "backpressure.consumer_credit_bytes",
-            "IRONBUS_CONSUMER_CREDIT_BYTES",
-            current.consumer_credit_bytes.to_string(),
-        ),
-        (
-            "backpressure.max_in_flight",
-            "IRONBUS_MAX_IN_FLIGHT",
-            current.max_in_flight.to_string(),
-        ),
-        (
-            "delivery.max_deliver",
-            "IRONBUS_MAX_DELIVER",
-            current.max_deliver.to_string(),
-        ),
-    ];
-    for (label, env, current_value) in checks {
-        if let Some(file_value) = layer.lookup_env_name(env) {
-            if file_value.trim() != current_value {
-                let _ = writeln!(
-                    out,
-                    "WARN: config reload: `{label}` changed to `{file_value}` in the file, but it is \
-                     a RESTART-REQUIRED key; the running broker keeps `{current_value}` until restart"
-                );
-            }
-        }
-    }
 }
 
 #[cfg(not(unix))]
@@ -9676,7 +9089,7 @@ fn cmd_serve(
     // The #635 audit emitter: built in `finish_serve` and passed to BOTH cmd_serve twins (the recurring
     // #288/#99 footgun: a new serve arg MUST appear in both signatures). The non-Unix stub consumes it.
     audit: ironbus_server::audit::AuditEmitter,
-    reload: ReloadSource<'_>,
+    reload: Option<&reload::Origin>,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     // The #635 audit emitter is used only on the Unix serve path; consume it here so the non-Unix
@@ -9707,24 +9120,6 @@ fn cmd_serve(
     // reviewer (the recurring #288/#99 footgun). This also consumes `profile`, `disk_full_policy`,
     // and the other knobs the line reads.
     let _ = materialized_config_line(config, addr, data_dir);
-    // The immutable effective-config + reload ENGINE (#380, #382) is exercised only on the Unix serve
-    // path (read at startup, then a re-read RELOAD), so the non-Unix stub must reference its WHOLE
-    // surface too or the Windows `-D warnings` build trips dead-code on `reload_from` / `ReloadOutcome`
-    // / `is_cold` / `class_of` / `cold_keys`, invisible to a macOS reviewer (the recurring #288/#99
-    // footgun). Build the handle, read it, and drive one no-op reload (the candidate equals current,
-    // so it is a no-op `Applied`); the stub errors out below before any real serving.
-    let config_handle =
-        config_reload::ConfigHandle::new(build_effective_config(config, data_dir, false));
-    let _ = config_handle.current().resolved.segment_bytes;
-    let candidate = build_effective_config(config, data_dir, false);
-    let outcome = config_handle.reload_from(candidate);
-    debug_assert!(
-        outcome.applied(),
-        "a no-op reload (candidate == current) is Applied",
-    );
-    if let config_reload::ReloadOutcome::Applied { warnings } = outcome {
-        let _ = warnings.len();
-    }
     let _ = (
         addr,
         data_dir,
@@ -9837,19 +9232,7 @@ fn cmd_serve(
         // stub must consume the param too or the Windows `-D warnings` build trips unused-variable,
         // invisible to a macOS reviewer (the recurring #288/#99 footgun).
         config_warnings,
-        // The reload source (#382, #380: the `--config` path + unknown-key policy + the live-reload
-        // flag/env pins) is read only on the Unix serve path's re-read reload, so consume every field
-        // here too or the Windows `-D warnings` build trips dead-code, invisible to a macOS reviewer
-        // (the recurring #288/#99 footgun).
-        reload.config_path,
-        reload.allow_unknown_config,
-        // Each ReloadPins field is read only by the Unix reload path, so read EVERY one here (not just
-        // `reload.reload_pins`, which would leave the inner fields dead on Windows -D warnings).
-        reload.reload_pins.max_retained_bytes,
-        reload.reload_pins.max_age_ms,
-        reload.reload_pins.max_messages,
-        reload.reload_pins.disk_full_policy,
-        reload.reload_pins.log_level,
+        reload,
         health_addr,
         // The metadata-cluster config (#684) is STARTED only on the Unix serve path (the
         // `ClusterRuntime`), so the non-Unix stub must consume the param too or the Windows
@@ -13510,7 +12893,7 @@ mod tests {
         assert_eq!(parsed.config.max_segment_bytes, DEFAULT_MAX_SEGMENT_BYTES);
         assert_eq!(parsed.config.consumer_credit, DEFAULT_CONSUMER_CREDIT);
         assert!(parsed.config_warnings.is_empty(), "no file, no warnings");
-        assert!(parsed.config_path.is_none());
+        assert!(parsed.reload.is_none());
     }
 
     // ---- #710 V2-M4 routing serve surface: TTL + dead-letter-exchange flags / env / file ----
@@ -18310,16 +17693,16 @@ mod tests {
             let env: HashMap<String, String> = env.collect();
             parse_with_env_and_file(&args, &env, file).map(|serve| {
                 assert_eq!(serve.config_warnings, Vec::<String>::new());
-                (serve.config.log_level, serve.reload_pins.log_level)
+                serve.config.log_level
             })
         };
         let file = "[observability]\nlog_level = \"error\"\n";
         let env = [("IRONBUS_LOG_LEVEL", "debug")];
         let flag = ["--log-level", "off"];
-        assert_eq!(level(&[], &[], "").unwrap(), (LogLevel::Info, false));
-        assert_eq!(level(&[], &[], file).unwrap(), (LogLevel::Error, false));
-        assert_eq!(level(&[], &env, file).unwrap(), (LogLevel::Debug, true));
-        assert_eq!(level(&flag, &env, file).unwrap(), (LogLevel::Off, true));
+        assert_eq!(level(&[], &[], "").unwrap(), LogLevel::Info);
+        assert_eq!(level(&[], &[], file).unwrap(), LogLevel::Error);
+        assert_eq!(level(&[], &env, file).unwrap(), LogLevel::Debug);
+        assert_eq!(level(&flag, &env, file).unwrap(), LogLevel::Off);
 
         let bad_flag = level(&["--log-level", "loud"], &[], "").unwrap_err();
         assert!(
@@ -18366,15 +17749,6 @@ mod tests {
         let config = parse_serve_flags(&args).unwrap().config;
         let side_log = side_log_config(&config).unwrap();
         assert_eq!(side_log.min_free_bytes, Some(2_000));
-
-        // A running broker does not take it over from a changed file, and says so.
-        let read = |_: &str| Ok(file.to_string());
-        let layer = config_file::load_config_file("cfg.toml", false, &read).unwrap();
-        let running = parse_serve_flags(&serve_args(&[])).unwrap().config;
-        let mut out = Vec::new();
-        warn_restart_required_changes(&layer, &running, &mut out);
-        let warning = String::from_utf8(out).unwrap();
-        assert!(warning.contains("keeps `auto` until"), "{warning}");
     }
 
     #[cfg(unix)]
@@ -18414,34 +17788,6 @@ mod tests {
         let config = parse_serve_flags(&args).unwrap().config;
         let side_log = side_log_config(&config).unwrap();
         assert_eq!(side_log.damaged_segments, DamagedSegments::Accept);
-
-        // A running broker does not take it over from a changed file, and says so.
-        let read = |_: &str| Ok(file.to_string());
-        let layer = config_file::load_config_file("cfg.toml", false, &read).unwrap();
-        let running = parse_serve_flags(&serve_args(&[])).unwrap().config;
-        let mut out = Vec::new();
-        warn_restart_required_changes(&layer, &running, &mut out);
-        let warning = String::from_utf8(out).unwrap();
-        assert!(warning.contains("keeps `refuse` until"), "{warning}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_reload_says_whether_it_applies_the_log_level() {
-        let report = |file: &str, pinned: bool| {
-            let read = |_: &str| Ok(file.to_string());
-            let layer = config_file::load_config_file("cfg.toml", false, &read).unwrap();
-            let mut out = Vec::new();
-            reload_log_level(&layer, pinned, LogLevel::Info, &mut out);
-            String::from_utf8(out).unwrap()
-        };
-        let debug = "[observability]\nlog_level = \"debug\"\n";
-        assert_eq!(report("", false), "");
-        assert!(report(debug, false).contains("applied: log_level=debug"));
-        assert!(report(debug, true).contains("wins over the file"));
-        assert!(
-            report("[observability]\nlog_level = \"loud\"\n", false).contains("it is not `off`")
-        );
     }
 
     #[test]
@@ -19108,11 +18454,7 @@ mod tests {
             &parsed.cluster_peer_clients,
             parsed.leaf_hub_serve.as_deref(),
             &parsed.transport,
-            ReloadSource {
-                config_path: parsed.config_path.as_deref(),
-                allow_unknown_config: parsed.allow_unknown_config,
-                reload_pins: parsed.reload_pins,
-            },
+            parsed.reload.as_ref(),
             &mut buf,
         )
         .unwrap_err();
@@ -22258,75 +21600,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #380: a SIGHUP reload honors `flag > env > FILE`. A live-reloadable key PINNED by a startup
-    /// flag/env keeps its running value (the re-read file may NOT lower it) and the ignored file
-    /// change is reported; an UNPINNED key takes the file value; a key the file does not set keeps
-    /// the running value either way, with no report.
-    #[cfg(unix)]
-    #[test]
-    fn reload_value_u64_honors_the_flag_env_pin_precedence() {
-        let read = |_: &str| -> Result<String, String> {
-            Ok("[retention]\nmax_messages = 1000\n".to_string())
-        };
-        let layer = config_file::load_config_file("/x.toml", false, &read).expect("parse config");
-
-        // UNPINNED: the re-read file value (1000) is taken, overriding the running 5000.
-        let mut out = Vec::new();
-        let v = reload_value_u64(
-            &layer,
-            false,
-            "IRONBUS_MAX_MESSAGES",
-            "retention.max_messages",
-            5000,
-            &mut out,
-        );
-        assert_eq!(v, 1000, "an unpinned key takes the re-read file value");
-        assert!(
-            out.is_empty(),
-            "no warning for an unpinned key: {}",
-            String::from_utf8_lossy(&out)
-        );
-
-        // PINNED: the running 5000 is KEPT (the file's 1000 is NOT applied), and it is reported.
-        let mut out = Vec::new();
-        let v = reload_value_u64(
-            &layer,
-            true,
-            "IRONBUS_MAX_MESSAGES",
-            "retention.max_messages",
-            5000,
-            &mut out,
-        );
-        assert_eq!(
-            v, 5000,
-            "a flag/env-pinned key keeps its running value on a reload"
-        );
-        let report = String::from_utf8_lossy(&out);
-        assert!(
-            report.contains("pinned") && report.contains("retention.max_messages"),
-            "the ignored file change on a pinned key is reported: {report}"
-        );
-
-        // A key the file does NOT set keeps the running value, pinned or not, with no report.
-        for pinned in [false, true] {
-            let mut out = Vec::new();
-            let v = reload_value_u64(
-                &layer,
-                pinned,
-                "IRONBUS_MAX_AGE_MS",
-                "retention.max_age_ms",
-                42,
-                &mut out,
-            );
-            assert_eq!(v, 42, "a key absent from the file keeps the running value");
-            assert!(
-                out.is_empty(),
-                "no report when the file does not set the key (pinned={pinned}): {}",
-                String::from_utf8_lossy(&out)
-            );
-        }
-    }
-
     // ---- The metadata-cluster CLI surface (#684, V2-C1) ----------------------------------------
     //
     // These prove the `--cluster-id` / `--cluster-peer` -> `ClusterConfig` wiring and, crucially,
@@ -22677,11 +21950,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             &parsed.cluster_peer_clients,
             parsed.leaf_hub_serve.as_deref(),
             &parsed.transport,
-            ReloadSource {
-                config_path: parsed.config_path.as_deref(),
-                allow_unknown_config: parsed.allow_unknown_config,
-                reload_pins: parsed.reload_pins,
-            },
+            parsed.reload.as_ref(),
             &mut buf,
         )
         .unwrap_err();
@@ -22805,11 +22074,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             &parsed.cluster_peer_clients,
             parsed.leaf_hub_serve.as_deref(),
             &parsed.transport,
-            ReloadSource {
-                config_path: parsed.config_path.as_deref(),
-                allow_unknown_config: parsed.allow_unknown_config,
-                reload_pins: parsed.reload_pins,
-            },
+            parsed.reload.as_ref(),
             &mut buf,
         )
         .unwrap_err();
@@ -22854,11 +22119,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             &parsed.cluster_peer_clients,
             parsed.leaf_hub_serve.as_deref(),
             &parsed.transport,
-            ReloadSource {
-                config_path: parsed.config_path.as_deref(),
-                allow_unknown_config: parsed.allow_unknown_config,
-                reload_pins: parsed.reload_pins,
-            },
+            parsed.reload.as_ref(),
             &mut buf,
         )
         .unwrap_err();
@@ -23327,11 +22588,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             &parsed.cluster_peer_clients,
             parsed.leaf_hub_serve.as_deref(),
             &parsed.transport,
-            ReloadSource {
-                config_path: parsed.config_path.as_deref(),
-                allow_unknown_config: parsed.allow_unknown_config,
-                reload_pins: parsed.reload_pins,
-            },
+            parsed.reload.as_ref(),
             &mut buf,
         )
         .unwrap_err();

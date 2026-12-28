@@ -141,12 +141,8 @@ verb's `--data-dir` at a directory that does not exist (for example, because the
 Starts the broker: opens (creating if absent) the durable log under `--data-dir`, binds
 the wire protocol on `--addr`, optionally binds the health endpoints on `--health-addr`,
 and runs until signalled. SIGINT or SIGTERM triggers a graceful stop: the serve
-loop stops accepting, flushes every work-group's committed cursor, and exits 0. SIGHUP is
-the runtime config-reload trigger (#380, refs #88): it re-reads the `--config` file and
-applies the live-reloadable subset (the consumer-safe retention bounds, the disk-full policy and
-the log level) to the running broker without dropping connections; a restart-required key change is
-reported on stderr but not applied live, and a cold-key change is rejected. With no `--config`
-set, SIGHUP is a logged no-op. SIGHUP keeps the broker running — it never stops it.
+loop stops accepting, flushes every work-group's committed cursor, and exits 0. SIGHUP does
+not stop the broker: it [reads the `--config` file again](CONFIG.md#what-a-reload-does).
 
 `--data-dir` is REQUIRED under the default `--storage disk`; omitting it is a usage error.
 Under the opt-in `--storage memory` (#443) the rule inverts: `--data-dir` must be ABSENT
@@ -401,8 +397,8 @@ If a setting comes from several places, the first of these counts:
 A flag that takes no value is on with `true` or `1`, and off with `false` or `0`. A value that is not
 allowed is a usage error (exit 1) that names the variable. A variable that belongs to no setting is ignored.
 
-SIGHUP reads the `--config` file again. The limits for retention, the policy for a full disk and the log
-level change at once. Everything else needs a restart.
+SIGHUP [reads the `--config` file again](CONFIG.md#what-a-reload-does). The limits for retention, the policy for
+a full disk and the log level change at once. Everything else needs a restart.
 
 ### `serve` data_dir lifecycle and the single-broker lock (#89)
 
