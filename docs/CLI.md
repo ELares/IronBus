@@ -310,6 +310,7 @@ it). With no `--profile`, the default profile is `balanced`, whose values ARE th
 | `--max-streams` | `IRONBUS_MAX_STREAMS` |
 | `--max-open-streams` | `IRONBUS_MAX_OPEN_STREAMS` |
 | `--group-idle-evict-ms` | `IRONBUS_GROUP_IDLE_EVICT_MS` |
+| `--group-expiry-ms` | `IRONBUS_GROUP_EXPIRY_MS` |
 | `--ram-ceiling-bytes` | `IRONBUS_RAM_CEILING_BYTES` |
 | `--disk-full-policy` | `IRONBUS_DISK_FULL_POLICY` |
 | `--durability-level` | `IRONBUS_DURABILITY_LEVEL` |

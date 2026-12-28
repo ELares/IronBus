@@ -13,7 +13,7 @@ fn start<F: Filesystem + Clone>(fs: F, config: &EngineConfig) -> TestEngine<F> {
 }
 
 /// Lets time pass for a broker that gets no requests, and returns how often it has looked what is due.
-fn wait<F: Filesystem + Clone>(e: &mut TestEngine<F>, millis: u64) -> u64 {
+pub(super) fn wait<F: Filesystem + Clone>(e: &mut TestEngine<F>, millis: u64) -> u64 {
     let clock = e.log.clock_clone();
     let mut left = millis;
     for looks in 1..=millis {

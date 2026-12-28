@@ -168,6 +168,7 @@ fn key_to_env_name(key: &str) -> Option<&'static str> {
         "backpressure.max_connections" => "IRONBUS_MAX_CONNECTIONS",
         "backpressure.max_groups" => "IRONBUS_MAX_GROUPS",
         "backpressure.group_idle_evict_ms" => "IRONBUS_GROUP_IDLE_EVICT_MS",
+        "backpressure.group_expiry_ms" => "IRONBUS_GROUP_EXPIRY_MS",
         "backpressure.ram_ceiling_bytes" => "IRONBUS_RAM_CEILING_BYTES",
         "backpressure.codel_target_ms" => "IRONBUS_CODEL_TARGET_MS",
         "backpressure.codel_interval_ms" => "IRONBUS_CODEL_INTERVAL_MS",

@@ -525,11 +525,29 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
         self.next_seq = seq.checked_add(1).ok_or(StorageError::SegmentFull)?;
         Ok(())
     }
+
+    /// Empties the checkpoint. Whoever opens it after that finds nothing, as in a new one.
+    ///
+    /// What is written later still counts as newer than everything before.
+    ///
+    /// # Errors
+    /// An IO error. Then the next start may still find what there was.
+    pub fn clear(&mut self) -> Result<(), StorageError> {
+        self.is_whole = false;
+        // As in a new one, the next write goes to the second slot, so the file has its whole length after it. A start would
+        // not read a shorter one, and the file system may not be able to reserve the space.
+        self.next_seq |= 1;
+        self.file.set_len(0)?;
+        self.file.sync_all()?;
+        self.reserve();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fault::FaultFs;
     use crate::fs::{Filesystem, InMemoryFs};
     use crate::io::InMemoryFile;
     use crate::limited::LimitedFs;
@@ -624,6 +642,51 @@ mod tests {
         cp.write(b"six").unwrap();
         let (_, state) = Checkpoint::open(fs.open("a").unwrap()).unwrap();
         assert_eq!(state, RecoveredCheckpoint::Valid(b"six".to_vec()));
+    }
+
+    /// Nothing is left, not even after a power loss. Then it can be written as before, also where the file system cannot
+    /// reserve space. This one only notes that it should.
+    #[test]
+    fn a_cleared_checkpoint_is_like_a_new_one() {
+        for writes in 0..4 {
+            let file = fresh();
+            let (mut cp, _) = Checkpoint::open(Arc::clone(&file)).unwrap();
+            for number in 0..writes {
+                cp.write(&[number]).unwrap();
+            }
+            cp.clear().unwrap();
+            assert!(file.durable_snapshot().is_empty(), "{writes}");
+            for payload in [b"one", b"two", b"six"] {
+                cp.write(payload).unwrap();
+                assert_eq!(reopen(&file), Some(payload.to_vec()), "{writes}");
+            }
+        }
+    }
+
+    /// If the disk refuses to clear it, it can still be written, and that counts as newer than what may be left.
+    #[test]
+    fn a_checkpoint_that_cannot_be_cleared_can_still_be_written() {
+        for writes in 0..4 {
+            for is_cut in [false, true] {
+                let (fs, control) = FaultFs::new(InMemoryFs::new());
+                let (mut cp, _) = Checkpoint::open(fs.create_new("a").unwrap()).unwrap();
+                for number in 0..writes {
+                    cp.write(&[number]).unwrap();
+                }
+                if is_cut {
+                    control.set_fail_sync(true);
+                } else {
+                    control.fail_change_on(1);
+                }
+                cp.clear().unwrap_err();
+                control.set_fail_sync(false);
+                for payload in [b"one", b"two", b"six"] {
+                    cp.write(payload).unwrap();
+                    let (_, found) = Checkpoint::open(fs.open("a").unwrap()).unwrap();
+                    assert_eq!(found.into_option(), Some(payload.to_vec()), "{writes}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -434,6 +434,7 @@ bounded only by the free space of the disk. What happens at that limit, or at
 | (no file key: flag/env ONLY) | `--max-streams` / `IRONBUS_MAX_STREAMS` | usize | `1024` (`DEFAULT_MAX_STREAMS`) | count | `0` = unlimited or any usize | COLD |
 | (no file key: flag/env ONLY) | `--max-open-streams` / `IRONBUS_MAX_OPEN_STREAMS` | usize | `1024` (`DEFAULT_MAX_OPEN_STREAMS`) | count | `0` = as many as there are files for, or any usize ([Open files](#open-files)) | COLD |
 | `group_idle_evict_ms` | `--group-idle-evict-ms` / `IRONBUS_GROUP_IDLE_EVICT_MS` | u64 | `0` = disabled (`DEFAULT_GROUP_IDLE_EVICT_MS`) | ms | `0` (off) or any u64 | HOT |
+| `group_expiry_ms` | `--group-expiry-ms` / `IRONBUS_GROUP_EXPIRY_MS` | u64 | `0` = never | ms | `0` (never), or at least `300000` (5 min), `visibility_timeout_ms` and `--consume-longpoll-ms` | COLD. A group that nobody has used for so long is removed, also from the disk ([USAGE.md](USAGE.md#groups-that-nobody-uses-any-more)) |
 | `ram_ceiling_bytes` | `--ram-ceiling-bytes` / `IRONBUS_RAM_CEILING_BYTES` | u64 | `0` = unset (`DEFAULT_RAM_CEILING_BYTES`; `edge-tiny` sets `67108864` = 64 MiB) | bytes | `0` (off) or `>=` the worst-case bounded-buffer footprint | COLD |
 | `codel_target_ms` | SPECIFIED-NOT-YET-A-FIELD | u64 | `5` (CoDel TARGET) | ms | `[1 ms, 1 s]` (clamped) | HOT |
 | `codel_interval_ms` | SPECIFIED-NOT-YET-A-FIELD | u64 | `100` (CoDel INTERVAL) | ms | `[20 ms, 10 s]` (clamped) | HOT |

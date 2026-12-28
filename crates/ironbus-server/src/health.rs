@@ -2748,6 +2748,7 @@ fn admin_config_section(s: &mut String, config: &EngineConfigSnapshot) {
             \"max_deliver\":{max_deliver},\
             \"max_groups\":{max_groups},\
             \"group_idle_evict_nanos\":{group_idle_evict_nanos},\
+            \"group_expiry_nanos\":{group_expiry_nanos},\
             \"visibility_nanos\":{visibility_nanos},\
             \"hard_cap_nanos\":{hard_cap_nanos},\
             \"disk_full_policy\":\"{disk_full_policy}\",\
@@ -2765,6 +2766,7 @@ fn admin_config_section(s: &mut String, config: &EngineConfigSnapshot) {
         max_deliver = config.max_deliver,
         max_groups = config.max_groups,
         group_idle_evict_nanos = config.group_idle_evict_nanos,
+        group_expiry_nanos = config.group_expiry_nanos,
         visibility_nanos = config.visibility_nanos,
         hard_cap_nanos = config.hard_cap_nanos,
         disk_full_policy = disk_full_policy_label(config.disk_full_policy),
@@ -7729,7 +7731,7 @@ mod tests {
              \"config\":{\"max_total_bytes\":1000000,\"max_segment_bytes\":4096,\
              \"max_retained_bytes\":2048,\"max_age_ms\":99,\"max_messages\":33,\"max_in_flight\":16,\
              \"consumer_credit\":64,\"consumer_credit_bytes\":4096,\"max_deliver\":7,\
-             \"max_groups\":100,\"group_idle_evict_nanos\":0,\"visibility_nanos\":1234,\
+             \"max_groups\":100,\"group_idle_evict_nanos\":0,\"group_expiry_nanos\":0,\"visibility_nanos\":1234,\
              \"hard_cap_nanos\":5678,\"disk_full_policy\":\"drop-oldest\",\"ram_ceiling_bytes\":0,\
              \"daily_physical_write_budget_bytes\":0}}",
             "the v1 body schema is FROZEN; if this changed intentionally it is a NEW version, not a v1 edit"
@@ -7787,7 +7789,7 @@ mod tests {
              \"config\":{\"max_total_bytes\":1000000,\"max_segment_bytes\":4096,\
              \"max_retained_bytes\":2048,\"max_age_ms\":99,\"max_messages\":33,\"max_in_flight\":16,\
              \"consumer_credit\":64,\"consumer_credit_bytes\":4096,\"max_deliver\":7,\
-             \"max_groups\":100,\"group_idle_evict_nanos\":0,\"visibility_nanos\":1234,\
+             \"max_groups\":100,\"group_idle_evict_nanos\":0,\"group_expiry_nanos\":0,\"visibility_nanos\":1234,\
              \"hard_cap_nanos\":5678,\"disk_full_policy\":\"drop-oldest\",\"ram_ceiling_bytes\":0,\
              \"daily_physical_write_budget_bytes\":0},\
              \"connections\":{\"open\":20,\"accepted\":30,\"closed\":10,\"refused\":4,\
@@ -7857,6 +7859,7 @@ mod tests {
                 max_streams: 0,
                 max_open_streams: 0,
                 group_idle_evict_nanos: 0,
+                group_expiry_nanos: 0,
                 visibility_nanos: 1234,
                 hard_cap_nanos: 5678,
                 disk_full_policy: DiskFullPolicy::DropOldest,

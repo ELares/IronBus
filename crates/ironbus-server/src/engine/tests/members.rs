@@ -118,7 +118,7 @@ fn confirm_one(e: &mut TestEngine<Fs>, stream: &str) {
 }
 
 /// How far [`GROUP`] lags behind, and how many messages it has confirmed, if the metrics have it.
-fn in_metrics(e: &TestEngine<Fs>) -> (Option<u64>, Option<u64>) {
+pub(super) fn in_metrics(e: &TestEngine<Fs>) -> (Option<u64>, Option<u64>) {
     let (mut lag, mut confirmed) = (None, None);
     let lags = e.registry.consumer_lag();
     lags.for_each_series(|group, messages| {
