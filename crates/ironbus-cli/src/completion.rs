@@ -43,6 +43,8 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
             "--user",
             "--password-file",
             "--key",
+            "--delay-ms",
+            "--ttl-ms",
         ],
         subs: &[],
     },

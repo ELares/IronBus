@@ -110,9 +110,9 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 #[doc(no_inline)]
 pub use ironbus_client::{
     pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError, DeadLetter,
-    Fetch, Gap, Message, ProduceAck, ProgressOutcome, ServerError, ServerErrorCode, StreamBatch,
-    StreamConsumerConfig, StreamInfo, StreamStart, SubscribeOptions, Truncation, TxnId, Unreadable,
-    DEFAULT_STREAM_COMMIT_EVERY_BATCHES, DEFAULT_STREAM_FETCH_RECORDS,
+    DeliveryTimes, Fetch, Gap, Message, ProduceAck, ProgressOutcome, ServerError, ServerErrorCode,
+    StreamBatch, StreamConsumerConfig, StreamInfo, StreamStart, SubscribeOptions, Truncation,
+    TxnId, Unreadable, DEFAULT_STREAM_COMMIT_EVERY_BATCHES, DEFAULT_STREAM_FETCH_RECORDS,
 };
 
 // Re-export the SHARED client TLS config (ADR-0004 / #957) under the `tls` feature, so an async caller

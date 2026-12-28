@@ -324,11 +324,19 @@ const PAGES: &[Page] = &[
         commands: &["pub"],
         parts: &[
             "
-    ironbus pub [--addr <host:port>] [<login>] [--key <key>] [<payload>]",
+    ironbus pub [--addr <host:port>] [<login>] [--key <key>] [--delay-ms <ms>] [--ttl-ms <ms>]
+                [<payload>]",
             "
     Publishes one message to the default stream, and prints its offset. Without <payload>, it reads
     stdin to the end. A payload that begins with -- needs another -- before it: ironbus pub --
     --text",
+            "
+    --delay-ms <ms>
+        No consumer group gets the message before this time is over. Those after it wait, too. The
+        --max-delay-ms of the broker is the longest time.
+    --ttl-ms <ms>
+        No consumer group gets the message any more after this time (default: 0, no limit). The
+        broker can have a shorter limit for all messages, --default-message-ttl-ms.",
             LOGIN,
         ],
     },

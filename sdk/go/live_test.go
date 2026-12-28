@@ -759,6 +759,73 @@ func TestLiveFetchWaits(t *testing.T) {
 	}
 }
 
+// TestLiveTimes makes sure that a group gets a message neither before its delay
+// is over nor after its TTL.
+func TestLiveTimes(t *testing.T) {
+	addr := startBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c := liveConnect(t, ctx, addr)
+	produce := func(stream, payload string, delay, ttl time.Duration) error {
+		_, err := c.ProduceTo(ctx, stream, &Message{
+			Headers: []byte("a: b"),
+			Payload: []byte(payload),
+			Delay:   delay,
+			TTL:     ttl,
+		})
+		return err
+	}
+	for _, m := range []struct {
+		stream, payload string
+		delay, ttl      time.Duration
+	}{
+		{"soon", "old", 0, time.Nanosecond},
+		{"soon", "new", 300 * time.Millisecond, time.Hour},
+		{"later", "tomorrow", 24 * time.Hour, 0},
+	} {
+		if err := produce(m.stream, m.payload, m.delay, m.ttl); err != nil {
+			t.Fatalf("produce %q: %v", m.payload, err)
+		}
+	}
+	time.Sleep(10 * time.Millisecond) // The first one is too old now.
+	if err := c.SubscribeTo(ctx, "soon", "workers"); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	got := fetchAll(t, ctx, c, 1)[0]
+	if string(got.Payload) != "new" || string(got.Headers) != "a: b" {
+		t.Fatalf("got %+v", got)
+	}
+	now := uint64(time.Now().UnixMilli())
+	if got.DueAtMS < got.TimestampMS || got.DueAtMS > now {
+		t.Fatalf("at %d, got %+v", now, got)
+	}
+	if got.ExpiresAtMS != got.TimestampMS+3_600_000 {
+		t.Fatalf("got %+v", got)
+	}
+	if err := c.SubscribeTo(ctx, "later", "workers"); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	res, err := c.Fetch(ctx, FetchOptions{MaxRecords: 10})
+	if err != nil || len(res.Messages) != 0 {
+		t.Fatalf("got %v (%v) too early", res, err)
+	}
+
+	var refused *ServerError
+	err = produce("later", "never", 4*24*time.Hour, 0)
+	if !errors.As(err, &refused) || refused.Code != ErrCodeDelayTooLong {
+		t.Fatalf("a delay of 4 days: %v", err)
+	}
+	if err = produce("later", "never", -1, 0); err == nil || errors.As(err, &refused) {
+		t.Fatalf("a negative delay: %v", err)
+	}
+	if err = produce("later", "never", 0, -1); err == nil || errors.As(err, &refused) {
+		t.Fatalf("a negative TTL: %v", err)
+	}
+	if err := c.Ping(ctx); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+}
+
 // TestLiveEphemeralGroup makes sure that nothing is left of an ephemeral group
 // when its consumer has gone.
 func TestLiveEphemeralGroup(t *testing.T) {

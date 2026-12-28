@@ -95,6 +95,9 @@ pub mod proto {
 #[doc(hidden)]
 pub mod rpc;
 pub use rpc::{Reply, RequestMessage};
+mod times;
+pub use times::DeliveryTimes;
+use times::StoredHeaders;
 
 // Client-side TLS 1.3 (ADR-0004 / #766, client side #957) — compiled only under `--features tls`. The
 // default client links no TLS code and stays byte-for-byte plain-TCP.
@@ -633,6 +636,11 @@ pub struct Message {
     /// The message payload: the ORIGINAL produced bytes, after any transparent decompression
     /// (#430).
     pub payload: Vec<u8>,
+    /// No consumer group gets the message before this time, in milliseconds since the Unix epoch, if its producer has set one
+    /// ([`DeliveryTimes::delay`]).
+    pub due_at_ms: Option<u64>,
+    /// No consumer group gets it any more from this time on, if its producer has set one ([`DeliveryTimes::ttl`]).
+    pub expires_at_ms: Option<u64>,
 }
 
 /// A message that this client cannot decompress (#430): its payload is damaged, or it is compressed in a way that this client
@@ -770,14 +778,17 @@ impl Fetch {
             return false;
         };
         *room = left;
+        let headers = StoredHeaders::read(message.headers, message.timestamp_ms);
         let message = Message {
             offset: message.offset,
             generation: message.generation,
             flags,
             timestamp_ms: message.timestamp_ms,
             key: message.key.to_vec(),
-            headers: message.headers.to_vec(),
+            headers: headers.own.to_vec(),
             payload,
+            due_at_ms: headers.due_at_ms,
+            expires_at_ms: headers.expires_at_ms,
         };
         match reason {
             Some(reason) => self.unreadable.push(Unreadable { message, reason }),
@@ -4332,11 +4343,16 @@ impl Client {
             let asked = Instant::now();
             let left = deadline.saturating_duration_since(asked);
             let answer = self.fetch_batch(1, 0, left, left.is_zero())?;
-            match answer.messages.into_iter().next().map(RequestMessage::read) {
-                Some(Ok(request)) => return Ok(Some(request)),
-                Some(Err(other)) => self.ack_if_possible(other.offset, other.generation)?,
-                None if left.is_zero() => return Ok(None),
-                None => std::thread::sleep(rpc::pause_after(asked)),
+            if let Some(message) = answer.messages.into_iter().next() {
+                let (offset, generation) = (message.offset, message.generation);
+                if let Some(request) = RequestMessage::read(message) {
+                    return Ok(Some(request));
+                }
+                self.ack_if_possible(offset, generation)?;
+            } else if left.is_zero() {
+                return Ok(None);
+            } else {
+                std::thread::sleep(rpc::pause_after(asked));
             }
         }
     }
@@ -8718,6 +8734,8 @@ toYtkjmdU2eQ2pK/3gM=
                 key: b"k".to_vec(),
                 headers: b"h".to_vec(),
                 payload: payload.to_vec(),
+                due_at_ms: None,
+                expires_at_ms: None,
             },
             reason,
         };
@@ -8831,6 +8849,8 @@ toYtkjmdU2eQ2pK/3gM=
             key: Vec::new(),
             headers: Vec::new(),
             payload: Vec::new(),
+            due_at_ms: None,
+            expires_at_ms: None,
         };
         let cases: [Case<'_>; 7] = [
             (&[], &[], None, Ok(&[])),

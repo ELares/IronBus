@@ -9,8 +9,8 @@
 
 use ironbus_client_async::proto::PubBody;
 use ironbus_client_async::{
-    AsyncClient, ClientError, Message, ProgressOutcome, StreamConsumerConfig, StreamStart,
-    SubscribeOptions,
+    AsyncClient, ClientError, DeliveryTimes, Message, ProgressOutcome, StreamConsumerConfig,
+    StreamStart, SubscribeOptions,
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::delivery::DeliveryConfig;
@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Opens the in-memory test engine shared by the plaintext and (feature-gated) TLS broker helpers: an
 /// `InMemoryFs` + `SystemClock` with the historical test `EngineConfig` (64 credit, no caps).
@@ -578,6 +579,47 @@ async fn a_stream_with_partitions_is_read_one_partition_at_a_time() {
     }
     found.sort();
     assert_eq!(found, [b"a", b"b", b"c"]);
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+/// A message has the times that its producer has set, and only its own headers (#549, #555).
+#[tokio::test]
+async fn a_message_says_when_its_times_are_over() {
+    let (addr, shutdown, handle) = start_server();
+    let mut client = AsyncClient::connect(addr).await.unwrap();
+    let times = DeliveryTimes {
+        delay: Some(Duration::from_millis(100)),
+        ttl: Some(Duration::from_secs(3_600)),
+    };
+    let message = PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: &times.with_headers(b"a: b"),
+        dedup: None,
+        fire_and_forget: false,
+        payload: b"payload",
+    };
+    client.publish_to("orders", &message).await.unwrap();
+    client.subscribe_to("orders", "workers").await.unwrap();
+    let mut messages = Vec::new();
+    for _ in 0..100 {
+        if messages.is_empty() {
+            let fetched = client.fetch_batch(1, 0, 1_000, false).await.unwrap();
+            messages = fetched.messages;
+        }
+    }
+    let [message] = messages.as_slice() else {
+        panic!("{messages:?}")
+    };
+    assert_eq!(message.headers, b"a: b");
+    assert!(message.due_at_ms >= Some(message.timestamp_ms + 100));
+    assert_eq!(
+        message.expires_at_ms,
+        Some(message.timestamp_ms + 3_600_000)
+    );
 
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();

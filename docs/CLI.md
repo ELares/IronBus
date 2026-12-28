@@ -503,6 +503,8 @@ argument is omitted (an empty input publishes an empty message, a valid record).
 | `--addr <host:port>` | string | `127.0.0.1:7777` (`DEFAULT_ADDR`) | The broker address to connect to. |
 | `--token-file`, `--user`, `--password-file` | string | none | See [Logging in](#logging-in). |
 | `--key <key>` | string | empty | The record key (its bytes). |
+| `--delay-ms <ms>` | u64 | `0` | No consumer group gets the message before this time is over. Those after it in the stream wait, too. The broker refuses more than its `--max-delay-ms`. |
+| `--ttl-ms <ms>` | u64 | `0` = no limit | No consumer group gets the message any more after this time. If the broker has a shorter `--default-message-ttl-ms`, that counts. |
 | `--` | separator | n/a | End of options: the remaining token is the payload, so a payload beginning with `--` can still be published. |
 | `<payload>` | positional (at most one) | from stdin if omitted | The message payload. A second positional argument is a usage error. |
 
