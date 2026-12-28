@@ -229,8 +229,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// it ([`Engine::recognise`]). The stream has a log of its own.
     ///
     /// # Errors
-    /// [`EngineError::StreamUnavailable`] or a storage error if the stream cannot be opened, and
-    /// [`StorageError::WriterFrozen`] if its last messages may not be on the disk.
+    /// [`EngineError::StreamUnavailable`] or a storage error if the stream cannot be opened, or if its last messages may not be
+    /// on the disk.
     pub(super) fn recognise_in_stream(
         &mut self,
         id: &StreamId,
@@ -252,16 +252,18 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(None);
         }
         self.ensure_named_stream_open(id)?;
+        self.check_not_stopped(id)?;
         let log = self.streams.get(id);
-        let log = log.ok_or(EngineError::MissingRecord { offset: 0 })?;
-        without_failed_sync(log).map(Some)
+        log.ok_or(EngineError::MissingRecord { offset: 0 })
+            .map(Some)
     }
 
     /// Where the message of an open transaction is, if its stream has it already. A stream without a log of its own does not say
     /// this.
     ///
     /// # Errors
-    /// If nobody can say it now, as [`Engine::recognise_in_stream`].
+    /// If nobody can say it now, as [`Engine::recognise_in_stream`]. After a failed sync, the message can be in the stream without
+    /// being on the disk.
     pub(super) fn where_stored(&mut self, txn_id: &[u8]) -> Result<Option<Offset>, EngineError> {
         let store = self.txn.as_ref();
         let Some(half) = store.and_then(|store| store.message(txn_id)) else {
@@ -272,7 +274,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.check_available(&half.stream)?;
         let log = match StreamId::named(&half.stream) {
             Ok(id) => self.log_with_numbers(&id)?,
-            Err(_) => Some(without_failed_sync(&self.log)?),
+            Err(_) if !self.log.is_writable() => {
+                return Err(EngineError::Storage(StorageError::WriterFrozen));
+            }
+            Err(_) => Some(&self.log),
         };
         let producers = log.and_then(Log::producers);
         let last = producers.and_then(|p| p.last_message_of(&producer_of_txn(txn_id)));
@@ -308,16 +313,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         Ok(())
     }
-}
-
-/// Refuses a log with a failed sync: nobody can say whether the messages that it already has survive a power loss.
-fn without_failed_sync<F: Filesystem, C: Clock>(
-    log: &Log<F, C>,
-) -> Result<&Log<F, C>, EngineError> {
-    if !log.is_writable() {
-        return Err(EngineError::Storage(StorageError::WriterFrozen));
-    }
-    Ok(log)
 }
 
 /// The message as it is stored with a mark. `headers` are those that [`marked_headers`] has made for it.

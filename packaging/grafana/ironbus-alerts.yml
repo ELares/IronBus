@@ -71,7 +71,7 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "IronBus on {{ $labels.instance }} runs without {{ $value }} stream(s)"
-          description: "ironbus_streams_unavailable > 0: requests for these streams are refused, all others are served. The broker's log names them and says why. If their files are damaged, stop the broker and run `ironbus verify`, which says what can be done. If there was no space on the disk, make some and start the broker again."
+          description: "ironbus_streams_unavailable > 0: requests for these streams are refused, all others are served. The broker's log names them and says why. If their files are damaged, stop the broker and run `ironbus verify`, which says what can be done. If there was no space on the disk, make some and start the broker again. If a sync has failed, look for the fault of the disk, and start the broker again when it is repaired."
 
       - alert: IronbusDiskFull
         expr: ironbus_disk_full == 1

@@ -2177,7 +2177,7 @@ fn recovery_data_loss_lines(data_loss_bytes: u64) -> String {
 /// streams can be used, so this and the log are what tells an operator.
 fn unavailable_streams_lines(unavailable: usize) -> String {
     format!(
-        "# HELP ironbus_streams_unavailable Named streams that are not available, for example because their files are damaged. The log says why.\n\
+        "# HELP ironbus_streams_unavailable Named streams that are not available, for example because their files are damaged, or that take no messages because the disk has failed. The log says why.\n\
          # TYPE ironbus_streams_unavailable gauge\n\
          ironbus_streams_unavailable {unavailable}\n"
     )

@@ -15809,6 +15809,40 @@ pub(crate) mod tests {
         (e, s, out)
     }
 
+    /// If a sync of a named stream fails, its producers hear that it takes no more messages. Their connection stays, and what
+    /// they ask of other streams still works.
+    #[test]
+    fn a_stream_that_has_stopped_ends_no_connection() {
+        let (fs, control) = ironbus_storage::fault::FaultFs::new(InMemoryFs::new());
+        let e = DirectEngine::new(Engine::open(fs, ManualClock::new(), test_config()).unwrap());
+        let mut s = Session::new();
+        let mut ask = |request: &[u8]| {
+            let mut out = Vec::new();
+            s.process(&e, request, &mut out).unwrap();
+            (one_response(&out).0, out)
+        };
+        let connect = frame(FrameType::Connect, &streams_connect_body());
+        assert_eq!(ask(&connect).0, FrameType::Info);
+        let publish = pubto_frame(b"orders", b"message");
+        assert_eq!(ask(&publish).0, FrameType::PubAck);
+        control.set_fail_sync(true);
+        for _ in 0..2 {
+            let refused = ironbus_proto::err::ServerErrorCode::Storage;
+            assert_eq!(err_code(&ask(&publish).1), Some(refused));
+            // The disk works again.
+            control.set_fail_sync(false);
+        }
+        for stream in ["", "others"] {
+            let publish = pubto_frame(stream.as_bytes(), b"message");
+            assert_eq!(ask(&publish).0, FrameType::PubAck, "{stream:?}");
+        }
+        assert_eq!(ask(&sub_to_frame(b"orders", b"g")).0, FrameType::Ok);
+        let mut out = Vec::new();
+        s.process(&e, &frame(FrameType::Flow, &10u32.to_le_bytes()), &mut out)
+            .unwrap();
+        assert_eq!(delivered_payloads(&out), [b"message"]);
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn partition_wire_declare_produce_and_addressed_consume_end_to_end() {
