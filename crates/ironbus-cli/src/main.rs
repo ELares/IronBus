@@ -108,6 +108,7 @@ mod dev;
 mod fuzzy;
 /// The commands for work groups: `group`, and `admin consumer-reset` (#299, #586).
 mod groups;
+mod help;
 /// The uniform `--json` envelope + frozen exit-code contract (V2-M6, #579).
 mod json_envelope;
 /// How a command logs in at a broker (#631).
@@ -1027,494 +1028,6 @@ const EXIT_HANDLED_CORRUPTION: u8 = 3;
 /// FINISHED and reported the damage).
 const EXIT_CORRUPT: u8 = 4;
 
-const USAGE: &str = "\
-ironbus: a durable edge message queue.
-
-USAGE:
-    ironbus serve (--data-dir <dir> | --storage memory) [--config <path>] [--allow-unknown-config]
-                  [--profile <edge-tiny|balanced|throughput>]
-                  [--storage <disk|memory>] [--ephemeral-loss-ack] [--io-mode <buffered|direct|auto>]
-                  [--addr <host:port>] [--max-connections <n>]
-                  [--checkpoint-interval <n>] [--max-deliver <n>] [--allow-unlimited-deliver]
-                  [--backoff-ms <ms,ms,...>] [--max-in-flight <n>]
-                  [--consumer-credit <n>] [--consumer-credit-bytes <n>] [--consume-longpoll-ms <ms>]
-                  [--max-segment-bytes <n>] [--max-total-bytes <bytes>] [--min-free-bytes <bytes>]
-                  [--max-retained-bytes <bytes>] [--max-age-ms <ms>] [--max-messages <n>] [--compact]
-                  [--max-groups <n>] [--max-streams <n>] [--max-open-streams <n>]
-                  [--group-idle-evict-ms <ms>] [--group-expiry-ms <ms>]
-                  [--disk-full-policy <drop-new|drop-oldest>]
-                  [--storage-mode <per-stream|shared-wal>] [--append-shards <auto|N>]
-                  [--key-shared-group <name>]... [--broadcast-group <name>]...
-                  [--visibility-timeout-ms <n>] [--txn-timeout-ms <ms>]
-                  [--health-addr <host:port>] [--enable-admin]
-                  [--log-level <off|error|warn|info|debug|trace>] [--damaged-segments <refuse|accept>]
-    ironbus dev   [--seed <n>] [--addr <host:port>] [--health-addr <host:port>]
-                  (one-command local quickstart: spins up the broker on an ephemeral temp dir with
-                   friendly loopback ports, pre-declares a demo stream + subjects, prints a
-                   copy-paste produce/consume snippet, and optionally seeds N messages; the temp dir
-                   is removed on exit incl. Ctrl-C. Unix only)
-    ironbus passwd --auth-config <path> --user <name> [--scopes <publish,subscribe,admin>]
-                  [--tenant <name> | --no-tenant] [--password-file <path>] [--remove]
-                  (sets/updates or removes a username+password identity; without --scopes and --tenant,
-                   those of an existing one stay; the password is read from --password-file or stdin and
-                   stored as an Argon2id hash, never echoed; Unix only)
-    ironbus pub   [--addr <host:port>] [<login>] [--key <key>] [<payload>]
-    ironbus sub   [--addr <host:port>] [<login>] [--group <name>] [--max <n>]
-                  [--ack | --nack [--delay-ms <n>] | --term]
-    ironbus cumulative-ack [--addr <host:port>] [<login>] [--group <name>] --up-to <offset>
-                  (<login> is --token-file <path>, or --user <name> --password-file <path>; the path -
-                   is stdin)
-    ironbus admin --health-addr <host:port>
-    ironbus admin consumer-reset --data-dir <dir> --group <name> [the same flags as group reset]
-    ironbus admin dlq-redrive --data-dir <dir> [the same flags as dlq redrive]
-    ironbus group (ls | info <name>) --data-dir <dir> [--stream <name>] [--partition <n>] [--json]
-    ironbus group reset <name> --data-dir <dir> --to <offset|earliest|latest>
-                  [--stream <name>] [--partition <n>] [--json]
-    ironbus group (purge | rm) <name> --data-dir <dir> --force [--stream <name>] [--partition <n>] [--json]
-    ironbus stream ls --data-dir <dir> [--json]
-    ironbus stream info <name> --data-dir <dir> [--partition <n>] [--json]
-    ironbus stream create <name> --data-dir <dir> [--json]
-    ironbus stream (bind | unbind) <subject> <stream> --data-dir <dir> [--json]
-    ironbus stream purge <name> --data-dir <dir> --force [--partition <n>] [--json]
-    ironbus stream rm <name> --data-dir <dir> --force [--json]
-    ironbus dlq ls --data-dir <dir> [--json]
-    ironbus dlq (peek [--limit <n>] | redrive [--keep-timestamps] | purge --force) --data-dir <dir>
-                  [--stream <name>] [--partition <n>] [--exchange <name>] [--json]
-    ironbus peek  --data-dir <dir> [--from-offset <n>] [--limit <n>] [--json]
-    ironbus dump  --data-dir <dir> [--limit <n>] [--json [--digests]] [--raw] [--require-dict]
-    ironbus dump  --data-dir <dir> --dlq [the same flags as dlq peek]
-    ironbus scrub --data-dir <dir> [--json]
-    ironbus verify --data-dir <dir> [--json]
-    ironbus repair --data-dir <dir> [--apply --force] [--json]
-    ironbus backup  --data-dir <dir> --out <backup-dir> [--json]
-    ironbus restore --from <backup-dir> --data-dir <dir> [--force] [--json]
-    ironbus top   (--addr <host:port> | --health-addr <host:port> | --data-dir <dir>)
-                  [--interval <secs>] [--once] [--json] [--no-color]
-    ironbus report (groups | streams | storage | recovery | connections)
-                  [--addr <host:port> | --health-addr <host:port>] [--filter <name>]
-    ironbus server (info | healthz | ready | check)
-                  [--addr <host:port> | --health-addr <host:port>]
-    ironbus bench (--duration <secs> | --count <n>) [--mode <publish|subscribe|round-trip>]
-                  [--rate <msg/s>] [--payload-bytes <n>] [--payload-shape <realistic|random>]
-                  [--fetch-batch <n>] [--group <name>] [--no-fsync] [--pubwindow <n>] [--stream] [--json]
-                  [--producers <n>] [--storage <disk|memory>] [--per-message-ack]
-                  [--subjects <n>] [--filter <pattern>]
-                  [--addr <host:port> [<login>] --i-understand-this-is-live]
-    ironbus upgrade --new-binary <path> --dest <path> [--max-failed-starts <n>]
-    ironbus rollback --dest <path>
-    ironbus record-start --dest <path> (--failed | --ok | --check)
-    ironbus migrate --data-dir <dir> [--allow <to-version>]
-    ironbus dict train --type <t> --samples <dir> [--out <dir>] [--target-dict-bytes <n>]
-                  [--min-samples <n>] [--json]            (opt-in: build --features zstd)
-    ironbus dict install --data-dir <dir> --dict <path> [--json]   (opt-in: --features zstd)
-    ironbus dict ls --data-dir <dir> [--json]                      (opt-in: --features zstd)
-    ironbus context create <name> [--addr <host:port>] [<login> | --token <t>]
-                  [--tls-ca <path>] [--tls-server-name <name>]
-                  [--tls-client-cert <path> --tls-client-key <path>] [--data-dir <dir>] [--use]
-                  (--token <t> is visible in the process table)
-    ironbus context (use <name> | list | show [<name>] | rm <name> | current)
-    ironbus completion <bash|zsh|fish>
-    ironbus cheat
-    ironbus help
-    ironbus version
-
-Notes:
-    The global --json flag may precede any subcommand (e.g. `ironbus --json verify --data-dir <dir>`):
-    it makes that command emit ONE machine-readable envelope (schema ironbus.cli.v1) carrying ok,
-    exit_code, and either data (on success) or error.kind + error.message (on failure), instead of
-    human output. The exit codes are a FROZEN contract: 0 clean, 1 usage, 2 not found,
-    3 handled corruption, 4 corrupt data, 5 broker unreachable, 70 internal. Without --json the
-    output is byte-identical to before.
-    A command logs in with its <login> flags, else with the environment (IRONBUS_TOKEN_FILE, or IRONBUS_USER
-    and IRONBUS_PASSWORD_FILE), else with the current context if it connects to the address of that one.
-    context stores named connection profiles (server addr + login + TLS + data-dir) in a CLI
-    config file ($IRONBUS_CONFIG, else $XDG_CONFIG_HOME/ironbus/contexts.toml, else
-    $HOME/.config/ironbus/contexts.toml). A client verb resolves its --addr from the current context
-    when no --addr flag is given (precedence flag > context > default); with no context configured the
-    behavior is exactly as before. Its token or password is a secret: it is never printed and the file is 0600.
-    completion generates a shell-completion script from the live command tree; cheat prints a
-    concise cheat-sheet of the common flows.
-    The default address is 127.0.0.1:7777 (loopback only).
-    --config <path> loads a TOML configuration FILE (#382). It slots BETWEEN env and default, so the
-    precedence is flag > env > FILE > default: a file key beats the compiled default, but an env var
-    or a flag still overrides it for one run. The file is whole-read, parsed, and STRICTLY validated
-    before the broker opens: an unknown key is a fatal error with a did-you-mean suggestion (pass
-    --allow-unknown-config to downgrade it to a warning, for a staged upgrade), a broken file fails
-    with the path and line/column, and the coupled-set rules (e.g. retention requested but every
-    limit 0) are checked as a whole. Durations use {ms,s,m,h,d} and byte sizes the binary
-    {B,KiB,MiB,GiB,TiB} (decimal-SI MB/GB is rejected); the unit is required. With no --config the
-    resolution is byte-for-byte the historical flag > env > default. See docs/CONFIG.md.
-    --profile <edge-tiny|balanced|throughput> (default balanced) stamps a compiled-in, versioned
-    set of coherent tuning knobs in one move, then any explicit env var or flag overrides an
-    individual knob (precedence profile < env < flag). balanced is the shipped default set, so it
-    is byte-identical to passing no profile; edge-tiny is the small-RAM, flash-gentle edge preset;
-    throughput widens every buffer for a multi-core hub. An unknown profile name is a usage error.
-    The active profile and its schema version are logged in the startup materialized-config line.
-    --storage <disk|memory> (default disk) selects the storage backend (#443). disk is the durable
-    on-disk store rooted at --data-dir, byte-for-byte the historical broker. memory runs the SAME
-    engine over an in-memory filesystem: NO files, NO fsync, and explicitly NO power-loss or
-    restart durability (a clean stop or crash loses every acked message; a supervisor restart
-    revives an EMPTY broker), for hot-path fan-out, spill-to-RAM buffering, and test rigs where
-    flash wear or fsync latency is the binding constraint. memory REFUSES to boot without the
-    explicit --ephemeral-loss-ack consent (a dedicated flag; --async-loss-ack does not cover it)
-    and without an explicit --max-total-bytes above 0 (the RAM bound: the cap meters STORED,
-    post-compression bytes, and 0 = unlimited would OOM the device). With --storage memory,
-    --data-dir must be ABSENT (the broker keeps no on-disk state). The startup banner states the
-    ephemeral contract and the materialized-config line says storage=memory.
-    --io-mode <buffered|direct|auto> (default buffered) selects the durable-write strategy. buffered
-    is today's path (buffered pwrite + fdatasync), byte-and-behavior identical. direct is the SAFE
-    O_DIRECT tier: record bytes go straight to the device over segments whose extents are
-    pre-formatted written at create, and the durability barrier is KEPT (ack still implies durable,
-    same I2 as buffered) — it targets the durable-single-op latency on network-durable block storage
-    (EBS-class) by making the barrier metadata-free and page-cache-free, never by dropping it. auto
-    enables direct only where a substrate probe confirms network-durable storage, and fails closed to
-    buffered otherwise. direct is Linux-only (no O_DIRECT elsewhere -> buffered), and not for Btrfs,
-    ZFS and bcachefs, which never overwrite in place (-> buffered). It is a COLD knob (a change needs
-    a restart) and never weakens durability in any mode; the resolved strategy is logged at startup
-    and echoed as io_mode= in the materialized-config line.
-    --max-in-flight bounds the per-GROUP in-flight (max-ack-pending) window; --consumer-credit
-    (default 2048) is the per-CONNECTION un-acked CEILING the auto-tuning credit window grows
-    toward (#552): the window starts at a 64-message floor and grows toward this ceiling as the
-    consumer keeps draining, so a fast/loopback consumer is not pinned at 64/RTT, while a stuck
-    consumer cannot consume a peer's budget. A fetch delivers min(requested, current credit window,
-    byte budget, group window). --consumer-credit-bytes (default 8388608, 8 MiB; 0 = unlimited) is
-    the FIRM RAM bound the count window grows UNDER, the parallel
-    per-CONNECTION un-acked BYTE budget, so a large-payload consumer cannot blow the RAM ceiling
-    despite a small message count: a fetch also stops once a connection's in-flight bytes reach the
-    budget, with a hard floor of one message (a single over-budget message is still delivered so it
-    never wedges the consumer).
-    --consume-longpoll-ms (default 0 = off) is how long a request for messages waits for one if there
-    is none, so that a consumer gets it as soon as it is published, is due, or comes back from another
-    consumer. The connection does nothing else meanwhile, so a consumer that holds messages has its
-    answer while there is still time to confirm them. A client may give up after a time limit of its
-    own (the synchronous Rust client does after 30 s by default), so stay below that.
-    --max-deliver (default 5) caps delivery attempts before a poison message is dead-lettered.
-    0 (and the maximum 4294967295) mean unlimited delivery, allowed ONLY with
-    --allow-unlimited-deliver, which also prints a startup WARN: an unlimited cap lets a single
-    poison payload redeliver forever and is never dead-lettered.
-    --backoff-ms <ms,ms,...> sets the escalating per-attempt nack/redelivery delay schedule
-    (e.g. 100,500,2000), indexed by attempt and clamped to the last entry; it applies when a nack
-    carries no explicit delay. Omitted, a built-in default schedule is used; a single 0 disables
-    backoff (retry as soon as the visibility timeout allows).
-    Retention reaps whole old, fully-consumed sealed segments under three composable, consumer-safe
-    bounds, each 0 = off (the default): --max-retained-bytes (durable record bytes),
-    --max-age-ms (a segment whose newest record is older than this many milliseconds), and
-    --max-messages (total record count). A segment is reaped if ANY enabled bound trips, oldest
-    first, never below the slowest consumer's committed offset, never the active segment.
-    --compact (off by default) only keeps the last message of each key, and all messages without a key,
-    whether or not they were read. It is for topics where only the current value of each key matters.
-    It does not work with --encryption-key-file, nor in a cluster. See docs/COMPACTION.md.
-    --max-groups (default 1024, 0 = unlimited) caps the number of live work-groups, including the
-    default group, so once the wire can name groups a client cannot exhaust memory by naming
-    endless groups. A new named group past the cap is rejected; the default group is never counted.
-    --max-streams (default 1024, 0 = unlimited) caps the number of resident NAMED streams. Each
-    stream pins its own log: an open file descriptor, an inode/directory entry, and per-stream
-    buffers, so once the wire can name streams a client cannot exhaust fds/inodes/RAM by naming
-    endless streams. A new named stream past the cap is rejected; the default stream is never counted.
-    Each partition or priority lane of a stream has a log of its own and counts as a stream, and one
-    stream has at most 4096 of them, whatever the cap is.
-    --max-open-streams (default 1024, 0 = as many as the broker can open files for) caps the number of
-    OPEN (fd-resident) NAMED streams: the hot-set LRU. When opening one more would exceed it, the
-    least-recently-used stream's log is CLOSED (freeing its fd + buffers) and reopened from disk on
-    demand, so a broker can serve a large stream catalog on modest hardware. Orthogonal to --max-streams
-    (which bounds how many streams may EXIST): an evicted stream still exists and still counts against
-    --max-streams. Never evicts the default stream. The broker lowers this, and says so at the start, if
-    it cannot open enough files (see Open files in docs/CONFIG.md).
-    --group-expiry-ms (default 0 = never) removes a consumer group that nobody has used for so many
-    milliseconds, also from the disk. Otherwise, retention keeps the messages that it has not confirmed
-    for good, because its consumers may come back. If they do so later than this, they start with the
-    first message that is still there. A group is in use as long as it has consumers, is paused, or
-    somebody asks for its messages, and a broadcast group always is. The time begins anew when the
-    broker starts. It must be at least 300000 (5 minutes), and not less than --visibility-timeout-ms or
-    --consume-longpoll-ms.
-    --group-idle-evict-ms (default 0 = disabled) evicts an idle NAMED work-group from memory after
-    it has been idle this many milliseconds, reclaiming its slot against --max-groups. Only a
-    fully-caught-up (committed at the head, no acked-ahead set), lease-free named group without
-    consumers is evicted, and none that shares keys, is a broadcast group, or is paused, because the
-    disk does not say so. The default group is never evicted and a group that is
-    behind is never evicted, so a consumer's committed position is never lost. The durable per-group checkpoint is kept, so a
-    re-subscribe resumes where it left off. An evicted group's durable position also keeps
-    pinning the retention protect floor until the group returns or an explicit unsub releases it
-    (#432), so eviction reclaims memory, never retention protection (drop-oldest force-reaps
-    still ignore the floor; the unsub release is in-memory only, so a restart re-pins the
-    renounced group at its durable checkpoint until it drains or unsubscribes again). The sweep is clock-driven (run on produce and poll, no
-    background thread). An explicit unsub of a now-idle named group reclaims it immediately.
-    --disk-full-policy (default drop-new) sets what happens to a message for which a stream has no
-    room, because it is at --max-total-bytes or the disk is full: drop-new refuses it (preserving older
-    data); drop-oldest deletes the oldest messages of the same stream, a segment at a time, and takes
-    it. With shared-wal storage, those are the oldest of all named streams. A slow consumer that has not
-    read them gets a one-time truncation notice and resumes at the oldest record still present. Under
-    drop-new, only retention makes room again, so set one of its bounds too, for example
-    --max-retained-bytes to the same value as --max-total-bytes.
-    --min-free-bytes (default: a twentieth of the disk, at most 64 MiB) is how much of the disk stays
-    free. The disk is full for a produce that needs some of it, and consumers go on. 0 uses the disk up
-    to the end.
-    --storage-mode (default per-stream) selects how NAMED streams are stored (#597): per-stream
-    gives every named stream its own log under streams/<hex>/ (per-stream resilience isolation,
-    today's behavior byte-for-byte); shared-wal is the high-stream-count density fallback where
-    MANY named streams share ONE tagged commit log under shared-wal/ (one segment set + one fsync
-    for all streams), trading per-stream isolation, per-stream retention (retention becomes ONE
-    global reap floored at the min committed across every stream's groups), stored per-record
-    subjects/filtered subscriptions, Tier-S streaming, and partitioned streams (all typed rejects
-    in shared-wal mode). RESTART-ONLY and layout-bound: opening a data dir laid out by the other
-    mode is refused fail-closed, never silently misread.
-    --append-shards (default 1) sets how many append shards the write plane runs (#811): 1 is the
-    single-actor write plane (today's behavior byte-for-byte); auto resolves to the machine's core
-    count (capped at a safe maximum); an explicit positive integer pins the count. RESTART-ONLY, and
-    INERT in this release: a resolved value greater than 1 does NOT yet spawn multiple append actors
-    (the broker still runs a single append shard), so the knob is a validated, reported setting only.
-    shared-wal cannot shard (all named streams share one physical commit log), so it forces 1 and
-    rejects an explicit value greater than 1.
-    --key-shared-group <name> (repeatable, default none) runs the named competing group in
-    key_shared ordering: a record's key routes to one live member, so same-key records keep their
-    order while the group drains in parallel across keys. A group not named here stays plain
-    competing distribution (the default), unaffected.
-    --broadcast-group <name> (repeatable, default none) marks the named group BROADCAST: a
-    group-of-one that sees every record in order, so it accepts the cumulative-ack verb
-    (ack-all-up-to-offset). A broadcast group is mutually exclusive with key_shared. A group not
-    named here stays plain competing distribution and rejects cumulative ack.
-    cumulative-ack commits a BROADCAST group's cursor up to (exclusive) --up-to in one move, the
-    safe broadcast half of the ack-all-up-to-offset verb. The server rejects it for a competing or
-    key_shared group, and rejects an --up-to past the durable head or below the earliest retained
-    offset; a re-ack at or below the current commit is an idempotent no-op success.
-    --enable-admin (default off) turns on the read-only /admin introspection endpoint on the health
-    server (so it needs --health-addr): a JSON snapshot of broker counters, per-group lag/in-flight,
-    DLQ state, and the effective config bounds, for debugging. It is READ-ONLY (GET only, no path
-    mutates state) and UNAUTHENTICATED, sharing /metrics's trust model, so run it only on loopback or
-    a trusted network. Off, /admin is a 404 like any unknown path.
-    admin --health-addr <host:port> fetches that read-only /admin v1 JSON from a RUNNING broker and
-    prints the segments span, per-consumer committed offset and lag, and the resilience
-    last-skip-offset, all from the /admin document alone (it never parses a metric name). It sends
-    the version-pinning Accept header, so a schema mismatch is a clear error, not a misrender. The
-    broker must have been started with --enable-admin; otherwise /admin is a 404 and admin says so.
-    admin consumer-reset and admin dlq-redrive are OFFLINE mutating admin verbs (#299): they operate
-    on a STOPPED broker's --data-dir, taking the same exclusive data-dir lock serve holds, so they
-    refuse (exit 5) if a broker is running and can never race a live writer. consumer-reset is another
-    name for group reset, and dlq-redrive for dlq redrive. The MUTATING WIRE admin verbs (the same
-    actions on a LIVE broker) and force-reap (reaping stuck leases on a running broker) need
-    connection-scoped auth and are deferred to the authed admin surface (#380/#106).
-    group and stream are OFFLINE management verbs (#586) over a STOPPED broker's --data-dir. Those that
-    change something take the same exclusive lock (refuse with exit 5 if a broker is running).
-    group ls lists the work-groups of all streams with their committed offset, their lag, and whether
-    the offset is in range. Without --stream, the other group verbs are about the default stream. In a
-    stream with partitions or priority levels, a group has an offset in each of them; --partition picks
-    a partition or a level. group reset moves a group to --to <offset|earliest|latest>, using the
-    broker's exact crash-safe checkpoint, so the group goes on from there after the next start. An
-    offset outside the durable range is rejected (exit 1), and so is one for several partitions at once.
-    group purge/rm DROP a group's position and delivery counts (a missing group is not-found, exit 2).
-    stream ls/info report the durable range, record count, and loss bit of each stream, or of each of
-    its partitions or levels. If one of them cannot be read, the others are still listed (exit 4).
-    They also list which subjects are bound to which streams.
-    stream create creates a named stream. stream bind binds a subject to a stream, which it creates if
-    there is none, as a client with the admin scope can do while the broker runs. stream unbind takes
-    that back (exit 2 if the subject is not bound to this stream). stream purge drops a named stream's
-    records, and the next one gets the offset it would have got anyway. stream rm removes
-    the stream with its dead letters and the positions of its groups, even if its log cannot be read.
-    Its subjects stay bound to it.
-    Neither works on the default stream, or with shared-wal storage.
-    Every DESTRUCTIVE verb (group/stream purge|rm, dlq purge) REQUIRES an explicit --force (or --yes): without
-    it the verb REFUSES and deletes nothing (exit 1), after printing how many records/cursors it
-    would remove; under --json the flag is mandatory (there is no interactive prompt). A purge/rm of
-    a non-existent group/stream is not-found (exit 2), never a silent success.
-    dlq works on the dead letters in a STOPPED broker's --data-dir (#595). dlq ls counts those of all
-    streams, by group, and says how many were not put back yet. dlq peek shows them one per line, as
-    dump --dlq does. dlq redrive puts them back into the stream that they come from, so that all of
-    its groups get them again: it appends and syncs the messages, then it notes how far it got, so
-    doing it again only takes the new ones. The messages get the current time, because consumers do
-    not get those that are too old; --keep-timestamps leaves them the old one. dlq purge deletes
-    them. Without --stream, these three are about the default stream. --partition picks a partition
-    of a stream, or a level of a priority stream; without it, all are meant. --exchange picks a
-    target of --dead-letter-exchange.
-    pub reads the payload from the argument, or from stdin if omitted (an empty input
-    publishes an empty message, which is a valid record).
-    sub prints one line per message; at most one disposition applies to the batch:
-    --ack commits, --nack requeues (after --delay-ms), --term drops without dead-lettering.
-    peek and dump decode a stopped broker's data directory with no server running; they
-    read only up to the durable high-water mark and mark, never hide, any torn or corrupt
-    tail. peek shows a window (default 10 records); dump streams every record, one per line
-    (NDJSON with --json). Both bound memory to one segment at a time.
-    dump --dlq instead streams a durable dead-letter SINK: the default dlq/ subdirectory, or a
-    configured dead-letter EXCHANGE target subdir with --exchange <name> (#551/#710). One line
-    per poison record showing dlq_offset, source_offset, group, attempt, ts_ms, the dead-letter
-    reason (max-deliver-exceeded / ttl-expired / rejected), and the key/payload sizes (NDJSON
-    with --json). It is read-only and never mutates the directory; an empty or never-poisoned
-    broker (or a never-routed target) shows nothing.
-    dump --json --digests adds key_sha256 and payload_sha256 for exact decoded-content
-    reconciliation without printing keys or payloads. It refuses undecodable records and
-    reported loss; reject partial output on failure. It cannot combine with --raw or --dlq.
-    dump --raw shows the on-disk frame and --require-dict fails strictly (exit 3) on a record
-    whose dictionary is missing. A broker served with --compression lz4 (#12, #387, wired by
-    #430, default lz4) stores each compressible payload at or over the 64-byte threshold as a
-    compressed object behind the COMPRESSED record flag: dump decodes it back to the original
-    payload and reports the real stored codec, while --raw shows the stored (descriptor +
-    stream) frame; a record stored raw (sub-threshold, incompressible, or --compression none)
-    dumps codec none exactly as before.
-    scrub is an offline, strictly READ-ONLY full integrity scan of the data dir (no broker): it
-    reports every corruption, torn-tail, or checksum issue it finds (the plan) and marks, never
-    hides, what recovery would quarantine. It exits 0 if clean (a torn-tail-only result stays 0,
-    matching recovery's data-loss boundary), 3 if it found and reported real data-loss corruption,
-    2 if the data dir is missing, 4 if the chain is structurally corrupt and could not be read.
-    verify is the first-class READ-ONLY offline fsck (the recovery-as-feature command NATS lacks):
-    it CRC-validates every segment of the log, then ALSO validates the layout marker, every
-    consumer cursor (against the durable range), and the DLQ, and reports the quarantine footprint.
-    It MUTATES NOTHING (a torn tail or corruption is detected and reported, never truncated or
-    quarantined; run repair for that). The structured result (human, or --json
-    ironbus.cli.verify.v1 with the segment/cursor/dlq/quarantine/layout findings) names what is
-    wrong, where (segment + byte offset), and how much is lost (bounded by the I3 caps). Exit codes:
-    0 clean, 3 it found and reported real data-loss corruption or a cursor-vs-log mismatch, 2 the
-    data dir is missing, 4 the chain is structurally unreadable (or a future layout marker blocks
-    the open). A torn-tail-only result stays 0 (recovery's data-loss boundary). It is scrub plus the
-    cursor/DLQ/layout passes, and the read-only twin of repair: see docs/RECOVERY.md.
-    repair is the first-class MUTATING recovery command. With NO flags it is a read-only PLAN (the
-    same plan as scrub/verify: print what it WOULD do, change nothing). --apply performs the repair
-    and REQUIRES --force (the confirmation gate: a mutating --apply on a bare invocation is refused,
-    exit 1, so repair never silently destroys). --apply --force takes the EXCLUSIVE data-dir lock
-    first (exit 5 if a broker holds it), QUARANTINES (copies to quarantine/, never deletes) any
-    corrupt span, truncates a torn or corrupt end exactly as recovery does, gives up the damaged
-    records and keeps all others, and preserves the data dir's uid/gid/mode. It is recovery made
-    explicit and offline; it never makes the data less recoverable than recovery already would, and
-    it preserves the forensic bytes (a copy in the capped quarantine, never a delete). The bounded
-    loss is REPORTED (the LossReport, human or --json ironbus.cli.repair.v1).
-    backup takes a POINT-CONSISTENT snapshot of a STOPPED broker's --data-dir into --out: the log,
-    the consumer cursors, and the DLQ together, at ONE logical point. It takes the EXCLUSIVE data-dir
-    lock first (exit 5 if a broker is running, since a running broker's data dir is not a consistent
-    point) and captures all artifacts under that quiescent image. The backup is a DIRECTORY TREE: a
-    MANIFEST (format version + a CRC32C/length of every captured file + the captured durable offsets,
-    a consistency self-check) plus a data/ copy of the data dir; the CLI LOCK file is excluded. Human
-    or --json ironbus.cli.backup.v1. restore validates a --from backup WHOLE (manifest version +
-    every file's CRC) and materializes a --data-dir from it. A corrupt, truncated, or wrong-version
-    backup is REJECTED fail-closed (nonzero exit, NOTHING written — never a partial restore). It
-    REFUSES to clobber a NON-EMPTY --data-dir without --force. A restored dir PASSES verify (every
-    cursor <= the log head, every DLQ entry resolvable) and a broker resumes from the restored
-    cursors. Human or --json ironbus.cli.restore.v1. See docs/RECOVERY.md.
-    top is a strictly READ-ONLY status view with two explicit modes. LIVE
-    (--addr/--health-addr <host:port>) polls the broker's read-only /admin v1 JSON every --interval
-    seconds (default 1, minimum 1) and renders the #16 counters: durable head, per-group lag and
-    in-flight, the DLQ, the resilience counters, and the cumulative throughput counters; a down
-    broker exits 5. OFFLINE (--data-dir <dir>) renders ONLY the file-derived panels (segments,
-    durable head, the loss report, and the quarantine span) with NO broker, behind a MANDATORY
-    banner that names it the offline file-derived view, so a missing volatile panel is never misread
-    as a real zero. Exactly one mode is required (both or neither is a usage error). top never
-    mutates anything: it only reads, and any action is PRINTED, never run. --once emits one snapshot
-    and exits (for tests and scripting). Output degrades gracefully: a TTY with color (NO_COLOR
-    unset, --no-color absent) and a refreshing run redraw in place with simple ANSI escapes; a piped
-    or non-TTY stdout, NO_COLOR, --no-color, or --once print a PLAIN escape-free snapshot, so
-    `ironbus top | cat` and a CI run produce clean text. --json emits a single versioned
-    ironbus.cli.top.v1 object (the mode is tagged, so a script tells live from offline). The refresh
-    SLEEPS between polls and never busy-spins. Offline mode is Unix-only in v1 (the on-disk store).
-    report is a strictly READ-ONLY operator report built from ONE GET /metrics against the broker's
-    health server: groups (per-work-group committed/lag/in-flight/consumed), streams (per-stream
-    produced throughput), storage (segments, durable bytes, disk-free, RAM headroom, write-amp;
-    a -1 disk/RAM sentinel renders as `unavailable`, never a misleading zero), recovery (recovery
-    runs, truncated/skipped bytes and records, quarantine, and the per-reason loss breakdown), and
-    connections (the ironbus_connections_* lifecycle + the pre-auth rejection reasons). The address
-    resolves flag > current-context > default. With the global --json it is the ironbus.cli.v1
-    envelope; otherwise a clean table. --filter <name> narrows the groups/streams view to one name;
-    with NO --filter on an interactive TTY, those two subjects offer a fuzzy picker over the live
-    names (a non-TTY / --json / explicit --filter run skips the picker and stays scriptable). It
-    never mutates the broker and never reads a metric it did not request.
-    server probes the broker's existing health server (READ-ONLY): info (version + uptime from
-    /metrics), healthz (liveness, GET /healthz), ready (readiness, GET /readyz), and check, a
-    Nagios-style one-line probe with a FROZEN exit code: IRONBUS OK (live AND ready, exit 0),
-    IRONBUS CRITICAL (reachable but not ready/not live, or some streams are not available, for
-    example because their files are damaged, exit 3 = the ran-to-completion degraded
-    finding), IRONBUS UNREACHABLE (health server down, exit 5), or IRONBUS UNKNOWN (a malformed
-    response, exit 70). healthz and ready map to the broker's DISTINCT liveness vs readiness
-    endpoints (the server already ships the split). The address resolves flag > context > default.
-    bench is a load generator that reports throughput, p50/p99/p999 latency, fsync cost, and
-    bytes/op over the real wire and produce path. By DEFAULT it is PRODUCTION-SAFE: it spawns its
-    own ISOLATED broker over a fresh ironbus-bench-<random> data directory and reads through a fresh
-    ironbus-bench-<random> consumer group, then auto-deletes the directory (a cleanup failure is
-    reported and exits 70). It REFUSES to target an existing broker (--addr) or join a non-bench
-    consumer group (--group) unless --i-understand-this-is-live is passed, so it can never corrupt
-    real data or steal a real group's messages. To protect edge flash, exactly one of --duration
-    --pubwindow <n> (default 1) pipelines the publisher: up to n un-acked PUBs are kept in
-    flight per produce call, so the broker's group commit covers the window with ONE fdatasync
-    instead of n (#450). Every ack keeps its fsynced-durable meaning; only WHEN the publisher
-    awaits changes. 1 is the historical one-awaited-ack-per-publish path.
-    --producers <n> (default 1, publish mode only) runs n INDEPENDENT publisher connections
-    concurrently against the one spawned (or live) broker, each its own produce loop with the
-    configured --pubwindow/--stream shape (#1040). A --count splits evenly across them
-    (remainder to the first) and the reported rate is total messages over the whole-phase wall
-    time (start-of-first to end-of-last). Ack percentiles are MERGED across producers (each
-    sample is one self-contained awaited produce RTT); the per-op fsync cost is not attributed
-    above 1 (concurrent connections share covering group-commit fsyncs). The JSON gains an
-    additive producers field.
-    --subjects <n> (#1126, publish/subscribe) drives the load SUBJECT-ADDRESSED: it live-binds
-    the n synthetic subjects bench.s0..bench.s{n-1} to the default stream over the wire
-    (BindSubject) and distributes records across them round-robin via the awaited PubSubject,
-    so every sample is an honest produce-to-ack RTT that includes the routing-trie resolve.
-    Publish reports per-subject tallies plus the aggregate (additive subjects/per_subject JSON
-    fields); subscribe interleaves its preload the same way. Mutually exclusive with the
-    pipelined publish shapes (--pubwindow > 1, --stream, --autopipe, --faf) and --producers > 1
-    (no pipelined subject-publish client path exists).
-    --filter <pattern> (#594, subscribe + --subjects, Tier-W only) establishes the drain's
-    subscription FILTERED (SubSubject filter_mode=1 + the subject-filter capability): the broker
-    delivers ONLY the records whose subject matches the pattern and reports each skipped run as
-    ONE coalesced FILTERED gap marker, which the drain counts (additive filter/gap_markers/
-    gap_offsets_skipped JSON fields) — the filtered-vs-unfiltered delivery ratio measured over
-    the real wire, the head-to-head against JetStream's filtered-consumer re-scan penalty.
-    <secs> or --count <n> is REQUIRED (no unbounded default), and --no-fsync is a dry run that
-    runs the spawned isolated broker at INTERVAL durability (bounded-loss page-cache acks, the
-    honest relaxed tier a real serve --durability-level interval runs, #1027) and batches its
-    cursor checkpoints (the fsync cost is then reported as not measured); the spawned broker's
-    materialized-config line on stderr names the effective tier either way.
-    round-trip mode (the default) measures producer-to-consumer latency through the real durable
-    path, so the fsync-cost number is honest. Payloads are realistic (compressible, codec-friendly)
-    by default; --payload-shape random uses incompressible noise. bench --storage memory spawns the
-    isolated broker over the #443 ephemeral in-memory engine for honest RAM-path numbers next to
-    the disk numbers (bench supplies the ephemeral consent and a default in-RAM byte cap for its
-    own disposable synthetic broker; the fsync cost is reported as not measured, because the
-    in-memory engine issues no fsync at all). --storage shapes only the isolated broker and is
-    refused together with --addr. --json emits a single versioned
-    object with explicitly-named latency-histogram fields (latency_p50_us, latency_p99_us,
-    latency_p999_us, latency_max_us) and an additive storage field naming the backend.
-    Every serve setting can also be supplied via an environment variable IRONBUS_<FLAG>, the flag
-    name uppercased with dashes as underscores (--max-total-bytes -> IRONBUS_MAX_TOTAL_BYTES,
-    --stream (publish mode, needs --pubwindow >= 2) makes the publisher FULL-DUPLEX: writes
-        never stop for acks; a reader thread drains them concurrently with at most the
-        window un-acked. Per-produce fsync cost is not attributed in this mode.
-    subscribe mode drains the work-queue with BATCHED acks by DEFAULT (#464): each fetched batch
-        is settled with one pipelined ack_many round-trip (the consume-side twin of --pubwindow),
-        so the throughput reflects the broker's real fetch + batch-ack rate, comparable to a NATS
-        pull consumer or Redis XREADGROUP whose clients batch their acks. --per-message-ack opts
-        back into the legacy one-synchronous-ack-per-message drain, a legitimate ack-RPC-LATENCY
-        measurement (it is ack-RPC-bound, not fetch-bound), NOT a fair throughput head-to-head.
-        EITHER way every fetched message is acked (each lease individually, the competing-work-queue
-        contract); only WHEN the acks are flushed differs. subscribe-only (publish never consumes,
-        round-trip uses a separate concurrent consumer).
-    --data-dir -> IRONBUS_DATA_DIR, --addr -> IRONBUS_ADDR). Precedence is flag > env > default: an
-    explicit flag overrides the env var, which overrides the compiled default. A bad env value (e.g.
-    non-numeric where a number is expected) is a usage error naming the env var. See docs/CLI.md.
-    On serve, the --data-dir is created (parents too, mode 0700) if absent and verified writable; a
-    path that exists but is not a directory, or a read-only mount, is a fatal error naming the path.
-    serve takes an exclusive lock on the data dir, so a second broker on the same data dir fails
-    fast rather than corrupting the log with concurrent writers.
-    upgrade swaps an ALREADY-VERIFIED new binary (--new-binary) over the live one (--dest) WITHOUT
-    overwriting it in place: it stages the new bytes to a sibling temp on the same filesystem,
-    fsyncs, renames atomically (POSIX), and only then commits a staged copy of the prior binary as
-    <dest>.prev (one-command rollback), so a power cut mid-upgrade leaves either the old or the new
-    binary, never a truncated one, and a failed swap never destroys an existing rollback copy. A
-    byte-identical new binary is a no-op that touches neither the live binary nor <dest>.prev.
-    The fail-closed download/verify is scripts/install.sh; upgrade is the post-verify swap.
-    --max-failed-starts (default 3) is the N the systemd unit consults for fall-back.
-    rollback restores <dest>.prev over --dest (the same atomic swap) and clears the start counter.
-    record-start --failed/--ok/--check drives the consecutive-failed-start counter the systemd unit
-    uses to fall back after N failures. --failed bumps it by one (the SINGLE increment source: the
-    unit runs it as ExecStopPost on a non-clean exit); --ok clears it (the unit runs it once the
-    broker is confirmed up, so a genuine failed start never clears it); --check only CONSULTS the
-    counter without changing it (the unit runs it as ExecStartPre and rolls back if it reports the
-    threshold is reached and a .prev exists), so a consult never itself bumps the counter and a
-    healthy node that loses power uncleanly cannot accumulate toward a spurious rollback. See
-    docs/DISTRIBUTION.md for the exact unit wiring.
-    migrate gates an on-disk format bump so it is NEVER silent: within a major version the data dir
-    opens with no migration (migrate reports 'no migration needed' and exits 0); a future format
-    bump requires an explicit --allow <to-version> and is refused without it, exit 1. ironbus
-    --version emits the build version (and the release embeds commit/provenance, see RELEASING.md).
-    Exit codes: 0 clean, 1 usage, 2 not found, 3 handled corruption (scrub/repair finished and
-    reported real data loss), 4 corrupt data (blocked: the chain could not be read), 5 broker
-    unreachable, 70 internal.";
-
 /// A command-line failure, mapped to a frozen exit code by [`main`].
 #[derive(Debug)]
 enum CliError {
@@ -1594,7 +1107,7 @@ fn main() -> ExitCode {
             let mut err = ironbus_server::obs::LogWriter::default();
             let _ = writeln!(err, "error: {e}");
             if let CliError::Usage(_) = e {
-                let _ = writeln!(err, "\n{USAGE}");
+                let _ = writeln!(err, "{}", help::hint(&args));
             }
             ExitCode::from(e.exit_code())
         }
@@ -1640,7 +1153,13 @@ fn main_json(rest: &[String], out: &mut impl Write) -> ExitCode {
 fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let (cmd, rest) = args
         .split_first()
-        .ok_or_else(|| CliError::Usage("no subcommand given".to_string()))?;
+        .ok_or_else(|| CliError::Usage("no command given".to_string()))?;
+    if help::is_wanted(rest) {
+        if let Some(page) = help::page(cmd) {
+            write!(out, "{page}")?;
+            return Ok(());
+        }
+    }
     match cmd.as_str() {
         "pub" => run_pub(rest, out),
         "sub" => run_sub(rest, out),
@@ -1673,7 +1192,11 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         "completion" => completion::run_completion(rest, out),
         "cheat" => completion::run_cheat(rest, out),
         "help" | "--help" | "-h" => {
-            writeln!(out, "{USAGE}")?;
+            let text = match rest.first() {
+                None => help::overview(),
+                Some(command) => help::page(command).ok_or_else(|| unknown_command(command))?,
+            };
+            write!(out, "{text}")?;
             Ok(())
         }
         // A single deterministic version line. `--version`/`-V`/`version` all print the same
@@ -1690,8 +1213,12 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
             writeln!(out, "ironbus {version}")?;
             Ok(())
         }
-        other => Err(CliError::Usage(format!("unknown subcommand `{other}`"))),
+        other => Err(unknown_command(other)),
     }
+}
+
+fn unknown_command(name: &str) -> CliError {
+    CliError::Usage(format!("unknown command `{name}`"))
 }
 
 /// Returns the value following `flag` at `args[*i]`, advancing `*i` past both tokens.
@@ -19431,38 +18958,6 @@ mod tests {
         assert!(line2.contains("data_dir=none"), "{line2}");
     }
 
-    #[test]
-    fn usage_lists_the_storage_flag_and_the_ephemeral_consent() {
-        // Both #443 flags are documented in the USAGE string, so `ironbus help` surfaces the
-        // backend selector next to its consent gate.
-        assert!(
-            USAGE.contains("--storage <disk|memory>"),
-            "USAGE must document --storage"
-        );
-        assert!(
-            USAGE.contains("--ephemeral-loss-ack"),
-            "USAGE must document --ephemeral-loss-ack"
-        );
-    }
-
-    #[test]
-    fn usage_lists_the_verify_and_first_class_repair_verbs() {
-        // The recovery-as-feature verbs (#601 verify, #604 first-class repair) are in the USAGE
-        // synopsis, so `ironbus help` surfaces the read-only fsck and the --force-gated repair.
-        assert!(
-            USAGE.contains("ironbus verify --data-dir <dir> [--json]"),
-            "USAGE must document the verify synopsis"
-        );
-        assert!(
-            USAGE.contains("ironbus repair --data-dir <dir> [--apply --force]"),
-            "USAGE must document the --force confirmation gate on repair --apply"
-        );
-        assert!(
-            USAGE.contains("verify is the first-class READ-ONLY offline fsck"),
-            "USAGE must describe verify as the read-only fsck"
-        );
-    }
-
     // ---- #444 memory-mode operational surface ----
 
     #[test]
@@ -19946,15 +19441,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_lists_the_max_retained_bytes_flag() {
-        // The new retention flag is documented in the USAGE string, so `ironbus help` surfaces it.
-        assert!(
-            USAGE.contains("--max-retained-bytes"),
-            "USAGE must document the retention flag"
-        );
-    }
-
-    #[test]
     fn serve_rejects_a_non_numeric_max_age_ms() {
         let mut buf = Vec::new();
         let e = run(
@@ -20018,20 +19504,6 @@ mod tests {
             "valid --max-age-ms and --max-messages parse and validate: {e}"
         );
         let _ = std::fs::remove_dir_all("/tmp/ironbus-cli-age-count-never-served");
-    }
-
-    #[test]
-    fn usage_lists_the_age_and_count_retention_flags() {
-        // Both new retention flags are documented in the USAGE string, so `ironbus help` surfaces
-        // them alongside the byte bound.
-        assert!(
-            USAGE.contains("--max-age-ms"),
-            "USAGE must document --max-age-ms"
-        );
-        assert!(
-            USAGE.contains("--max-messages"),
-            "USAGE must document --max-messages"
-        );
     }
 
     #[test]
@@ -20107,14 +19579,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_lists_the_max_groups_flag() {
-        assert!(
-            USAGE.contains("--max-groups"),
-            "USAGE must document --max-groups"
-        );
-    }
-
-    #[test]
     fn serve_rejects_a_non_numeric_max_streams() {
         let mut buf = Vec::new();
         let e = run(
@@ -20179,14 +19643,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn usage_lists_the_max_streams_flag() {
-        assert!(
-            USAGE.contains("--max-streams"),
-            "USAGE must document --max-streams"
-        );
-    }
-
     // ----- max_open_streams hot-set LRU flag (#565) -----
 
     #[test]
@@ -20235,14 +19691,6 @@ mod tests {
         assert_eq!(
             c.max_open_streams, DEFAULT_MAX_OPEN_STREAMS,
             "the balanced default (1024)"
-        );
-    }
-
-    #[test]
-    fn usage_lists_the_max_open_streams_flag() {
-        assert!(
-            USAGE.contains("--max-open-streams"),
-            "USAGE must document --max-open-streams"
         );
     }
 
@@ -20321,14 +19769,6 @@ mod tests {
             CliError::Usage(m) => assert!(m.contains("--group-idle-evict-ms"), "{m}"),
             other => panic!("expected Usage, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn usage_lists_the_group_idle_evict_ms_flag() {
-        assert!(
-            USAGE.contains("--group-idle-evict-ms"),
-            "USAGE must document --group-idle-evict-ms"
-        );
     }
 
     /// A mistake such as seconds instead of milliseconds must not take away the groups of consumers that work on a message.
@@ -20572,15 +20012,6 @@ mod tests {
             CliError::Usage(m) => assert!(m.contains("IRONBUS_DISK_FULL_POLICY"), "{m}"),
             other => panic!("expected Usage, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn usage_and_cli_docs_document_the_env_var_mapping() {
-        // The env-var surface is documented in the usage banner and in docs/CLI.md (#89).
-        assert!(
-            USAGE.contains("IRONBUS_"),
-            "USAGE must document the env-var mapping"
-        );
     }
 
     // ----- data_dir lifecycle and the single-broker lock on serve (#89) -----
@@ -22202,14 +21633,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
     }
 
     #[test]
-    fn usage_lists_the_consumer_credit_bytes_flag() {
-        assert!(
-            USAGE.contains("--consumer-credit-bytes"),
-            "USAGE must document --consumer-credit-bytes"
-        );
-    }
-
-    #[test]
     fn serve_accepts_repeated_key_shared_group_flags() {
         // The repeatable --key-shared-group flag (#64) parses and validates; the only failure is
         // the unrelated bind on an unreachable addr, proving the flag was accepted.
@@ -22250,14 +21673,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             CliError::Usage(m) => assert!(m.contains("--key-shared-group"), "{m}"),
             other => panic!("expected Usage, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn usage_lists_the_key_shared_group_flag() {
-        assert!(
-            USAGE.contains("--key-shared-group"),
-            "USAGE must document --key-shared-group"
-        );
     }
 
     #[test]

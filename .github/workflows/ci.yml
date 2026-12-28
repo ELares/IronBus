@@ -485,8 +485,8 @@ jobs:
             "ironbus "*) : ;;
             *) echo "::error::--version did not print the expected 'ironbus <version>' line"; exit 1 ;;
           esac
-          # `ironbus --help` prints the usage banner, exit 0; assert a known usage substring.
-          help="$($qemu "$bin" --help)"
+          # `ironbus serve --help` prints the help for the command, exit 0; assert a known usage substring.
+          help="$($qemu "$bin" serve --help)"
           case "$help" in
             *"USAGE:"*"ironbus serve"*) : ;;
             *) echo "::error::--help did not print the expected usage banner"; exit 1 ;;

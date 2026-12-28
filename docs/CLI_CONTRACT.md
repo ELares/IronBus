@@ -92,8 +92,8 @@ only stdout learns the code without inspecting `$?`.
 
 The one exception is exit `1` (a usage/argument error): a malformed invocation is rejected
 by the argument parser BEFORE any command runs, so there is no command context to emit a
-schema for. Exit `1` prints the usage banner to stderr and emits no JSON, exactly as the
-shipped binary does. Every other code (`0`, `2`, `3`, `4`, `5`, `70`) emits a result
+schema for. Exit `1` says on stderr what is wrong and which help explains the command,
+and emits no JSON. Every other code (`0`, `2`, `3`, `4`, `5`, `70`) emits a result
 object under `--json`.
 
 ### 1.3 Streaming verbs emit NDJSON: a header object, then record objects

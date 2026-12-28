@@ -58,11 +58,11 @@ flag and code does.
 | `dlq purge` | OFFLINE MUTATING | Unix only in v1 | DELETE the dead letters of a stream, also if they cannot be read. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#595) |
 | `context` | neither (a file of the user) | any | Save how to reach a broker under a name: its address, a login, TLS. `context use <name>` chooses one for the online commands. (#581) |
 | `top` | LIVE (polls `/admin`) any; OFFLINE (reads `--data-dir`) Unix only in v1 | Strictly read-only status view. LIVE polls the broker's `/admin` v1 JSON; OFFLINE renders only the file-derived panels behind a mandatory banner. |
-| `help` / `--help` / `-h` | neither | any | Print the usage banner. |
+| `help` / `--help` / `-h` | neither | any | List all commands. `help <command>` and `<command> --help` explain one of them with all its flags, and `help serve` has all settings of the broker. |
 | `version` / `--version` / `-V` | neither | any | Print a single `ironbus <version>` line. |
 
 A subcommand is required; an unknown subcommand or a missing one is a usage error
-(exit 1). `serve`, `peek`, `dump`, `scrub`, and `repair` are Unix only in v1 because the
+(exit 1). Like all of them, it prints what is wrong and where to look, on stderr. `serve`, `peek`, `dump`, `scrub`, and `repair` are Unix only in v1 because the
 on-disk storage uses positioned IO the Windows path does not yet implement; on a non-Unix
 host they fail with exit 70. `pub` and `sub` are thin wrappers over `ironbus-client` and run
 anywhere.
@@ -1252,7 +1252,7 @@ output. The values come from the `EXIT_*` constants in `main.rs`, and `main` map
 | Code | Constant / source | Meaning |
 |------|-------------------|---------|
 | `0` | `ExitCode::SUCCESS` | Clean: the command completed (a `peek`/`dump`/`scrub`/`repair` that marked a torn tail still exits 0; the loss is reported, not an error). |
-| `1` | `EXIT_USAGE` (`CliError::Usage`) | Usage or argument error: an unknown subcommand or flag, a missing required value, a bad numeric value, a missing `--data-dir`, an out-of-range `serve` knob, a second disposition or payload. The usage banner is also printed to stderr. |
+| `1` | `EXIT_USAGE` (`CliError::Usage`) | Usage or argument error: an unknown subcommand or flag, a missing required value, a bad numeric value, a missing `--data-dir`, an out-of-range `serve` knob, a second disposition or payload. A second line on stderr names the help for the command. |
 | `2` | `EXIT_NOT_FOUND` (`CliError::NotFound`) | Operational not-found: an offline verb's `--data-dir` does not exist (`peek` / `dump`, including `dump --dlq`; `scrub` / `repair`). |
 | `3` | `EXIT_HANDLED_CORRUPTION` (`CliError::HandledCorruption`) | Handled corruption / structured-but-degraded: an inspection verb (`scrub`, `verify`, `peek`, `dump`, `dlq ls`, or `repair` reporting its plan or what it applied) RAN TO COMPLETION and reported one or more real data-loss spans (a corruption skip, reason other than `torn_tail`). The command succeeded at its job; the code is the degraded finding, not a failure. A clean run, AND a run whose only skip is an expected `torn_tail` brownout truncation, stays `0` (the loss-report data-loss boundary, `ReasonCode::is_data_loss`). Also: `verify`, `group ls` or `group info` found a damaged consumer position, or `verify` one outside its log. |
 | `4` | `EXIT_CORRUPT` (`CliError::Corrupt`) | Corrupt data, BLOCKED: an offline verb found the data directory structurally corrupt (a broken segment chain, an undecodable header, a footer/segment-id mismatch), or damaged in a way that nobody has accepted yet (`backup`, `admin dlq-redrive`), and could not finish, distinct from a clean torn TAIL it can read past (exit 0) and from a handled corruption skip it finished reporting (exit 3). The load-bearing distinction: `4` is "I gave up", `3` is "I finished and here is the damage". |
