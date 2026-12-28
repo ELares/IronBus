@@ -575,8 +575,11 @@ subject routing survives a restart without any client re-binding.
 Durability discipline (the #1106 contract): the checkpoint is REWRITTEN AND FSYNCED ON EVERY
 BINDING MUTATION, strictly BEFORE the `BindSubject` ack and before the rebuilt routing trie is
 swapped in — so an acked bind is always recoverable, and a torn slot can only ever be a bind that
-never acked (the dual-slot CRC discipline then regresses to the prior durable table). Bindings
-mutate rarely (admin-scoped; no unbind verb exists yet, so the table only grows), which is why the
+never acked (the dual-slot CRC discipline then regresses to the prior durable table).
+A client that hears that nothing had to be changed relies on that, too. So the broker writes the table
+again first, if it does not know that the file is synced, as after a start or a failed write.
+`UnbindSubject` (tag 53) takes an entry out of the table in the same way. Bindings
+mutate rarely (admin-scoped), which is why the
 full-table rewrite is the right cost model — no cadence, no replay. The file is created LAZILY on
 the first bind, so a broker that never binds a subject has a byte-for-byte unchanged disk image. A
 bind whose RESULTING table would not fit the 60 KiB slot is refused fail-closed with the typed
@@ -818,8 +821,9 @@ numbers, planes, and purposes:
 | 50  | `RaftAuth` | peer only | HMAC-authenticated raft peer frame: the interim shared-secret integrity + origin-auth envelope `[ver:1][mac:32][raft_pb]` around a `Raft` (27) body; a client never sends or receives it (#1067 Inc 2) |
 | 51  | `DataPlaneAuth` | peer only | HMAC-authenticated cluster DATA-plane peer frame: the interim shared-secret integrity + origin-auth envelope `[ver:1][mac:32][verb-tag:1][partition:u64-le][layer body]` wrapping ANY data-plane verb (`FetchRecords` 32 / `FetchResponse` 33 / `AckReplicated` 37 / `OffsetForLeaderEpoch` 38 / `CommittedHwQuery` 43), over a domain label distinct from `RaftAuth`; the real verb tag is re-embedded inside the authenticated content, and the MAC is streamed over the (up to 8 MiB) zero-copy `FetchResponse` run without copying it. A client never sends or receives it (#1067 Inc 3) |
 | 52  | `PauseGroup` | client to server | consumer PAUSE/RESUME of a work-group's delivery (#771): suspends the group's Tier-W poll and Tier-S fetch for `pause_ms` ms (auto-resume at the deadline; `pause_ms = 0` resumes immediately) with the cursor, subscriptions, and in-flight leases intact and the lease clock STOPPED for the paused span; `admin`-scoped under auth; the explicit typed control the dropped draft `Flow.pause` field gestured at (#292) |
+| 53  | `UnbindSubject` | client to server | take back a `BindSubject`: the pattern no longer belongs to the stream; needs the scope `admin` if the broker has a login. The body is a `BindSubjectBody`. The stream stays, with its messages and consumers. The answer is `Ok`, or an `Err` with `ERR_SUBJECT_NOT_BOUND` if the pattern was not bound to this stream |
 
-`from_u8` returns `None` for tag 0 and for tags 53 and above (unknown, still framed by the
+`from_u8` returns `None` for tag 0 and for tags 54 and above (unknown, still framed by the
 envelope). The tag map is HASH-PINNED by the registry gate (the `frame-tags-sha256` sentinel
 in [compat/versions.md](compat/versions.md)): a tag addition cannot land without re-pinning
 the registry and updating this table in the same commit. (This paragraph previously froze the
@@ -1675,6 +1679,7 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_BINDING_TABLE_FULL`          | with this pattern, the table of all bindings would no longer fit in its file (#1106); the bindings stay as they are | `EngineError::BindingTableFull` |
 | `ERR_NO_STREAM_FOR_SUBJECT`       | a publish has a subject that no stream is bound to; nothing was stored | `EngineError::NoStreamForSubject` |
 | `ERR_AMBIGUOUS_SUBJECT`           | a publish has a subject that several streams are bound to; nothing was stored | `EngineError::AmbiguousSubject` |
+| `ERR_SUBJECT_NOT_BOUND`           | the pattern that a client wants to unbind is not bound to this stream | `EngineError::SubjectNotBound` |
 | `ERR_PRODUCER_FENCED`             | a produce presented a STALE producer epoch (a zombie session) | `AppendOutcome::Fenced` |
 | `ERR_OUT_OF_ORDER_SEQUENCE`       | a numbered produce skipped a number; nothing was stored, and the text says which number is next | `AppendOutcome::OutOfOrder` |
 | `ERR_AT_CAPACITY`                 | a produce was shed at the durable-log byte cap (drop-new), or the disk is full | at-capacity `EngineError::Storage` |

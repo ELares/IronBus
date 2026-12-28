@@ -1765,11 +1765,16 @@ impl Session {
             // capability (subject routing is the subjects half of the same streams story). A BindSubject
             // registers a binding (changes no committed cursor, `false`); a SubSubject only binds the
             // subscription (`false`, like Sub/SubTo); a PubSubject never advances a COMMITTED cursor
-            // (`false`, like Pub/PubTo). BindSubject mutates the routing trie -> `admin`; PubSubject
+            // (`false`, like Pub/PubTo). BindSubject and UnbindSubject mutate the routing trie -> `admin`; PubSubject
             // produces -> `publish`; SubSubject consumes -> `subscribe`.
             Some(FrameType::BindSubject) => {
                 self.require_scope(crate::auth::Scope::Admin, "BindSubject", out)?;
-                self.handle_bind_subject(engine, body, out).map(|()| false)
+                self.handle_binding(engine, true, body, out).map(|()| false)
+            }
+            Some(FrameType::UnbindSubject) => {
+                self.require_scope(crate::auth::Scope::Admin, "UnbindSubject", out)?;
+                self.handle_binding(engine, false, body, out)
+                    .map(|()| false)
             }
             Some(FrameType::PubSubject) => {
                 self.require_scope(crate::auth::Scope::Publish, "PubSubject", out)?;
@@ -4805,18 +4810,16 @@ impl Session {
         self.subscribe_to(engine, &to, out)
     }
 
-    /// Handles a `BindSubject` (#585, M2-I9): BIND a subject PATTERN to a stream. Routes to the engine's
-    /// [`Engine::bind_subject`] (which validates the pattern, declares the stream, registers the binding,
-    /// and swaps the rebuilt trie in — invalidating every connection's resolve cache via the advanced
-    /// generation). GATED on the negotiated streams capability and fail-closed: a malformed pattern /
-    /// stream name or a fork-bound rejection is a typed `Err`. Idempotent. Never panics.
-    fn handle_bind_subject<
+    /// Handles a `BindSubject` (#585), which binds a pattern of subjects to a stream, or an `UnbindSubject`, which takes that
+    /// back. All connections hear of it at once, because what they remember about a subject is out of date then.
+    fn handle_binding<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
         E: EngineAccess<F, C>,
     >(
         &mut self,
         engine: &E,
+        is_new: bool,
         body: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
@@ -4848,8 +4851,15 @@ impl Session {
         // the stream nests under `<tenant>/...`.
         let stream = self.tenant_stream(stream).into_owned();
         let pattern = self.tenant_subject(pattern).into_owned();
-        match engine.with(move |e| e.bind_subject(&stream, &pattern))? {
-            Ok(_generation) => reply(out, FrameType::Ok, &[]),
+        let changed = engine.with(move |e| {
+            if is_new {
+                e.bind_subject(&stream, &pattern).map(drop)
+            } else {
+                e.unbind_subject(&stream, &pattern)
+            }
+        })?;
+        match changed {
+            Ok(()) => reply(out, FrameType::Ok, &[]),
             // A malformed pattern/name or a fork-bound rejection fails closed with the engine's typed
             // reason (and stable code); the previous binding table stays installed on a rejection.
             Err(e) => reply_err_coded(out, e.code().as_str(), &e.to_string()),
@@ -16261,6 +16271,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// A subject that is unbound belongs to no stream at once, also for a connection that has published to it before. It can be
+    /// bound again.
+    #[test]
+    fn a_pattern_can_be_unbound() {
+        use ironbus_proto::err::ServerErrorCode::{
+            InvalidSubject, NoStreamForSubject, SubjectNotBound,
+        };
+        let (e, mut s, _) = connect_streams();
+        let publish = pubsub_frame(b"order.us", b"message");
+        let subscribe = subsub_frame(b"order.us", b"g", 0);
+        let unbind = unbind_frame(b"orders", b"order.*");
+        for _ in 0..2 {
+            for (request, code) in [
+                (&bind_frame(b"orders", b"order.*"), None),
+                (&subscribe, None),
+                (&publish, None),
+                (&unbind_frame(b"orders", b"order.us"), Some(SubjectNotBound)),
+                (&unbind_frame(b"", b"order.*"), Some(SubjectNotBound)),
+                (&unbind_frame(b"orders", b"order.."), Some(InvalidSubject)),
+                (&publish, None),
+                (&unbind, None),
+                (&unbind, Some(SubjectNotBound)),
+                (&publish, Some(NoStreamForSubject)),
+                (&subscribe, Some(NoStreamForSubject)),
+            ] {
+                let mut out = Vec::new();
+                s.process(&e, request, &mut out).unwrap();
+                let is_refused = one_response(&out).0 == FrameType::Err;
+                assert_eq!(is_refused, code.is_some(), "{code:?}");
+                assert_eq!(is_refused.then(|| err_code(&out)).flatten(), code);
+            }
+        }
+        assert_eq!(e.engine_mut().stream_head("orders"), Offset::new(4));
+    }
+
     #[test]
     fn a_bind_change_invalidates_the_connection_resolve_cache_no_stale_routing() {
         // A connection publishes by subject (caching the route), then a SECOND bind makes the subject
@@ -19663,6 +19708,12 @@ pub(crate) mod tests {
         frame(FrameType::BindSubject, &b)
     }
 
+    /// The request that takes back [`bind_frame`]. It has the same body.
+    fn unbind_frame(stream: &[u8], pattern: &[u8]) -> Vec<u8> {
+        let bind = bind_frame(stream, pattern);
+        frame(FrameType::UnbindSubject, &bind[5..])
+    }
+
     fn pubsub_frame(subject: &[u8], payload: &[u8]) -> Vec<u8> {
         let mut p = Vec::new();
         ironbus_proto::message::encode_pub_subject(
@@ -20326,6 +20377,7 @@ pub(crate) mod tests {
                     ),
                 ),
                 ("BindSubject", bind_frame(b"orders", b"a.>")),
+                ("UnbindSubject", unbind_frame(b"globex/orders", b"a.>")),
                 ("PubSubject", pubsub_frame(b"a.b", b"mine")),
                 ("SubSubject", subsub_frame(b"a.b", b"g", 0)),
                 ("SubSubject with a filter", subsub_frame(b">", b"g", 1)),
@@ -20584,6 +20636,78 @@ pub(crate) mod tests {
                     check_outside(&e, &held, &after);
                 }
             }
+        }
+
+        /// Each request needs one scope, and no other scope is enough.
+        #[test]
+        fn each_request_needs_its_scope() {
+            let tokens: [(&[u8], Scope); 3] = [
+                (b"publish-00000000000000000000000000", Scope::Publish),
+                (b"subscribe-000000000000000000000000", Scope::Subscribe),
+                (b"admin-0000000000000000000000000000", Scope::Admin),
+            ];
+            let scopes = tokens.map(|(_, scope)| [scope]);
+            let identities = [0, 1, 2].map(|i| (tokens[i].0, &scopes[i][..], "acme"));
+            let auth = mt_auth(&identities, &[]);
+            let mut requests = requests();
+            requests.push(("Flow", frame(FrameType::Flow, &1u32.to_le_bytes())));
+            requests.push(("Fetch", fetch_frame(1, 0, 0, true)));
+            requests.push(("StreamFetch", stream_fetch_frame(0, 1, 0)));
+            for (name, request) in requests {
+                let request_type = name.strip_prefix("ephemeral ").unwrap_or(name);
+                let needed = match request_type.split(' ').next().unwrap() {
+                    "Ping" => None,
+                    "Pub" | "PubTo" | "PubSubject" | "TxnPrepare" | "TxnCommit" | "TxnRollback"
+                    | "TxnListen" | "TxnCheckResult" => Some(Scope::Publish),
+                    "Sub" | "SubTo" | "SubSubject" | "Unsub" | "Flow" | "Fetch" | "StreamFetch"
+                    | "Ack" | "CumulativeAck" | "StreamCommit" | "StreamInfo" => {
+                        Some(Scope::Subscribe)
+                    }
+                    "StreamDeclare" | "BindSubject" | "UnbindSubject" | "PauseGroup" => {
+                        Some(Scope::Admin)
+                    }
+                    other => panic!("which scope does {other} need?"),
+                };
+                for (token, scope) in tokens {
+                    let e = DirectEngine::new(engine());
+                    let mut s =
+                        Session::with_member_id_and_auth(MemberId::new(1), auth.clone(), None);
+                    send(&mut s, &e, &connect(token, wire::ConsumeTier::Work)).unwrap();
+                    let result = s.process(&e, &request, &mut Vec::new());
+                    let is_refused = matches!(result, Err(SessionError::AuthViolation));
+                    let is_enough = needed.map_or(true, |needed| needed == scope);
+                    assert_eq!(is_refused, !is_enough, "{name} with {scope:?}: {result:?}");
+                }
+            }
+        }
+
+        /// A tenant can only take back its own bindings, whatever names it gives.
+        #[test]
+        fn a_tenant_only_unbinds_its_own_patterns() {
+            let tier = wire::ConsumeTier::Work;
+            let (e, _) = broker(tier);
+            let outside = [
+                ("", "a.>"),
+                ("", "acme.a.>"),
+                ("globex/orders", "globex.a.>"),
+                ("globex/orders", "a.>"),
+            ];
+            let own = ("acme/orders", "acme.a.>");
+            for (stream, pattern) in outside.into_iter().chain([own]) {
+                e.engine_mut().bind_subject(stream, pattern).unwrap();
+            }
+            let count = e.engine_mut().binding_count();
+            let mut s = session(&e, ACME, tier, 1);
+            for (stream, pattern) in outside.into_iter().chain([own]) {
+                let request = unbind_frame(stream.as_bytes(), pattern.as_bytes());
+                let reply = send(&mut s, &e, &request).unwrap();
+                let refused = ironbus_proto::err::ServerErrorCode::SubjectNotBound;
+                assert_eq!(err_code(&reply), Some(refused), "{stream}, {pattern}");
+            }
+            assert_eq!(e.engine_mut().binding_count(), count);
+            let reply = send(&mut s, &e, &unbind_frame(b"orders", b"a.>")).unwrap();
+            assert_eq!(one_response(&reply).0, FrameType::Ok);
+            assert_eq!(e.engine_mut().binding_count(), count - 1);
         }
 
         /// A tenant that exports a subject shares the messages with this subject, and not what else is in the stream that it

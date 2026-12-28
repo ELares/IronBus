@@ -3955,6 +3955,34 @@ impl Client {
     /// malformed pattern/name, a missing `admin` scope, or a fork-bound rejection),
     /// [`ClientError::Body`] on an over-large field, or a frame/connection error.
     pub fn bind_subject(&mut self, stream: &str, pattern: &str) -> Result<(), ClientError> {
+        self.change_binding(FrameType::BindSubject, stream, pattern)
+    }
+
+    /// Takes back [`Client::bind_subject`]: `pattern` no longer belongs to `stream`. Returns whether it did before.
+    ///
+    /// Messages for the subjects that match it are refused from now on, unless they belong to a stream by another pattern.
+    /// The stream stays, with its messages and its consumers, also those that have subscribed by such a subject. On a broker
+    /// with a login, this needs the scope `admin`.
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, also if it is older than this request, or another error if the
+    /// connection fails.
+    pub fn unbind_subject(&mut self, stream: &str, pattern: &str) -> Result<bool, ClientError> {
+        match self.change_binding(FrameType::UnbindSubject, stream, pattern) {
+            Ok(()) => Ok(true),
+            Err(ClientError::Server(e)) if e.code() == Some(ServerErrorCode::SubjectNotBound) => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn change_binding(
+        &mut self,
+        request: FrameType,
+        stream: &str,
+        pattern: &str,
+    ) -> Result<(), ClientError> {
         let mut body = Vec::new();
         encode_bind_subject(
             &BindSubjectBody {
@@ -3964,7 +3992,7 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.call_ok(FrameType::BindSubject, &body)
+        self.call_ok(request, &body)
     }
 
     /// Publishes a message BY SUBJECT (#585, M2-I9): the `PubSubject` verb, the subject-addressed
@@ -9246,6 +9274,13 @@ toYtkjmdU2eQ2pK/3gM=
             vec![b"order-US".to_vec(), b"order-EU".to_vec()],
             "the subject-resolved consumer received the bound stream's records, in order"
         );
+
+        // Without the pattern, nobody can publish to these subjects any more.
+        assert!(!c.unbind_subject("orders", "orders.us").unwrap());
+        assert!(c.unbind_subject("orders", "orders.*").unwrap());
+        assert!(!c.unbind_subject("orders", "orders.*").unwrap());
+        assert!(c.unbind_subject("orders", "a..b").is_err());
+        assert!(c.publish_subject("orders.us", &body(b"nope")).is_err());
 
         // Wildcards live on the BIND side only: a wildcard in the SUBSCRIBED subject is the typed
         // fail-closed `InvalidSubject` reject this phase (the fan-out subscribe is a follow-up).

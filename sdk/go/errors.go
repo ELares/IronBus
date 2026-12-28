@@ -37,6 +37,7 @@ const (
 	ErrCodeBindingTableFull        = "ERR_BINDING_TABLE_FULL"
 	ErrCodeNoStreamForSubject      = "ERR_NO_STREAM_FOR_SUBJECT"
 	ErrCodeAmbiguousSubject        = "ERR_AMBIGUOUS_SUBJECT"
+	ErrCodeSubjectNotBound         = "ERR_SUBJECT_NOT_BOUND"
 	ErrCodeGenerationExhausted     = "ERR_GENERATION_EXHAUSTED"
 	ErrCodeMissingRecord           = "ERR_MISSING_RECORD"
 	ErrCodeZeroMaxInFlight         = "ERR_ZERO_MAX_IN_FLIGHT"

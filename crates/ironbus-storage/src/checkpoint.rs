@@ -78,7 +78,7 @@ pub const SHARED_WAL_REAP_PAYLOAD: usize = 60 * 1024;
 /// The per-slot payload cap for the durable subject->stream BINDING TABLE checkpoint (#1106): the
 /// full `(pattern -> stream)` registry, rewritten and fsynced on EVERY binding mutation BEFORE the
 /// `BindSubject` ack, so an acked bind always survives a restart. Bindings mutate rarely (a bind is
-/// an admin-scoped routing declaration, and no unbind verb exists yet, so the table only grows), so
+/// an admin-scoped routing declaration), so
 /// the full-table rewrite costs nothing at bind frequency and buys the simplest possible recovery:
 /// decode one snapshot, rebuild the trie once. Each entry is `4 + pattern + 4 + stream name (<= 64)`
 /// bytes — the codec length-prefixes BOTH the pattern and the stream name with a `u32`, so 8 bytes of

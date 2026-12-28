@@ -220,13 +220,15 @@ stream, then publish/subscribe by subject. Resolution is fail-closed: an unbound
 subject is rejected, not silently dropped.
 
 ```rust
-client.bind_subject("orders.*.created", "orders")?; // Rust
+client.bind_subject("orders", "orders.*.created")?; // Rust: the stream, then the pattern
 client.publish_subject("orders.eu.created", &message)?;
+client.unbind_subject("orders", "orders.*.created")?; // takes the pattern back
 ```
 
 ```go
-_ = client.BindSubject(ctx, "orders.*.created", "orders") // Go
+_ = client.BindSubject(ctx, "orders", "orders.*.created") // Go
 _, _ = client.ProduceSubject(ctx, "orders.eu.created", &ironbus.Message{Payload: p})
+_, _ = client.UnbindSubject(ctx, "orders", "orders.*.created")
 ```
 
 ## Authentication

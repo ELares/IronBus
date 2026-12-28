@@ -167,6 +167,7 @@ const REQUESTS: &[(&str, Request)] = &[
     ("subscribe_to", |c| c.subscribe_to("s", "g")),
     ("subscribe_ephemeral", |c| c.subscribe_ephemeral("s", "g")),
     ("bind_subject", |c| c.bind_subject("s", "a.*")),
+    ("unbind_subject", |c| c.unbind_subject("s", "a.*").map(drop)),
     ("publish_subject", |c| {
         c.publish_subject("a.b", &message(b"m")).map(drop)
     }),

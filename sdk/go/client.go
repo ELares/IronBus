@@ -306,6 +306,7 @@ var knownTags = map[byte]struct{}{
 	wire.TagFetch: {}, wire.TagStreamDeclare: {}, wire.TagStreamInfo: {},
 	wire.TagPubTo: {}, wire.TagSubTo: {}, wire.TagBindSubject: {},
 	wire.TagPubSubject: {}, wire.TagSubSubject: {}, wire.TagNotLeader: {},
+	wire.TagUnbindSubject: {},
 }
 
 // readReply reads the next reply frame, draining any interleaved
