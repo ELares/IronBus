@@ -348,17 +348,19 @@ impl ConsumerSeries {
     /// [`MAX_CONSUMER_LABEL_BYTES`] bytes fold into one series, which is acceptable for a label that
     /// long and keeps the key allocation-free.
     fn label_matches(&self, name: &[u8]) -> bool {
-        let stored = self.label.get(..usize::from(self.label_len)).unwrap_or(&[]);
-        let key = stored_key(name);
-        stored == key
+        self.key() == stored_key(name)
+    }
+
+    /// What is stored of the label.
+    fn key(&self) -> &[u8] {
+        self.label.get(..usize::from(self.label_len)).unwrap_or(&[])
     }
 
     /// The rendered label as a `&str`. The stored bytes are a prefix of a validated graphic-ASCII
     /// work-group name, so they are valid UTF-8; a defensive `from_utf8` failure renders as empty
     /// rather than panicking in a lib path.
     fn label_str(&self) -> &str {
-        let stored = self.label.get(..usize::from(self.label_len)).unwrap_or(&[]);
-        core::str::from_utf8(stored).unwrap_or("")
+        core::str::from_utf8(self.key()).unwrap_or("")
     }
 }
 
@@ -434,11 +436,9 @@ pub struct ConsumerLagRegistry {
     /// is the SAME truncated key the slot stores (see [`stored_key`]), so a lookup and the slot's
     /// inline label always agree. It holds one entry per occupied distinct series, never more than
     /// [`MAX_CONSUMER_SERIES`], and is preallocated at that cap in [`ConsumerLagRegistry::default`] so
-    /// a slot claim never resizes it on the commit path. It is kept consistent with the slot array at
-    /// the single place a slot is claimed: an insert maps the new key to its slot. (There is no slot
-    /// eviction or recycle today — `len`/`used` only ever advance — but if a slot is ever recycled to
-    /// a new label, this map MUST be updated in the same place, or a stale key would resolve to the
-    /// wrong slot.) It is NOT part of the fixed `size_of` memory ceiling the way the boxed arrays are,
+    /// a slot claim never resizes it on the commit path. It changes together with the slot array, where
+    /// a slot is claimed and in [`ConsumerLagRegistry::forget`].
+    /// It is NOT part of the fixed `size_of` memory ceiling the way the boxed arrays are,
     /// but its heap is bounded by the same [`MAX_CONSUMER_SERIES`] cap (a fixed-cardinality index), so
     /// it cannot grow without bound.
     slot_index: HashMap<Box<[u8]>, usize>,
@@ -597,6 +597,45 @@ impl ConsumerLagRegistry {
         self.labels_dropped = self.labels_dropped.saturating_add(1);
     }
 
+    /// The consumer `name` is gone, and so is its lag. If others share a series because there were too many of them, one of
+    /// them gets the free one.
+    pub fn forget(&mut self, name: &[u8]) {
+        let Some(place) = self.slot_index.remove(stored_key(name)) else {
+            let mut folded = self.overflow_ledger.iter().take(self.overflow_ledger_len);
+            if let Some(place) = folded.position(|slot| slot.label_matches(name)) {
+                self.take_from_ledger(place);
+            }
+            return;
+        };
+        self.len -= 1;
+        self.series.swap(place, self.len);
+        self.series[self.len] = ConsumerSeries::EMPTY;
+        if place < self.len {
+            self.index(place);
+        }
+        if self.overflow_ledger_len > 0 {
+            self.series[self.len] = self.take_from_ledger(0);
+            self.index(self.len);
+            self.len += 1;
+        }
+    }
+
+    /// Takes the entry at `place` out of the ledger. The last one gets its place.
+    fn take_from_ledger(&mut self, place: usize) -> ConsumerSeries {
+        self.overflow_ledger_len -= 1;
+        let last = self.overflow_ledger_len;
+        self.overflow_ledger.swap(place, last);
+        let taken = std::mem::replace(&mut self.overflow_ledger[last], ConsumerSeries::EMPTY);
+        self.overflow_committed = self.overflow_committed.saturating_sub(taken.committed);
+        taken
+    }
+
+    /// From now on, the series at `place` is found by its label.
+    fn index(&mut self, place: usize) {
+        let key = Box::from(self.series[place].key());
+        self.slot_index.insert(key, place);
+    }
+
     /// The durable head as a record count (the value every consumer's lag is measured against).
     #[must_use]
     pub fn head(&self) -> u64 {
@@ -705,11 +744,15 @@ impl ThroughputSeries {
         self.used = true;
     }
 
+    /// What is stored of the label.
+    fn key(&self) -> &[u8] {
+        self.label.get(..usize::from(self.label_len)).unwrap_or(&[])
+    }
+
     /// The rendered label as a `&str` (the stored bytes are a prefix of a validated graphic-ASCII
     /// name, so valid UTF-8; a defensive failure renders empty rather than panicking in a lib path).
     fn label_str(&self) -> &str {
-        let stored = self.label.get(..usize::from(self.label_len)).unwrap_or(&[]);
-        core::str::from_utf8(stored).unwrap_or("")
+        core::str::from_utf8(self.key()).unwrap_or("")
     }
 }
 
@@ -849,8 +892,33 @@ impl ThroughputRegistry {
         self.record(name, |_, consumed| *consumed = consumed.saturating_add(1));
     }
 
+    /// The group `name` is gone, and so is what it has consumed. Its series is free for another label then, unless a stream has
+    /// the same name. If it has none of its own, nothing changes, because the sum of those never goes down.
+    pub fn forget_consumer(&mut self, name: &[u8]) {
+        let key = stored_key(name);
+        let Some(&place) = self.slot_index.get(key) else {
+            return;
+        };
+        let Some(slot) = self.series.get_mut(place) else {
+            return;
+        };
+        slot.consumed = 0;
+        if slot.produced > 0 {
+            return;
+        }
+        self.slot_index.remove(key);
+        self.len -= 1;
+        self.series.swap(place, self.len);
+        self.series[self.len] = ThroughputSeries::EMPTY;
+        if place < self.len {
+            let key = Box::from(self.series[place].key());
+            self.slot_index.insert(key, place);
+        }
+    }
+
     /// Invokes `f(label, produced, consumed)` for each occupied DISTINCT primary series. O(number of
     /// series), allocation-free; the overflow fold is emitted by the caller via the accessors below.
+    /// A label is only that of a stream or of a group if there is a number for it.
     pub fn for_each_series<F: FnMut(&str, u64, u64)>(&self, mut f: F) {
         for slot in self.series.iter().take(self.len) {
             if slot.used {
@@ -1367,6 +1435,16 @@ impl MetricRegistry {
     /// the overflow series at the cap. See [`ConsumerLagRegistry::set_committed`].
     pub fn set_consumer_committed(&mut self, name: &[u8], committed: u64) {
         self.consumer_lag.set_committed(name, committed);
+    }
+
+    /// The consumer `name` of the default stream is gone. See [`ConsumerLagRegistry::forget`].
+    pub fn forget_consumer_lag(&mut self, name: &[u8]) {
+        self.consumer_lag.forget(name);
+    }
+
+    /// No stream has a group `name` any more. See [`ThroughputRegistry::forget_consumer`].
+    pub fn forget_group_consumed(&mut self, name: &[u8]) {
+        self.throughput.forget_consumer(name);
     }
 
     /// Records one record PRODUCED to stream `name` (#571). Allocation-free for an existing label; a
@@ -1921,6 +1999,89 @@ pub(crate) mod tests {
             allocs, 0,
             "the overflow re-commit path allocated {allocs} times"
         );
+    }
+
+    /// Consumers come, confirm messages, and go. The registry agrees with a simple list of them at any time, as long as there
+    /// are not too many at once.
+    #[test]
+    fn a_consumer_that_is_gone_has_no_lag() {
+        use ironbus_storage::sim::SplitMix64;
+        let mut random = SplitMix64::new(1);
+        let mut r = ConsumerLagRegistry::default();
+        let mut model = std::collections::BTreeMap::new();
+        r.record_appended(10_000);
+        let mut largest = 0;
+        for step in 0..6_000 {
+            // There are more and more consumers at first, and then fewer and fewer.
+            let is_leaving = random.next_u64() % 10 < if step < 3_000 { 2 } else { 8 };
+            let name = format!("c{}", random.next_u64() % 1_900);
+            if is_leaving {
+                r.forget(name.as_bytes());
+                model.remove(&name);
+            } else {
+                let committed = random.next_u64() % 10_000;
+                r.set_committed(name.as_bytes(), committed);
+                let known = model.entry(name).or_insert(committed);
+                *known = committed.max(*known);
+            }
+            largest = largest.max(model.len());
+            if step % 10 > 0 {
+                continue;
+            }
+            let mut sum = r.overflow_lag();
+            let mut count = 0;
+            r.for_each_series(|label, lag| {
+                assert_eq!(model.get(label), Some(&(10_000 - lag)), "{step}: {label}");
+                sum += lag;
+                count += 1;
+            });
+            assert_eq!(count, model.len().min(MAX_CONSUMER_SERIES), "{step}");
+            assert_eq!(r.has_overflow(), model.len() > count, "{step}");
+            let expected: u64 = model.values().map(|committed| 10_000 - committed).sum();
+            assert_eq!(sum, expected, "{step}");
+        }
+        assert!(largest > MAX_CONSUMER_SERIES + 100, "{largest}");
+        assert!(model.len() < MAX_CONSUMER_SERIES - 100, "{}", model.len());
+    }
+
+    #[test]
+    fn a_group_that_is_gone_leaves_its_series_to_others() {
+        let mut r = ThroughputRegistry::default();
+        let series = |r: &ThroughputRegistry| {
+            let mut all = std::collections::BTreeMap::new();
+            r.for_each_series(|label, produced, consumed| {
+                all.insert(label.to_string(), (produced, consumed));
+            });
+            all
+        };
+        r.record_produced(b"both");
+        for name in 1..MAX_CONSUMER_SERIES {
+            r.record_consumed(format!("g{name}").as_bytes());
+        }
+        r.record_consumed(b"both");
+        r.record_consumed(b"late");
+        assert_eq!((r.labels_dropped(), r.overflow_consumed()), (1, 1));
+
+        // One from the middle, one that is not there, one without a series, and one with the name of a stream.
+        for gone in ["g7", "g7", "nobody", "late", "both"] {
+            r.forget_consumer(gone.as_bytes());
+        }
+        assert_eq!(series(&r).len(), MAX_CONSUMER_SERIES - 1);
+        assert_eq!(series(&r).get("g7"), None);
+        assert_eq!(series(&r).get("both"), Some(&(1, 0)));
+        assert_eq!(r.overflow_consumed(), 1);
+
+        // Everybody else counts on, and there is room for a new one.
+        for name in (1..MAX_CONSUMER_SERIES).filter(|name| *name != 7) {
+            r.record_consumed(format!("g{name}").as_bytes());
+        }
+        r.record_consumed(b"new");
+        assert_eq!(r.labels_dropped(), 1);
+        let all = series(&r);
+        assert_eq!(all.len(), MAX_CONSUMER_SERIES);
+        assert_eq!(all.get("new"), Some(&(0, 1)));
+        let others = all.values().filter(|counts| **counts == (0, 2));
+        assert_eq!(others.count(), MAX_CONSUMER_SERIES - 2);
     }
 
     #[test]

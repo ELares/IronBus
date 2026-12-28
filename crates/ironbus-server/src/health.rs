@@ -1770,11 +1770,13 @@ fn throughput_lines(s: &mut String, registry: &crate::registry::MetricRegistry) 
     );
     let _ = writeln!(s, "# TYPE ironbus_stream_produced_total counter");
     tp.for_each_series(|label, produced, _consumed| {
-        let _ = writeln!(
-            s,
-            "ironbus_stream_produced_total{{stream=\"{}\"}} {produced}",
-            escape_label(label)
-        );
+        if produced > 0 {
+            let _ = writeln!(
+                s,
+                "ironbus_stream_produced_total{{stream=\"{}\"}} {produced}",
+                escape_label(label)
+            );
+        }
     });
     if tp.has_overflow() {
         let _ = writeln!(
@@ -1790,11 +1792,13 @@ fn throughput_lines(s: &mut String, registry: &crate::registry::MetricRegistry) 
     );
     let _ = writeln!(s, "# TYPE ironbus_group_consumed_total counter");
     tp.for_each_series(|label, _produced, consumed| {
-        let _ = writeln!(
-            s,
-            "ironbus_group_consumed_total{{group=\"{}\"}} {consumed}",
-            escape_label(label)
-        );
+        if consumed > 0 {
+            let _ = writeln!(
+                s,
+                "ironbus_group_consumed_total{{group=\"{}\"}} {consumed}",
+                escape_label(label)
+            );
+        }
     });
     if tp.has_overflow() {
         let _ = writeln!(
@@ -4142,6 +4146,32 @@ mod tests {
             after.contains("\nironbus_consumer_overflow_saturated 1\n"),
             "{after}"
         );
+    }
+
+    /// Both are counted in the same place. But `ironbus report` lists the names that it finds here.
+    #[test]
+    fn a_stream_is_not_listed_as_a_group_nor_a_group_as_a_stream() {
+        use crate::registry::MetricRegistry;
+        let mut registry = MetricRegistry::new(env!("CARGO_PKG_VERSION"), 0, 0, 0);
+        for stream in ["orders", "both"] {
+            registry.record_stream_produced(stream.as_bytes());
+        }
+        for group in ["workers", "both"] {
+            registry.record_group_consumed(group.as_bytes());
+        }
+        let body = registry_body(&registry, 0);
+        let lines = body.lines().filter(|line| {
+            line.starts_with("ironbus_stream_produced")
+                || line.starts_with("ironbus_group_consumed")
+        });
+        let lines: Vec<&str> = lines.collect();
+        let expected = [
+            r#"ironbus_stream_produced_total{stream="orders"} 1"#,
+            r#"ironbus_stream_produced_total{stream="both"} 1"#,
+            r#"ironbus_group_consumed_total{group="both"} 1"#,
+            r#"ironbus_group_consumed_total{group="workers"} 1"#,
+        ];
+        assert_eq!(lines, expected);
     }
 
     #[test]

@@ -522,6 +522,9 @@ consumer is refused its own series, its lag folds into
 increments. An unbounded consumer cardinality would OOM the very node the
 metrics protect, so the cap and the overflow fold are mandatory.
 
+An ephemeral group has no series any more once its last consumer has left. Its place goes to a group
+whose lag is in `__overflow__`, or to the next new one.
+
 The overflow fold is **idempotent**. The broker commits each consumer on every
 ack (and on dead-letter commit, truncation reset, and once per group at open), so
 an over-cap consumer arrives at the fold many times over its life. To avoid
@@ -631,7 +634,7 @@ ironbus_produce_ack_level_total{level="c0|c1|c2"}     records produced at each a
 ```
 
 Groups with the same name in different streams, partitions or priority levels share a
-series.
+series. The series of an ephemeral group ends with the last group that has its name.
 
 The `stream` / `group` labels are bounded + overflow-folded NAMES (the same hard
 1024-series cap and `__overflow__` fold as `ironbus_consumer_lag_records`), tracked
