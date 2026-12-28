@@ -32,7 +32,7 @@ pub struct TraceParent {
     /// becomes the produce span's parent; on deliver it becomes the linked span id.
     pub parent_id: [u8; 8],
     /// The 1-byte W3C trace flags (bit 0 = sampled). Carried verbatim so the sampled bit survives the
-    /// hop; not otherwise interpreted here.
+    /// hop.
     pub flags: u8,
 }
 
@@ -46,6 +46,12 @@ pub const TRACEPARENT_LEN: usize = 55;
 pub const TRACEPARENT_HEADER_NAME: &[u8] = b"traceparent";
 
 impl TraceParent {
+    /// Whether the sender records this trace (the flag `sampled`).
+    #[must_use]
+    pub fn is_sampled(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
     /// Parses one W3C `traceparent` VALUE from `value` (`00-<trace>-<span>-<flags>`), returning `None`
     /// for anything malformed — wrong length, non-hex, an unknown-but-`ff` version, or an all-zero
     /// trace/parent id (the W3C invalid sentinels). Hex is accepted in either case on input; the
@@ -96,6 +102,8 @@ impl TraceParent {
     /// one there, and never mutates or injects.
     #[must_use]
     pub fn from_headers(headers: &[u8]) -> Option<TraceParent> {
+        // What is in front of them for a TTL or a delay is no part of the first line.
+        let headers = crate::delay::own_headers(headers);
         // (1) The whole blob is a bare value (the leanest carrier: a header blob that is just the
         // traceparent).
         if let Some(tp) = TraceParent::parse(trim_ascii(headers)) {
@@ -198,6 +206,26 @@ fn trim_ascii(mut s: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delay::{encode_delay_headers, resolve_delay_headers, Delay};
+    use crate::ttl::{encode_ttl_headers, Ttl};
+
+    #[test]
+    fn a_message_with_a_ttl_or_a_delay_keeps_its_trace() {
+        let value = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let expected = TraceParent::parse(value.as_bytes());
+        assert!(expected.is_some_and(|trace| trace.is_sampled()));
+        for headers in [value.to_string(), format!("traceparent: {value}\na: b")] {
+            for (ttl, delay) in [(0, 0), (5, 0), (0, 5), (5, 5)] {
+                let sent = encode_delay_headers(Delay::from_millis(delay), headers.as_bytes());
+                let sent = encode_ttl_headers(Ttl::from_millis(ttl), &sent);
+                // The broker writes down when the delay is over.
+                let stored = resolve_delay_headers(&sent, 1_000, 0).unwrap();
+                for found in [Some(&sent), stored.as_ref()].into_iter().flatten() {
+                    assert_eq!(TraceParent::from_headers(found), expected, "{ttl} {delay}");
+                }
+            }
+        }
+    }
 
     /// A known-good version-0 value round-trips byte-for-byte through parse then format.
     #[test]

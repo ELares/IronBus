@@ -216,6 +216,9 @@ const DEFAULT_ADDR: &str = "127.0.0.1:7777";
 const DEFAULT_FETCH: u32 = 10;
 /// The default connection cap for `serve`.
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
+
+/// The default of `serve --otlp-sample-ratio`: spans about all messages, if the broker sends spans at all.
+const DEFAULT_OTLP_SAMPLE_RATIO: f64 = ironbus_server::obs::DEFAULT_SAMPLE_RATIO;
 /// The default RAM ceiling for `serve` (#115, #19): `0` = UNSET (the refuse-to-boot RAM guard is OFF
 /// and `ironbus_ram_headroom_bytes` reports the `-1` sentinel). The `balanced` and `throughput`
 /// profiles inherit this `0`; only `edge-tiny` opts into a real ceiling ([`EDGE_TINY_RAM_CEILING`]).
@@ -2231,6 +2234,8 @@ struct ServeFlags {
     /// (plaintext gRPC). `None` falls back to the default endpoint when export is on. Read only when
     /// export is on AND the `otlp` feature is built in.
     otlp_endpoint: Option<String>,
+    /// `--otlp-sample-ratio`: see the [`ServeConfig`] field of the same name.
+    otlp_sample_ratio: Option<f64>,
     health_addr: Option<String>,
     /// The `/healthz` liveness hysteresis window in ms (#95); `None` falls back to the default.
     health_liveness_window_ms: Option<u64>,
@@ -2797,6 +2802,9 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             }
             "--otlp-endpoint" => {
                 f.otlp_endpoint = Some(take_value("--otlp-endpoint", args, &mut i)?);
+            }
+            "--otlp-sample-ratio" => {
+                f.otlp_sample_ratio = Some(take_number("--otlp-sample-ratio", args, &mut i)?);
             }
             // Transport-security material + auth + pre-auth DoS knobs (#629/#631/#633, V2-M7).
             // `--tls-cert` / `--tls-key`: HONORED behind `--features tls` (ADR-0004, #766), where the value
@@ -3368,6 +3376,12 @@ fn parse_serve_flags_with_env_and_reader(
             // back in the server crate when on). flag > env > default, exactly like the other knobs.
             enable_otlp_export: resolve_bool("--enable-otlp-export", f.enable_otlp_export, env)?,
             otlp_endpoint: resolve_opt_string("--otlp-endpoint", f.otlp_endpoint, env),
+            otlp_sample_ratio: resolve_number(
+                "--otlp-sample-ratio",
+                f.otlp_sample_ratio,
+                env,
+                DEFAULT_OTLP_SAMPLE_RATIO,
+            )?,
             health_liveness_window_ms: resolve_number(
                 "--health-liveness-window-ms",
                 f.health_liveness_window_ms,
@@ -4771,6 +4785,11 @@ fn validate_serve_config(config: &ServeConfig) -> Result<(), CliError> {
             "`--commit-gather-us` must be at most 1000000 (1 second)".to_string(),
         ));
     }
+    if !(0.0..=1.0).contains(&config.otlp_sample_ratio) {
+        return Err(CliError::Usage(
+            "`--otlp-sample-ratio` must be from 0 to 1".to_string(),
+        ));
+    }
     if config.max_connections == 0 {
         // A zero cap binds and looks healthy but refuses every connection: reject it.
         return Err(CliError::Usage(
@@ -5275,6 +5294,9 @@ struct ServeConfig {
     /// in-crate default endpoint. Read only when export is on AND the `otlp` feature is built in;
     /// inert otherwise.
     otlp_endpoint: Option<String>,
+    /// The part of the messages that the broker sends spans about, from 0 to 1. This is about messages without a trace of
+    /// their own: for the others, it does what their producer does.
+    otlp_sample_ratio: f64,
     /// The `/healthz` liveness hysteresis window in MILLISECONDS (#95): the broker's accept loop ticks
     /// a monotonic-clock progress beacon every iteration (idle too), and `/healthz` answers 503 only
     /// after this long with no tick, so a slow-but-progressing fsync never fails liveness and a
@@ -5587,6 +5609,7 @@ impl ServeConfig {
             enable_admin: false,
             enable_otlp_export: false,
             otlp_endpoint: None,
+            otlp_sample_ratio: DEFAULT_OTLP_SAMPLE_RATIO,
             health_liveness_window_ms: DEFAULT_HEALTH_LIVENESS_WINDOW_MS,
             actor_watchdog_bound_ms: DEFAULT_ACTOR_WATCHDOG_BOUND_MS,
             health_allow_public: false,
@@ -6779,28 +6802,13 @@ fn cmd_serve(
              feature; OTLP span export is disabled (rebuild with --features otlp to enable it)"
         )?;
     }
-    // The OTLP head-sampling ratio (#770, #99): when export is ON, produce/deliver spans are admitted
-    // at this fraction (the exporter samples at drain, and the produce/deliver EMISSION sites sample at
-    // push through the same gate). Env-TUNABLE (`IRONBUS_OTLP_SAMPLE_RATIO`, clamped to [0,1]) so an
-    // operator can dial trace volume without a rebuild; DEFAULTS to full sampling when export is on (the
-    // bounded-lossy queue sheds any excess, never blocking a produce) and to 0.0 (no distributed spans;
-    // ERROR/WARN events still record) when export is off, so a non-tracing broker pays nothing. A
-    // malformed env value falls back to the default.
-    let otlp_sample_ratio = if config.enable_otlp_export {
-        std::env::var("IRONBUS_OTLP_SAMPLE_RATIO")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .map_or(1.0, |r| r.clamp(0.0, 1.0))
-    } else {
-        ironbus_server::obs::DEFAULT_SAMPLE_RATIO
-    };
     // Held for the broker's lifetime (the drain thread also holds its own `Arc` clone): the bounded
     // span-export queue the OTLP exporter drains AND the produce/deliver emission sites push onto.
     let span_queue = ironbus_server::obs::init_tracing(&ironbus_server::obs::TracingConfig {
         log_level: config.log_level,
         otlp_export_enabled: config.enable_otlp_export,
         otlp_endpoint: config.otlp_endpoint.clone(),
-        sample_ratio: otlp_sample_ratio,
+        sample_ratio: config.otlp_sample_ratio,
         ..ironbus_server::obs::TracingConfig::default()
     });
     // The span-emission sink threaded to the engine so the produce/deliver/ack sites emit into the SAME
@@ -6809,7 +6817,7 @@ fn cmd_serve(
     let span_sink: Option<ironbus_server::obs::SpanSink> = if config.enable_otlp_export {
         Some(ironbus_server::obs::SpanSink::new(
             std::sync::Arc::clone(&span_queue),
-            otlp_sample_ratio,
+            config.otlp_sample_ratio,
         ))
     } else {
         None
@@ -9191,6 +9199,7 @@ fn cmd_serve(
         // recurring #288/#99 footgun). `otlp_endpoint` is borrowed (it is an owned Option).
         config.enable_otlp_export,
         &config.otlp_endpoint,
+        config.otlp_sample_ratio,
         // The #95 health knobs are read only on the Unix serve path, so the non-Unix stub must
         // consume them too or the Windows `-D warnings` build trips field-never-read, invisible to a
         // macOS reviewer (the recurring #288/#99 footgun).
@@ -12763,6 +12772,7 @@ mod tests {
             enable_admin: false,
             enable_otlp_export: false,
             otlp_endpoint: None,
+            otlp_sample_ratio: DEFAULT_OTLP_SAMPLE_RATIO,
             health_liveness_window_ms: DEFAULT_HEALTH_LIVENESS_WINDOW_MS,
             actor_watchdog_bound_ms: DEFAULT_ACTOR_WATCHDOG_BOUND_MS,
             health_allow_public: false,
@@ -17199,6 +17209,7 @@ mod tests {
             enable_admin: false,
             enable_otlp_export: false,
             otlp_endpoint: None,
+            otlp_sample_ratio: DEFAULT_OTLP_SAMPLE_RATIO,
             health_liveness_window_ms: DEFAULT_HEALTH_LIVENESS_WINDOW_MS,
             actor_watchdog_bound_ms: DEFAULT_ACTOR_WATCHDOG_BOUND_MS,
             health_allow_public: false,
@@ -19853,6 +19864,37 @@ mod tests {
             "the endpoint is parsed"
         );
         assert_eq!(on.config.max_in_flight, 8, "the trailing flag still parses");
+    }
+
+    #[test]
+    fn the_ratio_of_spans_is_from_0_to_1() {
+        let data_dir = ["--data-dir", "/tmp/x"];
+        // What a start does with these settings.
+        let start = |flags: &[&str], variables: &[(&str, &str)]| {
+            let args = serve_args(&[&data_dir[..], flags].concat());
+            let parsed = parse_serve_flags_with_env(&args, &fixed_env(variables))?;
+            parsed.validate()?;
+            Ok::<_, CliError>(parsed.config.otlp_sample_ratio)
+        };
+        let both = |raw: &str| {
+            [
+                start(&["--otlp-sample-ratio", raw], &[]),
+                start(&[], &[("IRONBUS_OTLP_SAMPLE_RATIO", raw)]),
+            ]
+        };
+        let default = start(&[], &[]).unwrap();
+        assert!((default - 1.0).abs() < f64::EPSILON, "{default}");
+        for good in [0.0, 0.25, 1.0] {
+            for found in both(&good.to_string()) {
+                let found = found.unwrap();
+                assert!((found - good).abs() < f64::EPSILON, "{good}: {found}");
+            }
+        }
+        for bad in ["-0.1", "1.1", "NaN", "inf", "all", ""] {
+            for found in both(bad) {
+                assert!(matches!(found, Err(CliError::Usage(_))), "{bad:?}");
+            }
+        }
     }
 
     #[test]

@@ -259,6 +259,8 @@ const PAGES: &[Page] = &[
     --enable-otlp-export
     --otlp-endpoint <url>  (default: http://127.0.0.1:4317)
         Send traces to an OpenTelemetry collector. Only in builds with the `otlp` feature.
+    --otlp-sample-ratio <0..1>  (default: 1)
+        Of how many messages, if they are not part of a trace yet. For the others, their producer decides.
     --drain-timeout-ms <ms>  (default: 30000, 0 = no limit)
         How long a stop can take before the broker ends all the same.
     --ram-ceiling-bytes <n>  (default: 0 = off)
