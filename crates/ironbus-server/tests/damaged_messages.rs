@@ -11,7 +11,7 @@ use ironbus_core::delivery::DeliveryConfig;
 use ironbus_core::keyshared::{KeyOrdering, MemberId};
 use ironbus_core::lease::{LeaseConfig, LeaseToken};
 use ironbus_core::partition::{partition_for_key, PartitionCount};
-use ironbus_core::segment::SegmentHeader;
+use ironbus_core::segment::{KeyInfo, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_server::engine::{
     AckResult, DamageGap, DiskFullPolicy, DurabilityLevel, Engine, EngineConfig, EngineError, Poll,
@@ -798,9 +798,16 @@ fn check_that_a_key_is_needed(
 ) {
     let mut header = [0; 64];
     file.read_exact_at(&mut header, 0).unwrap();
-    let encrypted = SegmentHeader::decode(&header).unwrap();
-    let encrypted = encrypted.encode_encrypted(1, 7);
-    file.write_all_at(&encrypted, 0).unwrap();
+    let key = KeyInfo {
+        suite: 3,
+        key_id: 7,
+        key_check: 9,
+    };
+    let encrypted = SegmentHeader {
+        key: Some(key),
+        ..SegmentHeader::decode(&header).unwrap()
+    };
+    file.write_all_at(&encrypted.encode(), 0).unwrap();
     let error = Engine::open(disk.clone(), ManualClock::new(), config.clone()).err();
     let needs_key = matches!(
         error,

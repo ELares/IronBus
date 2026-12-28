@@ -64,15 +64,30 @@ Source: `types.rs`. Unknown bits are preserved on read so a future writer can ad
 | `0b0000_0100` | `HAS_XXH3`   | the record carries the xxh3-64 field; DERIVED from the stored body reaching the threshold |
 | `0b0000_1000` | `HAS_SUBJECT` | the record carries a stored subject field (#594); DERIVED from a non-empty subject, never taken from the caller. See [Optional subject field](#optional-subject-field-on-disk-conditional) |
 | `0b0001_0000` | `HAS_STREAM_TAG` | the record carries a stored stream-tag field (#597, the shared-WAL demux key); DERIVED from a non-empty tag, never taken from the caller. MUTUALLY EXCLUSIVE with `HAS_SUBJECT` (both use the fixed post-header slot). See [Optional stream-tag field](#optional-stream-tag-field-on-disk-conditional) |
-| `0b0010_0000` | `ENCRYPTED` | the record body is AEAD-encrypted at rest (#780): the on-disk body is the ciphertext (same length as the plaintext body) followed by the 16-byte AEAD tag, `key_len`/`hdr_len`/`payload_len` describe the PLAINTEXT lengths, and the CRC32C (and xxh3) cover the ciphertext + tag. Every record in an encrypted segment carries it (the segment header carries the matching `SEGMENT_FLAG_ENCRYPTED` + `aead_suite` + `key_id`). Carries NO subject/stream-tag slot. The plaintext `decode` REFUSES it (`DecodeError::Encrypted`); the read path uses `decode_encrypted` then AEAD-decrypts |
+| `0b0010_0000` | `ENCRYPTED` | the payload is another record, encrypted (#780). See [An encrypted record](#an-encrypted-record-when-encrypted-is-set). All records of an encrypted segment have this bit, and no others. `decode` refuses such a record (`DecodeError::Encrypted`), and `decode_sealed` returns what is encrypted |
 | `0b0100_0000` | `HAS_PRODUCER` | the producer has numbered this message (#638): behind the client's headers there is a mark that says who has published it, and as which of its messages. `hdr_len` counts both. Only the broker sets this bit. See [Producer mark](#producer-mark-on-disk-behind-the-headers-conditional) |
 
 `KNOWN` is `0b0111_1111`. `decode` rejects a frame whose `HAS_KEY` disagrees with
 `key_len != 0`, whose `HAS_XXH3` disagrees with `body_len >= XXH3_PAYLOAD_THRESHOLD`, whose
 `HAS_SUBJECT` is set with a zero-length subject, whose `HAS_STREAM_TAG` is set with a zero-length
 tag, or which sets BOTH `HAS_SUBJECT` and `HAS_STREAM_TAG` (they share the post-header slot), as
-`BadLength`; and the plaintext `decode` REFUSES an `ENCRYPTED` frame as `DecodeError::Encrypted`
-(the encrypted read path uses `decode_encrypted`), so ciphertext is never split as plaintext.
+`BadLength`. It refuses an intact `ENCRYPTED` frame as `DecodeError::Encrypted`.
+
+### An encrypted record (when `ENCRYPTED` is set)
+
+Source: `encode_sealed` and `decode_sealed` in `crates/ironbus-core/src/codec.rs`, and
+`crates/ironbus-storage/src/crypto.rs`. It has the sequence and the time of the message, no key, no headers, no subject
+and no stream tag, and this payload:
+
+| size | field | notes |
+|------|-------|-------|
+| 24 | `nonce` | a random number, another one for each record |
+| n | the encrypted record | the complete record as it would be without encryption, from its `magic` to its trailer |
+| 16 | `tag` | what XChaCha20-Poly1305 returns for these n bytes, with this nonce and without additional data |
+
+The lengths and checksums of the frame are those of any record with this payload, so they are checked without the key. Whoever
+decrypts it also checks that the sequence and the time of the inner record are those of the outer one, and that the sequence
+is the one of its place in the segment. [AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md#the-format) says why.
 
 ### Compressed payload descriptor (when `COMPRESSED` is set)
 
@@ -274,23 +289,23 @@ records between them use the record frame above.
 
 ### SegmentHeader (on-disk, 64 bytes)
 
-Frozen offsets (`segment_header_offsets`). Bytes `[44, 60)` are reserved (zero on a plaintext
-segment); at-rest encryption (#780) uses the first 9 of them for `aead_suite` + `key_id`.
+Frozen offsets (`segment_header_offsets`). Bytes `[44, 57)` are for encryption at rest (#780), and zero without it.
 
 | offset | field            | type     | notes |
 |--------|------------------|----------|-------|
 | `[0, 8)`   | `magic`          | bytes[8] | frozen `"IRONBUS\0"` |
-| `[8, 9)`   | `version`        | u8       | `FORMAT_VERSION` = 1, or `FORMAT_VERSION_COMPACTED` = 2 on a COMPACTED segment ONLY (#337, below); a v1 reader rejects any other value. Encryption does NOT bump the version |
+| `[8, 9)`   | `version`        | u8       | `FORMAT_VERSION` = 1, `FORMAT_VERSION_COMPACTED` = 2 on a compacted segment (#337, below), or `FORMAT_VERSION_ENCRYPTED` = 3 on an encrypted one (#780). A reader refuses any other value, and one that does not go with the `flags` |
 | `[9, 10)`  | `checksum_algo`  | u8       | frozen `0x1` = CRC32C; a v1 reader rejects any other value |
-| `[10, 12)` | `flags`          | u16      | reserved in v1 (zero); preserved on read, not interpreted. Bit 0 (`SEGMENT_FLAG_COMPACTED` = `0x0001`, #337) marks a COMPACTED segment, which stamps `version` = 2 (below). Bit 1 (`SEGMENT_FLAG_ENCRYPTED` = `0x0002`, #780) marks an at-rest-ENCRYPTED segment (distinct bit; a segment may be both) |
+| `[10, 12)` | `flags`          | u16      | bit 0 (`SEGMENT_FLAG_COMPACTED` = `0x0001`, #337) for a compacted segment, bit 1 (`SEGMENT_FLAG_ENCRYPTED` = `0x0002`, #780) for an encrypted one. No segment has both. All other bits are zero, and preserved on read |
 | `[12, 20)` | `segment_id`     | u64      | monotonic segment identifier |
 | `[20, 28)` | `base_seq`       | u64      | sequence of the first record in the segment |
 | `[28, 36)` | `base_offset`    | u64      | log offset of the first record in the segment |
 | `[36, 44)` | `created_unix_ms`| u64      | wall-clock creation time, milliseconds |
-| `[44, 45)` | `aead_suite`     | u8       | at-rest AEAD suite (#780): `0` = none (plaintext), `1` = AES-256-GCM, `2` = ChaCha20-Poly1305. Non-zero only when `SEGMENT_FLAG_ENCRYPTED` is set; a reader REFUSES an unknown value |
-| `[45, 53)` | `key_id`         | u64      | at-rest key identifier (#780), NEVER the key. Zero on a plaintext segment |
-| `[53, 60)` | reserved         | bytes[7] | zero |
-| `[60, 64)` | `header_crc`     | u32      | CRC32C over bytes `[0, 60)` (covers `flags`, `aead_suite`, and `key_id` for free) |
+| `[44, 45)` | `aead_suite`     | u8       | the cipher (#780): `3` = XChaCha20-Poly1305, `0` without encryption. A reader refuses any other value. `1` and `2` were ciphers of a format that no release has had, and are not used again |
+| `[45, 53)` | `key_id`         | u64      | the number that the operator has given the key (#780), never the key. Zero without encryption |
+| `[53, 57)` | `key_check`      | u32      | tells the key from another one with the same number (#780): the first 4 bytes of the tag over the text `ironbus key check`, with a nonce of zeros. Zero without encryption |
+| `[57, 60)` | reserved         | bytes[3] | zero |
+| `[60, 64)` | `header_crc`     | u32      | CRC32C over bytes `[0, 60)` |
 
 ### SegmentFooter (on-disk, 32 bytes)
 
@@ -357,9 +372,8 @@ the trailing block, checks `block_crc`, and rejects a torn or mismatched block t
 footer is rejected, so a half-written compacted segment never counts as a finished one. Whether
 it is damaged or was not needed yet is told by the segments that it replaces
 ([RECOVERY.md section 6](RECOVERY.md)). The footer and this block are one
-contiguous trailing write, so they become durable together. Nothing in the header reserved region
-`[44, 60)` is touched (it stays owned by at-rest encryption), so a compacted-AND-encrypted segment
-has room for both.
+contiguous trailing write, so they become durable together. An encrypted
+segment is not compacted (#1173), and a reader refuses a header that says both.
 
 ### `.tindex` timestamp-index sidecar (on-disk, #772)
 
@@ -1691,7 +1705,7 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_TOO_MANY_STREAMS`            | a request needs a new stream, but the broker has as many as it may have (`max_streams`), or a new stream has more partitions than there is room for. Each partition or priority level counts as one | `EngineError::TooManyStreams` and `EngineError::TooManyPartitions` |
 | `ERR_INVALID_STREAM_NAME`         | a stream name was empty, too long, or non-graphic ASCII, or the stream exists with another number of partitions or priority levels | `EngineError::InvalidStreamName` and `EngineError::StreamExists` |
 | `ERR_UNKNOWN_STREAM`              | a consumer named a stream that does not exist | `EngineError::UnknownStream` |
-| `ERR_UNSUPPORTED_SUBSCRIPTION`    | a consumer cannot subscribe to this stream like that: it named no partition of a stream that has some, one that does not exist, or one of a stream without partitions, or it wanted an ephemeral group or a filter where there are partitions or priority levels, or to stream (bit 1 of the flags of `SubTo`) there, in a group with a filter, or where the streams share a log. Or it wanted a filter on a broker with encryption at rest | `EngineError::UnsupportedSubscription`, `EngineError::EncryptedSubjectFilterUnsupported` |
+| `ERR_UNSUPPORTED_SUBSCRIPTION`    | a consumer cannot subscribe to this stream like that: it named no partition of a stream that has some, one that does not exist, or one of a stream without partitions, or it wanted an ephemeral group or a filter where there are partitions or priority levels, or to stream (bit 1 of the flags of `SubTo`) there, in a group with a filter, or where the streams share a log. | `EngineError::UnsupportedSubscription` |
 | `ERR_MIRROR_READ_ONLY`            | a produce to the mirror of another cluster's stream, which only takes messages from there | `EngineError::MirrorReadOnly` |
 | `ERR_INVALID_SUBJECT`             | a subject or a pattern breaks the grammar | `EngineError::InvalidSubject` |
 | `ERR_BIND_REJECTED`               | with this pattern, looking up a subject could take too long (the fork bound, #568); the bindings stay as they are | `EngineError::BindRejected` |

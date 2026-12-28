@@ -137,7 +137,7 @@ impl<F: Filesystem> OfflineReader<F> {
         if ids.is_empty() {
             return Ok(reader);
         }
-        let chain = Log::<F, NoClock>::scan_recover_chain(&reader.fs, &ids, cut_at_damage)?;
+        let chain = Log::<F, NoClock>::scan_recover_chain(&reader.fs, &ids, cut_at_damage, None)?;
         reader.segment_ids = chain.segment_ids();
         reader.durable_head = Offset::new(chain.next_base_offset);
         reader.earliest_retained = Offset::new(chain.earliest_offset());

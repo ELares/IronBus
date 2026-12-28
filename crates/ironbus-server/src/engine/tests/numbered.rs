@@ -881,17 +881,11 @@ fn a_dead_letter_shows_no_number() {
 #[cfg(feature = "encryption")]
 #[test]
 fn a_number_is_encrypted_with_its_message() {
-    use ironbus_storage::crypto::{AeadKey, AeadSuite, KeyRing, SegmentCrypto};
-
     let disk = Fs::new();
     let start = || {
-        let key = || AeadKey::from_bytes([3; 32]);
-        let crypto = SegmentCrypto::new(AeadSuite::ChaCha20Poly1305, 7, key());
-        let mut ring = KeyRing::new();
-        ring.insert(7, key());
-        let (crypto, ring) = (Some(Arc::new(crypto)), Some(Arc::new(ring)));
-        let clock = Arc::new(ManualClock::new());
-        Engine::open_encrypted(disk.clone(), clock, config(10, 5), crypto, ring).unwrap()
+        let key = ironbus_storage::crypto::AeadKey::from_bytes([3; 32]);
+        let (clock, at_rest) = (Arc::new(ManualClock::new()), AtRestCrypto::with_key(7, key));
+        Engine::open_with_at_rest(disk.clone(), clock, config(10, 5), at_rest).unwrap()
     };
     let sent = Append {
         headers: b"hd",

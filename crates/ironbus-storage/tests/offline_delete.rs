@@ -235,16 +235,11 @@ fn a_compacted_stream_can_be_purged() {
 #[cfg(feature = "encryption")]
 #[test]
 fn an_encrypted_stream_can_be_purged_without_its_key() {
-    use ironbus_storage::crypto::{AeadKey, AeadSuite, KeyRing, SegmentCrypto};
-    use std::sync::Arc;
-
+    let key = ironbus_storage::crypto::AeadKey::from_bytes([3; 32]);
+    let at_rest = ironbus_storage::log::AtRestCrypto::with_key(7, key);
     let open = |fs: &InMemoryFs| {
-        let key = || AeadKey::from_bytes([3; 32]);
-        let crypto = SegmentCrypto::new(AeadSuite::ChaCha20Poly1305, 7, key());
-        let mut ring = KeyRing::new();
-        ring.insert(7, key());
-        let (crypto, ring) = (Some(Arc::new(crypto)), Some(Arc::new(ring)));
-        Log::open_encrypted(dir_of(fs), ManualClock::new(), config(), crypto, ring).unwrap()
+        let (dir, at_rest) = (dir_of(fs), at_rest.clone());
+        Log::open_with_at_rest(dir, ManualClock::new(), config(), at_rest).unwrap()
     };
     for (records, is_interrupted) in [(0, false), (1, false), (RECORDS, false), (RECORDS, true)] {
         let fs = InMemoryFs::new();

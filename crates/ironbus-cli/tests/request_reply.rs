@@ -174,10 +174,9 @@ fn a_consumer_cannot_send_requests_on_the_same_connection() {
     });
 }
 
-/// Then the broker does not know the subjects of the messages. So a requester also gets the replies to others.
 #[cfg(feature = "encryption")]
 #[test]
-fn a_requester_leaves_out_the_replies_to_others() {
+fn requests_and_replies_can_be_encrypted_on_the_disk() {
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("key");
     std::fs::write(&key, [7; 32]).unwrap();

@@ -746,13 +746,9 @@ jobs:
         run: |
           set -euo pipefail
           sh scripts/ci/apt-install.sh musl-tools
-      # The OPT-IN at-rest AEAD encryption (#780): build and TEST the feature in ISOLATION (only
-      # `ironbus-storage/encryption`, no other feature) so the crypto core (suite selection, the
-      # deterministic nonce, encrypt/decrypt, the key ring, the raw-key-file loader) and the
-      # segment-level encrypt/decrypt/recovery are covered per-PR, with the teeth tests (round-trip
-      # both suites, nonce uniqueness, wrong/unknown key reported, CRC-over-ciphertext, rotation,
-      # default-off byte-identity). The default build is unchanged; the Linux `--all-features` leg
-      # additionally exercises it alongside every other feature.
+      # The OPT-IN encryption at rest (#780) by itself: `ironbus-storage/encryption` and no other
+      # feature. The Linux `--all-features` leg of the `test` job also has its tests of the server
+      # and of the CLI.
       - name: build and test the opt-in encryption feature
         run: |
           set -euo pipefail
@@ -777,11 +773,11 @@ jobs:
             echo "::error::the --features encryption graph pulled a banned C-FFI crypto crate (ring/aws-lc-sys); the at-rest AEAD path must stay pure-Rust RustCrypto (#780)"
             exit 1
           fi
-          # The RustCrypto AEAD primitives must be present (the feature is actually active).
-          if echo "$graph" | grep -qi 'aes-gcm' && echo "$graph" | grep -qi 'chacha20poly1305'; then
-            echo "ok: the encryption feature graph is pure-Rust RustCrypto AEAD (aes-gcm + chacha20poly1305), no C-FFI crypto"
+          # The cipher must be there, or else the feature is not active.
+          if echo "$graph" | grep -qi 'chacha20poly1305'; then
+            echo "ok: the encryption feature graph has chacha20poly1305 and no C-FFI crypto"
           else
-            echo "::error::aes-gcm/chacha20poly1305 missing from the --features encryption graph"
+            echo "::error::chacha20poly1305 is missing from the --features encryption graph"
             exit 1
           fi
 

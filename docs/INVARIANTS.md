@@ -346,13 +346,11 @@ single-writer note in `crates/ironbus-storage/src/{segment,log}.rs`; the
 `crates/ironbus-core/src/types.rs`.
 
 > Note (I7, integrity before transform). The issue's I7 is "CRC32C over the
-> outermost on-disk bytes is verified before decrypt and before decompress". The
-> CRC-first half is real and enforced: `codec::decode` verifies the header CRC32C
-> then the body CRC32C (and only then the optional xxh3-64) before returning a
-> record, and CRC32C gates resync. The decrypt and decompress halves are NOT
-> enforced today because encryption-at-rest and compression are not implemented:
-> only the `COMPRESSED` and (future) encryption flag bits are reserved. I7 is
-> therefore listed under "Specified, enforcement pending".
+> outermost on-disk bytes is verified before decrypt and before decompress". This
+> holds: `codec::decode` and `codec::decode_sealed` verify the header CRC32C, then
+> the body CRC32C, then the optional xxh3-64 before they return a record, and only
+> what they return is decrypted or decompressed. So damage of the disk is found
+> without the key, and is never taken for a wrong one.
 
 ---
 
@@ -447,15 +445,6 @@ is open work tracked under the invariant-checker harness, #120.
 
 These are named in the issue or the README but are not enforced in code today.
 Listed so a contributor does not mistake a spec for a guarantee.
-
-- **I7 integrity before transform (decrypt and decompress halves).** CRC-first
-  is enforced (`codec::decode` in `crates/ironbus-core/src/codec.rs` verifies the
-  header then body CRC32C before the xxh3-64, and CRC32C gates resync). The
-  "before decrypt" and "before decompress" halves are not enforced because
-  encryption-at-rest and compression are not implemented yet: of the relevant
-  record flag bits in `crates/ironbus-core/src/types.rs` only `COMPRESSED` is
-  defined (no encryption bit is allocated yet; the flags byte simply has
-  reserved space). Tracking: compression #12 / #139, encryption-at-rest #18.
 
 - **Opt-in ack-on-buffer durability levels (I2 exception): IMPLEMENTED.** The
   README lists `fdatasync` (default), `interval`, and `none` durability modes. All

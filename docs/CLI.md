@@ -231,9 +231,8 @@ reject a non-numeric value as a usage error before the broker opens.
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--storage-mode <per-stream\|shared-wal>` | `per-stream` | `shared-wal` keeps all named streams in one log, for very many small streams. They cannot have partitions, filters or streaming consumers then, and messages are deleted for all of them together. A data directory keeps its mode. |
-| `--encryption-key-file <file>` | none | Encrypts the messages on the disk with the 32 bytes in this file ([AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md#serve-configuration-phase-3-1165)). Only in builds with the `encryption` feature. |
+| `--encryption-key-file <file>` | none | Encrypts the messages on the disk with the 32 bytes in this file ([AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md#switching-it-on)). Only in builds with the `encryption` feature. |
 | `--encryption-key-id <n>` | none | Any number above 0 that stands for this key. Needed with `--encryption-key-file`. |
-| `--encryption-suite <auto\|aes-256-gcm\|chacha20-poly1305>` | `auto` | The algorithm. `auto` takes the one that is faster on this processor. |
 | `--io-mode <buffered\|direct\|auto>` | `buffered` | `direct` writes past the cache of the system, which can be faster on network disks; `auto` does so if it finds such a disk. Only on Linux, and not on Btrfs, ZFS or bcachefs. A confirmed message is just as safe. |
 | `--sync-max-dirty-bytes <n>` | `16777216` (16 MiB); `0` = no limit | With `--durability-level sync`, publishers wait while so many bytes are on their way to the disk. |
 | `--tindex-stride-records <n>` | `1024` | The index for the search by time has one entry for so many messages. |

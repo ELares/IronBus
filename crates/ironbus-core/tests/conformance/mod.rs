@@ -278,6 +278,7 @@ fn corpus_segment_header() -> SegmentHeader {
         base_offset: Offset::new(4096),
         created_unix_ms: 1_700_000_000_000,
         flags: 0,
+        key: None,
     }
 }
 

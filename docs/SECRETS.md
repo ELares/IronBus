@@ -110,8 +110,8 @@ the only one that runs the broker; the Windows skip-with-notice keeps the contra
 total across platforms.
 
 The check is `strict_mode_check_secret_file` in `crates/ironbus-cli/src/main.rs`. It covers the TLS
-key, the file with the identities, password and token files, and the cluster secret. The key for
-encryption at rest is checked by the function that reads it, for its mode only.
+key, the file with the identities, password and token files, the cluster secret, and the key for
+encryption at rest.
 
 ---
 
@@ -309,7 +309,7 @@ and is gated by `cargo-deny` advisories (`deny.toml`). The surface, by sibling s
 | Need | Crate (specified) | Owner | License posture |
 | --- | --- | --- | --- |
 | TLS 1.3 transport | `rustls` (with `ring` or `aws-lc-rs` as its crypto provider) | #107 | rustls is Apache-2.0 / MIT / ISC; the provider is permissive (ISC-style / Apache-2.0). Both fit the `deny.toml` allow-list. |
-| At-rest AEAD (AES-256-GCM, ChaCha20-Poly1305) | the RustCrypto AEAD crates (`aes-gcm`, `chacha20poly1305`, over the `aead` trait), behind the opt-in `encryption` feature (#780) | #108, #780 | MIT / Apache-2.0, pure Rust, no C-FFI, already covered by the allow-list; deny-clean in the default build AND under the feature. **Shipped (phase 1).** |
+| Encryption at rest (XChaCha20-Poly1305) | `chacha20poly1305` of RustCrypto, and `getrandom` for the random numbers of the system, only with the `encryption` feature (#780) | #108, #780 | MIT / Apache-2.0, pure Rust, no C-FFI, covered by the allow-list, and accepted by cargo-deny with and without the feature. **Shipped.** |
 | Password hashing | `argon2` (RustCrypto), at the m=19 MiB / t=2 / p=1 edge profile | #106 | MIT / Apache-2.0, pure Rust. |
 | Token hashing | `sha2` (RustCrypto), SHA-256 for bearer-token storage | #106 | MIT / Apache-2.0, pure Rust. |
 | Constant-time compare | `subtle` (RustCrypto), the non-short-circuiting equality the token and hash compares use | #106 | MIT, pure Rust. |
@@ -370,7 +370,7 @@ secret-file check, and the structured security audit-event stream (#635/V2-M7) a
 | The structured, secret-free audit-event schema (sequence + wall clock) | **Implemented** as a structured log STREAM (`--audit-log stderr` / `@file`); a `/metrics` counter family (the #16 alternative transport) is still additive/future | #109, #635, #16 |
 | The frozen security-event set test | **Implemented** (`audit::tests::the_event_set_is_frozen`) | #109, #635 |
 | #15 diagnostics redacting stored credentials (the new credential path) | **Implemented by construction** (credentials held in the redacting newtype; no diagnostic reaches past it) | #109, #15 |
-| The crypto dependency surface (rustls + AEAD + argon2 + sha2 + subtle + zeroize) in the SBOM and under cargo-deny | argon2/sha2/subtle/zeroize **shipped** (#631); the at-rest AEAD (`aes-gcm`/`chacha20poly1305`) **shipped** behind the opt-in `encryption` feature (#780, deny-clean, pure Rust); rustls landed with #766/#107 | #109, #17, #106, #107, #108, #780 |
+| The crypto dependency surface (rustls + AEAD + argon2 + sha2 + subtle + zeroize) in the SBOM and under cargo-deny | argon2/sha2/subtle/zeroize **shipped** (#631); encryption at rest (`chacha20poly1305`) **shipped** with the `encryption` feature (#780); rustls landed with #766/#107 | #109, #17, #106, #107, #108, #780 |
 
 ---
 

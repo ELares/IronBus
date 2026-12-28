@@ -118,6 +118,7 @@ fn good_sealed_segment(n: u64) -> Vec<u8> {
         base_offset: Offset::ZERO,
         created_unix_ms: 0,
         flags: 0,
+        key: None,
     };
     let mut w = SegmentWriter::create(file, header).unwrap();
     for i in 0..n {
@@ -425,6 +426,7 @@ fn flipped_xxh3_field_on_over_threshold_record() {
         base_offset: Offset::ZERO,
         created_unix_ms: 0,
         flags: 0,
+        key: None,
     };
     let mut w = SegmentWriter::create(file, header).unwrap();
     w.append(&RecordView {
@@ -548,7 +550,7 @@ fn unsupported_segment_header_version() {
     // typed segment error, never a panic, and never a partial recovery.
     let n = 3u64;
     let mut bytes = good_unsealed_segment(n);
-    bytes[segment_header_offsets::VERSION] = 0x03;
+    bytes[segment_header_offsets::VERSION] = 0x04;
     let crc = crc32c::crc32c(&bytes[0..SEGMENT_HEADER_LEN - 4]);
     bytes[SEGMENT_HEADER_LEN - 4..SEGMENT_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
     let err = Log::open(disk_with_segment0(&bytes), ManualClock::new(), big_config()).unwrap_err();
@@ -557,7 +559,7 @@ fn unsupported_segment_header_version() {
             err,
             StorageError::SegmentHeader {
                 segment_id: 0,
-                error: SegmentError::UnsupportedVersion(3)
+                error: SegmentError::UnsupportedVersion(4)
             }
         ),
         "got {err:?}"
@@ -710,6 +712,7 @@ fn recycled_frame_with_a_stale_sequence() {
         base_offset: Offset::ZERO,
         created_unix_ms: 0,
         flags: 0,
+        key: None,
     };
     let mut w = SegmentWriter::create(file, header).unwrap();
     w.append(&RecordView {
@@ -770,6 +773,7 @@ fn segment_chain_gap() {
         base_offset: Offset::new(5),
         created_unix_ms: 0,
         flags: 0,
+        key: None,
     };
     let mut w1 = SegmentWriter::create(f1, header1).unwrap();
     w1.append(&RecordView {
@@ -823,6 +827,7 @@ fn non_final_segment_without_its_footer() {
         base_offset: Offset::new(2),
         created_unix_ms: 0,
         flags: 0,
+        key: None,
     };
     let mut w1 = SegmentWriter::create(f1, header1).unwrap();
     w1.append(&RecordView {

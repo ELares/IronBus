@@ -32,6 +32,7 @@ fuzz_target!(|data: &[u8]| {
         base_offset: Offset::new(1),
         created_unix_ms: 0,
         flags: SEGMENT_FLAG_COMPACTED,
+        key: None,
     };
 
     let file = InMemoryFile::new();

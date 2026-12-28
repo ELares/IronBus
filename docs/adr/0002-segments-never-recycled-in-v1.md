@@ -3,6 +3,14 @@
 - **Status**: Accepted
 - **Owning issue**: [#18](https://github.com/ELares/IronBus/issues/18) (security, encryption at rest), decided in #139
 
+## Note (December 2026)
+
+The reason below no longer holds. The nonce of an encrypted record is a random number now
+([AT_REST_ENCRYPTION.md](../AT_REST_ENCRYPTION.md#the-format)), because the id of a segment is not enough: all streams of a
+broker share a key, and each of them has a segment 0. The decision stays, for other reasons: a compacted segment names the
+highest id that it replaces, and the index of a segment is found by its id. If an id came back, a new segment could be taken for
+the old one.
+
 ## Context
 
 The log is a chain of segments, each identified by a numeric segment id.

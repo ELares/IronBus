@@ -30,13 +30,12 @@ use crate::segment::{
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::{self, BodyChecksums, RecordView};
 use ironbus_core::format::{
-    RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SEGMENT_FLAG_ENCRYPTED, SEGMENT_FOOTER_LEN,
-    SEGMENT_HEADER_LEN,
+    RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN,
 };
 use ironbus_core::producer_mark::{self, ProducerMark};
 use ironbus_core::producer_seq::SeqConfig;
 use ironbus_core::producer_table::limit_producers;
-use ironbus_core::segment::{CompactionMeta, SegmentHeader};
+use ironbus_core::segment::{CompactionMeta, KeyInfo, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -875,110 +874,94 @@ impl<F: Filesystem> std::fmt::Debug for SealedReaderCache<F> {
     }
 }
 
-/// A single durable, ordered log backed by one data directory of segment files.
-///
-/// The at-rest AEAD encryption context threaded LIVE through a [`Log`] (#780 phase 2). It bundles the
-/// write-side [`SegmentCrypto`](crate::crypto::SegmentCrypto) — a configured key means NEW active
-/// segments are created encrypted and every append (including after a crash/resume) AEAD-encrypts in
-/// place — and the read-side [`KeyRing`](crate::crypto::KeyRing) for decrypt-on-read and recovery of an
-/// encrypted broker.
-///
-/// It is ALWAYS a field of [`Log`] (a zero-sized, `None`-equivalent value in a build without the
-/// `encryption` feature, and the DEFAULT everywhere no key is configured), so the plaintext behavior is
-/// byte-for-byte unchanged: [`Log::open`] threads [`AtRestCrypto::default`], and only the opt-in
-/// [`Log::open_encrypted`] populates it. Riding on the `Log` (rather than only on the `Copy`
-/// `LogConfig`) is deliberate and safety-critical: every segment create / resume / read site inside the
-/// log is a `self`-method, so once the log carries the context, no code path can construct a segment
-/// that has the log's config but NOT its crypto — the structural guard against a resume-without-crypto
-/// plaintext leak.
+/// The encryption at rest of a log (#780, `docs/AT_REST_ENCRYPTION.md`). The default is none. It belongs to the [`Log`] and
+/// not to its settings, so that nothing that creates or opens a segment can forget it.
 #[derive(Clone, Default, Debug)]
 pub struct AtRestCrypto {
-    /// The write-side context. When `Some`, a new active segment is created via
-    /// [`SegmentWriter::create_encrypted`] and every append AEAD-encrypts under the deterministic
-    /// `segment_id || record_ordinal` nonce; `None` is today's plaintext write path.
+    /// The key that new segments need. `None` if they are not encrypted.
+    new_key: Option<KeyInfo>,
+    /// The log is only opened to delete all of its records. That takes no key.
+    only_to_purge: bool,
     #[cfg(feature = "encryption")]
-    crypto: Option<Arc<crate::crypto::SegmentCrypto>>,
-    /// The read-side key ring. When `Some`, an encrypted segment is read via
-    /// [`SegmentReader::open_with_keyring`] + `scan_decrypted` (decrypt-on-read); a missing key / tag
-    /// mismatch is the reported [`StorageError::Decrypt`] class, never a crash or garbage.
-    #[cfg(feature = "encryption")]
-    keyring: Option<Arc<crate::crypto::KeyRing>>,
+    keys: Option<Keys>,
+}
+
+#[cfg(feature = "encryption")]
+#[derive(Clone, Debug)]
+struct Keys {
+    /// Encrypts new records.
+    crypto: Arc<crate::crypto::SegmentCrypto>,
+    /// Decrypts all of them.
+    keyring: Arc<crate::crypto::KeyRing>,
 }
 
 impl AtRestCrypto {
-    /// Builds the at-rest context from a write key (`crypto`, `Some` => new segments encrypt) and a
-    /// read key ring (`keyring`, `Some` => encrypted segments decrypt on read). Behind the `encryption`
-    /// feature; the plaintext path uses [`AtRestCrypto::default`].
+    /// Encrypts all records with `key`, which is number `key_id` of the operator. The header of each segment names it.
     #[cfg(feature = "encryption")]
     #[must_use]
-    pub fn new(
-        crypto: Option<Arc<crate::crypto::SegmentCrypto>>,
-        keyring: Option<Arc<crate::crypto::KeyRing>>,
-    ) -> AtRestCrypto {
-        AtRestCrypto { crypto, keyring }
+    pub fn with_key(key_id: u64, key: crate::crypto::AeadKey) -> AtRestCrypto {
+        let mut keyring = crate::crypto::KeyRing::default();
+        keyring.insert(key_id, key.clone());
+        let crypto = crate::crypto::SegmentCrypto::new(key_id, key);
+        AtRestCrypto {
+            new_key: Some(crypto.info()),
+            only_to_purge: false,
+            keys: Some(Keys {
+                crypto: Arc::new(crypto),
+                keyring: Arc::new(keyring),
+            }),
+        }
     }
 
-    /// What it takes to open the log in `fs` without its key, only to delete all messages. The next segment gets the
-    /// name of the key that the newest one has, but nothing is ever encrypted with this one.
-    #[cfg(feature = "encryption")]
+    /// What it takes to open the log in `fs` without its key, only to delete all of its records. The segment with which it
+    /// goes on needs the same key as the newest one now.
     fn to_purge<F: Filesystem>(fs: &F) -> Result<AtRestCrypto, StorageError> {
-        use crate::crypto::{AeadKey, AeadSuite, SegmentCrypto, KEY_LEN};
-
+        let mut at_rest = AtRestCrypto {
+            only_to_purge: true,
+            ..AtRestCrypto::default()
+        };
         for id in segment_ids(fs)?.into_iter().rev() {
             // A crash can have left the newest one without a header.
-            let Ok(segment) = SegmentReader::open(fs.open(&segment_file_name(id))?) else {
-                continue;
-            };
-            let crypto = segment.encrypted_with().and_then(|(suite, key_id)| {
-                let key = AeadKey::from_bytes([0; KEY_LEN]);
-                Some(SegmentCrypto::new(AeadSuite::from_id(suite)?, key_id, key))
-            });
-            return Ok(AtRestCrypto::new(crypto.map(Arc::new), None));
+            if let Ok(segment) = SegmentReader::open(fs.open(&segment_file_name(id))?) {
+                at_rest.new_key = segment.header().key;
+                break;
+            }
         }
-        Ok(AtRestCrypto::default())
+        Ok(at_rest)
     }
 
-    /// Whether an at-rest WRITE key is configured, so new segments are created encrypted and appends
-    /// encrypt. Always `false` in a build without the `encryption` feature.
-    #[must_use]
-    #[allow(clippy::unused_self)] // uses `self` only under the `encryption` feature
-    fn writes_encrypted(&self) -> bool {
-        #[cfg(feature = "encryption")]
-        {
-            self.crypto.is_some()
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            false
-        }
-    }
-
-    /// Whether a read key ring is loaded (so an encrypted segment can be decrypted on read). Always
-    /// `false` without the `encryption` feature.
-    #[must_use]
-    #[allow(clippy::unused_self)] // uses `self` only under the `encryption` feature
-    fn reads_encrypted(&self) -> bool {
-        #[cfg(feature = "encryption")]
-        {
-            self.keyring.is_some()
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            false
-        }
-    }
-
-    /// Whether this context participates in at-rest encryption at all (a write key and/or a read ring):
-    /// its segments are ciphertext, so reads route through the decrypt path and the zero-copy raw plane
-    /// is refused. Always `false` without the `encryption` feature. Public so the engine (#780 phase 3)
-    /// can fail-closed the deferred paths (shared-WAL, dead-letter, txn) when a key is configured,
-    /// without naming the feature-gated crypto types.
+    /// Whether there is any encryption. Then nothing may hand out records as they are on the disk, and the engine refuses
+    /// what does not work with it yet. Always `false` in a build without the feature `encryption`.
     #[must_use]
     pub fn is_encrypted(&self) -> bool {
-        self.writes_encrypted() || self.reads_encrypted()
+        self.new_key.is_some()
+    }
+
+    /// Fails if the segment that has this `header` cannot be read, or does not belong to a log with this encryption.
+    fn check(&self, header: &SegmentHeader) -> Result<(), StorageError> {
+        let segment_id = header.segment_id;
+        if self.only_to_purge {
+            return Ok(());
+        }
+        let Some(key) = &header.key else {
+            return if self.is_encrypted() {
+                Err(StorageError::PlaintextSegmentWithKey { segment_id })
+            } else {
+                Ok(())
+            };
+        };
+        #[cfg(feature = "encryption")]
+        if let Some(keys) = &self.keys {
+            let cannot = |error| StorageError::Decrypt { segment_id, error };
+            return keys.keyring.check(key).map_err(cannot);
+        }
+        let _ = key;
+        Err(StorageError::EncryptedSegmentNoKey { segment_id })
     }
 }
 
+/// A single durable, ordered log backed by one data directory of segment files.
+///
 /// One active segment receives appends; sealed predecessors hold the older records.
 /// Offsets and sequence numbers are monotonic and never reused. The log is
 /// single-writer: one owner appends. The concurrent append actor and lock-free readers
@@ -988,10 +971,7 @@ pub struct Log<F: Filesystem, C: Clock> {
     fs: F,
     clock: C,
     config: LogConfig,
-    /// The LIVE at-rest AEAD encryption context (#780 phase 2): the write key that encrypts new/resumed
-    /// active segments and the read ring that decrypts on read. [`AtRestCrypto::default`] (no key) is
-    /// the plaintext default, byte-for-byte unchanged. Always present so every internal segment
-    /// create/resume/read site consults it — the structural no-plaintext-leak guard.
+    /// The encryption at rest, if there is any (#780).
     at_rest: AtRestCrypto,
     /// The producers that number their messages, if the log keeps track of them ([`Log::track_producers`]).
     producers: Option<Box<Producers>>,
@@ -1545,47 +1525,14 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// # Errors
     /// Returns [`StorageError`] on an IO error or a structurally invalid segment.
     pub fn open(fs: F, clock: C, config: LogConfig) -> Result<Log<F, C>, StorageError> {
-        // The plaintext path: no at-rest crypto. Byte-for-byte the historical open.
         Self::open_inner(fs, clock, config, AtRestCrypto::default())
     }
 
-    /// Opens the log with LIVE at-rest AEAD encryption (#780 phase 2): a configured `crypto` means NEW
-    /// active segments are created encrypted and every append (including after a crash/resume)
-    /// AEAD-encrypts in place; a configured `keyring` decrypts encrypted segments on read and recovery.
-    /// Passing `AtRestCrypto::default()` is byte-for-byte [`Log::open`].
-    ///
-    /// FAIL-CLOSED cross-checks at open guard the catastrophic misconfigurations: if the recovered
-    /// active segment is encrypted but no write key is configured, or is plaintext but a key IS
-    /// configured, the open is refused with a typed [`StorageError`] rather than silently leaking
-    /// plaintext into ciphertext or producing a mixed segment.
+    /// Opens a log with the encryption `at_rest` (#780). Without a key, this is [`Log::open`].
     ///
     /// # Errors
-    /// As [`Log::open`], plus [`StorageError::EncryptedSegmentNoKey`] /
-    /// [`StorageError::PlaintextSegmentWithKey`] on an at-rest config that does not match the recovered
-    /// active segment.
-    #[cfg(feature = "encryption")]
-    pub fn open_encrypted(
-        fs: F,
-        clock: C,
-        config: LogConfig,
-        crypto: Option<Arc<crate::crypto::SegmentCrypto>>,
-        keyring: Option<Arc<crate::crypto::KeyRing>>,
-    ) -> Result<Log<F, C>, StorageError> {
-        Self::open_inner(fs, clock, config, AtRestCrypto::new(crypto, keyring))
-    }
-
-    /// Opens a log with a pre-built [`AtRestCrypto`] context — the seam [`crate::streamset::StreamSet`]
-    /// uses to open EVERY stream's log with the SAME at-rest crypto (#780 phase 2), so a named stream
-    /// is encrypted exactly like the default stream, AND the seam the ENGINE (#780 phase 3, the serve
-    /// hookup) uses to open the ROOT log with the SAME opaque, always-compiled context it threads to
-    /// [`crate::streamset::StreamSet::open_with_at_rest`]. `AtRestCrypto::default()` is the plaintext
-    /// path, byte-for-byte [`Log::open`]. Public (not `pub(crate)`) so the engine crate can pass the
-    /// same context to the root log and the stream set without naming the feature-gated crypto types.
-    ///
-    /// # Errors
-    /// As [`Log::open`], plus the fail-closed at-rest guards ([`StorageError::EncryptedSegmentNoKey`] /
-    /// [`StorageError::PlaintextSegmentWithKey`]) on an at-rest config that does not match the recovered
-    /// active segment.
+    /// As [`Log::open`], and if not all segments are encrypted, or if one needs another key. Nothing is changed then:
+    /// [`StorageError::EncryptedSegmentNoKey`], [`StorageError::PlaintextSegmentWithKey`] or `StorageError::Decrypt`.
     pub fn open_with_at_rest(
         fs: F,
         clock: C,
@@ -1607,15 +1554,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             max_quarantine_bytes: 1,
             ..LogConfig::default()
         };
-        #[cfg(feature = "encryption")]
         let at_rest = AtRestCrypto::to_purge(&fs)?;
-        #[cfg(not(feature = "encryption"))]
-        let at_rest = AtRestCrypto::default();
         Self::open_inner(fs, clock, config, at_rest)
     }
 
-    /// Opens the log with the given at-rest context (`AtRestCrypto::default()` for the plaintext path).
-    /// The shared body behind [`Log::open`] and [`Log::open_encrypted`].
+    /// What [`Log::open`], [`Log::open_with_at_rest`] and [`Log::open_to_purge`] have in common.
     fn open_inner(
         fs: F,
         clock: C,
@@ -1718,8 +1661,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     fs,
                     clock,
                     config,
-                    // Set the at-rest context BEFORE `start_segment` below, so a FRESH encrypted log's
-                    // segment 0 is created encrypted (`start_segment` reads `self.at_rest`).
                     at_rest,
                     active: None,
                     active_id: FIRST_SEGMENT_ID,
@@ -1800,12 +1741,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // those ids. Absent manifest => nothing happens (the default-OFF, byte-identical path).
         log.cold_manifest = cold_manifest;
         log.splice_cold_prefix()?;
-        // At-rest encryption (#780 phase 2): re-attach the write-side crypto to a RESUMED encrypted
-        // active segment (THE critical fix — else post-recovery appends land PLAINTEXT into an
-        // encrypted segment), and fail CLOSED on an at-rest config that does not match the recovered
-        // active segment. This single call covers EVERY open/recover path (fresh, resume, roll-forward,
-        // compaction-aware), so no reopen path can leave the active writer without its crypto.
-        log.finalize_at_rest()?;
         log.log_recovered_losses();
         Ok(log)
     }
@@ -1843,60 +1778,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         }
     }
 
-    /// Whether this log is at-rest AEAD encrypted (#780 phase 2): a write key and/or a read ring is
-    /// configured, so its segments are ciphertext, reads route through the decrypt-on-read path, and the
-    /// zero-copy raw plane is refused (it must never ship ciphertext to a plaintext consumer). Always
-    /// `false` in a build without the `encryption` feature or when no key is configured.
+    /// See [`AtRestCrypto::is_encrypted`].
     #[must_use]
     pub fn is_at_rest_encrypted(&self) -> bool {
         self.at_rest.is_encrypted()
-    }
-
-    /// Re-attaches the write-side crypto to a RESUMED encrypted active segment, and fail-closes on an
-    /// at-rest config that does not match the recovered active segment (#780 phase 2). Called ONCE at
-    /// the end of every open/recover path (fresh, resume, roll-forward, compaction-aware), so it is the
-    /// single auditable guard that no reopen path leaves the active writer without its crypto.
-    ///
-    /// The (encrypted-on-disk, key-configured) matrix:
-    /// - `(true, true)`: re-attach the write crypto if the resumed writer does not already carry it —
-    ///   THE critical fix (a resumed writer starts with no crypto, so the first post-recovery append
-    ///   would otherwise land PLAINTEXT into the encrypted segment). A freshly-created encrypted segment
-    ///   already carries its crypto, so this is a no-op there.
-    /// - `(true, false)`: encrypted on disk but NO write key — refuse (`EncryptedSegmentNoKey`). This is
-    ///   the ALWAYS-COMPILED guard, so a default (no-`encryption`) build refuses to open an encrypted
-    ///   log rather than corrupt it.
-    /// - `(false, true)`: plaintext on disk but a write key IS configured — refuse
-    ///   (`PlaintextSegmentWithKey`); re-encrypting a plaintext log is a phase-3 migration.
-    /// - `(false, false)`: the plaintext default, unchanged.
-    ///
-    /// The two refusals are [`Log::check_at_rest`], which recovery also calls before it changes a file.
-    fn finalize_at_rest(&mut self) -> Result<(), StorageError> {
-        let Some(active) = self.active.as_ref() else {
-            return Ok(());
-        };
-        self.check_at_rest(active.header())?;
-        #[cfg(feature = "encryption")]
-        if active.header().is_encrypted() && !active.has_crypto() {
-            if let Some(crypto) = self.at_rest.crypto.clone() {
-                let writer = self
-                    .active
-                    .take()
-                    .expect("active is Some (checked above)")
-                    .with_crypto(crypto);
-                self.active = Some(writer);
-            }
-        }
-        Ok(())
-    }
-
-    /// Fails if the newest segment, which has this `header`, does not go with the configured encryption.
-    fn check_at_rest(&self, header: &SegmentHeader) -> Result<(), StorageError> {
-        let segment_id = header.segment_id;
-        match (header.is_encrypted(), self.at_rest.writes_encrypted()) {
-            (true, false) => Err(StorageError::EncryptedSegmentNoKey { segment_id }),
-            (false, true) => Err(StorageError::PlaintextSegmentWithKey { segment_id }),
-            (true, true) | (false, false) => Ok(()),
-        }
     }
 
     /// Takes the segment that [`Log::bad_trailing_segment`] finds out of `ids`, and returns its id. If it is the only one, its
@@ -2130,11 +2015,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// #817/#821), then this deterministic serial FOLD assembles the chain in the order of the offsets, so the
     /// result does not depend on which worker was faster.
     ///
-    /// This changes nothing on the disk. `cut_at_damage` is [`LogConfig::cut_at_damage`].
+    /// This changes nothing on the disk. `cut_at_damage` is [`LogConfig::cut_at_damage`]. With `at_rest`, it fails if a segment
+    /// needs another key or is not encrypted. Finding damage takes no key, so an offline tool can do without.
     pub(crate) fn scan_recover_chain(
         fs: &F,
         ids: &[u64],
         cut_at_damage: bool,
+        at_rest: Option<&AtRestCrypto>,
     ) -> Result<RecoveredChain, StorageError> {
         let results = Self::par_scan_segments(fs, ids, |fs, id| match Self::open_segment(fs, id) {
             Ok(reader) if reader.header().is_compacted() => reader.scan_compacted(),
@@ -2149,6 +2036,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     file_id: id,
                     header_id: scan.header.segment_id,
                 });
+            }
+            if let Some(at_rest) = at_rest {
+                at_rest.check(&scan.header)?;
             }
             scans.push(scan);
         }
@@ -2342,7 +2232,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             flawed,
             newest,
             mut leftovers,
-        } = Self::scan_recover_chain(&fs, ids, config.cut_at_damage)?;
+        } = Self::scan_recover_chain(&fs, ids, config.cut_at_damage, Some(&at_rest))?;
         // It has the highest id.
         leftovers.extend(bad_tail);
         let next_offset = Offset::new(next_base_offset);
@@ -2471,8 +2361,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(())
     }
 
-    /// Gives the writer of a segment the settings of this log.
+    /// Gives the writer of a segment the settings of this log, and its key.
     fn configured(&self, writer: SegmentWriter<F::File>) -> SegmentWriter<F::File> {
+        #[cfg(feature = "encryption")]
+        let writer = match &self.at_rest.keys {
+            Some(keys) => writer.with_crypto(Arc::clone(&keys.crypto)),
+            None => writer,
+        };
         writer.reserving(Reserving {
             full: self.config.roll_bytes(),
             others: self.sealed_record_bytes,
@@ -2493,9 +2388,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         newest: Option<&RecoveryScan>,
         durable_bytes: u64,
     ) -> Result<(), StorageError> {
-        if let Some(scan) = newest {
-            self.check_at_rest(&scan.header)?;
-        }
         let is_new = |scan: &&RecoveryScan| scan.has_new_damage();
         for scan in flawed.iter().chain(newest).filter(is_new) {
             self.log_damage(&scan.damaged);
@@ -2667,30 +2559,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         base_seq: Seq,
         base_offset: Offset,
     ) -> Result<SegmentWriter<F::File>, StorageError> {
-        // At-rest encryption (#780 phase 2): a FRESH active segment is created ENCRYPTED whenever an
-        // at-rest write key is configured, so its header carries the `SEGMENT_FLAG_ENCRYPTED` flag (set
-        // here so the IN-MEMORY header matches the on-disk `encode_encrypted` header) and every append
-        // AEAD-encrypts under the deterministic `segment_id || record_ordinal` nonce. `segment_id` is
-        // fresh and never recycled (ADR-0002) and the per-segment ordinal starts at 0, so the nonce is
-        // unique across the log's life. `flags == 0` (plaintext) is the byte-identical default.
-        let flags = if self.at_rest.writes_encrypted() {
-            SEGMENT_FLAG_ENCRYPTED
-        } else {
-            0
-        };
         let header = SegmentHeader {
             segment_id: id,
             base_seq,
             base_offset,
             created_unix_ms: self.clock.now_unix_millis(),
-            flags,
+            flags: 0,
+            key: self.at_rest.new_key,
         };
         let file = self.fs.create_new(&segment_file_name(id))?;
-        // `create_encrypted` needs the `Arc`, so clone the write context (cheap `Arc` bump).
-        #[cfg(feature = "encryption")]
-        if let Some(crypto) = self.at_rest.crypto.clone() {
-            return SegmentWriter::create_encrypted(file, header, crypto);
-        }
         SegmentWriter::create(file, header)
     }
 
@@ -3484,15 +3361,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 (offset, pos_before)
             }
             AppendSource::Verbatim { frame, view } => {
-                // At-rest encryption FAIL-CLOSED (#780 phase 2, the deferred cluster hazard): a verbatim
-                // frame is the leader's ciphertext, bound to the LEADER's `(segment_id, record_ordinal)`
-                // nonce. Copying it into this follower's independently numbered segment would make it
-                // undecryptable (or, if ids aligned, reuse a nonce). Clustered at-rest encryption is
-                // phase 3; refuse verbatim replication while encryption is enabled rather than ever
-                // write a mis-nonced encrypted frame. This is at the exact seam (every replicated frame
-                // passes here), so a single-node encrypted broker is safe and a mis-enabled cluster
-                // fails loudly instead of silently corrupting.
-                if self.at_rest.writes_encrypted() {
+                // The frame may be encrypted with another key, or not at all.
+                if self.at_rest.is_encrypted() {
                     return Err(StorageError::EncryptedReplicationUnsupported);
                 }
                 // Byte-identity invariant: the follower assigns `seq` positionally, and the copied
@@ -4327,20 +4197,20 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(reader)
     }
 
-    /// Opens a [`SegmentReader`] for the segment `id`, attaching the at-rest READ keyring when one is
-    /// configured (#780 phase 2) so `scan_range`'s decrypt loop can decrypt an encrypted segment on read. A
-    /// plaintext segment ignores the ring (its header carries no AEAD params, so the plaintext decode path
-    /// runs).
+    /// Opens the segment `id` to read it.
     ///
     /// The header can have been damaged since the start. That does not matter, because the log still knows what
-    /// was in it. The next start restores it.
+    /// was in it. The next start restores it. An encrypted segment is an exception.
     fn open_reader(&self, id: u64) -> Result<SegmentReader<F::File>, StorageError> {
         let file = self.fs.open(&segment_file_name(id))?;
-        #[cfg(feature = "encryption")]
-        if let Some(ring) = self.at_rest.keyring.clone() {
-            return SegmentReader::open_with_keyring(file, ring);
-        }
         let opened = SegmentReader::open(file);
+        #[cfg(feature = "encryption")]
+        if let Some(keys) = &self.at_rest.keys {
+            let reader = opened?.with_keyring(Arc::clone(&keys.keyring));
+            // Somebody can have put another file there since the start.
+            self.at_rest.check(reader.header())?;
+            return Ok(reader);
+        }
         let is_damaged = matches!(&opened, Err(StorageError::Segment(error)) if error.is_damage());
         let mut slots = self.segments.iter().filter(|_| is_damaged);
         let Some(slot) = slots.find(|slot| slot.id == id) else {
@@ -4457,13 +4327,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             // Nothing to serve raw, and nothing remains below the flushed head from `start`.
             return Ok((empty, None));
         }
-        // At-rest encryption FAIL-CLOSED for the zero-copy plane (#780 phase 2): the raw path hands the
-        // on-disk record region back VERBATIM, which for an encrypted segment is CIPHERTEXT — it must
-        // NEVER be delivered to a consumer expecting plaintext. Reroute the WHOLE range to the
-        // materialize path (`read_range`, which DECRYPTS on read) by returning an empty raw run plus a
-        // `Some(start)` "continue via materialize" signal — the exact fallback the compacted/unindexed
-        // cases already use, so every caller (the engine's `raw + tail_from` consume path) transparently
-        // serves decrypted plaintext and no ciphertext ever leaves the zero-copy plane.
+        // The caller goes on with `read_range`, which decrypts.
         if self.at_rest.is_encrypted() {
             return Ok((empty, Some(start)));
         }
@@ -4558,9 +4422,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         if max_records == 0 || start_v >= flushed {
             return Ok((None, None));
         }
-        // At-rest encryption FAIL-CLOSED: the on-disk bytes are CIPHERTEXT, never spliceable to a
-        // plaintext consumer. Reroute the whole window to the materialize path (which decrypts on
-        // read), exactly as `read_range_raw` does.
+        // The caller goes on with `read_range`, which decrypts.
         if self.at_rest.is_encrypted() {
             return Ok((None, Some(start)));
         }
@@ -5152,8 +5014,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         if !self.cold_config.enabled || self.cold_store.is_none() {
             return Ok(0);
         }
-        // At-rest encryption FAIL-CLOSED (#780 phase 2): offload/restore of encrypted segments needs its
-        // own re-verification path (phase 3). Only reached when offload is ENABLED on an encrypted log.
         if self.at_rest.is_encrypted() {
             return Err(StorageError::EncryptedMaintenanceUnsupported);
         }
@@ -5881,7 +5741,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// - [`StorageError::WriterFrozen`] if the writer is frozen, or an IO/segment error from the file
     ///   surgery or the re-derivation. The unlink-then-truncate order keeps the chain
     ///   valid-prefix-recoverable at every step, so a crash mid-surgery is reconciled by [`Log::open`].
+    /// - [`StorageError::EncryptedReplicationUnsupported`] if the log is encrypted.
     pub fn truncate_to(&mut self, target: Offset) -> Result<TruncateOutcome, StorageError> {
+        if self.at_rest.is_encrypted() {
+            return Err(StorageError::EncryptedReplicationUnsupported);
+        }
         // Finish any transient-fault-deferred roll first (#867) so the truncation acts on a fully
         // installed active segment, not a momentarily-deferred one.
         self.ensure_writable()?;
@@ -6051,7 +5915,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             flawed: _,
             newest,
             leftovers: _,
-        } = Self::scan_recover_chain(&self.fs, &surviving_ids, cut_at_damage)?;
+        } = Self::scan_recover_chain(&self.fs, &surviving_ids, cut_at_damage, None)?;
         // It is not a compacted one.
         let scan = newest.ok_or(StorageError::WriterFrozen)?;
 
@@ -6086,12 +5950,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.synced_offset = new_next_offset;
         self.total_record_count = total_record_count;
         self.unsynced_record_bytes = 0;
-        // At-rest encryption (#780 phase 2): the writer was RESUMED over the truncated bytes with no
-        // crypto, so re-attach it (and enforce the encrypted/key matrix), exactly as `open`'s recovery
-        // does — no reopen/resume path may leave the active writer without its crypto. Truncation is a
-        // replication (follower-divergence) path, which encryption fail-closes at `append_verbatim`, so
-        // this is defense-in-depth: a truncated encrypted active segment stays correctly keyed.
-        self.finalize_at_rest()?;
         // The kept active segment's resident seek index is stale; the scan of the truncated bytes yields
         // the new one. The dropped segments' indexes were evicted.
         self.evict_segment_index(last_id);
@@ -6879,9 +6737,6 @@ impl<F: Filesystem + Clone, C: Clock> Log<F, C> {
     /// Propagates an IO error from building the initial sealed snapshot (reading the sealed segments'
     /// sparse seek anchors). After it returns Ok the plane is cached and never rebuilt.
     pub fn read_plane(&self) -> Result<ReadPlane<F>, StorageError> {
-        // At-rest encryption FAIL-CLOSED (#780 phase 2): the off-actor plane serves RAW (ciphertext)
-        // frames, so it is refused for an encrypted log — its consumers are served through the actor's
-        // decrypt-on-read path instead. Threading decrypt into the off-actor snapshot is phase 3.
         if self.at_rest.is_encrypted() {
             return Err(StorageError::EncryptedZeroCopyUnsupported);
         }
@@ -7586,6 +7441,7 @@ mod tests {
             base_offset: Offset::new(base),
             created_unix_ms: 0,
             flags: 0,
+            key: None,
         }
     }
 
@@ -8810,7 +8666,7 @@ mod tests {
         assert!(log.active_segment_id() >= 1);
         let f = log.filesystem().open(&segment_file_name(0)).unwrap();
         let mut bytes = f.snapshot();
-        bytes[segment_header_offsets::VERSION] = 3;
+        bytes[segment_header_offsets::VERSION] = 4;
         let crc = segment_header_offsets::HEADER_CRC;
         let checksum = crc32c::crc32c(&bytes[..crc]).to_le_bytes();
         bytes[crc..crc + 4].copy_from_slice(&checksum);
@@ -8824,7 +8680,7 @@ mod tests {
             err,
             StorageError::SegmentHeader {
                 segment_id: 0,
-                error: SegmentError::UnsupportedVersion(3)
+                error: SegmentError::UnsupportedVersion(4)
             }
         ));
     }
@@ -13890,506 +13746,329 @@ mod tests {
         }
     }
 
-    // ============================================================================================
-    // At-rest AEAD encryption LIVE wiring (#780 phase 2). These prove the crypto-critical
-    // properties end-to-end on the `Log`: segments on disk are CIPHERTEXT, consume returns
-    // PLAINTEXT, a resume RE-ATTACHES the crypto (no plaintext leak on ANY reopen path), the
-    // zero-copy plane never ships ciphertext, verbatim replication fails closed, recovery of an
-    // encrypted broker reads everything, a wrong/missing key is REPORTED (never garbage), the nonce
-    // ordinal continues across a restart, and the default (no key) is byte-identical.
-    // ============================================================================================
+    /// Encryption at rest (#780).
     #[cfg(feature = "encryption")]
     mod at_rest {
         use super::*;
-        use crate::crypto::{AeadKey, AeadSuite, DecryptError, KeyRing, SegmentCrypto};
-        use ironbus_core::codec;
+        use crate::crypto::{AeadKey, DecryptError, KEY_LEN};
+        use ironbus_core::format::AEAD_NONCE_LEN;
+        use std::collections::HashSet;
 
-        // A FIXED suite so the test is deterministic across hosts: the writer records the suite in the
-        // header, so a read uses it regardless of the running CPU's hardware-AES support.
-        const SUITE: AeadSuite = AeadSuite::ChaCha20Poly1305;
-        const KEY_ID: u64 = 1;
+        const MESSAGE: Append<'_> = Append {
+            timestamp_ms: 7,
+            flags: RecordFlags::EMPTY,
+            key: b"a key",
+            headers: b"",
+            payload: b"a secret message",
+        };
 
-        fn key(seed: u8) -> AeadKey {
-            AeadKey::from_bytes([seed; crate::crypto::KEY_LEN])
+        /// The key that is made of `seed` and has the number `key_id`.
+        fn with_key(key_id: u64, seed: u8) -> AtRestCrypto {
+            AtRestCrypto::with_key(key_id, AeadKey::from_bytes([seed; KEY_LEN]))
         }
-        fn write_crypto(key_id: u64, seed: u8) -> Arc<SegmentCrypto> {
-            Arc::new(SegmentCrypto::new(SUITE, key_id, key(seed)))
+
+        fn open_with(
+            fs: &InMemoryFs,
+            config: LogConfig,
+            at_rest: AtRestCrypto,
+        ) -> Result<Log<InMemoryFs, ManualClock>, StorageError> {
+            Log::open_with_at_rest(fs.clone(), ManualClock::new(), config, at_rest)
         }
-        fn ring(entries: &[(u64, u8)]) -> Arc<KeyRing> {
-            let mut r = KeyRing::new();
-            for &(id, seed) in entries {
-                r.insert(id, key(seed));
+
+        fn open(fs: &InMemoryFs) -> Log<InMemoryFs, ManualClock> {
+            open_with(fs, LogConfig::default(), with_key(1, 1)).unwrap()
+        }
+
+        /// Appends the message `count` times.
+        fn append(log: &mut Log<InMemoryFs, ManualClock>, count: usize) {
+            for _ in 0..count {
+                log.append(&MESSAGE).unwrap();
             }
-            Arc::new(r)
+            log.sync().unwrap();
         }
-        // The standard single-node encrypted open: write key + a ring that can read it back.
-        fn open_enc(fs: InMemoryFs, config: LogConfig) -> Log<InMemoryFs, ManualClock> {
-            Log::open_encrypted(
-                fs,
-                ManualClock::new(),
-                config,
-                Some(write_crypto(KEY_ID, 0xA1)),
-                Some(ring(&[(KEY_ID, 0xA1)])),
-            )
-            .unwrap()
+
+        /// The content of all segments.
+        fn contents(fs: &InMemoryFs) -> Vec<(u64, Vec<u8>)> {
+            let segment = |id| (id, fs.open(&segment_file_name(id)).unwrap().snapshot());
+            segment_ids(fs).unwrap().into_iter().map(segment).collect()
         }
-        fn payload_rec<'a>(k: &'a [u8], p: &'a [u8]) -> Append<'a> {
-            Append {
-                timestamp_ms: 7,
-                flags: RecordFlags::EMPTY,
-                key: k,
-                headers: b"",
-                payload: p,
+
+        /// The encrypted records on the disk, each with its nonce.
+        fn sealed(fs: &InMemoryFs) -> Vec<Vec<u8>> {
+            let mut found = Vec::new();
+            for (_, bytes) in contents(fs) {
+                let mut at = SEGMENT_HEADER_LEN;
+                while let Ok((record, len)) = codec::decode_sealed(&bytes[at..]) {
+                    found.push(record.payload.to_vec());
+                    at += len;
+                }
             }
+            found
         }
-        // The raw on-disk bytes of segment `id` (records + any preallocated/footer tail).
-        fn seg_bytes(log: &Log<InMemoryFs, ManualClock>, id: u64) -> Vec<u8> {
-            seg_bytes_from_fs(log.filesystem(), id)
+
+        #[test]
+        fn a_log_is_encrypted_from_its_first_record_on() {
+            let fs = InMemoryFs::new();
+            let is_there = |fs: &InMemoryFs, part: &[u8]| {
+                let mut all = contents(fs).into_iter().map(|(_, bytes)| bytes);
+                all.any(|bytes| bytes.windows(part.len()).any(|found| found == part))
+            };
+            for round in 1..=3 {
+                let mut log = open(&fs);
+                assert!(log.is_at_rest_encrypted());
+                append(&mut log, 2);
+                if round < 3 {
+                    log.seal_active_segment().unwrap();
+                    append(&mut log, 1);
+                }
+                assert_eq!(sealed(&fs).len(), 3 * round - usize::from(round == 3));
+                assert!(!is_there(&fs, MESSAGE.key) && !is_there(&fs, MESSAGE.payload));
+
+                let records = log.read_from(Offset::ZERO, 99).unwrap();
+                assert_eq!(records.len(), sealed(&fs).len());
+                for (offset, record) in (0..).zip(&records) {
+                    assert_eq!(record.offset, Offset::new(offset));
+                    assert_eq!(record.key, MESSAGE.key);
+                    assert_eq!(record.payload, MESSAGE.payload);
+                    assert_eq!(record.flags, RecordFlags::HAS_KEY);
+                }
+            }
+            let fs = InMemoryFs::new();
+            append(&mut log(&fs), 1);
+            assert!(is_there(&fs, MESSAGE.key) && is_there(&fs, MESSAGE.payload));
+            assert_eq!(sealed(&fs).len(), 0);
         }
-        // The raw on-disk bytes of segment `id` read straight from the filesystem (used after the
-        // writing log has been dropped, e.g. to tear the tail before a recovery reopen).
-        fn seg_bytes_from_fs(fs: &InMemoryFs, id: u64) -> Vec<u8> {
-            let f = fs.open(&segment_file_name(id)).unwrap();
-            let len = usize::try_from(f.len().unwrap()).unwrap();
-            let mut buf = vec![0u8; len];
-            f.read_exact_at(&mut buf, 0).unwrap();
-            buf
+
+        /// A log that is not encrypted.
+        fn log(fs: &InMemoryFs) -> Log<InMemoryFs, ManualClock> {
+            Log::open(fs.clone(), ManualClock::new(), LogConfig::default()).unwrap()
         }
-        fn contains(hay: &[u8], needle: &[u8]) -> bool {
-            !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+
+        /// With the same nonce twice, one of two messages gives away the other one.
+        #[test]
+        fn the_same_message_never_looks_the_same_twice() {
+            let mut seen = Vec::new();
+            // Two streams of a broker, or one that was deleted and created again.
+            let disks = [(); 2].map(|()| InMemoryFs::new());
+            for fs in &disks {
+                append(&mut open(fs), 3);
+                seen.extend(sealed(fs));
+            }
+            // A backup that takes over while the broker goes on.
+            let copy = InMemoryFs::new();
+            for (id, bytes) in contents(&disks[0]) {
+                let file = copy.create_new(&segment_file_name(id)).unwrap();
+                file.write_all_at(&bytes, 0).unwrap();
+            }
+            for fs in [&disks[0], &copy] {
+                append(&mut open(fs), 1);
+                let sealed = sealed(fs);
+                assert_eq!(sealed.len(), 4);
+                seen.extend(sealed.into_iter().skip(3));
+            }
+            // A crash that has cut off the last record. The next one gets its place.
+            let file = disks[1].open(&segment_file_name(0)).unwrap();
+            file.set_len(file.len().unwrap() - 1).unwrap();
+            append(&mut open(&disks[1]), 1);
+            let sealed = sealed(&disks[1]);
+            assert_eq!(sealed.len(), 3);
+            seen.push(sealed[2].clone());
+
+            assert_eq!(seen.len(), 9);
+            let nonces: HashSet<_> = seen.iter().map(|it| &it[..AEAD_NONCE_LEN]).collect();
+            let encrypted: HashSet<_> = seen.iter().map(|it| &it[AEAD_NONCE_LEN..]).collect();
+            assert_eq!((nonces.len(), encrypted.len()), (9, 9));
         }
-        // The number of leading ENCRYPTED record frames in a segment image (stops at the footer, a
-        // zero tail, or — the leak we guard against — a PLAINTEXT frame, which `decode_encrypted`
-        // refuses).
-        fn count_encrypted_frames(seg: &[u8]) -> usize {
-            let mut pos = SEGMENT_HEADER_LEN;
-            let mut n = 0;
-            while pos < seg.len() {
-                match codec::decode_encrypted(&seg[pos..]) {
-                    Ok((_, consumed)) => {
-                        n += 1;
-                        pos += consumed;
+
+        /// Whoever starts the broker with the wrong settings does not lose anything by it.
+        #[test]
+        fn a_log_is_only_opened_with_its_own_key() {
+            type Case = (AtRestCrypto, AtRestCrypto, fn(&StorageError) -> bool);
+            let without = AtRestCrypto::default;
+            let no_key = |e: &StorageError| {
+                matches!(e, StorageError::EncryptedSegmentNoKey { segment_id: 0 })
+            };
+            let other_id = |e: &StorageError| {
+                matches!(
+                    e,
+                    StorageError::Decrypt {
+                        segment_id: 0,
+                        error: DecryptError::UnknownKeyId(1)
                     }
-                    Err(_) => break,
-                }
-            }
-            n
-        }
-        // A big cap so a handful of records stay in ONE active segment 0.
-        fn big_cfg() -> LogConfig {
-            LogConfig {
-                max_segment_bytes: 1 << 20,
-                max_total_bytes: 0,
-                ..LogConfig::default()
-            }
-        }
-
-        #[test]
-        fn default_off_open_encrypted_is_byte_identical_to_plaintext() {
-            let recs: [&[u8]; 3] = [b"alpha", b"bravo", b"charlie"];
-            let fs_p = InMemoryFs::new();
-            let mut lp = Log::open(fs_p, ManualClock::new(), big_cfg()).unwrap();
-            for r in recs {
-                lp.append(&payload_rec(b"", r)).unwrap();
-            }
-            lp.sync().unwrap();
-            let bytes_p = seg_bytes(&lp, 0);
-
-            // `open_encrypted(None, None)` is the plaintext default — byte-for-byte `open()`.
-            let fs_e = InMemoryFs::new();
-            let mut le =
-                Log::open_encrypted(fs_e, ManualClock::new(), big_cfg(), None, None).unwrap();
-            assert!(!le.is_at_rest_encrypted());
-            for r in recs {
-                le.append(&payload_rec(b"", r)).unwrap();
-            }
-            le.sync().unwrap();
-            assert_eq!(
-                bytes_p,
-                seg_bytes(&le, 0),
-                "open_encrypted(None,None) must be byte-identical to open()"
-            );
-            // ...and it is genuine plaintext: the record bytes are on disk in the clear.
-            assert!(contains(&bytes_p, b"charlie"));
-        }
-
-        #[test]
-        fn segments_are_ciphertext_on_disk_and_consume_returns_plaintext() {
-            const MARK: &[u8] = b"TOP-SECRET-PLAINTEXT-MARKER";
-            let fs = InMemoryFs::new();
-            let mut log = open_enc(fs, big_cfg());
-            assert!(log.is_at_rest_encrypted());
-            for i in 0..5u8 {
-                let p = [MARK, &[b'-', i]].concat();
-                log.append(&payload_rec(b"k", &p)).unwrap();
-            }
-            log.sync().unwrap();
-
-            // On disk: CIPHERTEXT — the plaintext marker never appears.
-            let bytes = seg_bytes(&log, 0);
-            assert!(
-                !contains(&bytes, MARK),
-                "the plaintext marker must NOT appear anywhere in an encrypted segment"
-            );
-            assert_eq!(count_encrypted_frames(&bytes), 5);
-
-            // Consume: DECRYPTED plaintext records, in order, with the storage-internal ENCRYPTED bit
-            // cleared on the materialized record.
-            let out = log.read_from(Offset::ZERO, 100).unwrap();
-            assert_eq!(out.len(), 5);
-            for (i, r) in out.iter().enumerate() {
-                let want = [MARK, &[b'-', u8::try_from(i).unwrap()]].concat();
-                assert_eq!(&r.payload[..], &want[..]);
-                assert_eq!(&r.key[..], b"k");
-                assert!(!r.flags.contains(RecordFlags::ENCRYPTED));
-            }
-
-            // Control: a plaintext log with the same marker HAS it on disk.
-            let fs2 = InMemoryFs::new();
-            let mut lp = Log::open(fs2, ManualClock::new(), big_cfg()).unwrap();
-            lp.append(&payload_rec(b"k", MARK)).unwrap();
-            lp.sync().unwrap();
-            assert!(contains(&seg_bytes(&lp, 0), MARK));
-        }
-
-        #[test]
-        fn resume_reattaches_crypto_no_plaintext_leak_on_reopen() {
-            const A: &[u8] = b"BEFORE-CRASH-SECRET";
-            const B: &[u8] = b"AFTER-CRASH-SECRET";
-            let fs = InMemoryFs::new();
-            // Write two records, sync, then "crash" (drop WITHOUT sealing).
-            {
-                let mut log = open_enc(fs.clone(), big_cfg());
-                log.append(&payload_rec(b"", A)).unwrap();
-                log.append(&payload_rec(b"", A)).unwrap();
-                log.sync().unwrap();
-            }
-            // Reopen (recovery RESUMES the encrypted active segment) and append after the crash.
-            let mut log = open_enc(fs, big_cfg());
-            assert!(log.is_at_rest_encrypted());
-            log.append(&payload_rec(b"", B)).unwrap();
-            log.sync().unwrap();
-
-            // THE critical assertion: the POST-crash record is CIPHERTEXT. If resume had failed to
-            // re-attach the write crypto, B would be a PLAINTEXT frame in the encrypted segment.
-            let bytes = seg_bytes(&log, 0);
-            assert!(!contains(&bytes, A), "pre-crash record must be ciphertext");
-            assert!(
-                !contains(&bytes, B),
-                "POST-crash record must be ciphertext — resume must re-attach the write crypto"
-            );
-            // Structural proof: all three frames are ENCRYPTED (a plaintext B would break the walk at 2).
-            assert_eq!(count_encrypted_frames(&bytes), 3);
-            // And all three read back as decrypted plaintext, in order.
-            let out = log.read_from(Offset::ZERO, 100).unwrap();
-            let got: Vec<&[u8]> = out.iter().map(|r| &r.payload[..]).collect();
-            assert_eq!(got, vec![A, A, B]);
-        }
-
-        #[test]
-        fn reopening_an_encrypted_log_without_a_key_fails_closed() {
-            let fs = InMemoryFs::new();
-            {
-                let mut log = open_enc(fs.clone(), big_cfg());
-                log.append(&payload_rec(b"", b"secret")).unwrap();
-                log.sync().unwrap();
-            }
-            // A keyless open must REFUSE — never resume with plaintext appends into an encrypted
-            // segment. This is the always-compiled guard a default build also enforces.
-            let err = Log::open(fs, ManualClock::new(), big_cfg()).unwrap_err();
-            assert!(
-                matches!(err, StorageError::EncryptedSegmentNoKey { .. }),
-                "got {err:?}"
-            );
-        }
-
-        /// Whoever starts the broker with the wrong settings must not lose anything by it.
-        #[test]
-        fn a_missing_or_surplus_key_is_noticed_before_damage_is_given_up() {
-            for encrypted in [true, false] {
+                )
+            };
+            let other_key = |e: &StorageError| {
+                matches!(
+                    e,
+                    StorageError::Decrypt {
+                        segment_id: 0,
+                        error: DecryptError::WrongKey(1)
+                    }
+                )
+            };
+            let plain = |e: &StorageError| {
+                matches!(e, StorageError::PlaintextSegmentWithKey { segment_id: 0 })
+            };
+            let cases: [Case; 4] = [
+                (with_key(1, 1), without(), no_key),
+                (with_key(1, 1), with_key(2, 1), other_id),
+                (with_key(1, 1), with_key(1, 2), other_key),
+                (without(), with_key(1, 1), plain),
+            ];
+            for (right, wrong, expected) in cases {
                 let fs = InMemoryFs::new();
-                let open = |with_key: bool| {
-                    let (crypto, keyring) = (write_crypto(KEY_ID, 0xA1), ring(&[(KEY_ID, 0xA1)]));
-                    Log::open_encrypted(
-                        fs.clone(),
-                        ManualClock::new(),
-                        big_cfg(),
-                        with_key.then_some(crypto),
-                        with_key.then_some(keyring),
-                    )
-                };
-                let mut log = open(encrypted).unwrap();
-                for _ in 0..3 {
-                    log.append(&payload_rec(b"", b"a message")).unwrap();
-                }
-                log.sync().unwrap();
-                drop(log);
+                let open =
+                    |at_rest: &AtRestCrypto| open_with(&fs, LogConfig::default(), at_rest.clone());
+                append(&mut open(&right).unwrap(), 3);
+                // This damage is given up at the next start.
                 let file = fs.open(&segment_file_name(0)).unwrap();
                 let mut bytes = file.snapshot();
                 bytes[SEGMENT_HEADER_LEN + RECORD_HEADER_LEN] ^= 1;
                 file.write_all_at(&bytes, 0).unwrap();
 
-                open(!encrypted).unwrap_err();
-                assert_eq!(file.snapshot(), bytes);
-                assert_eq!(crate::naming::segment_ids(&fs).unwrap(), [0]);
-                assert!(!fs
-                    .subdir_exists(crate::quarantine::QUARANTINE_SUBDIR)
-                    .unwrap());
+                let error = open(&wrong).unwrap_err();
+                assert!(expected(&error), "{error}");
+                assert!(!error.is_damage(), "{error}");
+                assert_eq!(contents(&fs), [(0, bytes)]);
+                let quarantine = crate::quarantine::QUARANTINE_SUBDIR;
+                assert!(!fs.subdir_exists(quarantine).unwrap());
 
-                let log = open(encrypted).unwrap();
+                let log = open(&right).unwrap();
                 assert_eq!(log.next_offset(), Offset::new(3));
-                let kept = log.read_from(Offset::new(1), 9).unwrap();
-                assert_eq!(kept.len(), 2);
-                assert!(kept.iter().all(|record| record.payload == b"a message"[..]));
+                assert_eq!(log.read_from(Offset::new(1), 9).unwrap().len(), 2);
             }
         }
 
+        /// One record per segment.
+        fn small_segments() -> LogConfig {
+            LogConfig {
+                max_segment_bytes: 1,
+                ..LogConfig::default()
+            }
+        }
+
+        /// Not only the newest one.
         #[test]
-        fn reopening_a_plaintext_log_with_a_key_fails_closed() {
+        fn all_segments_of_a_log_need_the_same_key() {
+            let keys = [AtRestCrypto::default(), with_key(1, 1), with_key(1, 2)];
+            for (number, own) in keys.iter().enumerate() {
+                for other in keys.iter().enumerate().filter(|(it, _)| *it != number) {
+                    let disks = [own, other.1].map(|at_rest| {
+                        let fs = InMemoryFs::new();
+                        append(
+                            &mut open_with(&fs, small_segments(), at_rest.clone()).unwrap(),
+                            3,
+                        );
+                        fs
+                    });
+                    let name = segment_file_name(1);
+                    let (file, others) =
+                        (disks[0].open(&name).unwrap(), disks[1].open(&name).unwrap());
+                    let bytes = others.snapshot();
+                    file.set_len(bytes.len() as u64).unwrap();
+                    file.write_all_at(&bytes, 0).unwrap();
+                    let before = contents(&disks[0]);
+                    let error = open_with(&disks[0], small_segments(), own.clone()).unwrap_err();
+                    assert!(error.to_string().contains("segment 1"), "{error}");
+                    assert!(!error.is_damage(), "{error}");
+                    assert_eq!(contents(&disks[0]), before);
+                }
+            }
+        }
+
+        /// The key is not only checked at the start.
+        #[test]
+        fn a_segment_that_is_exchanged_later_is_not_read() {
             let fs = InMemoryFs::new();
+            let mut encrypted = open_with(&fs, small_segments(), with_key(1, 1)).unwrap();
+            append(&mut encrypted, 3);
+            let forged = InMemoryFs::new();
+            let mut plain = open_with(&forged, small_segments(), AtRestCrypto::default()).unwrap();
+            append(&mut plain, 3);
+            let name = segment_file_name(0);
+            let (file, others) = (fs.open(&name).unwrap(), forged.open(&name).unwrap());
+            file.write_all_at(&others.snapshot(), 0).unwrap();
+            let error = encrypted.read_from(Offset::ZERO, 1).unwrap_err();
+            let is_plain = matches!(
+                error,
+                StorageError::PlaintextSegmentWithKey { segment_id: 0 }
+            );
+            assert!(is_plain, "{error}");
+            assert_eq!(encrypted.read_from(Offset::new(1), 9).unwrap().len(), 2);
+        }
+
+        #[test]
+        fn encrypted_records_are_not_handed_out_as_they_are() {
+            let fs = InMemoryFs::new();
+            let mut log = open(&fs);
+            append(&mut log, 4);
+            let (raw, rest) = log.read_range_raw(Offset::ZERO, 10, None).unwrap();
+            assert_eq!((raw.record_count, raw.bytes.len()), (0, 0));
+            assert_eq!(rest, Some(Offset::ZERO));
+            #[cfg(unix)]
             {
-                let mut log = Log::open(fs.clone(), ManualClock::new(), big_cfg()).unwrap();
-                log.append(&payload_rec(b"", b"cleartext")).unwrap();
-                log.sync().unwrap();
+                let (raw, rest) = log.read_range_fd_range(Offset::ZERO, 10, None).unwrap();
+                assert!(raw.is_none());
+                assert_eq!(rest, Some(Offset::ZERO));
             }
-            // Encrypting into a plaintext segment would make a MIXED segment; refuse (migration is
-            // phase 3).
-            let err = Log::open_encrypted(
-                fs,
-                ManualClock::new(),
-                big_cfg(),
-                Some(write_crypto(KEY_ID, 0xA1)),
-                Some(ring(&[(KEY_ID, 0xA1)])),
-            )
-            .unwrap_err();
-            assert!(
-                matches!(err, StorageError::PlaintextSegmentWithKey { .. }),
-                "got {err:?}"
-            );
-        }
-
-        #[test]
-        fn zero_copy_reroutes_to_decrypt_and_never_ships_ciphertext() {
-            let fs = InMemoryFs::new();
-            let mut log = open_enc(fs, big_cfg());
-            for _ in 0..4 {
-                log.append(&payload_rec(b"", b"ZC-SECRET")).unwrap();
-            }
-            log.sync().unwrap();
-
-            // The zero-copy raw path serves NO bytes for an encrypted segment; it signals the caller to
-            // fall back to the materialize (decrypt) path.
-            let (raw, tail_from) = log.read_range_raw(Offset::ZERO, 10, None).unwrap();
-            assert_eq!(raw.record_count, 0);
-            assert!(
-                raw.bytes.is_empty(),
-                "the zero-copy plane must ship NO bytes for an encrypted segment"
-            );
-            assert_eq!(tail_from, Some(Offset::ZERO));
-
-            // That fallback yields decrypted plaintext.
-            let out = log.read_range(Offset::ZERO, 10, None).unwrap();
-            assert_eq!(out.len(), 4);
-            assert_eq!(&out[0].payload[..], b"ZC-SECRET");
-
-            // The off-actor plane is refused outright.
+            let refused = log.read_plane().unwrap_err();
             assert!(matches!(
-                log.read_plane().unwrap_err(),
+                refused,
                 StorageError::EncryptedZeroCopyUnsupported
             ));
         }
 
+        /// The other broker can have another key.
         #[test]
-        fn append_verbatim_is_fail_closed_under_encryption() {
+        fn an_encrypted_log_does_not_become_a_copy() {
             let fs = InMemoryFs::new();
-            let mut log = open_enc(fs, big_cfg());
-            let view = RecordView {
-                seq: Seq::new(0),
+            let mut log = open(&fs);
+            append(&mut log, 2);
+            let before = contents(&fs);
+            let record = RecordView {
+                seq: Seq::new(2),
                 timestamp_ms: 1,
                 flags: RecordFlags::EMPTY,
                 key: b"",
                 headers: b"",
-                payload: b"leader-frame",
+                payload: b"a copy",
             };
-            // The guard fires at the seam before the frame is touched (a dummy frame is fine).
-            let frame = [0u8; 80];
-            let err = log.append_frame_verbatim(&frame, &view).unwrap_err();
-            assert!(
-                matches!(err, StorageError::EncryptedReplicationUnsupported),
-                "got {err:?}"
-            );
-        }
-
-        #[test]
-        fn recovery_of_an_encrypted_broker_reads_all_across_segments() {
-            // A small cap so records roll across several segments (sealing earlier ones).
-            let cfg = LogConfig {
-                max_segment_bytes: 160,
-                max_total_bytes: 0,
-                ..LogConfig::default()
-            };
-            let fs = InMemoryFs::new();
-            let n = 12u8;
-            {
-                let mut log = open_enc(fs.clone(), cfg);
-                for i in 0..n {
-                    log.append(&payload_rec(b"", &[b'r', i])).unwrap();
-                }
-                log.sync().unwrap();
-                assert!(
-                    log.active_segment_id() > 0,
-                    "expected the log to have rolled (sealed earlier encrypted segments)"
-                );
-            }
-            // Reopen: recovery of the sealed + active encrypted segments; read everything back.
-            let log = open_enc(fs, cfg);
-            let out = log.read_from(Offset::ZERO, 100).unwrap();
-            assert_eq!(u8::try_from(out.len()).unwrap(), n);
-            for (i, r) in out.iter().enumerate() {
-                assert_eq!(&r.payload[..], &[b'r', u8::try_from(i).unwrap()][..]);
-            }
-        }
-
-        #[test]
-        fn wrong_or_missing_key_is_reported_never_garbage() {
-            let fs = InMemoryFs::new();
-            {
-                let mut log = open_enc(fs.clone(), big_cfg());
-                log.append(&payload_rec(b"", b"needs-key")).unwrap();
-                log.sync().unwrap();
-            }
-            // RIGHT key-id, WRONG key bytes: open succeeds (open never decrypts); the READ is a
-            // reported TagMismatch — never garbage, never a crash.
-            let wrong = Log::open_encrypted(
-                fs.clone(),
-                ManualClock::new(),
-                big_cfg(),
-                Some(write_crypto(KEY_ID, 0xA1)),
-                Some(ring(&[(KEY_ID, 0xFF)])),
-            )
-            .unwrap();
-            match wrong.read_from(Offset::ZERO, 10) {
-                Err(StorageError::Decrypt(DecryptError::TagMismatch)) => {}
-                other => panic!("expected a reported TagMismatch, got {other:?}"),
-            }
-            // Keyring MISSING the segment's key-id: reported UnknownKeyId(1).
-            let missing = Log::open_encrypted(
-                fs,
-                ManualClock::new(),
-                big_cfg(),
-                Some(write_crypto(KEY_ID, 0xA1)),
-                Some(ring(&[(2, 0xB2)])),
-            )
-            .unwrap();
-            match missing.read_from(Offset::ZERO, 10) {
-                Err(StorageError::Decrypt(DecryptError::UnknownKeyId(1))) => {}
-                other => panic!("expected a reported UnknownKeyId(1), got {other:?}"),
-            }
-        }
-
-        #[test]
-        fn nonce_ordinal_continues_across_a_restart() {
-            // If resume reset the per-segment record counter, the post-restart record would be
-            // encrypted under a REUSED nonce `(segment_id, 0)`. The reader derives the ordinal from the
-            // OFFSET (`offset - base_offset`), so it would decrypt that record at ordinal 2 and FAIL the
-            // tag. A clean read of all three across the restart proves the writer continued the counter,
-            // so every record has a unique nonce end-to-end.
-            let fs = InMemoryFs::new();
-            {
-                let mut log = open_enc(fs.clone(), big_cfg());
-                log.append(&payload_rec(b"", b"n0")).unwrap();
-                log.append(&payload_rec(b"", b"n1")).unwrap();
-                log.sync().unwrap();
-            }
-            let mut log = open_enc(fs, big_cfg());
-            log.append(&payload_rec(b"", b"n2")).unwrap();
-            log.sync().unwrap();
-            let out = log.read_from(Offset::ZERO, 10).unwrap();
-            let got: Vec<&[u8]> = out.iter().map(|r| &r.payload[..]).collect();
-            assert_eq!(got, vec![&b"n0"[..], &b"n1"[..], &b"n2"[..]]);
-        }
-
-        #[test]
-        fn log_level_torn_encrypted_tail_recovers_bounded_and_survivors_decrypt() {
-            // #780 phase 3 — the coverage-hardening test the phase-2 crypto review asked for: a
-            // LOG-LEVEL (not just segment-unit) encrypted torn tail. An encrypted log with a DURABLE
-            // prefix plus a TORN (corrupt) final encrypted frame must reopen to BOUNDED, REPORTED loss
-            // (the torn tail is dropped and COUNTED) — never an early truncation of the good prefix —
-            // and every surviving record must DECRYPT. This drives the real Log recovery path
-            // (`open_inner` -> `recover` -> `finalize_at_rest`) on an encrypted segment, exercising the
-            // shared `decoded_len` + `decode_encrypted` header-CRC-gated sizing end-to-end, not just the
-            // segment-unit decode the earlier test covered.
-            let survivors: [&[u8]; 5] = [
-                b"alpha-secret",
-                b"bravo-secret",
-                b"charlie-secret",
-                b"delta-secret",
-                b"echo-secret",
+            let mut frame = Vec::new();
+            codec::encode(&record, &mut frame).unwrap();
+            let refused = [
+                log.append_frame_verbatim(&frame, &record).unwrap_err(),
+                log.truncate_to(Offset::new(1)).unwrap_err(),
             ];
-            let fs = InMemoryFs::new();
-            {
-                let mut log = open_enc(fs.clone(), big_cfg());
-                for p in survivors {
-                    log.append(&payload_rec(b"k", p)).unwrap();
-                }
-                // A 6th record — the one we will TEAR. Appended + synced so it is physically framed on
-                // disk (an append buffers until sync), then corrupted below so recovery must drop it as
-                // a torn/bit-rotted final frame while the 5 durable survivors before it are kept.
-                log.append(&payload_rec(b"k", b"TORN-TAIL-RECORD-that-must-be-lost"))
-                    .unwrap();
-                log.sync().unwrap();
+            for error in refused {
+                let is_refused = matches!(error, StorageError::EncryptedReplicationUnsupported);
+                assert!(is_refused, "{error}");
             }
-            // Walk the 5 durable frames key-free (the recovery-style sizing) to the start of the 6th,
-            // then corrupt a byte inside the 6th frame's ciphertext so its CRC-over-ciphertext fails —
-            // exactly the torn/crash-mid-write final frame. No key is used to place the tear.
-            let raw = seg_bytes_from_fs(&fs, 0);
-            let mut pos = SEGMENT_HEADER_LEN;
-            for _ in 0..5 {
-                let (_v, n) =
-                    codec::decode_encrypted(&raw[pos..]).expect("a durable frame decodes");
-                pos += n;
-            }
-            let (_v6, n6) =
-                codec::decode_encrypted(&raw[pos..]).expect("the 6th (soon-torn) frame decodes");
-            // A byte inside the 6th frame's ciphertext body (past its record header). Corrupting it
-            // breaks the CRC over the ciphertext, which recovery catches WITHOUT the key.
-            let corrupt_at = pos + RECORD_HEADER_LEN + 1;
-            assert!(
-                corrupt_at < pos + n6,
-                "corruption lands inside the 6th frame"
-            );
-            let torn = [raw[corrupt_at] ^ 0xFF];
-            fs.open(&segment_file_name(0))
-                .unwrap()
-                .write_all_at(&torn, u64::try_from(corrupt_at).unwrap())
-                .unwrap();
+            assert_eq!(contents(&fs), before);
+            assert_eq!(log.read_from(Offset::ZERO, 9).unwrap().len(), 2);
+        }
 
-            // Reopen with the SAME key: recovery finds the valid prefix, reports the torn tail, and the
-            // survivors decrypt.
-            let log = open_enc(fs, big_cfg());
-            // (1) BOUNDED, REPORTED loss — in EITHER accounted form (a truncated-byte count or a
-            //     loss-report event), never a silent drop.
-            let reported = log.recovered_truncated_bytes() > 0 || !log.loss_report().is_empty();
-            assert!(
-                reported,
-                "the torn encrypted tail must be REPORTED (truncated bytes {} / loss events {}), \
-                 never silent",
-                log.recovered_truncated_bytes(),
-                log.loss_report().total_bytes_skipped()
-            );
-            // (2) NOT an early truncation: every DURABLE survivor is still present...
-            let out = log.read_from(Offset::ZERO, 100).unwrap();
-            assert_eq!(
-                out.len(),
-                5,
-                "the good prefix must survive; ONLY the torn tail is lost (not an early truncation)"
-            );
-            // (3) ...and each survivor DECRYPTS to its original plaintext (decrypt-on-read), with the
-            //     storage-internal ENCRYPTED bit cleared on the materialized record.
-            for (i, r) in out.iter().enumerate() {
-                assert_eq!(&r.payload[..], survivors[i], "survivor {i} decrypts");
-                assert_eq!(&r.key[..], b"k");
-                assert!(!r.flags.contains(RecordFlags::ENCRYPTED));
+        /// As in a log that is not encrypted.
+        #[test]
+        fn a_damaged_record_costs_no_other_one() {
+            for is_cut_off in [true, false] {
+                let fs = InMemoryFs::new();
+                append(&mut open(&fs), 6);
+                let file = fs.open(&segment_file_name(0)).unwrap();
+                let at = file.len().unwrap() - 20;
+                if is_cut_off {
+                    file.set_len(at).unwrap();
+                } else {
+                    file.write_all_at(&[0xFF; 3], at).unwrap();
+                }
+                let mut log = open(&fs);
+                assert_eq!(log.loss_report().events.len(), 1);
+                assert_eq!(log.recovered_truncated_bytes() > 0, is_cut_off);
+                append(&mut log, 1);
+                let records = crate::invariants::read_intact(&log).unwrap();
+                let offsets: Vec<_> = records.iter().map(|it| it.offset.get()).collect();
+                let last = if is_cut_off { 5 } else { 6 };
+                assert_eq!(offsets, [0, 1, 2, 3, 4, last]);
+                assert!(records.iter().all(|it| it.payload == MESSAGE.payload));
             }
         }
     }
@@ -14549,7 +14228,7 @@ mod tests {
                 "the orphan is in the pre-sweep enumeration"
             );
             let Err(err) =
-                Log::<InMemoryFs, ManualClock>::scan_recover_chain(&data_fs, &ids, false)
+                Log::<InMemoryFs, ManualClock>::scan_recover_chain(&data_fs, &ids, false, None)
             else {
                 panic!("without the sweep the scan must FAIL on the orphan's gap");
             };

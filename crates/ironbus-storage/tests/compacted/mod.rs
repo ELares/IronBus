@@ -31,6 +31,7 @@ pub fn compact(fs: &InMemoryFs, sources: &[u64], id: u64, deletions_before_ms: u
         base_offset: first.offset,
         created_unix_ms: 0,
         flags: SEGMENT_FLAG_COMPACTED,
+        key: None,
     };
     let file = fs.create_new(&segment_file_name(id)).unwrap();
     let mut writer = SegmentWriter::create_compacted(file, header).unwrap();

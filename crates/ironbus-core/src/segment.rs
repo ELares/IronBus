@@ -7,8 +7,8 @@
 
 use crate::format::{
     compaction_meta_offsets as moff, segment_footer_offsets as foff,
-    segment_header_offsets as hoff, AEAD_SUITE_NONE, CHECKSUM_ALGO_CRC32C,
-    COMPACTION_META_CRC_RANGE, COMPACTION_META_LEN, FORMAT_VERSION, FORMAT_VERSION_COMPACTED,
+    segment_header_offsets as hoff, CHECKSUM_ALGO_CRC32C, COMPACTION_META_CRC_RANGE,
+    COMPACTION_META_LEN, FORMAT_VERSION, FORMAT_VERSION_COMPACTED, FORMAT_VERSION_ENCRYPTED,
     SEGMENT_FLAG_COMPACTED, SEGMENT_FLAG_ENCRYPTED, SEGMENT_FOOTER_CRC_RANGE, SEGMENT_FOOTER_LEN,
     SEGMENT_FOOTER_MAGIC, SEGMENT_HEADER_CRC_RANGE, SEGMENT_HEADER_LEN, SEGMENT_MAGIC,
 };
@@ -28,7 +28,21 @@ pub struct SegmentHeader {
     pub created_unix_ms: u64,
     /// Segment flag bits. Reserved in version 1 (zero); preserved on read but not
     /// interpreted, so a future writer can add flags without older readers corrupting them.
+    /// [`SEGMENT_FLAG_ENCRYPTED`] is never among them, because `key` stands for it.
     pub flags: u16,
+    /// Which key the segment needs, if it is encrypted.
+    pub key: Option<KeyInfo>,
+}
+
+/// What the header of an encrypted segment says about the key that it needs. That is never the key itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyInfo {
+    /// The cipher ([`crate::format::AEAD_SUITE_XCHACHA20_POLY1305`]).
+    pub suite: u8,
+    /// The number that the operator has given the key.
+    pub key_id: u64,
+    /// Tells the key from another one with the same number.
+    pub key_check: u32,
 }
 
 /// The fixed 32-byte footer written when a segment is sealed.
@@ -59,6 +73,8 @@ pub enum SegmentError {
     UnsupportedChecksumAlgo(u8),
     /// The CRC32C did not match: the structure is corrupt.
     BadCrc,
+    /// A build that was never released has encrypted the segment. Its nonces could repeat, so it is not supported any more.
+    OldEncryption,
 }
 
 impl SegmentError {
@@ -66,9 +82,9 @@ impl SegmentError {
     #[must_use]
     pub fn is_damage(&self) -> bool {
         match *self {
-            // This version knows both, but one of the two says that the segment is compacted and one does not.
-            SegmentError::UnsupportedVersion(version) => version <= FORMAT_VERSION_COMPACTED,
-            SegmentError::UnsupportedChecksumAlgo(_) => false,
+            // This version knows it, but the flags belong to another one.
+            SegmentError::UnsupportedVersion(version) => version <= FORMAT_VERSION_ENCRYPTED,
+            SegmentError::UnsupportedChecksumAlgo(_) | SegmentError::OldEncryption => false,
             SegmentError::Truncated | SegmentError::BadMagic | SegmentError::BadCrc => true,
         }
     }
@@ -86,6 +102,11 @@ impl core::fmt::Display for SegmentError {
                 write!(f, "unsupported segment checksum algorithm {a}")
             }
             SegmentError::BadCrc => write!(f, "segment structure CRC mismatch"),
+            SegmentError::OldEncryption => write!(
+                f,
+                "the segment was encrypted by an old development build, in a way that is not safe and not \
+                 supported any more"
+            ),
         }
     }
 }
@@ -101,49 +122,31 @@ impl SegmentHeader {
         self.flags & SEGMENT_FLAG_COMPACTED != 0
     }
 
-    /// Whether this header marks an AEAD-ENCRYPTED segment (#780): the [`SEGMENT_FLAG_ENCRYPTED`] bit
-    /// is set in `flags`. An encrypted segment additionally records its AEAD suite and key-id in the
-    /// header's reserved `[44, 60)` bytes (see [`SegmentHeader::encode_encrypted`] /
-    /// [`SegmentHeader::aead_params`]). It is a DISTINCT bit from [`SEGMENT_FLAG_COMPACTED`]: a
-    /// segment may be both compacted and encrypted.
-    #[must_use]
-    pub fn is_encrypted(&self) -> bool {
-        self.flags & SEGMENT_FLAG_ENCRYPTED != 0
+    /// The version of the format that a segment with these flags has.
+    fn version_of(flags: u16) -> u8 {
+        if flags & SEGMENT_FLAG_ENCRYPTED != 0 {
+            FORMAT_VERSION_ENCRYPTED
+        } else if flags & SEGMENT_FLAG_COMPACTED != 0 {
+            FORMAT_VERSION_COMPACTED
+        } else {
+            FORMAT_VERSION
+        }
     }
 
     /// Encodes the header into its fixed 64-byte on-disk form.
     ///
     /// The `version` byte is stamped [`FORMAT_VERSION_COMPACTED`] (`2`) ONLY when the
-    /// [`SEGMENT_FLAG_COMPACTED`] bit is set in `flags` (#337); otherwise it stays
-    /// [`FORMAT_VERSION`] (`1`), so a non-compacted header is byte-for-byte the v1 layout. A v1
-    /// reader refuses the version-2 bump (fail-closed) rather than mis-stitching the sparse chain.
-    /// The reserved `[44, 60)` bytes (the at-rest encryption slots) are written as zero here; an
-    /// encrypted segment uses [`SegmentHeader::encode_encrypted`] instead.
+    /// [`SEGMENT_FLAG_COMPACTED`] bit is set in `flags` (#337), and [`FORMAT_VERSION_ENCRYPTED`] (`3`)
+    /// only if there is a `key`; otherwise it stays
+    /// [`FORMAT_VERSION`] (`1`), so such a header is byte-for-byte the v1 layout. A v1
+    /// reader refuses the other versions (fail-closed) rather than mis-stitching the sparse chain.
     #[must_use]
     pub fn encode(&self) -> [u8; SEGMENT_HEADER_LEN] {
-        self.encode_inner(self.flags, AEAD_SUITE_NONE, 0)
-    }
-
-    /// Encodes the header for an AEAD-ENCRYPTED segment (#780), setting the [`SEGMENT_FLAG_ENCRYPTED`]
-    /// flag bit and writing `aead_suite` and `key_id` into the reserved `[44, 60)` region (still
-    /// inside the frozen `header_crc` scope `[0, 60)`, so they are integrity-protected for free with
-    /// no offset move). The `version` byte is UNCHANGED by encryption — it stays `1` (or `2` if the
-    /// segment is also compacted) — because encryption reuses reserved bytes rather than bumping the
-    /// format version. `key_id` identifies the key (NEVER the key itself); `aead_suite` records the
-    /// primitive so a read is unambiguous regardless of the reading host's CPU.
-    #[must_use]
-    pub fn encode_encrypted(&self, aead_suite: u8, key_id: u64) -> [u8; SEGMENT_HEADER_LEN] {
-        self.encode_inner(self.flags | SEGMENT_FLAG_ENCRYPTED, aead_suite, key_id)
-    }
-
-    fn encode_inner(&self, flags: u16, aead_suite: u8, key_id: u64) -> [u8; SEGMENT_HEADER_LEN] {
+        let encrypted = self.key.map_or(0, |_| SEGMENT_FLAG_ENCRYPTED);
+        let flags = self.flags & !SEGMENT_FLAG_ENCRYPTED | encrypted;
         let mut h = [0u8; SEGMENT_HEADER_LEN];
         h[hoff::MAGIC..hoff::MAGIC + 8].copy_from_slice(&SEGMENT_MAGIC);
-        h[hoff::VERSION] = if self.is_compacted() {
-            FORMAT_VERSION_COMPACTED
-        } else {
-            FORMAT_VERSION
-        };
+        h[hoff::VERSION] = Self::version_of(flags);
         h[hoff::CHECKSUM_ALGO] = CHECKSUM_ALGO_CRC32C;
         h[hoff::FLAGS..hoff::FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
         h[hoff::SEGMENT_ID..hoff::SEGMENT_ID + 8].copy_from_slice(&self.segment_id.to_le_bytes());
@@ -152,42 +155,23 @@ impl SegmentHeader {
             .copy_from_slice(&self.base_offset.get().to_le_bytes());
         h[hoff::CREATED_MS..hoff::CREATED_MS + 8]
             .copy_from_slice(&self.created_unix_ms.to_le_bytes());
-        // The at-rest encryption slots (#780) in the reserved [44, 60) region. Both are zero on a
-        // plaintext segment, so `encode()` reproduces the pre-encryption bytes exactly.
-        h[hoff::AEAD_SUITE] = aead_suite;
-        h[hoff::KEY_ID..hoff::KEY_ID + 8].copy_from_slice(&key_id.to_le_bytes());
+        if let Some(key) = &self.key {
+            h[hoff::AEAD_SUITE] = key.suite;
+            h[hoff::KEY_ID..hoff::KEY_ID + 8].copy_from_slice(&key.key_id.to_le_bytes());
+            h[hoff::KEY_CHECK..hoff::KEY_CHECK + 4].copy_from_slice(&key.key_check.to_le_bytes());
+        }
         let crc = crc32c::crc32c(&h[SEGMENT_HEADER_CRC_RANGE]);
         h[hoff::HEADER_CRC..hoff::HEADER_CRC + 4].copy_from_slice(&crc.to_le_bytes());
         h
     }
 
-    /// Reads the at-rest AEAD parameters (`aead_suite`, `key_id`) from a 64-byte segment-header
-    /// buffer (#780). Returns `Some((aead_suite, key_id))` iff the [`SEGMENT_FLAG_ENCRYPTED`] flag
-    /// bit is set, else `None` (a plaintext segment). The caller should already have validated the
-    /// header via [`SegmentHeader::decode`] (which checks the CRC that covers these bytes), so this is
-    /// a plain field read; it returns `None` for a buffer shorter than a header rather than panicking.
-    #[must_use]
-    pub fn aead_params(bytes: &[u8]) -> Option<(u8, u64)> {
-        if bytes.len() < SEGMENT_HEADER_LEN {
-            return None;
-        }
-        let flags = read_u16(bytes, hoff::FLAGS);
-        if flags & SEGMENT_FLAG_ENCRYPTED == 0 {
-            return None;
-        }
-        Some((bytes[hoff::AEAD_SUITE], read_u64(bytes, hoff::KEY_ID)))
-    }
-
-    /// Decodes a header from the first 64 bytes of `bytes`, accepting BOTH the v1 layout
-    /// (`version` = 1, no [`SEGMENT_FLAG_COMPACTED`] bit) and the additive v2 compacted layout
-    /// (`version` = [`FORMAT_VERSION_COMPACTED`] with the [`SEGMENT_FLAG_COMPACTED`] bit set, #337).
-    /// The version and the flag must AGREE: a `version` = 2 without the flag, or the flag without
-    /// `version` = 2, is a structural inconsistency rejected as [`SegmentError::UnsupportedVersion`]
-    /// (a half-written or foreign header never parses as a valid compacted segment).
+    /// Decodes a header from the first 64 bytes of `bytes`. An ordinary segment has the version `1`, a compacted one `2`
+    /// (#337), and an encrypted one `3`. The flags must say the same, so that a half-written or foreign header is never taken
+    /// for a valid one.
     ///
     /// # Errors
     /// Returns a [`SegmentError`] if the input is too short, the magic, version, or checksum
-    /// algorithm is wrong, the version and the COMPACTED flag disagree, or the header CRC does not
+    /// algorithm is wrong, the version and the flags disagree, or the header CRC does not
     /// match.
     pub fn decode(bytes: &[u8]) -> Result<SegmentHeader, SegmentError> {
         Self::decode_inner(bytes, true)
@@ -217,7 +201,11 @@ impl SegmentHeader {
         is_other && crc == read_u32(&header, hoff::HEADER_CRC)
     }
 
-    fn decode_inner(bytes: &[u8], allow_v2: bool) -> Result<SegmentHeader, SegmentError> {
+    fn has_right_crc(bytes: &[u8]) -> bool {
+        crc32c::crc32c(&bytes[SEGMENT_HEADER_CRC_RANGE]) == read_u32(bytes, hoff::HEADER_CRC)
+    }
+
+    fn decode_inner(bytes: &[u8], allow_newer: bool) -> Result<SegmentHeader, SegmentError> {
         if bytes.len() < SEGMENT_HEADER_LEN {
             return Err(SegmentError::Truncated);
         }
@@ -226,22 +214,17 @@ impl SegmentHeader {
         }
         let version = bytes[hoff::VERSION];
         let flags = read_u16(bytes, hoff::FLAGS);
-        let compacted = flags & SEGMENT_FLAG_COMPACTED != 0;
-        // Fail-closed version gate (#337). A v1 reader refuses any non-1 version. A v2-aware reader
-        // additionally accepts version 2, but ONLY when it is paired with the COMPACTED flag, and
-        // rejects a v1 header that nonetheless carries the COMPACTED flag (a contradiction a
-        // half-written or foreign file could leave). So the version and the flag are mutually gating:
-        // neither without the other parses as valid.
-        let v1_ok = version == FORMAT_VERSION && !compacted;
-        let v2_ok = allow_v2 && version == FORMAT_VERSION_COMPACTED && compacted;
-        if !(v1_ok || v2_ok) {
-            let known = if compacted {
-                FORMAT_VERSION_COMPACTED
-            } else {
-                FORMAT_VERSION
-            };
-            if Self::is_damaged_only_at(bytes, hoff::VERSION, known) {
+        let is_encrypted = flags & SEGMENT_FLAG_ENCRYPTED != 0;
+        // The version and the flags have to agree: neither without the other is valid. No version has segments that are both
+        // compacted and encrypted.
+        let expected = Self::version_of(flags);
+        let is_both = is_encrypted && flags & SEGMENT_FLAG_COMPACTED != 0;
+        if version != expected || is_both || (version != FORMAT_VERSION && !allow_newer) {
+            if Self::is_damaged_only_at(bytes, hoff::VERSION, expected) {
                 return Err(SegmentError::BadCrc);
+            }
+            if version == FORMAT_VERSION && is_encrypted && Self::has_right_crc(bytes) {
+                return Err(SegmentError::OldEncryption);
             }
             return Err(SegmentError::UnsupportedVersion(version));
         }
@@ -252,7 +235,7 @@ impl SegmentHeader {
             }
             return Err(SegmentError::UnsupportedChecksumAlgo(algo));
         }
-        if crc32c::crc32c(&bytes[SEGMENT_HEADER_CRC_RANGE]) != read_u32(bytes, hoff::HEADER_CRC) {
+        if !Self::has_right_crc(bytes) {
             return Err(SegmentError::BadCrc);
         }
         Ok(SegmentHeader {
@@ -260,7 +243,12 @@ impl SegmentHeader {
             base_seq: Seq::new(read_u64(bytes, hoff::BASE_SEQ)),
             base_offset: Offset::new(read_u64(bytes, hoff::BASE_OFFSET)),
             created_unix_ms: read_u64(bytes, hoff::CREATED_MS),
-            flags,
+            flags: flags & !SEGMENT_FLAG_ENCRYPTED,
+            key: is_encrypted.then(|| KeyInfo {
+                suite: bytes[hoff::AEAD_SUITE],
+                key_id: read_u64(bytes, hoff::KEY_ID),
+                key_check: read_u32(bytes, hoff::KEY_CHECK),
+            }),
         })
     }
 }
@@ -413,6 +401,7 @@ impl CompactionMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::AEAD_SUITE_XCHACHA20_POLY1305;
 
     fn sample_header() -> SegmentHeader {
         SegmentHeader {
@@ -421,6 +410,7 @@ mod tests {
             base_offset: Offset::new(4096),
             created_unix_ms: 1_700_000_000_000,
             flags: 0,
+            key: None,
         }
     }
 
@@ -494,8 +484,9 @@ mod tests {
     #[test]
     fn what_a_newer_version_may_have_written_is_not_damage() {
         for error in [
-            SegmentError::UnsupportedVersion(FORMAT_VERSION_COMPACTED + 1),
+            SegmentError::UnsupportedVersion(FORMAT_VERSION_ENCRYPTED + 1),
             SegmentError::UnsupportedChecksumAlgo(9),
+            SegmentError::OldEncryption,
         ] {
             assert!(!error.is_damage(), "{error}");
         }
@@ -506,6 +497,7 @@ mod tests {
             SegmentError::UnsupportedVersion(0),
             SegmentError::UnsupportedVersion(FORMAT_VERSION),
             SegmentError::UnsupportedVersion(FORMAT_VERSION_COMPACTED),
+            SegmentError::UnsupportedVersion(FORMAT_VERSION_ENCRYPTED),
         ] {
             assert!(error.is_damage(), "{error}");
         }
@@ -584,6 +576,7 @@ mod tests {
             base_offset: Offset::new(7),
             created_unix_ms: 1_700_000_000_000,
             flags: SEGMENT_FLAG_COMPACTED,
+            key: None,
         }
     }
 
@@ -610,64 +603,87 @@ mod tests {
         assert_eq!(SegmentHeader::decode(&bytes).unwrap(), h);
     }
 
-    #[test]
-    fn a_plaintext_header_leaves_the_encryption_reserved_bytes_zero() {
-        // DEFAULT-OFF byte identity (#780): a plaintext header writes the reserved [44, 60) region
-        // (the at-rest encryption slots) as ALL zero, so it is byte-for-byte the pre-encryption
-        // layout, and `aead_params` reports it as unencrypted.
-        let h = sample_header();
-        assert!(!h.is_encrypted());
-        let bytes = h.encode();
-        assert!(
-            bytes[44..60].iter().all(|&b| b == 0),
-            "the at-rest reserved [44, 60) region must be zero on a plaintext segment"
-        );
-        assert_eq!(SegmentHeader::aead_params(&bytes), None);
-        // The encryption flag bit is clear.
-        assert_eq!(read_u16(&bytes, hoff::FLAGS) & SEGMENT_FLAG_ENCRYPTED, 0);
+    const KEY: KeyInfo = KeyInfo {
+        suite: AEAD_SUITE_XCHACHA20_POLY1305,
+        key_id: 0x0102_0304_0506_0708,
+        key_check: 0x1112_1314,
+    };
+
+    fn encrypted_header() -> SegmentHeader {
+        SegmentHeader {
+            key: Some(KEY),
+            ..sample_header()
+        }
     }
 
     #[test]
-    fn an_encrypted_header_records_suite_and_key_id_and_round_trips() {
-        use crate::format::AEAD_SUITE_AES_256_GCM;
-        let h = sample_header();
-        let key_id = 0x0102_0304_0506_0708u64;
-        let bytes = h.encode_encrypted(AEAD_SUITE_AES_256_GCM, key_id);
-        // Encryption does NOT bump the version (an encrypted, non-compacted segment stays v1).
-        assert_eq!(bytes[hoff::VERSION], FORMAT_VERSION);
-        // The reserved region carries the suite (byte 44) and the key-id ([45, 53)).
-        assert_eq!(bytes[44], AEAD_SUITE_AES_256_GCM);
-        // The header decodes: the ENCRYPTED flag is set and preserved, the base fields are intact.
-        let decoded = SegmentHeader::decode(&bytes).unwrap();
-        assert!(decoded.is_encrypted());
-        assert_eq!(decoded.segment_id, h.segment_id);
-        assert_eq!(decoded.base_seq, h.base_seq);
-        // aead_params recovers the recorded suite and key-id (never the key).
-        assert_eq!(
-            SegmentHeader::aead_params(&bytes),
-            Some((AEAD_SUITE_AES_256_GCM, key_id))
-        );
-        // The suite and key-id are CRC-protected for free: flipping the suite byte fails the header CRC.
-        let mut corrupt = bytes;
-        corrupt[44] ^= 0xFF;
-        assert_eq!(SegmentHeader::decode(&corrupt), Err(SegmentError::BadCrc));
+    fn only_an_encrypted_segment_says_that_it_needs_a_key() {
+        for header in [sample_header(), compacted_header()] {
+            let bytes = header.encode();
+            assert!(bytes[44..60].iter().all(|&b| b == 0));
+            assert_eq!(SegmentHeader::decode(&bytes), Ok(header));
+        }
+        let bytes = encrypted_header().encode();
+        assert_eq!(bytes[hoff::VERSION], FORMAT_VERSION_ENCRYPTED);
+        assert_eq!(bytes[44], AEAD_SUITE_XCHACHA20_POLY1305);
+        assert_eq!(bytes[45..53], KEY.key_id.to_le_bytes());
+        assert_eq!(bytes[53..57], KEY.key_check.to_le_bytes());
+        assert_eq!(bytes[57..60], [0; 3]);
+        let flags = read_u16(&bytes, hoff::FLAGS);
+        assert_eq!(flags, sample_header().flags | SEGMENT_FLAG_ENCRYPTED);
+        assert_eq!(SegmentHeader::decode(&bytes), Ok(encrypted_header()));
+
+        // The flag alone would not say which key.
+        let mut without_key = sample_header();
+        without_key.flags |= SEGMENT_FLAG_ENCRYPTED;
+        assert_eq!(without_key.encode(), sample_header().encode());
     }
 
+    /// No byte of it can change without being noticed, and none of these changes looks like the work of a newer version.
     #[test]
-    fn an_encrypted_and_compacted_header_keeps_both_flags_and_v2() {
-        use crate::format::AEAD_SUITE_CHACHA20_POLY1305;
-        // A segment may be BOTH compacted and encrypted: the version is 2 (compaction), and both flag
-        // bits plus the AEAD params are present.
-        let h = compacted_header();
-        let bytes = h.encode_encrypted(AEAD_SUITE_CHACHA20_POLY1305, 42);
-        assert_eq!(bytes[hoff::VERSION], FORMAT_VERSION_COMPACTED);
-        let decoded = SegmentHeader::decode(&bytes).unwrap();
-        assert!(decoded.is_compacted());
-        assert!(decoded.is_encrypted());
+    fn a_damaged_header_of_an_encrypted_segment_is_damage() {
+        let bytes = encrypted_header().encode();
+        for at in 0..SEGMENT_HEADER_LEN {
+            for bit in 0..8 {
+                let mut damaged = bytes;
+                damaged[at] ^= 1 << bit;
+                let error = SegmentHeader::decode(&damaged).unwrap_err();
+                assert!(error.is_damage(), "{at}.{bit}: {error}");
+            }
+        }
+    }
+
+    /// Neither the first version, which had no encryption, nor this one takes such a segment for something else.
+    #[test]
+    fn the_version_of_an_encrypted_segment_goes_with_its_flag() {
+        let encrypted = encrypted_header().encode();
         assert_eq!(
-            SegmentHeader::aead_params(&bytes),
-            Some((AEAD_SUITE_CHACHA20_POLY1305, 42))
+            SegmentHeader::decode_v1_only(&encrypted),
+            Err(SegmentError::UnsupportedVersion(FORMAT_VERSION_ENCRYPTED))
         );
+        let with = |version: u8, flags: u16| {
+            let mut header = encrypted;
+            header[hoff::VERSION] = version;
+            header[hoff::FLAGS..hoff::FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
+            let crc = crc32c::crc32c(&header[SEGMENT_HEADER_CRC_RANGE]);
+            header[hoff::HEADER_CRC..].copy_from_slice(&crc.to_le_bytes());
+            SegmentHeader::decode(&header)
+        };
+        let (compacted, encrypted) = (SEGMENT_FLAG_COMPACTED, SEGMENT_FLAG_ENCRYPTED);
+        assert!(with(FORMAT_VERSION_ENCRYPTED, encrypted).is_ok());
+        for flags in [0, compacted, compacted | encrypted] {
+            let refused = Err(SegmentError::UnsupportedVersion(FORMAT_VERSION_ENCRYPTED));
+            assert_eq!(with(FORMAT_VERSION_ENCRYPTED, flags), refused, "{flags}");
+        }
+        assert_eq!(
+            with(FORMAT_VERSION_COMPACTED, encrypted),
+            Err(SegmentError::UnsupportedVersion(FORMAT_VERSION_COMPACTED))
+        );
+
+        // This is how the first builds with encryption marked their segments.
+        let old = with(FORMAT_VERSION, encrypted).unwrap_err();
+        assert_eq!(old, SegmentError::OldEncryption);
+        assert!(!old.is_damage());
     }
 
     #[test]
@@ -761,8 +777,11 @@ mod proptests {
 
     proptest! {
         #[test]
-        fn header_roundtrip(id in any::<u64>(), bs in any::<u64>(), bo in any::<u64>(), ts in any::<u64>(), fl in any::<u16>()) {
-            let h = SegmentHeader { segment_id: id, base_seq: Seq::new(bs), base_offset: Offset::new(bo), created_unix_ms: ts, flags: fl };
+        fn header_roundtrip(id in any::<u64>(), bs in any::<u64>(), bo in any::<u64>(), ts in any::<u64>(), fl in any::<u16>(), key in any::<Option<(u8, u64, u32)>>()) {
+            let not_both = if key.is_some() { SEGMENT_FLAG_COMPACTED } else { 0 };
+            let flags = fl & !SEGMENT_FLAG_ENCRYPTED & !not_both;
+            let key = key.map(|(suite, key_id, key_check)| KeyInfo { suite, key_id, key_check });
+            let h = SegmentHeader { segment_id: id, base_seq: Seq::new(bs), base_offset: Offset::new(bo), created_unix_ms: ts, flags, key };
             prop_assert_eq!(SegmentHeader::decode(&h.encode()).unwrap(), h);
         }
 
@@ -785,7 +804,7 @@ mod proptests {
 
         #[test]
         fn header_bit_flip_never_clean(id in any::<u64>(), idx in any::<prop::sample::Index>(), bit in 0u8..8) {
-            let h = SegmentHeader { segment_id: id, base_seq: Seq::new(1), base_offset: Offset::new(0), created_unix_ms: 0, flags: 0 };
+            let h = SegmentHeader { segment_id: id, base_seq: Seq::new(1), base_offset: Offset::new(0), created_unix_ms: 0, flags: 0, key: None };
             let mut b = h.encode();
             let i = idx.index(b.len());
             b[i] ^= 1u8 << bit;

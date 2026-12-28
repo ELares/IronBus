@@ -119,17 +119,12 @@ type Case<'a> = (&'static [(&'static str, &'static str)], &'a [&'a str]);
 #[test]
 fn a_requester_only_asks_for_its_own_replies() {
     const SUBSCRIBE: &str = "subscribe to subject _INBOX.ID as _rpc.ID fen";
-    let cases: [Case; 3] = [
+    let cases: [Case; 2] = [
         (&[], &[SUBSCRIBE]),
         // Nobody has ever sent a request.
         (
             &[("subscribe to subject", "ERR_NO_STREAM_FOR_SUBJECT")],
             &[SUBSCRIBE, "bind _INBOX.> to _INBOX", SUBSCRIBE],
-        ),
-        // The broker does not store the subjects of its messages.
-        (
-            &[("subscribe to subject", "ERR_UNSUPPORTED_SUBSCRIPTION")],
-            &[SUBSCRIBE, "subscribe to stream _INBOX as _rpc.ID en"],
         ),
     ];
     for (refused, first) in cases {
@@ -205,21 +200,16 @@ fn a_client_does_not_ask_all_the_time() {
 #[test]
 fn a_responder_joins_before_requests_can_come() {
     const SUBSCRIBE: &str = "subscribe to subject rpc.echo as workers:rpc.echo fn";
-    const WHOLE_STREAM: &str = "subscribe to stream _rpc_rpc_echo as workers:rpc.echo n";
-    let cases: [Case; 3] = [
+    let cases: [Case; 2] = [
         (&[], &[SUBSCRIBE]),
         (
             &[("subscribe to subject", "ERR_NO_STREAM_FOR_SUBJECT")],
             &[
                 SUBSCRIBE,
                 "StreamDeclare",
-                WHOLE_STREAM,
+                "subscribe to stream _rpc_rpc_echo as workers:rpc.echo n",
                 "bind rpc.echo to _rpc_rpc_echo",
             ],
-        ),
-        (
-            &[("subscribe to subject", "ERR_UNSUPPORTED_SUBSCRIPTION")],
-            &[SUBSCRIBE, WHOLE_STREAM],
         ),
     ];
     for (refused, expected) in cases {

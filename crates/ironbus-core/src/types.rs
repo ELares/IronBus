@@ -134,17 +134,9 @@ impl RecordFlags {
     /// frame that sets both). Additive: a record without it is byte-for-byte the pre-tag layout, so a
     /// per-stream-log deployment (the default) never sets it and its bytes are unchanged.
     pub const HAS_STREAM_TAG: RecordFlags = RecordFlags(0b0001_0000);
-    /// The record body (`key ++ headers ++ payload`) is AEAD-encrypted at rest (#780): the on-disk
-    /// body is the ciphertext (same length as the plaintext) followed by the
-    /// [`crate::format::AEAD_TAG_LEN`]-byte authentication tag, and the `key_len`/`hdr_len`/`payload_len`
-    /// header fields describe the PLAINTEXT lengths. The tag is the only size delta and is counted in
-    /// `total_len` exactly as the optional xxh3 field is. Every record in an encrypted segment carries
-    /// this bit (per-segment uniformity), and the segment header carries the matching
-    /// [`crate::format::SEGMENT_FLAG_ENCRYPTED`] flag plus the AEAD suite and key-id. The #5 CRC32C is
-    /// computed over the on-disk CIPHERTEXT + tag, so corruption detection works WITHOUT the key. The
-    /// plaintext [`crate::codec::decode`] REFUSES a frame carrying this bit
-    /// ([`crate::codec::DecodeError::Encrypted`]) so ciphertext is never mis-read as plaintext; the
-    /// encrypted read path uses [`crate::codec::decode_encrypted`] and then AEAD-decrypts.
+    /// The payload is another record, encrypted ([`crate::codec::encode_sealed`]). All records of an encrypted segment have
+    /// this flag, and no others. [`crate::codec::decode`] refuses them, so that nobody takes the encrypted bytes for a
+    /// message.
     pub const ENCRYPTED: RecordFlags = RecordFlags(0b0010_0000);
     /// A mark behind the headers says who has published the message, and as which of its messages
     /// ([`crate::producer_mark`]). It is a part of the headers for the record, so the layout is the same as without it.

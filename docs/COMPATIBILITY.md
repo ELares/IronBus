@@ -334,9 +334,9 @@ presence cannot disagree.
 
 In v1 a segment id is never recycled: a new segment always takes a fresh id strictly greater
 than any id ever used, across rolls and restarts, so deleting an old segment leaves a hole at
-the bottom rather than freeing its id. This is required because the optional at-rest AEAD
-nonce (#18) derives from the segment id, and reusing an id under a fixed key would reuse a
-nonce. The rule is pinned by the storage test
+the bottom rather than freeing its id. So nothing takes a segment for another one that had its id
+before: a compacted segment names the highest id that it replaces, and the index of a segment is
+found by its id. The rule is pinned by the storage test
 `segment_ids_increase_monotonically_and_are_never_recycled` in
 `crates/ironbus-storage/src/log.rs` and recorded in
 [ADR 0002](adr/0002-segments-never-recycled-in-v1.md).

@@ -733,8 +733,7 @@ fn migrate_refuses_a_silent_format_bump() {
     let data_dir = scr.path().join("data");
     seed_data_dir_with_one_record(&data_dir);
 
-    // Find the first segment file and bump its header version byte at offset 8 to 2 (a future
-    // format this v1 build does not understand).
+    // Find the first segment file, and change its header's version byte at offset 8.
     let seg = std::fs::read_dir(&data_dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -753,7 +752,17 @@ fn migrate_refuses_a_silent_format_bump() {
     let mut bytes = std::fs::read(&seg).unwrap();
     assert!(bytes.len() > 8, "the segment file holds a header");
     assert_eq!(bytes[8], 1, "the seeded data dir is on-disk format v1");
-    bytes[8] = 2; // a future format version
+
+    // A compacted or an encrypted segment has a version of its own, which this build reads.
+    for known in [2, 3] {
+        bytes[8] = known;
+        std::fs::write(&seg, &bytes).unwrap();
+        let (code, out, err) = run_ironbus(&["migrate", "--data-dir", data_dir.to_str().unwrap()]);
+        assert_eq!(code, 0, "version {known}: {err}");
+        assert!(out.contains("no migration needed"), "{out}");
+    }
+
+    bytes[8] = 4; // a future format version
     std::fs::write(&seg, &bytes).unwrap();
 
     // Without --allow: refused as a usage error (exit 1), naming the gate.
@@ -767,7 +776,7 @@ fn migrate_refuses_a_silent_format_bump() {
         "migrate refuses and points at the explicit --allow gate (got stderr: {err})"
     );
 
-    // Even WITH --allow <current>, this v1 build has no in-place migrator from v2, so it still
+    // Even WITH --allow <current>, this v1 build has no in-place migrator from v4, so it still
     // refuses (honestly) rather than reinterpreting the bytes; the point is it is NEVER silent.
     let (code, _o, err) = run_ironbus(&[
         "migrate",

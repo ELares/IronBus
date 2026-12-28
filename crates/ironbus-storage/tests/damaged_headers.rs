@@ -375,18 +375,13 @@ fn a_header_next_to_a_compacted_segment_is_restored() {
 #[cfg(feature = "encryption")]
 #[test]
 fn the_header_of_an_encrypted_segment_is_not_restored() {
-    use ironbus_storage::crypto::{AeadKey, AeadSuite, KeyRing, SegmentCrypto};
-    let key = || AeadKey::from_bytes([3; 32]);
-    let crypto = Arc::new(SegmentCrypto::new(AeadSuite::ChaCha20Poly1305, 7, key()));
-    let mut ring = KeyRing::new();
-    ring.insert(7, key());
-    let ring = Arc::new(ring);
+    let key = ironbus_storage::crypto::AeadKey::from_bytes([3; 32]);
+    let at_rest = ironbus_storage::log::AtRestCrypto::with_key(7, key);
     for id in [0, 2, NEWEST] {
         let fs = InMemoryFs::new();
         let open = |setting| {
-            let config = config(setting);
-            let (crypto, ring) = (Some(Arc::clone(&crypto)), Some(Arc::clone(&ring)));
-            Log::open_encrypted(fs.clone(), ManualClock::new(), config, crypto, ring)
+            let (config, at_rest) = (config(setting), at_rest.clone());
+            Log::open_with_at_rest(fs.clone(), ManualClock::new(), config, at_rest)
         };
         let mut log = open(DamagedSegments::Refuse).unwrap();
         for number in 0..RECORDS {

@@ -479,11 +479,12 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             Err(reason) => return Ok(Found::Nothing(reason)),
         };
         // An encrypted record can be checked without its key: the checksum covers the encrypted bytes.
-        let intact = if self.header().is_encrypted() {
-            codec::decode_encrypted(frame).is_ok()
+        let decoded = if self.header().key.is_some() {
+            codec::decode_sealed(frame)
         } else {
-            codec::decode(frame).is_ok()
+            codec::decode(frame)
         };
+        let intact = decoded.is_ok();
         let len = frame.len() as u64;
         Ok(if intact {
             Found::Intact {
@@ -1023,6 +1024,7 @@ mod tests {
                 base_offset: Offset::new(BASE_OFFSET),
                 created_unix_ms: 0,
                 flags: 0,
+                key: None,
             };
             let mut writer = SegmentWriter::create(Arc::clone(&file), header).unwrap();
             let mut starts = Vec::new();
@@ -1351,6 +1353,7 @@ mod tests {
             base_offset: Offset::new(0),
             created_unix_ms: 0,
             flags: 0,
+            key: None,
         };
         let mut planted = Vec::new();
         for seq in 2..4 {
@@ -1654,6 +1657,7 @@ mod tests {
                 base_offset: Offset::new(0),
                 created_unix_ms: 0,
                 flags: 0,
+                key: None,
             };
             let mut writer = SegmentWriter::create(Arc::clone(&file), header).unwrap();
             writer.append(&record(0, b"first")).unwrap();
@@ -1781,19 +1785,19 @@ mod tests {
     #[cfg(feature = "encryption")]
     #[test]
     fn an_encrypted_segment_is_surveyed_without_its_key() {
-        use crate::crypto::{AeadKey, AeadSuite, SegmentCrypto};
+        use crate::crypto::{AeadKey, SegmentCrypto};
         let file = Arc::new(InMemoryFile::new());
+        let crypto = Arc::new(SegmentCrypto::new(5, AeadKey::from_bytes([1; 32])));
         let header = SegmentHeader {
             segment_id: 7,
             base_seq: Seq::new(0),
             base_offset: Offset::new(0),
             created_unix_ms: 0,
             flags: 0,
+            key: Some(crypto.info()),
         };
-        let key = AeadKey::from_bytes([1; 32]);
-        let crypto = Arc::new(SegmentCrypto::new(AeadSuite::Aes256Gcm, 5, key));
-        let mut writer =
-            SegmentWriter::create_encrypted(Arc::clone(&file), header, crypto).unwrap();
+        let writer = SegmentWriter::create(Arc::clone(&file), header).unwrap();
+        let mut writer = writer.with_crypto(crypto);
         let mut starts = Vec::new();
         for seq in 0..6 {
             starts.push(writer.write_pos());
