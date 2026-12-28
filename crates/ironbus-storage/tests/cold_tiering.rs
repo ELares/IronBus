@@ -29,6 +29,7 @@ use ironbus_storage::cold::{
     cold_object_name, ColdStorageConfig, ColdStore, ColdStoreError, FsColdStore,
     COLD_MANIFEST_DAMAGED_FILE, COLD_MANIFEST_FILE,
 };
+use ironbus_storage::compaction::{CompactionConfig, CompactionMode};
 use ironbus_storage::fault::FaultFs;
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
@@ -135,6 +136,47 @@ fn offload_removes_local_records_remote_and_uploads_then_reads_transparently() {
     assert_eq!(after, baseline, "offloaded records read back byte-exact");
     // The offloaded segment's local file is re-materialized (restore-on-access), but still REMOTE.
     assert!(log.is_segment_remote(0));
+}
+
+/// A log can be compacted and moved to the store. If the one ended whenever the other had its turn, a compaction in steps would
+/// start again and again. The segments that are in the store already stay as they are.
+#[test]
+fn a_compaction_comes_to_its_end_next_to_the_store() {
+    let mut log = open_with_cold(&InMemoryFs::new(), &InMemoryFs::new());
+    let publish = |log: &mut TestLog| {
+        for _ in 0..30 {
+            let message = Append {
+                timestamp_ms: 1,
+                flags: RecordFlags::EMPTY,
+                key: b"key",
+                headers: b"",
+                payload: b"payload",
+            };
+            log.append(&message).unwrap();
+        }
+        log.sync().unwrap();
+    };
+    publish(&mut log);
+    assert!(log.offload_cold_segments().unwrap() > 0);
+    publish(&mut log);
+
+    let compaction = CompactionConfig {
+        mode: CompactionMode::InSteps,
+        ..CompactionConfig::enabled()
+    };
+    let mut steps = 0;
+    while log
+        .housekeep(RetentionBounds::default(), 0, &compaction)
+        .is_busy
+    {
+        assert_eq!(log.offload_cold_segments().unwrap(), 0);
+        steps += 1;
+        assert!(steps < 50);
+    }
+    assert!(steps > 0);
+    // What is in the store, the last message of the finished segments, and the newest segment.
+    let left: Vec<u64> = read_all(&log).iter().map(|message| message.0).collect();
+    assert_eq!(left, (0..24).chain(55..60).collect::<Vec<_>>());
 }
 
 #[test]

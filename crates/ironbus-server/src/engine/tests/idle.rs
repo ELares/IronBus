@@ -4,6 +4,7 @@
 use super::*;
 use ironbus_core::confirm::ConfirmStatus;
 use ironbus_core::txn::TxnConfig;
+use ironbus_storage::compaction::{CompactionConfig, CompactionMode};
 
 type Fs = InMemoryFs;
 
@@ -230,4 +231,85 @@ fn groups_and_confirmations_end_without_a_request() {
     let told = e.drain_l2_confirms(producer);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].status, ConfirmStatus::TimedOut);
+}
+
+/// A log that a compaction has just begun to work on, one small step for each look.
+fn compacting(kind: &Kind<Fs>, config: &EngineConfig) -> TestEngine<Fs> {
+    let config = EngineConfig {
+        storage_mode: kind.storage_mode,
+        log: LogConfig {
+            max_segment_bytes: 200,
+            ..config.log
+        },
+        ..config.clone()
+    };
+    let mut e = start(Fs::new(), &config);
+    (kind.declare)(&mut e).unwrap();
+    for _ in 0..60 {
+        let message = part_keyed(b"key", b"message");
+        e.produce_in_stream(kind.stream, &message).unwrap();
+    }
+    wait(&mut e, 1);
+    e.set_compaction_config(CompactionConfig {
+        mode: CompactionMode::InSteps,
+        ..CompactionConfig::enabled()
+    });
+    let message = part_keyed(b"key", b"message");
+    e.produce_in_stream(kind.stream, &message).unwrap();
+    assert_eq!(kind.log(&e).durable_record_count(), 61, "{}", kind.name);
+    e
+}
+
+/// A compaction goes on in small steps, also without a request. When it is over, the broker rests as before.
+#[test]
+fn a_compaction_goes_on_without_a_request() {
+    for kind in kinds::<Fs>() {
+        if kind.name == "shared" {
+            continue; // this log is never compacted
+        }
+        let mut e = compacting(&kind, &config(10, 5));
+        let looks = wait(&mut e, 5_000);
+        assert!((5..50).contains(&looks), "{}: {looks}", kind.name);
+        let left = kind.log(&e).durable_record_count();
+        assert!(left < 10, "{}: {left}", kind.name);
+        assert!(wait(&mut e, 100_000) <= 12, "{}", kind.name);
+    }
+}
+
+/// A stream can be closed in the middle of a compaction. The broker must not look for it for ever then.
+#[test]
+fn a_compaction_ends_with_its_stream() {
+    let kinds = kinds::<Fs>();
+    let kind = kinds.iter().find(|kind| kind.name == "named").unwrap();
+    let one_open_stream = EngineConfig {
+        max_open_streams: 1,
+        ..config(10, 5)
+    };
+    let mut e = compacting(kind, &one_open_stream);
+    publish_to(&mut e, "other", b"key");
+    assert!(!e.streams.is_open(&sid(kind.stream)));
+    assert!(wait(&mut e, 100_000) <= 12);
+    // When it is open again, the compaction starts again.
+    let message = part_keyed(b"key", b"message");
+    e.produce_in_stream(kind.stream, &message).unwrap();
+    wait(&mut e, 5_000);
+    assert!(kind.log(&e).durable_record_count() < 10);
+}
+
+/// If a full log can delete its oldest messages, it does not need a pass for each new segment.
+#[test]
+fn only_a_log_that_refuses_messages_is_compacted_early() {
+    let mut e = start(Fs::new(), &config(10, 5));
+    e.set_compaction_config(CompactionConfig::enabled());
+    for (policy, when_full) in [
+        (DiskFullPolicy::DropNew, true),
+        (DiskFullPolicy::DropOldest, false),
+    ] {
+        e.disk_full_policy = policy;
+        let expected = CompactionConfig {
+            when_full,
+            ..CompactionConfig::enabled()
+        };
+        assert_eq!(e.current_compaction(), expected);
+    }
 }

@@ -544,6 +544,19 @@ segment that has any, and says so in its log. From a producer that it does not k
 Older versions had `producer-seq.ckpt` instead (snapshot version 1, in a two-slot checkpoint), and did not mark the
 messages. What this file says is taken over, and it is removed with the next save.
 
+### What compaction has done (`compacted.ckpt`, #337)
+
+Source: `crates/ironbus-storage/src/log/compacting.rs` (`Cleaned`). A two-slot checkpoint in the folder of a log that
+has been compacted, with three offsets (u64, little-endian, 24 bytes in all):
+
+| field | notes |
+|---|---|
+| `end` | The messages before this have been compared with each other. |
+| `left_out_from`, `left_out_to` | The segments that were left out because they are damaged or not on this disk are between these two offsets. Both are 0 if there are none. |
+
+The broker only uses this to save work. Without the file, or if it is damaged or `end` is beyond the end of the log, all
+messages count as new. So the file has no version.
+
 ### Binding-table snapshot (the checkpoint payload, #1106)
 
 Source: `crates/ironbus-server/src/engine.rs` (`BindingTable::snapshot_payload` /

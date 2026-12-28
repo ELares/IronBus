@@ -61,7 +61,7 @@ Throughout, MiB = 1024 * 1024 bytes and KiB = 1024 bytes.
 
 ## The RAM sources and their bounding knobs
 
-There are seven process-RSS sources (one of which is the fixed overhead). Each is
+There are nine process-RSS sources (one of which is the fixed overhead). Each is
 bounded by a specific knob or a per-segment constant, cited to the code.
 
 ### 1. Per-connection in-flight messages (the dominant term)
@@ -459,6 +459,17 @@ time, but at least 1,024 and at most 65,536 (`TxnConfig::results_for`). Each tak
 MiB with `edge-tiny` and 56 MiB with the default. With ids of 36 bytes, it is about a quarter
 of that.
 
+### 9. Compaction (opt-in, #337)
+
+With `serve --compact`, the broker remembers the keys of new messages during a pass
+([COMPACTION.md](COMPACTION.md)): 16 bytes for each, and where the last message with it is.
+There is room for 917,504 of them, which is 25 MiB. With a `ram_ceiling_bytes`, it is at
+most a 32nd of that, so 57,344 keys and 1.6 MiB with `edge-tiny`. Reading and writing take
+up to 512 KiB more, unless a single message is longer than that. All of this is only there
+once, because there is only one pass at a time in the whole broker, and only while it goes
+on. With `--storage memory`, the new segment is also there next to the ones whose place it
+takes, which is up to a quarter of `max_total_bytes`.
+
 ## A worked tiny-profile configuration that fits under 64 MiB
 
 Choose edge-safe knob values so the steady-state total provably sums under the
@@ -512,6 +523,9 @@ proof is from the config): `max_prepared * MAX_FRAME_LEN = 2 * ~16 MiB ~= 32 MiB
 Each slot is a whole maximal frame, so this term dominates the tiny profile; the
 shipped default (65,536) would be ~1 TiB and refuse. What became of the last 1,024
 transactions takes up to 0.9 MiB more.
+
+**Term 8, compaction (#337).** Nothing without `--compact`. With it, 2.1 MiB. That still fits,
+but not together with a `--key-shared-group`.
 
 **Steady-state total (the bounded-buffer worst case the guard sums):**
 
@@ -582,7 +596,7 @@ configured caps imply provably exceeds the ceiling. The footprint is a CLOSED
 formula in the config (no live RSS), summing the FIRMLY-BOUNDED terms above:
 
 ```
-worst_case = term1 + term3 + term4mem + term5 + term6 + term7
+worst_case = term1 + term3 + term4mem + term5 + term6 + term7 + term8
 
 term1 (per-connection in-flight payloads, the firm RAM bound)
      = max_connections * per_conn_inflight
@@ -614,6 +628,11 @@ term7 (the prepared transactional half messages, #909)
   connection count; at the shipped 65_536 default this is ~1 TiB, so a bounded ceiling
   MUST lower --max-prepared (the edge-tiny preset lowers it to 2). The engine honors
   the lowered cap (Engine::set_txn_config), so this is a real bound.
+term8 (compaction, #337; 0 without --compact)
+     = 25 MiB for the keys, or ram_ceiling_bytes / 32 if that is less
+     + 512 KiB for reading and writing
+     + ONLY under --storage memory, one new segment (max_segment_bytes, or
+       max_total_bytes / 4 if that is less)
 ```
 
 THE MEMORY-BACKEND STORE FOLD (#445, refs #443): on DISK the store is term 4 of

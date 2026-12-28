@@ -202,6 +202,8 @@ struct Broker<F: Filesystem> {
     /// By offset: which message it is and what became of it.
     messages: BTreeMap<u64, (u64, Fate)>,
     damaged: BTreeSet<u64>,
+    /// Which messages have no key.
+    is_keyless: fn(u64) -> bool,
 }
 
 impl Broker<InMemoryFs> {
@@ -277,6 +279,7 @@ impl<F: Filesystem + Clone> Broker<F> {
             route,
             now: 0,
             messages: BTreeMap::new(),
+            is_keyless: |_| false,
             damaged: BTreeSet::new(),
         })
     }
@@ -284,7 +287,12 @@ impl<F: Filesystem + Clone> Broker<F> {
     fn produce(&mut self) {
         let number = self.messages.len() as u64;
         let (key, payload) = (key(number), payload(number));
-        let message = message(number, &key, &payload);
+        let stored_key = if (self.is_keyless)(number) {
+            &[][..]
+        } else {
+            &key
+        };
+        let message = message(number, stored_key, &payload);
         let subject: &[u8] = if wanted(number) {
             b"keep.it"
         } else {
@@ -1121,6 +1129,8 @@ fn messages_that_compaction_removed_do_not_count_as_damaged() {
         };
         let compacted = || {
             let mut broker = Broker::new(route);
+            // These always stay, so there is a gap in front of each of them.
+            broker.is_keyless = |number| number % 20 == 10;
             let engine = &mut broker.engine;
             engine.set_compaction_config(CompactionConfig::enabled());
             engine

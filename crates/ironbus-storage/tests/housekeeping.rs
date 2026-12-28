@@ -3,7 +3,8 @@
 //! cost no message, the log must go on taking new ones, and what could not be done must be made up for.
 
 use ironbus_core::clock::ManualClock;
-use ironbus_core::format::SEGMENT_HEADER_LEN;
+use ironbus_core::format::{COMPACTION_META_LEN, SEGMENT_HEADER_LEN};
+use ironbus_core::segment::CompactionMeta;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::cold::{ColdStorageConfig, FsColdStore};
 use ironbus_storage::compaction::CompactionConfig;
@@ -62,37 +63,42 @@ fn disk() -> InMemoryFs {
     log.into_filesystem().into_inner()
 }
 
-/// A pass reads up to 8 segments, which is far too much to do for every message.
+/// A pass reads the whole log, which is far too much to do for every message.
 #[test]
-fn segments_that_are_not_worth_compacting_are_only_read_again_for_a_reason() {
+fn a_log_is_only_read_again_for_a_reason() {
     let (fs, control) = FaultFs::new(InMemoryFs::new());
-    let (mut log, clock) = open(fs);
-    let mut config = CompactionConfig::enabled();
+    let (mut log, _clock) = open(fs);
+    let config = CompactionConfig::enabled();
     let is_read_with = |log: &mut TestLog, config: &CompactionConfig| {
         let before = control.open_count();
-        log.maybe_compact(config).unwrap();
+        assert_eq!(log.maybe_compact(config).unwrap().dropped, 0);
         control.open_count() > before
     };
-    let is_read = |log: &mut TestLog| is_read_with(log, &CompactionConfig::enabled());
-    // Every one of these messages deletes another key. They stay for a day, for consumers that are away.
-    for key in 0..10 {
-        append(&mut log, &[key], b"");
-    }
-    config.min_dirty_ratio_permille = 900;
-    assert!(is_read_with(&mut log, &config));
-    assert!(!is_read_with(&mut log, &config));
-    assert!(is_read(&mut log), "the setting has changed");
+    let is_read = |log: &mut TestLog| is_read_with(log, &config);
+    let append_keys = |log: &mut TestLog, keys: std::ops::Range<u8>| {
+        for key in keys {
+            append(log, &[key], &[key; 12]);
+        }
+    };
+    append_keys(&mut log, 0..10);
+    assert!(is_read(&mut log));
     assert!(!is_read(&mut log));
-    for key in 10..15 {
-        append(&mut log, &[key], b"");
-    }
-    assert!(is_read(&mut log), "there are more segments now");
+    append_keys(&mut log, 10..16);
+    assert!(!is_read(&mut log), "most of it is not new");
+    let eager = CompactionConfig {
+        min_dirty_ratio_permille: 200,
+        ..config
+    };
+    assert!(is_read_with(&mut log, &eager), "that is enough now");
+    assert!(!is_read_with(&mut log, &eager));
+    append_keys(&mut log, 16..36);
+    assert!(is_read(&mut log), "half of it is new");
     assert!(!is_read(&mut log));
-    assert_eq!(log.durable_record_count(), 15);
+    assert_eq!(log.durable_record_count(), 36);
 
-    clock.advance_millis(CompactionConfig::enabled().tombstone_ttl_ms + 1);
-    assert!(is_read(&mut log), "the messages have expired");
-    assert!(log.durable_record_count() < 5);
+    // A restart does not forget that.
+    let (mut log, _clock) = open(log.into_filesystem());
+    assert!(!is_read(&mut log));
 }
 
 /// A message without content deletes its key. As long as an older message of the key is there, the deletion has to stay, too,
@@ -100,61 +106,55 @@ fn segments_that_are_not_worth_compacting_are_only_read_again_for_a_reason() {
 #[test]
 fn a_deleted_key_does_not_come_back() {
     let (mut log, clock) = open(FaultFs::new(InMemoryFs::new()).0);
-    let config = CompactionConfig {
-        min_dirty_ratio_permille: 100,
-        ..CompactionConfig::enabled()
-    };
-    let last_of = |log: &TestLog, key: &[u8]| {
+    let config = CompactionConfig::enabled();
+    let of_alpha = |log: &TestLog| {
         let records = records(log).into_iter();
-        let last = records.filter(|record| record.key == key).last();
-        last.map(|record| record.payload.to_vec())
+        let records = records.filter(|record| record.key == b"alpha"[..]);
+        let payloads = records.map(|record| record.payload.to_vec());
+        payloads.collect::<Vec<_>>()
+    };
+    let append_others = |log: &mut TestLog| {
+        for version in 0..16 {
+            append(log, b"other", &[version; 12]);
+        }
     };
     append(&mut log, b"alpha", b"secret");
-    append(&mut log, b"beta", b"");
-    for version in 0..8 {
-        append(&mut log, b"other", &[version; 12]);
-    }
-    let first = log.maybe_compact(&config).unwrap();
-    assert!(first.dropped > 0);
-    append(&mut log, b"alpha", b"");
-    for version in 0..8 {
-        append(&mut log, b"other", &[version; 12]);
-    }
-    clock.advance_millis(config.tombstone_ttl_ms + 1);
-    let second = log.maybe_compact(&config).unwrap();
-    assert!(second.dropped > 0 && second.covered_base_offset == first.covered_end_offset);
-    assert_eq!(last_of(&log, b"alpha").as_deref(), Some(&b""[..]));
-
-    // If nothing is in front of them, it goes when it is old enough.
-    let (mut log, clock) = open(FaultFs::new(InMemoryFs::new()).0);
-    append(&mut log, b"alpha", b"secret");
-    append(&mut log, b"alpha", b"");
-    for version in 0..8 {
-        append(&mut log, b"other", &[version; 12]);
-    }
-    clock.advance_millis(config.tombstone_ttl_ms + 1);
+    append_others(&mut log);
     assert!(log.maybe_compact(&config).unwrap().dropped > 0);
-    assert_eq!(last_of(&log, b"alpha"), None);
+    assert_eq!(of_alpha(&log), [b"secret"]);
+    append(&mut log, b"alpha", b"");
+    append_others(&mut log);
+    assert!(log.maybe_compact(&config).unwrap().dropped > 0);
+    assert_eq!(of_alpha(&log), [b""], "it is still too young");
+    clock.advance_millis(config.tombstone_ttl_ms + 1);
+    append_others(&mut log);
+    append_others(&mut log);
+    assert!(log.maybe_compact(&config).unwrap().dropped > 0);
+    assert!(of_alpha(&log).is_empty());
 }
 
 /// The segment behind the one to be deleted may begin with messages that compaction has dropped.
 #[test]
 fn a_consumer_that_has_read_all_of_a_segment_does_not_need_it() {
-    let (mut log, _clock) = open(FaultFs::new(disk()).0);
+    let (mut log, _clock) = open(FaultFs::new(InMemoryFs::new()).0);
+    for keys in [["alpha", "last"], ["last", "beta"], ["last", "gamma"]] {
+        for key in keys {
+            append(&mut log, key.as_bytes(), b"content");
+        }
+        log.seal_active_segment().unwrap();
+    }
     let config = CompactionConfig {
-        max_source_segments: 2,
+        max_source_segments: 1,
         ..CompactionConfig::enabled()
     };
-    let first = log.maybe_compact(&config).unwrap();
-    let second = log.maybe_compact(&config).unwrap();
-    assert!(second.survivors < second.covered_end_offset - second.covered_base_offset);
+    assert_eq!(log.maybe_compact(&config).unwrap().dropped, 2);
+    assert_eq!(records(&log)[1].offset, Offset::new(3));
     let mut retain = |read: u64| {
         let done = log.housekeep(at_most(1), read, &CompactionConfig::default());
         done.reaped.segments_reaped
     };
-    assert_eq!(first.covered_end_offset, second.covered_base_offset);
-    assert_eq!(retain(first.covered_end_offset - 1), 0);
-    assert_eq!(retain(first.covered_end_offset), 1);
+    assert_eq!(retain(1), 0);
+    assert_eq!(retain(2), 1);
 }
 
 /// The timestamps come from the clients.
@@ -288,7 +288,7 @@ fn whatever_fails_is_made_up_for_after_a_pause() {
     ];
     let (before, after) = before_and_after(true);
     for (kind, fail_on) in kinds {
-        let mut failed = 0;
+        let (mut failed, mut tolerated) = (0, 0);
         for ordinal in 1..=MANY {
             let (fs, control) = FaultFs::new(disk());
             let (mut log, clock) = open(fs);
@@ -297,9 +297,14 @@ fn whatever_fails_is_made_up_for_after_a_pause() {
             if control.is_failure_pending() {
                 break;
             }
-            failed = ordinal;
             let context = format!("{kind} {ordinal}: {:?}", done.failed);
-            assert!(done.failed.is_some(), "{context}");
+            if done.failed.is_none() {
+                // It could do without that, as without the space that a checkpoint reserves.
+                tolerated += 1;
+                assert_settled(log, &after, &context);
+                continue;
+            }
+            failed += 1;
             assert_between(&log, &before, &after, &context);
             assert!(log.is_writable(), "{context}");
 
@@ -314,6 +319,7 @@ fn whatever_fails_is_made_up_for_after_a_pause() {
             assert_settled(log, &after, &context);
         }
         assert!((5..MANY).contains(&failed), "{kind}: {failed}");
+        assert!(tolerated <= 1, "{kind}: {tolerated}");
     }
 }
 
@@ -412,6 +418,17 @@ fn the_read_plane_knows_what_was_deleted_before_a_failure() {
     assert_eq!(kept.records.len(), 1);
 }
 
+/// Whether the segment has the block that a compaction writes at the end.
+fn ends_as_a_compacted_one(fs: &InMemoryFs, id: u64) -> bool {
+    let file = fs.open(&segment_file_name(id)).unwrap();
+    let Some(start) = file.len().unwrap().checked_sub(COMPACTION_META_LEN as u64) else {
+        return false;
+    };
+    let mut block = [0; COMPACTION_META_LEN];
+    file.read_exact_at(&mut block, start).unwrap();
+    CompactionMeta::decode(&block).is_ok()
+}
+
 /// Logs in which a compaction has failed and has left its result behind, complete or not.
 fn with_leftovers(mut check: impl FnMut(TestLog, &FaultControl, &ManualClock, &str)) {
     let mut complete = 0;
@@ -419,24 +436,29 @@ fn with_leftovers(mut check: impl FnMut(TestLog, &FaultControl, &ManualClock, &s
         let disk = disk();
         let (fs, control) = FaultFs::new(disk.clone());
         let (mut log, clock) = open(fs);
-        control.fail_open_on(ordinal);
+        control.fail_change_on(ordinal);
         control.fail_remove_on(1);
         let removals = control.remove_count();
         let done = housekeep(&mut log, false);
-        if control.is_failure_pending() {
-            assert!(ordinal > 5 && complete > 0, "{ordinal}, {complete}");
-            return;
-        }
-        let context = format!("open {ordinal}: {:?}", done.failed);
+        let context = format!("change {ordinal}: {:?}", done.failed);
         assert!(done.failed.is_some(), "{context}");
         if control.remove_count() == removals {
             // There was no result yet.
             continue;
         }
-        complete += compacted_segments(&disk);
+        if log.durable_record_count() < 15 {
+            // From now on, it is part of the log.
+            assert!(ordinal > 5 && complete > 0, "{ordinal}, {complete}");
+            return;
+        }
+        complete += segment_ids(&disk)
+            .unwrap()
+            .iter()
+            .filter(|&&id| ends_as_a_compacted_one(&disk, id))
+            .count();
         check(log, &control, &clock, &context);
     }
-    panic!("a pass opens too many files");
+    panic!("a pass has too many steps");
 }
 
 /// Without the segments whose messages it has too, a file that was left behind would count after a restart.

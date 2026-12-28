@@ -9,6 +9,7 @@
 //! configured size; [`Log::sync`] makes the appended records durable. The read path is
 //! separate later work.
 
+use self::compacting::Compaction;
 use crate::cold::{
     cold_object_name, parse_cold_object_name, ColdEntry, ColdManifest, ColdStorageConfig,
     ColdStore, COLD_MANIFEST_DAMAGED_FILE, COLD_MANIFEST_FILE, COLD_ORPHANS_SUBDIR,
@@ -22,8 +23,9 @@ use crate::open_segments::Permit;
 use crate::producers::Producers;
 use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
-    add_anchor, len_between, window_end, write_compacted_end, write_footer, Limits, OwnedRecord,
-    Position, RawByteRun, RecoveryScan, Reserving, SegmentReader, SegmentWriter, StorageError,
+    add_anchor, len_between, unstable_read, window_end, write_compacted_end, write_footer, Limits,
+    OwnedRecord, Position, RawByteRun, RecoveryScan, Reserving, SegmentReader, SegmentWriter,
+    StorageError,
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::{self, BodyChecksums, RecordView};
@@ -37,6 +39,8 @@ use ironbus_core::producer_table::limit_producers;
 use ironbus_core::segment::{CompactionMeta, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use std::sync::{Arc, Mutex, PoisonError};
+
+mod compacting;
 
 /// The id of the first segment in a fresh log.
 const FIRST_SEGMENT_ID: u64 = 0;
@@ -475,6 +479,9 @@ pub struct Housekeeping {
     pub reaped: ReapOutcome,
     /// The step that failed, if one did, and why.
     pub failed: Option<(HousekeepingStep, StorageError)>,
+    /// Whether there is still something to do, so that the next call should come soon: a compaction is going on in the
+    /// background.
+    pub is_busy: bool,
 }
 
 /// A step of [`Log::housekeep`].
@@ -489,6 +496,9 @@ pub enum HousekeepingStep {
 /// How long [`Log::housekeep`] does nothing after a failure. It is called after every commit, so without a
 /// pause a disk in trouble would get no rest.
 pub const HOUSEKEEPING_PAUSE_NANOS: u64 = 10_000_000_000;
+
+/// How many files [`Log::housekeep`] deletes at once after a compaction. On some file systems, deleting a large one takes long.
+const DELETIONS_AT_ONCE: usize = 16;
 
 /// How many bytes of records a search by time takes into memory at a time. It can have to look at many.
 const SEARCH_WINDOW_BYTES: usize = 256 * 1024;
@@ -1207,18 +1217,8 @@ pub struct Log<F: Filesystem, C: Clock> {
     is_urgent: bool,
     /// When [`Log::housekeep`] goes on after a failure, on the monotonic clock.
     housekeeping_resumes_at: u64,
-    /// The last search of [`Log::maybe_compact`], if it found nothing.
-    fruitless_search: Option<CompactionSearch>,
-}
-
-/// What determines whether a search for segments that are worth compacting finds any.
-#[derive(Debug, PartialEq, Eq)]
-struct CompactionSearch {
-    config: crate::compaction::CompactionConfig,
-    /// The segments that were read. They never change.
-    ids: Vec<u64>,
-    /// Counts up when tombstones may have expired since.
-    period: u64,
+    /// What there is to do for [`Log::maybe_compact`].
+    compaction: Compaction<F::File>,
 }
 
 /// A deferred active-segment creation: a [`Log::roll`] sealed the old segment but a transient fault
@@ -1301,14 +1301,6 @@ impl Seek {
     fn rest_after(&self, next: Offset) -> Option<Offset> {
         (next.get() >= self.end).then_some(next)
     }
-}
-
-/// The error for a record that a read finds damaged and a second look at it does not.
-fn unstable_read(segment_id: u64) -> StorageError {
-    StorageError::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!("segment {segment_id} returns different data each time it is read"),
-    ))
 }
 
 /// The peak number of concurrent [`Log::open`] recoveries a multi-stream / multi-partition boot
@@ -1750,6 +1742,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 // so seed the gauge from the persisted footprint here too (#315). Read-only and
                 // best-effort, scanned before `fs` moves into the log.
                 let persisted_quarantine_bytes = crate::quarantine::persisted_bytes(&fs);
+                let compaction = Compaction::open(&fs, Offset::ZERO)?;
                 let mut log = Log {
                     fs,
                     clock,
@@ -1809,7 +1802,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     is_urgent: false,
                     producers: None,
                     housekeeping_resumes_at: 0,
-                    fruitless_search: None,
+                    compaction,
                 };
                 log.start_segment(FIRST_SEGMENT_ID, Seq::new(0), Offset::ZERO)?;
                 log
@@ -2395,6 +2388,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // moves into the log, so a clean reopen with no new corruption skip still surfaces the real
         // disk pressure the forensic copies create.
         let persisted_quarantine_bytes = crate::quarantine::persisted_bytes(&fs);
+        let compaction = Compaction::open(&fs, next_offset)?;
 
         let mut log = Log {
             fs,
@@ -2457,7 +2451,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             is_urgent: false,
             producers: None,
             housekeeping_resumes_at: 0,
-            fruitless_search: None,
+            compaction,
         };
 
         log.settle_losses(&flawed, newest.as_ref(), durable_bytes)?;
@@ -2810,6 +2804,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             .iter()
             .map(|s| s.id)
             .chain(self.leftovers.ids.iter().copied())
+            .chain(self.compaction.new_segment())
             .max()
             .unwrap_or(self.active_id)
             .max(self.active_id);
@@ -2989,7 +2984,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// the (non-fatal) error and stays pending, so the write is refused without freezing.
     fn ensure_writable(&mut self) -> Result<(), StorageError> {
         if let Some(p) = self.pending_roll {
-            self.create_or_defer_segment(p.id, p.base_seq, p.base_offset)?;
+            // A compaction can have taken the id since.
+            let id = self.next_fresh_segment_id()?;
+            self.create_or_defer_segment(id, p.base_seq, p.base_offset)?;
         }
         Ok(())
     }
@@ -5182,7 +5179,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     }
 
     /// Offloads eligible COLD sealed segments to the [`ColdStore`], oldest first, and returns how many
-    /// were tiered out (#643). A no-op when offload is disabled or no backend is attached.
+    /// were tiered out (#643). A no-op when offload is disabled or no backend is attached, and while a
+    /// compaction goes on.
     ///
     /// ## Policy (deterministic, documented)
     /// A sealed segment is offload-eligible iff it is a non-active, non-compacted sealed predecessor
@@ -5211,6 +5209,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // own re-verification path (phase 3). Only reached when offload is ENABLED on an encrypted log.
         if self.at_rest.is_encrypted() {
             return Err(StorageError::EncryptedMaintenanceUnsupported);
+        }
+        if self.compaction.is_going_on() {
+            // That deals with the same segments, and it comes to an end.
+            return Ok(0);
         }
         self.finish_deletions()?;
         // The last one stays, even if it is finished because the next one could not be started: without it, the
@@ -5401,9 +5403,22 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// Deletes the files that are not part of the log, for good. Everything that takes something else out of
     /// the log must do this first ([`Leftovers`]).
     fn finish_deletions(&mut self) -> Result<(), StorageError> {
+        self.delete_some_leftovers()?;
+        while !self.leftovers.ids.is_empty() {
+            self.delete_some_leftovers()?;
+        }
+        Ok(())
+    }
+
+    /// Deletes some of the files that are not part of the log. A compaction can leave many, and deleting them all at once
+    /// would take long.
+    fn delete_some_leftovers(&mut self) -> Result<(), StorageError> {
         // After a restart, this makes sure of the segments that have replaced these files.
         self.sync_deletions()?;
-        while let Some(&id) = self.leftovers.ids.last() {
+        for _ in 0..DELETIONS_AT_ONCE {
+            let Some(&id) = self.leftovers.ids.last() else {
+                break;
+            };
             self.delete_segment_file(id)?;
             self.leftovers.ids.pop();
         }
@@ -5418,6 +5433,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// after that: a failure leaks a bounded orphan, which the sweep of a later start removes, and never
     /// blocks retention.
     fn retire_oldest(&mut self) -> Result<ReapOutcome, StorageError> {
+        self.release_oldest();
         // This includes the sync for the segment before this one. A crash could otherwise undo the deletion
         // of that one only, which leaves a hole in the log.
         self.finish_deletions()?;
@@ -5576,36 +5592,56 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         protect_below_offset: u64,
         compaction: &crate::compaction::CompactionConfig,
     ) -> Housekeeping {
+        self.housekeep_with(bounds, protect_below_offset, Some(compaction))
+    }
+
+    /// Does what [`Log::housekeep`] does. Without a setting for the compaction, this neither starts one nor changes anything
+    /// about one that is going on.
+    fn housekeep_with(
+        &mut self,
+        bounds: RetentionBounds,
+        protect_below_offset: u64,
+        compaction: Option<&crate::compaction::CompactionConfig>,
+    ) -> Housekeeping {
         let done = self.with_producers(|producers, log| {
             producers.housekeep(log, bounds, protect_below_offset, compaction)
         });
-        done.unwrap_or_else(|| self.housekeep_messages(bounds, protect_below_offset, compaction))
+        done.unwrap_or_else(|| {
+            let all = Offset::new(u64::MAX);
+            self.housekeep_messages(bounds, protect_below_offset, compaction, all)
+        })
     }
 
-    /// Does what [`Log::housekeep`] does, but nothing for the numbers of the producers.
+    /// Does what [`Log::housekeep_with`] does, but nothing for the numbers of the producers. A compaction only starts with
+    /// segments that end before `covered`.
     pub(crate) fn housekeep_messages(
         &mut self,
         bounds: RetentionBounds,
         protect_below_offset: u64,
-        compaction: &crate::compaction::CompactionConfig,
+        compaction: Option<&crate::compaction::CompactionConfig>,
+        covered: Offset,
     ) -> Housekeeping {
         let mut done = Housekeeping::default();
+        if self.freeze_reason.is_some() {
+            // Nothing will come of it any more.
+            self.end_compaction();
+        }
         if !self.is_housekeeping_due() {
             return done;
         }
-        let result = self
+        let retention = self
             .finish_segment_in_the_way(bounds)
-            .and_then(|()| self.finish_deletions())
-            .and_then(|()| self.reap_into(&mut done.reaped, bounds, protect_below_offset))
-            .map_err(|e| (HousekeepingStep::Retention, e))
-            .and_then(|()| match self.maybe_compact(compaction) {
-                Ok(_) => Ok(()),
-                Err(e) => Err((HousekeepingStep::Compaction, e)),
-            });
-        if result.is_err() {
+            .and_then(|()| self.delete_some_leftovers())
+            .and_then(|()| self.reap_into(&mut done.reaped, bounds, protect_below_offset));
+        if let Err(e) = retention {
             self.pause_housekeeping();
+            done.failed = Some((HousekeepingStep::Retention, e));
+        } else if let Some(compaction) = compaction {
+            if let Err(e) = self.compact_in_turn(compaction, covered, bounds.max_age_ms) {
+                done.failed = Some((HousekeepingStep::Compaction, e));
+            }
         }
-        done.failed = result.err();
+        done.is_busy = self.compaction.is_going_on();
         done
     }
 
@@ -5631,8 +5667,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 ..Housekeeping::default()
             };
         }
-        let compaction = crate::compaction::CompactionConfig::default();
-        self.housekeep(bounds, protect_below_offset, &compaction)
+        self.housekeep_with(bounds, protect_below_offset, None)
     }
 
     /// Finishes the active segment if `bounds` keep nothing of the log, this segment included, and no consumer needs
@@ -5937,6 +5972,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             });
         }
 
+        self.forget_compaction_from(target_v)?;
         self.finish_deletions()?;
 
         // Capture the active writer's data end BEFORE dropping it: when the KEPT segment is the
@@ -6113,154 +6149,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // concurrent reader's snapshot drops the now-removed offsets and cannot seek into them.
         self.republish_read_plane();
         Ok(new_next_offset)
-    }
-
-    /// Runs ONE rate-limited, OFF-HOT-PATH key-compaction pass if compaction is enabled and a run of
-    /// adjacent dirty SEALED segments meets the trigger (#337). It NEVER touches the active segment,
-    /// so it does not race or block an append; the single writer (the append actor) calls this
-    /// between commits, not inside the critical section. A pass reads N adjacent dirty sealed source
-    /// segments, writes the survivors (keeping their ORIGINAL sparse offsets) into a fresh
-    /// `version` = 2 compacted segment, fsyncs it, dir-fsyncs (the atomic commit point), then
-    /// retires the originals, and finally replaces the covered ordinary slots in memory with the new
-    /// compacted slot. A crash at any step is recovered deterministically by [`Log::open`].
-    ///
-    /// Returns the [`crate::compaction::CompactionOutcome`] (an empty outcome when compaction is off
-    /// or no run met the trigger).
-    ///
-    /// # Errors
-    /// Returns [`StorageError::WriterFrozen`] if the writer is frozen (no compaction on a dead
-    /// writer), or propagates an IO/segment error from the pass. The log is still consistent then: it has
-    /// either the source segments or the compacted one. Files of the other are deleted before anything else
-    /// is, or by the next [`Log::open`].
-    pub fn maybe_compact(
-        &mut self,
-        config: &crate::compaction::CompactionConfig,
-    ) -> Result<crate::compaction::CompactionOutcome, StorageError> {
-        if !config.enabled {
-            return Ok(crate::compaction::CompactionOutcome::default());
-        }
-        // At-rest encryption FAIL-CLOSED (#780 phase 2): compaction reads survivors and RE-FRAMES them,
-        // which under encryption requires decrypt-then-re-encrypt under fresh nonces — deferred to phase
-        // 3. Only reached when compaction is ENABLED on an encrypted log (the default-off path returned
-        // above), so a plaintext or a non-compacting encrypted broker is unaffected.
-        if self.at_rest.is_encrypted() {
-            return Err(StorageError::EncryptedMaintenanceUnsupported);
-        }
-        // Finish any transient-fault-deferred roll first (#867) so compaction sees a fully installed
-        // active segment.
-        self.ensure_writable()?;
-        // Never compact on a frozen writer (it has no active segment to protect against, but the
-        // log is degraded; do no extra IO).
-        self.active()?;
-        self.finish_deletions()?;
-        // Feed the trigger the resident sealed-segment metadata (#824) so discovery reads the record
-        // counts already in RAM instead of re-scanning + CRC-validating every sealed segment on each
-        // produce commit. The active slot is included but skipped by `next_run`'s
-        // `id >= active_id` guard (its count is only meaningful once sealed anyway).
-        // #643: an OFFLOADED (REMOTE) segment's bytes are not on local disk, so it can never be a
-        // compaction source. Excluding it here keeps `next_run`'s candidate run to the local
-        // segments (the offloaded set is always the oldest contiguous prefix, so the remaining local
-        // segments still abut), and it upholds the "a segment is either offloaded or compacted, never
-        // concurrently" invariant.
-        //
-        // A segment with damaged records stays as it is: a compacted one could not tell them from the
-        // records that compaction has dropped.
-        let sealed: Vec<crate::compaction::SealedSegmentMeta> = self
-            .segments
-            .iter()
-            .filter(|slot| !self.is_segment_remote(slot.id) && !self.is_segment_damaged(slot.id))
-            .map(|slot| crate::compaction::SealedSegmentMeta {
-                id: slot.id,
-                base_offset: slot.base_offset,
-                record_count: slot.record_count,
-                is_compacted: slot.compacted_covered.is_some(),
-            })
-            .collect();
-        let source_ids = crate::compaction::next_run(config, self.active_id, &sealed);
-        // If there is something in front of them, it can have an older message of a deleted key. As long as it does, the
-        // deletion must stay, because whoever reads the log would take the older message for the current one.
-        let mut config = *config;
-        if source_ids.first() != self.segments.first().map(|slot| &slot.id) {
-            config.tombstone_ttl_ms = u64::MAX;
-        }
-        let config = &config;
-        // Reading the segments again would give the same result, except that tombstones expire.
-        let search = CompactionSearch {
-            config: *config,
-            ids: source_ids.clone(),
-            period: self.clock.now_unix_millis() / config.tombstone_ttl_ms.max(60_000),
-        };
-        if source_ids.is_empty() || self.fruitless_search.as_ref() == Some(&search) {
-            return Ok(crate::compaction::CompactionOutcome::default());
-        }
-        if !crate::compaction::is_worth_it(&self.fs, &self.clock, config, &source_ids)? {
-            self.fruitless_search = Some(search);
-            return Ok(crate::compaction::CompactionOutcome::default());
-        }
-        // The fresh compacted id is strictly greater than ANY id ever used (ADR 0002): a compacted
-        // segment carries a HIGH id but a LOW covered range. The active roll uses the SAME allocator,
-        // so the active segment never collides with a compacted id.
-        let fresh_id = self.next_fresh_segment_id()?;
-        // The new segment is not part of the log until it has replaced its sources.
-        self.leftovers.ids.push(fresh_id);
-        let written =
-            crate::compaction::compact_run(&self.fs, &self.clock, config, &source_ids, fresh_id)
-                .and_then(|outcome| Ok((outcome, self.read_compacted_slot(fresh_id)?)));
-        let (outcome, compacted) = match written {
-            Ok(written) => written,
-            Err(e) => {
-                // The log goes on with the sources, none of which has been touched.
-                let _ = self.finish_deletions();
-                return Err(e);
-            }
-        };
-        self.install_compacted_slot(compacted, &source_ids);
-        // From here on the sources are what is not part of the log.
-        self.leftovers.ids = source_ids;
-        self.finish_deletions()?;
-        Ok(outcome)
-    }
-
-    /// Reads the compacted segment `id` back from the disk, and returns the slot that describes it.
-    fn read_compacted_slot(&self, id: u64) -> Result<SegmentSlot, StorageError> {
-        let reader = SegmentReader::open(self.fs.open(&segment_file_name(id))?)?;
-        let scan = reader.scan_compacted()?;
-        if scan.is_flawed() {
-            return Err(unstable_read(id));
-        }
-        Ok(SegmentSlot::of(&scan))
-    }
-
-    /// Replaces the in-memory slots of the segments `source_ids` with the one of the compacted segment that
-    /// covers them, and adjusts the running byte and count totals so that they stay exact (#337).
-    fn install_compacted_slot(&mut self, compacted: SegmentSlot, source_ids: &[u64]) {
-        self.sealed_record_bytes = self
-            .sealed_record_bytes
-            .saturating_add(compacted.record_bytes);
-        self.total_record_count = self
-            .total_record_count
-            .saturating_add(compacted.record_count);
-        let (sources, mut kept): (Vec<SegmentSlot>, Vec<SegmentSlot>) = self
-            .segments
-            .iter()
-            .partition(|slot| source_ids.contains(&slot.id));
-        for source in sources {
-            self.sealed_record_bytes = self.sealed_record_bytes.saturating_sub(source.record_bytes);
-            self.total_record_count = self.total_record_count.saturating_sub(source.record_count);
-            // EVICT the resident seek index (#483) of each superseded source: its slot is gone, so its dense
-            // index must go too. There is nothing to add: the compacted segment is SPARSE and is never
-            // indexed here, because the read path routes it through the v2 scan.
-            self.evict_segment_index(source.id);
-        }
-        // The slots stay sorted by covered base offset for the binary search.
-        kept.push(compacted);
-        kept.sort_by_key(SegmentSlot::covered_base_offset);
-        self.segments = kept;
-        // REPUBLISH the off-actor read plane (#539), so that its snapshot drops the source files before they
-        // are deleted. The compacted slot is recorded as a fallback marker in the snapshot (the off-actor
-        // plane does not serve the sparse v2 scan), so a read of its covered range routes through the
-        // actor.
-        self.republish_read_plane();
     }
 
     /// The OLDEST retained log offset: the oldest segment's `base_offset`, the first offset still

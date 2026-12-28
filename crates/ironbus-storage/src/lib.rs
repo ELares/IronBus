@@ -3,6 +3,7 @@
 #![warn(missing_docs)]
 
 pub mod admin;
+mod background;
 pub mod checkpoint;
 /// Tiered storage (#643, V2-M10): the [`cold::ColdStore`] seam for offloading cold, immutable SEALED
 /// segments to an object store, its local-directory [`cold::FsColdStore`] backend, the offload

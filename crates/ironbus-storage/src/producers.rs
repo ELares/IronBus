@@ -215,31 +215,29 @@ impl Producers {
         log: &mut Log<F, C>,
         bounds: RetentionBounds,
         protect_below_offset: u64,
-        compaction: &CompactionConfig,
+        compaction: Option<&CompactionConfig>,
     ) -> Housekeeping {
+        let all = Offset::new(u64::MAX);
         if self.saves == 0 {
-            return log.housekeep_messages(bounds, protect_below_offset, compaction);
+            return log.housekeep_messages(bounds, protect_below_offset, compaction, all);
         }
         self.keep_found(log.filesystem());
         // This only deletes what is covered. But it can finish a segment that is in the way and has to go, too.
-        let no_compaction = CompactionConfig::default();
         let covered = self.covered.get();
         let protected = protect_below_offset.min(covered);
-        let mut done = log.housekeep_messages(bounds, protected, &no_compaction);
+        let mut done = log.housekeep_messages(bounds, protected, None, all);
         let is_too_far = log.retention_end(bounds, protect_below_offset) > Some(covered);
-        if self.must_save || is_too_far || self.is_due(log) {
+        let is_waited_for = self.covered < log.active_start()
+            && compaction.is_some_and(|compaction| log.next_pass(compaction, all).is_some());
+        if self.must_save || is_too_far || is_waited_for || self.is_due(log) {
             self.try_to_save(log);
         }
-        // Compaction can wait until the numbers of all messages are saved that it may drop.
-        let compaction = if log.active_start() <= self.covered {
-            compaction
-        } else {
-            &no_compaction
-        };
-        let more = log.housekeep_messages(bounds, protect_below_offset, compaction);
+        // Compaction may only drop messages whose numbers are saved.
+        let more = log.housekeep_messages(bounds, protect_below_offset, compaction, self.covered);
         done.reaped.segments_reaped += more.reaped.segments_reaped;
         done.reaped.bytes_reaped += more.reaped.bytes_reaped;
         done.failed = done.failed.or(more.failed);
+        done.is_busy = more.is_busy;
         done
     }
 
@@ -563,9 +561,9 @@ fn read_old_file<F: Filesystem>(fs: &F) -> Result<Option<Vec<SavedProducer>>, St
 mod tests {
     use super::*;
     use crate::checkpoint::checkpoint_damaged_total;
+    use crate::compaction::CompactionMode;
     use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
-    use crate::limited::LimitedFs;
     use crate::log::{track_producers, Append, LogConfig};
     use crate::naming::segment_file_name;
     use crate::sim::SplitMix64;
@@ -702,13 +700,21 @@ mod tests {
             self.log.housekeep(bounds, u64::MAX, &compaction)
         }
 
-        /// Whether the housekeeping has compacted anything.
+        /// Whether the housekeeping has compacted anything. As in a broker, that takes many calls.
         fn compact(&mut self) -> bool {
             let segments = self.log.segment_count();
-            let compaction = CompactionConfig::enabled();
-            let done = self.log.housekeep(KEEP_ALL, 0, &compaction);
-            assert!(done.failed.is_none());
-            self.log.segment_count() < segments
+            let compaction = CompactionConfig {
+                mode: CompactionMode::InSteps,
+                ..CompactionConfig::enabled()
+            };
+            for _ in 0..50 {
+                let done = self.log.housekeep(KEEP_ALL, 0, &compaction);
+                assert!(done.failed.is_none());
+                if !done.is_busy {
+                    return self.log.segment_count() < segments;
+                }
+            }
+            panic!("the compaction does not come to an end");
         }
 
         /// Fills the newest segment with messages that have this key and no number.
@@ -953,13 +959,13 @@ mod tests {
         assert_eq!(broker.producers().covered, Offset::new(1));
     }
 
-    /// Compaction drops messages, so it waits until their numbers are saved. This also counts for the newest segment if the
-    /// disk was too full to begin another one.
+    /// Compaction drops messages, so their numbers are saved before that. If this fails, it only drops those whose numbers were
+    /// saved before.
     #[test]
     fn a_compaction_takes_no_number_away() {
-        for is_saved in [false, true] {
+        for can_save in [false, true] {
             let inner = InMemoryFs::new();
-            let (disk, space) = LimitedFs::new(inner.clone(), 1 << 20);
+            let (disk, control) = FaultFs::new(inner.clone());
             let mut broker = Broker::start(disk);
             // With such an id, a save is not due after a single segment.
             let id = "a".repeat(200);
@@ -970,17 +976,19 @@ mod tests {
             broker.log.save_producers().unwrap();
             broker.publish_with(&id, 1, 4, b"key", b"").unwrap();
             broker.fill_segment(b"key");
-            space.set_free(0);
-            let refused = broker.log.append(&message(b"key", b"", b""));
-            assert!(refused.is_err_and(|e| e.is_at_capacity()));
-            assert_eq!(broker.log.active_start(), broker.log.next_offset());
-            space.set_free(1 << 20);
-            if is_saved {
-                broker.log.save_producers().unwrap();
+            broker.log.seal_active_segment().unwrap();
+
+            let (saves, messages) = (broker.producers().saves, broker.log.durable_record_count());
+            if !can_save {
+                control.fail_change_on(1);
             }
-            assert_eq!(broker.compact(), is_saved);
+            broker.compact();
+            assert!(!control.is_failure_pending());
+            assert_eq!(broker.producers().saves > saves, can_save);
+            let dropped = messages - broker.log.durable_record_count();
+            assert_eq!(dropped, if can_save { messages - 1 } else { 3 });
             let broker = Broker::start_with(inner, config(), broker.published);
-            assert_eq!(broker.numbers(), broker.expected(), "{is_saved}");
+            assert_eq!(broker.numbers(), broker.expected(), "{can_save}");
         }
     }
 

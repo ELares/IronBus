@@ -733,9 +733,9 @@ so that the segments no longer follow each other, the log is not opened (`Segmen
 and nothing is changed.
 
 All of this is a function of the bytes on the disk (I4), and the end of the log never moves back.
-It is tested in `crates/ironbus-storage/tests/compaction_crash.rs` and `housekeeping.rs` (crashes
-at every step) and `damaged_compacted.rs` (damage in every byte, and thousands of random
-combinations).
+It is tested in `compaction.rs`, `compaction_crash.rs` and `housekeeping.rs` (crashes at every step)
+and in `damaged_compacted.rs` (damage in every byte, and thousands of random combinations), all in
+`crates/ironbus-storage/tests/`.
 
 ---
 

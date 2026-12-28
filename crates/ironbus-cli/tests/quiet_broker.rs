@@ -5,9 +5,11 @@
 mod broker;
 
 use broker::{message, Broker, PATIENCE};
+use ironbus_client::Client;
+use ironbus_proto::message::{PubBody, PubDedup};
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn metrics(health: &str) -> String {
     let mut request = TcpStream::connect(health).unwrap();
@@ -50,4 +52,62 @@ fn a_broker_does_what_is_due_without_a_request() {
         });
         assert!(is_done, "{level}");
     }
+}
+
+/// A thread compacts what the broker finds at the start. Each of its steps begins when the broker looks after it. The messages
+/// have numbers, so the broker also has to save these before it drops any.
+#[test]
+fn a_broker_compacts_its_log_without_a_request() {
+    let data = tempfile::tempdir().unwrap();
+    let small = [
+        "--max-segment-bytes",
+        "4096",
+        "--compression",
+        "none",
+        "--durability-level",
+        "interval",
+    ];
+    let broker = Broker::start(data.path(), &small);
+    let mut client = broker.connect();
+    let publish = |client: &mut Client, number: u32| {
+        let message = PubBody {
+            key: &[b"abcde"[number as usize % 5]],
+            dedup: Some(PubDedup {
+                producer_id: b"producer",
+                epoch: 1,
+                msg_id: b"",
+                seq: Some(number.into()),
+            }),
+            ..message(&[7; 100])
+        };
+        client.produce_dedup(&message).unwrap()
+    };
+    for number in 0..400 {
+        publish(&mut client, number);
+    }
+    drop(client);
+    broker.stop();
+    let count_segments = || {
+        let files = std::fs::read_dir(data.path()).unwrap();
+        let names = files.map(|file| file.unwrap().file_name());
+        names
+            .filter(|name| name.to_string_lossy().starts_with("seg-"))
+            .count()
+    };
+    assert!(count_segments() > 10);
+
+    let broker = Broker::start(data.path(), &[&small[..], &["--compact"]].concat());
+    let start = Instant::now();
+    // One has what is left, and one is for new messages.
+    while count_segments() > 2 {
+        assert!(start.elapsed() < PATIENCE, "{} segments", count_segments());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut client = broker.connect();
+    assert!(publish(&mut client, 399).duplicate);
+    client.subscribe("readers").unwrap();
+    let messages = client.fetch(1000).unwrap().messages;
+    let last: Vec<_> = messages.iter().rev().take(5).map(|m| m.offset).collect();
+    assert_eq!(last, [399, 398, 397, 396, 395]);
+    assert!(messages.len() < 50, "{}", messages.len());
 }

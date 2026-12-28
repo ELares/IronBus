@@ -312,6 +312,9 @@ pub struct RamFootprintConfig {
     /// (a maximal-frame count charge otherwise). Lets an operator tune the prepared-payload RAM ceiling
     /// precisely instead of paying a full maximal frame per slot.
     pub max_prepared_bytes: u64,
+    /// What the compaction needs
+    /// ([`CompactionConfig::memory_bytes`](ironbus_storage::compaction::CompactionConfig::memory_bytes)).
+    pub compaction_bytes: u64,
 }
 
 /// The worst-case STEADY-STATE bounded-buffer footprint (in bytes) the configured caps imply,
@@ -381,6 +384,8 @@ pub struct RamFootprintConfig {
 ///
 ///   The broker also remembers what became of the last transactions ([`TxnConfig::results_for`]), with
 ///   [`TXN_RESULT_BYTES`] for each.
+/// - **Term 8, compaction.** What it needs for the keys that it remembers during a pass, and for reading and writing. Only
+///   one log is compacted at a time.
 ///
 /// NOT counted here, and WHY (this is the honest boundary of what the guard can prove):
 ///
@@ -508,6 +513,7 @@ pub fn worst_case_buffer_bytes(config: &RamFootprintConfig) -> u64 {
         .saturating_add(term6_numbered)
         .saturating_add(term7_prepared)
         .saturating_add(term7_results)
+        .saturating_add(config.compaction_bytes)
 }
 
 /// The verdict of the refuse-to-boot RAM guard for a configuration ([`fits_under_ram_ceiling`]).
@@ -576,7 +582,10 @@ mod tests {
     use ironbus_core::lease::{Claim, ExtendOutcome, LeaseConfig, LeaseTable};
     use ironbus_core::ttl::Deadline;
     use ironbus_core::txn::{TxnOutcome, TxnTable};
-    use ironbus_core::types::Offset;
+    use ironbus_core::types::{Offset, RecordFlags};
+    use ironbus_storage::compaction::{CompactionConfig, CompactionMode};
+    use ironbus_storage::fs::InMemoryFs;
+    use ironbus_storage::log::{Append, Log, LogConfig, RetentionBounds};
 
     /// The edge-tiny preset (`docs/EDGE_CONSTRAINTS.md` / `docs/RAM_BUDGET.md`): 32 connections,
     /// 8 / 256 KiB consumer credits, 64 groups, 256 in-flight, under a 64 MiB ceiling.
@@ -603,6 +612,7 @@ mod tests {
             max_prepared: 2,
             // The exact byte budget is OFF (#958): edge-tiny fits via the lowered count cap alone.
             max_prepared_bytes: 0,
+            compaction_bytes: 0,
         }
     }
 
@@ -760,6 +770,7 @@ mod tests {
             dedup_max_ids: 1024,
             max_prepared: 2,
             max_prepared_bytes: 0,
+            compaction_bytes: 0,
         };
         assert!(matches!(
             fits_under_ram_ceiling(&cfg),
@@ -789,6 +800,7 @@ mod tests {
             dedup_max_ids: 0,
             max_prepared: 0, // prepared cap off (floored to 1 elsewhere): isolate the term-1 charge
             max_prepared_bytes: 0, // byte budget OFF: isolate the term-1 charge
+            compaction_bytes: 0,
         };
         let worst = worst_case_buffer_bytes(&cfg);
         // Term 1 alone is `max_connections * consumer_credit * MAX_FRAME_LEN`; the whole worst case is
@@ -822,6 +834,7 @@ mod tests {
             dedup_max_ids: 1024,
             max_prepared: 2,
             max_prepared_bytes: 0,
+            compaction_bytes: 0,
         };
         let high_count = RamFootprintConfig {
             consumer_credit: u64::from(ironbus_core::backpressure::DEFAULT_CREDIT_CEILING),
@@ -1222,5 +1235,49 @@ mod tests {
         assert_eq!(ram_headroom_ratio_permille(100, None), UNAVAILABLE);
         assert_eq!(rss_over_cap_ratio_permille(0, Some(40)), UNAVAILABLE);
         assert_eq!(rss_over_cap_ratio_permille(100, None), UNAVAILABLE);
+    }
+
+    /// While a pass goes on, it remembers a key for each message. This has as many of them as it can remember.
+    #[test]
+    fn a_compaction_takes_no_more_than_the_budget_counts() {
+        let config = LogConfig {
+            max_segment_bytes: 100_000,
+            ..LogConfig::default()
+        };
+        let clock = ironbus_core::clock::ManualClock::new();
+        let mut log = Log::open(InMemoryFs::new(), clock, config).unwrap();
+        let compaction = CompactionConfig {
+            max_keys: CompactionConfig::keys_in(100_000),
+            mode: CompactionMode::InSteps,
+            ..CompactionConfig::enabled()
+        };
+        assert_eq!(compaction.max_keys, 7 << 8);
+        for key in 0..10_000u32 {
+            let message = Append {
+                timestamp_ms: 1,
+                flags: RecordFlags::EMPTY,
+                key: &key.to_le_bytes(),
+                headers: b"",
+                payload: b"payload",
+            };
+            log.append(&message).unwrap();
+        }
+        log.sync().unwrap();
+        let (done, bytes) =
+            bytes_kept(|| log.housekeep(RetentionBounds::default(), 0, &compaction));
+        assert!(done.is_busy && done.failed.is_none(), "{done:?}");
+        let bytes = u64::try_from(bytes).unwrap();
+        let counted = compaction.memory_bytes();
+        assert!((50_000..=counted).contains(&bytes), "{bytes} of {counted}");
+
+        let compacting = RamFootprintConfig {
+            compaction_bytes: counted,
+            ..edge_tiny_footprint()
+        };
+        let more = worst_case_buffer_bytes(&compacting);
+        assert_eq!(
+            more,
+            worst_case_buffer_bytes(&edge_tiny_footprint()) + counted
+        );
     }
 }

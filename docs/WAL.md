@@ -447,25 +447,20 @@ log, and writes the checkpoint first that keeps the positions of its streams.
 
 ### Optional key-based compaction (#337): the opposite of the reaper
 
-Compaction is the IMPLEMENTED, OPT-IN, OFF-BY-DEFAULT counterpart to the reaper. The reaper
-deletes WHOLE sealed segments by age/size/count, cheaply, never looking inside. The COMPACTOR
-(`Log::maybe_compact` over `crate::compaction`) looks INSIDE a run of adjacent dirty sealed
-segments, keeps the latest record per key (plus a tombstone within its 24h TTL, plus every
-keyless record), and rewrites only those SURVIVORS into a fresh `version=2` compacted segment,
-KEEPING each survivor's ORIGINAL offset and sequence. The result is a SPARSE offset range:
-offsets are never renumbered or reused, so I5 holds (it removes offsets, never invents one). It
-is for changelog/state-snapshot topics, costs CPU and flash, and so is OFF by default.
+The reaper deletes whole segments, by age, size or number, and never looks inside them.
+Compaction looks inside: with `serve --compact`, which is off by default, the broker only keeps
+the last message of each key, and all messages without one. It writes what is left of some
+finished segments into a new one, with `version` 2, and then deletes the old ones. Each message
+keeps its offset and its sequence number. So the offsets of the log get gaps, but none is ever
+used twice (I5).
 
-The clean is write-new-then-retire-originals whose SINGLE commit point is the durable appearance
-of the new compacted segment (the directory fsync), after which the originals are
-unlink-then-dir-fsynced (the same drain-safe discipline the reaper uses). A crash at any step
-recovers deterministically: the originals win before the commit, the compacted segment after,
-never a torn mix. Recovery resolves an overlapping range from the v2 covered-range footer
-metadata, with no manifest. It runs OFF the hot path (only sealed segments, only a new file,
-never the active segment), so it never races or blocks an append. The order with retention is
-fixed (`compact_and_delete`): the cheap whole-segment reaper runs FIRST, then the compactor. The
-full design, the survivor rules, and the crash-recovery argument are in
-[COMPACTION.md](COMPACTION.md); the v2 byte layout is in [CONTRACTS.md](CONTRACTS.md).
+The new segment counts as soon as its folder has been synced, and a crash at any step leaves
+either the old ones or the new one. There is no manifest: each compacted segment says which
+offsets it stands for, and a start finds out from the files which ones count. The active segment
+is never compacted, and retention always comes first.
+
+The rules and all steps are in [COMPACTION.md](COMPACTION.md), the bytes in
+[CONTRACTS.md](CONTRACTS.md), and what a start does in [RECOVERY.md](RECOVERY.md).
 
 ---
 

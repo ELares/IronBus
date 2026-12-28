@@ -7,11 +7,13 @@
 //! ([`Engine::rest_time`]).
 
 use super::logs::LogId;
-use super::Engine;
+use super::{DiskFullPolicy, Engine};
 use ironbus_core::clock::Clock;
 use ironbus_core::partition::PartitionIndex;
+use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::RetentionBounds;
+use ironbus_storage::streamset::StreamId;
 use ironbus_storage::txn::TxnStore;
 use std::time::Duration;
 
@@ -24,6 +26,9 @@ const SHORTEST_ROUND_MILLIS: u64 = 1_000;
 /// A request does not have to wait much longer than this because of such a round.
 const AT_ONCE_NANOS: u64 = 5_000_000;
 
+/// While a compaction goes on in the background, the broker looks after it so often. Each of its steps begins with such a look.
+const COMPACTION_LOOK_NANOS: u64 = 20_000_000;
+
 /// The broker always rests for so long, so it never takes a whole processor when there are no requests.
 const SHORTEST_REST: Duration = Duration::from_millis(1);
 
@@ -34,6 +39,14 @@ pub(super) struct Round {
     left: Vec<LogId>,
     /// When the next one begins, on the monotonic clock.
     next_at: u64,
+}
+
+/// The log that is being compacted in the background. There is only one at a time.
+#[derive(Debug, Default)]
+pub(super) struct Compacting {
+    log: Option<LogId>,
+    /// When the broker looks after it again, on the monotonic clock.
+    look_at: u64,
 }
 
 impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
@@ -54,6 +67,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             self.sweep_idle_groups(now);
             self.sweep_l2_confirm_timeouts();
         }
+        if now >= self.compacting.look_at {
+            // It can have been closed. Then this was the last look.
+            if let Some(log) = self.compacting.log.take() {
+                self.clean_log(&log);
+                self.compacting.look_at = now.saturating_add(COMPACTION_LOOK_NANOS);
+            }
+        }
         while let Some(log) = self.round.left.pop() {
             self.clean_log(&log);
             if self.log.now_monotonic().saturating_sub(now) >= AT_ONCE_NANOS {
@@ -67,6 +87,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let mut due_at = self.round.next_at;
         if !self.round.left.is_empty() {
             due_at = 0;
+        }
+        if self.compacting.log.is_some() {
+            due_at = due_at.min(self.compacting.look_at);
         }
         if let Some(at) = self.txn.as_ref().and_then(TxnStore::due_at) {
             due_at = due_at.min(at);
@@ -107,6 +130,32 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }));
         }
         logs
+    }
+
+    /// Remembers whether a log is being compacted in the background: that of `stream`, or of one of its parts.
+    pub(super) fn track_compaction(
+        &mut self,
+        stream: &StreamId,
+        part: Option<u32>,
+        is_going_on: bool,
+    ) {
+        let known = self.compacting.log.as_ref();
+        let is_known = known.is_some_and(|log| log.stream == *stream && log.part == part);
+        if is_going_on != is_known {
+            self.compacting.log = is_going_on.then(|| LogId {
+                stream: stream.clone(),
+                part,
+            });
+        }
+    }
+
+    /// How the logs are compacted at the moment.
+    pub(super) fn current_compaction(&self) -> CompactionConfig {
+        CompactionConfig {
+            // Otherwise, the oldest messages make room for new ones.
+            when_full: self.disk_full_policy == DiskFullPolicy::DropNew,
+            ..self.compaction
+        }
     }
 
     /// Does for one log what otherwise happens when a message is published to it. It can have been closed in the meantime.
