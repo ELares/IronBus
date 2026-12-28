@@ -170,26 +170,28 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // If only a part of it can be removed, whoever saves it next has to write all of it again.
             group.must_save = true;
         }
-        if name != DEFAULT_GROUP || !log.stream.is_default() {
-            self.remove_files_of(log, name)?;
-            self.forget_for_good(log, name);
-            return Ok(());
-        }
-        // This one is always there, and so are its files. So a new one takes its place.
-        self.attempts_checkpoint.clear()?;
-        self.checkpoint.clear()?;
-        (self.last_checkpointed, self.last_attempts_checkpointed) = (0, 0);
+        self.remove_files_of(log, name)?;
         self.forget_for_good(log, name);
-        let new = WorkGroup::new(self.lease_config, self.log.now_monotonic());
-        self.groups.insert(name.to_string(), new);
+        if name == DEFAULT_GROUP && log.stream.is_default() {
+            // This one is always there. So a new one takes its place.
+            let new = WorkGroup::new(self.lease_config, self.log.now_monotonic());
+            self.groups.insert(name.to_string(), new);
+        }
         Ok(())
     }
 
-    /// Removes the files of the group `name` of `log`.
+    /// Removes what the disk says about the group `name` of `log`.
     ///
     /// The position goes last. With delivery counts alone, a start takes a group for one that has not confirmed anything
     /// yet, and retention keeps all messages for it.
-    fn remove_files_of(&self, log: &LogId, name: &str) -> Result<(), EngineError> {
+    pub(super) fn remove_files_of(&mut self, log: &LogId, name: &str) -> Result<(), EngineError> {
+        if name == DEFAULT_GROUP && log.stream.is_default() {
+            // These files are always there.
+            self.attempts_checkpoint.clear()?;
+            self.checkpoint.clear()?;
+            (self.last_checkpointed, self.last_attempts_checkpointed) = (0, 0);
+            return Ok(());
+        }
         self.in_dir_of(log, |dir| {
             for file in [group_attempts_name(name), group_checkpoint_name(name)] {
                 if dir.exists(&file)? {
@@ -204,11 +206,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// The group `name` of `log` is not on the disk any more. Now the rest of the broker forgets it, too.
     fn forget_for_good(&mut self, log: &LogId, name: &str) {
+        self.forget_position(log, name);
+        self.forget_group(log, name);
+        self.forget_in_metrics(log, name);
+    }
+
+    /// The disk does not say any more how far the group `name` of `log` is.
+    pub(super) fn forget_position(&mut self, log: &LogId, name: &str) {
         if let Some((_, saved)) = self.groups_of_mut(log) {
             saved.remove(name);
         }
-        self.forget_group(log, name);
-        self.forget_in_metrics(log, name);
     }
 
     /// The group `name` of `log` is gone, and does not come back. Otherwise, its lag would grow for good, and its name would

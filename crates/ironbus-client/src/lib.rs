@@ -1737,6 +1737,8 @@ pub struct Client {
     /// `Info` echoed the confirmation. Gates the ephemeral subscribe locally: an OLD server never
     /// confirms, so the client fails typed instead of silently binding a durable group.
     ephemeral_groups_enabled: bool,
+    /// Whether the broker knows how to start a new group with the new messages. An older one would send it all old ones.
+    knows_only_new: bool,
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (#543, V2-M1),
     /// echoed in `Info`, or `None` if the server did not echo one (an old server, or it defaulted to
     /// Tier-W). A subscription that does not pick its own tier consumes at this default server-side.
@@ -1798,6 +1800,7 @@ impl Client {
             deliver_batch_enabled: false,
             streams_enabled: false,
             ephemeral_groups_enabled: false,
+            knows_only_new: false,
             negotiated_default_tier: None,
             inbox_bound: false,
         };
@@ -1897,6 +1900,7 @@ impl Client {
         // client uses only the default-stream verbs (#588).
         client.streams_enabled = info.streams;
         client.ephemeral_groups_enabled = info.ephemeral_groups;
+        client.knows_only_new = info.only_new;
         Ok(client)
     }
 
@@ -3104,11 +3108,11 @@ impl Client {
         group: &str,
         config: &StreamConsumerConfig,
     ) -> Result<StreamingConsumer<'a>, ClientError> {
-        self.subscribe_with(&SubToBody {
-            stream_id: stream.as_bytes(),
-            group: group.as_bytes(),
+        let options = config.start.options();
+        self.check_options(&options)?;
+        self.send_sub_to(&SubToBody {
             streaming: true,
-            ..SubToBody::default()
+            ..options.to(stream, group)
         })?;
         let start = self.find_start(config.start)?;
         Ok(StreamingConsumer {
@@ -3129,7 +3133,7 @@ impl Client {
         let nothing = StreamFetchBody::default();
         let fetch = match start {
             StreamStart::Offset(offset) => return Ok(offset),
-            StreamStart::GroupPosition => StreamFetchBody {
+            StreamStart::GroupPosition | StreamStart::OnlyNew => StreamFetchBody {
                 from_position: true,
                 ..nothing
             },
@@ -3904,11 +3908,7 @@ impl Client {
     /// negotiated, an unknown stream, or a malformed name), [`ClientError::Body`] on an over-large
     /// field, or a frame/connection error.
     pub fn subscribe_to(&mut self, stream: &str, group: &str) -> Result<(), ClientError> {
-        self.subscribe_with(&SubToBody {
-            stream_id: stream.as_bytes(),
-            group: group.as_bytes(),
-            ..SubToBody::default()
-        })
+        self.subscribe_with(stream, group, &SubscribeOptions::default())
     }
 
     /// Reads one partition of `stream` from now on, as a member of `group` (#693). The first partition has the number 0, and
@@ -3927,18 +3927,37 @@ impl Client {
         partition: u32,
         group: &str,
     ) -> Result<(), ClientError> {
-        self.subscribe_with(&SubToBody {
-            stream_id: stream.as_bytes(),
-            group: group.as_bytes(),
+        let options = SubscribeOptions {
             partition: Some(partition),
-            ..SubToBody::default()
-        })
+            ..SubscribeOptions::default()
+        };
+        self.subscribe_with(stream, group, &options)
     }
 
-    fn subscribe_with(&mut self, to: &SubToBody<'_>) -> Result<(), ClientError> {
+    fn send_sub_to(&mut self, to: &SubToBody<'_>) -> Result<(), ClientError> {
         let mut body = Vec::new();
         encode_sub_to(to, &mut body).map_err(ClientError::Body)?;
         self.call_ok(FrameType::SubTo, &body)
+    }
+
+    /// Reads `stream` from now on as a member of `group`, as `options` say. An empty `stream` is the default stream.
+    ///
+    /// # Errors
+    /// [`ClientError::CapabilityNotNegotiated`] if the broker is too old for one of the options, [`ClientError::Server`] if it
+    /// refuses the subscription, for example because there is no such stream, or another error if the connection fails.
+    pub fn subscribe_with(
+        &mut self,
+        stream: &str,
+        group: &str,
+        options: &SubscribeOptions,
+    ) -> Result<(), ClientError> {
+        self.check_options(options)?;
+        self.send_sub_to(&options.to(stream, group))
+    }
+
+    /// Whether the broker knows what `options` ask for.
+    fn check_options(&self, options: &SubscribeOptions) -> Result<(), ClientError> {
+        options.check(self.ephemeral_groups_enabled, self.knows_only_new)
     }
 
     /// Subscribes this connection's consume path to an EPHEMERAL work-group (#771, V2-M1): a
@@ -3948,7 +3967,8 @@ impl Client {
     /// never resurrect across a broker restart and never pins retention once gone. At-least-once
     /// holds WITHIN this subscription's lifetime only: leases, redelivery, max-deliver, and
     /// dead-lettering behave normally while subscribed, but a disconnect discards the group's
-    /// position and a re-subscribe starts a FRESH group at the earliest retained offset. An EMPTY
+    /// position and a re-subscribe starts a FRESH group at the earliest retained offset, or with the new messages if
+    /// [`Client::subscribe_with`] asks for it. An EMPTY
     /// `stream` targets the default stream; a NAMED stream must already exist. The group name is
     /// required (the default/empty group cannot be ephemeral) and must not conflict with a durable
     /// group's live state or on-disk checkpoints (`ERR_EPHEMERAL_GROUP_CONFLICT`).
@@ -3966,17 +3986,11 @@ impl Client {
     /// durability-mode conflict), [`ClientError::Body`] on an over-large field, or a
     /// frame/connection error.
     pub fn subscribe_ephemeral(&mut self, stream: &str, group: &str) -> Result<(), ClientError> {
-        if !self.ephemeral_groups_enabled {
-            return Err(ClientError::CapabilityNotNegotiated(
-                "ephemeral consumer groups (#771)",
-            ));
-        }
-        self.subscribe_with(&SubToBody {
-            stream_id: stream.as_bytes(),
-            group: group.as_bytes(),
+        let options = SubscribeOptions {
             ephemeral: true,
-            ..SubToBody::default()
-        })
+            ..SubscribeOptions::default()
+        };
+        self.subscribe_with(stream, group, &options)
     }
 
     // ---- subject-addressed routing (#585, M2-I9) ----
@@ -4118,7 +4132,7 @@ impl Client {
     /// negotiated, an unbound/ambiguous/malformed/wildcard subject), [`ClientError::Body`] on an
     /// over-large field, or a frame/connection error.
     pub fn subscribe_subject(&mut self, subject: &str, group: &str) -> Result<(), ClientError> {
-        self.subscribe_subject_with_mode(subject, group, 0)
+        self.subscribe_subject_with(subject, group, &SubjectOptions::default())
     }
 
     /// Subscribes this connection's consume path with a per-subject FILTER (#594): a `SubSubject`
@@ -4146,24 +4160,39 @@ impl Client {
         pattern: &str,
         group: &str,
     ) -> Result<(), ClientError> {
-        self.subscribe_subject_with_mode(pattern, group, 1)
+        let options = SubjectOptions {
+            filtered: true,
+            ..SubjectOptions::default()
+        };
+        self.subscribe_subject_with(pattern, group, &options)
     }
 
-    /// The shared `SubSubject` sender behind [`Client::subscribe_subject`] (`filter_mode = 0`, the
-    /// single-home literal subscribe) and [`Client::subscribe_subject_filtered`] (`filter_mode = 1`,
-    /// the #594 per-subject filtered bind), so the two paths can never drift on the wire shape.
-    fn subscribe_subject_with_mode(
+    /// Reads the messages of a subject from now on as a member of `group`, as `options` say: as
+    /// [`Client::subscribe_subject`], or as [`Client::subscribe_subject_filtered`].
+    ///
+    /// # Errors
+    /// As these two, and [`ClientError::CapabilityNotNegotiated`] if the broker is too old for one of the options.
+    pub fn subscribe_subject_with(
         &mut self,
         subject: &str,
         group: &str,
-        filter_mode: u8,
+        options: &SubjectOptions,
     ) -> Result<(), ClientError> {
+        // By subject, both options are new. An older broker can know ephemeral groups, but not here.
+        SubscribeOptions {
+            ephemeral: options.ephemeral,
+            only_new: options.only_new,
+            ..SubscribeOptions::default()
+        }
+        .check(self.knows_only_new, self.knows_only_new)?;
         let mut body = Vec::new();
         encode_sub_subject(
             &SubSubjectBody {
                 subject: subject.as_bytes(),
                 group: group.as_bytes(),
-                filter_mode,
+                filter_mode: u8::from(options.filtered),
+                ephemeral: options.ephemeral,
+                only_new: options.only_new,
             },
             &mut body,
         )
@@ -4781,18 +4810,93 @@ impl Default for StreamConsumerConfig {
     }
 }
 
+/// How a consumer joins a group with [`Client::subscribe_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubscribeOptions {
+    /// The partition to read, in a stream that has partitions ([`Client::subscribe_to_partition`]).
+    pub partition: Option<u32>,
+    /// Whether the group is only there as long as it has consumers ([`Client::subscribe_ephemeral`]).
+    pub ephemeral: bool,
+    /// Whether the group only gets the messages that are published from now on, if there is no such group yet. Without this,
+    /// a new group starts with the first message that the stream still has.
+    ///
+    /// A group that is there goes on where it is, so a consumer can ask for this each time it starts: it misses nothing
+    /// that comes while it is away, unless the group is ephemeral.
+    pub only_new: bool,
+}
+
+impl SubscribeOptions {
+    /// The request with these options.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn to<'a>(&self, stream: &'a str, group: &'a str) -> SubToBody<'a> {
+        SubToBody {
+            stream_id: stream.as_bytes(),
+            group: group.as_bytes(),
+            partition: self.partition,
+            ephemeral: self.ephemeral,
+            only_new: self.only_new,
+            streaming: false,
+        }
+    }
+
+    /// Returns an error if the broker does not know what these options ask for. It would ignore that, and the consumer would
+    /// not hear of it.
+    ///
+    /// # Errors
+    /// [`ClientError::CapabilityNotNegotiated`].
+    #[doc(hidden)]
+    pub fn check(&self, knows_ephemeral: bool, knows_only_new: bool) -> Result<(), ClientError> {
+        let unknown = if self.ephemeral && !knows_ephemeral {
+            "ephemeral consumer groups (#771)"
+        } else if self.only_new && !knows_only_new {
+            "a new group that starts with the new messages"
+        } else {
+            return Ok(());
+        };
+        Err(ClientError::CapabilityNotNegotiated(unknown))
+    }
+}
+
+/// How a consumer joins a group with [`Client::subscribe_subject_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubjectOptions {
+    /// Whether the group only gets the messages with a subject that matches, which can be a pattern
+    /// ([`Client::subscribe_subject_filtered`]). Otherwise, it gets all messages of the stream that the subject belongs to.
+    pub filtered: bool,
+    /// As [`SubscribeOptions::ephemeral`].
+    pub ephemeral: bool,
+    /// As [`SubscribeOptions::only_new`].
+    pub only_new: bool,
+}
+
 /// Where a [`StreamingConsumer`] starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StreamStart {
     /// Where the group has got to with its commits. A new group starts with the first message of the stream.
     #[default]
     GroupPosition,
+    /// Where the group has got to with its commits. A new group starts with the messages that are published from now on
+    /// ([`SubscribeOptions::only_new`]).
+    OnlyNew,
     /// At this offset, whatever the group has committed: 0 is the first message of the stream. Commits never move the group
     /// back, so it stays where it is until the consumer gets past that.
     Offset(u64),
     /// At the first message with this time or a later one, in milliseconds since the Unix epoch. If there is none, the
     /// consumer gets the messages that are published from now on.
     Time(u64),
+}
+
+impl StreamStart {
+    /// How the consumer joins its group.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn options(self) -> SubscribeOptions {
+        SubscribeOptions {
+            only_new: self == StreamStart::OnlyNew,
+            ..SubscribeOptions::default()
+        }
+    }
 }
 
 /// One batch handed back by [`StreamingConsumer::next_batch`]: the contiguous run of streaming
@@ -7520,18 +7624,12 @@ toYtkjmdU2eQ2pK/3gM=
         let mut body = Vec::new();
         ironbus_proto::message::encode_info(
             &ironbus_proto::message::InfoBody {
-                ephemeral_groups: false,
                 credit: None,
                 credit_bytes: Some(ironbus_proto::message::CreditAdvert {
                     negotiated,
                     cap: negotiated,
                 }),
-                gap_marker: false,
-                default_ack_level: None,
-                streaming: false,
-                default_tier: None,
-                deliver_batch: false,
-                streams: false,
+                ..ironbus_proto::message::InfoBody::default()
             },
             &mut body,
         );
@@ -7576,15 +7674,10 @@ toYtkjmdU2eQ2pK/3gM=
         let mut body = Vec::new();
         ironbus_proto::message::encode_info(
             &ironbus_proto::message::InfoBody {
-                ephemeral_groups: false,
                 credit: None,
                 credit_bytes: None,
                 gap_marker: true,
-                default_ack_level: None,
-                streaming: false,
-                default_tier: None,
-                deliver_batch: false,
-                streams: false,
+                ..ironbus_proto::message::InfoBody::default()
             },
             &mut body,
         );
@@ -10696,6 +10789,151 @@ toYtkjmdU2eQ2pK/3gM=
         drop(third);
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
+    }
+
+    /// However the consumer says what it reads. If the group is there already, it goes on where it is.
+    #[test]
+    fn a_new_group_can_start_with_the_new_messages() {
+        let (addr, shutdown, handle) = start_server();
+        let mut producer = Client::connect(addr).unwrap();
+        producer.bind_subject("orders", "orders.*").unwrap();
+        let mut publish = |payload: &'static [u8]| {
+            let message = txn_pub(payload);
+            producer.publish_subject("orders.new", &message).unwrap()
+        };
+        let only_new = SubscribeOptions {
+            only_new: true,
+            ..SubscribeOptions::default()
+        };
+        let ephemeral = SubscribeOptions {
+            ephemeral: true,
+            ..only_new
+        };
+        let subject = |filtered| SubjectOptions {
+            filtered,
+            ephemeral: false,
+            only_new: true,
+        };
+        let brief = SubjectOptions {
+            ephemeral: true,
+            ..subject(true)
+        };
+        let join = |name: &str| {
+            let mut c = Client::connect(addr).unwrap();
+            match name {
+                "stream" => c.subscribe_with("orders", name, &only_new),
+                "ephemeral" => c.subscribe_with("orders", name, &ephemeral),
+                "subject" => c.subscribe_subject_with("orders.new", name, &subject(false)),
+                "brief" => c.subscribe_subject_with("orders.new", name, &brief),
+                _ => c.subscribe_subject_with("orders.*", name, &subject(true)),
+            }
+            .unwrap();
+            c
+        };
+        let payloads = |messages: &[Message]| -> Vec<Vec<u8>> {
+            messages.iter().map(|m| m.payload.clone()).collect()
+        };
+
+        publish(b"old");
+        let names = ["stream", "ephemeral", "subject", "filter", "brief"];
+        let mut consumers = names.map(join);
+        let mut client = Client::connect(addr).unwrap();
+        let config = StreamConsumerConfig {
+            start: StreamStart::OnlyNew,
+            ..StreamConsumerConfig::default()
+        };
+        let mut streaming = client
+            .streaming_consumer_with("orders", "streaming", &config)
+            .unwrap();
+        publish(b"new");
+        for (name, consumer) in names.iter().zip(&mut consumers) {
+            let messages = consumer.fetch(10).unwrap().messages;
+            assert_eq!(payloads(&messages), [b"new"], "{name}");
+            assert!(consumer
+                .ack(messages[0].offset, messages[0].generation)
+                .unwrap());
+        }
+        let batch = streaming.next_batch().unwrap();
+        assert_eq!(payloads(&batch.messages), [b"new"]);
+        streaming.finish().unwrap();
+        drop((client, consumers));
+
+        publish(b"newer");
+        for name in names {
+            let messages = join(name).fetch(10).unwrap().messages;
+            // An ephemeral group is new each time.
+            let is_new = matches!(name, "ephemeral" | "brief");
+            let expected = [b"newer".to_vec()];
+            assert_eq!(
+                payloads(&messages),
+                expected[usize::from(is_new)..],
+                "{name}"
+            );
+        }
+        let mut client = Client::connect(addr).unwrap();
+        let mut streaming = client
+            .streaming_consumer_with("orders", "streaming", &config)
+            .unwrap();
+        assert_eq!(
+            payloads(&streaming.next_batch().unwrap().messages),
+            [b"newer"]
+        );
+        drop((client, producer));
+        shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+
+    /// An older broker would ignore the wish and send all old messages, or keep the group for good.
+    #[test]
+    fn an_older_broker_is_not_asked_for_what_it_does_not_know() {
+        type Ask = fn(&mut Client) -> Result<(), ClientError>;
+        let asks: [Ask; 4] = [
+            |c| {
+                let options = SubjectOptions {
+                    ephemeral: true,
+                    ..SubjectOptions::default()
+                };
+                c.subscribe_subject_with("orders.*", "g", &options)
+            },
+            |c| {
+                let options = SubscribeOptions {
+                    only_new: true,
+                    ..SubscribeOptions::default()
+                };
+                c.subscribe_with("orders", "g", &options)
+            },
+            |c| {
+                let options = SubjectOptions {
+                    only_new: true,
+                    ..SubjectOptions::default()
+                };
+                c.subscribe_subject_with("orders.*", "g", &options)
+            },
+            |c| {
+                let config = StreamConsumerConfig {
+                    start: StreamStart::OnlyNew,
+                    ..StreamConsumerConfig::default()
+                };
+                c.streaming_consumer_with("orders", "g", &config).map(drop)
+            },
+        ];
+        for ask in asks {
+            let mut info = Vec::new();
+            let knows = ironbus_proto::message::InfoBody {
+                ephemeral_groups: true,
+                ..ironbus_proto::message::InfoBody::default()
+            };
+            ironbus_proto::message::encode_info(&knows, &mut info);
+            let (addr, sent) = capturing_server(frame(FrameType::Info, &info));
+            let mut client = Client::connect(addr).unwrap();
+            assert!(client.ephemeral_groups_enabled());
+            let refused = ask(&mut client);
+            let is_refused = matches!(refused, Err(ClientError::CapabilityNotNegotiated(_)));
+            assert!(is_refused, "{refused:?}");
+            drop(client);
+            let sent = decode_all_frames(&sent.join().unwrap());
+            assert_eq!(sent.len(), 1, "only the connect: {sent:?}");
+        }
     }
 
     // ===================== EPHEMERAL CONSUMER GROUPS (#771, V2-M1) =====================

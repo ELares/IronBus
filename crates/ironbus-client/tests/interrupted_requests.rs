@@ -10,7 +10,7 @@ mod scripted;
 use ironbus_client::proto::{AckLevel, PubBody};
 use ironbus_client::{
     Client, ClientConfig, ClientError, ConfirmOutcome, ProduceAck, StreamConsumerConfig,
-    StreamStart, TxnDecision, TxnId,
+    StreamStart, SubjectOptions, SubscribeOptions, TxnDecision, TxnId,
 };
 use ironbus_core::request_reply;
 use ironbus_proto::frame::FrameType;
@@ -168,6 +168,9 @@ const REQUESTS: &[(&str, Request)] = &[
         c.subscribe_to_partition("s", 1, "g")
     }),
     ("subscribe_ephemeral", |c| c.subscribe_ephemeral("s", "g")),
+    ("subscribe_with", |c| {
+        c.subscribe_with("s", "g", &SubscribeOptions::default())
+    }),
     ("bind_subject", |c| c.bind_subject("s", "a.*")),
     ("unbind_subject", |c| c.unbind_subject("s", "a.*").map(drop)),
     ("publish_subject", |c| {
@@ -179,6 +182,9 @@ const REQUESTS: &[(&str, Request)] = &[
     ("subscribe_subject", |c| c.subscribe_subject("a.b", "g")),
     ("subscribe_subject_filtered", |c| {
         c.subscribe_subject_filtered("a.*", "g")
+    }),
+    ("subscribe_subject_with", |c| {
+        c.subscribe_subject_with("a.b", "g", &SubjectOptions::default())
     }),
     ("register_responder", |c| c.register_responder("a.b", "g")),
     ("request", |c| {

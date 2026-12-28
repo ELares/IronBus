@@ -799,12 +799,12 @@ numbers, planes, and purposes:
 | 28  | `StreamDeclare` | client to server | create a stream if there is none with this name (#588), with partitions (#693) or priority levels (#553) if there are more than one |
 | 29  | `StreamInfo` | client to server | ask what the broker knows about a stream (#588). The answer has the same tag: whether it exists, its last and first offset, and how many partitions or priority levels it has (#693). A broker of version 0.1.0 leaves out everything after the last offset |
 | 30  | `PubTo` | client to server | stream-addressed publish (stream id + embedded `PubBody`) (#588) |
-| 31  | `SubTo` | client to server | stream-addressed subscribe (stream id + group) (#588), to one partition if the stream has them (#693). A byte of flags can follow. Bit 0 is for [ephemeral groups](#ephemeral-consumer-groups-771-v2-m1), and bit 1 for a consumer that will send `StreamFetch` requests, whatever it has said when it connected (#550). The broker refuses the latter if the group cannot stream |
+| 31  | `SubTo` | client to server | stream-addressed subscribe (stream id + group) (#588), to one partition if the stream has them (#693). A byte of flags can follow. Bit 0 is for [ephemeral groups](#ephemeral-consumer-groups-771-v2-m1), bit 1 for a consumer that will send `StreamFetch` requests, whatever it has said when it connected (#550), and bit 2 for one that [only wants new messages](#where-a-new-group-starts). The broker refuses the second if the group cannot stream |
 | 32  | `FetchRecords` | peer only | ISR follower fetch request (`from_offset` + caps); encoder/decoder in `ironbus-server` `cluster::replication` |
 | 33  | `FetchResponse` | peer only | the leader's records + high-watermark reply to `FetchRecords` |
 | 34  | `BindSubject` | client to server | bind a `*`/`>` subject pattern to a named stream; `admin`-scoped under auth (#585); DURABLE since #1106 — the full binding table is fsynced to `bindings.ckpt` BEFORE the `Ok` ack, so an acked bind survives any restart with no re-bind |
 | 35  | `PubSubject` | client to server | publish by literal subject; fail-closed single-home resolution (#585) |
-| 36  | `SubSubject` | client to server | subscribe by literal subject (#585) |
+| 36  | `SubSubject` | client to server | subscribe by subject (#585): a literal one, or a pattern as the group's filter (#594). A byte for the mode can follow, and then a byte of flags with bits 0 and 2 of `SubTo`. A broker of version 0.1.0 ignores them; a later one says that it knows them, as it does for [new groups](#where-a-new-group-starts) |
 | 37  | `AckReplicated` | peer only | quorum-`fdatasync` replication ack (releases the withheld cluster `PubAck`) (#719) |
 | 38  | `OffsetForLeaderEpoch` | peer only | KIP-101-style epoch/offset divergence query on the fetch path (#873) |
 | 39  | `SegmentFingerprints` | peer only | sealed-segment footer/CRC fingerprints for divergence self-heal (#612, #613) |
@@ -1223,7 +1223,8 @@ counterpart for a throwaway/monitoring reader that should never pin broker state
   LENGTH (`0` = neither, `1` = flags, `4` = partition, `>= 5` = partition then flags), so every
   historical body decodes bit-identically and a durable subscribe emits byte-for-byte the
   pre-#771 bytes. The EMPTY stream id addresses the default stream (the plain-`Sub` body cannot
-  carry the flag; `SubTo` — and therefore the negotiated streams capability — is required).
+  carry the flag, so the negotiated streams capability is required). A `SubSubject` can carry it,
+  too, if the broker [says so](#where-a-new-group-starts).
   Capability-gated BOTH ways, mirroring the #594 filter gate: the server honors the flag only on
   a connection that advertised `CONNECT_FLAG2_WANTS_EPHEMERAL_GROUPS` (else a typed reject), and
   the server confirms support via a new appended `Info` `flags2` byte
@@ -1253,9 +1254,8 @@ counterpart for a throwaway/monitoring reader that should never pin broker state
   group has none, so after a restart the name simply does not exist.
 - **At-least-once WITHIN the subscription's lifetime only.** Leases, redelivery, `MaxDeliver`,
   and dead-lettering behave exactly as a durable group's while subscribed; a reap (or crash)
-  discards the cursor, and a re-subscribe binds a FRESH group starting at the earliest retained
-  offset (a new group's cursor begins at 0, clamped up to the earliest retained record — there
-  is no other start-position policy today).
+  discards the cursor, and a re-subscribe binds a FRESH group, which [starts](#where-a-new-group-starts)
+  at the earliest retained offset, or with the new messages if its consumer asks for that.
 - **Retention floor.** A CONNECTED ephemeral group pins the consumer-safe retention floor
   exactly like any live reader (retention must not reap unread records out from under a live
   consumer); a reaped one pins NOTHING — no live entry, no ghost, no checkpoint — so an
@@ -1273,6 +1273,31 @@ counterpart for a throwaway/monitoring reader that should never pin broker state
 - **Storage modes.** Named + default streams, in per-stream-log AND shared-WAL (#597) modes (the
   writer gates and the reap resolve the same mode-aware filesystem the checkpoint writers use).
   Streams with partitions or priority levels cannot have ephemeral groups.
+
+### Where a new group starts
+
+Source: `message.rs` (`SUBTO_FLAG_ONLY_NEW`, `INFO_FLAG2_ONLY_NEW`),
+`engine/members.rs` (`Engine::begin_at_end`).
+
+A new group starts with the first message that the stream still has. A consumer can ask for the new
+messages only, in a `SubTo` or `SubSubject`. Then the group starts at the end that the stream has
+when the broker gets the request. This works for every kind of stream; if the stream has priority
+levels, it applies to each of them.
+
+- It only counts if nobody has used the group yet, in any priority level. Otherwise, the group goes on
+  where it is. So a consumer can ask for it each time it starts, and misses nothing. But if the broker
+  has removed the group because nobody has used it for a long time (`--group-expiry-ms`), it is a new
+  one.
+- The broker saves the start before it answers, unless the group is ephemeral or the broker keeps
+  everything in memory. If that fails, it refuses the subscription, and nobody has used the group.
+  This way, the group does not start at a later end after a crash.
+- The group stays when its consumers leave, even if they have not read anything, and retention keeps
+  its messages from the start on.
+- The groups that `--broadcast-group` names are in use from the start of the broker, so it does not
+  count for them.
+- A broker that knows this says so in every `Info`, with bit 1 of the second flags byte. An older one
+  ignores the wish, so a client must not send it there. The same bit says that the broker knows the
+  flags of a `SubSubject`, also the one for an ephemeral group.
 
 ---
 

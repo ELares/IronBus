@@ -10,7 +10,8 @@ mod scripted;
 
 use ironbus_client_async::proto::PubBody;
 use ironbus_client_async::{
-    AsyncClient, ClientError, ProduceAck, StreamConsumerConfig, StreamStart, TxnId,
+    AsyncClient, ClientError, ProduceAck, StreamConsumerConfig, StreamStart, SubscribeOptions,
+    TxnId,
 };
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
@@ -97,6 +98,7 @@ const REQUESTS: &[(&str, Request)] = requests! {
     subscribe_to: |c| c.subscribe_to("s", "g"),
     subscribe_to_partition: |c| c.subscribe_to_partition("s", 1, "g"),
     subscribe_ephemeral: |c| c.subscribe_ephemeral("s", "g"),
+    subscribe_with: |c| c.subscribe_with("s", "g", &SubscribeOptions::default()),
     prepare: |c| c.prepare("s", &message(b"m")),
     commit: |c| c.commit(&TxnId::new(*b"t")),
     rollback: |c| c.rollback(&TxnId::new(*b"t")),

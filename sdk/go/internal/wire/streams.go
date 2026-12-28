@@ -208,8 +208,13 @@ func DecodePubTo(body []byte) (*PubToBody, error) {
 	return &PubToBody{StreamID: streamID, Priority: priority, PubBodyBytes: rest}, nil
 }
 
-// SubToFlagEphemeral is a bit of the flags of a SubTo: the group is ephemeral.
-const SubToFlagEphemeral = 0b0000_0001
+// Bits of the flags of a SubTo.
+const (
+	// SubToFlagEphemeral: the group is ephemeral.
+	SubToFlagEphemeral = 0b0000_0001
+	// SubToFlagOnlyNew: a new group starts at the end of the stream.
+	SubToFlagOnlyNew = 0b0000_0100
+)
 
 // SubToBody is a subscribe to a named stream's work-group (tag 31).
 type SubToBody struct {
@@ -219,6 +224,8 @@ type SubToBody struct {
 	Partition *uint32
 	// Ephemeral asks for a group that goes with its last consumer.
 	Ephemeral bool
+	// OnlyNew asks for the new messages only, if the group is new.
+	OnlyNew bool
 }
 
 // AppendSubTo encodes a SubTo body onto dst. The length of what follows the
@@ -229,8 +236,15 @@ func AppendSubTo(dst []byte, b *SubToBody) ([]byte, error) {
 	if b.Partition != nil {
 		tail = binary.LittleEndian.AppendUint32(tail, *b.Partition)
 	}
+	var flags byte
 	if b.Ephemeral {
-		tail = append(tail, SubToFlagEphemeral)
+		flags |= SubToFlagEphemeral
+	}
+	if b.OnlyNew {
+		flags |= SubToFlagOnlyNew
+	}
+	if flags != 0 {
+		tail = append(tail, flags)
 	}
 	return appendBlock(dst, tail, b.StreamID, b.Group)
 }
@@ -255,6 +269,7 @@ func DecodeSubTo(body []byte) (*SubToBody, error) {
 	}
 	flags, _ := fr.u8()
 	b.Ephemeral = flags&SubToFlagEphemeral != 0
+	b.OnlyNew = flags&SubToFlagOnlyNew != 0
 	return b, nil
 }
 

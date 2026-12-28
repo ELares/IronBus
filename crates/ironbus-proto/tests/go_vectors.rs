@@ -113,7 +113,7 @@ fn info_fields(info: &InfoBody) -> String {
         concat!(
             "{{\"credit\":{},\"credit_bytes\":{},\"gap_marker\":{},\"default_ack_level\":{},",
             "\"streaming\":{},\"default_tier\":{},\"deliver_batch\":{},\"streams\":{},",
-            "\"ephemeral_groups\":{}}}"
+            "\"ephemeral_groups\":{},\"only_new\":{}}}"
         ),
         credit,
         credit_bytes,
@@ -124,6 +124,7 @@ fn info_fields(info: &InfoBody) -> String {
         info.deliver_batch,
         info.streams,
         info.ephemeral_groups,
+        info.only_new,
     )
 }
 
@@ -328,6 +329,7 @@ fn build_vectors() -> Vec<Vector> {
     // ---- Info (an advertising server, and the historical empty body) ----
     let info = InfoBody {
         ephemeral_groups: true,
+        only_new: true,
         credit: Some(CreditAdvert {
             negotiated: 2048,
             cap: 8192,
@@ -338,10 +340,9 @@ fn build_vectors() -> Vec<Vector> {
         }),
         gap_marker: true,
         default_ack_level: Some(1),
-        streaming: false,
         default_tier: Some(0),
-        deliver_batch: false,
         streams: true,
+        ..InfoBody::default()
     };
     let mut body = Vec::new();
     encode_info(&info, &mut body);
@@ -883,17 +884,20 @@ fn build_vectors() -> Vec<Vector> {
         ),
     );
 
-    for (name, partition, ephemeral) in [
-        ("sub_to", None, false),
-        ("sub_to_partition", Some(7), false),
-        ("sub_to_ephemeral", None, true),
-        ("sub_to_partition_ephemeral", Some(7), true),
+    for (name, partition, ephemeral, only_new) in [
+        ("sub_to", None, false, false),
+        ("sub_to_partition", Some(7), false, false),
+        ("sub_to_ephemeral", None, true, false),
+        ("sub_to_partition_ephemeral", Some(7), true, false),
+        ("sub_to_only_new", None, false, true),
+        ("sub_to_with_everything", Some(7), true, true),
     ] {
         let to = SubToBody {
             stream_id: b"orders",
             group: b"pickers",
             partition,
             ephemeral,
+            only_new,
             ..SubToBody::default()
         };
         let mut body = Vec::new();
@@ -904,7 +908,7 @@ fn build_vectors() -> Vec<Vector> {
             FrameType::SubTo,
             body,
             format!(
-                "{{\"stream_id_hex\":\"{}\",\"group_hex\":\"{}\",\"partition\":{},\"ephemeral\":{ephemeral}}}",
+                "{{\"stream_id_hex\":\"{}\",\"group_hex\":\"{}\",\"partition\":{},\"ephemeral\":{ephemeral},\"only_new\":{only_new}}}",
                 hex(to.stream_id),
                 hex(to.group),
                 opt_u32(partition),
@@ -969,7 +973,7 @@ fn build_vectors() -> Vec<Vector> {
         &SubSubjectBody {
             subject: b"order.*.created",
             group: b"workers",
-            filter_mode: 0,
+            ..SubSubjectBody::default()
         },
         &mut body,
     )

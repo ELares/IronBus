@@ -1491,6 +1491,10 @@ pub const INFO_FLAG_STREAMS: u8 = 0b1000_0000;
 /// historical layout and an old client (which stops reading after the fields it knows) ignores it.
 pub const INFO_FLAG2_EPHEMERAL_GROUPS: u8 = 0b0000_0001;
 
+/// The bit of the second flags byte of an `Info` with which a broker says that it knows [`SUBTO_FLAG_ONLY_NEW`], and the flags
+/// of a `SubSubject`. It says so to every client. An older broker ignores them, and such a consumer would get all old messages.
+pub const INFO_FLAG2_ONLY_NEW: u8 = 0b0000_0010;
+
 /// A client's handshake request (the `Connect` frame body, #292). The client MAY request a
 /// per-consumer message credit and/or byte budget; the server clamps each to its own cap and replies
 /// the negotiated value in [`InfoBody`]. A field is REQUESTED only when its presence bit is set in
@@ -2084,6 +2088,9 @@ pub struct InfoBody {
     /// subscribe flag and silently bind a DURABLE group, so the client fails such a subscribe closed
     /// locally instead.
     pub ephemeral_groups: bool,
+    /// Whether the broker knows [`SubToBody::only_new`], and also [`SubSubjectBody::only_new`] and
+    /// [`SubSubjectBody::ephemeral`] ([`INFO_FLAG2_ONLY_NEW`]).
+    pub only_new: bool,
 }
 
 /// The number of bytes in the `Info` v1 known-field block with NO appended bytes (#494, #543):
@@ -2109,6 +2116,9 @@ pub fn encode_info(info: &InfoBody, out: &mut Vec<u8>) {
     let mut flags2 = 0u8;
     if info.ephemeral_groups {
         flags2 |= INFO_FLAG2_EPHEMERAL_GROUPS;
+    }
+    if info.only_new {
+        flags2 |= INFO_FLAG2_ONLY_NEW;
     }
     let mut field_len = INFO_V1_FIELD_LEN;
     if info.default_ack_level.is_some() {
@@ -2247,6 +2257,7 @@ pub fn decode_info(body: &[u8]) -> Result<InfoBody, BodyError> {
         deliver_batch,
         streams,
         ephemeral_groups,
+        only_new: flags2 & INFO_FLAG2_ONLY_NEW != 0,
     })
 }
 
@@ -2925,9 +2936,14 @@ pub fn decode_pub_to(body: &[u8]) -> Result<PubToBody<'_>, BodyError> {
 pub const SUBTO_FLAG_EPHEMERAL: u8 = 0b0000_0001;
 
 /// The `SubTo` flag of a consumer that will read with streaming fetches ([`StreamFetchBody`]) and commit offsets, whatever
-/// the default of its connection is. A broker of version 0.1.0 ignores it, and then refuses the first of these fetches. The
-/// remaining bits are reserved: senders leave them clear, and readers ignore them.
+/// the default of its connection is. A broker of version 0.1.0 ignores it, and then refuses the first of these fetches.
 pub const SUBTO_FLAG_STREAMING: u8 = 0b0000_0010;
+
+/// The `SubTo` flag of a consumer that has no use for old messages: if there is no such group yet, it starts at the end of the
+/// stream. A broker that knows this flag says so when a client connects ([`INFO_FLAG2_ONLY_NEW`]).
+///
+/// The remaining bits are reserved: senders leave them clear, and readers ignore them.
+pub const SUBTO_FLAG_ONLY_NEW: u8 = 0b0000_0100;
 
 /// A consumer's subscribe to a NAMED stream's work-group (the `SubTo` frame body, tag 31, #588): an
 /// explicit `stream_id` plus the work-`group` name. It binds the connection's subsequent
@@ -2966,6 +2982,10 @@ pub struct SubToBody<'a> {
     /// Whether this consumer will read with streaming fetches ([`SUBTO_FLAG_STREAMING`]). The broker refuses it if its group
     /// cannot do that.
     pub streaming: bool,
+    /// Whether the group only gets messages that are published from now on, if there is no such group yet
+    /// ([`SUBTO_FLAG_ONLY_NEW`]). Otherwise, a new group starts with the first message that the stream still has. A group that
+    /// is there goes on where it is, either way.
+    pub only_new: bool,
 }
 
 /// Encodes a `SubTo` body onto the end of `out` (#588, #693, #771): the version byte, the
@@ -2988,6 +3008,9 @@ pub fn encode_sub_to(req: &SubToBody<'_>, out: &mut Vec<u8>) -> Result<(), BodyE
     }
     if req.streaming {
         sub_flags |= SUBTO_FLAG_STREAMING;
+    }
+    if req.only_new {
+        sub_flags |= SUBTO_FLAG_ONLY_NEW;
     }
     let extra = usize::from(req.partition.is_some()) * 4 + usize::from(sub_flags != 0);
     let field_len = u16::try_from(2 + req.stream_id.len() + 2 + req.group.len() + extra)
@@ -3053,6 +3076,7 @@ pub fn decode_sub_to(body: &[u8]) -> Result<SubToBody<'_>, BodyError> {
         partition,
         ephemeral: sub_flags & SUBTO_FLAG_EPHEMERAL != 0,
         streaming: sub_flags & SUBTO_FLAG_STREAMING != 0,
+        only_new: sub_flags & SUBTO_FLAG_ONLY_NEW != 0,
     })
 }
 
@@ -3512,9 +3536,10 @@ pub fn decode_pub_subject(body: &[u8]) -> Result<PubSubjectBody<'_>, BodyError> 
 /// rejects unbound/ambiguous, fail-closed).
 ///
 /// Layout (version+length framed): `body_version: u8`, `field_len: u16`, then the v1 block:
-/// `subject: u16-len + bytes`, `group: u16-len + bytes`, and an OPTIONAL `filter_mode: u8` appended in
-/// the block ONLY when non-zero (#594). Trailing block bytes are tolerated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `subject: u16-len + bytes`, `group: u16-len + bytes`, then `filter_mode: u8` (#594) and `flags: u8`, with the bits
+/// [`SUBTO_FLAG_EPHEMERAL`] and [`SUBTO_FLAG_ONLY_NEW`]. Both are left out if they and all that follows are zero. Trailing
+/// block bytes are tolerated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubSubjectBody<'a> {
     /// The subject to subscribe on (a literal or wildcard pattern, validated server-side).
     pub subject: &'a [u8],
@@ -3524,27 +3549,42 @@ pub struct SubSubjectBody<'a> {
     /// subject to its one covering stream and consume the whole stream, byte-for-byte the historical
     /// behavior); `1` = per-subject FILTERED consume (bind the subject PATTERN as the work-group's
     /// filter and deliver only matching records, with a `GapMarker` across each skipped run). An
-    /// APPENDED block byte written ONLY when non-zero, so mode `0` keeps the body byte-for-byte the
-    /// historical layout and an old decoder (which stops after `group`) reads no filter. Filtered mode
+    /// APPENDED block byte written ONLY when it or the flags after it are non-zero, so mode `0` keeps the body byte-for-byte
+    /// the historical layout and an old decoder (which stops after `group`) reads no filter. Filtered mode
     /// (`1`) is honored ONLY when the connection advertised [`CONNECT_FLAG2_WANTS_SUBJECT_FILTER`];
-    /// otherwise the server fail-closed rejects it — an old client can never be silently filtered.
+    /// otherwise the server fail-closed rejects it: an old client can never be silently filtered.
     pub filter_mode: u8,
+    /// Whether the group is only there as long as it has consumers, as with [`SubToBody::ephemeral`]. A broker that knows
+    /// that one does not have to know this one ([`INFO_FLAG2_ONLY_NEW`]).
+    pub ephemeral: bool,
+    /// Whether the group only gets messages that are published from now on, if there is no such group yet. As
+    /// [`SubToBody::only_new`].
+    pub only_new: bool,
 }
 
 /// Encodes a `SubSubject` body onto the end of `out` (#585): the version byte, the field-block length,
-/// then the subject and group, each `u16`-length-prefixed. The `filter_mode` byte (#594) is appended
-/// to the block ONLY when non-zero, so a single-home subscribe (`filter_mode = 0`) is byte-for-byte
-/// the historical body.
+/// then the subject and group, each `u16`-length-prefixed, then the `filter_mode` (#594) and the flags. If both are zero, they
+/// are left out, and this is byte-for-byte the historical body.
 ///
 /// # Errors
 /// Returns [`BodyError::FieldTooLarge`] if the subject or group exceeds the `u16` wire limit.
 pub fn encode_sub_subject(req: &SubSubjectBody<'_>, out: &mut Vec<u8>) -> Result<(), BodyError> {
     let subj_len = u16::try_from(req.subject.len()).map_err(|_| BodyError::FieldTooLarge)?;
     let group_len = u16::try_from(req.group.len()).map_err(|_| BodyError::FieldTooLarge)?;
-    // The filter_mode byte is appended (and counted in the block length) only when non-zero, so
-    // mode 0 reproduces the pre-#594 body exactly and an old decoder ignores the absent byte.
-    let filter_field = usize::from(req.filter_mode != 0);
-    let field_len = u16::try_from(2 + req.subject.len() + 2 + req.group.len() + filter_field)
+    let mut flags = 0;
+    if req.ephemeral {
+        flags |= SUBTO_FLAG_EPHEMERAL;
+    }
+    if req.only_new {
+        flags |= SUBTO_FLAG_ONLY_NEW;
+    }
+    let tail = [req.filter_mode, flags];
+    let tail = match tail {
+        [0, 0] => &[],
+        [_, 0] => &tail[..1],
+        _ => &tail[..],
+    };
+    let field_len = u16::try_from(2 + req.subject.len() + 2 + req.group.len() + tail.len())
         .map_err(|_| BodyError::FieldTooLarge)?;
     out.push(STREAM_WIRE_BODY_VERSION);
     out.extend_from_slice(&field_len.to_le_bytes());
@@ -3552,16 +3592,14 @@ pub fn encode_sub_subject(req: &SubSubjectBody<'_>, out: &mut Vec<u8>) -> Result
     out.extend_from_slice(req.subject);
     out.extend_from_slice(&group_len.to_le_bytes());
     out.extend_from_slice(req.group);
-    if req.filter_mode != 0 {
-        out.push(req.filter_mode);
-    }
+    out.extend_from_slice(tail);
     Ok(())
 }
 
 /// Decodes a `SubSubject` body (#585), cap-before-alloc and panic-free. A short body or an over-cap
 /// subject is a typed [`BodyError`]; an EMPTY body is [`BodyError::Truncated`]. The `filter_mode` byte
-/// (#594) is read from whatever follows `group` in the block, defaulting to `0` (single-home) when
-/// absent — an old body omits it, so this stays forward+backward compatible.
+/// (#594) and the flags are read from whatever follows `group` in the block, defaulting to `0` when
+/// absent: an old body omits them.
 ///
 /// # Errors
 /// [`BodyError::Truncated`] for a short body, [`BodyError::BadLength`] for an over-cap subject, or
@@ -3577,15 +3615,15 @@ pub fn decode_sub_subject(body: &[u8]) -> Result<SubSubjectBody<'_>, BodyError> 
     let mut fr = Reader::new(block);
     let subject = read_subject(&mut fr)?;
     let group = fr.var()?;
-    // The appended filter_mode byte follows `group` in the block; an old body (which stops after
-    // `group`) leaves nothing, so `unwrap_or(0)` reads the single-home default — byte-for-byte the
-    // historical decode. A future in-block field must follow this byte, so reading exactly it here
-    // stays forward-compatible (trailing block bytes are already tolerated).
+    // Another field must follow these two. Whoever does not know it ignores it.
     let filter_mode = fr.u8().unwrap_or(0);
+    let flags = fr.u8().unwrap_or(0);
     Ok(SubSubjectBody {
         subject,
         group,
         filter_mode,
+        ephemeral: flags & SUBTO_FLAG_EPHEMERAL != 0,
+        only_new: flags & SUBTO_FLAG_ONLY_NEW != 0,
     })
 }
 
@@ -3832,15 +3870,10 @@ mod tests {
     #[test]
     fn info_carries_the_gap_marker_capability_bit() {
         let info = InfoBody {
-            ephemeral_groups: false,
             credit: None,
             credit_bytes: None,
             gap_marker: true,
-            default_ack_level: None,
-            streaming: false,
-            default_tier: None,
-            deliver_batch: false,
-            streams: false,
+            ..InfoBody::default()
         };
         let mut buf = Vec::new();
         encode_info(&info, &mut buf);
@@ -5113,7 +5146,7 @@ mod tests {
             // SubTo: stream_id + group (both u16-len framed inside the block).
             let mut buf = Vec::new();
             encode_sub_to(
-                &SubToBody { streaming: false, ephemeral: false, stream_id: &stream_id, group: &group, partition: None },
+                &SubToBody { stream_id: &stream_id, group: &group, partition: None, ..SubToBody::default() },
                 &mut buf,
             )
             .unwrap();
@@ -5123,7 +5156,7 @@ mod tests {
 
             // SubSubject: subject + group.
             let mut buf = Vec::new();
-            encode_sub_subject(&SubSubjectBody { subject: &subject, group: &group, filter_mode: 0 }, &mut buf).unwrap();
+            encode_sub_subject(&SubSubjectBody { subject: &subject, group: &group, filter_mode: 0, ..SubSubjectBody::default() }, &mut buf).unwrap();
             let v = decode_sub_subject(&buf).unwrap();
             prop_assert_eq!(v.subject, subject.as_slice());
             prop_assert_eq!(v.group, group.as_slice());
@@ -5234,16 +5267,14 @@ mod tests {
             deliver_batch in any::<bool>(),
             streams in any::<bool>(),
         ) {
-            let info = InfoBody { ephemeral_groups: false,
-                credit: credit.map(|(negotiated, cap)| CreditAdvert { negotiated, cap }),
+            let info = InfoBody { credit: credit.map(|(negotiated, cap)| CreditAdvert { negotiated, cap }),
                 credit_bytes: credit_bytes.map(|(negotiated, cap)| CreditAdvert { negotiated, cap }),
                 gap_marker,
                 default_ack_level,
                 streaming,
                 default_tier,
                 deliver_batch,
-                streams,
-            };
+                streams, ..InfoBody::default() };
             let mut buf = Vec::new();
             encode_info(&info, &mut buf);
             prop_assert_eq!(buf[0], HANDSHAKE_BODY_VERSION, "the body leads with its version");
@@ -5278,16 +5309,8 @@ mod tests {
             extended.extend_from_slice(&trailing);
             prop_assert_eq!(decode_connect(&extended).unwrap(), req, "trailing future bytes are ignored");
 
-            let info = InfoBody { ephemeral_groups: false,
-                credit: credit.map(|c| CreditAdvert { negotiated: c, cap: c }),
-                credit_bytes: None,
-                gap_marker: false,
-                default_ack_level: None,
-                streaming: false,
-                default_tier: None,
-                deliver_batch: false,
-                streams: false,
-            };
+            let info = InfoBody { credit: credit.map(|c| CreditAdvert { negotiated: c, cap: c }),
+                credit_bytes: None, ..InfoBody::default() };
             let mut ibuf = Vec::new();
             encode_info(&info, &mut ibuf);
             ibuf.extend_from_slice(&trailing);
@@ -5570,15 +5593,9 @@ mod tests {
         assert_eq!(
             decode_info(&[]).unwrap(),
             InfoBody {
-                ephemeral_groups: false,
                 credit: None,
                 credit_bytes: None,
-                gap_marker: false,
-                default_ack_level: None,
-                streaming: false,
-                default_tier: None,
-                deliver_batch: false,
-                streams: false,
+                ..InfoBody::default()
             }
         );
     }
@@ -5611,7 +5628,6 @@ mod tests {
     #[test]
     fn info_round_trips_a_full_advert() {
         let info = InfoBody {
-            ephemeral_groups: false,
             credit: Some(CreditAdvert {
                 negotiated: 32,
                 cap: 64,
@@ -5621,11 +5637,7 @@ mod tests {
                 cap: 8 * 1024 * 1024,
             }),
             gap_marker: true,
-            default_ack_level: None,
-            streaming: false,
-            default_tier: None,
-            deliver_batch: false,
-            streams: false,
+            ..InfoBody::default()
         };
         let mut buf = Vec::new();
         encode_info(&info, &mut buf);
@@ -5914,15 +5926,9 @@ mod tests {
     #[test]
     fn info_carries_the_default_ack_level_and_old_server_is_byte_identical() {
         let no_level = InfoBody {
-            ephemeral_groups: false,
             credit: None,
             credit_bytes: None,
-            gap_marker: false,
-            default_ack_level: None,
-            streaming: false,
-            default_tier: None,
-            deliver_batch: false,
-            streams: false,
+            ..InfoBody::default()
         };
         let mut pre = Vec::new();
         encode_info(&no_level, &mut pre);
@@ -6028,15 +6034,9 @@ mod tests {
         // the layout without the echo; a confirming server flips the capability bit and may append the
         // echoed default-tier byte.
         let none = InfoBody {
-            ephemeral_groups: false,
             credit: None,
             credit_bytes: None,
-            gap_marker: false,
-            default_ack_level: None,
-            streaming: false,
-            default_tier: None,
-            deliver_batch: false,
-            streams: false,
+            ..InfoBody::default()
         };
         let mut pre = Vec::new();
         encode_info(&none, &mut pre);
@@ -6158,15 +6158,9 @@ mod tests {
         assert_eq!(
             decode_info(&info).unwrap(),
             InfoBody {
-                ephemeral_groups: false,
                 credit: None,
                 credit_bytes: None,
-                gap_marker: false,
-                default_ack_level: None,
-                streaming: false,
-                default_tier: None,
-                deliver_batch: false,
-                streams: false,
+                ..InfoBody::default()
             }
         );
     }
@@ -6744,11 +6738,15 @@ mod tests {
             stream_id in prop::collection::vec(any::<u8>(), 0..=MAX_STREAM_ID_LEN),
             group in prop::collection::vec(any::<u8>(), 0..256),
             partition in prop::option::of(any::<u32>()),
+            (ephemeral, streaming, only_new) in any::<(bool, bool, bool)>(),
         ) {
-            let msg = SubToBody { streaming: false, ephemeral: false,
+            let msg = SubToBody {
                 stream_id: &stream_id,
                 group: &group,
                 partition,
+                ephemeral,
+                streaming,
+                only_new,
             };
             let mut buf = Vec::new();
             encode_sub_to(&msg, &mut buf).unwrap();
@@ -6837,11 +6835,9 @@ mod tests {
         let mut buf = Vec::new();
         encode_sub_to(
             &SubToBody {
-                streaming: false,
-                ephemeral: false,
                 stream_id: &at_stream_cap,
                 group: b"g",
-                partition: None,
+                ..SubToBody::default()
             },
             &mut buf,
         )
@@ -6889,11 +6885,9 @@ mod tests {
             let mut buf = Vec::new();
             encode_sub_to(
                 &SubToBody {
-                    streaming: false,
-                    ephemeral: false,
                     stream_id: id,
                     group,
-                    partition: None,
+                    ..SubToBody::default()
                 },
                 &mut buf,
             )
@@ -7064,11 +7058,10 @@ mod tests {
         let mut addressed = Vec::new();
         encode_sub_to(
             &SubToBody {
-                streaming: false,
-                ephemeral: false,
                 stream_id: b"orders",
                 group: b"w",
                 partition: Some(2),
+                ..SubToBody::default()
             },
             &mut addressed,
         )
@@ -7081,11 +7074,9 @@ mod tests {
         let mut whole = Vec::new();
         encode_sub_to(
             &SubToBody {
-                streaming: false,
-                ephemeral: false,
                 stream_id: b"orders",
                 group: b"w",
-                partition: None,
+                ..SubToBody::default()
             },
             &mut whole,
         )
@@ -7207,64 +7198,31 @@ mod tests {
         assert_eq!(msg.payload, b"payload-bytes");
     }
 
+    /// Zeros at the end are left out, as older versions do it (#594).
     #[test]
-    fn sub_subject_round_trips_subject_and_group() {
-        for (subject, group) in [
-            (&b"order.>"[..], &b"workers"[..]), // a wildcard subject is legal on the sub side
-            (&b"metric.cpu"[..], &b""[..]),     // empty group selects the default group
-        ] {
-            let mut buf = Vec::new();
-            encode_sub_subject(
-                &SubSubjectBody {
-                    subject,
-                    group,
-                    filter_mode: 0,
-                },
-                &mut buf,
-            )
-            .unwrap();
-            let decoded = decode_sub_subject(&buf).unwrap();
-            assert_eq!(decoded.subject, subject);
-            assert_eq!(decoded.group, group);
-            assert_eq!(decoded.filter_mode, 0);
+    fn a_subscription_by_subject_has_the_bytes_that_older_versions_know() {
+        for (subject, group) in [("orders.*", "w"), ("metric.cpu", "")] {
+            for (filter_mode, flags, tail) in [
+                (0, 0, &[][..]),
+                (1, 0, &[1]),
+                (0, 1, &[0, 1]),
+                (0, 4, &[0, 4]),
+                (1, 5, &[1, 5]),
+            ] {
+                let body = SubSubjectBody {
+                    subject: subject.as_bytes(),
+                    group: group.as_bytes(),
+                    filter_mode,
+                    ephemeral: flags & 1 != 0,
+                    only_new: flags & 4 != 0,
+                };
+                let mut buf = Vec::new();
+                encode_sub_subject(&body, &mut buf).unwrap();
+                assert_eq!(decode_sub_subject(&buf).unwrap(), body);
+                let names = 1 + 2 + 2 + subject.len() + 2 + group.len();
+                assert_eq!(buf[names..], *tail, "{body:?}");
+            }
         }
-    }
-
-    #[test]
-    fn sub_subject_filter_mode_round_trips_and_is_additive() {
-        // #594: filter_mode 0 is byte-for-byte the historical body; mode 1 appends exactly one block
-        // byte and round-trips, and an old-shaped body (no filter byte) decodes as mode 0.
-        let mut plain = Vec::new();
-        encode_sub_subject(
-            &SubSubjectBody {
-                subject: b"orders.*",
-                group: b"w",
-                filter_mode: 0,
-            },
-            &mut plain,
-        )
-        .unwrap();
-        let mut filtered = Vec::new();
-        encode_sub_subject(
-            &SubSubjectBody {
-                subject: b"orders.*",
-                group: b"w",
-                filter_mode: 1,
-            },
-            &mut filtered,
-        )
-        .unwrap();
-        assert_eq!(
-            filtered.len(),
-            plain.len() + 1,
-            "filter_mode appends exactly one block byte"
-        );
-        assert_eq!(decode_sub_subject(&plain).unwrap().filter_mode, 0);
-        assert_eq!(decode_sub_subject(&filtered).unwrap().filter_mode, 1);
-        // The filtered decode still recovers subject + group intact.
-        let d = decode_sub_subject(&filtered).unwrap();
-        assert_eq!(d.subject, b"orders.*");
-        assert_eq!(d.group, b"w");
     }
 
     #[test]
@@ -7428,25 +7386,21 @@ mod tests {
         // The additive tail is disambiguated by LENGTH: 0 (neither), 1 (flags), 4 (partition),
         // 5 (partition + flags). Every combination must round-trip losslessly.
         for partition in [None, Some(3)] {
-            for (ephemeral, streaming, flags) in [
-                (false, false, None),
-                (true, false, Some(1)),
-                (false, true, Some(2)),
-                (true, true, Some(3)),
-            ] {
+            for flags in 0..8 {
                 let body = SubToBody {
                     stream_id: b"orders",
                     group: b"g",
                     partition,
-                    ephemeral,
-                    streaming,
+                    ephemeral: flags & 1 != 0,
+                    streaming: flags & 2 != 0,
+                    only_new: flags & 4 != 0,
                 };
                 let mut buf = Vec::new();
                 encode_sub_to(&body, &mut buf).unwrap();
                 assert_eq!(decode_sub_to(&buf).unwrap(), body);
                 let names = 1 + 2 + 2 + "orders".len() + 2 + "g".len();
                 let mut tail = partition.map_or_else(Vec::new, |p: u32| p.to_le_bytes().to_vec());
-                tail.extend(flags);
+                tail.extend((flags != 0).then_some(flags));
                 assert_eq!(buf[names..], tail, "{body:?}");
             }
         }
@@ -7477,11 +7431,10 @@ mod tests {
             let mut new_bytes = Vec::new();
             encode_sub_to(
                 &SubToBody {
-                    streaming: false,
                     stream_id: b"orders",
                     group: b"g",
                     partition,
-                    ephemeral: false,
+                    ..SubToBody::default()
                 },
                 &mut new_bytes,
             )

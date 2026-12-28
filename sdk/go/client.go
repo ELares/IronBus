@@ -65,6 +65,8 @@ type Info struct {
 	// EphemeralGroups reports whether the server knows them
 	// (Client.SubscribeEphemeral).
 	EphemeralGroups bool
+	// OnlyNew reports whether the server knows SubscribeOptions.OnlyNew.
+	OnlyNew bool
 	// DefaultAckLevel is the connection-wide default produce ack level the
 	// server echoed, if any.
 	DefaultAckLevel *uint8
@@ -155,6 +157,7 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		c.info.GapMarker = info.GapMarker
 		c.info.Streams = info.Streams
 		c.info.EphemeralGroups = info.EphemeralGroups
+		c.info.OnlyNew = info.OnlyNew
 		c.info.DefaultAckLevel = info.DefaultAckLevel
 		return c, nil
 	case wire.TagErr:

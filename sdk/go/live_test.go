@@ -762,10 +762,50 @@ func TestLiveEphemeralGroup(t *testing.T) {
 	}
 }
 
-// TestSubscribeEphemeralNeedsTheBroker makes sure that the client does not
-// create a group that stays, which is what a broker without ephemeral groups
-// would do.
-func TestSubscribeEphemeralNeedsTheBroker(t *testing.T) {
+// TestLiveOnlyNew makes sure that a new group can skip what is there already,
+// that it misses nothing later, and that other groups are not affected.
+func TestLiveOnlyNew(t *testing.T) {
+	addr := startBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	producer := liveConnect(t, ctx, addr)
+	if err := producer.DeclarePartitionedStream(ctx, "partitioned", 2); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	partition := uint32(1)
+	for _, to := range []struct {
+		stream, group string
+		SubscribeOptions
+	}{
+		{"", "workers", SubscribeOptions{}},
+		{"orders", "workers", SubscribeOptions{}},
+		{"partitioned", "workers", SubscribeOptions{Partition: &partition}},
+		{"orders", "dashboard", SubscribeOptions{Ephemeral: true}},
+	} {
+		produce := func(payload string) {
+			t.Helper()
+			// This key belongs to partition 1 of 2.
+			if _, err := producer.ProduceTo(ctx, to.stream, &Message{Key: []byte("key"), Payload: []byte(payload)}); err != nil {
+				t.Fatalf("produce to %q: %v", to.stream, err)
+			}
+		}
+		produce("old")
+		to.OnlyNew = true
+		c := liveConnect(t, ctx, addr)
+		if err := c.SubscribeWith(ctx, to.stream, to.group, to.SubscribeOptions); err != nil {
+			t.Fatalf("subscribe to %q: %v", to.stream, err)
+		}
+		produce("new")
+		if got := fetchAll(t, ctx, c, 1); string(got[0].Payload) != "new" {
+			t.Fatalf("%s of %q got %q", to.group, to.stream, got[0].Payload)
+		}
+	}
+}
+
+// TestOldBrokersAreNotAsked makes sure that the client does not send a wish that
+// the broker would ignore: it would create a group that stays, or send all old
+// messages.
+func TestOldBrokersAreNotAsked(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c, err := Connect(ctx, Config{Addr: startStalledBroker(t)})
@@ -773,7 +813,9 @@ func TestSubscribeEphemeralNeedsTheBroker(t *testing.T) {
 		t.Fatalf("connect: %v", err)
 	}
 	defer c.Close()
-	if err := c.SubscribeEphemeral(ctx, "orders", "dashboard"); !errors.Is(err, ErrNoEphemeralGroups) {
-		t.Fatalf("subscribe: %v", err)
+	for _, options := range []SubscribeOptions{{Ephemeral: true}, {OnlyNew: true}} {
+		if err := c.SubscribeWith(ctx, "orders", "dashboard", options); !errors.Is(err, ErrOldBroker) {
+			t.Fatalf("subscribe with %+v: %v", options, err)
+		}
 	}
 }

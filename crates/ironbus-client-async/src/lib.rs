@@ -111,7 +111,7 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 pub use ironbus_client::{
     pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError, DeadLetter,
     Fetch, Gap, Message, ProduceAck, ProgressOutcome, ServerError, ServerErrorCode, StreamBatch,
-    StreamConsumerConfig, StreamInfo, StreamStart, Truncation, TxnId, Unreadable,
+    StreamConsumerConfig, StreamInfo, StreamStart, SubscribeOptions, Truncation, TxnId, Unreadable,
     DEFAULT_STREAM_COMMIT_EVERY_BATCHES, DEFAULT_STREAM_FETCH_RECORDS,
 };
 
@@ -462,6 +462,8 @@ pub struct AsyncClient {
     /// `Info` echoed the confirmation. Gates the ephemeral subscribe locally: an OLD server never
     /// confirms, so the client fails typed instead of silently binding a durable group.
     ephemeral_groups_enabled: bool,
+    /// Whether the broker knows how to start a new group with the new messages. An older one would send it all old ones.
+    knows_only_new: bool,
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (echoed in
     /// `Info`), or `None`.
     negotiated_default_tier: Option<ConsumeTier>,
@@ -530,6 +532,7 @@ impl AsyncClient {
             deliver_batch_enabled: false,
             streams_enabled: false,
             ephemeral_groups_enabled: false,
+            knows_only_new: false,
             negotiated_default_tier: None,
         };
         // The handshake: send a versioned Connect body carrying any requested credit and the
@@ -597,6 +600,7 @@ impl AsyncClient {
         client.deliver_batch_enabled = info.deliver_batch;
         client.streams_enabled = info.streams;
         client.ephemeral_groups_enabled = info.ephemeral_groups;
+        client.knows_only_new = info.only_new;
         Ok(client)
     }
 
@@ -1467,12 +1471,8 @@ impl AsyncClient {
     /// an unknown stream, or a malformed name), [`ClientError::Body`] on an over-large field, or a
     /// frame/connection error.
     pub async fn subscribe_to(&mut self, stream: &str, group: &str) -> Result<(), ClientError> {
-        self.subscribe_with(&SubToBody {
-            stream_id: stream.as_bytes(),
-            group: group.as_bytes(),
-            ..SubToBody::default()
-        })
-        .await
+        self.subscribe_with(stream, group, &SubscribeOptions::default())
+            .await
     }
 
     /// Reads one partition of `stream` from now on, as a member of `group` (#693). The first partition has the number 0, and
@@ -1491,27 +1491,41 @@ impl AsyncClient {
         partition: u32,
         group: &str,
     ) -> Result<(), ClientError> {
-        self.subscribe_with(&SubToBody {
-            stream_id: stream.as_bytes(),
-            group: group.as_bytes(),
+        let options = SubscribeOptions {
             partition: Some(partition),
-            ..SubToBody::default()
-        })
-        .await
+            ..SubscribeOptions::default()
+        };
+        self.subscribe_with(stream, group, &options).await
     }
 
-    async fn subscribe_with(&mut self, to: &SubToBody<'_>) -> Result<(), ClientError> {
+    async fn send_sub_to(&mut self, to: &SubToBody<'_>) -> Result<(), ClientError> {
         let mut body = Vec::new();
         encode_sub_to(to, &mut body).map_err(ClientError::Body)?;
         self.call_ok(FrameType::SubTo, &body).await
     }
 
+    /// Reads `stream` from now on as a member of `group`, as `options` say. As [`ironbus_client::Client::subscribe_with`].
+    ///
+    /// # Errors
+    /// [`ClientError::CapabilityNotNegotiated`] if the broker is too old for one of the options, [`ClientError::Server`] if it
+    /// refuses the subscription, for example because there is no such stream, or another error if the connection fails.
+    pub async fn subscribe_with(
+        &mut self,
+        stream: &str,
+        group: &str,
+        options: &SubscribeOptions,
+    ) -> Result<(), ClientError> {
+        options.check(self.ephemeral_groups_enabled, self.knows_only_new)?;
+        self.send_sub_to(&options.to(stream, group)).await
+    }
+
     /// Subscribes this connection's consume path to an EPHEMERAL work-group (#771, V2-M1), the
     /// async port of the sync client's `subscribe_ephemeral` (see there for the full contract): a
     /// `SubTo` carrying the ephemeral subscribe flag binds a group with NO durable broker state,
-    /// reaped in full when its last subscriber disconnects or unsubscribes — at-least-once within
+    /// reaped in full when its last subscriber disconnects or unsubscribes: at-least-once within
     /// this subscription's lifetime only; a re-subscribe starts fresh at the earliest retained
-    /// offset. An EMPTY `stream` targets the default stream; a NAMED stream must already exist.
+    /// offset, or with the new messages if [`AsyncClient::subscribe_with`] asks for it. An EMPTY
+    /// `stream` targets the default stream; a NAMED stream must already exist.
     /// Checked LOCALLY against the negotiated capability, because an old server would tolerate the
     /// flag byte and silently bind a DURABLE group.
     ///
@@ -1525,18 +1539,11 @@ impl AsyncClient {
         stream: &str,
         group: &str,
     ) -> Result<(), ClientError> {
-        if !self.ephemeral_groups_enabled {
-            return Err(ClientError::CapabilityNotNegotiated(
-                "ephemeral consumer groups (#771)",
-            ));
-        }
-        self.subscribe_with(&SubToBody {
-            stream_id: stream.as_bytes(),
-            group: group.as_bytes(),
+        let options = SubscribeOptions {
             ephemeral: true,
-            ..SubToBody::default()
-        })
-        .await
+            ..SubscribeOptions::default()
+        };
+        self.subscribe_with(stream, group, &options).await
     }
 
     // ---- durable Tier-S streaming consume (#544 / #550) ----
@@ -1715,11 +1722,11 @@ impl AsyncClient {
         group: &str,
         config: &StreamConsumerConfig,
     ) -> Result<AsyncStreamingConsumer<'a>, ClientError> {
-        self.subscribe_with(&SubToBody {
-            stream_id: stream.as_bytes(),
-            group: group.as_bytes(),
+        let options = config.start.options();
+        options.check(self.ephemeral_groups_enabled, self.knows_only_new)?;
+        self.send_sub_to(&SubToBody {
             streaming: true,
-            ..SubToBody::default()
+            ..options.to(stream, group)
         })
         .await?;
         let start = self.find_start(config.start).await?;
@@ -1741,7 +1748,7 @@ impl AsyncClient {
         let nothing = StreamFetchBody::default();
         let fetch = match start {
             StreamStart::Offset(offset) => return Ok(offset),
-            StreamStart::GroupPosition => StreamFetchBody {
+            StreamStart::GroupPosition | StreamStart::OnlyNew => StreamFetchBody {
                 from_position: true,
                 ..nothing
             },
@@ -2433,18 +2440,12 @@ mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_info(
             &ironbus_proto::message::InfoBody {
-                ephemeral_groups: false,
                 credit: None,
                 credit_bytes: Some(ironbus_proto::message::CreditAdvert {
                     negotiated,
                     cap: negotiated,
                 }),
-                gap_marker: false,
-                default_ack_level: None,
-                streaming: false,
-                default_tier: None,
-                deliver_batch: false,
-                streams: false,
+                ..ironbus_proto::message::InfoBody::default()
             },
             &mut body,
         );
@@ -3068,50 +3069,53 @@ mod tests {
 
     // ===================== EPHEMERAL CONSUMER GROUPS (#771, V2-M1) =====================
 
-    /// An `Info` body confirming (or not) the ephemeral-groups capability (#771).
-    fn info_with_ephemeral(confirmed: bool) -> Vec<u8> {
+    /// The answer of a broker to a connect: whether it knows ephemeral groups, and new groups that start at the end.
+    fn info_about_groups(ephemeral_groups: bool, only_new: bool) -> Vec<u8> {
         let mut body = Vec::new();
         ironbus_proto::message::encode_info(
             &ironbus_proto::message::InfoBody {
-                credit: None,
-                credit_bytes: None,
-                gap_marker: false,
-                default_ack_level: None,
-                streaming: false,
-                default_tier: None,
-                deliver_batch: false,
                 streams: true,
-                ephemeral_groups: confirmed,
+                ephemeral_groups,
+                only_new,
+                ..ironbus_proto::message::InfoBody::default()
             },
             &mut body,
         );
         frame(FrameType::Info, &body)
     }
 
+    /// An older broker would ignore such a wish. It would create a group that stays, or send all old messages.
     #[tokio::test]
-    async fn subscribe_ephemeral_requires_the_confirmed_capability_and_binds_when_it_is() {
-        // CONFIRMED: the scripted server echoes the capability, so the subscribe goes to the wire
-        // and its scripted Ok completes it.
-        let mut script = info_with_ephemeral(true);
-        script.extend_from_slice(&frame(FrameType::Ok, b""));
-        let (addr, handle) = raw_server(script);
-        let mut c = AsyncClient::connect(addr).await.unwrap();
-        assert!(c.ephemeral_groups_enabled());
-        c.subscribe_ephemeral("orders", "eph").await.unwrap();
-        drop(c);
-        handle.join().unwrap();
-
-        // NOT confirmed (an OLD server never emits the Info flags2 byte): the subscribe fails
-        // LOCALLY with the typed error and puts NOTHING on the wire — an old server would tolerate
-        // the flag byte and silently bind a DURABLE group, the exact failure this gate forecloses.
-        let (addr, handle) = raw_server(info_with_ephemeral(false));
-        let mut c = AsyncClient::connect(addr).await.unwrap();
-        assert!(!c.ephemeral_groups_enabled());
-        assert!(matches!(
-            c.subscribe_ephemeral("orders", "eph").await,
-            Err(ClientError::CapabilityNotNegotiated(_))
-        ));
-        drop(c);
-        handle.join().unwrap();
+    async fn a_broker_is_only_asked_for_what_it_knows() {
+        let options = SubscribeOptions::default();
+        let ephemeral = SubscribeOptions {
+            ephemeral: true,
+            ..options
+        };
+        let only_new = SubscribeOptions {
+            only_new: true,
+            ..options
+        };
+        for (wish, knows_ephemeral, knows_only_new, is_sent) in [
+            (ephemeral, true, false, true),
+            (ephemeral, false, true, false),
+            (only_new, false, true, true),
+            (only_new, true, false, false),
+        ] {
+            let mut script = info_about_groups(knows_ephemeral, knows_only_new);
+            script.extend_from_slice(&frame(FrameType::Ok, b""));
+            let (addr, handle) = raw_server(script);
+            let mut c = AsyncClient::connect(addr).await.unwrap();
+            let answer = c.subscribe_with("orders", "g", &wish).await;
+            if is_sent {
+                answer.unwrap();
+            } else {
+                let is_refused = matches!(answer, Err(ClientError::CapabilityNotNegotiated(_)));
+                assert!(is_refused, "{wish:?}: {answer:?}");
+            }
+            drop(c);
+            let requests = decode_all_frames(&handle.join().unwrap());
+            assert_eq!(requests.len(), 1 + usize::from(is_sent), "{requests:?}");
+        }
     }
 }

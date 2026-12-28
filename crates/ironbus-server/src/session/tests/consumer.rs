@@ -227,11 +227,10 @@ pub(super) fn new_session(kind: &str, auth: &Arc<AuthConfig>) -> (Session, Vec<u
 /// Subscribes to the stream, or to this partition of it, in the group `w`.
 pub(super) fn subscribe_frame(kind: &str, partition: u32) -> Vec<u8> {
     let sub = ironbus_proto::message::SubToBody {
-        streaming: false,
         stream_id: b"orders",
         group: b"w",
         partition: (kind == "partitioned").then_some(partition),
-        ephemeral: false,
+        ..ironbus_proto::message::SubToBody::default()
     };
     let mut body = Vec::new();
     ironbus_proto::message::encode_sub_to(&sub, &mut body).unwrap();

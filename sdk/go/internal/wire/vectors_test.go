@@ -392,6 +392,7 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 			GroupHex    string  `json:"group_hex"`
 			Partition   *uint32 `json:"partition"`
 			Ephemeral   bool    `json:"ephemeral"`
+			OnlyNew     bool    `json:"only_new"`
 		}
 		mustJSON(t, v.Fields, &f)
 		nameHex := f.StreamIDHex
@@ -408,8 +409,8 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 		if (st.Partition == nil) != (f.Partition == nil) || (f.Partition != nil && *st.Partition != *f.Partition) {
 			t.Fatalf("%s reads another partition than %s says", v.Kind, v.Fields)
 		}
-		if st.Ephemeral != f.Ephemeral {
-			t.Fatalf("%s: ephemeral = %v, but %s", v.Name, st.Ephemeral, v.Fields)
+		if st.Ephemeral != f.Ephemeral || st.OnlyNew != f.OnlyNew {
+			t.Fatalf("%s: %+v, but %s", v.Name, st, v.Fields)
 		}
 		out, err := AppendSubTo(nil, st)
 		if err != nil {
@@ -564,6 +565,7 @@ type infoFields struct {
 	DeliverBatch    bool   `json:"deliver_batch"`
 	Streams         bool   `json:"streams"`
 	EphemeralGroups bool   `json:"ephemeral_groups"`
+	OnlyNew         bool   `json:"only_new"`
 }
 
 func checkInfo(t *testing.T, v vector, body []byte) []byte {
@@ -592,7 +594,7 @@ func checkInfo(t *testing.T, v vector, body []byte) []byte {
 	assertOptU8(t, "default_tier", info.DefaultTier, f.DefaultTier)
 	if info.GapMarker != f.GapMarker || info.Streaming != f.Streaming ||
 		info.DeliverBatch != f.DeliverBatch || info.Streams != f.Streams ||
-		info.EphemeralGroups != f.EphemeralGroups {
+		info.EphemeralGroups != f.EphemeralGroups || info.OnlyNew != f.OnlyNew {
 		t.Fatalf("info capability bits = %+v, want %+v", info, f)
 	}
 	return AppendInfo(nil, info)
