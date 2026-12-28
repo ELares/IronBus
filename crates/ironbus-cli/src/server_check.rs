@@ -23,7 +23,7 @@
 
 use crate::metrics_fetch::{self, HttpError};
 use crate::prom::Metrics;
-use crate::{context, CliError, DEFAULT_ADDR};
+use crate::{context, CliError};
 use std::fmt::Write as _;
 use std::io::Write;
 
@@ -63,8 +63,7 @@ pub(crate) fn run_server(args: &[String], out: &mut impl Write) -> Result<(), Cl
             "unknown server verb `{verb_raw}` (expected info | healthz | ready | check)"
         ))
     })?;
-    let addr = parse_addr(rest)?;
-    let addr = context::resolve_addr(addr.as_deref(), DEFAULT_ADDR)?;
+    let addr = context::resolve_health_addr("server", parse_addr(rest)?)?;
     match verb {
         Verb::Info => run_info(&addr, out),
         Verb::Healthz => run_probe(&addr, "/healthz", "healthz", out),

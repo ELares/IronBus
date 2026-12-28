@@ -18,7 +18,7 @@
 
 use crate::metrics_fetch::{self, HttpError};
 use crate::prom::{Metrics, Sample};
-use crate::{context, fuzzy, CliError, DEFAULT_ADDR};
+use crate::{context, fuzzy, CliError};
 use std::fmt::Write as _;
 use std::io::Write;
 
@@ -58,8 +58,8 @@ struct ReportArgs {
 
 /// Parses `report <subject> [--addr|--health-addr <host:port>] [--filter <name>]`. `--addr` and
 /// `--health-addr` are synonyms (the health-server address), matching `top`/`admin`. An unknown
-/// subject or flag is a usage error; the address is OPTIONAL and resolved (flag > context > default)
-/// at fetch time. `--filter` applies only to the `groups`/`streams` subjects (a no-op for the
+/// subject or flag is a usage error; the address is OPTIONAL here and resolved (flag > context) at fetch
+/// time. `--filter` applies only to the `groups`/`streams` subjects (a no-op for the
 /// scalar subjects); when omitted on a TTY, those two subjects offer the interactive fuzzy picker.
 fn parse_args(args: &[String]) -> Result<ReportArgs, CliError> {
     let (subject_raw, rest) = args.split_first().ok_or_else(|| {
@@ -109,7 +109,7 @@ fn parse_args(args: &[String]) -> Result<ReportArgs, CliError> {
 /// server cannot be reached; [`CliError::Internal`] for a non-200 or malformed `/metrics` response.
 pub(crate) fn run_report(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let parsed = parse_args(args)?;
-    let addr = context::resolve_addr(parsed.addr.as_deref(), DEFAULT_ADDR)?;
+    let addr = context::resolve_health_addr("report", parsed.addr)?;
     let metrics = fetch_metrics(&addr)?;
     // For the per-name subjects (groups/streams), resolve an optional name filter: an explicit
     // `--filter` is used as-is (scriptable); otherwise, ON A TTY, the interactive fuzzy picker (#583)

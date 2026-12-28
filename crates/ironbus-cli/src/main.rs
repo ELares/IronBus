@@ -1160,6 +1160,8 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
             return Ok(());
         }
     }
+    let completed = context::add_data_dir(cmd, rest)?;
+    let rest = completed.as_deref().unwrap_or(rest);
     match cmd.as_str() {
         "pub" => run_pub(rest, out),
         "sub" => run_sub(rest, out),
@@ -10307,8 +10309,8 @@ const DEFAULT_PEEK_LIMIT: u64 = 10;
 /// Parses and runs `admin`: fetch a RUNNING broker's read-only `/admin` v1 JSON over HTTP and render
 /// the segments, consumers (with incremental lag), and last-skip-offset views FROM THAT JSON ALONE
 /// (#15, #99). This is the consumer that demonstrates the `/admin` contract is self-sufficient: the
-/// human diagnostics never parse a metric name. `--health-addr <host:port>` is required (the health
-/// server is off by default, so there is no implicit default to dial); the endpoint must have been
+/// human diagnostics never parse a metric name. The address comes from `--health-addr <host:port>` or the current
+/// context (the health server is off by default, so there is no implicit default to dial); the endpoint must have been
 /// started with `--enable-admin`.
 ///
 /// # Errors
@@ -10354,12 +10356,7 @@ fn run_admin(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
             }
         }
     }
-    let health_addr = health_addr.ok_or_else(|| {
-        CliError::Usage(
-            "admin needs --health-addr <host:port> (the broker's --health-addr, with --enable-admin)"
-                .to_string(),
-        )
-    })?;
+    let health_addr = context::resolve_health_addr("admin", health_addr)?;
     cmd_admin(&health_addr, out)
 }
 
