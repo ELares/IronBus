@@ -512,6 +512,7 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
                 about: "Create (or update) a context",
                 flags: &[
                     "--addr",
+                    "--health-addr",
                     "--token-file",
                     "--user",
                     "--password-file",

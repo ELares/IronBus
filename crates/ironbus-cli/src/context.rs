@@ -45,6 +45,8 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Context {
     /// The broker `host:port` a client verb dials. `None` ⇒ fall back to the caller's default.
     pub addr: Option<String>,
+    /// The broker's `--health-addr`, for the commands that ask it over HTTP.
+    pub health_addr: Option<String>,
     /// How to log in at the broker of this context.
     pub login: Option<Login>,
     /// A TLS CA-bundle path to trust for the broker's certificate. Setting this makes the client verbs
@@ -59,7 +61,7 @@ pub(crate) struct Context {
     /// The private-key PEM path paired with [`Context::tls_client_cert`] for mTLS (a SECRET; never
     /// printed). Both cert and key must be set together, or neither.
     pub tls_client_key: Option<String>,
-    /// An offline data directory for the local-inspection verbs.
+    /// The data directory for the commands that only look at one (see [`add_data_dir`]).
     pub data_dir: Option<String>,
 }
 
@@ -166,6 +168,7 @@ fn parse(text: &str, path: &Path) -> Result<Config, CliError> {
                 name.clone(),
                 Context {
                     addr: get("addr"),
+                    health_addr: get("health_addr"),
                     login,
                     tls_ca: get("tls_ca"),
                     tls_server_name: get("tls_server_name"),
@@ -203,6 +206,7 @@ pub(crate) fn serialize(cfg: &Config) -> String {
             }
         };
         put("addr", &ctx.addr);
+        put("health_addr", &ctx.health_addr);
         match ctx.login.clone() {
             Some(Login::Token(token)) => put("token", &Some(token)),
             Some(Login::Password { user, password }) => {
@@ -348,6 +352,9 @@ fn context_create(path: &Path, args: &[String], out: &mut impl Write) -> Result<
     while i < args.len() {
         match args[i].as_str() {
             "--addr" => ctx.addr = Some(crate::take_value("--addr", args, &mut i)?),
+            "--health-addr" => {
+                ctx.health_addr = Some(crate::take_value("--health-addr", args, &mut i)?);
+            }
             "--token" => {
                 let token = crate::take_value("--token", args, &mut i)?;
                 // #885: a bearer token is a secret; on argv it is visible to any local user via `ps` /
@@ -360,17 +367,17 @@ fn context_create(path: &Path, args: &[String], out: &mut impl Write) -> Result<
                 ctx.login = Some(Login::Token(token));
             }
             "--token-file" | "--user" | "--password-file" => login.take(args, &mut i)?,
-            "--tls-ca" => ctx.tls_ca = Some(crate::take_value("--tls-ca", args, &mut i)?),
+            "--tls-ca" => ctx.tls_ca = Some(take_path("--tls-ca", args, &mut i)?),
             "--tls-server-name" => {
                 ctx.tls_server_name = Some(crate::take_value("--tls-server-name", args, &mut i)?);
             }
             "--tls-client-cert" => {
-                ctx.tls_client_cert = Some(crate::take_value("--tls-client-cert", args, &mut i)?);
+                ctx.tls_client_cert = Some(take_path("--tls-client-cert", args, &mut i)?);
             }
             "--tls-client-key" => {
-                ctx.tls_client_key = Some(crate::take_value("--tls-client-key", args, &mut i)?);
+                ctx.tls_client_key = Some(take_path("--tls-client-key", args, &mut i)?);
             }
-            "--data-dir" => ctx.data_dir = Some(crate::take_value("--data-dir", args, &mut i)?),
+            "--data-dir" => ctx.data_dir = Some(take_path("--data-dir", args, &mut i)?),
             "--use" => {
                 set_current = true;
                 i += 1;
@@ -410,6 +417,20 @@ fn context_create(path: &Path, args: &[String], out: &mut impl Write) -> Result<
     let verb = if existed { "updated" } else { "created" };
     writeln!(out, "{verb} context `{name}`")?;
     Ok(())
+}
+
+/// Takes the value of a flag that is a path, and returns it in full: a context is used in other folders, too.
+fn take_path(flag: &str, args: &[String], i: &mut usize) -> Result<String, CliError> {
+    let path = crate::take_value(flag, args, i)?;
+    if path.is_empty() {
+        return Err(CliError::Usage(format!("`{flag}` needs a path")));
+    }
+    if Path::new(&path).is_absolute() {
+        return Ok(path);
+    }
+    let path = std::env::current_dir()?.join(path).into_os_string();
+    path.into_string()
+        .map_err(|path| CliError::Usage(format!("{flag}: {} is not UTF-8", path.to_string_lossy())))
 }
 
 /// `context use <name>` — point `current` at an existing context.
@@ -460,6 +481,11 @@ fn context_show(path: &Path, args: &[String], out: &mut impl Write) -> Result<()
         .ok_or_else(|| CliError::Usage(format!("no context named `{name}`")))?;
     writeln!(out, "name: {name}")?;
     writeln!(out, "addr: {}", ctx.addr.as_deref().unwrap_or("<default>"))?;
+    writeln!(
+        out,
+        "health_addr: {}",
+        ctx.health_addr.as_deref().unwrap_or("<unset>")
+    )?;
     // The secret is NEVER printed: only whether one is configured.
     let (token, user, password) = match &ctx.login {
         Some(Login::Token(_)) => ("<set>", "<unset>", "<unset>"),
@@ -556,6 +582,59 @@ pub(crate) fn resolve_addr(flag: Option<&str>, default: &str) -> Result<String, 
         .current_context()
         .and_then(|c| c.addr.clone())
         .unwrap_or_else(|| default.to_string()))
+}
+
+/// The current context, if there is one. An environment without a place for the file has none either.
+fn current() -> Result<Option<Context>, CliError> {
+    let config = config_path().map_or_else(|_| Ok(Config::default()), |path| load(&path))?;
+    Ok(config.current_context().cloned())
+}
+
+/// Where `command` finds the HTTP endpoints of a running broker: the address of its flag, else the one of the current
+/// context. There is no default, because a broker only has them if somebody asks for them.
+pub(crate) fn resolve_health_addr(command: &str, flag: Option<String>) -> Result<String, CliError> {
+    let addr = match flag {
+        Some(addr) => Some(addr),
+        None => current()?.and_then(|context| context.health_addr),
+    };
+    addr.ok_or_else(|| {
+        CliError::Usage(format!(
+            "{command} needs `--health-addr <host:port>`, the address that the broker got with the same \
+             flag, or a context that has it"
+        ))
+    })
+}
+
+/// The arguments of a command that only looks at a data directory, with the one of the current context if they do not
+/// name any. A command that changes something has to be told where.
+pub(crate) fn add_data_dir(
+    command: &str,
+    args: &[String],
+) -> Result<Option<Vec<String>>, CliError> {
+    let verb = args.first().map(String::as_str);
+    let only_looks = match command {
+        "peek" | "dump" | "scrub" | "verify" => true,
+        "top" => !args
+            .iter()
+            .any(|arg| arg == "--health-addr" || arg == "--addr"),
+        "group" | "stream" => matches!(verb, Some("ls" | "info")),
+        "dlq" => matches!(verb, Some("ls" | "peek")),
+        _ => false,
+    };
+    if !only_looks || args.iter().any(|arg| arg == "--data-dir") {
+        return Ok(None);
+    }
+    let context = current()?.unwrap_or_default();
+    if command == "top" && context.health_addr.is_some() {
+        return Ok(None);
+    }
+    // Before the other flags, so that none that lacks its value takes this one.
+    let at = usize::from(matches!(command, "group" | "stream" | "dlq"));
+    Ok(context.data_dir.map(|data_dir| {
+        let mut args = args.to_vec();
+        args.splice(at..at, ["--data-dir".to_string(), data_dir]);
+        args
+    }))
 }
 
 /// Builds the client [`ClientConfig`] a verb dials with: the login (see [`crate::login`]), and the ACTIVE
@@ -723,6 +802,7 @@ mod tests {
             "prod".to_string(),
             Context {
                 addr: Some("example.com:7000".to_string()),
+                health_addr: Some("example.com:7001".to_string()),
                 login: Some(Login::Token("s3cr3t".to_string())),
                 tls_ca: Some("/etc/ca.pem".to_string()),
                 tls_server_name: None,

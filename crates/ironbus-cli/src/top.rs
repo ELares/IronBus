@@ -52,17 +52,17 @@ struct TopArgs {
 }
 
 /// The two `top` modes. They are mutually exclusive: a live address OR an offline data directory,
-/// never both, never neither.
+/// never both.
 #[derive(Debug)]
 enum TopMode {
-    /// Poll the broker's `/admin` endpoint at `health_addr` (live).
-    Live { health_addr: String },
+    /// Poll the broker's `/admin` endpoint at `health_addr` (live), or at the address of the current context.
+    Live { health_addr: Option<String> },
     /// Read the data directory at `data_dir` with no broker (offline, file-derived).
     Offline { data_dir: String },
 }
 
 /// Parses and runs `top` (#93). Live mode if `--addr`/`--health-addr` is given, offline mode if
-/// `--data-dir` is given; exactly one is required. Rendering is hand-rolled and degrades to plain
+/// `--data-dir` is given; without any, the current context decides. Rendering is hand-rolled and degrades to plain
 /// text off a TTY or under `NO_COLOR`/`--once`; the refresh sleeps between polls and never spins.
 ///
 /// # Errors
@@ -73,7 +73,10 @@ enum TopMode {
 pub fn run_top(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let parsed = parse_top(args)?;
     match &parsed.mode {
-        TopMode::Live { health_addr } => run_live(health_addr, &parsed, out),
+        TopMode::Live { health_addr } => {
+            let health_addr = crate::context::resolve_health_addr("top", health_addr.clone())?;
+            run_live(&health_addr, &parsed, out)
+        }
         TopMode::Offline { data_dir } => run_offline(data_dir, &parsed, out),
     }
 }
@@ -132,14 +135,8 @@ fn parse_top(args: &[String]) -> Result<TopArgs, CliError> {
                     .to_string(),
             ));
         }
-        (Some(health_addr), None) => TopMode::Live { health_addr },
         (None, Some(data_dir)) => TopMode::Offline { data_dir },
-        (None, None) => {
-            return Err(CliError::Usage(
-                "top needs a mode: --addr/--health-addr <host:port> (live) or --data-dir <dir> (offline)"
-                    .to_string(),
-            ));
-        }
+        (health_addr, None) => TopMode::Live { health_addr },
     };
     if interval_secs < MIN_TOP_INTERVAL_SECS {
         return Err(CliError::Usage(format!(
@@ -620,7 +617,7 @@ mod tests {
     fn live_args(json: bool) -> TopArgs {
         TopArgs {
             mode: TopMode::Live {
-                health_addr: "x".to_string(),
+                health_addr: Some("x".to_string()),
             },
             interval: Duration::from_secs(1),
             once: true,
@@ -762,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_both_modes_and_neither() {
+    fn parse_rejects_both_modes() {
         let both = parse_top(&[
             "--addr".to_string(),
             "a:1".to_string(),
@@ -771,8 +768,6 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(both.exit_code(), crate::EXIT_USAGE);
-        let neither = parse_top(&[]).unwrap_err();
-        assert_eq!(neither.exit_code(), crate::EXIT_USAGE);
     }
 
     #[test]

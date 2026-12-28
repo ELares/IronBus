@@ -367,14 +367,17 @@ const PAGES: &[Page] = &[
         commands: &["top"],
         parts: &[
             "
-    ironbus top (--health-addr <host:port> | --data-dir <dir>) [--interval <secs>] [--once]
+    ironbus top [--health-addr <host:port> | --data-dir <dir>] [--interval <secs>] [--once]
                 [--json] [--no-color]",
             "
-    Shows the state of a running broker again and again, every second or every --interval. It needs
-    the --health-addr of the broker, and --enable-admin there. --once shows it once. --addr is
-    another name for --health-addr.",
+    Shows the state of a running broker again and again, every second or every --interval. --once
+    shows it once.",
             "
-    With --data-dir, it shows what the files of a broker say that is not running.",
+    --health-addr <host:port>  (default: the one of the current context)
+        The broker has to be started with the same flag, and with --enable-admin. --addr is another
+        name for it.
+    --data-dir <dir>
+        Shows what the files of a broker say that is not running.",
         ],
     },
     Page {
@@ -382,21 +385,26 @@ const PAGES: &[Page] = &[
         parts: &[
             "
     ironbus report (groups | streams | storage | recovery | connections)
-                   --health-addr <host:port> [--filter <name>]",
+                   [--health-addr <host:port>] [--filter <name>]",
             "
-    Prints one part of the metrics of a running broker as a table. It needs the --health-addr of the
-    broker. --addr is another name for it. --filter picks one group or stream. Without it, you can
-    choose one in a terminal.",
+    Prints one part of the metrics of a running broker as a table.",
+            "
+    --health-addr <host:port>  (default: the one of the current context)
+        The broker has to be started with the same flag. --addr is another name for it.
+    --filter <name>
+        One group or stream only. Without it, you can choose one in a terminal.",
         ],
     },
     Page {
         commands: &["server"],
         parts: &[
             "
-    ironbus server (info | healthz | ready | check) --health-addr <host:port>",
+    ironbus server (info | healthz | ready | check) [--health-addr <host:port>]",
             "
-    Asks a running broker how it is. It needs the --health-addr of the broker. --addr is another
-    name for it.",
+    Asks a running broker how it is.",
+            "
+    --health-addr <host:port>  (default: the one of the current context)
+        The broker has to be started with the same flag. --addr is another name for it.",
             "
     info
         Its version, and how long it has been running.
@@ -411,15 +419,18 @@ const PAGES: &[Page] = &[
         commands: &["admin"],
         parts: &[
             "
-    ironbus admin --health-addr <host:port>
+    ironbus admin [--health-addr <host:port>]
     ironbus admin consumer-reset --data-dir <dir> --group <name> --to <offset|earliest|latest>
                   [--stream <name>] [--partition <n>] [--json]
     ironbus admin dlq-redrive --data-dir <dir> [--stream <name>] [--partition <n>]
                   [--exchange <name>] [--keep-timestamps] [--json]",
             "
-    The first form prints the segments of a running broker, and where each group is. The broker
-    needs --health-addr and --enable-admin. --addr is another name for --health-addr here. The other
-    two are other names for `ironbus group reset` and `ironbus dlq redrive`.",
+    The first form prints the segments of a running broker, and where each group is. The other two
+    are other names for `ironbus group reset` and `ironbus dlq redrive`.",
+            "
+    --health-addr <host:port>  (default: the one of the current context)
+        The broker has to be started with the same flag, and with --enable-admin. --addr is another
+        name for it.",
         ],
     },
     Page {
@@ -644,12 +655,19 @@ const PAGES: &[Page] = &[
             "
     ironbus context create <name> [--addr <host:port>] [<login> | --token <token>] [--tls-ca <file>]
                     [--tls-server-name <name>] [--tls-client-cert <file> --tls-client-key <file>]
-                    [--data-dir <dir>] [--use]
+                    [--health-addr <host:port>] [--data-dir <dir>] [--use]
     ironbus context (use <name> | list | show [<name>] | rm <name> | current)",
             "
-    Remembers how to reach a broker, so that you do not have to repeat it with each command.
-    `ironbus pub`, `sub` and `cumulative-ack` use the address, the login and the TLS settings of the
-    current context, and flags win over them.",
+    Remembers how to reach a broker, so that you do not have to repeat it with each command. Flags
+    win over the current context.",
+            "
+    --addr <host:port>, the login, and the TLS settings
+        For `ironbus pub`, `sub` and `cumulative-ack`.
+    --health-addr <host:port>
+        For `ironbus top`, `report`, `server` and `admin`.
+    --data-dir <dir>
+        For the commands that only look at the files of a broker: `ironbus peek`, `dump`, `scrub`,
+        `verify`, `group ls`, `stream ls`, `dlq ls` and the like.",
             "
     <login> is --token-file <file>, or --user <name> --password-file <file>. The file - is stdin.",
             "
@@ -738,12 +756,12 @@ const PAGES: &[Page] = &[
     },
 ];
 
-/// Whether the arguments of a command ask for its page. After `--`, they are a payload. After another flag, they can be its
+/// Whether the arguments of a command ask for its page. After `--`, they are a payload. After another flag, `-h` can be its
 /// value, such as the key of a message, and nobody should believe that a page was a publish that worked.
 pub(crate) fn is_wanted(args: &[String]) -> bool {
     let mut before = "";
     for arg in args.iter().take_while(|arg| *arg != "--") {
-        if (arg == "--help" || arg == "-h") && !before.starts_with("--") {
+        if arg == "--help" || (arg == "-h" && !before.starts_with("--")) {
             return true;
         }
         before = arg;
@@ -900,6 +918,7 @@ mod tests {
         assert!(!is_wanted("help"));
         assert!(!is_wanted("--key a -- --help"));
         assert!(!is_wanted("--key -h payload"));
+        assert!(is_wanted("--json --help"));
         let hint = |arguments: &[&str]| {
             let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
             hint(&arguments)

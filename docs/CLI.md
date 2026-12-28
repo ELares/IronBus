@@ -574,8 +574,9 @@ error (exit 1).
 
 ## `context` (any platform)
 
-Saves how to reach a broker under a name. A command that connects to a broker without `--addr` uses the
-current context. Flags count before it.
+Saves how to reach a broker under a name. Commands take from the current context what they are not told: the
+address of a broker, a login, or a data directory. Flags count before it. A command that changes the files of
+a broker never does so with the directory of a context; it needs `--data-dir`.
 
 | Command | What it does |
 |---------|--------------|
@@ -586,17 +587,19 @@ current context. Flags count before it.
 
 | Flag of `create` | Meaning |
 |------------------|---------|
-| `--addr <host:port>` | The address of the broker. |
+| `--addr <host:port>` | The address of the broker, for `pub`, `sub` and `cumulative-ack`. |
+| `--health-addr <host:port>` | The `--health-addr` of the broker, for `top`, `report`, `server` and `admin`. |
 | `--token-file <path>`, or `--user <name>` with `--password-file <path>` | The login. The secret is read once and saved in the context. The path `-` is stdin. |
 | `--token <t>` | The token itself. Prints a warning, because other users of the computer can see it. |
 | `--tls-ca <path>` | Connect with TLS, and trust the certificates in this file. Needs a build with the `tls` feature. |
 | `--tls-server-name <name>` | The name that the certificate of the broker must have, if it is not the host in the address. |
 | `--tls-client-cert <path>` and `--tls-client-key <path>` | A client certificate. It is also the login if there is no other. |
-| `--data-dir <dir>` | A data directory. No command reads it yet. |
+| `--data-dir <dir>` | A data directory, for the commands that only look at one: `peek`, `dump`, `scrub`, `verify`, `group ls` and `group info`, `stream ls` and `stream info`, `dlq ls` and `dlq peek`, and `top` if the context has no `--health-addr`. |
 | `--use` | Make it the current context. |
 
 The contexts are in the file `$IRONBUS_CONFIG`, else `$XDG_CONFIG_HOME/ironbus/contexts.toml`, else
-`$HOME/.config/ironbus/contexts.toml`. On Unix, only its owner can read it.
+`$HOME/.config/ironbus/contexts.toml`. On Unix, only its owner can read it. Paths are saved in full, so a
+context works in every folder.
 
 ## `peek` (offline; Unix only in v1)
 
