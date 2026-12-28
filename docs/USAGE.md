@@ -82,7 +82,7 @@ resume" below), so it is NOT fsynced on every ack.
 | `--compact` | off | Only keep the last message of each key, and all messages without one, whether or not they were read. For topics where only the current value of each key matters. See [COMPACTION.md](COMPACTION.md). |
 | `--max-groups <n>` | `1024` | Cap on the number of live work-groups; a new named group past the cap is rejected (the default group is exempt and never counted). `0` means unlimited. |
 | `--disk-full-policy <drop-new\|drop-oldest>` | `drop-new` | What happens to a produce for which its stream has no room, because it is at `--max-total-bytes` or the disk is full: `drop-new` sheds it (preserving older data); `drop-oldest` force-reaps the oldest sealed segments of the stream to make room, then accepts it. See "Bounding disk use" below. |
-| `--storage <disk\|memory>` | `disk` | The storage backend. `disk` is the durable on-disk store under `--data-dir`. `memory` (opt-in, Unix-only like all of `serve`) runs the same engine entirely in RAM: no files, no fsync, NO power-loss or restart durability (a clean stop or crash loses every acked message; a restart revives an EMPTY broker). It refuses to boot without the dedicated `--ephemeral-loss-ack` consent flag and an explicit `--max-total-bytes` above 0 (the RAM bound; the cap meters stored, post-compression bytes), and `--data-dir` must be absent. The startup banner states the ephemeral contract and the materialized-config line says `storage=memory`. Caveat: the dead-letter sink is deliberately uncapped (poison evidence is never shed) and in memory mode it also lives in RAM, outside `--max-total-bytes`, so RAM stays bounded for ack-progressing workloads; pair memory mode with consumers that ack, monitor `ironbus_dlq_records_total`, and tune `--max-deliver`. |
+| `--storage <disk\|memory>` | `disk` | The storage backend. `disk` is the durable on-disk store under `--data-dir`. `memory` (opt-in, Unix-only like all of `serve`) runs the same engine entirely in RAM: no files, no fsync, NO power-loss or restart durability (a clean stop or crash loses every acked message; a restart revives an EMPTY broker). It refuses to boot without the dedicated `--ephemeral-loss-ack` consent flag and an explicit `--max-total-bytes` above 0 (the RAM bound; the cap meters stored, post-compression bytes), and `--data-dir` must be absent. The startup banner states the ephemeral contract and the materialized-config line says `storage=memory`. All streams share `--max-total-bytes`, and dead letters are not stored: see "Memory mode" below. |
 | `--key-shared-group <name>` | none | Repeatable: declares a named competing group that runs in `key_shared` ordering, so a record's key routes to one live member and same-key records keep their order while the group drains in parallel across keys. Pass once per group. |
 | `--broadcast-group <name>` | none | Repeatable: marks a NAMED group BROADCAST (a group-of-one that sees every record in order), so it accepts the `cumulative-ack` verb. The group must be named: the default/empty group cannot be broadcast (`--broadcast-group ""` is a startup usage error). Mutually exclusive with `key_shared`. Pass once per group. |
 | `--visibility-timeout-ms <n>` | `30000` | How long a delivered message stays in flight before it may redeliver. Must be at least 1. The lease hard cap is the larger of 5 minutes and this. |
@@ -227,7 +227,7 @@ ironbus serve --storage memory --ephemeral-loss-ack --max-total-bytes 67108864 \
   --max-retained-bytes 67108864
 ```
 
-The last option lets it delete messages that have been read when the 64 MiB are full.
+The last option lets it delete messages that have been read, before the 64 MiB are full.
 
 **When to use it.** Hot-path fan-out, spill-to-RAM buffering, and test rigs where flash wear
 or fsync latency is the binding constraint and the data is reconstructible from a live
@@ -260,12 +260,35 @@ comes back with offset 0 and no records: consumers resume from a clean slate, no
 where they left off. Pair memory mode with consumers that tolerate replay-from-live (they
 re-subscribe and continue from whatever is published next) and with producers that can
 re-publish or afford to lose the in-flight window. Within one process lifetime the normal
-semantics hold: group cursors, redelivery, `MaxDeliver`, and dead-lettering behave exactly
-as on disk.
+semantics hold: group cursors, redelivery and `MaxDeliver` behave exactly as on disk.
 
-Retention, the byte cap, `--disk-full-policy`, and `--compact` all keep working in memory
-mode and are what hold the broker under its RAM budget; the full per-knob interplay table
-is in [`CLI.md`](CLI.md).
+**All streams share the memory.** On a disk, `--max-total-bytes` is a limit for each stream. In
+memory mode, it is one for the messages of all streams, partitions and priority levels together,
+and for those of open transactions. When it is reached, the broker refuses messages with the
+`at capacity` error.
+
+- With `--max-retained-bytes`, the broker deletes messages that every group of their stream has
+  confirmed. If a stream has no group yet, that is true for all of its messages. As on a disk, it
+  does so when a stream has more than this. In memory mode, it also does so when less than an eighth
+  of the memory is free, and begins with the largest stream then. Set it to the same value as
+  `--max-total-bytes` if there is no reason for less.
+- With `--max-age-ms` or `--max-messages` alone, it only deletes what they allow, even if the memory
+  is full. Without any of the three, it deletes nothing.
+- With `--disk-full-policy drop-oldest`, the largest stream loses its oldest messages, whether or not
+  they have been read. That can be another stream than the one that needs the room.
+- The broker needs some memory besides, so that it can go on when the messages have taken all of
+  theirs. That is a twentieth of `--max-total-bytes`, but at least 128 KiB and at most 64 MiB, and
+  with `--compact` one segment more.
+
+**Only what this broker needs is stored.** There will be no other one that could read the rest:
+
+- Dead letters can only be read while the broker is stopped, so they are not stored. The broker
+  counts them (`ironbus_dead_lettered_total`), and the group goes on. This is also true for the
+  targets of `--dead-letter-exchange`.
+- The positions of the groups stay in memory as long as the broker runs, so `--group-idle-evict-ms`
+  has no effect. `--group-expiry-ms` still removes groups that nobody uses.
+
+What each setting does in memory mode is in [`CLI.md`](CLI.md).
 
 ## Produce
 

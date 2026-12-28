@@ -227,9 +227,9 @@ only). Under `--storage memory` the `data_dir` row above INVERTS: the key (file,
 env, or flag form) must be ABSENT and is refused at boot as a usage error, because
 an in-memory broker keeps no on-disk state and a configured path would only LOOK
 durable. `memory` also requires `max_total_bytes` above `0` (in RAM the byte cap is
-the OOM guard, so `0` = unlimited is refused). Every other key in this document
-keeps its meaning under the memory backend; the per-knob interplay table is in
-[CLI.md](CLI.md).
+the OOM guard, so `0` = unlimited is refused). There it is one limit for the messages
+of all streams together, where it is one for each stream on a disk. What the other keys
+do under the memory backend is in [CLI.md](CLI.md).
 
 `segment_roll` is the co-equal TIME roll trigger flagged in the #139 coherence
 pass: the merged storage design (#4/#5/WAL.md) has a 1h time-based segment roll
@@ -293,7 +293,7 @@ Per-backend multiplier (record region → resident bytes):
 | --- | --- | --- |
 | Per-record framing | 44 B/record (36 B header + 8 B trailer) already INSIDE the record region | dominates at small payloads: a 1 B record frames to ~45 B → ~`1.85x` of payload |
 | Per-segment header/footer | 64 B/segment + 32 B/sealed segment | small unless `segment_size` is tiny (many segments) |
-| In-memory image (`--storage memory`) | **1x** the record region after #492 — production `--storage memory` runs the single-`Vec` `EphemeralFile`/`EphemeralFs` backend (no `live`+`durable` copy); the historical **2x** in-RAM copy now exists ONLY in the `InMemoryFile` crash-recovery simulation | ~`1x` of the resident framed bytes (the boot RAM guard still charges 2x conservatively — see RAM_BUDGET.md) |
+| In-memory image (`--storage memory`) | **1x** the record region after #492: production `--storage memory` runs the single-`Vec` `EphemeralFile`/`EphemeralFs` backend (no `live`+`durable` copy); the historical **2x** in-RAM copy now exists ONLY in the `InMemoryFile` crash-recovery simulation | ~`1x` of the resident framed bytes (see RAM_BUDGET.md for what the boot RAM guard counts) |
 | Per-segment index cache (memory + disk) | a few entries per segment | small |
 | Disk preallocation (`--storage disk`) | the ACTIVE segment reserves as much again as the log has already, at least 64 KiB, up to a size of `segment_size` (default 64 MiB), or of a quarter of `max_total_bytes` if that is less | up to that much apparent disk use beyond the resident framed bytes |
 
@@ -307,13 +307,11 @@ specific — add them from the table above). Practical sizing:
   (up to `segment_size` or `max_total_bytes / 4`, whichever is less). To hold `max_total_bytes`
   of record bytes, provision at least that preallocation +
   `max_total_bytes + (segment_count × 96 B framing)`.
-- **Memory budget** (`--storage memory`) ≈ `resident_bytes_estimate()` × the image
-  multiplier, which is **1x** after #492 (production runs the single-`Vec`
-  `EphemeralFile`/`EphemeralFs` backend, with no `live`+`durable` copy). The boot
-  RAM guard still charges 2x conservatively (see RAM_BUDGET.md), so a config that the
-  guard refuses still leaves headroom in practice. `max_total_bytes` is REQUIRED
-  above `0` for the memory backend precisely because it is the OOM guard — size it as
-  `desired_RAM / image_multiplier`, then subtract the segment-framing overhead.
+- **Memory budget** (`--storage memory`): the messages of all streams together take at most
+  `max_total_bytes`, their framing and that of the segments included. The broker needs a
+  twentieth of that more (at least 128 KiB, at most 64 MiB), and with compaction one segment.
+  The other buffers come on top ([RAM_BUDGET.md](RAM_BUDGET.md)). `max_total_bytes` is REQUIRED
+  above `0` for the memory backend precisely because it is the OOM guard.
 
 ### Durability (`[durability]`)
 

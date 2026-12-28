@@ -5564,7 +5564,52 @@ fn compaction_config(config: &ServeConfig) -> CompactionConfig {
         enabled: config.compact,
         mode: CompactionMode::InBackground,
         max_keys,
+        spare_bytes: match config.storage {
+            StorageArg::Memory => Some(MemoryStore::of(config).compaction),
+            StorageArg::Disk => None,
+        },
         ..CompactionConfig::default()
+    }
+}
+
+/// How much memory the broker takes to store everything there (`--storage memory`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MemoryStore {
+    /// What the messages of all streams can take: `--max-total-bytes`.
+    messages: u64,
+    /// More than that, for what has to be written even when there is no room for another message, because old ones can only
+    /// be deleted after it.
+    spare: u64,
+    /// For the new segment of a compaction, which is there next to the ones whose place it takes. It is as long as any
+    /// other.
+    compaction: u64,
+}
+
+impl MemoryStore {
+    const LEAST_SPARE: u64 = 128 << 10;
+    const MOST_SPARE: u64 = 64 << 20;
+
+    fn of(config: &ServeConfig) -> MemoryStore {
+        let messages = config.max_total_bytes;
+        MemoryStore {
+            messages,
+            spare: (messages / 20).clamp(Self::LEAST_SPARE, Self::MOST_SPARE),
+            // A segment takes a quarter of the limit at most.
+            compaction: if config.compact {
+                config.max_segment_bytes.min(messages / 4)
+            } else {
+                0
+            },
+        }
+    }
+
+    /// What stays free of messages.
+    fn kept(&self) -> u64 {
+        self.spare.saturating_add(self.compaction)
+    }
+
+    fn total(&self) -> u64 {
+        self.messages.saturating_add(self.kept())
     }
 }
 
@@ -5582,35 +5627,8 @@ fn compaction_config(config: &ServeConfig) -> CompactionConfig {
 /// server-sized `--max-connections`, or restoring the default `4096 * 100_000` dedup caps whose ~122
 /// GiB worst case the guard now charges) is refused here.
 ///
-/// THE #445 MEMORY-BACKEND FOLD. The footprint historically modeled connections, credits, groups,
-/// and in-flight state ONLY; the store was honestly excluded because on DISK it is file-backed (~0
-/// RSS, `docs/RAM_BUDGET.md` term 4). Under `--storage memory` (#443) that exclusion would be a
-/// hole an operator falls straight into: the store ITSELF is RAM, up to `--max-total-bytes` of
-/// stored bytes, and the in-memory filesystem keeps a SECOND byte image per file (the durable
-/// image each `sync_data` clones the live bytes into, the power-loss-simulation contract), so the
-/// store's worst case is `2 * max_total_bytes`
-/// ([`ironbus_server::rss::IN_MEMORY_STORE_IMAGES`]; the 2 is the steady-state RETAINED set, not
-/// an instantaneous bound, since the durable image's `clone_from` realloc transient can briefly
-/// exceed it mid-sync). The model here is therefore:
-///
-/// - DISK: `worst_case = buffers(conns, credits, groups, in-flight) + fixed` (unchanged, the
-///   historical verdict bit-for-bit; the store stays uncharged because it is not RAM).
-/// - MEMORY: `worst_case = buffers(...) + fixed + 2 * max_total_bytes` (the store fold). A
-///   `--ram-ceiling-bytes` below that floor REFUSES TO BOOT with a message naming the store term.
-///   The config the fold catches is one whose BUFFER terms fit the ceiling while the in-RAM store
-///   does not: edge-tiny knobs (~15 MiB of buffers under the 64 MiB ceiling) with
-///   `--max-total-bytes 1GiB --storage memory` BOOTED before this fold and are now a provable
-///   refusal, never a silent OOM promise. (Under the server-sized balanced defaults the same
-///   ceiling was already refused on term 1 alone, 256 connections x 8 MiB of credit bytes, so the
-///   fold changes nothing there.)
-///
-/// DELIBERATE EXCLUSION, the dead-letter sink: the DLQ's log is byte-UNCAPPED by design (poison
-/// evidence of dropped messages must never itself be shed), and in memory mode it lives on the
-/// SAME in-memory filesystem as the store, so the floor above bounds the MAIN log only and the
-/// proof holds for ACK-PROGRESSING workloads. A poison-heavy workload (consumers that never ack,
-/// dead-lettering at `--max-deliver`) grows RSS outside the modeled floor. Capping the DLQ would
-/// shed that evidence, a different design decision this guard does not make; the mitigation is
-/// operational (consumers that ack, `ironbus_dlq_records_total`, `--max-deliver`). See
+/// With `--storage memory`, everything that is stored is in RAM, too (#445). All of it together never takes more than
+/// [`MemoryStore::total`], and that much is counted. On a disk, it takes no memory. See
 /// `ironbus_server::rss::worst_case_buffer_bytes` and `docs/RAM_BUDGET.md`.
 fn validate_ram_ceiling(config: &ServeConfig) -> Result<(), CliError> {
     // `usize` -> `u64` is lossless on every supported (32/64-bit) target; the saturating fallback is
@@ -5624,11 +5642,9 @@ fn validate_ram_ceiling(config: &ServeConfig) -> Result<(), CliError> {
         max_groups: u64::try_from(config.max_groups).unwrap_or(u64::MAX),
         max_in_flight: u64::from(config.max_in_flight),
         shares_keys: config.shares_keys,
-        // The #445 store fold: in memory mode the store is RAM and is charged at its byte cap
-        // (a single live image after #492; the model applies the multiplier); on disk it is
-        // file-backed and stays uncharged, keeping the historical disk verdict bit-for-bit.
+        // In memory mode, the store never takes more than this (#445). On a disk, it takes no memory.
         in_memory_store_bytes: match config.storage {
-            StorageArg::Memory => config.max_total_bytes,
+            StorageArg::Memory => MemoryStore::of(config).total(),
             StorageArg::Disk => 0,
         },
         // Term 6, the opt-in dedup windows (#878): charged at the CONFIGURED caps, so a config whose
@@ -5647,14 +5663,7 @@ fn validate_ram_ceiling(config: &ServeConfig) -> Result<(), CliError> {
         // above); when set the engine's per-prepare byte accounting holds the resident sum under it, so
         // the guard charges the exact budget — the txn sibling of `consumer_credit_bytes` on term 1.
         max_prepared_bytes: config.max_prepared_bytes,
-        // In memory, a new segment is there next to the ones whose place it takes. It is as long as any other, and that is a
-        // quarter of the store at most.
-        compaction_bytes: match config.storage {
-            StorageArg::Memory if config.compact => compaction_config(config)
-                .memory_bytes()
-                .saturating_add(config.max_segment_bytes.min(config.max_total_bytes / 4)),
-            StorageArg::Memory | StorageArg::Disk => compaction_config(config).memory_bytes(),
-        },
+        compaction_bytes: compaction_config(config).memory_bytes(),
     };
     match ironbus_server::rss::fits_under_ram_ceiling(&footprint) {
         ironbus_server::rss::RamCeilingVerdict::Disabled
@@ -5668,21 +5677,18 @@ fn validate_ram_ceiling(config: &ServeConfig) -> Result<(), CliError> {
             // always `--max-total-bytes`, and an operator who only ever read the disk-mode message
             // would otherwise hunt the connection caps for an overage the store causes.
             let store_note = match config.storage {
-                StorageArg::Memory => format!(
-                    " Under `--storage memory` the footprint INCLUDES the in-RAM store: \
-                     `--max-total-bytes` ({max_total_bytes}) is charged ONCE (a single live byte \
-                     image; the production EphemeralFile backend keeps no durable clone), so the \
-                     store alone accounts for {store_bytes} bytes of the worst case. Lower \
-                     `--max-total-bytes` or raise the ceiling to cover the store. Note: the \
-                     dead-letter sink is OUTSIDE this floor (it is deliberately uncapped, poison \
-                     evidence is never shed, and in memory mode it also lives in RAM), so the \
-                     bound holds for ack-progressing workloads; monitor \
-                     `ironbus_dlq_records_total` and tune `--max-deliver`.",
-                    max_total_bytes = config.max_total_bytes,
-                    store_bytes = config
-                        .max_total_bytes
-                        .saturating_mul(ironbus_server::rss::IN_MEMORY_STORE_IMAGES),
-                ),
+                StorageArg::Memory => {
+                    let store = MemoryStore::of(config);
+                    format!(
+                        " With `--storage memory`, {total} bytes of that are for what is stored: \
+                         `--max-total-bytes` ({messages}) for the messages of all streams together, \
+                         and {kept} more, so that the broker can still work when they are full. \
+                         Lower `--max-total-bytes`, or raise the ceiling.",
+                        total = store.total(),
+                        messages = store.messages,
+                        kept = store.kept(),
+                    )
+                }
                 StorageArg::Disk => String::new(),
             };
             Err(CliError::Usage(format!(
@@ -10364,10 +10370,11 @@ fn open_disk_engine(
 /// Opens the OPT-IN ephemeral in-memory broker engine (#443): the SAME engine and, via the shared
 /// [`open_engine_with`], the SAME `EngineConfig` the disk path builds, over a fresh
 /// [`EphemeralFs::new()`]. No file is created and no fsync is issued; the stored format,
-/// CRC-over-stored-bytes, retention, compression (#430), the produce gate (#438), and the
-/// checkpoint machinery (group cursors, which drive redelivery semantics WITHIN the process
-/// lifetime) all hold identically. The loss contract is enforced upstream by `validate_storage`:
+/// CRC-over-stored-bytes, retention, compression (#430), and the produce gate (#438) all hold
+/// identically. The loss contract is enforced upstream by `validate_storage`:
 /// this is only reachable with `--ephemeral-loss-ack` and a non-zero `--max-total-bytes`.
+///
+/// All streams share the memory ([`MemoryStore`]). What would only be needed after a restart is not stored.
 ///
 /// The backend is [`EphemeralFs`], NOT the simulation's `InMemoryFs` (#492): an ephemeral broker
 /// models no power loss, so the `durable` second copy `InMemoryFs`/`InMemoryFile` keep solely for
@@ -10392,9 +10399,19 @@ fn open_memory_engine(
                 .to_string(),
         ));
     }
+    // Without a limit there is nothing to share.
+    let store = MemoryStore::of(config);
+    let (fs, min_free_bytes) = match store.messages {
+        0 => (EphemeralFs::new(), None),
+        _ => (EphemeralFs::with_size(store.total()), Some(store.kept())),
+    };
+    let config = ServeConfig {
+        min_free_bytes,
+        ..config.clone()
+    };
     open_engine_with(
-        EphemeralFs::new(),
-        config,
+        fs,
+        &config,
         key_shared_groups,
         broadcast_groups,
         "in memory",
@@ -18264,8 +18281,8 @@ mod tests {
             let store = ["--storage", "memory", "--ephemeral-loss-ack"];
             is_accepted(&[&tiny[..2], &store, &["--max-total-bytes", bytes], more].concat())
         };
-        assert!(in_memory("2400000", &[]) && !in_memory("2500000", &[]));
-        assert!(in_memory("230000", &["--compact"]) && !in_memory("250000", &["--compact"]));
+        assert!(in_memory("2300000", &[]) && !in_memory("2400000", &[]));
+        assert!(in_memory("130000", &["--compact"]) && !in_memory("140000", &["--compact"]));
     }
 
     #[test]
@@ -18382,6 +18399,30 @@ mod tests {
         }
     }
 
+    /// What the broker needs in memory besides the messages is a part of them, but neither very little nor a lot. A compaction
+    /// needs a segment more.
+    #[test]
+    fn a_store_in_memory_has_more_room_than_the_messages_need() {
+        const KIB: u64 = 1 << 10;
+        const MIB: u64 = 1 << 20;
+        for (messages, spare, segment) in [
+            (MIB, 128 * KIB, 256 * KIB),
+            (100 * MIB, 5 * MIB, 25 * MIB),
+            (10_000 * MIB, 64 * MIB, 64 * MIB),
+        ] {
+            let bytes = messages.to_string();
+            let args = ["--storage", "memory", "--ephemeral-loss-ack"];
+            let args = [&args[..], &["--max-total-bytes", &bytes, "--compact"]].concat();
+            let config = |args| parse_serve_flags(&serve_args(args)).unwrap().config;
+            let plain = MemoryStore::of(&config(&args[..5]));
+            assert_eq!((plain.kept(), plain.total()), (spare, messages + spare));
+            let compacting = config(&args);
+            let store = MemoryStore::of(&compacting);
+            assert_eq!(store.total(), messages + spare + segment);
+            assert_eq!(compaction_config(&compacting).spare_bytes, Some(segment));
+        }
+    }
+
     #[test]
     fn memory_storage_folds_the_store_into_the_ram_ceiling_proof() {
         // THE #445 MEMORY-BACKEND FOLD, the refusal direction. With THESE edge-tiny buffer caps
@@ -18404,18 +18445,10 @@ mod tests {
             Err(CliError::Usage(m)) => {
                 assert!(m.contains("--ram-ceiling-bytes"), "{m}");
                 assert!(m.contains("refuses to boot"), "{m}");
-                assert!(
-                    m.contains("`--storage memory`") && m.contains("in-RAM store"),
-                    "the refusal names the memory-mode store fold: {m}"
-                );
-                assert!(
-                    m.contains("--max-total-bytes"),
-                    "the refusal names the store knob to lower: {m}"
-                );
-                assert!(
-                    m.contains("charged ONCE") && m.contains("no durable clone"),
-                    "the refusal states the 1x single-image charge: {m}"
-                );
+                let store =
+                    "With `--storage memory`, 1127428915 bytes of that are for what is stored";
+                assert!(m.contains(store), "{m}");
+                assert!(m.contains("Lower `--max-total-bytes`"), "{m}");
                 assert_eq!(CliError::Usage(m).exit_code(), EXIT_USAGE);
             }
             other => {

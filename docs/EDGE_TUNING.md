@@ -146,8 +146,8 @@ Take memory mode when ALL of these hold: the data is reconstructible from a live
 the loss window is genuinely acceptable), consumers tolerate replay-from-live after a restart
 (a revived memory broker is EMPTY: offset 0, no records), and introspection can be live-only
 (`/healthz`, `/readyz`, `/metrics`, `/admin`, `top --addr`; there is no data dir for the
-offline verbs, ever). Size `--max-total-bytes` deliberately: in RAM it is the OOM guard, and
-stored records are resident memory ON TOP of the bounded buffers `--ram-ceiling-bytes` meters.
+offline verbs, ever). Size `--max-total-bytes` deliberately: in RAM it is the OOM guard for the
+messages of all streams together, and `--ram-ceiling-bytes` counts it like the other buffers.
 Set `--max-retained-bytes` to the same value, so that messages that have been read make room for
 new ones.
 

@@ -13,6 +13,9 @@
 //! Most of these records are not needed for long: an open transaction only until it ends, and a result until there are many
 //! newer ones. So from time to time, the store *cleans* its log ([`TxnStore::clean`]).
 //!
+//! If there will be no start ([`Filesystem::is_ephemeral`]), nothing is written, because the store has all of it in memory as
+//! well.
+//!
 //! Whatever this store confirms is on the disk. The engine makes sure that this and the log of a stream fit each other.
 
 use crate::compaction::CompactionConfig;
@@ -285,6 +288,8 @@ pub struct TxnStore<F: Filesystem, C: Clock> {
     /// All of their [`resident_bytes`].
     message_bytes: u64,
     next_step: NextStep,
+    /// How many transactions were prepared without writing them to the log.
+    unwritten: u64,
     /// How much had been written to the log when the last step was over.
     written: u64,
     /// [`SPARE_BYTES`], or less in tests.
@@ -317,6 +322,7 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
             messages: HashMap::new(),
             message_bytes: 0,
             next_step: NextStep::Begin,
+            unwritten: 0,
             written: 0,
             spare_bytes: SPARE_BYTES,
         };
@@ -438,8 +444,14 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         stream: &str,
         message: &Append<'_>,
     ) -> Result<(), StorageError> {
-        let prepared_at = append_open(&mut self.log, txn_id, group, stream, message, None)?;
-        self.log.sync()?;
+        let prepared_at = if self.log.filesystem().is_ephemeral() {
+            self.unwritten += 1;
+            Offset::new(self.unwritten)
+        } else {
+            let place = append_open(&mut self.log, txn_id, group, stream, message, None)?;
+            self.log.sync()?;
+            place
+        };
         self.table.prepare(txn_id, group, self.log.now_monotonic());
         self.keep(txn_id, stream, message, prepared_at);
         Ok(())
@@ -493,6 +505,9 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         outcome: TxnOutcome,
         at: u64,
     ) -> Result<(), StorageError> {
+        if self.log.filesystem().is_ephemeral() {
+            return Ok(());
+        }
         // Whatever keeps the disk full, the transaction and the old records can go once this is stored.
         self.log.append_urgent(&Append {
             timestamp_ms: at,
@@ -628,6 +643,12 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
     pub fn messages(&self) -> impl Iterator<Item = (&[u8], &HalfMessage)> {
         let messages = self.messages.iter();
         messages.map(|(txn_id, half)| (txn_id.as_slice(), half))
+    }
+
+    /// How many bytes they have in memory ([`resident_bytes`]).
+    #[must_use]
+    pub fn message_bytes(&self) -> u64 {
+        self.message_bytes
     }
 
     /// The log of the store.

@@ -608,7 +608,8 @@ term3 (per-group cursor + lease state)
      = max_groups * max_in_flight * PER_LEASE_BYTES (192 bytes)
   and with a --key-shared-group, PER_SHARED_KEY_BYTES (112 bytes) more for each message
 term4mem (the store, ONLY under --storage memory; 0 on disk)
-     = IN_MEMORY_STORE_IMAGES (1, post-#492) * max_total_bytes
+     = IN_MEMORY_STORE_IMAGES (1, post-#492) * max_total_bytes, for the messages of all streams
+     + max_total_bytes / 20, but at least 128 KiB and at most 64 MiB, for the rest
 term5 (fixed overhead + one OS-thread stack per connection)
      = FIXED_OVERHEAD_BYTES (~4 MiB)
      + max_connections * PER_CONNECTION_STACK_BYTES (~64 KiB resident)
@@ -640,38 +641,23 @@ term8 (compaction, #337; 0 without --compact)
 THE MEMORY-BACKEND STORE FOLD (#445, refs #443): on DISK the store is term 4 of
 the budget above, so only the write buffers are in RSS. The guard does not
 charge them, and the disk verdict is the historical one bit-for-bit. Under
-`--storage memory` the store ITSELF is RAM: the engine retains up to
-`--max-total-bytes` of stored bytes. Production `--storage memory` now runs the
-single-`Vec` `EphemeralFile`/`EphemeralFs` backend (#492): ONE byte image per file,
-no `live`+`durable` copy, and an O(1) no-op `sync_*`, so the true production
-retained set is **~1x** `max_total_bytes`. The 2x `live`+`durable` byte image now
-exists ONLY in the `InMemoryFile` crash-recovery SIMULATION (the deterministic
-power-loss models), which production never runs. Post-#492 the boot guard charges
-`1 * max_total_bytes` (`IN_MEMORY_STORE_IMAGES = 1`) — matching the single-image
-ephemeral backend, so it no longer over-refuses a valid 1x config on a RAM-tight edge
-box — and refuses a ceiling below that floor. Memory mode already refuses an unlimited (`0`)
-byte cap at boot, so the store term is always finite there. The live framed resident
-bytes are also available programmatically via `Log::resident_bytes_estimate()`
-(#493). Two honesty caveats on `term4mem`:
+`--storage memory` the store ITSELF is RAM. All of its files together
+(`EphemeralFs::with_size`) can never take more than term4mem, and with `--compact`
+the segment of term8:
 
-- **The 2x charge is the boot guard's conservative bound, not the production
-  retained set.** Production runs the 1x `EphemeralFs` backend (#492), so the guard's
-  `2 * max_total_bytes` now over-charges by one image. The 2x retained set survives
-  only in the `InMemoryFile` simulation, where the durable image is refreshed by
-  `clone_from` inside `sync_data` and the simulated set is exactly two images per
-  file at steady state (a `clone_from` realloc can briefly exceed it mid-sync). The
-  guard tracks that simulation constant rather than the ephemeral 1x, on the safe
-  side of the ceiling.
-- **The dead-letter sink (the DLQ) is DELIBERATELY excluded.** The DLQ's log is
-  byte-UNCAPPED by design (a poison record is the durable evidence of a dropped
-  message and must never itself be shed), and in memory mode it lives on the
-  SAME in-memory filesystem as the store, so `term4mem` bounds the MAIN log
-  only. The guard's proof therefore holds for ACK-PROGRESSING workloads; a
-  poison-heavy workload (consumers that never ack, so records dead-letter after
-  `--max-deliver` attempts, default 5) grows RSS OUTSIDE the modeled floor.
-  Capping the DLQ would shed poison evidence, a different design decision.
-  Operationally: pair memory mode with consumers that make ack progress,
-  monitor `ironbus_dlq_records_total`, and tune `--max-deliver`.
+- The messages of all streams, partitions and priority levels share `max_total_bytes`,
+  their framing and that of the segments included. So do those of open transactions,
+  although they are not in a file. The guard counts these a second time in term7, on
+  the safe side.
+- The rest is for what the broker has to write even if the messages have taken all of
+  theirs, such as the numbers of the producers of a stream that is closed.
+- Whatever only a restart could read is not stored: positions of groups, dead letters,
+  results of transactions, subject bindings.
+
+There is ONE byte image per file (#492). Only the simulation of a power loss in the
+tests (`InMemoryFile`) has two. Memory mode already refuses an unlimited (`0`) byte cap
+at boot, so the store term is always finite there. The live framed resident bytes are
+also available programmatically via `Log::resident_bytes_estimate()` (#493).
 
 WHY this is PROVABLE-FROM-CONFIG and not a boot RSS guess: every term is a
 CONFIGURED cap multiplied to its maximum, so the sum is the largest the bounded

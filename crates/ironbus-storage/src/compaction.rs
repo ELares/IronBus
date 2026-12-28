@@ -79,6 +79,9 @@ pub struct CompactionConfig {
     /// How many different keys a pass can remember ([`CompactionConfig::keys_in`]). If there are more among the new messages,
     /// the next pass goes on where this one has to stop.
     pub max_keys: usize,
+    /// How much of what the log keeps free ([`LogConfig::min_free_bytes`](crate::log::LogConfig::min_free_bytes)) the new
+    /// segment can take until the old ones are gone. `None`, the default, is half of it.
+    pub spare_bytes: Option<u64>,
     /// Who does what takes long.
     pub mode: CompactionMode,
 }
@@ -104,6 +107,7 @@ impl Default for CompactionConfig {
             tombstone_ttl_ms: DEFAULT_TOMBSTONE_TTL_MS,
             max_source_segments: DEFAULT_MAX_SOURCE_SEGMENTS,
             max_keys: DEFAULT_MAX_KEYS,
+            spare_bytes: None,
             mode: CompactionMode::AtOnce,
         }
     }

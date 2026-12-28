@@ -111,6 +111,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// If the broker ends before that, or a copy cannot be written, the message comes here again, because the group gets
     /// it again. What has been copied already is not copied twice (#63, #800).
     ///
+    /// If the broker stores everything in memory, there are no copies. Nobody could read them, since that needs a data
+    /// directory without a broker, and they would take the place of messages.
+    ///
     /// # Errors
     /// [`EngineError::EncryptedDeadLetterUnsupported`] with at-rest encryption, because the copies would not be encrypted
     /// (#780), or a storage error from writing a copy.
@@ -122,6 +125,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         message: &OwnedRecord,
         reason: DeadLetterReason,
     ) -> Result<(), EngineError> {
+        if self.is_in_memory() {
+            return Ok(());
+        }
         if self.log.is_at_rest_encrypted() {
             return Err(EngineError::EncryptedDeadLetterUnsupported);
         }

@@ -139,7 +139,7 @@ reject a non-numeric value as a usage error before the broker opens.
 | `--consumer-credit-bytes <n>` | u64 | `8388608` (8 MiB, `DEFAULT_CONSUMER_CREDIT_BYTES`, aliased to `ironbus_server::engine::DEFAULT_CONSUMER_CREDIT_BYTES`); `0` = unlimited | bytes | The per-CONNECTION un-acked BYTE budget (key + headers + payload), so a large-payload consumer cannot blow the RAM ceiling despite a small message count. Effective credit per fetch is `min(message credit, byte budget)`. NOT floored: a single message larger than the whole budget is still delivered when nothing is in flight (so it never wedges), but is otherwise blocked. |
 | `--consume-longpoll-ms <n>` | u64 | `0` = off (`DEFAULT_CONSUME_LONGPOLL_MS`) | milliseconds | How long a `Flow` or a `Fetch` waits for a message if there is none (#1098). The consumer gets one as soon as it is published, is due, or comes back from another consumer, and does not have to ask again and again. A `Fetch` does not wait longer than its own time limit, and with `no_wait` not at all. While a request waits, the connection does nothing else. So the consumer has its answer earlier if it holds messages: at once if it has to settle one before it can get more (`--consumer-credit`, `--consumer-credit-bytes`, `--max-in-flight`), and otherwise while there is still time to settle them (`--visibility-timeout-ms`). Nor does it wait if the client has sent it together with earlier requests, because their answers would have to wait, too. A client may give up after a time limit of its own (the synchronous Rust client does after 30 s by default), so stay below that. |
 | `--max-segment-bytes <n>` | u64 | `67108864` (64 MiB, `DEFAULT_MAX_SEGMENT_BYTES`) | bytes | The soft per-segment size cap. A quarter of `--max-total-bytes` applies if that is less. Must be at least `4096` (`MIN_MAX_SEGMENT_BYTES`); smaller caps make segments proliferate one record at a time. |
-| `--max-total-bytes <bytes>` | u64 | `0` = unlimited (`DEFAULT_MAX_TOTAL_BYTES`) | bytes | The hard durable-log byte cap (the drop-new shed backstop). At or over it, a produce is rejected until retention has made room, so set one of its bounds too, unless `--disk-full-policy` is `drop-oldest`. |
+| `--max-total-bytes <bytes>` | u64 | `0` = unlimited (`DEFAULT_MAX_TOTAL_BYTES`) | bytes | The hard durable-log byte cap (the drop-new shed backstop). At or over it, a produce is rejected until retention has made room, so set one of its bounds too, unless `--disk-full-policy` is `drop-oldest`. Each stream, partition and priority level has a log of its own, to which this applies; with `--storage-mode shared-wal`, the named streams share one. With `--storage memory`, it is one limit for all messages together. |
 | `--min-free-bytes <bytes>` | u64 | a twentieth of the disk, at most `67108864` (64 MiB) | bytes | How much of the disk stays free. The disk is full for a produce that needs some of it: it is refused with `at capacity`, unless `--disk-full-policy` is `drop-oldest` and old messages can make room. Consumers go on. `0` uses the disk up to the end ([CONFIG.md](CONFIG.md#min_free_bytes-leaves-some-of-the-disk-free)). |
 | `--max-retained-bytes <bytes>` | u64 | `0` = off (`DEFAULT_MAX_RETAINED_BYTES`) | bytes | Size-based retention: reap whole old fully-consumed sealed segments while the durable log exceeds this many record bytes. |
 | `--max-age-ms <ms>` | u64 | `0` = off (`DEFAULT_MAX_AGE_MS`) | milliseconds | Age-based retention: reap a fully-consumed sealed segment whose newest record is older than this. The active segment is finished in time, so a message goes at most about an eighth of this time later than it could. |
@@ -155,7 +155,7 @@ reject a non-numeric value as a usage error before the broker opens.
 | `--flush-max-bytes <n>` | u64 | `1048576` (1 MiB, `DEFAULT_FLUSH_MAX_BYTES`) | bytes | The `interval` level's BYTE budget: the most UNSYNCED record bytes that may accumulate before a forced `fdatasync`. `0` disables the byte trigger (the time window alone forces the sync). The EFFECTIVE worst-case loss bound is the smaller of the time and byte triggers. Only consulted under `--durability-level interval`. |
 | `--async-loss-ack` | flag (no value) | off (false) | n/a | The explicit DATA-LOSS ACKNOWLEDGEMENT (#49, #379) that the unbounded-loss levels (`async`, `none`) require to boot: an `i-accept-acknowledged-data-loss`-style confirmation. Without it, `--durability-level async`/`none` is a fail-closed usage error (exit 1). `sync` and `interval` ignore it (`sync` is safe; `interval`'s loss is bounded by the operator-chosen window). |
 | `--compression <none\|lz4>` | enum | `lz4` (`DEFAULT_COMPRESSION`) | n/a | How the broker compresses the payloads of new messages (#430), whatever stream they are for. A payload is stored as it is if it has less than 64 bytes or more than 8 MiB, if it would not get smaller, or if the producer has already compressed it. All limits in bytes count what is stored. A client that cannot read compressed messages gets them decompressed. |
-| `--storage <disk\|memory>` | enum | `disk` (`DEFAULT_STORAGE`) | n/a | The storage BACKEND (#443). `disk` (the default) is the durable on-disk store rooted at `--data-dir`, byte-for-byte the historical broker. `memory` runs the SAME engine over an in-memory filesystem: NO files, NO fsync, and explicitly NO power-loss or restart durability (a clean stop or crash loses every acked message; a supervisor restart revives an EMPTY broker), for hot-path fan-out, spill-to-RAM buffering, and test rigs where flash wear or fsync latency is the binding constraint. `memory` REFUSES to boot without the dedicated `--ephemeral-loss-ack` consent flag (`--async-loss-ack` does NOT cover it: a relaxed fsync schedule on a durable store is a different loss contract), without an explicit `--max-total-bytes` above 0 (the RAM bound; the cap meters STORED, post-compression bytes), and with an explicit `--data-dir` (the broker keeps no on-disk state). The startup banner states the ephemeral contract and the materialized-config line says `storage=memory`. RAM-boundedness caveat: the dead-letter sink is deliberately byte-UNCAPPED (poison evidence is never shed) and in memory mode it also lives in RAM, OUTSIDE the `--max-total-bytes` cap and the #115 guard's modeled floor, so the footprint is bounded for ack-progressing workloads; pair memory mode with consumers that ack, monitor `ironbus_dlq_records_total`, and tune `--max-deliver` (see `docs/RAM_BUDGET.md`). Any other value is a usage error. The fuller memory-mode operational surface is #444. |
+| `--storage <disk\|memory>` | enum | `disk` (`DEFAULT_STORAGE`) | n/a | The storage BACKEND (#443). `disk` (the default) is the durable on-disk store rooted at `--data-dir`, byte-for-byte the historical broker. `memory` runs the SAME engine over an in-memory filesystem: NO files, NO fsync, and explicitly NO power-loss or restart durability (a clean stop or crash loses every acked message; a supervisor restart revives an EMPTY broker), for hot-path fan-out, spill-to-RAM buffering, and test rigs where flash wear or fsync latency is the binding constraint. `memory` REFUSES to boot without the dedicated `--ephemeral-loss-ack` consent flag (`--async-loss-ack` does NOT cover it: a relaxed fsync schedule on a durable store is a different loss contract), without an explicit `--max-total-bytes` above 0 (the RAM bound; the cap meters STORED, post-compression bytes), and with an explicit `--data-dir` (the broker keeps no on-disk state). The startup banner states the ephemeral contract and the materialized-config line says `storage=memory`. All streams share `--max-total-bytes`, and dead letters are not stored ([USAGE.md](USAGE.md#memory-mode---storage-memory)). Any other value is a usage error. |
 | `--ephemeral-loss-ack` | flag (no value) | off (false) | n/a | The explicit EPHEMERAL-LOSS ACKNOWLEDGEMENT (#443) that `--storage memory` requires to boot: consent that a clean stop or crash loses EVERY acknowledged message. Distinct from `--async-loss-ack` (which consents to a relaxed fsync schedule on a DURABLE store); neither flag satisfies the other's gate. The env form is `IRONBUS_EPHEMERAL_LOSS_ACK` per the `IRONBUS_<FLAG>` grammar. Scripting note: detect an ephemeral broker by the `storage=memory` field on the materialized-config line, never by `data_dir=none` alone (a disk broker started with a literal relative directory named `none` emits the same `data_dir` token). |
 | `--key-shared-group <name>` | string, REPEATABLE | none (empty) | n/a | Run the named competing group in `key_shared` ordering: a record's key routes to one live member, so same-key records keep order while the group drains in parallel across keys. Pass once per group; a group not named stays plain competing. |
 | `--broadcast-group <name>` | string, REPEATABLE | none (empty) | n/a | Mark a NAMED group BROADCAST (#288): a group-of-one that sees every record in order, so it accepts the `cumulative-ack` verb. The group MUST be named: the DEFAULT/empty group (`--broadcast-group ""`) cannot be a broadcast group (its consumers never SUB a name, so the group-of-one subscriber cap could not bind it) and is rejected as a startup usage error. Mutually exclusive with `key_shared`. A broadcast group is enforced as a true group-of-one: it accepts AT MOST ONE active subscriber (a second concurrent SUB is rejected). Pass once per group; a group not named stays plain competing and rejects cumulative ack. An empty/bad name or the group cap is a startup usage error. |
@@ -230,36 +230,39 @@ here. Each row below is a pinned decision, not an accident:
   test).
 - `--max-total-bytes`: REQUIRED above `0`. On disk an unbounded log fills the SD card; in RAM it
   OOMs the device, so the cap (which meters STORED, post-compression bytes) is the RAM bound and
-  `0` = unlimited is refused.
+  `0` = unlimited is refused. On disk it is a limit for each stream. In memory it is one for all
+  messages together, also those of open transactions.
 - `--max-segment-bytes` (`storage.segment_size`): LEGAL, identical semantics. Segments roll in
   RAM exactly as they roll on disk; the active-segment working set it bounds is the same memory
   either way.
-- `--max-retained-bytes` / `--max-age-ms` / `--max-messages` (retention): LEGAL, identical
-  semantics, and MORE load-bearing, not less: a reaped sealed segment frees RAM instead of disk,
-  which is what keeps a long-running memory broker under its byte cap.
-- `--disk-full-policy`: LEGAL, identical semantics despite the name: at the byte cap `drop-new`
-  sheds the produce and `drop-oldest` force-reaps the oldest sealed in-RAM segment to admit it.
+- `--max-retained-bytes` / `--max-age-ms` / `--max-messages` (retention): LEGAL, and MORE
+  load-bearing, not less: a reaped segment frees RAM instead of disk, which is what keeps a
+  long-running memory broker under its byte cap. They count per stream, as on disk. With
+  `--max-retained-bytes`, messages that every group has confirmed also go when less than an eighth
+  of the memory is free, and when `--max-open-streams` closes their stream.
+- `--disk-full-policy`: LEGAL, similar semantics despite the name: at the byte cap `drop-new`
+  sheds the produce, and `drop-oldest` deletes the oldest segment of the stream that has the most
+  messages, which can be another stream, to admit it.
 - `--min-free-bytes`: LEGAL, but without effect. It is about the free space of a disk.
-- `--checkpoint-interval` (and the per-group cursor checkpoints): LEGAL and MEANINGFUL. Group
-  cursors, attempts counts, and redelivery semantics hold within the process lifetime, and the
-  checkpoint machinery runs against the in-memory filesystem unchanged (deliberately NOT
-  special-cased: it is the same code path the engine tests exercise). What changes is the
-  payoff: a checkpoint write costs RAM bandwidth instead of flash wear, and no checkpoint
-  survives the process, so the flag tunes nothing an operator can observe across a restart.
+- `--checkpoint-interval` and `--group-idle-evict-ms`: LEGAL, but without effect. Group cursors,
+  attempts counts, and redelivery semantics hold within the process lifetime. They are not written
+  to the store as well, because no broker could ever read them there. For the same reason, there
+  are no dead letters, no results of transactions and no subject bindings in the store.
 - `--compact` (#337): LEGAL, allowed and documented rather than refused. Compaction rewrites
   sealed segments in RAM exactly as on disk; for a keyed changelog topic it genuinely RECLAIMS
   RAM under the byte cap, so refusing it would remove a real tool. For a non-keyed workload it
   is pointless (it only spends CPU), which is exactly as true on disk. While it writes a new
-  segment, the store can take a quarter of `--max-total-bytes` more, which counts for
-  `--ram-ceiling-bytes`.
+  segment, the store can take a quarter of `--max-total-bytes` more, but at most
+  `--max-segment-bytes`, which counts for `--ram-ceiling-bytes`.
 - `--durability-level` / `--flush-interval-ms` / `--flush-max-bytes` / `--async-loss-ack`: LEGAL
   but VACUOUS. There is no fsync on the in-memory filesystem, so every level yields the same
   RAM-only loss contract; the gates are still enforced uniformly (`async`/`none` still demand
   `--async-loss-ack`), because backend-conditional validation would let a script that flips
   `--storage` silently change what it is consenting to. Leave the default `sync`.
-- `--ram-ceiling-bytes` (#115): COMPOSES UNCHANGED. The refuse-to-boot guard bounds the
-  bounded-buffer footprint; note it does NOT count stored records (that is `--max-total-bytes`,
-  which in memory mode is additional resident RAM, so size the two together).
+- `--ram-ceiling-bytes` (#115): COMPOSES. The refuse-to-boot guard also counts the store: that is
+  `--max-total-bytes`, and a twentieth of it more (at least 128 KiB, at most 64 MiB) so that the
+  broker can go on when the messages have taken all of theirs
+  ([RAM_BUDGET.md](RAM_BUDGET.md#the-refuse-to-boot-ram-guard-the-worst-case-formula-it-enforces)).
 - Everything else (`--addr`, connection/credit/group caps, delivery, dedup, backpressure,
   health/admin, `--compression`, `--profile`, `--config`): unchanged; none of it touches the
   filesystem boundary.

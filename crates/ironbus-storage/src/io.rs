@@ -8,7 +8,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Whether `error` says that the disk is full, or the part of it that this user may fill.
 #[must_use]
@@ -1151,6 +1151,45 @@ pub struct EphemeralFile {
     /// The one and only image: the current bytes. No `durable` shadow, no `dirty` ledger — an
     /// ephemeral file has no power loss to model and no sync barrier to honor.
     bytes: Mutex<Vec<u8>>,
+    /// The memory that the files of a store share. Without this, a file can take as much as there is.
+    memory: Option<Arc<SharedMemory>>,
+}
+
+/// How much memory the files of a store may have together, and how much they have.
+#[derive(Debug)]
+pub(crate) struct SharedMemory {
+    total: u64,
+    used: AtomicU64,
+}
+
+impl SharedMemory {
+    pub(crate) fn new(total: u64) -> SharedMemory {
+        SharedMemory {
+            total,
+            used: AtomicU64::new(0),
+        }
+    }
+
+    fn take(&self, bytes: u64) -> io::Result<()> {
+        let more = |used: u64| used.checked_add(bytes).filter(|used| *used <= self.total);
+        // Newer toolchains rename `fetch_update` to `try_update`, which the 1.78 MSRV does not have.
+        #[allow(deprecated)]
+        let taken = self
+            .used
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, more);
+        taken.map(drop).map_err(|_| no_space())
+    }
+
+    fn give_back(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Ordering::SeqCst);
+    }
+
+    pub(crate) fn space(&self) -> DiskSpace {
+        DiskSpace {
+            free: self.total.saturating_sub(self.used.load(Ordering::SeqCst)),
+            total: self.total,
+        }
+    }
 }
 
 impl EphemeralFile {
@@ -1158,6 +1197,38 @@ impl EphemeralFile {
     #[must_use]
     pub fn new() -> EphemeralFile {
         EphemeralFile::default()
+    }
+
+    /// Creates an empty file that takes its memory from `memory`.
+    pub(crate) fn sharing(memory: Option<Arc<SharedMemory>>) -> EphemeralFile {
+        EphemeralFile {
+            bytes: Mutex::default(),
+            memory,
+        }
+    }
+
+    /// Makes the file `len` bytes long. If there is no memory for that, it stays as it is, as on a full disk.
+    fn resize(&self, bytes: &mut Vec<u8>, len: usize) -> io::Result<()> {
+        if let Some(more) = len.checked_sub(bytes.len()) {
+            if let Some(memory) = &self.memory {
+                memory.take(more as u64)?;
+            }
+            if bytes.try_reserve(more).is_err() {
+                if let Some(memory) = &self.memory {
+                    memory.give_back(more as u64);
+                }
+                return Err(no_space());
+            }
+            bytes.resize(len, 0);
+        } else {
+            let less = bytes.len() - len;
+            bytes.truncate(len);
+            bytes.shrink_to_fit();
+            if let Some(memory) = &self.memory {
+                memory.give_back(less as u64);
+            }
+        }
+        Ok(())
     }
 
     // As in [`InMemoryFile::lock`]: the only mutations are `Vec` slice copies and resizes, none of
@@ -1171,6 +1242,15 @@ impl EphemeralFile {
     #[must_use]
     pub fn snapshot(&self) -> Vec<u8> {
         self.lock().clone()
+    }
+}
+
+impl Drop for EphemeralFile {
+    /// The file is removed, and nobody has it open any more.
+    fn drop(&mut self) {
+        if let Some(memory) = &self.memory {
+            memory.give_back(self.lock().len() as u64);
+        }
     }
 }
 
@@ -1193,15 +1273,21 @@ impl RandomAccessFile for EphemeralFile {
             .ok_or_else(|| invalid_input("write extends past the addressable range"))?;
         let mut bytes = self.lock();
         if bytes.len() < end {
-            bytes.resize(end, 0);
+            self.resize(&mut bytes, end)?;
         }
         bytes[off..end].copy_from_slice(buf);
         Ok(())
     }
 
-    // There is no disk that could be full.
     fn preallocate(&self, _len: u64) -> io::Result<Reservation> {
-        Ok(Reservation::Kept)
+        Ok(match self.memory {
+            Some(_) => Reservation::Nothing,
+            None => Reservation::Kept,
+        })
+    }
+
+    fn disk_space(&self) -> Option<DiskSpace> {
+        self.memory.as_ref().map(|memory| memory.space())
     }
 
     // No device, nothing to flush: the bytes are already the live bytes and there is no durable
@@ -1222,14 +1308,9 @@ impl RandomAccessFile for EphemeralFile {
     fn set_len(&self, len: u64) -> io::Result<()> {
         let len = usize::try_from(len).map_err(|_| invalid_input("length out of range"))?;
         // Truncation drops the tail, extension zero-fills, exactly like [`InMemoryFile::set_len`]
-        // and [`StdFile::set_len`] — minus the durable-image truncation-is-metadata bookkeeping,
-        // which is meaningless without a durable image.
-        self.lock().resize(len, 0);
-        Ok(())
+        // and [`StdFile::set_len`], without the bookkeeping for a durable image.
+        self.resize(&mut self.lock(), len)
     }
-
-    // `preallocate` keeps the trait default (a no-op): an in-RAM `Vec` reserves nothing up front and
-    // a reservation that changed no bytes would be invisible anyway, exactly the default's contract.
 }
 
 /// A production [`RandomAccessFile`] backed by an OS file, using cursor-free

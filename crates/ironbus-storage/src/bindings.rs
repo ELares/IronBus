@@ -6,7 +6,7 @@
 //! before anybody can see it, so it is there after a restart too if somebody has heard that it was made. If a change fails,
 //! nothing has changed.
 //!
-//! There is no file as long as nobody has bound a subject.
+//! There is no file as long as nobody has bound a subject, or if there will be no restart ([`Filesystem::is_ephemeral`]).
 
 use std::fmt;
 use std::sync::Arc;
@@ -199,6 +199,9 @@ impl<F: Filesystem> Bindings<F> {
             return Err(BindError::Full {
                 max_bytes: BINDINGS_PAYLOAD,
             });
+        }
+        if fs.is_ephemeral() {
+            return Ok(());
         }
         self.is_saved = false;
         let file = match &mut self.file {

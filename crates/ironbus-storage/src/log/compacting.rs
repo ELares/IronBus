@@ -147,6 +147,8 @@ struct Pass<File: RandomAccessFile> {
     step: Step<File>,
     mode: CompactionMode,
     limits: Limits,
+    /// See [`CompactionConfig::spare_bytes`].
+    spare_bytes: Option<u64>,
     /// What the log knows after this pass, except for the end.
     cleaned: Cleaned,
     /// The keys that have been read, until all are.
@@ -423,6 +425,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     max_age_ms / 8
                 },
             },
+            spare_bytes: config.spare_bytes,
             cleaned,
             keys: Some(keys),
             rules: Rules {
@@ -541,7 +544,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     Some((_, segment)) => pass.leave_out(&segment),
                     None => return Ok(false),
                 },
-                Plan::Replace(count) if self.has_space_for(&pass.rests[..count]) => {
+                Plan::Replace(count) if self.has_space_for(pass, count) => {
                     self.start_copy(pass, count)?;
                     return Ok(true);
                 }
@@ -566,11 +569,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// replace as few of them as possible, but there need not be enough for that either.
     fn choose(&self, pass: &mut Pass<F::File>, has_more: bool) -> Plan {
         let decision = plan(&pass.rests, has_more, &pass.limits);
-        let has_space = |decision, rests: &[Rest]| match decision {
-            Plan::Replace(count) => self.has_space_for(&rests[..count]),
+        let has_space = |decision, pass: &Pass<F::File>| match decision {
+            Plan::Replace(count) => self.has_space_for(pass, count),
             Plan::Keep | Plan::LookFurther => true,
         };
-        if has_space(decision, &pass.rests) {
+        if has_space(decision, pass) {
             return decision;
         }
         let limits = Limits {
@@ -578,7 +581,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             ..pass.limits
         };
         let decision = plan(&pass.rests, has_more, &limits);
-        if has_space(decision, &pass.rests) {
+        if has_space(decision, pass) {
             return decision;
         }
         // If nothing is left of the first ones, a single message is enough to replace them. It has to go later.
@@ -593,10 +596,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         }
     }
 
-    /// Whether the disk has space for what is left of these segments. The rest of what the log keeps free
-    /// ([`LogConfig::min_free_bytes`](super::LogConfig::min_free_bytes)) is for others, but it may use half of that: when it is
-    /// done, there is more space than before.
-    fn has_space_for(&self, rests: &[Rest]) -> bool {
+    /// Whether the disk has space for what is left of the first `count` segments that the pass has looked at. What the log keeps
+    /// free ([`LogConfig::min_free_bytes`](super::LogConfig::min_free_bytes)) is for others, but it may use some of that
+    /// ([`CompactionConfig::spare_bytes`]): when it is done, there is more space than before.
+    fn has_space_for(&self, pass: &Pass<F::File>, count: usize) -> bool {
+        let rests = &pass.rests[..count];
         let mut bytes: u64 = rests.iter().map(|rest| rest.bytes).sum();
         if bytes == 0 {
             // The last message stays then.
@@ -604,8 +608,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             bytes = last.map_or(0, |rest| rest.last_bytes);
         }
         self.fs.disk_space().map_or(true, |disk| {
-            let kept = disk.min_free(self.config.min_free_bytes) / 2;
-            disk.free >= kept.saturating_add(bytes + FRAMING_BYTES)
+            let kept = disk.min_free(self.config.min_free_bytes);
+            let spare = pass.spare_bytes.unwrap_or(kept - kept / 2);
+            disk.free
+                >= kept
+                    .saturating_sub(spare)
+                    .saturating_add(bytes + FRAMING_BYTES)
         })
     }
 

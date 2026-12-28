@@ -57,7 +57,7 @@ use ironbus_storage::layout::{
 };
 use ironbus_storage::log::{
     track_producers, Append, AtRestCrypto, Housekeeping, HousekeepingStep, Log, LogConfig,
-    RetentionBounds, SyncTicket, HOUSEKEEPING_PAUSE_NANOS,
+    ReapOutcome, RetentionBounds, SyncTicket, HOUSEKEEPING_PAUSE_NANOS,
 };
 use ironbus_storage::loss::{LossEvent, LossReport};
 use ironbus_storage::naming::{parse_stream_subdir_name, stream_subdir_name, MAX_STREAM_NAME_LEN};
@@ -77,6 +77,7 @@ mod consumer;
 mod dead_letters;
 mod expiry;
 mod idle;
+mod in_memory;
 mod logs;
 mod members;
 mod numbered;
@@ -89,7 +90,7 @@ mod waiting;
 
 pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
-use logs::LogId;
+use logs::{LogId, StoredLog};
 pub use members::Subscription;
 pub(crate) use numbered::{
     is_reserved_producer, producer_of_importer, ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN,
@@ -4243,6 +4244,10 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// was accepted.
     refused_for_space_at: Option<u64>,
     owed_space: Option<OwedSpace>,
+    /// When [`Engine::keep_memory_free`] looks for messages to delete again, on the monotonic clock.
+    memory_resumes_at: u64,
+    /// Whether the message of a transaction is being stored in its stream.
+    is_committing: bool,
     housekeeping_failures: HousekeepingFailures,
     /// When [`Engine::sweep_idle_groups`] goes on after a failure, on the monotonic clock.
     idle_sweep_resumes_at: u64,
@@ -5007,6 +5012,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             log_throttles: LogThrottles::default(),
             refused_for_space_at: None,
             owed_space: None,
+            memory_resumes_at: 0,
+            is_committing: false,
             housekeeping_failures: HousekeepingFailures::default(),
             idle_sweep_resumes_at: 0,
             expiry: expiry::Expiry::default(),
@@ -5711,7 +5718,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         done(self.force_sync());
         let failures = self.housekeeping_failures.positions;
         let mut groups = Vec::new();
-        for log in self.logs_with_groups() {
+        let logs = if self.is_in_memory() {
+            Vec::new()
+        } else {
+            self.logs_with_groups()
+        };
+        for log in logs {
             if let Some((in_memory, _)) = self.groups_of(&log) {
                 groups.extend(in_memory.keys().map(|name| (log.clone(), name.clone())));
             }
@@ -7484,6 +7496,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// The stream stays in `known_named_streams` (it still EXISTS), so a later access opens it again. The default
     /// stream is never a victim (it is not in the LRU).
     ///
+    /// If everything is in memory, the groups always stay there. The stream gives up all messages that no consumer needs, if
+    /// retention has a bound for their size, because nobody can delete them while it is closed.
+    ///
     /// # Errors
     /// Propagates a storage error from the log sync. The stream stays open then, and a later eviction retries.
     fn evict_named_stream(&mut self, id: &StreamId) -> Result<(), EngineError> {
@@ -7499,14 +7514,21 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         //      deletes a segment any group still needs, and the cursors persisted in step 2 are all at or
         //      above the new `earliest`. The DLQ (a separate `dlq/` subtree) is untouched. It runs AFTER the
         //      sync above so the reap acts on the fully-durable log.
-        self.reap_named_for_retention(id);
+        let log = LogId::of(id.clone());
+        let is_in_memory = self.is_in_memory();
+        if is_in_memory {
+            // With only one byte left to keep, that is everything.
+            let (bytes, log) = (2, log.clone());
+            self.reap_read(&StoredLog { bytes, log });
+        } else {
+            self.reap_named_for_retention(id);
+        }
         // 2) The checkpoints. If they cannot be written, for example because the disk is full, the groups stay in
         //    memory and nothing is lost. The request that needs the room is about another stream, and must not fail.
-        let log = LogId::of(id.clone());
-        let groups = self.groups_of(&log);
+        let groups = self.groups_of(&log).filter(|_| !is_in_memory);
         let groups: Vec<String> =
             groups.map_or_else(Vec::new, |(groups, _)| groups.keys().cloned().collect());
-        let mut is_saved = true;
+        let mut is_saved = !is_in_memory;
         for group in &groups {
             let written = self.write_position(&log, group);
             let written = written.and_then(|()| self.write_counts(&log, group));
@@ -8785,6 +8807,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///   that a slow consumer still needs. It refuses the message if that cannot help ([`Log::drop_oldest`]), or
     ///   while it still has to turn out whether it does ([`OwedSpace`]).
     ///
+    /// If everything is in memory, all logs share the limit ([`Engine::keep_memory_free`]).
+    ///
     /// The opt-in daily-write-budget shed ([`StorageError::DailyWriteBudgetExceeded`], #118) is final under
     /// EVERY policy: no reap ever lowers today's physical-write meter, so force-reaping to relieve it would
     /// erase the durable log segment by segment without ever admitting the produce.
@@ -8794,13 +8818,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         message: &Append<'_>,
         append: impl Fn(&mut Self) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
+        self.keep_memory_free(message);
         // If the space has become free, that has to be seen before the message takes some of it.
         let free_before = self.owed_space.and_then(|_| self.free_space());
         if !self.is_owed_at(free_before) {
             self.owed_space = None;
         }
         let owed = self.owed_space;
-        let appended = self.append_or_delete(target, message, append);
+        let appended = self.append_or_delete(target, message, |engine| {
+            engine.check_memory(message)?;
+            append(engine)
+        });
         if self.owed_space == owed {
             let len = message.key.len() + message.headers.len() + message.payload.len();
             let stored = appended
@@ -8811,7 +8839,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // Messages were deleted for this one, and that has helped.
             self.owed_space = None;
         }
-        appended
+        appended.map_err(|error| self.about_memory(error))
     }
 
     /// Appends a message for [`Engine::append_making_room`], and deletes others for as long as it is refused and
@@ -8842,7 +8870,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 break;
             }
             let free = self.free_space();
-            let Some(deleted) = self.drop_oldest(target, message)? else {
+            let dropped = if is_for_space && self.is_in_memory() {
+                self.drop_oldest_in_memory(message)?
+            } else {
+                self.drop_oldest(target, message)?
+            };
+            let Some(deleted) = dropped else {
                 break;
             };
             if is_for_space {
@@ -8964,9 +8997,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 )
             }
         };
-        let Some(dropped) = dropped else {
-            return Ok(None);
-        };
+        Ok(dropped.map(|dropped| self.note_dropped(stream, dropped)))
+    }
+
+    /// Accounts for the oldest messages of `stream`, which were deleted to make room for another one, and returns how many
+    /// bytes they had.
+    fn note_dropped(&mut self, stream: &str, dropped: ReapOutcome) -> u64 {
         self.counters.segments_force_reaped = self.counters.segments_force_reaped.saturating_add(1);
         let now = self.log.now_monotonic();
         if let Some(held_back) = self.log_throttles.force_reaped.admit(now) {
@@ -8976,14 +9012,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 "deleted the oldest messages to make room, whether or not they were read"
             );
         }
-        if matches!(target, Target::Shared) {
+        if stream.is_empty() {
+            self.give_up_deleted();
+        } else if self.shared_wal.is_some() {
             // The messages can be from any stream, and its consumers go on after them.
             self.waiting.clear();
         }
-        if matches!(target, Target::Default) {
-            self.give_up_deleted();
-        }
-        Ok(Some(dropped.bytes_reaped))
+        dropped.bytes_reaped
     }
 
     /// Reclaims disk by reaping fully-consumed old sealed segments when the durable log trips any
@@ -9126,10 +9161,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// cost a committed position. The sweep is then counted as failed and tried again after a pause; whoever
     /// polls or publishes has nothing to do with it. Evicting frees the group's slot against the
     /// `max_groups` cap immediately.
+    ///
+    /// If everything is in memory, no group is evicted: its files would take more memory than the group does.
     fn sweep_idle_groups(&mut self, now: u64) {
         // Disabled: never evict. The common path is a single comparison, so the sweep is cheap on
         // every produce/poll when the operator has not opted in.
-        if self.group_idle_evict_nanos == 0 || now < self.idle_sweep_resumes_at {
+        if self.group_idle_evict_nanos == 0
+            || now < self.idle_sweep_resumes_at
+            || self.is_in_memory()
+        {
             return;
         }
         let flushed = self.log.flushed_offset().get();
@@ -9240,7 +9280,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn evict_group_if_idle(&mut self, group: &str) -> bool {
         // Disabled means the lifecycle policy is off entirely: do not reclaim even on an explicit
         // Unsub, so an operator who has not opted in sees byte-for-byte unchanged behavior.
-        if self.group_idle_evict_nanos == 0 {
+        if self.group_idle_evict_nanos == 0 || self.is_in_memory() {
             return false;
         }
         let flushed = self.log.flushed_offset().get();
@@ -10785,6 +10825,7 @@ mod tests {
     mod consumer;
     mod expiry;
     mod idle;
+    mod in_memory;
     mod members;
     mod memory;
     mod numbered;

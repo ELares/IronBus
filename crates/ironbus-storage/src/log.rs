@@ -5674,7 +5674,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
     /// Finishes the active segment if its records have more than `bytes`. If the disk does not even have space
     /// for that, this does nothing. The deletions that follow make some for the next call.
-    fn finish_active_segment(&mut self, bytes: u64) -> Result<(), StorageError> {
+    ///
+    /// # Errors
+    /// [`StorageError::WriterFrozen`] if the log does not take messages any more, or if this has failed.
+    pub fn finish_active_segment(&mut self, bytes: u64) -> Result<(), StorageError> {
         let finished = self.ensure_writable().and_then(|()| {
             if self.active_record_bytes() > bytes {
                 self.roll()?;
@@ -5781,32 +5784,41 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         &mut self,
         record: &Append<'_>,
     ) -> Result<Option<ReapOutcome>, StorageError> {
-        self.with_producers(Producers::before_drop);
-        self.drop_oldest_messages(record)
+        self.drop_messages(Some(record))
     }
 
-    fn drop_oldest_messages(
+    /// Deletes the oldest segment as [`Log::drop_oldest`] does, but for any reason. This is for several logs that share the
+    /// space: the caller knows that it helps. `None` if the log has no messages.
+    ///
+    /// # Errors
+    /// As [`Log::drop_oldest`].
+    pub fn drop_oldest_segment(&mut self) -> Result<Option<ReapOutcome>, StorageError> {
+        self.drop_messages(None)
+    }
+
+    fn drop_messages(
         &mut self,
-        record: &Append<'_>,
+        record: Option<&Append<'_>>,
     ) -> Result<Option<ReapOutcome>, StorageError> {
+        self.with_producers(Producers::before_drop);
         match self.prepare_drop(record)? {
             Some(_) => self.reap_oldest_forced(),
             None => Ok(None),
         }
     }
 
-    /// Decides whether [`Log::drop_oldest`] deletes the oldest segment, and finishes it if necessary. Returns where
-    /// it ends.
+    /// Decides whether [`Log::drop_oldest`] deletes the oldest segment for `record`, and finishes it if necessary. Without
+    /// a record, it always does ([`Log::drop_oldest_segment`]). Returns where the segment ends.
     pub(crate) fn prepare_drop(
         &mut self,
-        record: &Append<'_>,
+        record: Option<&Append<'_>>,
     ) -> Result<Option<u64>, StorageError> {
-        let finished = if self.is_at_capacity() {
-            self.finish_active_segment(self.config.max_total_bytes / 4)
-        } else if self.would_make_room(record) {
-            self.finish_only_segment()
-        } else {
-            return Ok(None);
+        let finished = match record {
+            Some(_) if self.is_at_capacity() => {
+                self.finish_active_segment(self.config.max_total_bytes / 4)
+            }
+            Some(record) if !self.would_make_room(record) => return Ok(None),
+            Some(_) | None => self.finish_only_segment(),
         };
         // If only the next segment could not be started, the log has said so, and tries it again each time.
         if self.freeze_reason.is_some() {

@@ -16,7 +16,9 @@
 //! back. Section 9 of `docs/RECOVERY.md` says for which streams and durability levels this is true.
 
 use super::logs::LogId;
-use super::{is_refused_as_full, numbered, DedupRequest, Destination, Engine, EngineError, Target};
+use super::{
+    is_refused_for_space, numbered, DedupRequest, Destination, Engine, EngineError, Target,
+};
 use ironbus_core::clock::Clock;
 use ironbus_core::partition::PartitionIndex;
 use ironbus_core::txn::{PrepareDecision, TxnConfig, TxnError, TxnOutcome, TxnState};
@@ -141,8 +143,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             Some(store) => store.prepare(txn_id, group, id.name(), message),
             None => Err(StorageError::WriterFrozen),
         };
-        let stored = store(self);
-        if !is_refused_as_full(&stored) {
+        let stored = self.check_memory(message).and_then(|()| store(self));
+        if !is_refused_for_space(&stored) {
             return stored;
         }
         let is_shared = self.shared_wal.is_some();
@@ -215,7 +217,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             stream: &half.stream,
             ..Destination::default()
         };
-        let outcome = self.publish(&to, &half.message(), Some(number))?;
+        self.is_committing = true;
+        let outcome = self.publish(&to, &half.message(), Some(number));
+        self.is_committing = false;
+        let outcome = outcome?;
         // It is never refused: there is only one number, and nobody has a higher epoch.
         let offset = outcome.offset();
         let offset = offset.ok_or(EngineError::Txn(TxnError::UnknownTxn))?;

@@ -8,13 +8,13 @@
 //! is an upper bound for them, which each message raises. Only when the bound reaches the limit, the bytes are counted.
 
 use super::numbered::max_txn_mark_len;
-use super::{Engine, EngineError};
+use super::{Engine, EngineError, LogId, StoredLog};
 use crate::tenant::{owner_of, TenantId, TenantQuotas};
 use ironbus_core::clock::Clock;
 use ironbus_core::format::AEAD_TAG_LEN;
 use ironbus_core::partition::PartitionIndex;
 use ironbus_storage::fs::Filesystem;
-use ironbus_storage::log::{Append, Log};
+use ironbus_storage::log::Append;
 use ironbus_storage::segment::frame_len;
 use ironbus_storage::shared_wal::SharedWal;
 use ironbus_storage::streamset::StreamId;
@@ -38,19 +38,11 @@ pub(super) struct TenantLimits {
     resumes_at: u64,
 }
 
-/// The messages of a tenant in one log. The one with the most of them is the greatest.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct TenantLog {
-    bytes: u64,
-    id: StreamId,
-    partition: Option<u32>,
-}
-
 fn body_len(message: &Append<'_>) -> usize {
     message.key.len() + message.headers.len() + message.payload.len()
 }
 
-fn sum_of(logs: &[TenantLog]) -> u64 {
+fn sum_of(logs: &[StoredLog]) -> u64 {
     logs.iter().map(|log| log.bytes).sum()
 }
 
@@ -227,28 +219,21 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// The logs with messages of `tenant` that are open, and those that are closed. A shared log counts as one for each
     /// stream.
-    fn tenant_logs(&self, tenant: &str) -> (Vec<TenantLog>, Vec<TenantLog>) {
+    fn tenant_logs(&self, tenant: &str) -> (Vec<StoredLog>, Vec<StoredLog>) {
         let is_own = |id: &&StreamId| owner_of(id.name()) == tenant;
         let named = self.known_named_streams.iter().filter(is_own);
-        let named = named.map(|id| TenantLog {
+        let named = named.map(|id| StoredLog {
             bytes: match &self.shared_wal {
                 Some(wal) => wal.stored_bytes(id),
                 None => self.streams.stored_bytes(id),
             },
-            id: id.clone(),
-            partition: None,
+            log: LogId::of(id.clone()),
         });
+        let is_open = |id: &StreamId| self.shared_wal.is_some() || self.streams.is_open(id);
         let (mut open, closed): (Vec<_>, Vec<_>) =
-            named.partition(|log| self.shared_wal.is_some() || self.streams.is_open(&log.id));
-        for (id, stream) in self.partitioned.iter().filter(|(id, _)| is_own(id)) {
-            open.extend((0..stream.count().get()).map(|idx| {
-                let log = stream.partition(PartitionIndex::new(idx));
-                TenantLog {
-                    bytes: log.map_or(0, Log::durable_record_bytes),
-                    id: id.clone(),
-                    partition: Some(idx),
-                }
-            }));
+            named.partition(|stored| is_open(&stored.log.stream));
+        for id in self.partitioned.keys().filter(is_own) {
+            open.extend(self.stored_parts(id));
         }
         (open, closed)
     }
@@ -276,7 +261,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let Some(mut log) = open.pop() else {
                 break;
             };
-            let freed = self.reap_tenant_log(&log);
+            let freed = self.reap_read(&log);
             if freed > 0 {
                 stored = stored.saturating_sub(freed);
                 log.bytes = log.bytes.saturating_sub(freed);
@@ -284,26 +269,5 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
         }
         stored
-    }
-
-    /// Deletes messages of a log that no consumer needs, as far as retention allows it, and returns how many bytes they
-    /// had. If there is a bound for the size of a log, that is one segment. The bound is for one log, but a tenant can
-    /// have many, and all together can have more than the tenant may store before one of them reaches it.
-    fn reap_tenant_log(&mut self, log: &TenantLog) -> u64 {
-        let mut bounds = self.retention;
-        bounds.max_bytes = bounds.max_bytes.min(log.bytes.saturating_sub(1));
-        let id = &log.id;
-        let (protect_below, log) = match log.partition.map(PartitionIndex::new) {
-            None => (
-                self.min_committed_offset_named(id),
-                self.streams.get_mut(id),
-            ),
-            Some(idx) => (
-                self.min_committed_offset_partition(id, idx),
-                self.partition_log_mut(id, idx),
-            ),
-        };
-        let done = log.map(|log| log.reap_with_active(bounds, protect_below));
-        done.map_or(0, |done| self.record_housekeeping(id.name(), done))
     }
 }

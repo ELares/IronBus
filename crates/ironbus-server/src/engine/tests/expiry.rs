@@ -129,6 +129,34 @@ fn a_group_that_nobody_uses_expires() {
     }
 }
 
+/// A group that comes back is saved like a new one, although it is not as far as the old one was.
+#[test]
+fn a_group_that_comes_back_is_saved() {
+    for (kind, group) in kinds_and_groups::<Fs>() {
+        let name = format!("{} {group:?}", kind.name);
+        let fs = Fs::new();
+        // All messages stay.
+        let config = EngineConfig {
+            max_messages: 0,
+            ..config_of(&kind)
+        };
+        let mut e = start(fs.clone(), &config);
+        (kind.declare)(&mut e).unwrap();
+        for number in 0..10 {
+            kind.publish(&mut e, number).unwrap();
+        }
+        assert_eq!(read_some(&mut e, &kind, group, 5), [0, 1, 2, 3, 4]);
+        e.save_group(&kind.group(group)).unwrap();
+        wait(&mut e, EXPIRY_MS + ROUND_MS);
+        assert_eq!(position(&e, &kind, group), None, "{name}");
+        assert_eq!(read_some(&mut e, &kind, group, 2), [0, 1], "{name}");
+        e.checkpoint_all_groups().unwrap();
+        drop(e);
+        let mut e = start(fs, &config);
+        assert_eq!(read_some(&mut e, &kind, group, 2), [2, 3], "{name}");
+    }
+}
+
 /// The time begins anew with a start of the broker, because the disk does not say when a group was used last.
 #[test]
 fn the_time_of_a_group_begins_with_the_broker() {
