@@ -21,6 +21,8 @@ for _, m := range res.Messages {
 - Connect/Info handshake with capability negotiation (credit / credit-bytes /
   gap-marker / default ack level), Bearer + Password auth with redacting
   `String()`/`GoString()` on the credential.
+- TLS 1.3 with `Config.TLS`, which always checks the broker's certificate. A
+  client can show one of its own, and log in with it (`ClientCertificate`).
 - Produce: awaited (level 1), fire-and-forget (level 0), level-2 wire bits,
   opt-in dedup (duplicate returns the original offset), and pipelined
   `ProduceWindow` (one coalesced write of N `Pub` frames + FIFO ack drain, so a
@@ -47,7 +49,7 @@ for _, m := range res.Messages {
 
 Deliberately OFF (capabilities not advertised, so the broker never sends the
 frames): Tier-S streaming (`StreamFetch`/`StreamCommit`), raw-framed
-`DeliverBatch` (tag 26), transactions (tags 44-49), TLS/mTLS, the zstd codec.
+`DeliverBatch` (tag 26), transactions (tags 44-49), the zstd codec.
 
 ## Concurrency model
 
@@ -83,7 +85,8 @@ cargo build --release
 cd sdk/go && IRONBUS_LIVE=1 go test ./...
 ```
 
-`IRONBUS_BIN` overrides the broker binary path.
+`IRONBUS_BIN` overrides the broker binary path. The test of TLS needs a broker
+that is built with `--features tls`, and is skipped without it.
 
 ## Examples
 

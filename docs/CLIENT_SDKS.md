@@ -301,6 +301,34 @@ client, err := ironbus.Connect(ctx, ironbus.Config{Addr: addr, Credential: beare
 
 See [docs/AUTHENTICATION.md](AUTHENTICATION.md) for broker-side setup and scopes.
 
+### TLS
+
+A broker with `--tls-cert` and `--tls-key` only talks TLS 1.3. The Go client can do that as it
+is, and the Rust clients with the Cargo feature `tls`. All of them check the broker's
+certificate. Nothing is sent before that, not even the credential.
+
+```rust
+// Rust, with `features = ["tls"]`
+use ironbus_client::TlsClientConfig;
+let ca = std::fs::read("ca.pem")?; // or the broker's own certificate
+let cfg = ClientConfig {
+    tls: Some(TlsClientConfig::new(ca, "broker.example")), // the name in the certificate
+    ..ClientConfig::default()
+};
+```
+
+```go
+// Go
+roots := x509.NewCertPool()
+roots.AppendCertsFromPEM(ca) // or the broker's own certificate
+cfg := ironbus.Config{Addr: "broker.example:7777", TLS: &tls.Config{RootCAs: roots}}
+```
+
+If the broker wants a certificate from its clients, too (`--tls-client-ca`), add one: with
+`TlsClientConfig::with_client_cert` in Rust, or as `Certificates` of the `tls.Config` in Go. A
+client can also log in with it. Then its credential is `AuthMechanism::Mtls` without material in
+Rust, or `ironbus.ClientCertificate()` in Go.
+
 ## Errors and clusters
 
 Errors are typed. The one worth handling explicitly is the cluster redirect:
@@ -361,10 +389,9 @@ superset; the async twin and the Go MVP are subsets with tracked follow-ups.
 | Transactions (2PC) | ✅ | prepare/commit/rollback | ⏳ |
 | Auth (bearer / password) | ✅ | ✅ | ✅ |
 | Not-leader redirect helper | ✅ | ⏳ | typed error (manual) |
-| TLS | ⏳ | ⏳ | ⏳ |
+| TLS 1.3, also with client certificates | with the feature `tls` | with the feature `tls` | ✅ |
 
-✅ supported · ⏳ tracked follow-up. TLS is not built in any client yet (see the
-[roadmap](../README.md#what-is-not-shipped-the-roadmap-and-the-non-goals)).
+✅ supported · ⏳ tracked follow-up.
 
 ## Examples
 

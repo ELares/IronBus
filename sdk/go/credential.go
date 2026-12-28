@@ -43,6 +43,13 @@ func Password(username, password string) (Credential, error) {
 	return Credential{mechanism: wire.AuthMechanismPassword, material: material}, nil
 }
 
+// ClientCertificate builds the credential for a client that logs in with the
+// certificate in Config.TLS (mechanism 3). It has no secret of its own: the
+// broker looks for the certificate's name among its users.
+func ClientCertificate() Credential {
+	return Credential{mechanism: wire.AuthMechanismMtls}
+}
+
 // isSet reports whether the credential carries anything to send.
 func (c Credential) isSet() bool {
 	return c.mechanism != 0
@@ -55,6 +62,8 @@ func (c Credential) String() string {
 		return "ironbus.Credential{mechanism: bearer, material: <redacted>}"
 	case wire.AuthMechanismPassword:
 		return "ironbus.Credential{mechanism: password, material: <redacted>}"
+	case wire.AuthMechanismMtls:
+		return "ironbus.Credential{mechanism: client certificate}"
 	case 0:
 		return "ironbus.Credential{unset}"
 	default:

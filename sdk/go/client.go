@@ -98,12 +98,14 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.DefaultAckLevel != nil && *cfg.DefaultAckLevel > AckLevelServerAndClient {
 		return nil, &InvalidAckLevelError{Level: *cfg.DefaultAckLevel}
 	}
+	if err := cfg.checkTLS(); err != nil {
+		return nil, err
+	}
 	addr := cfg.Addr
 	if addr == "" {
 		addr = DefaultAddr
 	}
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	conn, err := cfg.dial(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("ironbus: dial %s: %w", addr, err)
 	}

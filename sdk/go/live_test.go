@@ -24,9 +24,8 @@ import (
 	"time"
 )
 
-// startBroker launches a fresh single-node broker on a free port with a
-// temporary data directory and waits until it accepts connections.
-func startBroker(t *testing.T, extraArgs ...string) string {
+// brokerBinary returns the path of the broker, or skips the test.
+func brokerBinary(t *testing.T) string {
 	t.Helper()
 	if os.Getenv("IRONBUS_LIVE") == "" {
 		t.Skip("live broker tests are gated by IRONBUS_LIVE=1 (needs target/release/ironbus)")
@@ -38,6 +37,14 @@ func startBroker(t *testing.T, extraArgs ...string) string {
 	if _, err := os.Stat(bin); err != nil {
 		t.Fatalf("broker binary not found at %s (set IRONBUS_BIN or run `cargo build --release`)", bin)
 	}
+	return bin
+}
+
+// startBroker launches a fresh single-node broker on a free port with a
+// temporary data directory and waits until it accepts connections.
+func startBroker(t *testing.T, extraArgs ...string) string {
+	t.Helper()
+	bin := brokerBinary(t)
 
 	// Reserve a free port, then release it for the broker.
 	l, err := net.Listen("tcp", "127.0.0.1:0")
