@@ -2520,11 +2520,12 @@ mod tests {
 #[allow(clippy::similar_names)]
 mod live_geo_tests {
     use super::*;
+    use crate::cluster::free_addr;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::RecordFlags;
     use ironbus_storage::fs::StdFs;
     use ironbus_storage::log::{Append, Log, LogConfig};
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::thread::JoinHandle;
@@ -2568,15 +2569,6 @@ mod live_geo_tests {
         }
         log.sync().unwrap();
         Box::leak(Box::new(log))
-    }
-
-    /// Bind an ephemeral loopback port, read it, drop the listener (the caller rebinds it). A small TOCTOU
-    /// window, fine for a quiet in-process loopback test.
-    fn free_addr() -> SocketAddr {
-        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral");
-        let a = l.local_addr().unwrap();
-        drop(l);
-        a
     }
 
     /// Spin up an ORIGIN geo-serve listener on `addr` that answers `MirrorPull` requests from the origin

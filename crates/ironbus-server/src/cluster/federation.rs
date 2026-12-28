@@ -605,6 +605,7 @@ mod tests {
 #[allow(clippy::similar_names)]
 mod live_federation_tests {
     use crate::clock::SystemClock;
+    use crate::cluster::free_addr;
     use crate::cluster::geo::{
         GeoError, GeoFrame, GeoLink, MirrorApplier, OriginCursorStore, OriginServer, GEO_POLL,
     };
@@ -615,7 +616,7 @@ mod live_federation_tests {
     use ironbus_storage::log::{Append, Log, LogConfig};
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use std::thread::JoinHandle;
@@ -678,14 +679,6 @@ mod live_federation_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         pred()
-    }
-
-    /// Bind an ephemeral loopback port, read it, drop the listener (the caller rebinds it).
-    fn free_addr() -> SocketAddr {
-        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral");
-        let a = l.local_addr().unwrap();
-        drop(l);
-        a
     }
 
     /// A real on-disk log with `n` records (payload `<prefix>-NNN`), fsync'd, leaked to `'static` so its

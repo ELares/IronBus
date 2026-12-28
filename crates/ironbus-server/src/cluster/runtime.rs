@@ -2275,6 +2275,7 @@ mod idle_spin_regression_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::cluster::free_addr;
     use crate::cluster::state_machine::MetadataCommand;
     use crate::cluster::transport::{encode_raft_message, MAX_RAFT_MSG_BYTES};
     use ironbus_server_test_clock::SystemClock;
@@ -2296,19 +2297,8 @@ mod tests {
         crate::cluster::heavy_cluster_test_guard()
     }
 
-    /// Allocate `n` free localhost TCP ports by binding ephemeral sockets, reading the assigned
-    /// ports, then dropping the listeners. There is a small TOCTOU window before the runtime rebinds,
-    /// but for an in-process loopback test on a quiet port range it is reliable.
     fn free_ports(n: usize) -> Vec<u16> {
-        let mut listeners = Vec::with_capacity(n);
-        let mut ports = Vec::with_capacity(n);
-        for _ in 0..n {
-            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral");
-            ports.push(l.local_addr().expect("local addr").port());
-            listeners.push(l);
-        }
-        // listeners drop here, freeing the ports for the runtime to rebind.
-        ports
+        (0..n).map(|_| free_addr().port()).collect()
     }
 
     /// Build a `BTreeMap<u64, SocketAddr>` peer map from ids and their loopback ports.
