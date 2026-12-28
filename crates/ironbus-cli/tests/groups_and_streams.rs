@@ -740,6 +740,24 @@ fn wrong_commands_are_refused() {
     assert!(files(data) == before, "a refused command changed something");
 }
 
+/// There is only space for so many bindings. If there is none for another one, its stream is not created either.
+#[test]
+fn a_binding_without_space_changes_nothing() {
+    let data = tempfile::tempdir().unwrap();
+    let data = data.path();
+    drop(Broker::start(data, &[]));
+    ironbus(data, &format!("stream bind {} orders", "a".repeat(40_000)));
+    let before = files(data);
+    let command = format!("stream bind {} bills", "b".repeat(40_000));
+    let (printed, complaint) = fails(data, &command, 1);
+    assert!(printed.is_empty(), "{printed}");
+    assert!(
+        complaint.contains("the subject cannot be bound: "),
+        "{complaint}"
+    );
+    assert!(files(data) == before, "a refused command changed something");
+}
+
 /// Nor does a command for something that does not exist.
 #[test]
 fn what_does_not_exist_is_not_found() {

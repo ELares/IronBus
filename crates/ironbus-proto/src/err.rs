@@ -121,6 +121,11 @@ pub enum ServerErrorCode {
     TenantMaxStreams,
     /// `ERR_TENANT_MAX_STORAGE_BYTES`: the tenant may not store more bytes. Nothing was stored.
     TenantMaxStorageBytes,
+    /// `ERR_TENANT_MAX_BINDINGS`: no more subjects may be bound to the streams of the tenant.
+    TenantMaxBindings,
+    /// `ERR_TENANT_MAX_TRANSACTIONS`: the tenant has as many open transactions as it may have. It can prepare another one
+    /// as soon as one of them has ended.
+    TenantMaxTransactions,
 }
 
 impl ServerErrorCode {
@@ -164,6 +169,8 @@ impl ServerErrorCode {
             "ERR_TENANT_MAX_CONNECTIONS" => Self::TenantMaxConnections,
             "ERR_TENANT_MAX_STREAMS" => Self::TenantMaxStreams,
             "ERR_TENANT_MAX_STORAGE_BYTES" => Self::TenantMaxStorageBytes,
+            "ERR_TENANT_MAX_BINDINGS" => Self::TenantMaxBindings,
+            "ERR_TENANT_MAX_TRANSACTIONS" => Self::TenantMaxTransactions,
             _ => return None,
         };
         Some(code)
@@ -207,6 +214,8 @@ impl ServerErrorCode {
             Self::TenantMaxConnections => "ERR_TENANT_MAX_CONNECTIONS",
             Self::TenantMaxStreams => "ERR_TENANT_MAX_STREAMS",
             Self::TenantMaxStorageBytes => "ERR_TENANT_MAX_STORAGE_BYTES",
+            Self::TenantMaxBindings => "ERR_TENANT_MAX_BINDINGS",
+            Self::TenantMaxTransactions => "ERR_TENANT_MAX_TRANSACTIONS",
         }
     }
 }
@@ -346,6 +355,7 @@ mod tests {
             ServerErrorCode::BindingTableFull,
             ServerErrorCode::NoStreamForSubject,
             ServerErrorCode::AmbiguousSubject,
+            ServerErrorCode::SubjectNotBound,
             ServerErrorCode::GenerationExhausted,
             ServerErrorCode::MissingRecord,
             ServerErrorCode::ZeroMaxInFlight,
@@ -357,6 +367,8 @@ mod tests {
             ServerErrorCode::TenantMaxConnections,
             ServerErrorCode::TenantMaxStreams,
             ServerErrorCode::TenantMaxStorageBytes,
+            ServerErrorCode::TenantMaxBindings,
+            ServerErrorCode::TenantMaxTransactions,
         ] {
             assert_eq!(ServerErrorCode::from_token(code.as_token()), Some(code));
         }

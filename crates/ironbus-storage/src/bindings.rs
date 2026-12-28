@@ -144,6 +144,22 @@ impl<F: Filesystem> Bindings<F> {
         &self.snapshot
     }
 
+    /// Says whether [`Bindings::bind`] would refuse to bind `pattern` to `stream`. So nobody has to create a stream for
+    /// nothing.
+    ///
+    /// # Errors
+    /// [`BindError::Refused`] or [`BindError::Full`].
+    pub fn check(&self, pattern: &str, stream: &StreamId) -> Result<(), BindError> {
+        let new = (pattern.to_string(), stream.clone());
+        if self.entries.contains(&new) {
+            return Ok(());
+        }
+        let mut entries = self.entries.clone();
+        entries.push(new);
+        sublist_of(&entries)?;
+        encode_all(&entries).map(drop)
+    }
+
     /// Binds `pattern` to `stream`. Returns whether it was not bound to it before.
     ///
     /// # Errors
@@ -194,12 +210,7 @@ impl<F: Filesystem> Bindings<F> {
     }
 
     fn save(&mut self, fs: &F, entries: &[Binding]) -> Result<(), BindError> {
-        let encoded = encode(entries);
-        if encoded.len() > BINDINGS_PAYLOAD {
-            return Err(BindError::Full {
-                max_bytes: BINDINGS_PAYLOAD,
-            });
-        }
+        let encoded = encode_all(entries)?;
         if fs.is_ephemeral() {
             return Ok(());
         }
@@ -249,6 +260,17 @@ fn encode(entries: &[Binding]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The same, unless it is too much for the file.
+fn encode_all(entries: &[Binding]) -> Result<Vec<u8>, BindError> {
+    let encoded = encode(entries);
+    if encoded.len() > BINDINGS_PAYLOAD {
+        return Err(BindError::Full {
+            max_bytes: BINDINGS_PAYLOAD,
+        });
+    }
+    Ok(encoded)
 }
 
 /// `None` if this is not what [`encode`] returns.

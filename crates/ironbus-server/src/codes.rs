@@ -242,6 +242,14 @@ impl ErrorCode {
     /// a later retry succeeds once messages have been deleted. Maps [`EngineError::TenantStorageFull`].
     pub const ERR_TENANT_MAX_STORAGE_BYTES: ErrorCode = ErrorCode("ERR_TENANT_MAX_STORAGE_BYTES");
 
+    /// The tenant has as many subject bindings as it may have (#765), the per-tenant twin of
+    /// [`Self::ERR_BINDING_TABLE_FULL`]. Maps [`EngineError::TooManyTenantBindings`].
+    pub const ERR_TENANT_MAX_BINDINGS: ErrorCode = ErrorCode("ERR_TENANT_MAX_BINDINGS");
+
+    /// The tenant has as many open transactions as it may have (#765). It can prepare another one as soon as one of them has
+    /// ended. Maps [`EngineError::TooManyTenantTransactions`].
+    pub const ERR_TENANT_MAX_TRANSACTIONS: ErrorCode = ErrorCode("ERR_TENANT_MAX_TRANSACTIONS");
+
     /// A cross-tenant IMPORT was refused because NO matching export authorizes it for the requested
     /// direction (#1163, multi-tenant phase-2). The client named one of its import aliases, but the
     /// exporter has no `[[tenant.export]]` that admits this tenant, permits this direction, and covers
@@ -263,9 +271,13 @@ impl ErrorCode {
             EngineError::BroadcastGroupBusy { .. } => Self::ERR_BROADCAST_GROUP_BUSY,
             EngineError::BroadcastGroupNotNamed { .. } => Self::ERR_BROADCAST_GROUP_NOT_NAMED,
             EngineError::EphemeralGroupConflict { .. } => Self::ERR_EPHEMERAL_GROUP_CONFLICT,
-            EngineError::TooManyGroups { .. } => Self::ERR_TOO_MANY_GROUPS,
+            EngineError::TooManyGroups { .. } | EngineError::TooManyGuestGroups { .. } => {
+                Self::ERR_TOO_MANY_GROUPS
+            }
             EngineError::TooManyTenantStreams => Self::ERR_TENANT_MAX_STREAMS,
             EngineError::TenantStorageFull => Self::ERR_TENANT_MAX_STORAGE_BYTES,
+            EngineError::TooManyTenantBindings => Self::ERR_TENANT_MAX_BINDINGS,
+            EngineError::TooManyTenantTransactions => Self::ERR_TENANT_MAX_TRANSACTIONS,
             EngineError::TooManyStreams { .. } | EngineError::TooManyPartitions { .. } => {
                 Self::ERR_TOO_MANY_STREAMS
             }
@@ -410,6 +422,14 @@ mod tests {
             ErrorCode::ERR_TENANT_MAX_STORAGE_BYTES.as_str(),
             "ERR_TENANT_MAX_STORAGE_BYTES"
         );
+        assert_eq!(
+            ErrorCode::ERR_TENANT_MAX_BINDINGS.as_str(),
+            "ERR_TENANT_MAX_BINDINGS"
+        );
+        assert_eq!(
+            ErrorCode::ERR_TENANT_MAX_TRANSACTIONS.as_str(),
+            "ERR_TENANT_MAX_TRANSACTIONS"
+        );
         // #1163 cross-tenant import/export reject code.
         assert_eq!(
             ErrorCode::ERR_IMPORT_NOT_GRANTED.as_str(),
@@ -467,6 +487,18 @@ mod tests {
             (
                 EngineError::TenantStorageFull,
                 ErrorCode::ERR_TENANT_MAX_STORAGE_BYTES,
+            ),
+            (
+                EngineError::TooManyTenantBindings,
+                ErrorCode::ERR_TENANT_MAX_BINDINGS,
+            ),
+            (
+                EngineError::TooManyTenantTransactions,
+                ErrorCode::ERR_TENANT_MAX_TRANSACTIONS,
+            ),
+            (
+                EngineError::TooManyGuestGroups { max: 4 },
+                ErrorCode::ERR_TOO_MANY_GROUPS,
             ),
             (
                 EngineError::InvalidGroupName,

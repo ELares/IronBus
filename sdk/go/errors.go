@@ -51,6 +51,8 @@ const (
 	ErrCodeTenantMaxConnections  = "ERR_TENANT_MAX_CONNECTIONS"
 	ErrCodeTenantMaxStreams      = "ERR_TENANT_MAX_STREAMS"
 	ErrCodeTenantMaxStorageBytes = "ERR_TENANT_MAX_STORAGE_BYTES"
+	ErrCodeTenantMaxBindings     = "ERR_TENANT_MAX_BINDINGS"
+	ErrCodeTenantMaxTransactions = "ERR_TENANT_MAX_TRANSACTIONS"
 )
 
 // ServerError is a typed broker rejection decoded from an Err (tag 12) frame:

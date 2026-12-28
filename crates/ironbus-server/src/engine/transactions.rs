@@ -119,6 +119,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             }
             return Ok(());
         }
+        self.check_tenant_transactions(txn_id)?;
         if !self.stream_exists(stream) {
             self.check_stream_cap(&id)?;
         }
@@ -126,6 +127,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let message = &self.with_a_time(message);
         let stored = self.store_prepared(txn_id, &id, message, group);
         stored.map_err(|error| self.append_failed(&LogId::of(id), error))?;
+        self.count_tenant_transaction(txn_id, true);
         self.refused_for_space_at = None;
         Ok(())
     }
@@ -396,6 +398,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let (ended, result) = store.end(txn_ids, outcome);
         for (txn_id, stream) in ended.iter().zip(streams) {
             let stream = stream.unwrap_or_default();
+            self.count_tenant_transaction(txn_id, false);
             self.forget_number(txn_id, &stream);
             // If it is rolled back, there is room for another message.
             self.end_tenant_pause(&stream);
