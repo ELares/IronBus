@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Tests for what streaming consumers get if there are compressed or damaged messages (#541, #1066).
+//! Tests for where streaming consumers start, and for what they get if there are compressed, damaged or deleted messages
+//! (#541, #544, #1066).
 
 use super::consumer::{
     auth, engine_with_stream, new_session, publish_to, unreadable_payload, NUMBERED,
@@ -8,10 +9,15 @@ use super::*;
 use ironbus_core::compress::{compress_payload, CompressConfig};
 use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
 use ironbus_core::producer_mark::ProducerMark;
+use ironbus_proto::err::ServerErrorCode;
+use ironbus_proto::message::{
+    decode_flow_end, decode_gap_marker, encode_stream_commit, encode_stream_fetch, encode_sub_to,
+    StreamCommitBody, StreamFetchBody, SubToBody,
+};
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::io::RandomAccessFile;
-use ironbus_storage::log::Log;
-use ironbus_storage::naming::{segment_file_name, stream_subdir_name};
+use ironbus_storage::log::{Log, RetentionBounds};
+use ironbus_storage::naming::stream_subdir_name;
 use ironbus_storage::read_plane::RawSealedRead;
 
 /// The kinds of streams that can be streamed.
@@ -116,24 +122,45 @@ impl Broker {
         }
     }
 
-    /// Changes a byte of this message in the first segment.
-    fn damage(&self, offset: u64) {
-        let name = match self.kind {
-            "named" => "orders",
-            "default of a tenant" => "acme",
-            _ => "acme/orders",
+    /// Deletes old messages, so that a bit more than this many are left.
+    fn keep(&self, messages: u64) {
+        let retention = RetentionBounds {
+            max_messages: messages,
+            ..RetentionBounds::default()
         };
-        let dir = if ["default", NUMBERED].contains(&self.kind) {
+        let mut e = self.e.engine_mut();
+        e.apply_reloadable_config(retention, DiskFullPolicy::DropNew);
+    }
+
+    /// What the engine calls the stream.
+    fn stream(&self) -> &'static str {
+        match self.kind {
+            "default" | NUMBERED => "",
+            "default of a tenant" => "acme",
+            "named of a tenant" => "acme/orders",
+            _ => "orders",
+        }
+    }
+
+    /// Changes a byte of this message.
+    fn damage(&self, offset: u64) {
+        let dir = if self.stream().is_empty() {
             self.disk.clone()
         } else {
             let streams = self.disk.subdir("streams").unwrap();
-            streams.subdir(&stream_subdir_name(name)).unwrap()
+            streams.subdir(&stream_subdir_name(self.stream())).unwrap()
         };
-        let segment = dir.open(&segment_file_name(0)).unwrap();
-        let (bytes, payload) = (segment.snapshot(), plain(offset));
-        let mut places = bytes.windows(payload.len());
-        let place = places.position(|found| found == payload).unwrap();
-        segment.write_all_at(b"?", place as u64).unwrap();
+        let payload = plain(offset);
+        for name in dir.list().unwrap() {
+            let file = dir.open(&name).unwrap();
+            let bytes = file.snapshot();
+            let mut places = bytes.windows(payload.len());
+            if let Some(place) = places.position(|found| found == payload) {
+                file.write_all_at(b"?", place as u64).unwrap();
+                return;
+            }
+        }
+        panic!("there is no message {offset}");
     }
 
     fn consumer(
@@ -151,16 +178,21 @@ struct Consumer<'a, E> {
     session: Session,
     /// So many messages were in each batch.
     batches: Vec<usize>,
+    /// Where the last answer starts, if it says that.
+    start: Option<u64>,
+    /// Why messages were missing, if the consumer hears that.
+    reasons: Vec<u8>,
 }
 
 impl<'a, E: EngineAccess<InMemoryFs, ManualClock>> Consumer<'a, E> {
     fn new(kind: &str, e: &'a E, takes_batches: bool, reads_compressed: bool) -> Self {
         let (session, connect) = new_session(kind, &auth());
-        let batches = Vec::new();
         let mut consumer = Consumer {
             e,
             session,
-            batches,
+            batches: Vec::new(),
+            start: None,
+            reasons: Vec::new(),
         };
         consumer.send(&connect);
         let session = &mut consumer.session;
@@ -192,6 +224,37 @@ impl<'a, E: EngineAccess<InMemoryFs, ManualClock>> Consumer<'a, E> {
         self.ask(&stream_fetch_frame(start, count, max_bytes))
     }
 
+    /// Asks once for so many messages from the position of the group on.
+    fn fetch_from_position(&mut self, count: u32) -> Vec<Got> {
+        let fetch = StreamFetchBody {
+            // This does not count.
+            start_offset: 3,
+            max_records: count,
+            from_position: true,
+            ..StreamFetchBody::default()
+        };
+        let mut body = Vec::new();
+        encode_stream_fetch(&fetch, &mut body);
+        self.ask(&frame(FrameType::StreamFetch, &body))
+    }
+
+    /// Commits everything before this offset. Returns why the broker refuses it, if it does.
+    fn commit(&mut self, up_to: u64) -> Option<ServerErrorCode> {
+        let mut body = Vec::new();
+        let commit = StreamCommitBody { up_to, group: b"w" };
+        encode_stream_commit(&commit, &mut body);
+        self.refusal(&frame(FrameType::StreamCommit, &body))
+    }
+
+    /// Why the broker refuses this request, if it does.
+    fn refusal(&mut self, request: &[u8]) -> Option<ServerErrorCode> {
+        let answer = answers(&mut self.session, self.e, request);
+        if one_response(&answer).0 == FrameType::Err {
+            return err_code(&answer);
+        }
+        None
+    }
+
     /// Sends one request for messages.
     fn ask(&mut self, request: &[u8]) -> Vec<Got> {
         let mut answer = self.send(request);
@@ -208,6 +271,11 @@ impl<'a, E: EngineAccess<InMemoryFs, ManualClock>> Consumer<'a, E> {
                     let notice = ironbus_proto::message::decode_truncated(&body).unwrap();
                     let to = notice.earliest_retained;
                     got.push(Got::Lost(to - notice.skipped, to));
+                }
+                FrameType::GapMarker => {
+                    let gap = decode_gap_marker(&body).unwrap();
+                    self.reasons.push(gap.reason);
+                    got.push(Got::Lost(gap.from, gap.to));
                 }
                 FrameType::DeliverBatch => {
                     let records = decode_batch_records(&body);
@@ -227,8 +295,9 @@ impl<'a, E: EngineAccess<InMemoryFs, ManualClock>> Consumer<'a, E> {
             }
         }
         let messages = got.iter().filter(|got| matches!(got, Got::Message(..)));
-        let count = u32::try_from(messages.count()).unwrap();
-        assert_eq!(end, count.to_le_bytes());
+        let end = decode_flow_end(&end).unwrap();
+        assert_eq!(end.delivered as usize, messages.count());
+        self.start = end.start;
         got
     }
 
@@ -493,20 +562,223 @@ fn a_time_span_has_only_its_own_messages() {
             let kept: Vec<_> = consumer.read(100).into_iter().map(offset_of).collect();
             assert_eq!(kept.len() < 20, is_compacted, "{kind}: {kept:?}");
             for (first, last) in (0..20).flat_map(|first| (0..20).map(move |last| (first, last))) {
-                let span = ironbus_proto::message::StreamFetchBody {
-                    max_records: 100,
-                    start_time_ms: Some(10 * first + 7),
-                    end_time_ms: Some(10 * last + 7),
-                    ..Default::default()
-                };
-                let mut body = Vec::new();
-                ironbus_proto::message::encode_stream_fetch(&span, &mut body);
-                let got = consumer.ask(&frame(FrameType::StreamFetch, &body));
-                let got: Vec<_> = got.into_iter().map(offset_of).collect();
-                let mut expected = kept.clone();
-                expected.retain(|offset| (first..=last).contains(offset));
-                assert_eq!(got, expected, "{kind}, {is_compacted}, {first} to {last}");
+                // The time counts more than the position of the group. That is the first message.
+                for (has_start, from_position) in [(true, false), (true, true), (false, true)] {
+                    let span = StreamFetchBody {
+                        max_records: 100,
+                        start_time_ms: has_start.then_some(10 * first + 7),
+                        end_time_ms: Some(10 * last + 7),
+                        from_position,
+                        ..StreamFetchBody::default()
+                    };
+                    let first = if has_start { first } else { 0 };
+                    let mut body = Vec::new();
+                    encode_stream_fetch(&span, &mut body);
+                    let got = consumer.ask(&frame(FrameType::StreamFetch, &body));
+                    let got: Vec<_> = got.into_iter().map(offset_of).collect();
+                    let mut expected = kept.clone();
+                    expected.retain(|offset| (first..=last).contains(offset));
+                    assert_eq!(got, expected, "{kind}, {is_compacted}, {first} to {last}");
+                    // The consumer hears where that is, also if there are no messages.
+                    let start = consumer.start.unwrap();
+                    assert!(is_compacted || start == first, "{kind}, {first}: {start}");
+                }
             }
+        }
+    }
+}
+
+/// Such messages from this offset on up to this one.
+fn plain_messages(offsets: std::ops::Range<u64>) -> Vec<(RecordFlags, Vec<u8>)> {
+    offsets
+        .map(|offset| (RecordFlags::EMPTY, plain(offset)))
+        .collect()
+}
+
+/// Ten messages, of which the first ones are deleted. Returns the first one that is left.
+fn broker_with_deleted_messages(kind: &'static str) -> (Broker, u64) {
+    let broker = Broker::new(kind, 160);
+    broker.publish(&plain_messages(0..10));
+    broker.keep(4);
+    let info = broker.e.engine_mut().stream_info(broker.stream());
+    let first = info.unwrap().earliest;
+    assert!((2..8).contains(&first), "{kind}: {first}");
+    (broker, first)
+}
+
+/// A consumer that asks for deleted messages hears which ones they are, and gets those that are left.
+#[test]
+fn a_streaming_consumer_is_told_about_deleted_messages() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            for wants_reasons in [false, true] {
+                let (broker, first) = broker_with_deleted_messages(kind);
+                let mut consumer = broker.consumer(takes_batches, true);
+                consumer.session.gap_marker_enabled = wants_reasons;
+                let case = format!("{kind}, {takes_batches}, {wants_reasons}, {first}");
+                let left: Vec<_> = (first..10).map(got_plain).collect();
+                let got = consumer.fetch(0, 100);
+                assert_eq!(got[0], Got::Lost(0, first), "{case}");
+                assert_eq!(got[1..], left, "{case}");
+                // A client counts the notice like a message.
+                let notice = Got::Lost(first - 1, first);
+                assert_eq!(
+                    consumer.fetch(first - 1, 1),
+                    std::slice::from_ref(&notice),
+                    "{case}"
+                );
+                let both = [notice, got_plain(first)];
+                assert_eq!(consumer.fetch(first - 1, 2), both, "{case}");
+                // Nothing asked for, nothing said. And there is nothing to say if the consumer starts right after them.
+                assert_eq!(consumer.fetch(0, 0), [], "{case}");
+                assert_eq!(consumer.fetch(first, 100), left, "{case}");
+                let reasons = [gap_reason::TRIMMED; 3];
+                let expected = if wants_reasons { &reasons[..] } else { &[] };
+                assert_eq!(consumer.reasons, expected, "{case}");
+                let counters = broker.e.engine_mut().counters();
+                let counted = (counters.truncations, counters.truncated_records);
+                assert_eq!(counted, (3, first + 2), "{case}");
+            }
+        }
+    }
+}
+
+/// If the first message that is left is damaged, a consumer hears of both, one after the other.
+#[test]
+fn a_consumer_hears_of_damage_after_deleted_messages() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            let (broker, first) = broker_with_deleted_messages(kind);
+            broker.damage(first);
+            let mut consumer = broker.consumer(takes_batches, true);
+            let case = format!("{kind}, {takes_batches}, {first}");
+            assert_eq!(consumer.fetch(0, 100), [Got::Lost(0, first)], "{case}");
+            let got = consumer.fetch(first, 2);
+            let expected = [Got::Lost(first, first + 1), got_plain(first + 1)];
+            assert_eq!(got, expected, "{case}");
+        }
+    }
+}
+
+/// A consumer that starts after the end would miss the messages before that without a word.
+#[test]
+fn a_consumer_cannot_start_after_the_end() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            let broker = Broker::new(kind, 160);
+            let mut consumer = broker.consumer(takes_batches, true);
+            let case = format!("{kind}, {takes_batches}");
+            for (from, end) in [(0, 0), (0, 4), (4, 5)] {
+                broker.publish(&plain_messages(from..end));
+                assert_eq!(consumer.fetch(end, 9), [], "{case}, {end}");
+                for start in [end + 1, u64::MAX] {
+                    let refusal = consumer.refusal(&stream_fetch_frame(start, 9, 0));
+                    let expected = Some(ServerErrorCode::OffsetOutOfRange);
+                    assert_eq!(refusal, expected, "{case}, {end}, {start}");
+                }
+            }
+        }
+    }
+}
+
+/// A consumer that does not know how far its group is can start there. It hears where that is, also if there are no
+/// messages.
+#[test]
+fn a_consumer_can_start_at_the_position_of_its_group() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            let broker = Broker::new(kind, 160);
+            broker.publish(&plain_messages(0..10));
+            let mut first = broker.consumer(takes_batches, true);
+            for position in [0, 4, 10] {
+                assert_eq!(first.commit(position), None);
+                let mut second = broker.consumer(takes_batches, true);
+                for count in [0, 3, 100] {
+                    let case = format!("{kind}, {takes_batches}, {position}, {count}");
+                    let got = second.fetch_from_position(count);
+                    let offsets = (position..10).take(count as usize);
+                    let expected: Vec<_> = offsets.map(got_plain).collect();
+                    assert_eq!(got, expected, "{case}");
+                    assert_eq!(second.start, Some(position), "{case}");
+                }
+                // Whoever says where to start does not hear it again.
+                second.fetch(position, 1);
+                assert_eq!(second.start, None);
+            }
+        }
+    }
+}
+
+/// Messages can be deleted while a consumer is at work on them. It can commit them all the same, and its group goes on from
+/// there.
+#[test]
+fn a_consumer_can_commit_messages_that_were_deleted() {
+    for kind in KINDS {
+        for takes_batches in [false, true] {
+            let (broker, first) = broker_with_deleted_messages(kind);
+            let mut consumer = broker.consumer(takes_batches, true);
+            let case = format!("{kind}, {takes_batches}, {first}");
+            assert_eq!(consumer.commit(1), None, "{case}");
+            let expected = [Got::Lost(1, first), got_plain(first)];
+            assert_eq!(consumer.fetch_from_position(2), expected, "{case}");
+            assert_eq!(consumer.start, Some(1), "{case}");
+            // Nobody has read what does not exist.
+            let refusal = Some(ServerErrorCode::CumulativeAckOutOfRange);
+            assert_eq!(consumer.commit(11), refusal, "{case}");
+        }
+    }
+}
+
+/// A consumer can say that it wants to stream when it connects, or when it subscribes. If it does not, or if its group cannot
+/// do that, it gets an error that says so, and in the second case already then.
+#[test]
+fn a_consumer_can_ask_for_streaming() {
+    let cannot = ["partitioned", "priority", "shared"];
+    for kind in KINDS.into_iter().chain(cannot) {
+        for (at_connect, streaming) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let broker = Broker::new(kind, 1 << 20);
+            broker.publish(&plain_messages(0..3));
+            let (session, connect) = new_session(kind, &auth());
+            let mut consumer = Consumer {
+                e: &broker.e,
+                session,
+                batches: Vec::new(),
+                start: None,
+                reasons: Vec::new(),
+            };
+            consumer.send(&connect);
+            if at_connect {
+                consumer.session.default_tier = ConsumeTier::Streaming;
+            }
+            let is_default = ["default", NUMBERED, "default of a tenant"].contains(&kind);
+            let to = SubToBody {
+                stream_id: if is_default { b"" } else { b"orders" },
+                group: b"w",
+                partition: (kind == "partitioned").then_some(0),
+                streaming,
+                ..SubToBody::default()
+            };
+            let mut body = Vec::new();
+            encode_sub_to(&to, &mut body).unwrap();
+            let case = format!("{kind}, {at_connect}, {streaming}");
+            let can_stream = !cannot.contains(&kind);
+            let refusal = consumer.refusal(&frame(FrameType::SubTo, &body));
+            if streaming && !can_stream {
+                let expected = Some(ServerErrorCode::UnsupportedSubscription);
+                assert_eq!(refusal, expected, "{case}");
+                continue;
+            }
+            assert_eq!(refusal, None, "{case}");
+            if (streaming || at_connect) && can_stream {
+                assert_eq!(consumer.fetch(0, 9).len(), 3, "{case}");
+                assert_eq!(consumer.commit(3), None, "{case}");
+                continue;
+            }
+            let refusal = Some(ServerErrorCode::CumulativeAckNotAllowed);
+            let fetch = stream_fetch_frame(0, 9, 0);
+            assert_eq!(consumer.refusal(&fetch), refusal, "{case}");
+            assert_eq!(consumer.commit(3), refusal, "{case}");
         }
     }
 }

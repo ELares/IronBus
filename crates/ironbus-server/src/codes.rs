@@ -83,7 +83,8 @@ impl ErrorCode {
     // ----- rejection codes (one per EngineError, plus the fenced-ack / producer-fence outcomes) -----
 
     /// A cumulative ack was refused because the group is a COMPETING (or `key_shared`, or unknown,
-    /// or not-marked-broadcast) work-group (#63). Maps [`EngineError::CumulativeAckOnWorkGroup`].
+    /// or not-marked-broadcast) work-group (#63), or a streaming fetch or commit because the group is not a streaming one
+    /// (#544). Maps [`EngineError::CumulativeAckOnWorkGroup`] and [`EngineError::NotStreaming`].
     pub const ERR_CUMULATIVE_ACK_NOT_ALLOWED: ErrorCode =
         ErrorCode("ERR_CUMULATIVE_ACK_NOT_ALLOWED");
 
@@ -97,6 +98,9 @@ impl ErrorCode {
     /// [`EngineError::CumulativeAckOutOfRange`].
     pub const ERR_CUMULATIVE_ACK_OUT_OF_RANGE: ErrorCode =
         ErrorCode("ERR_CUMULATIVE_ACK_OUT_OF_RANGE");
+
+    /// A streaming consumer wants to go on after the end of the stream (#544). Maps [`EngineError::OffsetAfterEnd`].
+    pub const ERR_OFFSET_OUT_OF_RANGE: ErrorCode = ErrorCode("ERR_OFFSET_OUT_OF_RANGE");
 
     /// A second subscriber or an unsafe flip to broadcast violated the group-of-one invariant
     /// (#288). Maps [`EngineError::BroadcastGroupBusy`].
@@ -267,8 +271,11 @@ impl ErrorCode {
     #[must_use]
     pub fn of_engine_error(error: &EngineError) -> ErrorCode {
         match error {
-            EngineError::CumulativeAckOnWorkGroup => Self::ERR_CUMULATIVE_ACK_NOT_ALLOWED,
+            EngineError::CumulativeAckOnWorkGroup | EngineError::NotStreaming => {
+                Self::ERR_CUMULATIVE_ACK_NOT_ALLOWED
+            }
             EngineError::CumulativeAckOutOfRange { .. } => Self::ERR_CUMULATIVE_ACK_OUT_OF_RANGE,
+            EngineError::OffsetAfterEnd { .. } => Self::ERR_OFFSET_OUT_OF_RANGE,
             EngineError::BroadcastGroupBusy { .. } => Self::ERR_BROADCAST_GROUP_BUSY,
             EngineError::BroadcastGroupNotNamed { .. } => Self::ERR_BROADCAST_GROUP_NOT_NAMED,
             EngineError::EphemeralGroupConflict { .. } => Self::ERR_EPHEMERAL_GROUP_CONFLICT,
@@ -454,12 +461,20 @@ mod tests {
                 ErrorCode::ERR_CUMULATIVE_ACK_NOT_ALLOWED,
             ),
             (
+                EngineError::NotStreaming,
+                ErrorCode::ERR_CUMULATIVE_ACK_NOT_ALLOWED,
+            ),
+            (
                 EngineError::CumulativeAckOutOfRange {
                     up_to: 9,
                     earliest_retained: 0,
                     durable_head: 3,
                 },
                 ErrorCode::ERR_CUMULATIVE_ACK_OUT_OF_RANGE,
+            ),
+            (
+                EngineError::OffsetAfterEnd { offset: 9, end: 3 },
+                ErrorCode::ERR_OFFSET_OUT_OF_RANGE,
             ),
             (
                 EngineError::BroadcastGroupBusy {

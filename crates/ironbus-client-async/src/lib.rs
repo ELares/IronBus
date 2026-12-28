@@ -1602,6 +1602,7 @@ impl AsyncClient {
                 group: group.as_bytes(),
                 partition,
                 ephemeral,
+                ..SubToBody::default()
             },
             &mut body,
         )
@@ -1667,6 +1668,7 @@ impl AsyncClient {
                 max_bytes,
                 start_time_ms,
                 end_time_ms,
+                ..StreamFetchBody::default()
             },
             &mut body,
         );

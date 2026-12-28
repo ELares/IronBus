@@ -389,7 +389,7 @@ fn a_deletion_at_the_end_can_go_before_it_is_read() {
 fn streamed(e: &mut TestEngine<Fs>, stream: &str, start: u64) -> Vec<u64> {
     let member = MemberId::new(0);
     let consumer = Subscription {
-        is_streaming: true,
+        streaming: Streaming::Only,
         ..Subscription::to(stream, "s")
     };
     e.subscribe(&consumer, member).unwrap();

@@ -41,6 +41,7 @@ fn ways() -> [Way; 6] {
 fn sub_to(stream: &str, group: &str, partition: Option<u32>, ephemeral: bool) -> Vec<u8> {
     let mut body = Vec::new();
     let to = SubToBody {
+        streaming: false,
         stream_id: stream.as_bytes(),
         group: group.as_bytes(),
         partition,

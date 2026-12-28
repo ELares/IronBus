@@ -22,6 +22,7 @@ const (
 	ErrCodeOutOfOrderSequence      = "ERR_OUT_OF_ORDER_SEQUENCE"
 	ErrCodeCumulativeAckNotAllowed = "ERR_CUMULATIVE_ACK_NOT_ALLOWED"
 	ErrCodeCumulativeAckOutOfRange = "ERR_CUMULATIVE_ACK_OUT_OF_RANGE"
+	ErrCodeOffsetOutOfRange        = "ERR_OFFSET_OUT_OF_RANGE"
 	ErrCodeBroadcastGroupBusy      = "ERR_BROADCAST_GROUP_BUSY"
 	ErrCodeBroadcastGroupNotNamed  = "ERR_BROADCAST_GROUP_NOT_NAMED"
 	ErrCodeEphemeralGroupConflict  = "ERR_EPHEMERAL_GROUP_CONFLICT"

@@ -2382,9 +2382,9 @@ pub const STREAM_FETCH_BODY_VERSION: u8 = 1;
 /// `end_time_ms: u64 LE`. The time block is present iff `field_len` exceeds the v1 length; when a
 /// fetch carries NO time bound the encoder appends nothing, so an offset-only `StreamFetch` is
 /// BYTE-IDENTICAL to before this feature. Within the block a time of `0` is the "unset" sentinel
-/// (epoch-0 is not a meaningful seek target — a start seek to time 0 is the earliest offset, an end
-/// bound of 0 is no upper bound), so each of `start_time_ms`/`end_time_ms` maps `0 <-> None`. Bytes
-/// past `field_len` (a future version's appended fields) are TOLERATED and ignored.
+/// (a time of 0 is not a meaningful bound), so each of `start_time_ms`/`end_time_ms` maps `0 <-> None`. If
+/// `from_position` is set, a byte with [`STREAM_FETCH_FLAG_FROM_POSITION`] follows the time block, which is there in
+/// any case then. Bytes past `field_len` (a future version's appended fields) are TOLERATED and ignored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamFetchBody {
     /// The consumer-managed offset to begin the contiguous read at (inclusive). The consumer owns this
@@ -2416,7 +2416,13 @@ pub struct StreamFetchBody {
     /// `[start_time, end_time]` window (under monotonic producer timestamps it equals filtering a
     /// full scan by time; the honest non-monotonic caveat is documented on the storage seek).
     pub end_time_ms: Option<u64>,
+    /// Begin where the group has got to with its commits, and not at `start_offset`. A `start_time_ms` counts more. A
+    /// broker of version 0.1.0 does not know this and begins at `start_offset`.
+    pub from_position: bool,
 }
+
+/// The flag for [`StreamFetchBody::from_position`].
+pub const STREAM_FETCH_FLAG_FROM_POSITION: u8 = 0b0000_0001;
 
 /// The number of bytes in the `StreamFetch` v1 known-field block: `start_offset: u64` +
 /// `max_records: u32` + `max_bytes: u64`.
@@ -2426,16 +2432,45 @@ const STREAM_FETCH_V1_FIELD_LEN: u16 = 8 + 4 + 8;
 /// `end_time_ms: u64`. Present in the framed block ONLY when a fetch carries a time bound.
 const STREAM_FETCH_TIME_FIELD_LEN: u16 = 8 + 8;
 
+/// The end of an answer with messages (the body of a `FlowEnd` frame, tag 16): `delivered: u32 LE`, then, only for a streaming
+/// fetch whose start the broker had to find, `start: u64 LE`. Clients of version 0.1.0 do not read the body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowEndBody {
+    /// So many messages are in the answer.
+    pub delivered: u32,
+    /// Where the answer starts, if the fetch has asked for a time or for the position of the group
+    /// ([`StreamFetchBody::from_position`]). An answer without messages would not show that.
+    pub start: Option<u64>,
+}
+
+/// Encodes a `FlowEnd` body onto the end of `out`.
+pub fn encode_flow_end(end: &FlowEndBody, out: &mut Vec<u8>) {
+    out.extend_from_slice(&end.delivered.to_le_bytes());
+    if let Some(start) = end.start {
+        out.extend_from_slice(&start.to_le_bytes());
+    }
+}
+
+/// Decodes a `FlowEnd` body. Later versions can append something, which is ignored.
+///
+/// # Errors
+/// [`BodyError::Truncated`] if the body is too short.
+pub fn decode_flow_end(body: &[u8]) -> Result<FlowEndBody, BodyError> {
+    let mut r = Reader::new(body);
+    let delivered = r.u32()?;
+    let start = if r.at_end() { None } else { Some(r.u64()?) };
+    Ok(FlowEndBody { delivered, start })
+}
+
 /// Encodes a `StreamFetch` body onto the end of `out` (#544): the version byte, the field-block
 /// length, then the v1 block. The additive seek-by-time block (#772) is appended ONLY when the fetch
 /// carries a start or end time, so an offset-only fetch is byte-identical to the pre-#772 encoding.
 pub fn encode_stream_fetch(req: &StreamFetchBody, out: &mut Vec<u8>) {
-    let has_time = req.start_time_ms.is_some() || req.end_time_ms.is_some();
-    let field_len = if has_time {
-        STREAM_FETCH_V1_FIELD_LEN + STREAM_FETCH_TIME_FIELD_LEN
-    } else {
-        STREAM_FETCH_V1_FIELD_LEN
-    };
+    let has_time = req.start_time_ms.is_some() || req.end_time_ms.is_some() || req.from_position;
+    let mut field_len = STREAM_FETCH_V1_FIELD_LEN + u16::from(req.from_position);
+    if has_time {
+        field_len += STREAM_FETCH_TIME_FIELD_LEN;
+    }
     out.push(STREAM_FETCH_BODY_VERSION);
     out.extend_from_slice(&field_len.to_le_bytes());
     out.extend_from_slice(&req.start_offset.to_le_bytes());
@@ -2445,6 +2480,9 @@ pub fn encode_stream_fetch(req: &StreamFetchBody, out: &mut Vec<u8>) {
         // `0` is the "unset" sentinel for each bound (epoch-0 is not a meaningful seek target).
         out.extend_from_slice(&req.start_time_ms.unwrap_or(0).to_le_bytes());
         out.extend_from_slice(&req.end_time_ms.unwrap_or(0).to_le_bytes());
+    }
+    if req.from_position {
+        out.push(STREAM_FETCH_FLAG_FROM_POSITION);
     }
 }
 
@@ -2480,12 +2518,14 @@ pub fn decode_stream_fetch(body: &[u8]) -> Result<StreamFetchBody, BodyError> {
     let start_time_raw = fr.u64().unwrap_or(0);
     let end_time_raw = fr.u64().unwrap_or(0);
     let sentinel = |t: u64| (t != 0).then_some(t);
+    let flags = fr.u8().unwrap_or(0);
     Ok(StreamFetchBody {
         start_offset,
         max_records,
         max_bytes,
         start_time_ms: sentinel(start_time_raw),
         end_time_ms: sentinel(end_time_raw),
+        from_position: flags & STREAM_FETCH_FLAG_FROM_POSITION != 0,
     })
 }
 
@@ -2881,9 +2921,13 @@ pub fn decode_pub_to(body: &[u8]) -> Result<PubToBody<'_>, BodyError> {
 /// server honors it only on a connection that advertised [`CONNECT_FLAG2_WANTS_EPHEMERAL_GROUPS`]
 /// (else a typed reject), and a client sends it only after the server's `Info` confirmed
 /// [`INFO_FLAG2_EPHEMERAL_GROUPS`] (an old server tolerates the appended byte and would silently
-/// bind a DURABLE group). The remaining `sub_flags` bits are reserved (senders MUST leave them
-/// clear; readers ignore them).
+/// bind a DURABLE group).
 pub const SUBTO_FLAG_EPHEMERAL: u8 = 0b0000_0001;
+
+/// The `SubTo` flag of a consumer that will read with streaming fetches ([`StreamFetchBody`]) and commit offsets, whatever
+/// the default of its connection is. A broker of version 0.1.0 ignores it, and then refuses the first of these fetches. The
+/// remaining bits are reserved: senders leave them clear, and readers ignore them.
+pub const SUBTO_FLAG_STREAMING: u8 = 0b0000_0010;
 
 /// A consumer's subscribe to a NAMED stream's work-group (the `SubTo` frame body, tag 31, #588): an
 /// explicit `stream_id` plus the work-`group` name. It binds the connection's subsequent
@@ -2899,7 +2943,7 @@ pub const SUBTO_FLAG_EPHEMERAL: u8 = 0b0000_0001;
 /// neither, `1` = flags only, `4` = partition only, `>= 5` = partition then flags. All fields ride
 /// INSIDE the declared block, so a future version appends after them (after the flags byte, updating
 /// the tail-length disambiguation). Trailing block bytes are tolerated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubToBody<'a> {
     /// The target stream name (empty selects the default stream).
     pub stream_id: &'a [u8],
@@ -2919,6 +2963,9 @@ pub struct SubToBody<'a> {
     /// exclusive with `partition` server-side today (a partition-addressed ephemeral subscribe is a
     /// typed reject — the flag still rides the wire so a future slice can lift that).
     pub ephemeral: bool,
+    /// Whether this consumer will read with streaming fetches ([`SUBTO_FLAG_STREAMING`]). The broker refuses it if its group
+    /// cannot do that.
+    pub streaming: bool,
 }
 
 /// Encodes a `SubTo` body onto the end of `out` (#588, #693, #771): the version byte, the
@@ -2938,6 +2985,9 @@ pub fn encode_sub_to(req: &SubToBody<'_>, out: &mut Vec<u8>) -> Result<(), BodyE
     let mut sub_flags = 0u8;
     if req.ephemeral {
         sub_flags |= SUBTO_FLAG_EPHEMERAL;
+    }
+    if req.streaming {
+        sub_flags |= SUBTO_FLAG_STREAMING;
     }
     let extra = usize::from(req.partition.is_some()) * 4 + usize::from(sub_flags != 0);
     let field_len = u16::try_from(2 + req.stream_id.len() + 2 + req.group.len() + extra)
@@ -2997,12 +3047,12 @@ pub fn decode_sub_to(body: &[u8]) -> Result<SubToBody<'_>, BodyError> {
         ),
         _ => (None, 0u8),
     };
-    let ephemeral = sub_flags & SUBTO_FLAG_EPHEMERAL != 0;
     Ok(SubToBody {
         stream_id,
         group,
         partition,
-        ephemeral,
+        ephemeral: sub_flags & SUBTO_FLAG_EPHEMERAL != 0,
+        streaming: sub_flags & SUBTO_FLAG_STREAMING != 0,
     })
 }
 
@@ -4390,40 +4440,55 @@ mod tests {
         assert_eq!(a.len(), 1 + 2 + STREAM_FETCH_V1_FIELD_LEN as usize);
         assert_eq!(decode_stream_fetch(&a).unwrap(), offset_only);
 
-        // A start-only, an end-only, and a both-bounds fetch each round-trip, and each maps its `0`
-        // sentinel to `None`.
-        for req in [
-            StreamFetchBody {
-                start_offset: 0,
-                max_records: 10,
-                max_bytes: 4096,
-                start_time_ms: Some(1_700_000_000_000),
-                end_time_ms: None,
-            },
-            StreamFetchBody {
-                start_offset: 5,
-                max_records: 10,
-                max_bytes: 0,
-                start_time_ms: None,
-                end_time_ms: Some(1_700_000_050_000),
-            },
-            StreamFetchBody {
-                start_offset: 0,
-                max_records: 3,
-                max_bytes: 0,
-                start_time_ms: Some(1),
-                end_time_ms: Some(u64::MAX),
-            },
-        ] {
-            let mut buf = Vec::new();
-            encode_stream_fetch(&req, &mut buf);
-            // The time block adds exactly 16 bytes.
-            assert_eq!(
-                buf.len(),
-                1 + 2 + (STREAM_FETCH_V1_FIELD_LEN + STREAM_FETCH_TIME_FIELD_LEN) as usize
-            );
-            assert_eq!(decode_stream_fetch(&buf).unwrap(), req);
+        // Each combination of a start, an end and the position of the group comes back as it was sent. The block has just
+        // the fields that are needed.
+        for start_time_ms in [None, Some(1), Some(1_700_000_000_000)] {
+            for end_time_ms in [None, Some(1_700_000_050_000), Some(u64::MAX)] {
+                for from_position in [false, true] {
+                    let fetch = StreamFetchBody {
+                        start_offset: 5,
+                        max_records: 10,
+                        max_bytes: 4096,
+                        start_time_ms,
+                        end_time_ms,
+                        from_position,
+                    };
+                    let mut buf = Vec::new();
+                    encode_stream_fetch(&fetch, &mut buf);
+                    assert_eq!(decode_stream_fetch(&buf).unwrap(), fetch);
+                    let has_time = start_time_ms.or(end_time_ms).is_some();
+                    let field_len = match (has_time, from_position) {
+                        (false, false) => 20,
+                        (true, false) => 36,
+                        (_, true) => 37,
+                    };
+                    assert_eq!(buf[1..3], [field_len, 0], "{fetch:?}");
+                    assert_eq!(buf.len(), 3 + usize::from(field_len), "{fetch:?}");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn a_flow_end_has_the_start_of_the_answer_if_the_broker_had_to_find_it() {
+        let long = [7, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 1];
+        let start = 9 + (1 << 56);
+        for (start, bytes) in [(None, &long[..4]), (Some(start), &long[..])] {
+            let end = FlowEndBody {
+                delivered: 7,
+                start,
+            };
+            let mut body = Vec::new();
+            encode_flow_end(&end, &mut body);
+            assert_eq!(body, bytes);
+            assert_eq!(decode_flow_end(&body), Ok(end));
+        }
+        for len in (0..4).chain(5..12) {
+            assert_eq!(decode_flow_end(&long[..len]), Err(BodyError::Truncated));
+        }
+        // A later version can say more.
+        let longer = [&long[..], b"more"].concat();
+        assert_eq!(decode_flow_end(&longer), decode_flow_end(&long));
     }
 
     #[test]
@@ -5048,7 +5113,7 @@ mod tests {
             // SubTo: stream_id + group (both u16-len framed inside the block).
             let mut buf = Vec::new();
             encode_sub_to(
-                &SubToBody { ephemeral: false, stream_id: &stream_id, group: &group, partition: None },
+                &SubToBody { streaming: false, ephemeral: false, stream_id: &stream_id, group: &group, partition: None },
                 &mut buf,
             )
             .unwrap();
@@ -6680,7 +6745,7 @@ mod tests {
             group in prop::collection::vec(any::<u8>(), 0..256),
             partition in prop::option::of(any::<u32>()),
         ) {
-            let msg = SubToBody { ephemeral: false,
+            let msg = SubToBody { streaming: false, ephemeral: false,
                 stream_id: &stream_id,
                 group: &group,
                 partition,
@@ -6772,6 +6837,7 @@ mod tests {
         let mut buf = Vec::new();
         encode_sub_to(
             &SubToBody {
+                streaming: false,
                 ephemeral: false,
                 stream_id: &at_stream_cap,
                 group: b"g",
@@ -6823,6 +6889,7 @@ mod tests {
             let mut buf = Vec::new();
             encode_sub_to(
                 &SubToBody {
+                    streaming: false,
                     ephemeral: false,
                     stream_id: id,
                     group,
@@ -6997,6 +7064,7 @@ mod tests {
         let mut addressed = Vec::new();
         encode_sub_to(
             &SubToBody {
+                streaming: false,
                 ephemeral: false,
                 stream_id: b"orders",
                 group: b"w",
@@ -7013,6 +7081,7 @@ mod tests {
         let mut whole = Vec::new();
         encode_sub_to(
             &SubToBody {
+                streaming: false,
                 ephemeral: false,
                 stream_id: b"orders",
                 group: b"w",
@@ -7355,28 +7424,31 @@ mod tests {
     // ===================== EPHEMERAL CONSUMER GROUPS (#771, V2-M1) =====================
 
     #[test]
-    fn sub_to_round_trips_the_ephemeral_flag_in_every_tail_shape() {
+    fn sub_to_round_trips_the_flags_in_every_tail_shape() {
         // The additive tail is disambiguated by LENGTH: 0 (neither), 1 (flags), 4 (partition),
         // 5 (partition + flags). Every combination must round-trip losslessly.
-        for (partition, ephemeral) in [
-            (None, false),
-            (None, true),
-            (Some(3u32), false),
-            (Some(3u32), true),
-        ] {
-            let body = SubToBody {
-                stream_id: b"orders",
-                group: b"g",
-                partition,
-                ephemeral,
-            };
-            let mut buf = Vec::new();
-            encode_sub_to(&body, &mut buf).unwrap();
-            assert_eq!(
-                decode_sub_to(&buf).unwrap(),
-                body,
-                "{partition:?}/{ephemeral}"
-            );
+        for partition in [None, Some(3)] {
+            for (ephemeral, streaming, flags) in [
+                (false, false, None),
+                (true, false, Some(1)),
+                (false, true, Some(2)),
+                (true, true, Some(3)),
+            ] {
+                let body = SubToBody {
+                    stream_id: b"orders",
+                    group: b"g",
+                    partition,
+                    ephemeral,
+                    streaming,
+                };
+                let mut buf = Vec::new();
+                encode_sub_to(&body, &mut buf).unwrap();
+                assert_eq!(decode_sub_to(&buf).unwrap(), body);
+                let names = 1 + 2 + 2 + "orders".len() + 2 + "g".len();
+                let mut tail = partition.map_or_else(Vec::new, |p: u32| p.to_le_bytes().to_vec());
+                tail.extend(flags);
+                assert_eq!(buf[names..], tail, "{body:?}");
+            }
         }
     }
 
@@ -7405,6 +7477,7 @@ mod tests {
             let mut new_bytes = Vec::new();
             encode_sub_to(
                 &SubToBody {
+                    streaming: false,
                     stream_id: b"orders",
                     group: b"g",
                     partition,

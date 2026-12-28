@@ -45,7 +45,14 @@ fn filtered<'a>(to: &Subscription<'a>, filter: &'a str) -> Subscription<'a> {
 
 fn streaming<'a>(to: &Subscription<'a>) -> Subscription<'a> {
     Subscription {
-        is_streaming: true,
+        streaming: Streaming::IfPossible,
+        ..*to
+    }
+}
+
+fn only_streaming<'a>(to: &Subscription<'a>) -> Subscription<'a> {
+    Subscription {
+        streaming: Streaming::Only,
         ..*to
     }
 }
@@ -299,7 +306,7 @@ fn nobody_reads_many_messages_at_once_past_a_filter() {
                 e.subscribe(&to, member).unwrap();
             }
             let mut read = || e.stream_fetch_in_stream(to.stream, GROUP, CONSUMER, window);
-            let is_refused = |e| matches!(e, EngineError::CumulativeAckOnWorkGroup);
+            let is_refused = |e| matches!(e, EngineError::NotStreaming);
             assert!(read().is_err_and(is_refused), "{name}");
             assert!(!e.is_streaming_in_stream(to.stream, GROUP), "{name}");
             for member in [OTHER, CONSUMER] {
@@ -470,4 +477,58 @@ fn a_pause_does_not_give_up_the_messages_of_a_group() {
     e.pause_group_in("g", 1_000).unwrap();
     assert!(e.has_group("g"));
     assert_eq!(e.min_committed_offset(), 1);
+}
+
+/// Whoever only wants to stream does not become a consumer of a group that cannot do it.
+#[test]
+fn a_consumer_that_only_wants_to_stream_is_refused_where_that_does_not_work() {
+    for (kind, mut e) in brokers() {
+        let partition = (kind.name == "partitioned").then_some(1);
+        for partition in [None, partition] {
+            let to = Subscription {
+                partition,
+                ..Subscription::to(kind.stream, GROUP)
+            };
+            let can_stream = ["default", "named"].contains(&kind.name);
+            let case = format!("{}, {partition:?}", kind.name);
+            match e.subscribe(&only_streaming(&to), CONSUMER) {
+                Ok(_) => assert!(can_stream, "{case}"),
+                Err(EngineError::UnsupportedSubscription { reason, .. }) => {
+                    assert!(!can_stream, "{case}: {reason}");
+                    assert!(
+                        reason.starts_with("groups cannot stream"),
+                        "{case}: {reason}"
+                    );
+                    assert_eq!(consumers(&e, &to), None, "{case}");
+                }
+                Err(error) => panic!("{case}: {error}"),
+            }
+        }
+    }
+}
+
+/// A group with a filter cannot stream, because its consumers would also get messages that the filter does not match.
+#[test]
+fn a_consumer_that_only_wants_to_stream_does_not_join_a_group_with_a_filter() {
+    for (name, to, mut e) in brokers_with_one_log().into_iter().take(2) {
+        let refused = |result| {
+            let filter = "groups cannot stream if they have a filter";
+            matches!(result, Err(EngineError::UnsupportedSubscription { reason, .. }) if reason == filter)
+        };
+        let both = only_streaming(&filtered(&to, "a.*"));
+        assert!(refused(e.subscribe(&both, CONSUMER)), "{name}");
+        assert_eq!(consumers(&e, &to), None, "{name}");
+
+        e.subscribe(&filtered(&to, "a.*"), OTHER).unwrap();
+        assert!(
+            refused(e.subscribe(&only_streaming(&to), CONSUMER)),
+            "{name}"
+        );
+        assert_eq!(consumers(&e, &to), Some(1), "{name}");
+        // The other one can change its mind, and the filter goes with the last one that wants it.
+        e.subscribe(&only_streaming(&to), OTHER).unwrap();
+        assert!(e.is_streaming_in_stream(to.stream, GROUP), "{name}");
+        e.subscribe(&only_streaming(&to), CONSUMER).unwrap();
+        assert_eq!(consumers(&e, &to), Some(2), "{name}");
+    }
 }

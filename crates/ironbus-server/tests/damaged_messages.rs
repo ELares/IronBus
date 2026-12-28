@@ -15,7 +15,7 @@ use ironbus_core::segment::SegmentHeader;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_server::engine::{
     AckResult, DamageGap, DiskFullPolicy, DurabilityLevel, Engine, EngineConfig, EngineError, Poll,
-    Subscription, Window,
+    StreamGap, Subscription, Window,
 };
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fault::FaultFs;
@@ -1174,7 +1174,7 @@ fn messages_that_compaction_removed_do_not_count_as_damaged() {
             holes += 1;
             let mut broker = compacted();
             broker.damage(behind, 0);
-            let gap = fetch(&mut broker, start).gap.unwrap();
+            let gap = damaged(fetch(&mut broker, start).gap).unwrap();
             assert_eq!((gap.from.get(), gap.to.get()), (behind, behind + 1));
             assert!(gap.bytes > 0);
             let mut expected = intact.clone();
@@ -1290,7 +1290,7 @@ fn fetch(
             let batch = engine
                 .stream_fetch_in_stream(stream, GROUP, member, window)
                 .unwrap();
-            (batch.gap, batch.records, batch.next_offset.get())
+            (damaged(batch.gap), batch.records, batch.next_offset.get())
         }
         Fetch::Raw => {
             let mut batch = engine
@@ -1312,7 +1312,7 @@ fn fetch(
                 offset += 1;
                 rest = &rest[len..];
             }
-            (batch.gap, batch.tail, next)
+            (damaged(batch.gap), batch.tail, next)
         }
     };
     messages.extend(
@@ -1333,6 +1333,14 @@ fn fetch(
     assert_eq!(next, expected);
     next = expected;
     (gap, messages.len(), next)
+}
+
+/// The damaged messages in a notice. No message is ever deleted here.
+fn damaged(gap: Option<StreamGap>) -> Option<DamageGap> {
+    gap.map(|gap| match gap {
+        StreamGap::Damaged(gap) => gap,
+        StreamGap::Deleted { .. } => panic!("{gap:?}"),
+    })
 }
 
 #[test]
