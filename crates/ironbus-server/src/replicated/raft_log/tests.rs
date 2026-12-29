@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use super::*;
+use ironbus_core::clock::ManualClock;
+use ironbus_storage::fault::FaultFs;
+use ironbus_storage::fs::InMemoryFs;
+use ironbus_storage::io::RandomAccessFile as _;
+use ironbus_storage::sim::SplitMix64;
+use raft::storage::MemStorage;
+
+/// Small enough that the entries of the tests are in several files, and most of them not in memory.
+const SMALL: RaftLogConfig = RaftLogConfig {
+    segment_bytes: 4096,
+    recent_bytes: 5000,
+};
+
+type TestLog<F> = RaftLog<F, ManualClock>;
+
+fn open<F: Filesystem + Clone>(fs: &F) -> Result<TestLog<F>, RaftLogError> {
+    RaftLog::open(fs.clone(), ManualClock::new(), SMALL)
+}
+
+/// What is in a log, or should be.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Content {
+    state: State,
+    entries: Vec<Entry>,
+}
+
+impl Content {
+    fn of<F: Filesystem>(log: &TestLog<F>) -> Content {
+        let (first, last) = (log.first_index().unwrap(), log.last_index().unwrap());
+        let context = GetEntriesContext::empty(false);
+        let entries = log.entries(first, last + 1, None, context).unwrap();
+        assert!(log.failure().is_none(), "{:?}", log.failure());
+        for entry in &entries {
+            assert_eq!(log.term(entry.index).unwrap(), entry.term);
+        }
+        assert_eq!(log.term(first - 1).unwrap(), log.state().start.term);
+        let bytes = entries.iter().map(bytes_of).sum::<usize>();
+        assert_eq!(log.entry_bytes(), bytes as u64);
+        Content {
+            state: log.state().clone(),
+            entries,
+        }
+    }
+
+    fn first(&self) -> u64 {
+        self.state.start.index + 1
+    }
+
+    fn end(&self) -> u64 {
+        self.first() + self.entries.len() as u64
+    }
+
+    fn after(&self, change: &Change) -> Vec<Content> {
+        let mut now = self.clone();
+        match change {
+            Change::Sync => return Vec::new(),
+            Change::Append(entries) => {
+                let one_more = |entry: &Entry| {
+                    let position = usize::try_from(entry.index - now.first()).unwrap();
+                    now.entries.truncate(position);
+                    now.entries.push(entry.clone());
+                    now.clone()
+                };
+                return entries.iter().map(one_more).collect();
+            }
+            Change::HardState(hard_state) => now.state.hard_state = hard_state.clone(),
+            Change::Members(members) => now.state.members = members.clone(),
+            Change::DropUpTo(index) => {
+                let position = usize::try_from(index - now.first()).unwrap();
+                let term = now.entries.drain(..=position).next_back().unwrap().term;
+                now.state.start = EntryId {
+                    index: *index,
+                    term,
+                };
+                let commit = &mut now.state.hard_state.commit;
+                *commit = (*commit).max(*index);
+            }
+        }
+        vec![now]
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Change {
+    Append(Vec<Entry>),
+    HardState(HardState),
+    Members(ConfState),
+    DropUpTo(u64),
+    Sync,
+}
+
+impl Change {
+    /// A change that Raft could make to a log with this content.
+    fn random(random: &mut SplitMix64, now: &Content) -> Change {
+        let mut below = |end: u64| random.next_u64() % end;
+        let bytes = |byte: u64, len: u64| {
+            let bytes = vec![u8::try_from(byte).unwrap(); usize::try_from(len).unwrap()];
+            Bytes::from(bytes)
+        };
+        let commit = now.state.hard_state.commit;
+        let term = now.state.hard_state.term;
+        match below(10) {
+            0..=3 => {
+                // Entries that are agreed on are never replaced.
+                let first = match below(3) {
+                    0 => commit + 1 + below(now.end() - commit),
+                    _ => now.end(),
+                };
+                let last = first + below(4);
+                let entry = |index| {
+                    let len = match below(4) {
+                        0 => 0,
+                        1 => below(3000),
+                        _ => below(100),
+                    };
+                    let mut entry = Entry {
+                        index,
+                        term,
+                        data: bytes(below(256), len),
+                        context: bytes(99, below(3)),
+                        ..Entry::default()
+                    };
+                    if below(5) == 0 {
+                        entry.set_entry_type(EntryType::EntryConfChangeV2);
+                    }
+                    entry
+                };
+                Change::Append((first..=last).map(entry).collect())
+            }
+            4 | 5 => Change::HardState(HardState {
+                term: term + below(2),
+                vote: below(4),
+                commit: commit + below(now.end() - commit),
+                ..HardState::default()
+            }),
+            6 => Change::Members(ConfState {
+                voters: (1..=1 + below(5)).collect(),
+                ..ConfState::default()
+            }),
+            7 if now.state.start.index < commit => {
+                let start = now.state.start.index;
+                Change::DropUpTo(start + 1 + below(commit - start))
+            }
+            _ => Change::Sync,
+        }
+    }
+
+    fn make<F: Filesystem>(&self, log: &mut TestLog<F>) -> Result<(), RaftLogError> {
+        match self.clone() {
+            Change::Append(entries) => log.append(entries),
+            Change::HardState(hard_state) => log.set_hard_state(hard_state),
+            Change::Members(members) => log.set_members(members),
+            Change::DropUpTo(index) => log.drop_up_to(index),
+            Change::Sync => log.sync(),
+        }
+    }
+}
+
+/// However many changes the disk has made when the power fails, and whatever is left of those that were not synced: everything that
+/// was synced is there again, and nothing that was never there.
+#[test]
+fn a_power_failure_takes_only_what_was_not_synced() {
+    let mut after_a_loss = 0;
+    for seed in 0..600 {
+        let mut random = SplitMix64::new(seed);
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
+        let (mut versions, mut synced) = (vec![Content::default()], 0);
+        for round in 0..3 {
+            let mut log = open(&fs).unwrap();
+            let found = Content::of(&log);
+            let version = versions.iter().rposition(|version| *version == found);
+            let context = format!("seed {seed}, round {round}");
+            let version = version.unwrap_or_else(|| panic!("{context}: {found:?}"));
+            assert!(version >= synced, "{context}: {version} < {synced}");
+            after_a_loss += usize::from(version + 1 < versions.len());
+            // A new start may have found something that was never synced. From now on it counts, because Raft goes on with it.
+            (versions, synced) = (vec![found], 0);
+
+            control.stop_after(control.change_count() + random.next_u64() % 120);
+            for _ in 0..40 {
+                let now = versions.last().unwrap();
+                let change = Change::random(&mut random, now);
+                versions.extend(now.after(&change));
+                if change.make(&mut log).is_err() {
+                    break;
+                }
+                if matches!(change, Change::Sync | Change::DropUpTo(_)) {
+                    synced = versions.len() - 1;
+                }
+            }
+            drop(log);
+            let names = fs.inner().list().unwrap();
+            let newest = names.iter().rfind(|name| name.starts_with("seg-"));
+            match newest {
+                Some(newest) if round == 1 => {
+                    let _ = fs.inner().simulate_power_loss_reorder(newest, seed);
+                }
+                _ => fs.inner().simulate_power_loss_with(random.next_u64()),
+            }
+            control.stop_after(u64::MAX - 1);
+        }
+    }
+    assert!(after_a_loss > 300, "{after_a_loss}");
+}
+
+/// The disk has changed one byte. Then the log is as it was, or it is not opened. Only the records of the last sync can be missing,
+/// because nothing after them says that they were synced.
+#[test]
+fn a_node_that_has_forgotten_a_promise_does_not_start() {
+    let fs = InMemoryFs::new();
+    let mut log = open(&fs).unwrap();
+    let mut random = SplitMix64::new(1);
+    let mut now = Content::default();
+    while log.log.segment_count() < 3 || now.entries.len() < 5 {
+        let change = Change::random(&mut random, &now);
+        now = now.after(&change).pop().unwrap_or(now);
+        change.make(&mut log).unwrap();
+    }
+    log.sync().unwrap();
+    let before = now.clone();
+    let mut names = fs.list().unwrap();
+    names.retain(|name| name.starts_with("seg-"));
+    let newest = names.last().unwrap();
+    let content = |name: &str| fs.open(name).unwrap().snapshot();
+    let end = || content(newest).iter().rposition(|byte| *byte != 0).unwrap() + 1;
+    let safe = end();
+    let vote = Change::HardState(HardState {
+        term: now.state.hard_state.term + 1,
+        vote: 3,
+        commit: now.state.hard_state.commit,
+        ..HardState::default()
+    });
+    vote.make(&mut log).unwrap();
+    log.sync().unwrap();
+    now = now.after(&vote).remove(0);
+    drop(log);
+    let (mut refused, mut unchanged, mut lost) = (0, 0, 0);
+    for name in &names {
+        let len = if name == newest {
+            end()
+        } else {
+            content(name).len()
+        };
+        for at in 0..len {
+            let copy = InMemoryFs::new();
+            for other in &names {
+                let mut bytes = content(other);
+                if name == other {
+                    bytes[at] = !bytes[at];
+                }
+                let file = copy.create_new(other).unwrap();
+                file.write_all_at(&bytes, 0).unwrap();
+            }
+            match open(&copy).map(|log| Content::of(&log)) {
+                Err(_) => refused += 1,
+                Ok(found) if found == now => unchanged += 1,
+                Ok(found) => {
+                    assert!(name == newest && at >= safe, "{name}, byte {at}: {found:?}");
+                    assert_eq!(found, before);
+                    lost += 1;
+                }
+            }
+        }
+    }
+    assert!(refused > 4000 && lost > 0, "{refused} {unchanged} {lost}");
+}
+
+/// A disk writes what was not synced in any order. So a crash can take a record and leave a later one, which is no use then.
+#[test]
+fn what_comes_after_a_gap_does_not_count() {
+    let fs = InMemoryFs::new();
+    let mut log = open(&fs).unwrap();
+    let entry = |index, byte| Entry {
+        index,
+        term: 1,
+        data: vec![byte; 100].into(),
+        ..Entry::default()
+    };
+    log.append(vec![entry(1, 1)]).unwrap();
+    log.sync().unwrap();
+    let mut expected = Content::of(&log);
+    let file = fs.open(fs.list().unwrap().last().unwrap()).unwrap();
+    let end = file.snapshot().iter().rposition(|byte| *byte != 0).unwrap() + 1;
+    log.append(vec![entry(2, 2), entry(3, 3)]).unwrap();
+    log.sync().unwrap();
+    drop(log);
+    file.write_all_at(&[0; 50], end as u64 + 50).unwrap();
+
+    let mut log = open(&fs).unwrap();
+    assert_eq!(Content::of(&log), expected);
+    log.append(vec![entry(2, 4)]).unwrap();
+    log.sync().unwrap();
+    expected.entries.push(entry(2, 4));
+    assert_eq!(Content::of(&open(&fs).unwrap()), expected);
+}
+
+/// Raft gets the same answers as from the storage in memory that comes with it.
+#[test]
+fn raft_can_read_the_entries() {
+    for seed in 0..40 {
+        let mut random = SplitMix64::new(seed);
+        let fs = InMemoryFs::new();
+        let (mut log, expected) = (open(&fs).unwrap(), MemStorage::new());
+        let mut now = Content::default();
+        for step in 0..60 {
+            let change = Change::random(&mut random, &now);
+            now = now.after(&change).pop().unwrap_or(now);
+            change.make(&mut log).unwrap();
+            log.sync().unwrap();
+            match &change {
+                Change::Append(entries) => expected.wl().append(entries).unwrap(),
+                // The one in memory does not know where it starts if it has no entry.
+                Change::DropUpTo(_) if now.entries.is_empty() => break,
+                Change::DropUpTo(index) => expected.wl().compact(index + 1).unwrap(),
+                _ => {}
+            }
+            if step % 7 == 0 {
+                log = open(&fs).unwrap();
+            }
+            assert_eq!(Content::of(&log), now, "seed {seed}, step {step}");
+            let (first, end) = (log.first_index().unwrap(), log.last_index().unwrap() + 1);
+            assert_eq!(first, expected.first_index().unwrap());
+            assert_eq!(end, expected.last_index().unwrap() + 1);
+            for _ in 0..10 {
+                let low = first - 1 + random.next_u64() % (end - first + 1);
+                let high = low + random.next_u64() % (end - low + 1);
+                let max = [None, Some(0), Some(random.next_u64() % 9000)];
+                let max = max[usize::from(random.next_u64().to_le_bytes()[0] % 3)];
+                let context = || GetEntriesContext::empty(false);
+                let found = log.entries(low, high, max, context());
+                let expected = match low < high {
+                    true => expected.entries(low, high, max, context()),
+                    false if low < first => Err(raft::StorageError::Compacted.into()),
+                    false => Ok(Vec::new()),
+                };
+                assert_eq!(
+                    found, expected,
+                    "seed {seed}, step {step}: {low}..{high}, {max:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Raft ends the program if its storage returns an error.
+#[test]
+fn an_entry_that_cannot_be_read_is_reported_later() {
+    let (fs, control) = FaultFs::new(InMemoryFs::new());
+    let mut log = open(&fs).unwrap();
+    let entry = |index| Entry {
+        index,
+        term: 1,
+        data: vec![7; 2000].into(),
+        ..Entry::default()
+    };
+    log.append((1..=10).map(entry).collect()).unwrap();
+    log.sync().unwrap();
+    control.set_fail_read(true);
+    let read = |low, high| {
+        let context = GetEntriesContext::empty(false);
+        let entries = log.entries(low, high, None, context).unwrap();
+        entries.iter().map(|entry| entry.index).collect::<Vec<_>>()
+    };
+    assert_eq!(read(9, 11), [9, 10]);
+    assert!(log.failure().is_none());
+    assert!(read(1, 11).is_empty());
+    let failure = log.failure().unwrap();
+    assert!(matches!(failure, RaftLogError::Storage(_)), "{failure}");
+}
+
+/// The files of entries that are not needed any more are deleted, and the rest is still there after a start.
+#[test]
+fn the_log_does_not_grow_for_ever() {
+    let fs = InMemoryFs::new();
+    let mut log = open(&fs).unwrap();
+    assert!(log.is_new());
+    let members = ConfState {
+        voters: vec![1, 2, 3],
+        ..ConfState::default()
+    };
+    log.set_members(members.clone()).unwrap();
+    assert!(!log.is_new());
+    let mut most = 0;
+    for index in 1..=500 {
+        let entry = Entry {
+            index,
+            term: index / 100 + 1,
+            data: vec![7; 500].into(),
+            ..Entry::default()
+        };
+        log.append(vec![entry]).unwrap();
+        log.sync().unwrap();
+        if index % 20 == 0 {
+            log.drop_up_to(index - 10).unwrap();
+        }
+        most = most.max(log.log.segment_count());
+    }
+    assert!(most < 10, "{most}");
+    let log = open(&fs).unwrap();
+    assert_eq!(log.state().members, members);
+    assert_eq!(log.state().hard_state.commit, 490);
+    let start = EntryId {
+        index: 490,
+        term: 5,
+    };
+    assert_eq!(log.state().start, start);
+    assert_eq!(log.first_index().unwrap(), 491);
+    assert_eq!(log.last_index().unwrap(), 500);
+}
+
+/// An entry after a gap, or one that is not needed any more, would be a mistake in the program.
+#[test]
+fn only_entries_that_fit_are_taken() {
+    let fs = InMemoryFs::new();
+    let mut log = open(&fs).unwrap();
+    let entry = |index| Entry {
+        index,
+        term: 1,
+        ..Entry::default()
+    };
+    log.append(vec![entry(1), entry(2), entry(3)]).unwrap();
+    // They take some space without data, too.
+    assert!(log.entry_bytes() >= 300);
+    log.drop_up_to(2).unwrap();
+    for index in [0, 2, 5] {
+        let error = log.append(vec![entry(index)]).unwrap_err();
+        let expected =
+            format!("entry {index} does not fit the Raft log, which has the entries from 3 to 3");
+        assert_eq!(error.to_string(), expected);
+    }
+    assert!(log.drop_up_to(4).is_err());
+    log.drop_up_to(1).unwrap();
+    assert_eq!(log.state().start, EntryId { index: 2, term: 1 });
+    log.append(vec![entry(3), entry(4)]).unwrap();
+    assert_eq!(log.last_index().unwrap(), 4);
+}

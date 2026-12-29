@@ -19,6 +19,7 @@ pub mod preauth;
 pub mod produce_gate;
 pub(crate) mod queue_room;
 pub mod registry;
+pub mod replicated;
 pub mod rss;
 pub mod server;
 pub mod session;

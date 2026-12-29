@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The log of Raft on the disk of a node.
+//!
+//! It is an ordinary [`Log`] in a directory of its own. Each of its records is an entry, or a [`State`], which is all that Raft has
+//! to remember apart from the entries. Nothing that was synced is ever overwritten. Instead, later records replace earlier ones: only
+//! the last state counts, and an entry takes the place of the one with the same index and of all after that, as Raft wants it when a
+//! new leader has other ones.
+//!
+//! What a node has synced, it has promised to the others: its votes, and which entries it has. If it forgot some of that, the cluster
+//! could lose messages that it has confirmed. A crash takes only what was not synced yet. If more is missing, the disk has damaged
+//! it, and then the node must not go on ([`RaftLogError::Damaged`]). To tell one from the other, each record says up to where the log
+//! was synced when it was written. So only damage in the records of the very last sync looks like a crash.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::OnceLock;
+
+use bytes::Bytes;
+use ironbus_core::clock::Clock;
+use ironbus_core::types::{Offset, RecordFlags};
+use ironbus_storage::fs::Filesystem;
+use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
+use ironbus_storage::segment::{OwnedRecord, StorageError};
+use protobuf::{Message as _, ProtobufEnum as _};
+use raft::eraftpb::{ConfState, Entry, EntryType, HardState, Snapshot};
+use raft::storage::{GetEntriesContext, RaftState, Storage};
+use raft::util::limit_size;
+
+/// The first byte of the headers of a record: what it is.
+const KIND_ENTRY: u8 = 1;
+const KIND_STATE: u8 = 2;
+
+/// How many bytes of the log are read at a time.
+const READ_BYTES: usize = 1 << 20;
+
+/// How much an entry counts, however small it is. That is about what it takes in memory and in the log.
+const BYTES_PER_ENTRY: usize = 128;
+
+/// An entry is known by its index and the term of the leader that made it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntryId {
+    /// Its place in the order of all entries. The first one has 1.
+    pub index: u64,
+    /// The term of its leader.
+    pub term: u64,
+}
+
+/// All that Raft has to remember apart from the entries.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct State {
+    /// The term, the vote in it, and up to which index the entries are agreed on.
+    pub hard_state: HardState,
+    /// The members of the cluster.
+    pub members: ConfState,
+    /// The last entry that is not in the log any more, because its changes are in the files of the node.
+    pub start: EntryId,
+}
+
+/// Why the log cannot be used.
+#[derive(Debug)]
+pub enum RaftLogError {
+    /// Something that this node has promised to the others is damaged or missing.
+    Damaged(String),
+    /// Raft wants to store or to drop an entry that does not fit those in the log.
+    DoesNotFit {
+        /// The index of this entry.
+        index: u64,
+        /// The index of the first entry in the log.
+        first: u64,
+        /// The index of the last one.
+        last: u64,
+    },
+    /// The log cannot be read or written.
+    Storage(StorageError),
+}
+
+impl fmt::Display for RaftLogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RaftLogError::Damaged(what) => write!(f, "the Raft log is damaged: {what}"),
+            RaftLogError::DoesNotFit { index, first, last } => write!(
+                f,
+                "entry {index} does not fit the Raft log, which has the entries from {first} to {last}"
+            ),
+            RaftLogError::Storage(error) => write!(f, "the Raft log: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for RaftLogError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RaftLogError::Storage(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<StorageError> for RaftLogError {
+    fn from(error: StorageError) -> RaftLogError {
+        RaftLogError::Storage(error)
+    }
+}
+
+/// The sizes of a [`RaftLog`].
+#[derive(Clone, Copy, Debug)]
+pub struct RaftLogConfig {
+    /// How large a file gets. Only whole files are deleted.
+    pub segment_bytes: u64,
+    /// How many bytes of the newest entries stay in memory, too. So nobody has to read them for the followers that keep up.
+    pub recent_bytes: usize,
+}
+
+impl Default for RaftLogConfig {
+    fn default() -> RaftLogConfig {
+        RaftLogConfig {
+            segment_bytes: 16 << 20,
+            recent_bytes: 8 << 20,
+        }
+    }
+}
+
+/// Where an entry is.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    term: u64,
+    offset: Offset,
+    /// What the entry counts.
+    bytes: u64,
+}
+
+/// What an entry counts.
+fn bytes_of(entry: &Entry) -> usize {
+    BYTES_PER_ENTRY + entry.data.len() + entry.context.len()
+}
+
+/// Where the entries are, one after the other.
+#[derive(Debug, Default)]
+struct Places {
+    /// The index of the first one, or that of the next entry if there is none.
+    first: u64,
+    list: VecDeque<Place>,
+    /// What all of them count.
+    bytes: u64,
+}
+
+impl Places {
+    /// The index that the next entry gets.
+    fn end(&self) -> u64 {
+        self.first + self.list.len() as u64
+    }
+
+    fn get(&self, index: u64) -> Option<&Place> {
+        let position = usize::try_from(index.checked_sub(self.first)?).ok()?;
+        self.list.get(position)
+    }
+
+    /// Drops the entries from `end` on.
+    fn cut(&mut self, end: u64) {
+        while self.end() > end {
+            let Some(place) = self.list.pop_back() else {
+                break;
+            };
+            self.bytes -= place.bytes;
+        }
+    }
+
+    fn push(&mut self, place: Place) {
+        self.bytes += place.bytes;
+        self.list.push_back(place);
+    }
+
+    /// Drops the entries before `first`.
+    fn start_at(&mut self, first: u64) {
+        while self.first < first {
+            let Some(place) = self.list.pop_front() else {
+                break;
+            };
+            self.bytes -= place.bytes;
+            self.first += 1;
+        }
+        if self.list.is_empty() {
+            self.first = first;
+        }
+    }
+}
+
+/// The newest entries, one after the other.
+#[derive(Debug, Default)]
+struct Recent {
+    entries: VecDeque<Entry>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl Recent {
+    /// The index of the first one.
+    fn first(&self) -> Option<u64> {
+        self.entries.front().map(|entry| entry.index)
+    }
+
+    /// Drops the entries from `end` on.
+    fn cut(&mut self, end: u64) {
+        while self.entries.back().is_some_and(|last| last.index >= end) {
+            self.bytes -= self.entries.pop_back().as_ref().map_or(0, bytes_of);
+        }
+    }
+
+    fn push(&mut self, entry: Entry) {
+        self.bytes += bytes_of(&entry);
+        self.entries.push_back(entry);
+        while self.bytes > self.limit {
+            self.pop_front();
+        }
+    }
+
+    fn pop_front(&mut self) {
+        self.bytes -= self.entries.pop_front().as_ref().map_or(0, bytes_of);
+    }
+
+    /// Drops the entries before `first`.
+    fn start_at(&mut self, first: u64) {
+        while self.first().is_some_and(|index| index < first) {
+            self.pop_front();
+        }
+    }
+}
+
+/// The log of Raft on the disk of a node, see the [module](self).
+///
+/// If it cannot read an entry, it answers Raft as if there were none, because Raft would end the program at an error. So whoever
+/// runs Raft has to look at [`RaftLog::failure`] after each step.
+pub struct RaftLog<F: Filesystem, C: Clock> {
+    log: Log<F, C>,
+    state: State,
+    /// The entries after [`State::start`].
+    places: Places,
+    recent: Recent,
+    failure: OnceLock<RaftLogError>,
+}
+
+impl<F: Filesystem, C: Clock> RaftLog<F, C> {
+    /// Opens the log in `fs`, or starts a new one.
+    ///
+    /// # Errors
+    /// [`RaftLogError::Damaged`] if this node has forgotten something that it has promised to the others, or an error of the disk.
+    pub fn open(fs: F, clock: C, config: RaftLogConfig) -> Result<RaftLog<F, C>, RaftLogError> {
+        let log_config = LogConfig {
+            max_segment_bytes: config.segment_bytes,
+            damaged_segments: DamagedSegments::Refuse,
+            // Without space for the entries, the nodes can agree on nothing, not even on what to delete.
+            min_free_bytes: Some(0),
+            ..LogConfig::default()
+        };
+        let mut this = RaftLog {
+            log: Log::open(fs, clock, log_config)?,
+            state: State::default(),
+            places: Places {
+                first: 1,
+                ..Places::default()
+            },
+            recent: Recent {
+                limit: config.recent_bytes,
+                ..Recent::default()
+            },
+            failure: OnceLock::new(),
+        };
+        this.recover()?;
+        Ok(this)
+    }
+
+    /// Finds out from all records what counts.
+    fn recover(&mut self) -> Result<(), RaftLogError> {
+        let mut next = self.log.earliest_offset();
+        let mut first_lost = None;
+        while next < self.log.flushed_offset() {
+            let records = match self.log.read_range(next, usize::MAX, Some(READ_BYTES)) {
+                Ok(records) => records,
+                Err(StorageError::Damaged(range)) => {
+                    first_lost.get_or_insert(range.from);
+                    next = Offset::new(range.to.max(next.get() + 1));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            for record in &records {
+                let (synced, content) = decode(record)?;
+                match first_lost {
+                    None => self.take_in(record, content)?,
+                    Some(from) if synced > from => {
+                        return Err(RaftLogError::Damaged(format!(
+                            "the disk has lost record {from}, although it was synced"
+                        )))
+                    }
+                    // This one was not synced either, so it is no promise.
+                    Some(_) => {}
+                }
+            }
+            let last = records.last().map(|record| record.offset.get());
+            next = Offset::new(last.map_or(next.get(), |last| last + 1));
+            if last.is_none() {
+                return Err(RaftLogError::Damaged(format!("record {next} is missing")));
+            }
+        }
+        if let Some(from) = first_lost {
+            self.log.truncate_to(Offset::new(from))?;
+        }
+        let (first, last) = (self.places.first, self.places.end() - 1);
+        let (needed, commit) = (self.state.start.index + 1, self.state.hard_state.commit);
+        if first != needed || last < commit {
+            return Err(RaftLogError::Damaged(format!(
+                "it has the entries from {first} to {last}, but needs those from {needed} to {commit}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Takes in the next record of the log.
+    fn take_in(&mut self, record: &OwnedRecord, content: Content) -> Result<(), RaftLogError> {
+        let entry = match content {
+            Content::State(state) => {
+                self.places.start_at(state.start.index + 1);
+                self.recent.start_at(state.start.index + 1);
+                self.state = state;
+                return Ok(());
+            }
+            Content::Entry(entry) => entry,
+        };
+        // The files of the entries before it can have been deleted.
+        if self.places.list.is_empty() || entry.index < self.places.first {
+            self.places.cut(0);
+            self.places.first = entry.index;
+        }
+        self.check_next(entry.index)?;
+        self.places.cut(entry.index);
+        self.places.push(Place {
+            term: entry.term,
+            offset: record.offset,
+            bytes: bytes_of(&entry) as u64,
+        });
+        self.recent.cut(entry.index);
+        self.recent.push(entry);
+        Ok(())
+    }
+
+    /// An entry with this index replaces one of those in `places`, or comes after the last one.
+    fn check_next(&self, index: u64) -> Result<(), RaftLogError> {
+        let (first, end) = (self.places.first, self.places.end());
+        if (first..=end).contains(&index) {
+            return Ok(());
+        }
+        Err(RaftLogError::DoesNotFit {
+            index,
+            first,
+            last: end - 1,
+        })
+    }
+
+    /// Whether nothing was stored here yet. Then the node has no part in any cluster, and [`RaftLog::set_members`] gives it one.
+    #[must_use]
+    pub fn is_new(&self) -> bool {
+        self.log.next_offset() == Offset::new(0)
+    }
+
+    /// What Raft has to remember apart from the entries.
+    #[must_use]
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// About how much all entries take in the log.
+    #[must_use]
+    pub fn entry_bytes(&self) -> u64 {
+        self.places.bytes
+    }
+
+    /// Why an entry could not be read.
+    #[must_use]
+    pub fn failure(&self) -> Option<&RaftLogError> {
+        self.failure.get()
+    }
+
+    /// Stores `entries`. The first one can replace one that is there, with all those after it. They are safe, and can be read, after
+    /// a [`RaftLog::sync`].
+    ///
+    /// # Errors
+    /// [`RaftLogError::DoesNotFit`] if there would be a gap, or an error of the disk.
+    pub fn append(&mut self, entries: Vec<Entry>) -> Result<(), RaftLogError> {
+        for entry in entries {
+            self.check_next(entry.index)?;
+            let mut headers = [0; ENTRY_HEADERS_LEN];
+            headers[0] = KIND_ENTRY;
+            headers[1..9].copy_from_slice(&self.log.synced_offset().get().to_le_bytes());
+            headers[9] = u8::try_from(entry.get_entry_type().value()).unwrap_or(u8::MAX);
+            headers[10..18].copy_from_slice(&entry.term.to_le_bytes());
+            headers[18..26].copy_from_slice(&entry.index.to_le_bytes());
+            let offset = self.write(&entry.context, &headers, &entry.data)?;
+            self.places.cut(entry.index);
+            self.places.push(Place {
+                term: entry.term,
+                offset,
+                bytes: bytes_of(&entry) as u64,
+            });
+            self.recent.cut(entry.index);
+            self.recent.push(entry);
+        }
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        key: &[u8],
+        headers: &[u8],
+        payload: &[u8],
+    ) -> Result<Offset, StorageError> {
+        self.log.append(&Append {
+            timestamp_ms: self.log.now_unix_millis(),
+            flags: RecordFlags::EMPTY,
+            key,
+            headers,
+            payload,
+        })
+    }
+
+    /// Stores the term and the vote. They are safe after a [`RaftLog::sync`].
+    ///
+    /// # Errors
+    /// An error of the disk.
+    pub fn set_hard_state(&mut self, hard_state: HardState) -> Result<(), RaftLogError> {
+        let state = State {
+            hard_state,
+            ..self.state.clone()
+        };
+        self.set_state(state).map(|_| ())
+    }
+
+    /// Stores who the members are. They are safe after a [`RaftLog::sync`].
+    ///
+    /// # Errors
+    /// An error of the disk.
+    pub fn set_members(&mut self, members: ConfState) -> Result<(), RaftLogError> {
+        let state = State {
+            members,
+            ..self.state.clone()
+        };
+        self.set_state(state).map(|_| ())
+    }
+
+    /// Stores `state` and returns where.
+    fn set_state(&mut self, state: State) -> Result<Offset, RaftLogError> {
+        let mut headers = [0; STATE_HEADERS_LEN];
+        headers[0] = KIND_STATE;
+        headers[1..9].copy_from_slice(&self.log.synced_offset().get().to_le_bytes());
+        let hard_state = &state.hard_state;
+        let numbers = [
+            state.start.index,
+            state.start.term,
+            hard_state.term,
+            hard_state.vote,
+            hard_state.commit,
+        ];
+        let mut payload = numbers.map(u64::to_le_bytes).concat();
+        let members = state.members.write_to_bytes();
+        payload.extend(members.map_err(|error| RaftLogError::Damaged(error.to_string()))?);
+        let offset = self.write(b"", &headers, &payload)?;
+        self.state = state;
+        Ok(offset)
+    }
+
+    /// Makes everything safe that was stored so far. After an error, the log takes nothing more.
+    ///
+    /// # Errors
+    /// An error of the disk.
+    pub fn sync(&mut self) -> Result<(), RaftLogError> {
+        Ok(self.log.sync()?)
+    }
+
+    /// Drops the entries up to `index`, whose changes must be safe in the files of the node.
+    ///
+    /// # Errors
+    /// [`RaftLogError::DoesNotFit`] if there is no such entry, or an error of the disk. It is no error if the files of the log cannot
+    /// be deleted. The next call tries it again.
+    pub fn drop_up_to(&mut self, index: u64) -> Result<(), RaftLogError> {
+        if index <= self.state.start.index {
+            return Ok(());
+        }
+        let Some(&Place { term, .. }) = self.places.get(index) else {
+            return Err(RaftLogError::DoesNotFit {
+                index,
+                first: self.places.first,
+                last: self.places.end() - 1,
+            });
+        };
+        let mut state = self.state.clone();
+        state.start = EntryId { index, term };
+        // Raft needs both to fit at the next start. Only entries that are agreed on are in the files.
+        state.hard_state.commit = state.hard_state.commit.max(index);
+        let state_at = self.set_state(state)?;
+        self.sync()?;
+        self.places.start_at(index + 1);
+        self.recent.start_at(index + 1);
+        let needed = self
+            .places
+            .list
+            .front()
+            .map_or(state_at, |first| first.offset);
+        if let Err(error) = self.log.reap_to_size(1, needed.get()) {
+            tracing::warn!(%error, "cannot delete old files of the Raft log; this is tried again later");
+        }
+        Ok(())
+    }
+
+    /// Reads the entries from `low` to `high`, without that one, as long as their data has at most `max` bytes. The first one can
+    /// have more.
+    fn read_entries(&self, low: u64, high: u64, max: u64) -> Result<Vec<Entry>, RaftLogError> {
+        let missing = |index: u64| RaftLogError::Damaged(format!("entry {index} is missing"));
+        let (mut found, mut len) = (Vec::new(), 0);
+        let mut next = low;
+        while next < high && (found.is_empty() || len < max) {
+            let place = self.places.get(next).ok_or_else(|| missing(next))?;
+            let budget = usize::try_from(max - len).unwrap_or(usize::MAX);
+            let budget = Some(budget.min(READ_BYTES));
+            let records = self.log.read_range(place.offset, usize::MAX, budget)?;
+            if records.first().map(|record| record.offset) != Some(place.offset) {
+                return Err(missing(next));
+            }
+            for record in records {
+                // There can be a state between two entries, or one that was replaced.
+                let is_next = |place: &Place| place.offset == record.offset;
+                if next == high || !self.places.get(next).is_some_and(is_next) {
+                    continue;
+                }
+                let (_, Content::Entry(entry)) = decode(&record)? else {
+                    return Err(missing(next));
+                };
+                len += entry.data.len() as u64;
+                next += 1;
+                found.push(entry);
+            }
+        }
+        Ok(found)
+    }
+}
+
+const STATE_HEADERS_LEN: usize = 9;
+const ENTRY_HEADERS_LEN: usize = 26;
+
+/// What is in a record.
+enum Content {
+    Entry(Entry),
+    State(State),
+}
+
+/// Up to where the log was synced when `record` was written, and what is in it.
+fn decode(record: &OwnedRecord) -> Result<(u64, Content), RaftLogError> {
+    let wrong = || RaftLogError::Damaged(format!("record {} is no part of it", record.offset));
+    let number = |bytes: &[u8], at: usize| {
+        let bytes = bytes.get(at..at + 8)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let headers = &record.headers[..];
+    let synced = number(headers, 1).ok_or_else(wrong)?;
+    let content = match (headers[0], headers.len()) {
+        (KIND_ENTRY, ENTRY_HEADERS_LEN) => {
+            let entry_type = EntryType::from_i32(i32::from(headers[9])).ok_or_else(wrong)?;
+            let mut entry = Entry {
+                term: number(headers, 10).ok_or_else(wrong)?,
+                index: number(headers, 18).ok_or_else(wrong)?,
+                data: Bytes::copy_from_slice(&record.payload),
+                context: Bytes::copy_from_slice(&record.key),
+                ..Entry::default()
+            };
+            entry.set_entry_type(entry_type);
+            Content::Entry(entry)
+        }
+        (KIND_STATE, STATE_HEADERS_LEN) => {
+            let payload = &record.payload[..];
+            let field = |at: usize| number(payload, at * 8).ok_or_else(wrong);
+            let start = EntryId {
+                index: field(0)?,
+                term: field(1)?,
+            };
+            let hard_state = HardState {
+                term: field(2)?,
+                vote: field(3)?,
+                commit: field(4)?,
+                ..HardState::default()
+            };
+            let members = ConfState::parse_from_bytes(&payload[40..]).map_err(|_| wrong())?;
+            Content::State(State {
+                hard_state,
+                members,
+                start,
+            })
+        }
+        _ => return Err(wrong()),
+    };
+    Ok((synced, content))
+}
+
+impl<F: Filesystem, C: Clock> Storage for RaftLog<F, C> {
+    fn initial_state(&self) -> raft::Result<RaftState> {
+        Ok(RaftState {
+            hard_state: self.state.hard_state.clone(),
+            conf_state: self.state.members.clone(),
+        })
+    }
+
+    fn entries(
+        &self,
+        low: u64,
+        high: u64,
+        max_size: impl Into<Option<u64>>,
+        _context: GetEntriesContext,
+    ) -> raft::Result<Vec<Entry>> {
+        if low < self.places.first {
+            return Err(raft::StorageError::Compacted.into());
+        }
+        if high > self.places.end() {
+            return Err(raft::StorageError::Unavailable.into());
+        }
+        if low >= high {
+            return Ok(Vec::new());
+        }
+        let max_size = max_size.into();
+        let max = max_size.unwrap_or(u64::MAX);
+        let in_memory = self.recent.first().unwrap_or(high).clamp(low, high);
+        let mut entries = match self.read_entries(low, in_memory, max) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::error!(%error, "cannot read the Raft log");
+                let _ = self.failure.set(error);
+                return Ok(Vec::new());
+            }
+        };
+        let recent = self.recent.entries.iter();
+        let recent = recent.skip_while(|entry| entry.index < in_memory);
+        let recent = recent.take_while(|entry| entry.index < high);
+        let mut len = entries
+            .iter()
+            .map(|entry| entry.data.len() as u64)
+            .sum::<u64>();
+        for entry in recent {
+            // If not all of those on the disk were read, there is no room for these either.
+            if len >= max && !entries.is_empty() {
+                break;
+            }
+            len += entry.data.len() as u64;
+            entries.push(entry.clone());
+        }
+        limit_size(&mut entries, max_size);
+        Ok(entries)
+    }
+
+    fn term(&self, index: u64) -> raft::Result<u64> {
+        let start = self.state.start;
+        if index == start.index {
+            return Ok(start.term);
+        }
+        match self.places.get(index) {
+            Some(place) => Ok(place.term),
+            None if index < start.index => Err(raft::StorageError::Compacted.into()),
+            None => Err(raft::StorageError::Unavailable.into()),
+        }
+    }
+
+    fn first_index(&self) -> raft::Result<u64> {
+        Ok(self.places.first)
+    }
+
+    fn last_index(&self) -> raft::Result<u64> {
+        Ok(self.places.end() - 1)
+    }
+
+    /// There is none yet.
+    fn snapshot(&self, _request_index: u64, _to: u64) -> raft::Result<Snapshot> {
+        Err(raft::StorageError::SnapshotTemporarilyUnavailable.into())
+    }
+}
+
+#[cfg(test)]
+mod tests;
