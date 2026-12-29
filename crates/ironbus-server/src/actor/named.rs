@@ -134,6 +134,7 @@ fn take_until<F: Filesystem, C: Clock + Clone>(
                 process_publish(engine, batch, named, publish);
                 queue_room.give_back(bytes);
             }
+            Command::Wake => {}
             other => return Some(other),
         }
     }
