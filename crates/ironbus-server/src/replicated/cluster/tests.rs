@@ -163,7 +163,7 @@ fn another_node_goes_on_when_the_leader_is_gone() {
 
 #[test]
 fn a_leader_can_give_its_work_to_another_one() {
-    let give_up: [fn(&Cluster<Disk>); 2] = [Cluster::stop_leading, Cluster::hand_over];
+    let give_up: [fn(&Cluster<Disk>); 2] = [Cluster::stop_leading, |it| it.hand_over(PATIENCE)];
     for give_up in give_up {
         let machines = Machines::all_started(3);
         let (first, first_term, files) = machines.wait_for_leader();
@@ -178,22 +178,30 @@ fn a_leader_can_give_its_work_to_another_one() {
 /// Clients can come to any node, and each tells them where they have to go.
 #[test]
 fn every_node_knows_where_clients_find_the_leader() {
-    let mut machines = Machines::new(3);
-    machines.settings.client_addresses = BTreeMap::from([(2, "two.example:1".to_owned())]);
-    (1..=3).for_each(|node| machines.start(node, |_| {}));
-    let (leader, _, _files) = machines.wait_for_leader();
-    let expected = match leader {
-        2 => "two.example:1".to_owned(),
-        _ => format!("127.0.0.1:{}", 7000 + leader),
-    };
-    let start = Instant::now();
-    for node in 1..=3 {
-        let cluster = machines.cluster(node);
-        // It says that only while another one leads.
-        let expected = (node != leader).then(|| expected.clone());
-        while cluster.leader() != Some(leader) || cluster.leader_address() != expected {
-            assert!(start.elapsed() < PATIENCE, "{:?}", cluster.leader_address());
-            std::thread::sleep(Duration::from_millis(5));
+    let from_settings = |node| format!("node{node}.example:1");
+    let from_node = |node| format!("127.0.0.1:{}", 7000 + node);
+    for is_set in [false, true] {
+        let mut machines = Machines::new(3);
+        if is_set {
+            let addresses = (1..=3).map(|node| (node, from_settings(node)));
+            machines.settings.client_addresses = addresses.collect();
+        }
+        (1..=3).for_each(|node| machines.start(node, |_| {}));
+        let (leader, _, _files) = machines.wait_for_leader();
+        let expected = if is_set {
+            from_settings(leader)
+        } else {
+            from_node(leader)
+        };
+        let start = Instant::now();
+        for node in 1..=3 {
+            let cluster = machines.cluster(node);
+            // It says that only while another one leads.
+            let expected = (node != leader).then(|| expected.clone());
+            while cluster.leader() != Some(leader) || cluster.leader_address() != expected {
+                assert!(start.elapsed() < PATIENCE, "{:?}", cluster.leader_address());
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 }

@@ -240,6 +240,8 @@ const-oid = { version = "0.9", optional = true, features = ["db"] }
 libc = "0.2"
 
 [dev-dependencies]
+# The tests of the cluster mode use the brokers as an application would. The client does not depend on this crate, only its tests do.
+ironbus-client = { path = "../ironbus-client" }
 tempfile = "3"
 # The semantics conformance vector suite (#35) is a checked-in JSON data file driven by a Rust
 # harness test. `serde`/`serde_json` parse the vectors; they are DEV-ONLY (the JSON format crate is

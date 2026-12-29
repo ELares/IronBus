@@ -368,6 +368,25 @@ fn nothing_works_after_the_end() {
     assert!(lock(&entries).is_empty());
 }
 
+/// So the clients can hear of the end of a broker before it does.
+#[test]
+fn something_can_be_done_right_before_the_end() {
+    let (fs, _entries) = replicated(&InMemoryFs::new());
+    let done = Arc::<Mutex<Vec<(u32, bool)>>>::default();
+    let note = |number: u32| {
+        let (done, its_fs) = (Arc::clone(&done), fs.clone());
+        move || lock(&done).push((number, its_fs.is_closed()))
+    };
+    fs.at_close(note(1));
+    fs.at_close(note(2));
+    assert!(lock(&done).is_empty() && !fs.is_closed());
+    fs.close();
+    assert_eq!(*lock(&done), [(2, false)]);
+    fs.close();
+    fs.at_close(note(3));
+    assert_eq!(*lock(&done), [(2, false), (3, true)]);
+}
+
 /// Files that nobody uses any more are forgotten.
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]

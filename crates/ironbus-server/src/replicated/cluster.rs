@@ -44,6 +44,9 @@ const REMIND_TIME: Duration = Duration::from_secs(10);
 /// How often the thread that takes connections looks for new ones.
 const ACCEPT_TIME: Duration = Duration::from_millis(50);
 
+/// How long the end of a node can take. After that, nobody waits for its threads any more: they may wait for a disk that hangs.
+const STOP_TIME: Duration = Duration::from_secs(5);
+
 /// How long the disk of a node that leads can take for one thing, before the clients should go to another one. The other nodes choose a
 /// new leader after 2 to 4 seconds.
 const DISK_TIME: Duration = Duration::from_secs(4);
@@ -284,10 +287,17 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
         let _ = self.shared.inputs.send(Input::StopLeading);
     }
 
-    /// If this node leads, another one does it within moments, see [`Node::hand_over`]. Before the broker has ended, this would only
-    /// disturb it.
-    pub fn hand_over(&self) {
+    /// If this node leads, another one does it within moments, see [`Node::hand_over`]. This waits for the end of the lead, but not
+    /// longer than `wait`. Before the broker has ended, it would only disturb it.
+    pub fn hand_over(&self, wait: Duration) {
+        if self.shared.lines.is_empty() {
+            return;
+        }
         let _ = self.shared.inputs.send(Input::HandOver);
+        let end = Instant::now() + wait;
+        while self.leader() == Some(self.shared.settings.node) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The number of the node that leads, as far as this one knows. It does not have to be ready for clients yet.
@@ -322,8 +332,14 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
 impl<F: Filesystem> Drop for Cluster<F> {
     fn drop(&mut self) {
         self.shared.stop();
+        let end = Instant::now() + STOP_TIME;
         for thread in self.threads.drain(..) {
-            let _ = thread.join();
+            while !thread.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }

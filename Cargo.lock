@@ -1084,6 +1084,7 @@ dependencies = [
  "bytes",
  "const-oid",
  "getrandom 0.2.17",
+ "ironbus-client",
  "ironbus-core",
  "ironbus-proto",
  "ironbus-storage",

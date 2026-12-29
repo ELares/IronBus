@@ -31,6 +31,8 @@ struct Shared<F: Filesystem> {
     root: F,
     propose: Box<dyn Fn(Vec<u8>) + Send + Sync>,
     is_closed: AtomicBool,
+    /// See [`ReplicatedFs::at_close`].
+    at_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     state: Mutex<State<F>>,
     /// Changes were made, or no more will be.
     progress: Condvar,
@@ -168,6 +170,7 @@ impl<F: Filesystem + Clone> ReplicatedFs<F> {
                 root,
                 propose: Box::new(propose),
                 is_closed: AtomicBool::new(false),
+                at_close: Mutex::default(),
                 state: Mutex::new(state),
                 progress: Condvar::new(),
             }),
@@ -206,11 +209,33 @@ impl<F: Filesystem + Clone> ReplicatedFs<F> {
     /// This node does not run the broker any more. From now on, whatever the broker does with its files fails, and the changes that
     /// were not applied yet are forgotten. If the nodes have agreed on some of them, they are applied all the same.
     pub fn close(&self) {
-        // This does not wait for whoever has the lock now, and may wait for the disk with it.
+        // This does not wait for whoever has the lock of the state now, and may wait for the disk with it.
+        let mut at_close = lock(&self.shared.at_close);
+        if let Some(run) = at_close.take() {
+            run();
+        }
         self.shared.is_closed.store(true, Ordering::SeqCst);
+        drop(at_close);
         let mut state = lock(&self.shared.state);
         state.on_their_way.clear();
         self.shared.progress.notify_all();
+    }
+
+    /// Runs `what` when the files are closed, before the broker can notice that. If they are closed already, this is now. Only the last
+    /// one counts.
+    pub fn at_close(&self, what: impl FnOnce() + Send + 'static) {
+        let mut at_close = lock(&self.shared.at_close);
+        if self.is_closed() {
+            what();
+        } else {
+            *at_close = Some(Box::new(what));
+        }
+    }
+
+    /// Whether the broker cannot use the files any more, see [`ReplicatedFs::close`].
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.shared.is_closed.load(Ordering::SeqCst)
     }
 
     /// Like [`Filesystem::sync_dir`], but does not wait. Returns what [`ReplicatedFs::is_synced`] needs.

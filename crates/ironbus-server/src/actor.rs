@@ -393,6 +393,10 @@ pub enum ProduceOutcome {
     Fatal(EngineError),
     /// A transient produce failure: reply a generic error, keep the session.
     Failed(EngineError),
+    /// The broker has stopped before it looked at this message, so nothing was stored. The connection ends without an answer, as
+    /// for each other request that comes too late. An error would only be true for this broker, and not for the one that the
+    /// client finds when it connects again.
+    Stopped,
 }
 
 /// A produce that has been SUBMITTED but whose outcome has not necessarily been awaited yet: the
@@ -1284,6 +1288,37 @@ impl<F: Filesystem + 'static, C: Clock + 'static> EngineHandle<F, C> {
             .send(Command::Shutdown(reply_tx))
             .map_err(|_| ActorGone)?;
         reply_rx.recv().map_err(|_| ActorGone)
+    }
+
+    /// [`EngineHandle::shutdown`], but it does not wait longer than `limit`, if there is one. After that, it returns `None`, and the
+    /// actor goes on. It may be waiting for a disk that hangs.
+    ///
+    /// # Errors
+    /// As [`EngineHandle::shutdown`].
+    #[allow(clippy::type_complexity)]
+    pub fn shutdown_within(
+        &self,
+        limit: Option<Duration>,
+    ) -> Option<Result<Result<(), EngineError>, ActorGone>>
+    where
+        F: 'static,
+        C: Clone + 'static,
+    {
+        let Some(limit) = limit else {
+            return Some(self.shutdown());
+        };
+        let handle = self.clone();
+        let (done, result) = sync_channel(1);
+        let thread = std::thread::Builder::new().name("ironbus-shutdown".to_owned());
+        let started = thread.spawn(move || {
+            // If nobody waits any more, the result does not matter.
+            let _ = done.send(handle.shutdown());
+        });
+        match started {
+            Ok(_) => result.recv_timeout(limit).ok(),
+            // Without a limit is better than not at all.
+            Err(_) => Some(self.shutdown()),
+        }
     }
 
     /// Submits a produce and returns its reply receiver WITHOUT awaiting (a blocking send into the
@@ -3578,10 +3613,7 @@ fn fatal_fan_replies(
 /// keeps a co-located `tx` alive alongside its `rx`, that `rx.recv()` never observes a disconnect and the
 /// waiting producer wedges FOREVER (the lost-reply + deadlock this closes).
 ///
-/// The closing reply is [`ProduceOutcome::AtCapacity`]: a non-fatal, already wire-mapped "rejected, retry"
-/// outcome. It is an EXPLICIT rejection, never a false ack — the record was NOT durably committed (the
-/// actor is exiting after its final checkpoint), so the producer learns the produce did not land rather
-/// than silently believing it did. No-reply produces (`Publish::NoReply`/`Publish::NoReplyBatch`) drop
+/// The closing reply is [`ProduceOutcome::Stopped`]. No-reply produces (`Publish::NoReply`/`Publish::NoReplyBatch`) drop
 /// silently by their fire-and-forget contract; a `Run` job or a second `Shutdown` drops its reply channel,
 /// which its caller already reads as the typed [`ActorGone`] (a clean error, never a hang).
 fn drain_shutdown_replies<F, C>(
@@ -3593,7 +3625,7 @@ fn drain_shutdown_replies<F, C>(
 {
     let reply_closing = |cmd: Command<F, C>| {
         if let Command::Publish(Publish::WithReply { reply, .. }, _) = cmd {
-            let _ = reply.send(ProduceOutcome::AtCapacity);
+            let _ = reply.send(ProduceOutcome::Stopped);
         }
     };
     // The unprocessed tail of THIS drained batch first (it holds the produces that raced ahead of a
@@ -5315,6 +5347,33 @@ mod tests {
         );
     }
 
+    /// If the disk hangs, nobody has to wait for the end for ever.
+    #[test]
+    fn a_shutdown_can_have_a_limit() {
+        let long = std::time::Duration::from_secs(60);
+        let (handle, actor, _control) = rig();
+        let stopped = handle.shutdown_within(Some(long));
+        assert!(matches!(stopped, Some(Ok(Ok(())))), "{stopped:?}");
+        actor.join().unwrap();
+
+        let (handle, actor, control) = rig();
+        control.close_sync_gate();
+        let message = handle.produce_async(append(b"message")).unwrap();
+        control.wait_for_sync_gate_entered(1);
+        let stopped = handle.shutdown_within(Some(std::time::Duration::from_millis(10)));
+        assert!(stopped.is_none(), "{stopped:?}");
+        // It ends all the same when it can.
+        control.open_sync_gate();
+        let message = message.recv_timeout(long).unwrap();
+        assert!(
+            matches!(message, ProduceOutcome::Appended(_)),
+            "{message:?}"
+        );
+        actor.join().unwrap();
+        let stopped = handle.shutdown_within(Some(long));
+        assert!(matches!(stopped, Some(Err(ActorGone))), "{stopped:?}");
+    }
+
     #[test]
     fn a_produce_queued_after_shutdown_gets_a_closing_reply_never_wedges() {
         // #802: with concurrent senders on the one shared actor channel, the order
@@ -5358,8 +5417,8 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the shutdown-queued produce must get a reply, not wedge forever (#802)")
         {
-            ProduceOutcome::AtCapacity => {}
-            other => panic!("expected a closing AtCapacity reply, got {other:?}"),
+            ProduceOutcome::Stopped => {}
+            other => panic!("expected a closing reply, got {other:?}"),
         }
         actor.join().unwrap();
     }
@@ -7529,7 +7588,7 @@ mod tests {
         assert!(matches!(a2.recv().unwrap(), ProduceOutcome::Appended(o) if o.get() == 1));
         sd_rx.recv().unwrap().unwrap();
         match late.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(ProduceOutcome::AtCapacity) => {}
+            Ok(ProduceOutcome::Stopped) => {}
             other => panic!("the shutdown-queued produce gets the closing reply, got {other:?}"),
         }
         let engine = actor.join().unwrap();

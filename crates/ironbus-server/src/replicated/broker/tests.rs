@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Several nodes in this program, and clients that use them like any broker.
+
+use super::super::cluster::Settings;
+use super::*;
+use crate::actor::spawn_actor;
+use crate::clock::SystemClock;
+use crate::cluster::free_addr;
+use crate::engine::{Engine, EngineConfig};
+use ironbus_client::{Client, ClientConfig, ClientError};
+use ironbus_core::clock::ManualClock;
+use ironbus_proto::message::PubBody;
+use ironbus_storage::fault::{FaultControl, FaultFs};
+use ironbus_storage::fs::InMemoryFs;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+type Disk = FaultFs<InMemoryFs>;
+
+/// The nodes of a cluster, and what they have on their disks.
+struct Nodes {
+    /// Where they find each other.
+    members: BTreeMap<u64, String>,
+    /// Where they take clients.
+    addresses: Vec<SocketAddr>,
+    disks: Vec<(Disk, FaultControl)>,
+    running: Vec<Option<Running>>,
+    start: Arc<Start<Disk, SystemClock>>,
+}
+
+struct Running {
+    node: Arc<ClusterBroker<Disk, SystemClock>>,
+    is_stopped: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<(), String>>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.is_stopped.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The settings of node number `node`.
+fn settings(node: u64, nodes: &BTreeMap<u64, String>, client_port: u16) -> Settings {
+    Settings {
+        // A leader that has no processor for 20 of them loses the lead, and that can happen on a busy machine.
+        tick: Duration::from_millis(25),
+        ..Settings::new(node, nodes.clone(), client_port)
+    }
+}
+
+fn start_broker(files: ReplicatedFs<Disk>) -> Result<Broker<Disk, SystemClock>, String> {
+    let config = EngineConfig {
+        max_in_flight: 1000,
+        ..crate::server::tests::config()
+    };
+    let engine = Engine::open(files, SystemClock::new(), config);
+    Ok(spawn_actor(engine.map_err(|error| error.to_string())?, 64).0)
+}
+
+impl Nodes {
+    fn new(count: u64, start: Arc<Start<Disk, SystemClock>>) -> Nodes {
+        let mut nodes = Nodes {
+            members: (1..=count)
+                .map(|node| (node, free_addr().to_string()))
+                .collect(),
+            addresses: (0..count).map(|_| free_addr()).collect(),
+            disks: (0..count)
+                .map(|_| FaultFs::new(InMemoryFs::new()))
+                .collect(),
+            running: (0..count).map(|_| None).collect(),
+            start,
+        };
+        (0..nodes.addresses.len()).for_each(|at| nodes.start(at));
+        nodes
+    }
+
+    /// Starts the node with this place in the lists. Its number is one more.
+    fn start(&mut self, at: usize) {
+        let node = at as u64 + 1;
+        let settings = settings(node, &self.members, self.addresses[at].port());
+        let listener = TcpListener::bind(self.members[&node].as_str()).unwrap();
+        let clock = SystemClock::new();
+        let cluster = Cluster::start(&self.disks[at].0, clock.clone(), settings, listener);
+        let node = Arc::new(ClusterBroker::new(cluster.unwrap()));
+        let is_stopped = Arc::<AtomicBool>::default();
+        let listener = TcpListener::bind(self.addresses[at]).unwrap();
+        let (its_node, its_end) = (Arc::clone(&node), Arc::clone(&is_stopped));
+        let start = Arc::clone(&self.start);
+        let thread = std::thread::spawn(move || {
+            its_node.run(&Service {
+                listener: &listener,
+                clients: &Clients::new(100),
+                clock: &clock,
+                progress: &LivenessBeacon::new(0),
+                start,
+                is_stopped: &its_end,
+                stop_time: Some(PATIENCE),
+            })
+        });
+        self.running[at] = Some(Running {
+            node,
+            is_stopped,
+            thread: Some(thread),
+        });
+    }
+
+    /// Stops a node as an operator would, and returns what it says.
+    fn stop(&mut self, at: usize) -> Result<(), String> {
+        let mut running = self.running[at].take().unwrap();
+        running.is_stopped.store(true, Ordering::SeqCst);
+        running.thread.take().unwrap().join().unwrap()
+    }
+
+    fn node(&self, at: usize) -> &ClusterBroker<Disk, SystemClock> {
+        &self.running[at].as_ref().unwrap().node
+    }
+
+    /// Waits until a broker runs, and returns the place of its node.
+    fn wait_for_broker(&self) -> usize {
+        let start = Instant::now();
+        loop {
+            let runs = |running: &Option<Running>| {
+                let running = running.as_ref();
+                running.is_some_and(|it| matches!(it.node.here(), Here::Broker(_)))
+            };
+            if let Some(at) = self.running.iter().position(runs) {
+                return at;
+            }
+            assert!(start.elapsed() < PATIENCE, "no broker runs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Connects to the broker, wherever it is.
+    fn client(&self) -> Client {
+        client(&self.addresses)
+    }
+}
+
+fn client(addresses: &[SocketAddr]) -> Client {
+    let config = ClientConfig {
+        connect_timeout: Some(PATIENCE),
+        read_timeout: Some(PATIENCE),
+        ..ClientConfig::default()
+    };
+    Client::connect_with(addresses, &config).unwrap()
+}
+
+/// Whether the connection has ended, and nothing else.
+fn is_end(error: &ClientError) -> bool {
+    matches!(error, ClientError::Io(_) | ClientError::Closed)
+}
+
+/// Publishes numbers until `is_over` is set, whatever happens to the nodes. Returns those that were confirmed.
+fn publish_numbers(addresses: &[SocketAddr], is_over: &AtomicBool) -> Vec<u64> {
+    let mut client = client(addresses);
+    let mut confirmed = Vec::new();
+    let mut number = 0_u64;
+    while !is_over.load(Ordering::SeqCst) {
+        let message = PubBody {
+            payload: &number.to_le_bytes(),
+            ..message(b"")
+        };
+        match client.publish_to("numbers", &message) {
+            Ok(_) => confirmed.push(number),
+            Err(error) if is_end(&error) => client = self::client(addresses),
+            Err(error) => panic!("{error:?}"),
+        }
+        number += 1;
+    }
+    confirmed
+}
+
+fn message(payload: &[u8]) -> PubBody<'_> {
+    PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload,
+    }
+}
+
+/// All numbers in the stream, in their order.
+fn read_numbers(client: &mut Client) -> Vec<u64> {
+    client.subscribe_to("numbers", "reader").unwrap();
+    let mut numbers = Vec::new();
+    loop {
+        let fetched = client.fetch(500).unwrap().messages;
+        if fetched.is_empty() {
+            return numbers;
+        }
+        for message in fetched {
+            numbers.push(u64::from_le_bytes(message.payload.try_into().unwrap()));
+            assert!(client.ack(message.offset, message.generation).unwrap());
+        }
+    }
+}
+
+/// Every node is stopped and started again, one after the other, and one of them breaks down. Clients only have to connect again.
+#[test]
+fn nothing_that_was_confirmed_is_lost_when_nodes_come_and_go() {
+    let mut nodes = Nodes::new(3, Arc::new(start_broker));
+    nodes.client().declare_stream("numbers").unwrap();
+    let (addresses, is_over) = (nodes.addresses.clone(), Arc::<AtomicBool>::default());
+    let its_end = Arc::clone(&is_over);
+    let producer = std::thread::spawn(move || publish_numbers(&addresses, &its_end));
+    for at in [0, 1, 2] {
+        nodes.wait_for_broker();
+        nodes.stop(at).unwrap();
+        nodes.wait_for_broker();
+        nodes.start(at);
+    }
+    let broken = nodes.wait_for_broker();
+    let control = nodes.disks[broken].1.clone();
+    control.stop_after(control.change_count());
+    let start = Instant::now();
+    while nodes.wait_for_broker() == broken {
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // This client is there before the producer ends, so that one has gone on, too.
+    let mut client = nodes.client();
+    std::thread::sleep(Duration::from_millis(100));
+    is_over.store(true, Ordering::SeqCst);
+    let confirmed = producer.join().unwrap();
+    let stored = read_numbers(&mut client);
+    assert!(
+        stored.windows(2).all(|pair| pair[0] < pair[1]),
+        "{stored:?}"
+    );
+    let lost: Vec<_> = confirmed
+        .iter()
+        .filter(|number| stored.binary_search(number).is_err())
+        .collect();
+    assert!(lost.is_empty() && !confirmed.is_empty(), "{lost:?}");
+    assert!(nodes.stop(broken).is_err());
+}
+
+/// The broker saves everything before it ends.
+#[test]
+fn a_planned_stop_costs_nothing() {
+    let mut nodes = Nodes::new(3, Arc::new(start_broker));
+    let mut client = nodes.client();
+    for number in 0..10_u8 {
+        client.produce(&message(&[number])).unwrap();
+    }
+    client.subscribe("group").unwrap();
+    for message in client.fetch(4).unwrap().messages {
+        assert!(client.ack(message.offset, message.generation).unwrap());
+    }
+    let first = nodes.wait_for_broker();
+    nodes.stop(first).unwrap();
+    let mut client = nodes.client();
+    client.subscribe("group").unwrap();
+    let rest = client.fetch(100).unwrap().messages;
+    let rest: Vec<_> = rest.iter().map(|message| message.payload[0]).collect();
+    assert_eq!(rest, [4, 5, 6, 7, 8, 9]);
+}
+
+#[test]
+fn a_node_whose_broker_cannot_start_lets_another_one_lead() {
+    let is_first = AtomicBool::new(true);
+    let start = move |files| {
+        if is_first.swap(false, Ordering::SeqCst) {
+            return Err("not here".to_owned());
+        }
+        start_broker(files)
+    };
+    let nodes = Nodes::new(3, Arc::new(start));
+    let at = nodes.wait_for_broker();
+    nodes.client().produce(&message(b"one")).unwrap();
+    let failed =
+        |at: &usize| matches!(nodes.node(*at).here(), Here::Failed(why) if why == "not here");
+    let failed: Vec<_> = (0..3).filter(failed).collect();
+    assert!(failed.len() == 1 && failed != [at], "{failed:?} {at}");
+}
+
+/// Its log would refuse all messages when its files are closed. But that is only said to those who look into the broker's log.
+#[test]
+fn clients_only_hear_that_the_connection_has_ended() {
+    let nodes = Nodes::new(3, Arc::new(start_broker));
+    for _ in 0..3 {
+        let leader = nodes.wait_for_broker();
+        let mut consumer = nodes.client();
+        consumer.subscribe("group").unwrap();
+        std::thread::scope(|threads| {
+            let producers = [(); 4].map(|()| {
+                let mut client = nodes.client();
+                threads.spawn(move || loop {
+                    if let Err(error) = client.produce(&message(b"message")) {
+                        break error;
+                    }
+                })
+            });
+            let consumer = threads.spawn(move || loop {
+                // It has seen all of them soon, and waits for more.
+                match consumer.fetch_batch(100, 1 << 20, Duration::from_secs(20), false) {
+                    Ok(fetched) => {
+                        for message in fetched.messages {
+                            if let Err(error) = consumer.ack(message.offset, message.generation) {
+                                return error;
+                            }
+                        }
+                    }
+                    Err(error) => return error,
+                }
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            nodes.node(leader).cluster().stop_leading();
+            for thread in producers.into_iter().chain([consumer]) {
+                let error = thread.join().unwrap();
+                assert!(is_end(&error), "{error:?}");
+            }
+        });
+        let start = Instant::now();
+        while matches!(nodes.node(leader).here(), Here::Broker(_)) {
+            assert!(start.elapsed() < PATIENCE);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// A broker with many messages can need minutes to start. Whoever looks whether the node is stuck must not restart it because of that.
+#[test]
+fn a_start_can_take_long() {
+    let disk = InMemoryFs::new();
+    let nodes = BTreeMap::from([(1, free_addr().to_string())]);
+    let listener = TcpListener::bind(nodes[&1].as_str()).unwrap();
+    let clock = Arc::new(ManualClock::new());
+    let cluster = Cluster::start(&disk, Arc::clone(&clock), settings(1, &nodes, 0), listener);
+    let node = ClusterBroker::new(cluster.unwrap());
+    let start = |files: ReplicatedFs<InMemoryFs>| {
+        while files.sync_dir().is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err("the files are closed".to_owned())
+    };
+    let progress = LivenessBeacon::new(0);
+    let is_stopped = AtomicBool::new(false);
+    let service = Service {
+        listener: &TcpListener::bind("127.0.0.1:0").unwrap(),
+        clients: &Clients::new(1),
+        clock: &clock,
+        progress: &progress,
+        start: Arc::new(start),
+        is_stopped: &is_stopped,
+        stop_time: None,
+    };
+    std::thread::scope(|threads| {
+        let run = threads.spawn(|| node.run(&service));
+        let begin = Instant::now();
+        let mut is_marked = false;
+        while begin.elapsed() < PATIENCE && !is_marked {
+            std::thread::sleep(Duration::from_millis(5));
+            if matches!(node.here(), Here::Starting) {
+                clock.advance_millis(3_600_000);
+                std::thread::sleep(4 * LOOK_TIME);
+                is_marked = progress.since_progress_nanos(clock.now_monotonic_nanos()) == 0;
+            }
+        }
+        let is_starting = matches!(node.here(), Here::Starting);
+        is_stopped.store(true, Ordering::SeqCst);
+        assert_eq!(run.join().unwrap(), Ok(()));
+        assert!(is_marked && is_starting);
+    });
+}

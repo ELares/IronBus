@@ -1028,7 +1028,7 @@ pub(crate) mod tests {
     use ironbus_storage::fs::InMemoryFs;
     use ironbus_storage::log::{Append, LogConfig};
 
-    fn config() -> EngineConfig {
+    pub(crate) fn config() -> EngineConfig {
         EngineConfig {
             min_splice_bytes: 0,
             consume_longpoll_ms: 0,
