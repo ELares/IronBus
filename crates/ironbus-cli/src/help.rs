@@ -23,6 +23,15 @@ const LOGIN: &str = "
 const STOPPED: &str = "
     It works on the files of a broker that is not running, and refuses if one is (exit 5).";
 
+const KEY: &str = "
+    --encryption-key-file <file>  (default: IRONBUS_ENCRYPTION_KEY_FILE)
+        The key of the broker, if it encrypts the messages on the disk.";
+
+const KEY_OF_A_SHARED_LOG: &str = "
+    --encryption-key-file <file>  (default: IRONBUS_ENCRYPTION_KEY_FILE)
+        The key of the broker, if it encrypts the messages on the disk. It is only needed here if
+        the streams share one log (--storage-mode shared-wal).";
+
 const STREAM_AND_PARTITION: &str = "
     Without --stream, it is about the default stream. In a stream with partitions or priority
     levels, --partition <n> picks one of them.";
@@ -441,6 +450,7 @@ const PAGES: &[Page] = &[
     --health-addr <host:port>  (default: the one of the current context)
         The broker has to be started with the same flag, and with --enable-admin. --addr is another
         name for it.",
+            KEY,
         ],
     },
     Page {
@@ -463,6 +473,7 @@ const PAGES: &[Page] = &[
         Forgets a group. If it is used again, it begins with the first message. --yes is another
         name for --force.",
             STREAM_AND_PARTITION,
+            KEY_OF_A_SHARED_LOG,
         ],
     },
     Page {
@@ -490,6 +501,10 @@ const PAGES: &[Page] = &[
         anyway.
     rm
         Deletes a named stream with its groups and dead letters. Subjects stay bound to it.",
+            "
+    --encryption-key-file <file>  (default: IRONBUS_ENCRYPTION_KEY_FILE)
+        The key of the broker, if it encrypts the messages on the disk. create and bind need it, ls
+        and info only if the streams share one log (--storage-mode shared-wal).",
             "
     purge and rm do not work with --storage-mode shared-wal. --yes is another name for --force.",
         ],
@@ -519,6 +534,10 @@ const PAGES: &[Page] = &[
             "
     <which> is --stream <name> (else the default stream), --partition <n> of it (else all), and
     --exchange <name> if the broker has --dead-letter-exchange.",
+            "
+    --encryption-key-file <file>  (default: IRONBUS_ENCRYPTION_KEY_FILE)
+        The key of the broker, if it encrypts the messages on the disk. purge also works without
+        it.",
         ],
     },
     Page {
@@ -529,6 +548,7 @@ const PAGES: &[Page] = &[
             "
     Prints some messages of the default stream (default: the first 10) from the files of a broker
     that is not running, and confirms nothing. --offset is another name for --from-offset.",
+            KEY,
         ],
     },
     Page {
@@ -551,6 +571,7 @@ const PAGES: &[Page] = &[
         Fails (exit 3) if a message was compressed with a dictionary that is not there.
     --dlq
         Prints dead letters, like `ironbus dlq peek`.",
+            KEY,
         ],
     },
     Page {
@@ -564,6 +585,7 @@ const PAGES: &[Page] = &[
     It says what is damaged, where, and how much is lost. Exit 0 if all is well, 3 if messages,
     positions or bindings are lost, 4 if a log cannot be read or a newer version has written it. The
     unfinished end that a power failure leaves behind is not a loss.",
+            KEY_OF_A_SHARED_LOG,
         ],
     },
     Page {
@@ -585,6 +607,7 @@ const PAGES: &[Page] = &[
     Says what a start of the broker would have to repair. With --apply --force, it does so now: it
     copies damaged parts to the folder quarantine/, gives up the messages that cannot be read, and
     keeps all others.",
+            KEY,
             STOPPED,
         ],
     },

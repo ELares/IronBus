@@ -4,14 +4,14 @@
 //!
 //! A group has a position in each log that it reads. In a stream with partitions or priority levels, these are several.
 
-use crate::selection::Flags;
+use crate::selection::{Flags, KEY_FILE};
 use crate::CliError;
 #[cfg(unix)]
 use crate::{
     escape_json, lock_stopped_broker, lost_position,
     selection::{
-        find_logs, map_log_err, members_of, name_of, name_of_group, open_data_dir, open_to_read,
-        prefix_of,
+        encryption_of, find_logs, map_log_err, members_of, name_of, name_of_group, open_data_dir,
+        open_to_read, prefix_of,
     },
     unreadable_json,
 };
@@ -57,7 +57,7 @@ pub(crate) fn run_group(args: &[String], out: &mut impl Write) -> Result<(), Cli
     };
     match sub.as_str() {
         "ls" => {
-            let flags = parse(0, &[])?;
+            let flags = parse(0, &[KEY_FILE])?;
             if flags.selection.partition.is_some() && flags.selection.stream.is_none() {
                 return Err(CliError::Usage(
                     "group ls needs `--stream <name>` with `--partition <n>`".to_string(),
@@ -66,11 +66,11 @@ pub(crate) fn run_group(args: &[String], out: &mut impl Write) -> Result<(), Cli
             list(&flags, None, out)
         }
         "info" => {
-            let flags = parse(1, &[])?;
+            let flags = parse(1, &[KEY_FILE])?;
             list(&flags, Some(&flags.names[0]), out)
         }
         "reset" => {
-            let flags = parse(1, &["--to"])?;
+            let flags = parse(1, &["--to", KEY_FILE])?;
             let target = target_of(&verb, &flags)?;
             reset(&verb, &flags, &flags.names[0], target, out)
         }
@@ -91,7 +91,7 @@ pub(crate) fn run_consumer_reset(args: &[String], out: &mut impl Write) -> Resul
         verb,
         args,
         0,
-        &["--group", "--to", "--stream", "--partition"],
+        &["--group", "--to", "--stream", "--partition", KEY_FILE],
     )?;
     // An operator must name the group, so that this never moves the wrong one because the name was forgotten.
     let group = flags.group.as_deref().ok_or_else(|| {
@@ -115,10 +115,11 @@ fn target_of(verb: &str, flags: &Flags) -> Result<ResetTarget, CliError> {
 #[cfg(unix)]
 fn list(flags: &Flags, group: Option<&str>, out: &mut impl Write) -> Result<(), CliError> {
     let (data_dir, selection) = (&*flags.data_dir, &flags.selection);
+    let at_rest = encryption_of(data_dir, flags.key_file.as_ref())?;
     let logs = if group.is_none() && selection.stream.is_none() {
-        find_logs(data_dir, None, None)?
+        find_logs(data_dir, &at_rest, None, None)?
     } else {
-        selection.logs(data_dir)?
+        selection.logs(data_dir, &at_rest)?
     };
     let data = open_to_read(data_dir)?;
     let is_meant = |name: &str| group.map_or(true, |group| name == group);
@@ -283,7 +284,8 @@ fn reset(
     // A running broker blocks this before anything is read or written.
     let _lock = lock_stopped_broker(data_dir, "reset the consumer of")?;
     let data = open_data_dir(data_dir)?;
-    let logs = selection.logs(data_dir)?;
+    let at_rest = encryption_of(data_dir, flags.key_file.as_ref())?;
+    let logs = selection.logs(data_dir, &at_rest)?;
     if logs.len() > 1 && matches!(target, ResetTarget::Offset(_)) {
         return Err(CliError::Usage(format!(
             "the {} has {} partitions or levels, each with offsets of its own: pick one with `--partition <n>`, or use \

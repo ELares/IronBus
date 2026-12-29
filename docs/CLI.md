@@ -116,6 +116,18 @@ accept this one, or does not let it do what the command asked for.
 **Without TLS, everybody who can read the traffic can read the login, too.** See
 [TRANSPORT.md](TRANSPORT.md) for what TLS needs.
 
+### The key for encrypted messages (#780)
+
+If a broker encrypts its messages ([AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md)), the offline verbs that read or
+write some take the key as `serve` does: `--encryption-key-file <file>`, or `IRONBUS_ENCRYPTION_KEY_FILE` without the
+flag. The number of the key is in the data directory, so nobody has to give it. These verbs are `peek`, `dump`,
+`verify`, `repair`, `dlq` and `admin dlq-redrive`, `stream ls`, `info`, `create` and `bind`, and `group ls`, `info`
+and `reset` with `admin consumer-reset`. [Some of them](AT_REST_ENCRYPTION.md#commands-for-a-stopped-broker) also work
+without it.
+
+A missing key, another one than that of the broker, or a file that others have access to is exit `1`. Builds without
+the feature `encryption` refuse the flag.
+
 ### Memory-mode brokers and the offline verbs (#443, #444)
 
 A broker run with `serve --storage memory` keeps NO on-disk state: when it exits (cleanly or by
@@ -131,8 +143,8 @@ flash wear is the concern; see [`EDGE_TUNING.md`](EDGE_TUNING.md)).
 `--storage` itself is a `serve`-only flag. Every offline verb's strict parser rejects it as an
 unknown flag (a usage error, exit 1, before touching the filesystem), so `peek --storage memory`
 can never be mistaken for a working invocation; this rejection is pinned by a test. The offline
-verbs also read no `IRONBUS_*` environment variables, so an `IRONBUS_STORAGE=memory` in a unit
-env file cannot leak into them. The residual confusion case is honest and unchanged: pointing an offline
+verbs read none of the environment variables of `serve` but `IRONBUS_ENCRYPTION_KEY_FILE`, so an
+`IRONBUS_STORAGE=memory` in a unit env file cannot leak into them. The residual confusion case is honest and unchanged: pointing an offline
 verb's `--data-dir` at a directory that does not exist (for example, because the broker that
 "owned" it was a memory broker and never created one) is the ordinary exit 2 not-found.
 
@@ -643,6 +655,7 @@ server running. `--data-dir` is REQUIRED. Takes no positional arguments.
 | `--data-dir <dir>` | path | required | path | The data directory to read. |
 | `--from-offset <n>` (alias `--offset <n>`) | u64 | `0` | offset | Start showing records at this offset; earlier records are skipped. |
 | `--limit <n>` | u64 | `10` (`DEFAULT_PEEK_LIMIT`) | records | The maximum number of records to show. |
+| `--encryption-key-file <file>` | path | none | path | The key of the broker, if it encrypts the messages on the disk ([more](#the-key-for-encrypted-messages-780)). |
 | `--json` | flag (no value) | off (human text) | n/a | Emit one JSON object per record (NDJSON) instead of the human line. |
 
 ## `dump` (offline; Unix only in v1)
@@ -661,6 +674,7 @@ With `--dlq` it instead streams the dead letters of a stream, which is the same 
 | `--stream <name>`, `--partition <n>`, `--exchange <name>` | as for `dlq peek` | the default stream | n/a | Which dead letters are meant. Only valid with `--dlq`. |
 | `--raw` | flag (no value) | off | n/a | Show the on-disk frame rather than the decoded logical message: for a compressed record (#430), `bytes` is the STORED (descriptor + stream) length and no decode is attempted; for a raw-stored record it renders the same field set as the decoded form. Rejected with `--dlq`. |
 | `--require-dict` | flag (no value) | off | n/a | Fail strictly (exit 3) on a record whose compression dictionary is missing, instead of degrading to `decoded:false`. The `lz4` path never references a dictionary (its `dict_id` is always 0), so this only trips on a `zstd`-build dictionary record whose sidecar is absent. Rejected with `--dlq`. |
+| `--encryption-key-file <file>` | path | none | path | The key of the broker, if it encrypts the messages on the disk ([more](#the-key-for-encrypted-messages-780)). |
 
 Note: `dump` has NO `--from-offset`; it always starts at offset 0. Only `peek` accepts
 `--from-offset`/`--offset`.
@@ -775,6 +789,7 @@ REQUIRED. Takes no positional arguments.
 |------|-----------|---------|------|---------|
 | `--data-dir <dir>` | path | required | path | The data directory to repair. |
 | `--apply` | flag (no value) | off (read-only plan) | n/a | Perform the repair: take the exclusive lock, quarantine the corrupt span(s), truncate a torn or corrupt end, give up the damaged records. Omitted, nothing is written. |
+| `--encryption-key-file <file>` | path | none | path | The key of the broker, if it encrypts the messages on the disk ([more](#the-key-for-encrypted-messages-780)). Only needed with `--apply`. |
 | `--json` | flag (no value) | off (human text) | n/a | Emit the versioned `ironbus.cli.repair.v1` result object instead of the human report. |
 
 Without `--apply`, `repair` is `scrub` re-labeled: it opens the directory read-only, computes
@@ -956,6 +971,7 @@ running broker blocks them (exit `5`).
 | `--partition <n>` | u32 | all of them | all | Only the position in one partition, or in one level of a priority stream. `ls` needs `--stream` with it. |
 | `--to <target>` | string | required | `reset` | A `u64` offset, `earliest` (the oldest message that is left), or `latest` (the end, so that only new messages come). |
 | `--force`, `--yes` | flag | off | `purge`, `rm` | Really delete it. |
+| `--encryption-key-file <file>` | path | none | `ls`, `info`, `reset` | The key of the broker, if it encrypts the messages on the disk ([more](#the-key-for-encrypted-messages-780)). Only needed with `--storage-mode shared-wal`. |
 | `--json` | flag | off (human text) | all | One JSON object instead of text. |
 
 What to know before a **reset**:
@@ -1025,6 +1041,7 @@ running broker blocks them (exit `5`).
 | `--data-dir <dir>` | path | required | all | The data directory. |
 | `--partition <n>` | u32 | all of them | `info`, `purge` | Only one partition, or one level of a priority stream. |
 | `--force`, `--yes` | flag | off | `purge`, `rm` | Really delete it. Without the flag, the command says how many messages that would be, and exits `1`. |
+| `--encryption-key-file <file>` | path | none | `ls`, `info`, `create`, `bind` | The key of the broker, if it encrypts the messages on the disk ([more](#the-key-for-encrypted-messages-780)). `ls` and `info` only need it with `--storage-mode shared-wal`. |
 | `--json` | flag | off (human text) | all | One JSON object instead of text. |
 
 With `serve --storage-mode shared-wal`, all named streams share one log. `ls` and `info` read all of it to find
@@ -1093,6 +1110,7 @@ directory, so a running broker blocks them (exit `5`).
 | `--limit <n>` | u64 | none (all) | `peek` | The maximum number to show. |
 | `--keep-timestamps` | flag | off | `redrive` | Each message keeps the time at which it was first published. |
 | `--force`, `--yes` | flag | off | `purge` | Really delete them. |
+| `--encryption-key-file <file>` | path | none | all | The key of the broker, if it encrypts the messages on the disk ([more](#the-key-for-encrypted-messages-780)). `purge` also works without it. |
 | `--json` | flag | off (human text) | all | JSON instead of text: one object, or one per line for `peek`. |
 
 What to know before a **redrive**:

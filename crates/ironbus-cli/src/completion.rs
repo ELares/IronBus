@@ -132,7 +132,14 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
             Cmd {
                 name: "consumer-reset",
                 about: "The same as group reset",
-                flags: &["--data-dir", "--group", "--to", "--stream", "--partition"],
+                flags: &[
+                    "--data-dir",
+                    "--group",
+                    "--to",
+                    "--stream",
+                    "--partition",
+                    "--encryption-key-file",
+                ],
                 subs: &[],
             },
             Cmd {
@@ -144,6 +151,7 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
                     "--partition",
                     "--exchange",
                     "--keep-timestamps",
+                    "--encryption-key-file",
                 ],
                 subs: &[],
             },
@@ -157,19 +165,35 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
             Cmd {
                 name: "ls",
                 about: "List the groups of every stream",
-                flags: &["--data-dir", "--stream", "--partition"],
+                flags: &[
+                    "--data-dir",
+                    "--stream",
+                    "--partition",
+                    "--encryption-key-file",
+                ],
                 subs: &[],
             },
             Cmd {
                 name: "info",
                 about: "Show where a group is",
-                flags: &["--data-dir", "--stream", "--partition"],
+                flags: &[
+                    "--data-dir",
+                    "--stream",
+                    "--partition",
+                    "--encryption-key-file",
+                ],
                 subs: &[],
             },
             Cmd {
                 name: "reset",
                 about: "Move a group to an offset",
-                flags: &["--data-dir", "--to", "--stream", "--partition"],
+                flags: &[
+                    "--data-dir",
+                    "--to",
+                    "--stream",
+                    "--partition",
+                    "--encryption-key-file",
+                ],
                 subs: &[],
             },
             Cmd {
@@ -194,25 +218,25 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
             Cmd {
                 name: "ls",
                 about: "List the streams with their messages",
-                flags: &["--data-dir"],
+                flags: &["--data-dir", "--encryption-key-file"],
                 subs: &[],
             },
             Cmd {
                 name: "info",
                 about: "Show which messages a stream has",
-                flags: &["--data-dir", "--partition"],
+                flags: &["--data-dir", "--partition", "--encryption-key-file"],
                 subs: &[],
             },
             Cmd {
                 name: "create",
                 about: "Create a stream",
-                flags: &["--data-dir"],
+                flags: &["--data-dir", "--encryption-key-file"],
                 subs: &[],
             },
             Cmd {
                 name: "bind",
                 about: "Bind a subject to a stream",
-                flags: &["--data-dir"],
+                flags: &["--data-dir", "--encryption-key-file"],
                 subs: &[],
             },
             Cmd {
@@ -243,7 +267,7 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
             Cmd {
                 name: "ls",
                 about: "Count the dead letters of every stream",
-                flags: &["--data-dir"],
+                flags: &["--data-dir", "--encryption-key-file"],
                 subs: &[],
             },
             Cmd {
@@ -255,6 +279,7 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
                     "--partition",
                     "--exchange",
                     "--limit",
+                    "--encryption-key-file",
                 ],
                 subs: &[],
             },
@@ -267,6 +292,7 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
                     "--partition",
                     "--exchange",
                     "--keep-timestamps",
+                    "--encryption-key-file",
                 ],
                 subs: &[],
             },
@@ -280,6 +306,7 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
                     "--exchange",
                     "--force",
                     "--yes",
+                    "--encryption-key-file",
                 ],
                 subs: &[],
             },
@@ -288,7 +315,13 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
     Cmd {
         name: "peek",
         about: "Read records from a data dir (offline)",
-        flags: &["--data-dir", "--from-offset", "--offset", "--limit"],
+        flags: &[
+            "--data-dir",
+            "--from-offset",
+            "--offset",
+            "--limit",
+            "--encryption-key-file",
+        ],
         subs: &[],
     },
     Cmd {
@@ -303,6 +336,7 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
             "--exchange",
             "--raw",
             "--require-dict",
+            "--encryption-key-file",
         ],
         subs: &[],
     },
@@ -315,13 +349,13 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
     Cmd {
         name: "verify",
         about: "Verify data-dir integrity (offline)",
-        flags: &["--data-dir"],
+        flags: &["--data-dir", "--encryption-key-file"],
         subs: &[],
     },
     Cmd {
         name: "repair",
         about: "Repair a corrupt data dir (offline)",
-        flags: &["--data-dir", "--apply", "--force"],
+        flags: &["--data-dir", "--apply", "--force", "--encryption-key-file"],
         subs: &[],
     },
     Cmd {

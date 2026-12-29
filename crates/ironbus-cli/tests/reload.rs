@@ -104,3 +104,12 @@ fn a_reload_has_the_same_result_as_a_start() {
     assert_eq!(back.pop().unwrap(), applied(1000, "drop-oldest"));
     assert_eq!(back, ["config reload applied: log_level=info"]);
 }
+
+/// Whoever reads that the broker listens can stop it at once, and that is an ordinary stop.
+#[test]
+fn a_broker_can_be_stopped_as_soon_as_it_listens() {
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..10 {
+        Broker::start(dir.path(), &[]).stop();
+    }
+}

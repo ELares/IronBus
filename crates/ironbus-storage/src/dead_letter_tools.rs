@@ -14,7 +14,7 @@ use crate::dlq::{
 };
 use crate::fs::Filesystem;
 use crate::layout::SHARED_WAL_SUBDIR;
-use crate::log::{Append, Log, LogConfig};
+use crate::log::{Append, AtRestCrypto, Log, LogConfig};
 use crate::naming::{parse_segment_file_name, segment_file_name, segment_ids};
 use crate::offline::OfflineReader;
 use crate::quarantine::QUARANTINE_SUBDIR;
@@ -91,6 +91,15 @@ impl error::Error for RedriveError {
     }
 }
 
+/// How many dead letters there are in one place, without the damaged ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeadLetterCount {
+    /// All of them.
+    pub records: u64,
+    /// Those that were not put back into their stream yet.
+    pub not_redriven: u64,
+}
+
 /// What [`DeadLetterPlace::purge`] has deleted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeadLetterPurge {
@@ -158,13 +167,14 @@ impl DeadLetterPlace {
         }
     }
 
-    /// Opens the dead letters to read them. `None` if there are none. Creates nothing.
+    /// Opens the dead letters to read them. `None` if there are none. Creates nothing. Counting them takes no key.
     ///
     /// # Errors
     /// As [`OfflineReader::open`].
     pub fn open<F: Filesystem + Clone>(
         &self,
         data: &F,
+        at_rest: &AtRestCrypto,
     ) -> Result<Option<DeadLetters<F>>, StorageError> {
         let Some(dir) = self.log.dir(data)? else {
             return Ok(None);
@@ -185,7 +195,7 @@ impl DeadLetterPlace {
         // If that is after the end, somebody has removed the files since. None of the new ones was put back.
         let is_valid = position <= reader.durable_head().get();
         Ok(Some(DeadLetters {
-            reader,
+            reader: reader.with_at_rest(at_rest.clone()),
             redriven_up_to: if is_valid { position } else { 0 },
         }))
     }
@@ -204,12 +214,14 @@ impl DeadLetterPlace {
     pub fn redrive<F: Filesystem + Clone, C: Clock + Clone>(
         &self,
         data: &F,
+        at_rest: &AtRestCrypto,
         clock: &C,
         config: LogConfig,
         time: MessageTime,
     ) -> Result<RedriveOutcome, RedriveError> {
         let mut outcome = RedriveOutcome::default();
-        let Some(letters) = self.open(data).map_err(RedriveError::DeadLetters)? else {
+        let letters = self.open(data, at_rest);
+        let Some(letters) = letters.map_err(RedriveError::DeadLetters)? else {
             return Ok(outcome);
         };
         // This goes on after damaged dead letters, so somebody must have given them up.
@@ -239,7 +251,7 @@ impl DeadLetterPlace {
                 let (stream, _) = match &mut opened {
                     Some(opened) => opened,
                     none => {
-                        let opened = self.open_stream(data, clock, config, start);
+                        let opened = self.open_stream(data, at_rest, clock, config, start);
                         none.insert(opened.map_err(RedriveError::Stream)?)
                     }
                 };
@@ -273,11 +285,12 @@ impl DeadLetterPlace {
     fn open_stream<F: Filesystem + Clone, C: Clock + Clone>(
         &self,
         data: &F,
+        at_rest: &AtRestCrypto,
         clock: &C,
         config: LogConfig,
         redriven_up_to: u64,
     ) -> Result<Opened<F, C>, StorageError> {
-        let stream = Destination::open(&self.log, data, clock, config)?;
+        let stream = Destination::open(&self.log, data, at_rest, clock, config)?;
         // Without a note, the messages would go back again the next time. So this finds out if it cannot be written, for
         // example because there is no space for it.
         let mut note = self.open_note(data)?;
@@ -285,14 +298,19 @@ impl DeadLetterPlace {
         Ok((stream, note))
     }
 
-    /// Deletes the dead letters, also if they are too damaged to be read.
+    /// Deletes the dead letters, also if they are too damaged to be read, or if this is not their key.
     ///
     /// If this is interrupted, there can be some left. They then count as not put back yet.
     ///
     /// # Errors
     /// A storage error if a file cannot be deleted. It has the kind [`io::ErrorKind::InvalidInput`] if there is
-    /// something else than dead letters in the directory. Then nothing is deleted.
-    pub fn purge<F: Filesystem + Clone>(&self, data: &F) -> Result<DeadLetterPurge, StorageError> {
+    /// something else than dead letters in the directory. Then nothing is deleted. With encrypted records, only the key can
+    /// tell.
+    pub fn purge<F: Filesystem + Clone>(
+        &self,
+        data: &F,
+        at_rest: &AtRestCrypto,
+    ) -> Result<DeadLetterPurge, StorageError> {
         let mut outcome = DeadLetterPurge::default();
         let Some(dir) = self.log.dir(data)? else {
             return Ok(outcome);
@@ -317,12 +335,13 @@ impl DeadLetterPlace {
         {
             return Err(foreign().into());
         }
-        if let Ok(Some(letters)) = self.open(data) {
+        if let Ok(Some(letters)) = self.open(data, at_rest) {
+            let count = letters.count_records();
+            outcome.dlq_records = count.records;
+            outcome.not_redriven = count.not_redriven;
             let segments = segments.iter().map(|&id| letters.reader.read_segment(id));
             for record in segments.filter_map(Result::ok).flatten() {
-                let letter = decode_entry(&record).ok_or_else(foreign)?;
-                outcome.dlq_records += 1;
-                outcome.not_redriven += u64::from(!letters.is_redriven(&letter));
+                decode_entry(&record).ok_or_else(foreign)?;
             }
         }
         // The new ones get the same positions again, so without this they would count as put back.
@@ -372,30 +391,48 @@ impl<F: Filesystem> DeadLetters<F> {
         read_dead_letters(&self.reader)
     }
 
-    /// How many there are, without the damaged ones. Counting them takes no key: if they are encrypted, all records count,
-    /// because only the key would tell whether something else is among them.
+    /// Whether `letter` was put back into its stream.
+    #[must_use]
+    pub fn is_redriven(&self, letter: &DlqEntry) -> bool {
+        letter.dlq_offset.get() < self.redriven_up_to
+    }
+
+    /// How many there are. This takes no key: if they are encrypted, all records count, because only the key would tell whether
+    /// something else is among them.
     ///
     /// # Errors
     /// An IO error, or a decode error of a segment.
-    pub fn count(&self) -> Result<u64, StorageError> {
-        let mut count = 0;
+    pub fn count(&self) -> Result<DeadLetterCount, StorageError> {
+        let mut count = DeadLetterCount::default();
         for letter in self.read() {
             match letter {
-                Ok(_) => count += 1,
-                // Then the whole log is encrypted.
-                Err(StorageError::EncryptedSegmentNoKey { .. }) => {
-                    return Ok(self.reader.intact_records());
+                Ok(letter) => {
+                    count.records += 1;
+                    count.not_redriven += u64::from(!self.is_redriven(&letter));
                 }
+                // Then the whole log is encrypted.
+                Err(StorageError::EncryptedSegmentNoKey { .. }) => return Ok(self.count_records()),
                 Err(error) => return Err(error),
             }
         }
         Ok(count)
     }
 
-    /// Whether `letter` was put back into its stream.
-    #[must_use]
-    pub fn is_redriven(&self, letter: &DlqEntry) -> bool {
-        letter.dlq_offset.get() < self.redriven_up_to
+    /// Counts all records as dead letters. Their log is never compacted, so each has an offset of its own.
+    fn count_records(&self) -> DeadLetterCount {
+        DeadLetterCount {
+            records: self.reader.intact_records(),
+            not_redriven: self.records_not_redriven(),
+        }
+    }
+
+    fn records_not_redriven(&self) -> u64 {
+        let start = self.reader.earliest_retained().get();
+        let start = start.max(self.redriven_up_to);
+        let damaged = self.reader.damaged();
+        let damaged = damaged.map(|(range, _)| range.to.saturating_sub(range.from.max(start)));
+        let all = self.reader.durable_head().get().saturating_sub(start);
+        all.saturating_sub(damaged.sum())
     }
 
     /// Their log. It also knows what is damaged in it.
@@ -419,20 +456,23 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Destination<F, C> {
     fn open(
         log: &StreamLog,
         data: &F,
+        at_rest: &AtRestCrypto,
         clock: &C,
         config: LogConfig,
     ) -> Result<Destination<F, C>, StorageError> {
         let absent = || io::Error::new(io::ErrorKind::NotFound, "the stream does not exist");
+        let (clock, at_rest) = (clock.clone(), at_rest.clone());
         match log {
             StreamLog::Named(stream) if data.subdir_exists(SHARED_WAL_SUBDIR)? => {
                 let id = StreamId::named(stream).map_err(|_| absent())?;
-                let (mut shared, _) = SharedWal::open(data, clock.clone(), config)?;
+                let (mut shared, _) = SharedWal::open_with_at_rest(data, clock, config, at_rest)?;
                 shared.declare(&id).map_err(|_| absent())?;
                 Ok(Destination::Shared(shared, id))
             }
             log => {
                 let dir = log.dir(data)?.ok_or_else(absent)?;
-                Ok(Destination::Own(Log::open(dir, clock.clone(), config)?))
+                let log = Log::open_with_at_rest(dir, clock, config, at_rest)?;
+                Ok(Destination::Own(log))
             }
         }
     }
@@ -583,7 +623,8 @@ mod tests {
             time: MessageTime,
         ) -> Result<RedriveOutcome, RedriveError> {
             let clock = ManualClock::at_unix_millis(NOW);
-            self.place.redrive(&self.data, &clock, config, time)
+            self.place
+                .redrive(&self.data, &AtRestCrypto::default(), &clock, config, time)
         }
 
         /// How many dead letters are put back now, and how many were before.
@@ -593,7 +634,10 @@ mod tests {
         }
 
         fn dead_letters(&self) -> usize {
-            let letters = self.place.open(&self.data).unwrap();
+            let letters = self
+                .place
+                .open(&self.data, &AtRestCrypto::default())
+                .unwrap();
             letters.map_or(0, |letters| letters.read().count())
         }
 
@@ -799,7 +843,9 @@ mod tests {
                 RedriveOutcome::default()
             );
             assert_eq!(
-                rig.place.purge(&rig.data).unwrap(),
+                rig.place
+                    .purge(&rig.data, &AtRestCrypto::default())
+                    .unwrap(),
                 DeadLetterPurge::default()
             );
             assert!(!dir.subdir_exists(DLQ_SUBDIR).unwrap());
@@ -811,7 +857,9 @@ mod tests {
                 RedriveOutcome::default()
             );
             assert_eq!(
-                rig.place.purge(&rig.data).unwrap(),
+                rig.place
+                    .purge(&rig.data, &AtRestCrypto::default())
+                    .unwrap(),
                 DeadLetterPurge::default()
             );
         }
@@ -1074,7 +1122,12 @@ mod tests {
                 not_redriven: 1,
                 segments_removed: 1,
             };
-            assert_eq!(rig.place.purge(&rig.data).unwrap(), expected);
+            assert_eq!(
+                rig.place
+                    .purge(&rig.data, &AtRestCrypto::default())
+                    .unwrap(),
+                expected
+            );
             assert_eq!(rig.dead_letters(), 0);
             assert!(DeadLetterPlace::all(&rig.data).unwrap().is_empty());
             assert!(!copies.exists("copy").unwrap());
@@ -1101,7 +1154,10 @@ mod tests {
             let other = DeadLetterPlace::new(rig.place.log.clone(), "copy").unwrap();
             let dir = rig.place.log.create_dir(&rig.data).subdir("copy").unwrap();
             dir.create_new("notes").unwrap();
-            assert_eq!(other.purge(&rig.data).unwrap(), DeadLetterPurge::default());
+            assert_eq!(
+                other.purge(&rig.data, &AtRestCrypto::default()).unwrap(),
+                DeadLetterPurge::default()
+            );
             assert!(dir.exists("notes").unwrap());
 
             let mut log = Log::open(dir.clone(), ManualClock::new(), LogConfig::default()).unwrap();
@@ -1117,7 +1173,9 @@ mod tests {
             drop(log);
             let refuses = || {
                 let before = dir.list().unwrap();
-                let error = other.purge(&rig.data).unwrap_err();
+                let error = other
+                    .purge(&rig.data, &AtRestCrypto::default())
+                    .unwrap_err();
                 let is_refused = matches!(&error, StorageError::Io(e) if e.kind() == io::ErrorKind::InvalidInput);
                 assert!(is_refused, "{error}");
                 assert_eq!(dir.list().unwrap(), before);
@@ -1131,7 +1189,7 @@ mod tests {
             refuses();
             streams.remove("file").unwrap();
             let _ = dir.remove_subdir("streams");
-            other.purge(&rig.data).unwrap();
+            other.purge(&rig.data, &AtRestCrypto::default()).unwrap();
             assert!(dir.list().unwrap().is_empty());
         }
     }
@@ -1182,7 +1240,7 @@ mod tests {
         let (fs, control) = FaultFs::new(InMemoryFs::new());
         let rig = six_put_back(fs.clone(), is_damaged);
         control.stop_after(control.change_count() + changes);
-        let purged = rig.place.purge(&fs);
+        let purged = rig.place.purge(&fs, &AtRestCrypto::default());
         let context = format!("{changes} changes, {written:b} written");
         fs.inner().simulate_power_loss_with(written);
         let rig = Rig {

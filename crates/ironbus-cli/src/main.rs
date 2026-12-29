@@ -125,7 +125,7 @@ use ironbus_proto::message::PubBody;
 use ironbus_server::clock::SystemClock;
 use ironbus_server::obs::LogLevel;
 use login::LoginFlags;
-use selection::Selection;
+use selection::{Flags, Selection, KEY_FILE};
 // The metadata-cluster CLI surface (#684, V2-C1). `ClusterConfig` is constructed by the
 // cross-platform serve flag parser (and named in the platform-independent unit tests), so it is
 // imported unconditionally; `ClusterRuntime`/`RuntimeError` are only STARTED on the Unix serve
@@ -6319,6 +6319,16 @@ fn reserved_tls_flag_refusal(flag: &str) -> CliError {
     ))
 }
 
+/// The refusal of a key by a build that has no use for it (#780).
+fn cannot_encrypt() -> CliError {
+    CliError::Usage(
+        "this build cannot encrypt the messages on the disk or read encrypted ones, because it was made without the feature \
+         `encryption`. Take one that was made with it (`cargo build --features encryption`), or leave out \
+         `--encryption-key-file` and `--encryption-key-id`."
+            .to_string(),
+    )
+}
+
 /// The file with the key for encryption at rest (#780), and the number of this key, or `None` if nothing is to be encrypted.
 ///
 /// # Errors
@@ -6335,12 +6345,7 @@ fn resolve_encryption_key(
         return Ok(None);
     }
     if cfg!(not(feature = "encryption")) {
-        return Err(CliError::Usage(
-            "this build cannot encrypt the messages on the disk, because it was made without the feature `encryption`. \
-             Take one that was made with it (`cargo build --features encryption`), or leave out \
-             `--encryption-key-file` and `--encryption-key-id`."
-                .to_string(),
-        ));
+        return Err(cannot_encrypt());
     }
     let (Some(key_file), Some(key_id)) = (key_file, key_id) else {
         return Err(CliError::Usage(
@@ -8400,6 +8405,20 @@ fn run_broker<F: Filesystem + Clone + 'static>(
     // green and hanging readyz), so an orchestrator restarts a node whose disk has stalled. `0` disables
     // it. The bound is generous (default 30 s) so a slow-but-progressing fsync never false-trips.
     shared.set_actor_watchdog_bound(config.actor_watchdog_bound_ms.saturating_mul(1_000_000));
+    // The accept loop looks at it about every 50 ms. SIGINT and SIGTERM set it (#195). After that, the broker saves the
+    // position of every group, so that nothing comes again that was confirmed.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    // Set before `shutdown`. So `/readyz` says 503 before the broker stops taking connections, and an orchestrator sends
+    // nothing new here (#637). The health server answers until the very end, see `health_shutdown`.
+    let draining = Arc::new(AtomicBool::new(false));
+    // Before the broker says that it listens. Whoever reads that can stop it at once.
+    let signal_thread = spawn_signal_thread(
+        &shutdown,
+        &draining,
+        shared.clone(),
+        reload.cloned(),
+        audit.clone(),
+    )?;
     let listener = TcpListener::bind(addr)
         .map_err(|e| CliError::Internal(format!("cannot bind {addr}: {e}")))?;
     let local = listener
@@ -8495,23 +8514,6 @@ fn run_broker<F: Filesystem + Clone + 'static>(
              redeliver forever and is never dead-lettered"
         )?;
     }
-    // The shared shutdown flag the serve loop polls. The wire serve uses a non-blocking accept that
-    // re-checks this flag every ~50 ms (its ACCEPT_POLL), so flipping it breaks the accept loop
-    // within a bounded time rather than only after the next connection. The SIGINT/SIGTERM signal
-    // path flips it for a graceful stop (#195); the broker then stops accepting and, on exit below,
-    // flushes every group's committed cursor so a restart does not redeliver acked messages.
-    // Durability across an ABRUPT termination still holds (every ack is fsynced first); the stop path
-    // additionally makes a CLEAN operator stop non-redelivering by flushing the lagging cursor. SIGHUP
-    // is handled by the SAME thread as a live config re-read (#380), never a stop.
-    let shutdown = Arc::new(AtomicBool::new(false));
-    // The SIGTERM-DRAIN readiness gate (#637, V2-M7), SEPARATE from `shutdown`: on a stop signal the
-    // signal thread flips `draining` FIRST (so `/readyz` sheds 503 and an orchestrator stops routing
-    // new work here), THEN flips `shutdown` (so the wire accept loop stops accepting). This ordering —
-    // STOP ACCEPTING (be removed as a target) BEFORE STOP SERVING (drain in-flight) — is the #637
-    // invariant: in-flight produce/consume/ack are not dropped under a k8s-style rolling stop. The
-    // health server reads `draining` and KEEPS SERVING through the drain (it has its own
-    // `health_shutdown` flag below), so the 503 is observable rather than a refused connection.
-    let draining = Arc::new(AtomicBool::new(false));
     // A health-server shutdown flag DISTINCT from the wire `shutdown`: the health server must keep
     // answering (503 while draining) AFTER the wire loop stops and THROUGH the drain, so it is stopped
     // only at the very end (after the drain completes). The legacy behavior tore the health server down
@@ -8524,13 +8526,6 @@ fn run_broker<F: Filesystem + Clone + 'static>(
     audit.emit(&ironbus_server::audit::AuditEvent::ConfigChange {
         summary: "startup".to_string(),
     });
-    let signal_thread = spawn_signal_thread(
-        &shutdown,
-        &draining,
-        shared.clone(),
-        reload.cloned(),
-        audit.clone(),
-    )?;
 
     // The monotonic clock the liveness watchdog (#95) measures against. ONE clock instance is shared
     // (cloned, so every clone reports from the SAME monotonic origin) between the wire accept loop
@@ -9256,10 +9251,24 @@ fn open_memory_engine(
     )
 }
 
-/// Loads the key for encryption at rest (#780), if there is one.
+/// Reads a key for encryption at rest (#780).
 ///
 /// # Errors
 /// [`CliError::Usage`] if others have access to the file, or if there is no key in it.
+#[cfg(all(unix, feature = "encryption"))]
+fn read_encryption_key(
+    path: &str,
+    audit: Option<&ironbus_server::audit::AuditEmitter>,
+) -> Result<ironbus_storage::crypto::AeadKey, CliError> {
+    strict_mode_check_secret_file_audited(path, audit)?;
+    ironbus_storage::crypto::load_key_file(Path::new(path))
+        .map_err(|e| CliError::Usage(format!("cannot use the key in `{path}`: {e}")))
+}
+
+/// Loads the key for encryption at rest (#780), if there is one.
+///
+/// # Errors
+/// As [`read_encryption_key`].
 #[cfg(unix)]
 fn load_encryption_key(
     config: &ServeConfig,
@@ -9267,9 +9276,7 @@ fn load_encryption_key(
 ) -> Result<AtRestCrypto, CliError> {
     #[cfg(feature = "encryption")]
     if let Some((path, key_id)) = &config.encryption_key {
-        strict_mode_check_secret_file_audited(path, audit)?;
-        let key = ironbus_storage::crypto::load_key_file(Path::new(path))
-            .map_err(|e| CliError::Usage(format!("cannot use the key in `{path}`: {e}")))?;
+        let key = read_encryption_key(path, audit)?;
         return Ok(AtRestCrypto::with_key(*key_id, key));
     }
     let _ = (config, audit);
@@ -9624,6 +9631,7 @@ fn cmd_admin(health_addr: &str, out: &mut impl Write) -> Result<(), CliError> {
 /// segment chain (corrupt), or an IO failure (internal).
 fn run_peek(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut data_dir: Option<String> = None;
+    let mut key_file = None;
     let mut from_offset: u64 = 0;
     let mut limit: u64 = DEFAULT_PEEK_LIMIT;
     let mut json = false;
@@ -9647,6 +9655,7 @@ fn run_peek(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
                 json = true;
                 i += 1;
             }
+            KEY_FILE => key_file = Some(take_value(KEY_FILE, args, &mut i)?),
             flag if flag.starts_with("--") => {
                 return Err(CliError::Usage(format!("unknown flag `{flag}` for peek")));
             }
@@ -9664,6 +9673,7 @@ fn run_peek(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     // missing dictionary.
     cmd_inspect(
         Path::new(&data_dir),
+        key_file.as_ref(),
         from_offset,
         Some(limit),
         json,
@@ -9679,6 +9689,7 @@ fn run_peek(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
 /// As [`run_peek`].
 fn run_dump(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut data_dir: Option<String> = None;
+    let mut key_file = None;
     let mut limit: Option<u64> = None;
     let mut json = false;
     let mut dlq = false;
@@ -9724,6 +9735,7 @@ fn run_dump(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
                 require_dict = true;
                 i += 1;
             }
+            KEY_FILE => key_file = Some(take_value(KEY_FILE, args, &mut i)?),
             flag if flag.starts_with("--") => {
                 return Err(CliError::Usage(format!("unknown flag `{flag}` for dump")));
             }
@@ -9757,10 +9769,19 @@ fn run_dump(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         ));
     }
     if dlq {
-        return dead_letters::peek(Path::new(&data_dir), &selection, limit, json, out);
+        let flags = Flags {
+            data_dir: data_dir.into(),
+            selection,
+            limit,
+            json,
+            key_file,
+            ..Flags::default()
+        };
+        return dead_letters::peek(&flags, out);
     }
     cmd_inspect(
         Path::new(&data_dir),
+        key_file.as_ref(),
         0,
         limit,
         json,
@@ -9822,6 +9843,7 @@ fn run_scrub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
 /// or quarantined (`--apply`) real data-loss corruption (a torn-tail-only result stays exit 0).
 fn run_repair(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut data_dir: Option<String> = None;
+    let mut key_file = None;
     let mut json = false;
     let mut apply = false;
     let mut force = false;
@@ -9841,6 +9863,7 @@ fn run_repair(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
                 force = true;
                 i += 1;
             }
+            KEY_FILE => key_file = Some(take_value(KEY_FILE, args, &mut i)?),
             flag if flag.starts_with("--") => {
                 return Err(CliError::Usage(format!("unknown flag `{flag}` for repair")));
             }
@@ -9870,7 +9893,7 @@ fn run_repair(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
                 .to_string(),
         ));
     }
-    cmd_repair(Path::new(&data_dir), apply, json, out)
+    cmd_repair(Path::new(&data_dir), key_file.as_ref(), apply, json, out)
 }
 
 /// Parses and runs `verify` (#601, M6-I17): the first-class READ-ONLY offline fsck. CRC-validates
@@ -9883,6 +9906,7 @@ fn run_repair(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
 /// otherwise (see [`cmd_verify`]).
 fn run_verify(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut data_dir: Option<String> = None;
+    let mut key_file = None;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -9892,6 +9916,7 @@ fn run_verify(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
                 json = true;
                 i += 1;
             }
+            KEY_FILE => key_file = Some(take_value(KEY_FILE, args, &mut i)?),
             flag if flag.starts_with("--") => {
                 return Err(CliError::Usage(format!("unknown flag `{flag}` for verify")));
             }
@@ -9904,7 +9929,7 @@ fn run_verify(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     }
     let data_dir = data_dir
         .ok_or_else(|| CliError::Usage("verify requires `--data-dir <dir>`".to_string()))?;
-    cmd_verify(Path::new(&data_dir), json, out)
+    cmd_verify(Path::new(&data_dir), key_file.as_ref(), json, out)
 }
 
 /// Parses and runs `bench` (#94): the publish / subscribe / round-trip load generator with the
@@ -10171,6 +10196,7 @@ struct InspectPayload {
 #[cfg(unix)]
 fn cmd_inspect(
     data_dir: &Path,
+    key_file: Option<&String>,
     from_offset: u64,
     limit: Option<u64>,
     json: bool,
@@ -10179,6 +10205,7 @@ fn cmd_inspect(
 ) -> Result<(), CliError> {
     let reader = OfflineReader::open(StdFs::read_only(data_dir.to_path_buf()))
         .map_err(|e| map_offline_err(data_dir, &e))?;
+    let reader = reader.with_at_rest(selection::encryption_of(data_dir, key_file)?);
     let resolver = inspect_dict_resolver(data_dir);
     let mut shown: u64 = 0;
     'segments: for &id in reader.segment_ids() {
@@ -10561,7 +10588,7 @@ fn escape_json(value: &str) -> String {
 
 /// Maps an offline-reader storage error to the frozen offline exit-code scheme: a missing data
 /// directory is not-found (2), a broken segment chain or an undecodable header is corruption
-/// (4), and anything else is an internal failure (70).
+/// (4), a missing or wrong key is a usage error (1), and anything else is an internal failure (70).
 #[cfg(unix)]
 fn map_offline_err(data_dir: &Path, e: &StorageError) -> CliError {
     let at = data_dir.display();
@@ -10582,6 +10609,15 @@ fn map_offline_err(data_dir: &Path, e: &StorageError) -> CliError {
             CliError::Corrupt(format!("corrupt data directory at {at}: {e}"))
         }
         StorageError::Io(io) => CliError::Internal(format!("reading {at}: {io}")),
+        // Whoever has the right key can do it.
+        StorageError::EncryptedSegmentNoKey { .. } => CliError::Usage(format!(
+            "cannot read {at}: {e}. Name the file with the key (`{KEY_FILE}`)"
+        )),
+        #[cfg(feature = "encryption")]
+        StorageError::Decrypt {
+            error: ironbus_storage::crypto::DecryptError::WrongKey(_),
+            ..
+        } => CliError::Usage(format!("cannot read {at}: {e}")),
         other => CliError::Internal(format!("reading {at}: {other}")),
     }
 }
@@ -10698,8 +10734,14 @@ impl VerifyReport {
 /// future layout marker blocks the open. It is the read-only twin of `repair`: it detects + reports, never
 /// repairs.
 #[cfg(unix)]
-fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), CliError> {
+fn cmd_verify(
+    data_dir: &Path,
+    key_file: Option<&String>,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
     let fs = selection::open_to_read(data_dir)?;
+    let at_rest = selection::encryption_of(data_dir, key_file)?;
     // 1) The segment integrity scan: read-only, the same plan `scrub` computes (so the two agree). And
     // 3) every consumer cursor, validated against the durable range of its log. A cursor past the end
     //    is a cursor-vs-log mismatch the broker would clamp on next start; verify reports it.
@@ -10717,7 +10759,7 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
     })?;
     // If all named streams share one log, there are no messages next to their cursors, so the scan has not found these.
     if !plan.is_missing_records(SHARED_WAL_SUBDIR) {
-        match StreamLog::in_shared_log(&fs) {
+        match StreamLog::in_shared_log(&fs, &at_rest) {
             Ok(streams) => {
                 for (log, range) in streams.into_iter().flatten() {
                     if let Some(dir) = log.dir(&fs)? {
@@ -10748,8 +10790,8 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
         if plan.is_unreadable(&place.path()) {
             continue;
         }
-        if let Some(letters) = place.open(&fs).map_err(map_err)? {
-            dlq_records += letters.count().map_err(map_err)?;
+        if let Some(letters) = place.open(&fs, &at_rest).map_err(map_err)? {
+            dlq_records += letters.count().map_err(map_err)?.records;
         }
     }
     let logs = find_logs(fs)
@@ -10969,8 +11011,13 @@ fn write_verify_json(
 /// positioned IO the Windows path does not yet implement). The stub consumes every parameter so the
 /// Windows `-D warnings` build stays clean (the #99/#288 cfg(not(unix)) field-read footgun).
 #[cfg(not(unix))]
-fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), CliError> {
-    let _ = (data_dir, json, out);
+fn cmd_verify(
+    data_dir: &Path,
+    key_file: Option<&String>,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let _ = (data_dir, key_file, json, out);
     Err(CliError::Internal(
         "ironbus verify requires a Unix host in v1: on-disk storage is Unix-only".to_string(),
     ))
@@ -11023,10 +11070,12 @@ fn cmd_scrub(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), Cl
 #[cfg(unix)]
 fn cmd_repair(
     data_dir: &Path,
+    key_file: Option<&String>,
     apply: bool,
     json: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let at_rest = selection::encryption_of(data_dir, key_file)?;
     if !apply {
         // Read-only by default: the plan, computed exactly as scrub computes it, changing nothing.
         let plan = ScrubPlan::scan(data_dir, |_, _| Ok(()))?;
@@ -11092,7 +11141,8 @@ fn cmd_repair(
             },
             ..LogConfig::default()
         };
-        match ironbus_storage::log::Log::open(fs, SystemClock::new(), config) {
+        let clock = SystemClock::new();
+        match ironbus_storage::log::Log::open_with_at_rest(fs, clock, config, at_rest.clone()) {
             Ok(recovered) => {
                 let damaged = recovered.damaged().into_iter();
                 plan.add(
@@ -11739,11 +11789,12 @@ fn cmd_scrub(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), Cl
 #[cfg(not(unix))]
 fn cmd_repair(
     data_dir: &Path,
+    key_file: Option<&String>,
     apply: bool,
     json: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let _ = (data_dir, apply, json, out);
+    let _ = (data_dir, key_file, apply, json, out);
     Err(CliError::Internal(
         "ironbus repair requires a Unix host in v1: on-disk storage is Unix-only".to_string(),
     ))
@@ -12363,6 +12414,7 @@ fn read_on_disk_format_version(data_dir: &Path) -> Result<Option<u8>, CliError> 
 #[cfg(not(unix))]
 fn cmd_inspect(
     data_dir: &Path,
+    key_file: Option<&String>,
     from_offset: u64,
     limit: Option<u64>,
     json: bool,
@@ -12371,6 +12423,7 @@ fn cmd_inspect(
 ) -> Result<(), CliError> {
     let _ = (
         data_dir,
+        key_file,
         from_offset,
         limit,
         json,
@@ -15263,7 +15316,7 @@ mod tests {
         let mut buf = Vec::new();
         // The read-only plan reports the same data loss as scrub and returns exit 3, but mutates
         // NOTHING: no quarantine, no truncation.
-        let e = cmd_repair(&dir, false, false, &mut buf).unwrap_err();
+        let e = cmd_repair(&dir, None, false, false, &mut buf).unwrap_err();
         assert_eq!(e.exit_code(), EXIT_HANDLED_CORRUPTION, "{e}");
         let text = String::from_utf8(buf).unwrap();
         assert!(text.contains("read-only plan"), "labels the plan: {text}");
@@ -15294,7 +15347,7 @@ mod tests {
         plant_corrupt_body(&dir);
         let damaged = std::fs::read(&seg).unwrap();
         let mut buf = Vec::new();
-        let e = cmd_repair(&dir, true, false, &mut buf).unwrap_err();
+        let e = cmd_repair(&dir, None, true, false, &mut buf).unwrap_err();
         // Exit 3: it quarantined real data loss.
         assert_eq!(e.exit_code(), EXIT_HANDLED_CORRUPTION, "{e}");
         let text = String::from_utf8(buf).unwrap();
@@ -15366,7 +15419,7 @@ mod tests {
         let held = dirlock::DirLock::acquire(&dir).unwrap();
         let before = dir_snapshot(&dir);
         let mut buf = Vec::new();
-        let e = cmd_repair(&dir, true, false, &mut buf).unwrap_err();
+        let e = cmd_repair(&dir, None, true, false, &mut buf).unwrap_err();
         // Exit 5 (unreachable): repair refuses to touch a live broker's data dir, and changes
         // nothing (the lock blocked it before recovery ran).
         assert_eq!(e.exit_code(), EXIT_UNREACHABLE, "{e}");
@@ -15389,7 +15442,7 @@ mod tests {
         let dir = make_data_dir("repaircleanapply", 5);
         // A clean dir: --apply takes the lock, runs recovery (which truncates nothing), and exits 0.
         let mut buf = Vec::new();
-        cmd_repair(&dir, true, false, &mut buf).unwrap();
+        cmd_repair(&dir, None, true, false, &mut buf).unwrap();
         let text = String::from_utf8(buf).unwrap();
         assert!(text.contains("is clean"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -15428,7 +15481,7 @@ mod tests {
         let dir = make_data_dir("verifyclean", 5);
         let before = dir_snapshot(&dir);
         let mut buf = Vec::new();
-        cmd_verify(&dir, false, &mut buf).unwrap(); // exit 0
+        cmd_verify(&dir, None, false, &mut buf).unwrap(); // exit 0
         let text = String::from_utf8(buf).unwrap();
         assert!(text.contains("is clean"), "clean report: {text}");
         // READ-ONLY: not a single byte changed, and no quarantine subdir was created.
@@ -15454,7 +15507,7 @@ mod tests {
         let before = dir_snapshot(&dir);
         // --json so the structured report is machine-checkable.
         let mut buf = Vec::new();
-        cmd_verify(&dir, true, &mut buf).unwrap(); // exit 0: torn-tail-only stays clean
+        cmd_verify(&dir, None, true, &mut buf).unwrap(); // exit 0: torn-tail-only stays clean
         let text = String::from_utf8(buf).unwrap();
         assert!(
             text.contains("\"schema\":\"ironbus.cli.verify.v1\""),
@@ -15488,7 +15541,7 @@ mod tests {
         plant_corrupt_body(&dir);
         let before = dir_snapshot(&dir);
         let mut buf = Vec::new();
-        let e = cmd_verify(&dir, true, &mut buf).unwrap_err();
+        let e = cmd_verify(&dir, None, true, &mut buf).unwrap_err();
         assert_eq!(e.exit_code(), EXIT_HANDLED_CORRUPTION, "{e}");
         let text = String::from_utf8(buf).unwrap();
         // The corruption is reported WITH its segment + byte offset span ending at EOF.
@@ -15545,7 +15598,7 @@ mod tests {
         plant_cursor_at(&dir, "orders", 999);
         let before = dir_snapshot(&dir);
         let mut buf = Vec::new();
-        let e = cmd_verify(&dir, true, &mut buf).unwrap_err();
+        let e = cmd_verify(&dir, None, true, &mut buf).unwrap_err();
         // Exit 3 even though the LOG itself is clean: a cursor mismatch is an integrity finding.
         assert_eq!(e.exit_code(), EXIT_HANDLED_CORRUPTION, "{e}");
         let text = String::from_utf8(buf).unwrap();
@@ -15574,7 +15627,7 @@ mod tests {
             std::env::temp_dir().join(format!("ironbus-cli-verifyabsent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut buf = Vec::new();
-        let e = cmd_verify(&dir, false, &mut buf).unwrap_err();
+        let e = cmd_verify(&dir, None, false, &mut buf).unwrap_err();
         assert_eq!(e.exit_code(), EXIT_NOT_FOUND, "{e}");
     }
 
@@ -15694,7 +15747,7 @@ mod tests {
         );
         // The repaired dir now verifies CLEAN, proving a consistent prefix.
         let mut vbuf = Vec::new();
-        cmd_verify(&dir, false, &mut vbuf).unwrap();
+        cmd_verify(&dir, None, false, &mut vbuf).unwrap();
         assert!(
             String::from_utf8(vbuf).unwrap().contains("is clean"),
             "the repaired dir verifies clean"
