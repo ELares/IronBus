@@ -20,7 +20,10 @@ losses in [the `ironbus.loss-report.v1` schema](schemas/loss-report.v1.md).
   confirms them, whatever the level is.
 - The broker writes what several producers send at the same time with one `fdatasync` (group commit,
   #177). If the messages are for several streams, each of their logs needs one, and these run at the
-  same time if the disk is slow (#1193). That makes syncing cheaper, and changes nothing about the
+  same time if the disk is slow (#1193). If an `fdatasync` takes 0.2 ms or more, the next one waits a
+  moment for the producers that have just got their answers, because most of them send the next
+  message at once: for as long as it saves more time than it costs, and at most for half of the time
+  that an `fdatasync` takes, or 1 ms. That makes syncing cheaper, and changes nothing about the
   promise: each message is confirmed after the `fdatasync` that covers it.
 
 ---

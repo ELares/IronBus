@@ -70,11 +70,13 @@ use std::sync::mpsc::{
     sync_channel, Receiver, RecvError, RecvTimeoutError, SyncSender, TryRecvError,
 };
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod named;
+mod returning;
 
 use named::{wait_for_more, NamedPublishes};
+use returning::Returning;
 
 use crate::cluster::client_ack::{ClientAckGate, ClusterProduceRouting};
 use crate::cluster::dataplane::{AckDisposition, FollowerReadOutcome};
@@ -2906,6 +2908,26 @@ where
     }
 }
 
+/// Waits for the next command, for at most `limit`, and appends it if it is a message. Returns any other one.
+fn take_message<F: Filesystem, C: Clock + Clone>(
+    limit: Duration,
+    rx: &Receiver<Command<F, C>>,
+    engine: &mut Engine<F, C>,
+    batch: &mut impl ProduceBatch<F, C>,
+    named: &mut NamedPublishes,
+    queue_room: &QueueRoom,
+) -> Option<Command<F, C>> {
+    match rx.recv_timeout(limit) {
+        Ok(Command::Publish(publish, bytes)) => {
+            process_publish(engine, batch, named, publish);
+            queue_room.give_back(bytes);
+            None
+        }
+        Ok(Command::Wake) | Err(_) => None,
+        Ok(other) => Some(other),
+    }
+}
+
 /// The next command, if there is one already. No sync runs, so a [`Command::Wake`] is about one that has been dealt with.
 fn command_at_hand<F: Filesystem, C: Clock + Clone>(
     rx: &Receiver<Command<F, C>>,
@@ -2945,6 +2967,7 @@ where
     let mut pipeline = Pipeline {
         parked: VecDeque::new(),
         in_flight: None,
+        returning: Returning::default(),
         next_seq: 0,
         req_tx: Some(rig.req_tx),
         done_rx: rig.done_rx,
@@ -2995,7 +3018,11 @@ where
             // Before EACH command: a `try_recv` on an empty channel is a few nanoseconds, and this
             // is what bounds the disk's idle time to ~one command instead of one pass (L8) — the
             // instant a barrier returns, the very next command boundary dispatches the successor.
+            // If that waits for more messages, it does not wait for the end of a long pass.
             pipeline.poll_completions(&mut engine);
+            if pipeline.returning.may_wait() && !pipeline.parked.is_empty() {
+                pipeline.issue_if_due(&mut engine);
+            }
             match cmd {
                 // E1: the SAME admission + append as the legacy arm (`process_publish` is shared);
                 // only the park sink differs: the reply is stamped with its covering target and
@@ -3127,6 +3154,8 @@ struct Pipeline<'a, F: Filesystem, C: Clock + Clone> {
     parked: VecDeque<ParkedAck>,
     /// The at-most-one outstanding barrier (INV-3).
     in_flight: Option<InFlight>,
+    /// The producers that will probably be back soon. If syncs are slow, the next one waits for them.
+    returning: Returning,
     /// The dispatch sequence counter (monotone; echoed by the flusher).
     next_seq: u64,
     /// The barrier-job channel's send half; `None` only after [`Pipeline::join_flusher`] dropped
@@ -3212,10 +3241,21 @@ where
                 engine.complete_async_commit(&flight.commit, done.fsync_nanos);
                 // (3) Dispatch the NEXT barrier BEFORE any bookkeeping or ack fan-out (L11): the
                 // disk idles only for the length of this call, and the window appended during the
-                // completed flight is already staged behind its own ticket.
-                self.maybe_issue(engine);
+                // completed flight is already staged behind its own ticket. But if syncs are slow, it
+                // may be better to wait until the producers of these messages are back.
+                let end = Instant::now();
+                let waits = self.returning.next_waits(done.fsync_nanos);
+                if !waits {
+                    self.maybe_issue(engine);
+                }
                 // (4) Release the FIFO prefix the completed barrier covered (INV-1).
-                self.release_ready(engine);
+                let answered = self.release_ready(engine);
+                if waits {
+                    let waiting = self.parked.len();
+                    self.returning
+                        .wait_for(answered, end, done.fsync_nanos, waiting);
+                    self.issue_if_due(engine);
+                }
                 // (5) The once-per-commit tail (retention reap + sweeps), AFTER dispatch and
                 // release so bookkeeping never idles the disk or the producers.
                 engine.commit_tail_after_async_completion();
@@ -3263,8 +3303,10 @@ where
     /// reached — the ONLY release path (INV-1): a non-Fatal reply is sent from here and nowhere
     /// else, and `durable_offset` advances only after a RETURNED successful barrier (a completed
     /// flusher fdatasync, an inline `Log::sync`, or a roll's seal). INV-4 makes the prefix drain
-    /// exact: targets are non-decreasing, so the first uncovered entry ends the sweep.
-    fn release_ready(&mut self, engine: &mut Engine<F, C>) {
+    /// exact: targets are non-decreasing, so the first uncovered entry ends the sweep. Returns how many producers have got an
+    /// answer.
+    fn release_ready(&mut self, engine: &mut Engine<F, C>) -> usize {
+        let mut answered = 0;
         let durable = engine.durable_offset();
         while self
             .parked
@@ -3272,7 +3314,7 @@ where
             .is_some_and(|p| p.covering_target <= durable)
         {
             let Some(p) = self.parked.pop_front() else {
-                return;
+                break;
             };
             // A Level-0 (no-ack) parked produce carries no reply channel (#495): durable now,
             // but the producer fired and forgot, so send nothing.
@@ -3280,6 +3322,16 @@ where
                 continue;
             };
             let _ = reply.send(released_outcome(p.outcome));
+            answered += 1;
+        }
+        answered
+    }
+
+    /// Starts the next sync ([`Pipeline::maybe_issue`]), unless it waits for more messages.
+    fn issue_if_due(&mut self, engine: &mut Engine<F, C>) {
+        let now = Instant::now();
+        if self.returning.time_left(now, self.parked.len()).is_none() {
+            self.maybe_issue(engine);
         }
     }
 
@@ -3313,8 +3365,11 @@ where
         match engine.begin_async_commit() {
             // Everything is durable. That includes replies that were parked a moment ago, if a message after
             // them has made the log finish its segment, but could not be stored itself.
-            Ok(None) => self.release_ready(engine),
+            Ok(None) => {
+                self.release_ready(engine);
+            }
             Ok(Some((file, commit))) => {
+                self.returning.has_started();
                 self.next_seq += 1;
                 let seq = self.next_seq;
                 // INV-8: non-zero exactly while a barrier is in flight, stamped BEFORE the send so
@@ -3344,6 +3399,8 @@ where
     /// - **Flight outstanding:** nothing to decide — the window keeps merging and the completion
     ///   dispatches its successor (this IS the in-flight write merge; the completion covers
     ///   dispatch, so an inline barrier here would only serialize the actor behind the disk).
+    /// - **Producers that will be back soon** ([`Returning`]): wait for them, and take their messages in. Another command ends
+    ///   the wait, but it goes on at the end of the next pass.
     /// - **H1 SOLO-INLINE:** syncs are quick, exactly ONE waiter parked (by the no-wedge lemma's case analysis,
     ///   with no flight and the pass-top/pass-end releases done, everything parked was parked by
     ///   THIS pass) and the command channel verifiably empty — there is provably nothing to
@@ -3373,6 +3430,17 @@ where
         if self.in_flight.is_some() {
             return None;
         }
+        if self.returning.may_wait() && !self.parked.is_empty() {
+            while let Some(left) = self.returning.time_left(Instant::now(), self.parked.len()) {
+                let queue_room = self.queue_room;
+                let other = take_message(left, rx, engine, self, named, queue_room);
+                if other.is_some() {
+                    return other;
+                }
+            }
+            self.maybe_issue(engine);
+            return None;
+        }
         // H1: a solo waiter with a drained channel goes inline; a solo waiter with the burst's
         // next command already queued dispatches async and hands the command to the next pass.
         if self.parked.len() == 1 && engine.last_fsync_nanos() < SLOW_SYNC_NANOS {
@@ -3394,24 +3462,15 @@ where
         if self.parked.len() >= 2 {
             let linger_nanos = FIRST_DISPATCH_LINGER_CAP_NANOS.min(engine.last_fsync_nanos() / 10);
             if linger_nanos > 0 {
-                let deadline =
-                    std::time::Instant::now() + std::time::Duration::from_nanos(linger_nanos);
-                while let Some(remaining) =
-                    deadline.checked_duration_since(std::time::Instant::now())
-                {
-                    match rx.recv_timeout(remaining) {
-                        Ok(Command::Publish(publish, bytes)) => {
-                            process_publish(engine, self, named, publish);
-                            self.queue_room.give_back(bytes);
-                        }
-                        Ok(Command::Wake) => {}
+                let deadline = Instant::now() + Duration::from_nanos(linger_nanos);
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    let queue_room = self.queue_room;
+                    let other = take_message(remaining, rx, engine, self, named, queue_room);
+                    if other.is_some() {
                         // A non-produce command ends the linger: dispatch the window now and
                         // handle the command in the normal loop (as the next pass's head).
-                        Ok(other) => {
-                            self.maybe_issue(engine);
-                            return Some(other);
-                        }
-                        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+                        self.maybe_issue(engine);
+                        return other;
                     }
                     // A lingered produce's admission throttle (E8) may itself have dispatched
                     // (dispatch-before-block): the window's barrier is already out, so the
@@ -7503,6 +7562,7 @@ mod tests {
         let mut pipeline = Pipeline {
             parked: VecDeque::new(),
             in_flight: None,
+            returning: Returning::default(),
             next_seq: 0,
             req_tx: Some(req_tx),
             done_rx,
@@ -7661,6 +7721,11 @@ mod tests {
         /// Plays one flusher round: takes the ONE dispatched job, issues its barrier, and
         /// reports the completion.
         fn complete_one_flight(&self) {
+            self.complete_one_flight_in(1_000);
+        }
+
+        /// The same with a sync that takes so long.
+        fn complete_one_flight_in(&self, fsync_nanos: u64) {
             use ironbus_storage::io::RandomAccessFile;
             let job = self
                 .req_rx
@@ -7671,7 +7736,7 @@ mod tests {
                 .send(SyncDone {
                     seq: job.seq,
                     result: Ok(()),
-                    fsync_nanos: 1_000,
+                    fsync_nanos,
                 })
                 .unwrap();
         }
@@ -7714,6 +7779,7 @@ mod tests {
         let mut pipeline = Pipeline {
             parked: VecDeque::new(),
             in_flight: None,
+            returning: Returning::default(),
             next_seq: 0,
             req_tx: Some(req_tx),
             done_rx,
@@ -7779,6 +7845,7 @@ mod tests {
         let mut pipeline = Pipeline {
             parked: VecDeque::new(),
             in_flight: None,
+            returning: Returning::default(),
             next_seq: 0,
             req_tx: Some(req_tx),
             done_rx,
@@ -8010,6 +8077,147 @@ mod tests {
         }
     }
 
+    /// After a slow sync, the next one waits until those are back who have just got an answer. Others can go on meanwhile.
+    #[test]
+    fn a_sync_waits_for_producers_that_come_back() {
+        let mut engine = direct_engine();
+        let (flusher, req_tx, done_rx) = held_flusher();
+        let watchdog = ActorWatchdog::new(0);
+        let (clock, cap_gate) = (ManualClock::new(), ProduceCapGate::new(0));
+        let mut pipeline = Pipeline {
+            parked: VecDeque::new(),
+            in_flight: None,
+            returning: Returning::default(),
+            next_seq: 0,
+            req_tx: Some(req_tx),
+            done_rx,
+            flusher: None,
+            max_dirty_bytes: 0,
+            watchdog: &watchdog,
+            clock: &clock,
+            cap_gate: &cap_gate,
+            queue_room: &QueueRoom::within(0),
+        };
+        let (commands, rx) = sync_channel(4);
+        let named = &mut NamedPublishes::default();
+        let publish = |pipeline: &mut Pipeline<_, _>, engine: &mut Engine<_, _>| {
+            let (reply, outcome) = sync_channel(1);
+            process_produce(engine, pipeline, &append(b"x"), b"", Some(reply));
+            outcome
+        };
+        // Three producers. The message of the third one comes during the sync of the others. Returns whether the next sync
+        // waits until these are back, and with another command in between.
+        let mut waits = |sync_nanos: u64| {
+            let first = [(); 2].map(|()| publish(&mut pipeline, &mut engine));
+            pipeline.maybe_issue(&mut engine);
+            let third = publish(&mut pipeline, &mut engine);
+            flusher.complete_one_flight_in(sync_nanos);
+            pipeline.poll_completions(&mut engine);
+            for outcome in &first {
+                assert!(matches!(
+                    outcome.try_recv(),
+                    Ok(ProduceOutcome::Appended(_))
+                ));
+            }
+            let mut has_waited = pipeline.in_flight.is_none();
+            let second = publish(&mut pipeline, &mut engine);
+            commands.send(Command::Run(Box::new(|_| ()))).unwrap();
+            let other = pipeline.finish_pass(&mut engine, named, &rx);
+            has_waited &= pipeline.in_flight.is_none() && other.is_some();
+            let last = publish(&mut pipeline, &mut engine);
+            pipeline.issue_if_due(&mut engine);
+            assert!(pipeline.in_flight.is_some());
+            for outcome in rx.try_iter() {
+                drop(outcome);
+            }
+            let end = engine.append_head();
+            flusher.complete_one_flight();
+            pipeline.poll_completions(&mut engine);
+            let is_one = engine.durable_offset() == end;
+            if !is_one {
+                flusher.complete_one_flight();
+                pipeline.poll_completions(&mut engine);
+            }
+            for outcome in [third, second, last] {
+                assert!(matches!(
+                    outcome.try_recv(),
+                    Ok(ProduceOutcome::Appended(_))
+                ));
+            }
+            assert!(pipeline.in_flight.is_none() && pipeline.parked.is_empty());
+            has_waited && is_one
+        };
+        // A wait takes at most a millisecond. The system can hold up the test for longer than that, but not each time.
+        assert!((0..100).any(|_| waits(4_000_000)));
+        assert!((0..100).all(|_| !waits(SLOW_SYNC_NANOS - 1)));
+    }
+
+    /// A sync that has waited starts as soon as all are back, and not only after everything else that is in the queue.
+    #[test]
+    fn a_sync_does_not_wait_for_the_rest_of_the_queue() {
+        let (handle, actor, control) = rig();
+        let answer = |outcome: &Receiver<ProduceOutcome>| {
+            let outcome = outcome.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert!(matches!(outcome, ProduceOutcome::Appended(_)));
+        };
+        // A slow sync by the flusher.
+        handle
+            .with(|e| e.set_last_fsync_nanos_for_test(SLOW_SYNC_NANOS))
+            .unwrap();
+        control.close_sync_gate();
+        let first = handle.produce_async(append(b"1")).unwrap();
+        control.wait_for_sync_gate_entered(1);
+        std::thread::sleep(Duration::from_millis(2));
+        control.open_sync_gate();
+        answer(&first);
+        // Its producer is back, and behind its message is a job that takes its time.
+        let (entered, release) = send_blocking_job(&handle);
+        entered.recv().unwrap();
+        let second = handle.produce_async(append(b"2")).unwrap();
+        let (has_started, seen) = sync_channel(1);
+        let before = control.sync_count();
+        let job = move |_: &mut Engine<_, _>| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while control.sync_count() == before && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = has_started.send(control.sync_count() > before);
+        };
+        handle.tx.send(Command::Run(Box::new(job))).unwrap();
+        release.send(()).unwrap();
+        assert!(seen.recv_timeout(Duration::from_secs(20)).unwrap());
+        answer(&second);
+        let _ = recover(handle, actor);
+    }
+
+    /// A message never waits for a sync that does not come, even if nobody comes back.
+    #[test]
+    fn a_wait_for_producers_ends_with_a_sync() {
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
+        let engine = Engine::open(fs, ManualClock::new(), config()).unwrap();
+        let (handle, actor) = spawn_actor(engine, DEFAULT_CHANNEL_BOUND);
+        for round in 0..20u8 {
+            // A sync that takes longer than a millisecond, for two producers. Then only one of them comes back.
+            handle
+                .with(|e| e.set_last_fsync_nanos_for_test(SLOW_SYNC_NANOS))
+                .unwrap();
+            control.close_sync_gate();
+            let first = handle.produce_async(append(&[round])).unwrap();
+            control.wait_for_sync_gate_entered(u64::from(round) + 1);
+            let second = handle.produce_async(append(&[round])).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            control.open_sync_gate();
+            for outcome in [first, second] {
+                let outcome = outcome.recv_timeout(Duration::from_secs(20)).unwrap();
+                assert!(matches!(outcome, ProduceOutcome::Appended(_)));
+            }
+            let third = handle.produce_async(append(&[round])).unwrap();
+            let outcome = third.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(outcome, ProduceOutcome::Appended(_)));
+        }
+        assert_eq!(recover(handle, actor).durable_offset().get(), 60);
+    }
+
     #[test]
     fn h2_guard_the_linger_never_engages_behind_an_outstanding_flight() {
         // The H2 GUARD (#1040): the linger exists ONLY for a window's FIRST dispatch. With a
@@ -8028,6 +8236,7 @@ mod tests {
         let mut pipeline = Pipeline {
             parked: VecDeque::new(),
             in_flight: None,
+            returning: Returning::default(),
             next_seq: 0,
             req_tx: Some(req_tx),
             done_rx,
@@ -8355,6 +8564,7 @@ mod tests {
         let mut pipeline = Pipeline {
             parked: VecDeque::new(),
             in_flight: None,
+            returning: Returning::default(),
             next_seq: 0,
             req_tx: Some(req_tx),
             done_rx,

@@ -4,12 +4,12 @@
 //! The actor appends all messages that are there, whichever streams they are for. At the end of the pass, it syncs each log
 //! that has got some once, and answers all of their producers.
 
+use super::returning::Returning;
 use super::{
-    failed, is_too_much, process_publish, Command, OwnedAppend, OwnedDestination, ProduceBatch,
+    failed, is_too_much, take_message, Command, OwnedAppend, OwnedDestination, ProduceBatch,
     ProduceOutcome,
 };
 use crate::engine::{Appended, Engine};
-use crate::flusher::SLOW_SYNC_NANOS;
 use crate::queue_room::QueueRoom;
 use ironbus_core::clock::Clock;
 use ironbus_storage::fs::Filesystem;
@@ -19,16 +19,12 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod tests;
 
-/// The longest time to wait for more messages before a commit ([`wait_for_more`]).
-const LONGEST_WAIT_NANOS: u64 = 1_000_000;
-
 /// The messages that have been appended in this pass. Their producers wait until they are durable.
 #[derive(Default)]
 pub(super) struct NamedPublishes {
     waiting: Vec<(Appended, SyncSender<ProduceOutcome>)>,
-    /// How many messages will probably be there soon, because most producers wait for an answer and then send the next message:
-    /// one from each producer that the last commit has answered, and those that came during it.
-    expected: usize,
+    /// The producers that will probably be back soon.
+    returning: Returning,
     /// When the last commit had synced everything, on the engine's monotonic clock.
     answered_at: u64,
     /// How long all syncs of the last commit took together.
@@ -60,8 +56,8 @@ impl NamedPublishes {
                     engine.record_produce_ack_level(append.ack_level);
                 }
                 if append.enqueue_monotonic_nanos < self.answered_at {
-                    // It has waited for the end of the last commit. So its producer is none of those that got an answer then.
-                    self.expected += 1;
+                    // It has waited for the end of the last commit.
+                    self.returning.add_waiting();
                 }
                 self.waiting.push((appended, reply));
             }
@@ -82,30 +78,25 @@ impl NamedPublishes {
             self.sync_nanos = sync_nanos;
         }
         self.answered_at = engine.now_monotonic();
-        self.expected = self.waiting.len();
+        let (end, answered) = (Instant::now(), self.waiting.len());
         for (appended, reply) in self.waiting.drain(..) {
             let outcome = engine.final_outcome(&appended);
             let _ = reply.send(outcome.map_or_else(failed, ProduceOutcome::from));
         }
+        if self.returning.next_waits(self.sync_nanos) {
+            self.returning.wait_for(answered, end, self.sync_nanos, 0);
+        }
     }
 
-    /// How long it is worth to wait for more messages, so that they share the syncs of those that are there. This is at most a
-    /// tenth of the time that these take. If they are quick, the wait would cost more than it saves.
-    fn patience(&self) -> Option<Duration> {
-        let nanos = LONGEST_WAIT_NANOS.min(self.sync_nanos / 10);
-        let is_worth_it =
-            !self.is_empty() && self.expects_more() && self.sync_nanos >= SLOW_SYNC_NANOS;
-        is_worth_it.then(|| Duration::from_nanos(nanos))
-    }
-
-    fn expects_more(&self) -> bool {
-        self.waiting.len() < self.expected
+    fn time_left(&mut self) -> Option<Duration> {
+        if self.is_empty() {
+            return None;
+        }
+        self.returning.time_left(Instant::now(), self.waiting.len())
     }
 }
 
-/// Before the commit for `named`, waits a moment for the messages that will probably come. Without this, two producers would take
-/// turns: while one waits for its sync, the next message of the other one comes too late for it, and so each would only get
-/// every second sync.
+/// Before the commit for `named`, waits a moment for the producers that will probably be back soon ([`Returning`]).
 ///
 /// It ends early if there is another command, and returns it. That is the first one of the next pass then.
 pub(super) fn wait_for_more<F: Filesystem, C: Clock + Clone>(
@@ -115,27 +106,10 @@ pub(super) fn wait_for_more<F: Filesystem, C: Clock + Clone>(
     rx: &Receiver<Command<F, C>>,
     queue_room: &QueueRoom,
 ) -> Option<Command<F, C>> {
-    let end = Instant::now() + named.patience()?;
-    take_until(end, engine, batch, named, rx, queue_room)
-}
-
-fn take_until<F: Filesystem, C: Clock + Clone>(
-    end: Instant,
-    engine: &mut Engine<F, C>,
-    batch: &mut impl ProduceBatch<F, C>,
-    named: &mut NamedPublishes,
-    rx: &Receiver<Command<F, C>>,
-    queue_room: &QueueRoom,
-) -> Option<Command<F, C>> {
-    while named.expects_more() {
-        let left = end.checked_duration_since(Instant::now())?;
-        match rx.recv_timeout(left).ok()? {
-            Command::Publish(publish, bytes) => {
-                process_publish(engine, batch, named, publish);
-                queue_room.give_back(bytes);
-            }
-            Command::Wake => {}
-            other => return Some(other),
+    while let Some(left) = named.time_left() {
+        let other = take_message(left, rx, engine, batch, named, queue_room);
+        if other.is_some() {
+            return other;
         }
     }
     None
