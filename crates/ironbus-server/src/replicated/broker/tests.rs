@@ -17,12 +17,12 @@ use std::net::SocketAddr;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-const PATIENCE: Duration = Duration::from_secs(60);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(60);
 
-type Disk = FaultFs<InMemoryFs>;
+pub(crate) type Disk = FaultFs<InMemoryFs>;
 
 /// The nodes of a cluster, and what they have on their disks.
-struct Nodes {
+pub(crate) struct Nodes {
     /// Where they find each other.
     members: BTreeMap<u64, String>,
     /// Where they take clients.
@@ -56,7 +56,7 @@ fn settings(node: u64, nodes: &BTreeMap<u64, String>, client_port: u16) -> Setti
     }
 }
 
-fn start_broker(files: ReplicatedFs<Disk>) -> Result<Broker<Disk, SystemClock>, String> {
+pub(crate) fn start_broker(files: ReplicatedFs<Disk>) -> Result<Broker<Disk, SystemClock>, String> {
     let config = EngineConfig {
         max_in_flight: 1000,
         ..crate::server::tests::config()
@@ -66,7 +66,7 @@ fn start_broker(files: ReplicatedFs<Disk>) -> Result<Broker<Disk, SystemClock>, 
 }
 
 impl Nodes {
-    fn new(count: u64, start: Arc<Start<Disk, SystemClock>>) -> Nodes {
+    pub(crate) fn new(count: u64, start: Arc<Start<Disk, SystemClock>>) -> Nodes {
         let mut nodes = Nodes {
             members: (1..=count)
                 .map(|node| (node, free_addr().to_string()))
@@ -113,18 +113,18 @@ impl Nodes {
     }
 
     /// Stops a node as an operator would, and returns what it says.
-    fn stop(&mut self, at: usize) -> Result<(), String> {
+    pub(crate) fn stop(&mut self, at: usize) -> Result<(), String> {
         let mut running = self.running[at].take().unwrap();
         running.is_stopped.store(true, Ordering::SeqCst);
         running.thread.take().unwrap().join().unwrap()
     }
 
-    fn node(&self, at: usize) -> &ClusterBroker<Disk, SystemClock> {
+    pub(crate) fn node(&self, at: usize) -> &ClusterBroker<Disk, SystemClock> {
         &self.running[at].as_ref().unwrap().node
     }
 
     /// Waits until a broker runs, and returns the place of its node.
-    fn wait_for_broker(&self) -> usize {
+    pub(crate) fn wait_for_broker(&self) -> usize {
         let start = Instant::now();
         loop {
             let runs = |running: &Option<Running>| {

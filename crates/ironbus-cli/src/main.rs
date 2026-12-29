@@ -172,7 +172,7 @@ use ironbus_server::actor::{spawn_actor_with_gather, DEFAULT_CHANNEL_BOUND};
 #[cfg(unix)]
 use ironbus_server::engine::{DiskFullPolicy, DurabilityLevel, Engine, EngineConfig};
 #[cfg(unix)]
-use ironbus_server::health::{serve_health_connz_draining, DataDisk};
+use ironbus_server::health::{DataDisk, HealthPort};
 #[cfg(unix)]
 use ironbus_storage::admin::{cursors_of, unreadable_cursors, CursorStatus, UnreadableCursor};
 #[cfg(unix)]
@@ -8705,7 +8705,7 @@ fn run_broker<F: Filesystem + Clone + 'static>(
 // struct would only move the noise, not remove it.
 // GENERIC over the engine's Filesystem (#443), like `run_broker`: the disk and memory storage
 // backends share the one health-server wiring, monomorphized by the same static dispatch.
-// `F: Clone` since the engine handle is used as an `EngineAccess` by `serve_health_connz`, and the
+// `F: Clone` since the engine handle is used as an `EngineAccess` by the health port, and the
 // `EngineAccess` impl for `EngineHandle` carries `F: Clone` (the #735 follower-read consume override
 // builds a read plane over a follower's owned log). The shipped filesystems are all `Clone`, so this is
 // no real constraint — it just matches the serve loop, which already requires `F: Clone`.
@@ -8787,18 +8787,18 @@ fn start_health_server<F: Filesystem + Clone + 'static>(
             dir,
             min_free_bytes,
         });
-        let _ = serve_health_connz_draining(
-            &health_listener,
-            &engine,
-            &shutdown,
-            &draining,
+        let port = HealthPort {
+            listener: &health_listener,
+            shutdown: &shutdown,
+            draining: &draining,
             admin_enabled,
-            &progress,
+            progress: &progress,
             liveness_window_nanos,
-            &health_clock,
-            &connz,
+            clock: &health_clock,
+            connz: &connz,
             disk,
-        );
+        };
+        let _ = port.serve(&engine);
     })))
 }
 

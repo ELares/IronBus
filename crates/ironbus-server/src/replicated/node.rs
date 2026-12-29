@@ -7,6 +7,7 @@
 //! Nothing here waits, except for the disk. Whoever owns a [`Node`] gives it what comes from the other nodes and from the broker, tells
 //! it about each [`TICK`] that is over, and calls [`Node::work`] after that, until there is nothing left to do.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
@@ -49,6 +50,17 @@ const APPLY_BYTES: u64 = if cfg!(test) { 200 } else { 4 << 20 };
 pub const FILES_DIR: &str = "files";
 /// The directory of the log of Raft, which each node has for itself.
 pub const RAFT_DIR: &str = "raft";
+
+/// Numbers about a node, for whoever watches the cluster.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Figures {
+    /// The term of Raft. Each leader has another one.
+    pub term: u64,
+    /// About how many bytes of entries are in the log of Raft.
+    pub log_bytes: u64,
+    /// If this node leads: how many entries each of the others has not confirmed yet.
+    pub missing: BTreeMap<u64, u64>,
+}
 
 /// Why a node cannot go on. It must not take part in the cluster any more then, not even for one message.
 #[derive(Debug)]
@@ -171,6 +183,23 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
                 Some(self.raft.raft.leader_id)
                     .filter(|leader| ![INVALID_ID, self.raft.raft.id].contains(leader)),
             ),
+        }
+    }
+
+    /// Numbers about this node.
+    #[must_use]
+    pub fn figures(&self) -> Figures {
+        let raft = &self.raft.raft;
+        let last = raft.raft_log.last_index();
+        let is_leading = raft.state == StateRole::Leader;
+        let nodes = raft.prs().iter();
+        let others = nodes.filter(|(node, _)| is_leading && **node != raft.id);
+        Figures {
+            term: raft.term,
+            log_bytes: self.raft.store().entry_bytes(),
+            missing: others
+                .map(|(node, progress)| (*node, last.saturating_sub(progress.matched)))
+                .collect(),
         }
     }
 
