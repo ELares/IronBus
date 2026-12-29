@@ -55,6 +55,7 @@ pub mod quarantine;
 /// round-trip. The single append actor remains the only writer (it publishes the frontier + swaps
 /// the snapshot after each commit/seal).
 pub mod read_plane;
+pub mod replicated;
 pub mod segment;
 pub mod shared_file;
 /// A [`SharedWal`](shared_wal::SharedWal): ONE shared commit log holding MANY named streams' records,
