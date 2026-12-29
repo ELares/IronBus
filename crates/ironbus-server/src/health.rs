@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A minimal HTTP health endpoint for an operator or an orchestrator probe.
 //!
-//! Three routes on a loopback HTTP port (#16): `GET /healthz` is liveness (this loop is
-//! running, so the process is up) and `GET /readyz` is readiness (the broker's durable log
+//! Three routes on a loopback HTTP port (#16): `GET /healthz` is liveness (the process works, and nobody
+//! has to restart it) and `GET /readyz` is readiness (the broker's durable log
 //! writer is live, an active segment is open, so it can still accept writes; a writer frozen
 //! by a fatal fsync or a failed segment roll answers `503`). Everything else is `404`, and a
 //! non-`GET` is `405`.
-//! `/readyz` takes the engine lock, so its latency tracks an in-flight produce fsync (a slow
-//! disk shows up as readiness latency, which is the intent). The parser reads only the bounded
+//! Neither of the two waits for the engine, because that can wait for a disk that hangs. The parser reads only the bounded
 //! request line, blocks with read and write timeouts plus a total deadline, and closes after
-//! one response, so a slow or hostile client cannot wedge the loop. `GET /metrics` exposes a
+//! one response, so a slow or hostile client cannot wedge the port. `GET /metrics` exposes a
 //! few engine gauges (committed offset, durable head, consumer lag, in-flight, writer health)
 //! in Prometheus text format, including the `ironbus_fsync_seconds` produce-fsync latency
 //! histogram, and the per-reason recovery-loss series `ironbus_recovery_loss_bytes` (#16).
@@ -55,7 +54,7 @@
 //! scope and deferred to a separate mutating-admin surface (#18/#14); this endpoint is strictly
 //! GET-only and read-only, with NO route that mutates engine state.
 
-use crate::actor::EngineAccess;
+use crate::actor::{ActorGone, EngineAccess};
 use crate::cluster::ack_level::{ClusterAckLevel, ClusterAckLevelMetrics};
 use crate::connz::{ConnectionMetrics, ConnectionMetricsSnapshot};
 use crate::engine::{
@@ -74,8 +73,9 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
+
+mod node;
 
 /// How long to wait between non-blocking accept polls.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
@@ -199,10 +199,9 @@ impl DiskMetrics {
     }
 }
 
-/// What `/readyz` says about a broker that is ready. If there is something that it cannot do, that is no reason
-/// to take it out of service, since the rest works. But somebody has to know: `ironbus server check` looks for
-/// this text.
-fn ready_text(unavailable_streams: usize, disk: DiskMetrics) -> String {
+/// What a broker that is ready cannot do. That is no reason to take it out of service, since the rest works. But somebody has to know:
+/// `ironbus server check` looks for the text that [`ready_text`] makes of it.
+fn limits(unavailable_streams: usize, disk: DiskMetrics) -> Vec<String> {
     let mut limits = Vec::new();
     if unavailable_streams > 0 {
         limits.push(format!(
@@ -220,30 +219,22 @@ fn ready_text(unavailable_streams: usize, disk: DiskMetrics) -> String {
                 .to_string(),
         );
     }
+    limits
+}
+
+/// What `/readyz` says about a broker that is ready.
+fn ready_text(limits: &[String]) -> String {
     if limits.is_empty() {
         return "ready".to_string();
     }
     format!("ready, but {}", limits.join("; and "))
 }
 
-/// Serves the health endpoints over `listener` until `shutdown` is set. Connections are
-/// handled inline (health traffic is low and loopback), each bounded by [`REQUEST_TIMEOUT`].
-///
-/// `admin_enabled` gates the opt-in read-only `/admin` introspection endpoint (#99): `false`
-/// (the default an operator gets unless they pass `--enable-admin`) makes `/admin` answer `404`
-/// exactly like any unknown path, so the surface is OFF unless deliberately turned on.
-///
-/// `progress` and `liveness_window_nanos` drive the `/healthz` hysteresis watchdog (#95): the
-/// handler reads `clock.now_monotonic_nanos()` (the SAME monotonic seam the wire accept loop ticks
-/// the `progress` beacon on) and answers 503 only after the broker's main loop has gone a whole
-/// `liveness_window_nanos` with no tick, so a slow-but-progressing broker stays 200 and a stuck loop
-/// trips. A `liveness_window_nanos` of `0` DISABLES the watchdog (`/healthz` is then always 200 while
-/// up). `clock` is read directly here, NOT through the append actor, so liveness measures the accept
-/// loop's progress and never blocks on (nor is faulted by) a wedged writer.
+/// Answers requests about a broker until `shutdown` is set. This is [`HealthPort::serve`] without what is known about the connections
+/// of clients and about the disk.
 ///
 /// # Errors
-/// Returns an IO error only from configuring the listener; per-connection IO errors are
-/// contained so one bad client never ends the loop.
+/// As [`HealthPort::serve`].
 pub fn serve_health<F, C, E>(
     listener: &TcpListener,
     engine: &E,
@@ -258,394 +249,276 @@ where
     C: Clock + Clone + 'static,
     E: EngineAccess<F, C> + Sync,
 {
-    // The legacy entry point: no connz metric is scraped (a fresh, un-shared one) and no data-dir is
-    // measured, so `/metrics` reports the honest zero / "unavailable" for the connz (#572) and
-    // disk-free (#573) series — exactly the at-rest block the cluster-ack series uses until serve-wired.
-    // The connz-aware bootstrap uses `serve_health_connz`, sharing the SAME connz `Arc` as the wire
-    // server and passing the broker's data directory.
-    serve_health_connz(
+    let port = HealthPort {
         listener,
-        engine,
         shutdown,
+        draining: &AtomicBool::new(false),
         admin_enabled,
         progress,
         liveness_window_nanos,
         clock,
-        &Arc::new(ConnectionMetrics::new()),
-        None,
-    )
+        connz: &ConnectionMetrics::new(),
+        disk: None,
+    };
+    port.serve(engine)
 }
 
-/// Serves the health endpoints exactly like [`serve_health`], plus the connection-signal ("connz",
-/// #572) and disk-free storage telemetry (#573): the SAME shared `Arc<ConnectionMetrics>` the wire
-/// server records into (so `/metrics` exposes the live connz), and the `disk` of the broker's data directory
-/// (so `/metrics` and `/readyz` can tell how much is free there; `None` for an in-memory broker). [`serve_health`]
-/// delegates here with a fresh un-shared metric and no data-dir, keeping its signature stable for the
-/// existing callers.
-///
-/// # Errors
-/// Returns an IO error only from configuring the listener; per-connection IO errors are contained.
-#[allow(clippy::too_many_arguments)]
-pub fn serve_health_connz<F, C, E>(
-    listener: &TcpListener,
-    engine: &E,
-    shutdown: &AtomicBool,
-    admin_enabled: bool,
-    progress: &LivenessBeacon,
-    liveness_window_nanos: u64,
-    clock: &C,
-    connz: &Arc<ConnectionMetrics>,
-    disk: Option<DataDisk<'_>>,
-) -> std::io::Result<()>
-where
-    F: Filesystem + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C> + Sync,
-{
-    // The legacy entry point has no DRAINING readiness gate (#637): pass a never-set flag, so `/readyz`
-    // behaves exactly as before (200 while the writer is healthy, 503 only on a frozen writer / gone
-    // actor). The drain-aware bootstrap uses `serve_health_connz_draining`.
-    let never_draining = AtomicBool::new(false);
-    serve_health_connz_draining(
-        listener,
-        engine,
-        shutdown,
-        &never_draining,
-        admin_enabled,
-        progress,
-        liveness_window_nanos,
-        clock,
-        connz,
-        disk,
-    )
+/// The health port, and what it needs to know besides the broker.
+#[derive(Clone, Copy)]
+pub struct HealthPort<'a, C> {
+    /// Where the requests come.
+    pub listener: &'a TcpListener,
+    /// Set by somebody else when the port has to end.
+    pub shutdown: &'a AtomicBool,
+    /// Set by somebody else as soon as the broker has to stop (#637), and before it does. From then on, `/readyz` says 503, so that
+    /// nobody sends it new work. `/healthz` still says 200, because nobody has to restart it.
+    pub draining: &'a AtomicBool,
+    /// Whether there is `/admin` (#99). If not, that is 404 like any other unknown path.
+    pub admin_enabled: bool,
+    /// Marked all the time by the loop that takes clients (#95).
+    pub progress: &'a LivenessBeacon,
+    /// If there was no mark for this long, `/healthz` says 503. 0 switches this off.
+    pub liveness_window_nanos: u64,
+    /// The time. It does not come from the engine, which may be waiting for a disk that hangs.
+    pub clock: &'a C,
+    /// What is counted about the connections of clients (#572).
+    pub connz: &'a ConnectionMetrics,
+    /// The disk with the data directory (#573), if the broker has one.
+    pub disk: Option<DataDisk<'a>>,
 }
 
-/// Serves the health endpoints exactly like [`serve_health_connz`], plus the SIGTERM-DRAIN READINESS
-/// GATE (#637, V2-M7): when `draining` is set, `GET /readyz` answers `503` immediately ("draining"),
-/// BEFORE consulting the engine, so an orchestrator stops routing new work to this broker the moment a
-/// stop signal arrives — while the health server KEEPS SERVING (so the 503 is observable, not a refused
-/// connection). This is the "stop accepting before stop serving" ordering: the broker flips `draining`
-/// first, then drains in-flight work bounded by the drain timeout. `GET /healthz` (liveness) is
-/// UNAFFECTED by draining — a draining broker is still live and answers 200 — so an orchestrator
-/// distinguishes "not-ready, drain me" from "dead, restart me". With `draining` never set this is
-/// byte-for-byte [`serve_health_connz`].
-///
-/// # Errors
-/// Returns an IO error only from configuring the listener; per-connection IO errors are contained.
-#[allow(clippy::too_many_arguments)]
-pub fn serve_health_connz_draining<F, C, E>(
-    listener: &TcpListener,
-    engine: &E,
-    shutdown: &AtomicBool,
-    draining: &AtomicBool,
-    admin_enabled: bool,
-    progress: &LivenessBeacon,
-    liveness_window_nanos: u64,
-    clock: &C,
-    connz: &Arc<ConnectionMetrics>,
-    disk: Option<DataDisk<'_>>,
-) -> std::io::Result<()>
-where
-    F: Filesystem + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C> + Sync,
-{
-    listener.set_nonblocking(true)?;
-    // The number of health handlers currently in flight, the BOUND enforced against
-    // `MAX_CONCURRENT_HEALTH_HANDLERS` (#874). Lives on this loop's stack; the scoped handler threads
-    // borrow it and the scope joins every one of them before this function returns.
-    let in_flight = AtomicUsize::new(0);
-    // The health-shed counters (#953), health-owned on this loop's stack (like `in_flight`): the
-    // accept loop increments them on a shed and the `/metrics` handler reads them under the scope.
-    let shed = HealthShedCounters::default();
-    let mut throttle = crate::obs::Throttle::default();
-    // A THREAD SCOPE, so each handler may borrow the loop's `engine`/`clock`/beacons by reference
-    // (no `'static`/clone required) while the scope GUARANTEES every outstanding handler is joined
-    // before `serve_health_connz_draining` returns — preserving graceful shutdown: when `shutdown`
-    // flips, the accept loop below breaks and the scope drains the in-flight handlers, exactly as the
-    // old inline loop finished its one in-flight request before returning.
-    std::thread::scope(|scope| {
-        while !shutdown.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((stream, _addr)) => {
-                    // BOUNDED CONCURRENCY (#874): admit at most `MAX_CONCURRENT_HEALTH_HANDLERS`
-                    // in-flight handlers. At the cap, SHED the connection (drop the stream, which
-                    // closes it) rather than spawn an unbounded thread — so a slow/stalled probe
-                    // client (or a `health_allow_public` flood) occupies at most one slot and can
-                    // NEVER starve a liveness/readiness probe nor exhaust threads/fds. The cap is
-                    // EXACT: this loop is the SOLE incrementer and accept is single-threaded, so the
-                    // check and the `fetch_add` below never race each other (only the handlers ever
-                    // DECREMENT, which can only free a slot); the cap is never even transiently
-                    // exceeded. A shed is COUNTED (#953) so a flood is observable on `/metrics`.
-                    if in_flight.load(Ordering::Acquire) >= MAX_CONCURRENT_HEALTH_HANDLERS {
-                        shed.at_cap.fetch_add(1, Ordering::Relaxed);
-                        drop(stream); // shed: closes the connection immediately
-                        continue;
-                    }
-                    // Reserve the slot BEFORE spawning so the cap is honored even if two accepts race;
-                    // the handler's `HealthHandlerSlot` releases it on return OR a panic unwind.
-                    in_flight.fetch_add(1, Ordering::AcqRel);
-                    // FALLIBLE spawn (#866): `std::thread::spawn` PANICS on a thread-creation refusal
-                    // (EAGAIN under a cgroup `pids.max` / `RLIMIT_NPROC`), which the release profile's
-                    // `panic = "abort"` would turn into a whole-broker abort. `Builder::spawn_scoped`
-                    // surfaces it as an `Err` the loop SHEDS, undoing the reserve — exactly the
-                    // bounded shed the at-cap branch does — instead of killing the health server.
-                    let spawned = std::thread::Builder::new()
-                        .name("ironbus-health".to_string())
-                        .spawn_scoped(scope, {
-                            let in_flight = &in_flight;
-                            let shed = &shed;
-                            move || {
-                                // Release the reserved slot on EVERY exit (return or unwind).
-                                let _slot = HealthHandlerSlot { in_flight };
-                                // One bad client must not end the loop; contain its IO error. It is
-                                // now confined to THIS handler thread, so a slow client blocks only
-                                // its own connection, never the accept loop or other probes.
-                                let _ = handle(
-                                    stream,
-                                    engine,
-                                    draining,
-                                    admin_enabled,
-                                    progress,
-                                    liveness_window_nanos,
-                                    clock,
-                                    connz,
-                                    disk,
-                                    shed,
-                                );
+impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
+    /// Answers requests about a broker until [`HealthPort::shutdown`] is set.
+    ///
+    /// # Errors
+    /// If the listener does not work at all. An error of one connection only ends that one.
+    pub fn serve<F, E>(&self, engine: &E) -> std::io::Result<()>
+    where
+        F: Filesystem + 'static,
+        E: EngineAccess<F, C> + Sync,
+    {
+        self.answer_all(|request| self.answer(engine, request))
+    }
+
+    /// Gives each request to `answer`, on a thread of its own, so that a client that does nothing cannot keep the others waiting (#874).
+    /// If there are too many of them, some get no answer, which is counted (#953).
+    fn answer_all(
+        &self,
+        answer: impl Fn(Request) -> std::io::Result<()> + Sync,
+    ) -> std::io::Result<()> {
+        self.listener.set_nonblocking(true)?;
+        let in_flight = AtomicUsize::new(0);
+        let shed = HealthShedCounters::default();
+        let mut throttle = crate::obs::Throttle::default();
+        // This waits for all threads at the end, so whoever has sent a request before that gets the answer.
+        std::thread::scope(|threads| {
+            while !self.shutdown.load(Ordering::Acquire) {
+                match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        // Nobody else adds to it, so there are never more than that.
+                        if in_flight.load(Ordering::Acquire) >= MAX_CONCURRENT_HEALTH_HANDLERS {
+                            shed.at_cap.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        in_flight.fetch_add(1, Ordering::AcqRel);
+                        let (in_flight, shed, answer) = (&in_flight, &shed, &answer);
+                        let thread = std::thread::Builder::new().name("ironbus-health".to_string());
+                        let started = thread.spawn_scoped(threads, move || {
+                            let _slot = HealthHandlerSlot { in_flight };
+                            if let Ok(Some(request)) = read_request(stream, shed) {
+                                // If this fails, the client is gone.
+                                let _ = answer(request);
                             }
                         });
-                    if spawned.is_err() {
-                        // The OS refused thread creation: the closure (and its `stream`) was dropped,
-                        // closing the connection, and the `HealthHandlerSlot` was never built — so
-                        // UNDO the reserve here and keep serving, shedding like the at-cap branch.
-                        // COUNT it (#953) so a thread-creation flood is observable on `/metrics`.
-                        shed.spawn_refused.fetch_add(1, Ordering::Relaxed);
-                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                        // The system can allow no more threads (#866). Then the connection has ended already.
+                        if started.is_err() {
+                            shed.spawn_refused.fetch_add(1, Ordering::Relaxed);
+                            in_flight.fetch_sub(1, Ordering::AcqRel);
+                        }
                     }
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(ACCEPT_POLL);
-                }
-                // A failure must not end the loop. Most likely too many files are open, and some are closed soon.
-                Err(error) => {
-                    if let Some(held_back) = throttle.admit(clock.now_monotonic_nanos()) {
-                        tracing::warn!(%error, held_back, "cannot accept a connection on the health port");
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(ACCEPT_POLL);
                     }
-                    std::thread::sleep(ACCEPT_POLL);
+                    // A failure must not end the loop. Most likely too many files are open, and some are closed soon.
+                    Err(error) => {
+                        if let Some(held_back) = throttle.admit(self.clock.now_monotonic_nanos()) {
+                            tracing::warn!(%error, held_back, "cannot accept a connection on the health port");
+                        }
+                        std::thread::sleep(ACCEPT_POLL);
+                    }
                 }
             }
+        });
+        Ok(())
+    }
+
+    fn answer<F, E>(&self, engine: &E, mut request: Request) -> std::io::Result<()>
+    where
+        F: Filesystem + 'static,
+        E: EngineAccess<F, C>,
+    {
+        let stream = &mut request.stream;
+        match request.path.as_str() {
+            "/healthz" => respond_state(stream, self.liveness(engine).map(|()| "ok")),
+            "/readyz" => {
+                let state = self.readiness(engine);
+                respond_state(stream, state.map(|limits| ready_text(&limits)))
+            }
+            "/metrics" => match self.metrics(engine, request.shed) {
+                Ok(metrics) => respond(stream, 200, "OK", &metrics),
+                Err(ActorGone) => respond(stream, 503, "Service Unavailable", "shutting down"),
+            },
+            "/admin" if self.admin_enabled => self.answer_admin(engine, &mut request),
+            _ => respond(stream, 404, "Not Found", "unknown endpoint"),
         }
-    });
-    Ok(())
+    }
+
+    fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Whether the loop that takes clients goes on. It marks its progress also if there are none.
+    fn check_progress(&self) -> Result<(), &'static str> {
+        let now = self.clock.now_monotonic_nanos();
+        if self
+            .progress
+            .stuck_for_window(now, self.liveness_window_nanos)
+        {
+            return Err("no event-loop progress");
+        }
+        Ok(())
+    }
+
+    /// Why somebody has to restart the process, if there is a reason. Nothing here waits for the engine, because the engine can wait for
+    /// a disk that hangs (#862).
+    fn liveness<F, E>(&self, engine: &E) -> Result<(), &'static str>
+    where
+        F: Filesystem + 'static,
+        E: EngineAccess<F, C>,
+    {
+        self.check_progress()?;
+        // If the broker has to stop, its engine ends a little earlier than the process. In all other cases, it must not end (#922).
+        if !engine.actor_alive() && !self.is_draining() {
+            return Err("append actor gone");
+        }
+        if engine.actor_watchdog_overran(self.clock.now_monotonic_nanos()) {
+            return Err("append actor wedged");
+        }
+        Ok(())
+    }
+
+    /// Why the broker should get no work, or else what it cannot do. This does not wait for the engine either.
+    fn readiness<F, E>(&self, engine: &E) -> Result<Vec<String>, String>
+    where
+        F: Filesystem + 'static,
+        E: EngineAccess<F, C>,
+    {
+        // This comes first, because it explains the others.
+        if self.is_draining() {
+            return Err("draining".to_string());
+        }
+        if !engine.actor_alive() {
+            return Err("append actor gone".to_string());
+        }
+        if engine.actor_watchdog_overran(self.clock.now_monotonic_nanos()) {
+            return Err("append actor wedged".to_string());
+        }
+        if !engine.writer_appears_healthy() {
+            return Err(match engine.writer_freeze_reason() {
+                Some(reason) => format!("writer frozen: {reason}"),
+                None => "writer frozen".to_string(),
+            });
+        }
+        // Only a disk on the network can keep this waiting, if its server is gone. Then the broker is not ready either.
+        Ok(limits(engine.unavailable_streams(), self.read_disk(engine)))
+    }
+
+    fn read_disk<F, E>(&self, engine: &E) -> DiskMetrics
+    where
+        F: Filesystem + 'static,
+        E: EngineAccess<F, C>,
+    {
+        let is_refusing = engine.refuses_for_space(self.clock.now_monotonic_nanos());
+        DiskMetrics::read(self.disk, is_refusing, engine.drops_oldest())
+    }
+
+    fn metrics<F, E>(&self, engine: &E, shed: HealthShedSnapshot) -> Result<String, ActorGone>
+    where
+        F: Filesystem + 'static,
+        E: EngineAccess<F, C>,
+    {
+        let disk = self.read_disk(engine);
+        metrics_snapshot(engine, self.connz, disk, shed).map(metrics_body)
+    }
+
+    fn answer_admin<F, E>(&self, engine: &E, request: &mut Request) -> std::io::Result<()>
+    where
+        F: Filesystem + 'static,
+        E: EngineAccess<F, C>,
+    {
+        let stream = &mut request.stream;
+        let version = admin_accept_decision(&request.accept);
+        if version == AcceptDecision::UnsupportedVersion {
+            let error = "{\"error\":\"unsupported admin schema version\",\
+                         \"supported\":[\
+                         \"application/vnd.ironbus.admin.v1+json\",\
+                         \"application/vnd.ironbus.admin.v2+json\"]}";
+            return respond_json(stream, 406, "Not Acceptable", error, "application/json");
+        }
+        let Ok(snapshot) = admin_snapshot(engine, self.connz, self.read_disk(engine)) else {
+            return respond(stream, 503, "Service Unavailable", "shutting down");
+        };
+        // The first version does not name itself in the header, and that must not change.
+        let (body, media_type) = if version == AcceptDecision::ServeV1 {
+            (admin_body(&snapshot), "application/json")
+        } else {
+            (admin_body_v2(&snapshot), ADMIN_MEDIA_TYPE_V2)
+        };
+        respond_json(stream, 200, "OK", &body, media_type)
+    }
 }
 
-// The route dispatcher is one cohesive match over the fixed health routes (/metrics, /healthz,
-// /readyz, /admin, 404); the #862 actor-watchdog 503 branches push it one line over the pedantic bound.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn handle<F, C, E>(
+/// A request that has been read.
+struct Request {
+    stream: TcpStream,
+    /// Without what comes after a `?`.
+    path: String,
+    /// The versions that the client accepts, see [`parse_accept_header`].
+    accept: String,
+    /// How many connections have got no answer so far.
+    shed: HealthShedSnapshot,
+}
+
+/// Reads a request. Returns `None` if the client is gone, or if it has already got an error.
+fn read_request(
     mut stream: TcpStream,
-    engine: &E,
-    draining: &AtomicBool,
-    admin_enabled: bool,
-    progress: &LivenessBeacon,
-    liveness_window_nanos: u64,
-    clock: &C,
-    connz: &Arc<ConnectionMetrics>,
-    disk: Option<DataDisk<'_>>,
     shed: &HealthShedCounters,
-) -> std::io::Result<()>
-where
-    F: Filesystem + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C>,
-{
-    // The accepted socket inherits the listener's non-blocking flag; reads must block for the
-    // timeouts to apply (the wire handler does the same), else a request split across TCP
-    // segments is dropped and the timeouts are a no-op.
+) -> std::io::Result<Option<Request>> {
+    // It can have got that from the listener. But here, reads have to wait, or their limits would not count.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
     stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-    // Disable Nagle (#1028): a health/metrics response is one small write a poller round-trips on,
-    // and probe timeout budgets are often tight. Best-effort — latency-only, never fails the request.
+    // Somebody waits for the answer, which is a single write (#1028).
     crate::server::set_nodelay_best_effort(&stream);
-
-    // Read the request HEAD (request line + headers) under a bounded byte and total-time budget; the
-    // outcome is either a parsed head or an already-sent error response (414/408) or a clean close.
-    let head = match read_request_head(&mut stream)? {
-        RequestHead::Parsed { head } => head,
-        // Either an error response was already sent (414/408) or the client closed before a full
-        // request line; in both cases there is nothing more to answer.
-        RequestHead::Responded | RequestHead::Closed => return Ok(()),
+    let RequestHead::Parsed { head } = read_request_head(&mut stream)? else {
+        return Ok(None);
     };
-
-    // Split the request line from the header section on the first `\n` of the LOSSY string itself,
-    // never a raw byte index: `from_utf8_lossy` turns each invalid byte into a 3-byte U+FFFD and shifts
-    // every later offset, so indexing the lossy string with a raw-buffer index can land inside a U+FFFD
-    // and panic the whole process (#860). `\n` survives the lossy conversion unchanged, so `split_once`
-    // is char-boundary-safe. The read loop only yields `Parsed` once a `\n` is present, so this splits.
-    let (request_line, header_section) = head.split_once('\n').unwrap_or((head.as_str(), ""));
-    // Parse "METHOD PATH VERSION" (a leading CR is trimmed by split_whitespace).
-    let line = request_line.trim_end_matches('\r');
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_path = parts.next().unwrap_or("");
-    let read_disk = || {
-        let is_refusing = engine.refuses_for_space(clock.now_monotonic_nanos());
-        DiskMetrics::read(disk, is_refusing, engine.drops_oldest())
-    };
-    if method != "GET" {
-        return respond(
-            &mut stream,
-            405,
-            "Method Not Allowed",
-            "only GET is supported",
-        );
+    // This looks for the end of the first line in the text, and not in the bytes: these can have other positions (#860).
+    let (request_line, headers) = head.split_once('\n').unwrap_or((head.as_str(), ""));
+    // The method, the path, and the version.
+    let mut parts = request_line.split_whitespace();
+    if parts.next() != Some("GET") {
+        let text = "only GET is supported";
+        respond(&mut stream, 405, "Method Not Allowed", text)?;
+        return Ok(None);
     }
-    // The `Accept` header value (lower-cased, all values joined), for the `/admin` version pin (#99).
-    // Absent on a plain `curl`, which is fine: an absent or wildcard Accept takes the current version.
-    let accept = parse_accept_header(header_section);
-    // Drop any query string.
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
-
-    match path {
-        // Liveness with a hysteresis watchdog (#95). Read the monotonic seam DIRECTLY (not through
-        // the actor): liveness measures the accept loop's progress, so it must not block on, nor be
-        // faulted by, a wedged writer. The beacon is ticked every accept-loop iteration (idle too),
-        // so this sheds 503 only after a full window with no tick, which only a STUCK loop produces.
-        // A slow-but-progressing broker keeps ticking and stays 200; a frozen writer (a readyz 503)
-        // is still live here. A zero window disables the watchdog (always 200 while up).
-        "/healthz" => {
-            let now = clock.now_monotonic_nanos();
-            // 503 if EITHER the ACCEPT loop wedged (#95) OR the APPEND ACTOR wedged on a hung fsync
-            // (#862). The actor-watchdog read is a non-blocking atomic that answers even while the actor
-            // is wedged, so a hung writer no longer leaves liveness GREEN (the silent total-stall bug) —
-            // an orchestrator now sees 503 and restarts the node. Disabled (always healthy here) until
-            // the serve path arms the bound, so an unconfigured/single-node broker is unchanged.
-            if progress.stuck_for_window(now, liveness_window_nanos) {
-                respond(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    "no event-loop progress",
-                )
-            } else if !engine.actor_alive() && !draining.load(Ordering::Acquire) {
-                // #922: an UNEXPECTED append-actor death (return or panic with `draining` unset) is
-                // liveness-fatal — the broker can never serve another produce, strictly worse than the
-                // wedge below, so an orchestrator should restart it. The `!draining` guard keeps a
-                // GRACEFUL shutdown's terminal window (the actor exits by design before the process
-                // does) reading 200 here: "told to die" is not "dead, restart me".
-                respond(&mut stream, 503, "Service Unavailable", "append actor gone")
-            } else if engine.actor_watchdog_overran(now) {
-                respond(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    "append actor wedged",
-                )
-            } else {
-                respond(&mut stream, 200, "OK", "ok")
-            }
-        }
-        "/readyz" => {
-            // The SIGTERM-DRAIN readiness gate (#637), checked FIRST, before consulting the engine: a
-            // broker that received a stop signal flips `draining` and immediately answers 503 here, so
-            // an orchestrator stops routing new work to it BEFORE the drain begins — the "stop
-            // accepting before stop serving" ordering. The engine is still healthy at this instant
-            // (the drain has not started), so the 503 must come from the gate, not the engine check.
-            // NON-BLOCKING readiness (#862): four atomic reads, NO actor round-trip, so a HUNG
-            // fsync can never block this handler and — on the single-threaded health server — wedge the
-            // whole health surface (the bug the old `engine.with(|e| e.is_healthy())` had: it queued a
-            // job behind the wedged fsync and hung FOREVER, so even the watchdog's own 503 was never
-            // served). Checked in priority order: a SIGTERM drain (#637, stop routing before stop
-            // serving), then a GONE actor (#922: the shared alive flag, flipped by the actor's drop
-            // guard on return OR unwind — the case the watchdog misses when the actor died IDLE or the
-            // bound is disabled, and the frozen-writer flag misses too because a dead actor publishes
-            // nothing; this restores the old blocking read's `Err(_)` => 503 arm without the blocking),
-            // then a WEDGED actor (a hung fsync past the watchdog bound, #862), then a FROZEN writer (a
-            // fsync that RETURNED an error, read from the actor's published flag). Otherwise ready. The
-            // writer-frozen flag reflects the state as of the last completed batch — exactly when the
-            // old blocking read would have observed it.
-            if draining.load(Ordering::Acquire) {
-                respond(&mut stream, 503, "Service Unavailable", "draining")
-            } else if !engine.actor_alive() {
-                respond(&mut stream, 503, "Service Unavailable", "append actor gone")
-            } else if engine.actor_watchdog_overran(clock.now_monotonic_nanos()) {
-                respond(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    "append actor wedged",
-                )
-            } else if engine.writer_appears_healthy() {
-                // Only a disk on the network can keep this waiting, if its server is gone. Then the broker is not
-                // ready either.
-                let body = ready_text(engine.unavailable_streams(), read_disk());
-                respond(&mut stream, 200, "OK", &body)
-            } else {
-                let body = match engine.writer_freeze_reason() {
-                    Some(reason) => format!("writer frozen: {reason}"),
-                    None => "writer frozen".to_string(),
-                };
-                respond(&mut stream, 503, "Service Unavailable", &body)
-            }
-        }
-        "/metrics" => match metrics_snapshot(engine, connz, read_disk(), shed.snapshot()) {
-            Ok(snapshot) => respond(&mut stream, 200, "OK", &metrics_body(snapshot)),
-            Err(_) => respond(&mut stream, 503, "Service Unavailable", "shutting down"),
-        },
-        // The opt-in read-only introspection endpoint (#99). When disabled it is indistinguishable
-        // from an unknown path (a 404), so the surface is invisible unless the operator turned it
-        // on. The non-GET case was already rejected with 405 above, so this is GET-only.
-        "/admin" if admin_enabled => {
-            // The schema version is PINNED in the `Accept` header (#99/#577): an absent or wildcard
-            // Accept (a plain `curl`) takes the NEWEST version (`v2`); an explicit `v1` pin gets the
-            // UNCHANGED v1 body; an explicit `v2` pin gets the v2 body; an Accept that explicitly
-            // names a DIFFERENT (unknown) IronBus-admin version is `406 Not Acceptable`, so a
-            // future-version consumer cannot silently misread an older body. A non-admin media type
-            // (e.g. `text/html`) is tolerated and served the newest version, matching how `/metrics`
-            // ignores Accept. The v1 and v2 bodies share ONE off-lock-augmented snapshot (the v1
-            // renderer simply ignores the v2-only fields), so a v1 request stays byte-for-byte v1.
-            match admin_accept_decision(&accept) {
-                AcceptDecision::ServeV1 => match admin_snapshot(engine, connz, read_disk()) {
-                    // v1 keeps its historical generic `application/json` Content-Type so a v1 pin is
-                    // byte-for-byte the prior response (header AND body); only the body schema is the
-                    // contract, but holding the header steady too keeps a v1 consumer untouched.
-                    Ok(snapshot) => respond_json(
-                        &mut stream,
-                        200,
-                        "OK",
-                        &admin_body(&snapshot),
-                        "application/json",
-                    ),
-                    Err(_) => respond(&mut stream, 503, "Service Unavailable", "shutting down"),
-                },
-                AcceptDecision::ServeV2 => match admin_snapshot(engine, connz, read_disk()) {
-                    // v2 labels the response with the versioned media type so a client can confirm
-                    // which representation it received without parsing the body's `schema_version`.
-                    Ok(snapshot) => respond_json(
-                        &mut stream,
-                        200,
-                        "OK",
-                        &admin_body_v2(&snapshot),
-                        ADMIN_MEDIA_TYPE_V2,
-                    ),
-                    Err(_) => respond(&mut stream, 503, "Service Unavailable", "shutting down"),
-                },
-                AcceptDecision::UnsupportedVersion => respond_json(
-                    &mut stream,
-                    406,
-                    "Not Acceptable",
-                    "{\"error\":\"unsupported admin schema version\",\
-                     \"supported\":[\
-                     \"application/vnd.ironbus.admin.v1+json\",\
-                     \"application/vnd.ironbus.admin.v2+json\"]}",
-                    "application/json",
-                ),
-            }
-        }
-        _ => respond(&mut stream, 404, "Not Found", "unknown endpoint"),
-    }
+    let path = parts.next().unwrap_or("");
+    Ok(Some(Request {
+        path: path.split('?').next().unwrap_or(path).to_string(),
+        accept: parse_accept_header(headers),
+        shed: shed.snapshot(),
+        stream,
+    }))
 }
 
 /// The outcome of reading the request head ([`read_request_head`]).
@@ -672,8 +545,7 @@ enum RequestHead {
 /// before a full request line yields [`RequestHead::Closed`].
 fn read_request_head(stream: &mut TcpStream) -> std::io::Result<RequestHead> {
     // Bound the TOTAL time to read the request line, not only each read: a client dribbling one byte
-    // just inside each per-read window would otherwise hold this connection (and, since the accept
-    // loop is inline, every other probe) for hours.
+    // just inside each per-read window would otherwise hold its thread for hours, and there are not many.
     let deadline = std::time::Instant::now() + REQUEST_TIMEOUT;
     let mut buf = vec![0u8; MAX_REQUEST_LINE];
     let mut len = 0;
@@ -1484,23 +1356,7 @@ fn edge_metric_lines(edge: &EdgeMetrics, rss: Option<u64>, disk: DiskMetrics) ->
         "The fraction of the configured RAM ceiling the process RSS currently occupies (rss / ceiling), in [0, 1] (clamped at 1 once at/over the cap), or -1 when no ceiling is set or RSS is unavailable.",
         rss_over_cap,
     );
-    // The DISK-FREE storage telemetry (#573), read OUT-OF-BAND in the snapshot (not from any in-process
-    // accounting), like RSS.
-    let _ = write!(
-        s,
-        "# HELP ironbus_disk_free_bytes Free (available-to-an-unprivileged-process) bytes on the filesystem the durable log lives on, or -1 for an in-memory broker or when it cannot be read on this platform.\n\
-         # TYPE ironbus_disk_free_bytes gauge\n\
-         ironbus_disk_free_bytes {free}\n\
-         # HELP ironbus_disk_min_free_bytes Bytes that stay free on that filesystem: the disk is full for a message that needs some of them. -1 if ironbus_disk_free_bytes is.\n\
-         # TYPE ironbus_disk_min_free_bytes gauge\n\
-         ironbus_disk_min_free_bytes {min_free}\n\
-         # HELP ironbus_disk_full Whether there is no space for more messages (1) or there is (0). 1 if the last one was refused for that reason in the last 5 minutes, or if less than 1 MiB is free above the minimum and the overflow policy is drop-new.\n\
-         # TYPE ironbus_disk_full gauge\n\
-         ironbus_disk_full {is_full}\n",
-        free = disk.free,
-        min_free = disk.min_free,
-        is_full = u8::from(disk.is_full()),
-    );
+    disk_lines(&mut s, disk);
     // The persisted DURABLE STORAGE footprint (#573): the durable record bytes and the segment count,
     // the storage-side counterpart of the RAM gauges, so an operator can watch the on-disk growth that
     // disk-free is measured against. Both are read-only engine counts, GAUGES (no `_total`).
@@ -1565,6 +1421,25 @@ fn edge_metric_lines(edge: &EdgeMetrics, rss: Option<u64>, disk: DiskMetrics) ->
 /// every target).
 fn counters_indicate_saturation(edge: &EdgeMetrics) -> bool {
     edge.produce_rejected > 0 || edge.daily_budget_sheds > 0
+}
+
+/// The space on the disk of the data directory (#573). A cluster node has these lines also if no broker runs there.
+fn disk_lines(s: &mut String, disk: DiskMetrics) {
+    let _ = write!(
+        s,
+        "# HELP ironbus_disk_free_bytes Free (available-to-an-unprivileged-process) bytes on the filesystem the durable log lives on, or -1 for an in-memory broker or when it cannot be read on this platform.\n\
+         # TYPE ironbus_disk_free_bytes gauge\n\
+         ironbus_disk_free_bytes {free}\n\
+         # HELP ironbus_disk_min_free_bytes Bytes that stay free on that filesystem: the disk is full for a message that needs some of them. -1 if ironbus_disk_free_bytes is.\n\
+         # TYPE ironbus_disk_min_free_bytes gauge\n\
+         ironbus_disk_min_free_bytes {min_free}\n\
+         # HELP ironbus_disk_full Whether there is no space for more messages (1) or there is (0). 1 if the last one was refused for that reason in the last 5 minutes, or if less than 1 MiB is free above the minimum and the overflow policy is drop-new.\n\
+         # TYPE ironbus_disk_full gauge\n\
+         ironbus_disk_full {is_full}\n",
+        free = disk.free,
+        min_free = disk.min_free,
+        is_full = u8::from(disk.is_full()),
+    );
 }
 
 /// Renders the CONNECTION-SIGNAL ("connz") series (#572): one LABELED counter family
@@ -2053,6 +1928,17 @@ fn self_monitoring_lines(
     registry: &crate::registry::MetricRegistry,
     now_monotonic: u64,
 ) {
+    let (version, start_time) = (registry.build_version(), registry.start_time_unix_seconds());
+    process_lines(
+        s,
+        version,
+        start_time,
+        registry.uptime_seconds(now_monotonic),
+    );
+}
+
+/// Which version runs, since when (in seconds of Unix time), and for how many seconds.
+fn process_lines(s: &mut String, version: &str, start_time: u64, uptime: u64) {
     let _ = writeln!(
         s,
         "# HELP ironbus_build_info The build version as a label; the value is always 1."
@@ -2061,28 +1947,20 @@ fn self_monitoring_lines(
     let _ = writeln!(
         s,
         "ironbus_build_info{{version=\"{}\"}} 1",
-        escape_label(registry.build_version())
+        escape_label(version)
     );
     let _ = writeln!(
         s,
         "# HELP ironbus_start_time_seconds The broker start time in Unix seconds."
     );
     let _ = writeln!(s, "# TYPE ironbus_start_time_seconds gauge");
-    let _ = writeln!(
-        s,
-        "ironbus_start_time_seconds {}",
-        registry.start_time_unix_seconds()
-    );
+    let _ = writeln!(s, "ironbus_start_time_seconds {start_time}");
     let _ = writeln!(
         s,
         "# HELP ironbus_uptime_seconds Seconds since the broker started (monotonic-derived)."
     );
     let _ = writeln!(s, "# TYPE ironbus_uptime_seconds gauge");
-    let _ = writeln!(
-        s,
-        "ironbus_uptime_seconds {}",
-        registry.uptime_seconds(now_monotonic)
-    );
+    let _ = writeln!(s, "ironbus_uptime_seconds {uptime}");
 }
 
 /// Escapes a work-group name for a Prometheus label value: backslash, double-quote, and
@@ -2813,6 +2691,17 @@ fn escape_json(value: &str) -> String {
     out
 }
 
+/// Says that all is well, or what is not.
+fn respond_state<T: AsRef<str>, E: AsRef<str>>(
+    stream: &mut TcpStream,
+    state: Result<T, E>,
+) -> std::io::Result<()> {
+    match state {
+        Ok(text) => respond(stream, 200, "OK", text.as_ref()),
+        Err(text) => respond(stream, 503, "Service Unavailable", text.as_ref()),
+    }
+}
+
 fn respond(stream: &mut TcpStream, code: u16, reason: &str, body: &str) -> std::io::Result<()> {
     respond_with(stream, code, reason, "text/plain; charset=utf-8", body)
 }
@@ -3007,7 +2896,7 @@ mod tests {
     }
 
     /// Sends one raw request and returns the full response text.
-    fn request(addr: std::net::SocketAddr, raw: &str) -> String {
+    pub(super) fn request(addr: std::net::SocketAddr, raw: &str) -> String {
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         c.write_all(raw.as_bytes()).unwrap();
@@ -3253,19 +3142,18 @@ mod tests {
             let draining = Arc::clone(&draining);
             let shared = Arc::clone(&shared);
             move || {
-                serve_health_connz_draining(
-                    &listener,
-                    &shared,
-                    &shutdown,
-                    &draining,
-                    false,
-                    &LivenessBeacon::new(0),
-                    0,
-                    &SystemClock::new(),
-                    &Arc::new(ConnectionMetrics::new()),
-                    None,
-                )
-                .unwrap();
+                let port = HealthPort {
+                    listener: &listener,
+                    shutdown: &shutdown,
+                    draining: &draining,
+                    admin_enabled: false,
+                    progress: &LivenessBeacon::new(0),
+                    liveness_window_nanos: 0,
+                    clock: &SystemClock::new(),
+                    connz: &ConnectionMetrics::new(),
+                    disk: None,
+                };
+                port.serve(&shared).unwrap();
             }
         });
 
@@ -3682,19 +3570,18 @@ mod tests {
             let draining = Arc::clone(&draining);
             let clock = Arc::clone(&clock);
             move || {
-                serve_health_connz_draining(
-                    &listener,
-                    &engine_access,
-                    &shutdown,
-                    &draining,
-                    false,
-                    &LivenessBeacon::new(0),
-                    0,
-                    &clock,
-                    &Arc::new(ConnectionMetrics::new()),
-                    None,
-                )
-                .unwrap();
+                let port = HealthPort {
+                    listener: &listener,
+                    shutdown: &shutdown,
+                    draining: &draining,
+                    admin_enabled: false,
+                    progress: &LivenessBeacon::new(0),
+                    liveness_window_nanos: 0,
+                    clock: &clock,
+                    connz: &ConnectionMetrics::new(),
+                    disk: None,
+                };
+                port.serve(&engine_access).unwrap();
             }
         });
 
@@ -6457,7 +6344,7 @@ mod tests {
     }
 
     #[test]
-    fn connz_and_disk_free_render_live_through_serve_health_connz() {
+    fn connz_and_disk_free_render_live() {
         // #572/#573: the connz-aware serve path exposes the LIVE connection signals (recorded into the
         // shared metric) and a real disk-free reading (the temp dir's filesystem), proving the wiring
         // end-to-end, not just the at-rest zero block the legacy `serve_health` renders.
@@ -6482,21 +6369,21 @@ mod tests {
             let connz = Arc::clone(&connz);
             let data_dir = data_dir.clone();
             move || {
-                serve_health_connz(
-                    &listener,
-                    &shared,
-                    &shutdown,
-                    false,
-                    &LivenessBeacon::new(0),
-                    0,
-                    &SystemClock::new(),
-                    &connz,
-                    Some(DataDisk {
+                let port = HealthPort {
+                    listener: &listener,
+                    shutdown: &shutdown,
+                    draining: &AtomicBool::new(false),
+                    admin_enabled: false,
+                    progress: &LivenessBeacon::new(0),
+                    liveness_window_nanos: 0,
+                    clock: &SystemClock::new(),
+                    connz: &connz,
+                    disk: Some(DataDisk {
                         dir: &data_dir,
                         min_free_bytes: None,
                     }),
-                )
-                .unwrap();
+                };
+                port.serve(&shared).unwrap();
             }
         });
         let m = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
@@ -6552,21 +6439,21 @@ mod tests {
             let shutdown = AtomicBool::new(false);
             let [ready, metrics] = std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    serve_health_connz(
-                        &listener,
-                        &shared,
-                        &shutdown,
-                        false,
-                        &LivenessBeacon::new(0),
-                        0,
-                        &SystemClock::new(),
-                        &Arc::new(ConnectionMetrics::new()),
-                        Some(DataDisk {
+                    let port = HealthPort {
+                        listener: &listener,
+                        shutdown: &shutdown,
+                        draining: &AtomicBool::new(false),
+                        admin_enabled: false,
+                        progress: &LivenessBeacon::new(0),
+                        liveness_window_nanos: 0,
+                        clock: &SystemClock::new(),
+                        connz: &ConnectionMetrics::new(),
+                        disk: Some(DataDisk {
                             dir: &dir,
                             min_free_bytes: Some(min_free),
                         }),
-                    )
-                    .unwrap();
+                    };
+                    port.serve(&shared).unwrap();
                 });
                 // The scope waits for the server, so that must end in any case.
                 let answers = std::panic::catch_unwind(|| {
@@ -6604,6 +6491,7 @@ mod tests {
             is_refusing,
             drops_oldest: false,
         };
+        let ready_text = |streams, disk| ready_text(&limits(streams, disk));
         let streams = "ready, but 2 stream(s) are not available; the broker's log says why";
         for enough in [
             disk(5_000_000 + (1 << 20), 5_000_000, false),
@@ -6846,7 +6734,7 @@ mod tests {
 
     /// Splits a raw HTTP response into (status line, body), so a JSON body can be parsed apart
     /// from the headers.
-    fn split_body(raw: &str) -> (&str, &str) {
+    pub(super) fn split_body(raw: &str) -> (&str, &str) {
         let mut parts = raw.splitn(2, "\r\n\r\n");
         let head = parts.next().unwrap_or("");
         let body = parts.next().unwrap_or("");
@@ -7595,21 +7483,21 @@ mod tests {
             let shutdown = Arc::clone(&shutdown);
             let connz = Arc::clone(&connz);
             move || {
-                serve_health_connz(
-                    &listener,
-                    &shared,
-                    &shutdown,
-                    true, // admin enabled
-                    &LivenessBeacon::new(0),
-                    0,
-                    &SystemClock::new(),
-                    &connz,
-                    Some(DataDisk {
+                let port = HealthPort {
+                    listener: &listener,
+                    shutdown: &shutdown,
+                    draining: &AtomicBool::new(false),
+                    admin_enabled: true,
+                    progress: &LivenessBeacon::new(0),
+                    liveness_window_nanos: 0,
+                    clock: &SystemClock::new(),
+                    connz: &connz,
+                    disk: Some(DataDisk {
                         dir: &data_dir,
                         min_free_bytes: None,
                     }),
-                )
-                .unwrap();
+                };
+                port.serve(&shared).unwrap();
             }
         });
         (addr, shutdown, handle, engine, connz)

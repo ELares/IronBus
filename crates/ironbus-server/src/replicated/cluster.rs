@@ -24,7 +24,7 @@ use raft::eraftpb::Message;
 
 use super::identity::{list, Card, DataId, Fit, Identity, MOST_NODES};
 use super::link::{Greeting, Link, LinkError, PING_TIME};
-use super::node::{Node, Role, TICK};
+use super::node::{Figures, Node, Role, TICK};
 use crate::cluster::peer_auth::PeerKey;
 use crate::places::Place;
 use crate::queue_room::QueueRoom;
@@ -147,8 +147,42 @@ struct Shared<F: Filesystem> {
     is_stopped: Arc<AtomicBool>,
     /// The number of the node that leads, or 0.
     leader: AtomicU64,
+    /// Whether this node belongs to a cluster already.
+    has_cluster: AtomicBool,
     /// Since when the thread of the node does what it does now. `None` before it takes part in the cluster.
     busy_since: Mutex<Option<Instant>>,
+    /// What the node has said about itself at its last tick.
+    figures: Mutex<Figures>,
+}
+
+/// How far a node has come since its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// The cluster is new, and begins when all of its nodes are there.
+    Waits,
+    /// The node reads what is on its disk.
+    Reads,
+    /// The node takes part in the cluster.
+    TakesPart,
+}
+
+/// What a node knows about its cluster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// The number of this node.
+    pub node: u64,
+    /// The node that leads, as far as this one knows.
+    pub leader: Option<u64>,
+    /// How far this node has come.
+    pub phase: Phase,
+    /// The other nodes, and whether this one has a connection to them.
+    pub others: BTreeMap<u64, bool>,
+    /// For how long this node has been doing what it does now. This is long if its disk hangs.
+    pub busy: Duration,
+    /// Whether that is longer than the node may take if it leads.
+    pub is_stuck: bool,
+    /// Numbers about this node, not older than a tick unless it is busy.
+    pub figures: Figures,
 }
 
 /// A running node of a cluster, see the [module](self). It stops when this is dropped.
@@ -197,7 +231,9 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             callers: Arc::default(),
             is_stopped: Arc::default(),
             leader: AtomicU64::new(0),
+            has_cluster: AtomicBool::default(),
             busy_since: Mutex::default(),
+            figures: Mutex::default(),
         });
         let (events, all_events) = channel();
         // Its `drop` ends the threads that are there if one of them cannot be started.
@@ -278,8 +314,39 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
     /// Whether the disk of this node takes longer for something than it may.
     #[must_use]
     pub fn is_stuck(&self) -> bool {
+        self.busy() > self.shared.settings.disk_time
+    }
+
+    fn busy(&self) -> Duration {
         let since = *lock(&self.shared.busy_since);
-        since.is_some_and(|since| since.elapsed() > self.shared.settings.disk_time)
+        since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    fn phase(&self) -> Phase {
+        if lock(&self.shared.busy_since).is_some() {
+            return Phase::TakesPart;
+        }
+        if self.shared.has_cluster.load(Ordering::SeqCst) {
+            return Phase::Reads;
+        }
+        Phase::Waits
+    }
+
+    /// What this node knows about its cluster. This does not wait for its disk.
+    #[must_use]
+    pub fn status(&self) -> Status {
+        let lines = self.shared.lines.iter();
+        Status {
+            node: self.shared.settings.node,
+            leader: self.leader(),
+            phase: self.phase(),
+            others: lines
+                .map(|(node, line)| (*node, lock(&line.queue).is_some()))
+                .collect(),
+            busy: self.busy(),
+            is_stuck: self.is_stuck(),
+            figures: lock(&self.shared.figures).clone(),
+        }
     }
 
     /// If this node leads, another one should do it, see [`Node::stop_leading`].
@@ -461,6 +528,7 @@ impl<F: Filesystem + Clone> Shared<F> {
         if !self.wait_for_cluster(inputs)? {
             return Ok(());
         }
+        self.has_cluster.store(true, Ordering::SeqCst);
         let entries = self.inputs.clone();
         let propose = move |term, entry| drop(entries.send(Input::Entry(term, entry)));
         let members: Vec<u64> = self.card().members.into_keys().collect();
@@ -502,6 +570,7 @@ impl<F: Filesystem + Clone> Shared<F> {
             if Instant::now() >= next_tick {
                 node.tick();
                 next_tick = Instant::now() + self.settings.tick;
+                *lock(&self.figures) = node.figures();
             }
             let mut lost = Vec::new();
             let mut send = |message: Message| lost.extend(self.send(message));

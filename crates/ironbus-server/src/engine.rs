@@ -2379,7 +2379,7 @@ const DEFAULT_GROUP: &str = "";
 
 /// The build version string for the metric registry's `ironbus_build_info` (#97), the crate
 /// version baked in at compile time.
-fn crate_version() -> &'static str {
+pub(crate) fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
